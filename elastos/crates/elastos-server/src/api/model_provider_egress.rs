@@ -1,4 +1,4 @@
-//! Runtime-owned hosted effects for the confined macOS model provider.
+//! Runtime-owned hosted effects for the confined model provider on macOS and Linux.
 //! The provider names an offer and effect; Runtime selects the destination,
 //! checks current owner authority, and adds the stored credential.
 
@@ -26,13 +26,15 @@ use super::model_provider_config::{
     read_hosted_job_bindings, read_hosted_secret, write_hosted_egress_grants,
     write_hosted_job_bindings,
 };
+#[cfg(any(test, target_os = "macos"))]
+use super::model_provider_egress_decision::configuration_id_with_fixture_ca;
 use super::model_provider_egress_decision::{
-    self, chat_url_for_offer, configuration_id_with_fixture_ca, configuration_identity,
-    offer_run_matches, ActiveDecision, ConnectionScope, EgressScope,
+    self, chat_url_for_offer, configuration_identity, offer_run_matches, ActiveDecision,
+    ConnectionScope, EgressScope,
 };
 
+#[cfg(any(test, target_os = "macos"))]
 #[derive(Clone, Copy)]
-#[cfg_attr(test, allow(dead_code))]
 pub(crate) enum ValidationEndpoint {
     OpenRouterKey,
     OpenRouterModels,
@@ -40,6 +42,7 @@ pub(crate) enum ValidationEndpoint {
     VeniceModels,
 }
 
+#[cfg(any(test, target_os = "macos"))]
 impl ValidationEndpoint {
     fn grant_binding(self) -> (&'static str, &'static str) {
         match self {
@@ -88,6 +91,7 @@ static EGRESS_GRANTS: OnceLock<Mutex<()>> = OnceLock::new();
 use super::hosted_egress_admission::admission_gate;
 #[cfg(test)]
 use super::hosted_egress_admission::begin_hosted_end;
+use crate::carrier_www as www;
 
 struct JobCreateReservation(JobCreateKey);
 
@@ -183,7 +187,7 @@ pub(crate) async fn fetch_validation(
     .await?
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 pub(crate) async fn fetch_validation_for_connection(
     data_dir: &Path,
     endpoint: ValidationEndpoint,
@@ -204,6 +208,7 @@ pub(crate) async fn fetch_validation_for_connection(
     .await?
 }
 
+#[cfg(any(test, target_os = "macos"))]
 async fn fetch_validation_inner(
     data_dir: &Path,
     endpoint: ValidationEndpoint,
@@ -266,6 +271,7 @@ async fn fetch_validation_inner(
             || public_validation_destination_allowed(endpoint, &destination),
         "hosted validation destination unavailable"
     );
+    www::check_allowed(data_dir, &destination.url)?;
     let (validation_offer_id, effect) = endpoint.grant_binding();
     let offer_id = connection_id.unwrap_or(validation_offer_id);
     let scope = egress_scope(offer_id, effect, "GET", &destination)?;
@@ -273,6 +279,7 @@ async fn fetch_validation_inner(
         let _decision = model_provider_egress_decision::transition_gate(data_dir)
             .lock_owned()
             .await;
+        www::check_allowed(data_dir, &destination.url)?;
         request_decision(data_dir, &scope, &destination, Some(owner_proof_binding_id))?;
         anyhow::bail!("hosted egress requires an Inbox decision");
     }
@@ -287,47 +294,43 @@ async fn fetch_validation_inner(
     )?;
     let gate = admission_gate(data_dir, offer_id);
     let admission = gate.lock.read().await;
-    let mut ended = gate.changed.subscribe();
-    ended.borrow_and_update();
-    anyhow::ensure!(
-        gate.ending.load(Ordering::Acquire) == 0,
-        "hosted access is ending"
-    );
-    current_grant_for(
-        data_dir,
-        offer_id,
-        effect,
-        "GET",
-        &destination,
-        Some(owner_proof_binding_id),
-        None,
-    )?;
-    let client = pinned_client(
+    let url = &destination.url;
+    let cancelled = www::cancelled(data_dir, url, gate.changed.subscribe());
+    tokio::pin!(cancelled);
+    let admitted = || {
+        anyhow::ensure!(
+            gate.ending.load(Ordering::Acquire) == 0,
+            "hosted access is ending"
+        );
+        current_grant_for(
+            data_dir,
+            offer_id,
+            effect,
+            "GET",
+            &destination,
+            Some(owner_proof_binding_id),
+            None,
+        )
+    };
+    let resolve = pinned_client(
         data_dir,
         &destination.url,
         &destination.grant_url,
         destination.fixture_ca_pem.as_deref(),
-    )
-    .await?;
-    current_grant_for(
-        data_dir,
-        offer_id,
-        effect,
-        "GET",
-        &destination,
-        Some(owner_proof_binding_id),
-        None,
-    )?;
+    );
+    let client = www::client(data_dir, url, admitted, resolve, &mut cancelled).await?;
     let send = client
         .get(destination.url.clone())
         .bearer_auth(api_key)
         .send();
+    #[cfg(test)]
+    let send = tests::send_or_fixture(send);
     tokio::pin!(send);
     let mut monitor = tokio::time::interval(Duration::from_millis(250));
     let mut response = loop {
         tokio::select! {
             biased;
-            _ = ended.changed() => anyhow::bail!("hosted access ended during send"),
+            error = &mut cancelled => return Err(error),
             result = &mut send => break result?,
             _ = monitor.tick() => current_grant_for(
                 data_dir, offer_id, effect, "GET", &destination,
@@ -343,6 +346,8 @@ async fn fetch_validation_inner(
     let mut bytes = Vec::new();
     loop {
         let chunk = tokio::select! {
+            biased;
+            error = &mut cancelled => return Err(error),
             result = response.chunk() => result?,
             _ = monitor.tick() => {
                 current_grant_for(
@@ -362,6 +367,7 @@ async fn fetch_validation_inner(
             Some(owner_proof_binding_id),
             None,
         )?;
+        www::check_allowed(data_dir, url)?;
         if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
             anyhow::bail!("hosted validation response too large");
         }
@@ -376,6 +382,7 @@ async fn fetch_validation_inner(
         Some(owner_proof_binding_id),
         None,
     )?;
+    www::check_allowed(data_dir, url)?;
     Ok((status, bytes))
 }
 
@@ -384,7 +391,7 @@ pub fn start(
     bridge: Arc<ProviderBridge>,
     data_dir: PathBuf,
 ) -> io::Result<()> {
-    let (provider_pid, _) = bridge
+    let identity = bridge
         .confined_model_identity()
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "model identity changed"))?;
     tokio::spawn(async move {
@@ -402,12 +409,12 @@ pub fn start(
                         let _permit = permit;
                         let _ = tokio::time::timeout(
                             STREAM_TIMEOUT,
-                            handle(stream, &bridge, provider_pid, &data_dir),
+                            handle(stream, &bridge, identity, &data_dir),
                         ).await;
                     });
                 }
                 _ = monitor.tick() => {
-                    if bridge.confined_model_identity().map(|(pid, _)| pid) != Some(provider_pid) {
+                    if bridge.confined_model_identity() != Some(identity) {
                         break;
                     }
                 }
@@ -420,15 +427,21 @@ pub fn start(
     Ok(())
 }
 
+fn model_client_matches(peer: u32, identity: (u32, u64), current: Option<(u32, u64)>) -> bool {
+    peer == identity.0 && current == Some(identity)
+}
+
 async fn handle(
     mut stream: UnixStream,
     bridge: &ProviderBridge,
-    provider_pid: u32,
+    identity: (u32, u64),
     data_dir: &Path,
 ) -> io::Result<()> {
-    if peer_pid(&stream)? != provider_pid
-        || bridge.confined_model_identity().map(|(pid, _)| pid) != Some(provider_pid)
-    {
+    if !model_client_matches(
+        peer_pid(&stream)?,
+        identity,
+        bridge.confined_model_identity(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "wrong model client",
@@ -457,21 +470,56 @@ async fn handle(
     {
         return deny(&mut stream).await;
     }
+    let run_still_ours = || {
+        bridge.confined_model_identity() == Some(identity)
+            && bridge.confined_model_run_matches(
+                &request.offer_id,
+                &request.run_id,
+                &request.request_id,
+            )
+    };
+    handle_effect(
+        stream,
+        data_dir,
+        &request,
+        &destination,
+        run_still_ours,
+        async |stream| forward(stream, data_dir, &request, &destination, run_still_ours).await,
+    )
+    .await
+}
+
+/// Apply the Inbox and stream checks to an authenticated effect.
+async fn handle_effect(
+    mut stream: UnixStream,
+    data_dir: &Path,
+    request: &EffectRequest,
+    destination: &Destination,
+    run_still_ours: impl Fn() -> bool,
+    outbound: impl AsyncFnOnce(&mut UnixStream) -> io::Result<()>,
+) -> io::Result<()> {
     let scope = match egress_scope(
         &request.offer_id,
         &request.effect,
         request.method.as_str(),
-        &destination,
+        destination,
     ) {
         Ok(scope) => scope,
         Err(_) => return deny(&mut stream).await,
     };
-    if active_decision(data_dir, &scope, &destination, None).is_err() {
+    let allowed = || www::check_allowed(data_dir, &destination.url).is_ok();
+    if !allowed() {
+        return deny_access(&mut stream, Some("www")).await;
+    }
+    if active_decision(data_dir, &scope, destination, None).is_err() {
         let _decision = model_provider_egress_decision::transition_gate(data_dir)
             .lock_owned()
             .await;
-        let prior = refusal_state(data_dir, &scope, &destination).ok().flatten();
-        let requested = request_decision(data_dir, &scope, &destination, None);
+        if !allowed() {
+            return deny_access(&mut stream, Some("www")).await;
+        }
+        let prior = refusal_state(data_dir, &scope, destination).ok().flatten();
+        let requested = request_decision(data_dir, &scope, destination, None);
         let state = if prior == Some("ended") && requested.is_ok() {
             Some("ended")
         } else if requested.is_ok() {
@@ -483,39 +531,24 @@ async fn handle(
         };
         return deny_access(&mut stream, state).await;
     }
-    let _grant = RequestGrant::hold(data_dir, &request, &destination);
+    let _grant = RequestGrant::hold(data_dir, request, destination);
     if create_grant_after_decision(
         data_dir,
         &request.offer_id,
         &request.effect,
         request.method.as_str(),
-        &destination,
+        destination,
         None,
         Some((&request.run_id, &request.request_id)),
     )
     .is_err()
-        || current_grant(data_dir, &request, &destination).is_err()
+        || current_grant(data_dir, request, destination).is_err()
     {
         return deny(&mut stream).await;
     }
-    let result = drive_forward(
-        forward(&mut stream, data_dir, &request, &destination, || {
-            bridge.confined_model_run_matches(
-                &request.offer_id,
-                &request.run_id,
-                &request.request_id,
-            )
-        }),
-        || {
-            bridge.confined_model_identity().map(|(pid, _)| pid) == Some(provider_pid)
-                && bridge.confined_model_run_matches(
-                    &request.offer_id,
-                    &request.run_id,
-                    &request.request_id,
-                )
-        },
-        || current_grant(data_dir, &request, &destination).is_ok(),
-    )
+    let result = drive_forward(outbound(&mut stream), run_still_ours, || {
+        allowed() && current_grant(data_dir, request, destination).is_ok()
+    })
     .await;
     if result.is_err() {
         let _ = stream.shutdown().await;
@@ -841,6 +874,7 @@ fn connection_scope(
     })
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn saved_connection_state(
     data_dir: &Path,
     offer_id: &str,
@@ -1350,6 +1384,12 @@ fn record_job_create(
     write_hosted_job_bindings(data_dir, &serde_json::to_vec(&file)?)
 }
 
+// One request per connection. Drain trailing bytes until EOF or a read error.
+// Tokio waits for fresh readiness on WouldBlock.
+async fn disconnected(stream: &mut UnixStream) {
+    while let Ok(1..) = stream.read(&mut [0; 1024]).await {}
+}
+
 async fn forward(
     stream: &mut UnixStream,
     data_dir: &Path,
@@ -1377,36 +1417,40 @@ async fn forward(
     } else {
         None
     };
-    if matches!(request.effect.as_str(), "job_status" | "job_cancel")
-        && current_job_binding(data_dir, request, backend_id).is_err()
-    {
-        return deny(stream).await;
-    }
     let url = &destination.url;
-    let client = match pinned_client(
-        data_dir,
-        url,
-        &destination.grant_url,
-        destination.fixture_ca_pem.as_deref(),
-    )
-    .await
-    {
-        Ok(client) => client,
-        Err(_) => return deny(stream).await,
-    };
     let gate = admission_gate(data_dir, &request.offer_id);
+    // Wait for an active End before the first access check.
     let admission = gate.lock.read().await;
-    let mut ended = gate.changed.subscribe();
-    ended.borrow_and_update();
-    if gate.ending.load(Ordering::Acquire) != 0
-        || !run_authorized()
-        || current_grant(data_dir, request, destination).is_err()
-        || (matches!(request.effect.as_str(), "job_status" | "job_cancel")
-            && current_job_binding(data_dir, request, backend_id).is_err())
-    {
+    let cancelled = www::cancelled(data_dir, url, gate.changed.subscribe());
+    tokio::pin!(cancelled);
+    let authorized = || {
+        anyhow::ensure!(gate.ending.load(Ordering::Acquire) == 0 && run_authorized());
+        current_grant(data_dir, request, destination)?;
+        if matches!(request.effect.as_str(), "job_status" | "job_cancel") {
+            current_job_binding(data_dir, request, backend_id)?;
+        }
+        Ok(())
+    };
+    let resolve = async {
         drop(admission);
-        return deny(stream).await;
-    }
+        let client = pinned_client(
+            data_dir,
+            url,
+            &destination.grant_url,
+            destination.fixture_ca_pem.as_deref(),
+        )
+        .await?;
+        // End can drain during DNS. Recheck authority under the send lock.
+        Ok((client, gate.lock.read().await))
+    };
+    let (client, admission) =
+        match www::client(data_dir, url, authorized, resolve, &mut cancelled).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                let state = error.is::<www::CarrierWwwUnavailable>().then_some("www");
+                return deny_access(stream, state).await;
+            }
+        };
     let mut outbound = client.request(request.method.clone(), url.clone());
     if let Some(credential) = destination.credential.as_deref() {
         outbound = outbound.bearer_auth(credential);
@@ -1433,12 +1477,21 @@ async fn forward(
     }
     let sent = {
         let send = outbound.send();
+        #[cfg(test)]
+        let send = tests::send_or_fixture(send);
         tokio::pin!(send);
         let mut check = tokio::time::interval(AUTHORITY_CHECK_INTERVAL);
         loop {
             tokio::select! {
                 biased;
-                _ = ended.changed() => break None,
+                _ = disconnected(stream) => return Err(invalid_request()),
+                error = &mut cancelled => {
+                    if error.is::<www::CarrierWwwUnavailable>() {
+                        drop(admission);
+                        return deny_access(stream, Some("www")).await;
+                    }
+                    break None;
+                }
                 result = &mut send => break Some(result),
                 _ = check.tick() => {
                     if !run_authorized() || current_grant(data_dir, request, destination).is_err() {
@@ -1472,7 +1525,13 @@ async fn forward(
         loop {
             let chunk = tokio::select! {
                 biased;
-                _ = ended.changed() => return unavailable(stream).await,
+                _ = disconnected(stream) => return Err(invalid_request()),
+                error = &mut cancelled => {
+                    if error.is::<www::CarrierWwwUnavailable>() {
+                        return deny_access(stream, Some("www")).await;
+                    }
+                    return unavailable(stream).await;
+                }
                 _ = monitor.tick() => {
                     if !run_authorized() || current_grant(data_dir, request, destination).is_err() {
                         return unavailable(stream).await;
@@ -1482,6 +1541,9 @@ async fn forward(
                 chunk = response.chunk() => chunk.map_err(io::Error::other)?,
             };
             let Some(chunk) = chunk else { break };
+            if www::check_allowed(data_dir, url).is_err() {
+                return deny_access(stream, Some("www")).await;
+            }
             if body.len().saturating_add(chunk.len()) > MAX_BODY
                 || !run_authorized()
                 || current_grant(data_dir, request, destination).is_err()
@@ -1489,6 +1551,9 @@ async fn forward(
                 return unavailable(stream).await;
             }
             body.extend_from_slice(&chunk);
+        }
+        if www::check_allowed(data_dir, url).is_err() {
+            return deny_access(stream, Some("www")).await;
         }
         if !run_authorized()
             || current_grant(data_dir, request, destination).is_err()
@@ -1512,17 +1577,30 @@ async fn forward(
     let mut held = Vec::new();
     let mut total = 0usize;
     let mut tick = tokio::time::interval(AUTHORITY_CHECK_INTERVAL);
-    let still_granted = || current_grant(data_dir, request, destination).is_ok();
+    let still_granted = || {
+        www::check_allowed(data_dir, url)?;
+        current_grant(data_dir, request, destination)
+    };
     loop {
         let chunk = tokio::select! {
+            biased;
+            _ = disconnected(stream) => return Err(invalid_request()),
+            error = &mut cancelled => {
+                drop(response);
+                return end_stream_for_lost_access(stream, event_stream, error).await;
+            }
             _ = tick.tick() => {
-                if !still_granted() {
-                    return end_stream_for_lost_access(stream, event_stream).await;
+                if let Err(error) = still_granted() {
+                    return end_stream_for_lost_access(stream, event_stream, error).await;
                 }
                 continue;
             }
             chunk = response.chunk() => chunk.map_err(io::Error::other)?,
         };
+        // EOF can flush a partial line and complete the response.
+        if let Err(error) = still_granted() {
+            return end_stream_for_lost_access(stream, event_stream, error).await;
+        }
         let Some(chunk) = chunk else { break };
         total = total.saturating_add(chunk.len());
         if total > MAX_BODY {
@@ -1530,9 +1608,6 @@ async fn forward(
                 io::ErrorKind::PermissionDenied,
                 "hosted stream ended",
             ));
-        }
-        if !still_granted() {
-            return end_stream_for_lost_access(stream, event_stream).await;
         }
         let ready = if event_stream {
             held.extend_from_slice(&chunk);
@@ -1564,10 +1639,11 @@ const AUTHORITY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// before Runtime drops it, even when the provider has stopped reading.
 const ENDED_REQUEST_GRACE: Duration = Duration::from_secs(1);
 
-/// The line a streamed hosted reply ends with when its access ended mid-reply.
+/// Runtime distinguishes an Inbox End from a Carrier www refusal.
 const HOSTED_ACCESS_ENDED_LINE: &[u8] = b": elastos-hosted-access ended\n\n";
+const WWW_UNAVAILABLE_LINE: &[u8] = b": elastos-hosted-access carrier_www_unavailable\n\n";
 
-/// Runtime's reserved SSE comment inside a forwarded reply.
+/// Runtime's reserved SSE comment prefix inside a forwarded reply.
 const RESERVED_COMMENT_PREFIX: &[u8] = b": elastos-hosted-access";
 
 /// Drops upstream SSE lines that would impersonate Runtime's End line.
@@ -1596,9 +1672,18 @@ async fn write_chunk(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
     stream.write_all(b"\r\n").await
 }
 
-async fn end_stream_for_lost_access(stream: &mut UnixStream, event_stream: bool) -> io::Result<()> {
+async fn end_stream_for_lost_access(
+    stream: &mut UnixStream,
+    event_stream: bool,
+    error: anyhow::Error,
+) -> io::Result<()> {
     if event_stream {
-        write_chunk(stream, HOSTED_ACCESS_ENDED_LINE).await?;
+        let line = if error.is::<www::CarrierWwwUnavailable>() {
+            WWW_UNAVAILABLE_LINE
+        } else {
+            HOSTED_ACCESS_ENDED_LINE
+        };
+        write_chunk(stream, line).await?;
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -1625,6 +1710,9 @@ async fn write_response_head(
     ).as_bytes()).await
 }
 
+#[cfg(test)]
+tokio::task_local! { static LOOKUP_SPY: fn() -> std::task::Poll<()>; }
+
 async fn pinned_client(
     data_dir: &Path,
     url: &Url,
@@ -1644,6 +1732,10 @@ async fn pinned_client(
         };
     let host = url.host_str().ok_or_else(invalid_request)?;
     let port = url.port_or_known_default().ok_or_else(invalid_request)?;
+    #[cfg(test)]
+    if let Ok(spy) = LOOKUP_SPY.try_with(|spy| *spy) {
+        std::future::poll_fn(|_| spy()).await;
+    }
     let addresses: Vec<SocketAddr> = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host((host, port)),
@@ -1700,6 +1792,7 @@ fn public_destination_allowed(url: &Url, grant_url: &str) -> bool {
         )
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn public_validation_destination_allowed(
     endpoint: ValidationEndpoint,
     destination: &Destination,
@@ -1793,6 +1886,7 @@ fn valid_job_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && id.trim() == id && !id.chars().any(char::is_control)
 }
 
+#[cfg(target_os = "macos")]
 fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     let mut pid: libc::pid_t = 0;
     let mut size = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
@@ -1811,6 +1905,45 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     Ok(pid as u32)
 }
 
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
+    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::zeroed();
+    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+    // The stream owns the descriptor and the buffer holds one complete ucred.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size as usize != size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid peer credentials",
+        ));
+    }
+    // SO_PEERCRED returned the full structure.
+    let cred = unsafe { credentials.assume_init() };
+    checked_peer_pid(cred.pid, cred.uid)
+}
+
+#[cfg(target_os = "linux")]
+fn checked_peer_pid(pid: libc::pid_t, uid: libc::uid_t) -> io::Result<u32> {
+    if pid <= 1 || uid != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid model peer",
+        ));
+    }
+    Ok(pid as u32)
+}
+
 fn invalid_request() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid hosted effect")
 }
@@ -1823,6 +1956,7 @@ async fn deny(stream: &mut UnixStream) -> io::Result<()> {
 
 async fn deny_access(stream: &mut UnixStream, state: Option<&str>) -> io::Result<()> {
     let response = match state {
+        Some("www") => b"HTTP/1.1 403 Forbidden\r\nX-Elastos-Hosted-Access: refused\r\nX-Elastos-Carrier-Refusal: carrier_www_unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
         Some("pending") => b"HTTP/1.1 403 Forbidden\r\nX-Elastos-Hosted-Access: pending\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
         Some("denied") => b"HTTP/1.1 403 Forbidden\r\nX-Elastos-Hosted-Access: denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
         Some("ended") => b"HTTP/1.1 403 Forbidden\r\nX-Elastos-Hosted-Access: ended\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
@@ -1837,7 +1971,7 @@ async fn unavailable(stream: &mut UnixStream) -> io::Result<()> {
         .await
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 fn probe_authority() -> elastos_common::ProviderAuthority {
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -2056,6 +2190,143 @@ mod tests {
             )),
             fixture_ca_pem: None,
         }
+    }
+
+    #[test]
+    fn expired_authority_moves_to_history_and_a_retry_needs_a_new_decision() {
+        use super::super::model_provider_config as config;
+        use model_provider_egress_decision as decisions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        config::seed_model_provider_operator_offers_for_test(home, vec![]).unwrap();
+        let proof = admin_proof(home);
+        let destination = validation_fixture(
+            OPENROUTER_MODELS_URL,
+            "fixture-key",
+            ValidationEndpoint::OpenRouterModels,
+        );
+        let scope = egress_scope(
+            "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "validate_models",
+            "GET",
+            &destination,
+        )
+        .unwrap();
+        let connection = connection_scope(&scope, &destination).unwrap();
+        let state = || decisions::connection_state(home, &scope, &connection).unwrap();
+        let refusal = || refusal_state(home, &scope, &destination).unwrap();
+        let request = || request_decision(home, &scope, &destination, Some(&proof));
+        let stored = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &config::read_hosted_egress_decisions(home).unwrap().unwrap(),
+            )
+            .unwrap()
+        };
+
+        let id = request().unwrap();
+        assert_eq!(request().unwrap(), id);
+        assert_eq!((state(), refusal()), ("pending", Some("pending")));
+        assert!(decisions::approved_ids(home).unwrap().is_empty());
+        decisions::approve(home, &id, &proof).unwrap();
+        let active = active_decision(home, &scope, &destination, Some(&proof)).unwrap();
+        assert_eq!(active.id, id);
+        assert_eq!(active.owner_proof_binding_id, proof);
+        assert_eq!(active.expires_at_ms, u64::MAX);
+        assert_eq!((state(), refusal()), ("approved", None));
+        assert_eq!(
+            decisions::approved_ids(home).unwrap(),
+            HashSet::from([id.clone()])
+        );
+
+        let expire = || {
+            let mut file = stored();
+            file["decisions"][0]["expires_at_ms"] = json!(1);
+            config::write_hosted_egress_decisions(home, &serde_json::to_vec(&file).unwrap())
+                .unwrap();
+            file["decisions"][0].clone()
+        };
+        let archived = expire();
+        assert_eq!((state(), refusal()), ("none", None));
+        assert!(decisions::approved_ids(home).unwrap().is_empty());
+        assert!(active_decision(home, &scope, &destination, Some(&proof)).is_err());
+        let retry = request().unwrap();
+        assert_ne!(retry, id);
+        let live = stored();
+        assert_eq!(live["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(live["decisions"][0]["id"], retry);
+        let history = serde_json::to_value(decisions::inbox_history(home).unwrap()).unwrap();
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        let expired = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(expired["status"], "expired");
+        let name = format!(
+            "{:020}-{id}.json",
+            archived["requested_at_ms"].as_u64().unwrap()
+        );
+        config::archive_hosted_egress_decision(
+            home,
+            &name,
+            &serde_json::to_vec(&archived).unwrap(),
+        )
+        .unwrap();
+        assert!(config::archive_hosted_egress_decision(home, &name, b"{}").is_err());
+        decisions::deny(home, &retry, &proof).unwrap();
+        assert_eq!((state(), refusal()), ("none", Some("denied")));
+        assert!(request().is_err());
+        expire();
+        assert_eq!(refusal(), None);
+        assert_ne!(request().unwrap(), retry);
+        assert_eq!((state(), refusal()), ("pending", Some("pending")));
+        expire();
+        assert_eq!((state(), refusal()), ("none", None));
+    }
+
+    #[test]
+    fn grant_and_job_files_enforce_private_modes_limits_and_schemas() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
+            home,
+            vec![],
+        )
+        .unwrap();
+        let root = home.join("providers/model-provider");
+        let grants = root.join("egress-grants.json");
+        let jobs = root.join("egress-job-bindings.json");
+        assert!(read_hosted_egress_grants(home).unwrap().is_none());
+        assert!(read_hosted_job_bindings(home).unwrap().is_none());
+        let grant_data = br#"{"schema":"elastos.model.egress-grants/v2","grants":[]}"#;
+        let job_data = br#"{"schema":"elastos.model.egress-job-bindings/v1","bindings":[]}"#;
+        write_hosted_egress_grants(home, grant_data).unwrap();
+        write_hosted_job_bindings(home, job_data).unwrap();
+        assert!(write_hosted_egress_grants(home, &vec![0; 1024 * 1024 + 1]).is_err());
+        assert!(write_hosted_job_bindings(home, &vec![0; 4 * 1024 * 1024 + 1]).is_err());
+        assert_eq!(
+            read_hosted_egress_grants(home).unwrap().unwrap(),
+            grant_data
+        );
+        assert_eq!(read_hosted_job_bindings(home).unwrap().unwrap(), job_data);
+        assert!(grant_file(home).unwrap().grants.is_empty());
+        assert!(job_bindings(home).unwrap().bindings.is_empty());
+        fs::write(&grants, br#"{"schema":"other","grants":[]}"#).unwrap();
+        fs::write(&jobs, br#"{"schema":"other","bindings":[]}"#).unwrap();
+        assert!(grant_file(home).is_err());
+        assert!(job_bindings(home).is_err());
+        for path in [&grants, &jobs] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(read_hosted_egress_grants(home).is_err());
+        assert!(read_hosted_job_bindings(home).is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_hosted_egress_grants(home, grant_data).is_err());
+        assert!(write_hosted_job_bindings(home, job_data).is_err());
     }
 
     #[test]
@@ -2911,10 +3182,10 @@ mod tests {
         assert_ne!(create.job_backend_id, changed_account.job_backend_id);
     }
 
-    struct StreamedReplyFixture {
+    struct StreamedReplyFixture<T = tokio::net::TcpListener> {
         dir: tempfile::TempDir,
         proof: String,
-        sink: tokio::net::TcpListener,
+        sink: T,
         request: EffectRequest,
         destination: Destination,
         decision: String,
@@ -2922,10 +3193,28 @@ mod tests {
 
     /// An approved hosted text route whose upstream is a local listener.
     async fn streamed_reply_fixture() -> StreamedReplyFixture {
-        let dir = tempfile::tempdir().unwrap();
-        let proof = admin_proof(dir.path());
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = sink.local_addr().unwrap().port();
+        text_fixture(sink, port)
+    }
+
+    fn text_fixture<T>(sink: T, port: u16) -> StreamedReplyFixture<T> {
+        let mut f = undecided_text_fixture(sink, port);
+        f.decision = approve_fixture(
+            f.dir.path(),
+            &f.request.offer_id,
+            "text",
+            "POST",
+            &f.destination,
+            &f.proof,
+            Some((&f.request.run_id, &f.request.request_id)),
+        );
+        f
+    }
+
+    fn undecided_text_fixture<T>(sink: T, port: u16) -> StreamedReplyFixture<T> {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = admin_proof(dir.path());
         let path = format!("http://127.0.0.1:{port}/openrouter/api/v1/chat/completions");
         let offer_id = "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         super::super::model_provider_config::seed_model_provider_operator_offers_for_test(
@@ -2970,23 +3259,656 @@ mod tests {
                 .to_vec(),
         };
         let destination = resolve_effect(dir.path(), &request).unwrap();
-        let decision = approve_fixture(
-            dir.path(),
-            offer_id,
-            "text",
-            "POST",
-            &destination,
-            &proof,
-            Some((&request.run_id, &request.request_id)),
-        );
         StreamedReplyFixture {
             dir,
             proof,
             sink,
             request,
             destination,
-            decision,
+            decision: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn carrier_www_validation_rechecks_after_inbox_wait() -> anyhow::Result<()> {
+        let f = undecided_text_fixture((), 8080);
+        let home = f.dir.path();
+        let endpoint = ValidationEndpoint::OpenRouterModels;
+        let lock = model_provider_egress_decision::transition_gate(home)
+            .lock_owned()
+            .await;
+        let fetch = fetch_validation(home, endpoint, "key", &f.proof);
+        tokio::pin!(fetch);
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        www::set_policy(home, false, None)?;
+        drop(lock);
+        assert!(fetch.await.unwrap_err().is::<www::CarrierWwwUnavailable>());
+        assert_eq!(
+            model_provider_egress_decision::offer_state(home, endpoint.grant_binding().0)?,
+            "none"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_validation_reports_end_before_revoked_grant() -> anyhow::Result<()> {
+        let f = undecided_text_fixture((), 8080);
+        let home = f.dir.path();
+        let endpoint = ValidationEndpoint::OpenRouterModels;
+        let dest = validation_fixture("http://127.0.0.1:8080/models", "key", endpoint);
+        let (offer, effect) = endpoint.grant_binding();
+        approve_fixture(home, offer, effect, "GET", &dest, &f.proof, None);
+
+        // Queue validation first, then start End while validation waits for admission.
+        let gate = admission_gate(home, offer);
+        let hold = gate.lock.write().await;
+        let fetch = fetch_validation(home, endpoint, "key", &f.proof);
+        tokio::pin!(fetch);
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        assert_eq!(model_provider_egress_decision::end_offer(home, offer)?, 1);
+        let end = begin_hosted_end(home, offer);
+        tokio::pin!(end);
+        assert!(futures_util::poll!(&mut end).is_pending());
+        drop(hold);
+        assert_eq!(
+            fetch.await.unwrap_err().to_string(),
+            "hosted access is ending"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_validation_end_interrupts_header_wait() -> anyhow::Result<()> {
+        let f = undecided_text_fixture((), 8080);
+        let home = f.dir.path();
+        let endpoint = ValidationEndpoint::OpenRouterModels;
+        let dest = validation_fixture("http://127.0.0.1:8080/models", "key", endpoint);
+        let (offer, effect) = endpoint.grant_binding();
+        approve_fixture(home, offer, effect, "GET", &dest, &f.proof, None);
+
+        // Keep the grant valid so only the End notification can stop the send.
+        let (sent, waiting) = tokio::sync::oneshot::channel();
+        let held: FixtureReply = Box::pin(async move {
+            sent.send(()).unwrap();
+            std::future::pending().await
+        });
+        let fetch = fetch_validation(home, endpoint, "key", &f.proof);
+        let fetch = REPLY.scope(std::cell::Cell::new(Some(held)), fetch);
+        let end = async {
+            waiting.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), begin_hosted_end(home, offer))
+                .await
+                .expect("End must drain validation while headers are pending")
+        };
+        let (result, _guard) = tokio::join!(fetch, end);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "hosted access ended during send"
+        );
+        Ok(())
+    }
+
+    type FixtureReply = futures_util::future::BoxFuture<'static, reqwest::Response>;
+    tokio::task_local! {
+        static REPLY: std::cell::Cell<Option<FixtureReply>>;
+    }
+
+    pub(super) async fn send_or_fixture(
+        send: impl Future<Output = reqwest::Result<reqwest::Response>>,
+    ) -> reqwest::Result<reqwest::Response> {
+        match REPLY.try_with(std::cell::Cell::take) {
+            Ok(reply) => Ok(reply.expect("one upstream request").await),
+            Err(_) => send.await,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Cutoff {
+        Chunk,
+        Eof,
+        Stalled,
+    }
+
+    // Change policy inside the body poll, after select! polled cancellation.
+    // A direct policy rewrite sends no notification. Reading again after the
+    // cutoff would let the next poll or the EOF check mask a missed chunk check.
+    async fn with_www_cutoff<T>(
+        home: &Path,
+        first: &'static [u8],
+        cutoff: Cutoff,
+        request: impl Future<Output = T>,
+    ) -> T {
+        use std::task::Poll;
+        www::set_policy(home, true, None).unwrap();
+        let home = home.to_owned();
+        let mut first = Some(first);
+        let mut stopped = false;
+        let body = futures_util::stream::poll_fn(move |_| {
+            if let Some(bytes) = first.take() {
+                return Poll::Ready(Some(Ok::<_, io::Error>(bytes::Bytes::from_static(bytes))));
+            }
+            if matches!(cutoff, Cutoff::Stalled) {
+                if !stopped {
+                    www::set_policy(&home, false, None).unwrap();
+                    stopped = true;
+                }
+                return Poll::Pending;
+            }
+            assert!(!stopped, "read another chunk after www was turned off");
+            stopped = true;
+            fs::write(
+                home.join("carrier/www-policy.json"),
+                br#"{"schema":"elastos.carrier.www-policy/v1","enabled":false}"#,
+            )
+            .unwrap();
+            match cutoff {
+                Cutoff::Chunk => {
+                    Poll::Ready(Some(Ok(bytes::Bytes::from_static(b"data: late\n\n"))))
+                }
+                Cutoff::Eof => Poll::Ready(None),
+                Cutoff::Stalled => unreachable!(),
+            }
+        });
+        let response = axum::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(reqwest::Body::wrap_stream(body))
+            .unwrap();
+        let ready: FixtureReply = Box::pin(std::future::ready(response.into()));
+        let reply = REPLY.scope(std::cell::Cell::new(Some(ready)), request);
+        tokio::time::timeout(Duration::from_secs(1), reply)
+            .await
+            .expect("www cutoff did not stop the response")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_refuses_while_waiting_for_headers() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path().to_owned();
+        www::set_policy(&home, true, None)?;
+        let (mut broker, mut peer) = UnixStream::pair()?;
+        // Only the first poll of the upstream send can turn www off.
+        let held: FixtureReply = Box::pin(async move {
+            www::set_policy(&home, false, None).unwrap();
+            std::future::pending().await
+        });
+        {
+            let send = forward(
+                &mut broker,
+                f.dir.path(),
+                &f.request,
+                &f.destination,
+                || true,
+            );
+            let send = REPLY.scope(std::cell::Cell::new(Some(held)), send);
+            tokio::time::timeout(Duration::from_secs(1), send).await??;
+        }
+        drop(broker);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await?;
+        assert!(reply.starts_with("HTTP/1.1 403 Forbidden"), "{reply}");
+        assert!(reply.contains("X-Elastos-Hosted-Access: refused"));
+        assert!(reply.contains("X-Elastos-Carrier-Refusal: carrier_www_unavailable"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_stops_next_chunk_and_final_flush() -> anyhow::Result<()> {
+        for cutoff in [Cutoff::Chunk, Cutoff::Eof, Cutoff::Stalled] {
+            let f = text_fixture((), 8080);
+            let home = f.dir.path();
+            let (mut broker, mut peer) = UnixStream::pair()?;
+            let send = forward(&mut broker, home, &f.request, &f.destination, || true);
+            let first =
+                b": elastos-hosted-access carrier_www_unavailable\r\n\r\ndata: ok\n\ndata: held";
+            let error = with_www_cutoff(home, first, cutoff, send)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            drop(broker);
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).await?;
+            assert!(reply.contains("data: ok"));
+            assert!(
+                !reply.contains("held") && !reply.contains("late"),
+                "{reply}"
+            );
+            assert_eq!(reply.matches("carrier_www_unavailable").count(), 1);
+            assert!(reply.ends_with(": elastos-hosted-access carrier_www_unavailable\n\n\r\n"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_job_create_refuses_chunk_and_completion() -> anyhow::Result<()> {
+        for cutoff in [Cutoff::Chunk, Cutoff::Eof, Cutoff::Stalled] {
+            let mut f = undecided_text_fixture((), 8080);
+            let home = f.dir.path();
+            f.request.effect = "job_create".into();
+            f.request.request_id = "www-job".into();
+            f.request.body = br#"{"request_id":"www-job"}"#.to_vec();
+            f.destination.job_backend_id = Some("a".repeat(64));
+            approve_fixture(
+                home,
+                &f.request.offer_id,
+                "job_create",
+                "POST",
+                &f.destination,
+                &f.proof,
+                Some((&f.request.run_id, &f.request.request_id)),
+            );
+            let (mut broker, mut peer) = UnixStream::pair()?;
+            let send = forward(&mut broker, home, &f.request, &f.destination, || true);
+            with_www_cutoff(home, br#"{"job_id":"job-1"}"#, cutoff, send).await?;
+            drop(broker);
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).await?;
+            assert!(reply.starts_with("HTTP/1.1 403 Forbidden"), "{reply}");
+            assert!(reply.contains("X-Elastos-Carrier-Refusal: carrier_www_unavailable"));
+            assert!(job_bindings(home)?.bindings[0].job_id.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_validation_stops_on_chunk_eof_or_stall() -> anyhow::Result<()> {
+        for cutoff in [Cutoff::Chunk, Cutoff::Eof, Cutoff::Stalled] {
+            let f = undecided_text_fixture((), 8080);
+            let home = f.dir.path();
+            let endpoint = ValidationEndpoint::OpenRouterModels;
+            let dest = validation_fixture("http://127.0.0.1:8080/models", "key", endpoint);
+            let (offer, effect) = endpoint.grant_binding();
+            approve_fixture(home, offer, effect, "GET", &dest, &f.proof, None);
+            let fetch = fetch_validation(home, endpoint, "key", &f.proof);
+            let result = with_www_cutoff(home, b"{}", cutoff, fetch).await;
+            assert!(
+                result.unwrap_err().is::<www::CarrierWwwUnavailable>(),
+                "{cutoff:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_handle_refuses_before_inbox_and_after_waiting() -> anyhow::Result<()> {
+        let f = undecided_text_fixture((), 8080);
+        let home = f.dir.path();
+        for initially_on in [false, true] {
+            www::set_policy(home, initially_on, None)?;
+            let lock = model_provider_egress_decision::transition_gate(home)
+                .lock_owned()
+                .await;
+            let (broker, mut peer) = UnixStream::pair()?;
+            let handle = handle_effect(
+                broker,
+                home,
+                &f.request,
+                &f.destination,
+                || true,
+                async |_| panic!("refused request reached upstream"),
+            );
+            tokio::pin!(handle);
+            if initially_on {
+                assert!(futures_util::poll!(&mut handle).is_pending());
+                www::set_policy(home, false, None)?;
+                drop(lock);
+            }
+            // With www already off, refusal must not wait for the Inbox lock.
+            tokio::time::timeout(Duration::from_secs(1), handle).await??;
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).await?;
+            assert!(reply.starts_with("HTTP/1.1 403 Forbidden"));
+            assert!(reply.contains("X-Elastos-Carrier-Refusal: carrier_www_unavailable"));
+            assert_eq!(
+                model_provider_egress_decision::offer_state(home, &f.request.offer_id)?,
+                "none"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_handle_drops_upstream_when_reader_stalls() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path();
+        let (broker, _stalled_reader) = UnixStream::pair()?;
+        let (mut upstream, mut server) = UnixStream::pair()?;
+        server.write_all(b"data: ok\n\n").await?;
+        let (blocked, waiting) = tokio::sync::oneshot::channel();
+        let send = handle_effect(
+            broker,
+            home,
+            &f.request,
+            &f.destination,
+            || true,
+            async move |stream| {
+                let mut line = [0; 10];
+                upstream.read_exact(&mut line).await?;
+                stream.write_all(&line).await?;
+                let padding = [0; 8192];
+                loop {
+                    match stream.try_write(&padding) {
+                        Ok(_) => (),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                blocked.send(()).unwrap();
+                stream.write_all(&padding).await
+            },
+        );
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("unexpected completion: {result:?}"),
+            ready = waiting => ready?,
+        }
+        current_grant(home, &f.request, &f.destination)?;
+        www::set_policy(home, false, None)?;
+        let limit = ENDED_REQUEST_GRACE + 2 * AUTHORITY_CHECK_INTERVAL;
+        let error = tokio::time::timeout(limit, send).await?.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(server.read(&mut [0]).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_waits_for_end_before_lookup() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path();
+        let end = begin_hosted_end(home, &f.request.offer_id).await;
+        let (mut broker, mut peer) = UnixStream::pair()?;
+        // A refusal must be able to write immediately if admission is skipped.
+        broker.writable().await?;
+        {
+            let send = forward(&mut broker, home, &f.request, &f.destination, || true);
+            let send = LOOKUP_SPY.scope(|| panic!("unexpected DNS"), send);
+            tokio::pin!(send);
+            assert!(tokio::time::timeout(Duration::from_millis(100), &mut send)
+                .await
+                .is_err());
+            model_provider_egress_decision::end_offer(home, &f.request.offer_id)?;
+            drop(end);
+            tokio::time::timeout(Duration::from_secs(1), send).await??;
+        }
+        drop(broker);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await?;
+        assert!(reply.starts_with("HTTP/1.1 403 Forbidden"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_end_can_drain_during_lookup() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path();
+        let (mut broker, _peer) = UnixStream::pair()?;
+        let send = forward(&mut broker, home, &f.request, &f.destination, || true);
+        let lookup = LOOKUP_SPY.scope(|| std::task::Poll::Pending, send);
+        tokio::pin!(lookup);
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        // End must take the write lock without another poll of the resolver.
+        let end = begin_hosted_end(home, &f.request.offer_id);
+        let _guard = tokio::time::timeout(Duration::from_millis(100), end).await?;
+        tokio::time::timeout(Duration::from_millis(100), lookup).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_rechecks_authority_after_lookup() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path();
+        let backend = "a".repeat(64);
+        let create = EffectRequest {
+            effect: "job_create".into(),
+            ..f.request.clone()
+        };
+        let status = EffectRequest {
+            effect: "job_status".into(),
+            job_id: Some("job-1".into()),
+            ..create.clone()
+        };
+        mark_job_create_attempt(home, &create, &backend)?;
+        record_job_create(home, &create, &backend, br#"{"job_id":"job-1"}"#)?;
+        for revoke in ["run", "job", "grant"] {
+            let live = std::cell::Cell::new(true);
+            let check = || {
+                anyhow::ensure!(live.get(), "run ended");
+                current_grant(home, &f.request, &f.destination)?;
+                if revoke == "job" {
+                    current_job_binding(home, &status, &backend)?;
+                }
+                Ok(())
+            };
+            check()?;
+            let resolve = async {
+                let client = crate::tls_provider::reqwest_client_builder()
+                    .build()
+                    .unwrap();
+                match revoke {
+                    "run" => live.set(false),
+                    "job" => write_hosted_job_bindings(
+                        home,
+                        br#"{"schema":"elastos.model.egress-job-bindings/v1","bindings":[]}"#,
+                    )
+                    .unwrap(),
+                    _ => update_fixture_grant(home, |file| file["grants"] = json!([])),
+                }
+                Ok(client)
+            };
+            let error = www::client(
+                home,
+                &f.destination.url,
+                check,
+                resolve,
+                std::future::pending(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                check().unwrap_err().to_string(),
+                "{revoke}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_notices_downstream_close() -> anyhow::Result<()> {
+        let (mut broker, peer) = UnixStream::pair()?;
+        use tokio::time::timeout;
+        let idle = Duration::from_millis(10);
+        assert!(timeout(idle, disconnected(&mut broker)).await.is_err());
+        peer.writable().await?;
+        assert_eq!(peer.try_write(b"x")?, 1);
+        broker.readable().await?;
+        assert!(
+            timeout(idle, disconnected(&mut broker)).await.is_err(),
+            "a byte is not EOF"
+        );
+        drop(peer);
+        timeout(Duration::from_millis(500), disconnected(&mut broker)).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_cancels_silent_upstream() -> anyhow::Result<()> {
+        let denied = streamed_reply_fixture().await;
+        check_refusals(&denied).await?;
+        let sink = denied.sink.into_std()?;
+        assert_eq!(sink.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        for action in ["close", "off", "rewrite", "validation"] {
+            let f = streamed_reply_fixture().await;
+            let home = f.dir.path();
+            www::set_policy(home, true, Some(vec!["127.0.0.1".into()]))?;
+            let (mut broker, mut peer) = UnixStream::pair()?;
+            let endpoint = ValidationEndpoint::OpenRouterModels;
+            let request = async {
+                if action == "validation" {
+                    let url = format!("http://{}/models", f.sink.local_addr()?);
+                    let dest = validation_fixture(&url, "key", endpoint);
+                    let (offer, effect) = endpoint.grant_binding();
+                    approve_fixture(home, offer, effect, "GET", &dest, &f.proof, None);
+                    let result = fetch_validation(home, endpoint, "key", &f.proof).await;
+                    assert!(result.unwrap_err().is::<www::CarrierWwwUnavailable>());
+                } else {
+                    let send = forward(&mut broker, home, &f.request, &f.destination, || true);
+                    assert!(send.await.is_err());
+                    drop(broker);
+                }
+                Ok::<_, io::Error>(())
+            };
+            let sink = async {
+                let mut tcp = f.sink.accept().await?.0;
+                read_upstream_request(&mut tcp).await;
+                if action != "validation" {
+                    let head =
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: ok\n\n";
+                    tcp.write_all(head).await?;
+                    let mut reply = Vec::new();
+                    while !reply.ends_with(b"data: ok\n\n") {
+                        reply.push(peer.read_u8().await?);
+                    }
+                }
+                if action == "close" {
+                    drop(peer);
+                } else {
+                    if action == "rewrite" {
+                        let path = home.join("carrier/www-policy.json");
+                        let mut policy: serde_json::Value =
+                            serde_json::from_slice(&fs::read(&path)?).unwrap();
+                        policy["enabled"] = json!(false);
+                        fs::write(path, policy.to_string())?;
+                    } else {
+                        www::set_policy(home, false, None).unwrap();
+                    }
+                    if action != "validation" {
+                        let mut rest = String::new();
+                        peer.read_to_string(&mut rest).await?;
+                        assert!(
+                            rest.contains(": elastos-hosted-access carrier_www_unavailable\n\n")
+                        );
+                    }
+                }
+                assert_eq!(tcp.read(&mut [0]).await?, 0);
+                Ok(())
+            };
+            let both = async { tokio::try_join!(request, sink) };
+            tokio::time::timeout(Duration::from_secs(3), both).await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_checks_before_lookup_and_inbox() -> anyhow::Result<()> {
+        check_refusals(&text_fixture((), 8080)).await
+    }
+
+    async fn check_refusals<T>(f: &StreamedReplyFixture<T>) -> anyhow::Result<()> {
+        let dir = f.dir.path();
+        let dest = &f.destination;
+        let spy = || panic!("unexpected DNS");
+        for case in ["off", "list", "empty", "run", "grant"] {
+            let hosts = match case {
+                "list" => Some(vec!["OTHER.test".into()]),
+                "empty" => Some(vec![]),
+                _ => None,
+            };
+            www::set_policy(dir, case != "off", hosts)?;
+            if case == "grant" {
+                update_fixture_grant(dir, |file| file["grants"] = json!([]));
+            }
+            let (mut broker, mut peer) = UnixStream::pair()?;
+            let send = forward(&mut broker, dir, &f.request, dest, || case != "run");
+            LOOKUP_SPY.scope(spy, send).await?;
+            drop(broker);
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).await?;
+            assert!(reply.contains("X-Elastos-Hosted-Access: refused"));
+            if !matches!(case, "run" | "grant") {
+                assert!(reply.contains("carrier_www_unavailable"));
+                let endpoint = ValidationEndpoint::OpenRouterModels;
+                let fetch = fetch_validation(dir, endpoint, "key", &f.proof);
+                let error = LOOKUP_SPY.scope(spy, fetch).await.unwrap_err();
+                assert_eq!(error.to_string(), "carrier_www_unavailable");
+                let state =
+                    model_provider_egress_decision::offer_state(dir, "validation:openrouter")?;
+                assert_eq!(state, "none");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_peer_requires_a_process_of_the_runtime_user() {
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(checked_peer_pid(2, uid).unwrap(), 2);
+        for (pid, user) in [(-1, uid), (0, uid), (1, uid), (2, uid ^ 1)] {
+            assert_eq!(
+                checked_peer_pid(pid, user).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[test]
+    fn caller_needs_both_the_peer_pid_and_the_original_process_birth() {
+        let identity = (42, 500);
+        assert!(model_client_matches(42, identity, Some(identity)));
+        assert!(!model_client_matches(43, identity, Some(identity)));
+        assert!(!model_client_matches(42, identity, Some((42, 501))));
+        assert!(!model_client_matches(42, identity, None));
+    }
+
+    #[tokio::test]
+    async fn broker_identifies_the_connecting_child_and_refuses_an_unbound_caller() {
+        const SOCKET: &str = "ELASTOS_TEST_HOSTED_PEER_SOCKET";
+        if let Some(path) = std::env::var_os(SOCKET) {
+            for _ in 0..2 {
+                let mut stream = UnixStream::connect(PathBuf::from(&path)).await.unwrap();
+                // Send nothing. Admission must finish before the first request byte.
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+            return;
+        }
+        let fixture = streamed_reply_fixture().await;
+        let home = fixture.dir.path();
+        let bridge = Arc::new(ProviderBridge::from_io(
+            tokio::io::empty(),
+            tokio::io::sink(),
+        ));
+        let sockets = tempfile::tempdir_in("/tmp").unwrap();
+        let listener = UnixListener::bind(sockets.path().join("start")).unwrap();
+        let err = start(listener, bridge.clone(), home.to_owned()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "model identity changed");
+
+        let path = sockets.path().join("peer");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("broker_identifies_the_connecting_child_and_refuses_an_unbound_caller")
+            .env(SOCKET, &path)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let child_pid = child.id().unwrap();
+        assert_ne!(child_pid, std::process::id());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for expected in [std::process::id(), child_pid] {
+                let (stream, _) = listener.accept().await.unwrap();
+                assert_eq!(peer_pid(&stream).unwrap(), child_pid);
+                let err = handle(stream, &bridge, (expected, 1), home)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(err.to_string(), "wrong model client");
+            }
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await
+        .unwrap();
+        let sink = fixture.sink.into_std().unwrap();
+        assert_eq!(sink.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
 
     async fn read_upstream_request(socket: &mut tokio::net::TcpStream) {
@@ -3441,20 +4363,38 @@ mod tests {
         assert!(current_grant(dir.path(), &other, &destination).is_err());
     }
 
+    enum BrokerCase {
+        TextV1,
+        TextV2,
+        #[cfg(target_os = "linux")]
+        OtherPid,
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn confined_broker_rejects_changed_prompt_for_active_run() {
-        confined_broker_text_fixture(false).await;
+        confined_broker_text_fixture(BrokerCase::TextV1).await;
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn confined_broker_text_v2_preserves_exact_conversation() {
-        confined_broker_text_fixture(true).await;
+        confined_broker_text_fixture(BrokerCase::TextV2).await;
     }
 
-    #[cfg(target_os = "macos")]
-    async fn confined_broker_text_fixture(v2: bool) {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_broker_refuses_a_different_pid_before_reading() {
+        confined_broker_text_fixture(BrokerCase::OtherPid).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_broker_admits_the_provider_and_stops_after_shutdown() {
+        confined_broker_text_fixture(BrokerCase::TextV1).await;
+    }
+
+    async fn confined_broker_text_fixture(case: BrokerCase) {
+        let v2 = matches!(case, BrokerCase::TextV2);
         let heavy = crate::test_support::enter_heavy_test().await;
         use elastos_model_contract::{
             model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
@@ -3542,16 +4482,6 @@ mod tests {
             .unwrap(),
         };
         let destination = resolve_effect(dir.path(), &altered).unwrap();
-        approve_fixture(
-            dir.path(),
-            offer_id,
-            "text",
-            "POST",
-            &destination,
-            &proof,
-            Some((&run_id, request_id)),
-        );
-
         let base = dir.path().canonicalize().unwrap();
         let source = base.join("hosted-effect-probe.c");
         fs::write(
@@ -3560,7 +4490,12 @@ mod tests {
         )
         .unwrap();
         let script = base.join("hosted-effect-probe");
-        assert!(std::process::Command::new("/usr/bin/clang")
+        let compiler = if cfg!(target_os = "macos") {
+            "/usr/bin/clang"
+        } else {
+            "cc"
+        };
+        assert!(std::process::Command::new(compiler)
             .args(["-O2", "-Wall", "-Wextra", "-o"])
             .arg(&script)
             .arg(&source)
@@ -3573,6 +4508,7 @@ mod tests {
                 "runtime_provider_authority": probe_authority()}),
             ..Default::default()
         };
+        #[cfg(target_os = "macos")]
         let (bridge, _, _, confined_config, hosted_listener) =
             crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
                 &crate::test_support::fixture_executable(&script),
@@ -3580,6 +4516,20 @@ mod tests {
             ))
             .await
             .unwrap();
+        #[cfg(target_os = "linux")]
+        let (bridge, hosted_listener, hosted_socket) = {
+            let (bridge, _, _, _) = crate::test_support::on_provider_runtime(
+                ProviderBridge::spawn_confined_model_linux(
+                    &crate::test_support::fixture_executable(&script),
+                    config,
+                ),
+            )
+            .await
+            .unwrap();
+            let path = base.join("hosted.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            (bridge, listener, path.to_str().unwrap().to_owned())
+        };
         let bridge = Arc::new(bridge);
         let settling = bridge.clone();
         let dir_hold = dir.clone();
@@ -3587,6 +4537,26 @@ mod tests {
         heavy.on_release(async move {
             settling.shutdown().await.expect("test provider cleanup");
         });
+        #[cfg(target_os = "linux")]
+        if matches!(case, BrokerCase::OtherPid) {
+            let identity = bridge.confined_model_identity().unwrap();
+            let _client = UnixStream::connect(&hosted_socket).await.unwrap();
+            let (stream, _) = hosted_listener.accept().await.unwrap();
+            assert_eq!(peer_pid(&stream).unwrap(), std::process::id());
+            assert_ne!(identity.0, std::process::id());
+            let result = handle(stream, &bridge, identity, dir.path());
+            let error = tokio::time::timeout(Duration::from_secs(2), result)
+                .await
+                .expect("the broker waited for request bytes")
+                .unwrap_err();
+            assert_eq!(bridge.confined_model_identity(), Some(identity));
+            bridge.shutdown().await.unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(error.to_string(), "wrong model client");
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let owners_before_start = Arc::strong_count(&bridge);
         start(hosted_listener, bridge.clone(), dir.path().to_path_buf()).unwrap();
         bridge
             .send_raw(&json!({"op":"runs_create","offer_id":offer_id,
@@ -3625,6 +4595,7 @@ mod tests {
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
             }
         });
+        #[cfg(target_os = "macos")]
         let hosted_socket = confined_config.extra["runtime_hosted_socket"]
             .as_str()
             .unwrap();
@@ -3655,6 +4626,31 @@ mod tests {
                 token: String::new(),
             }
         };
+        // Exercise the complete handle path with a valid provider and no decision.
+        www::set_policy(dir.path(), false, None).unwrap();
+        let denied = bridge.request(probe("authorized")).await.unwrap();
+        let ProviderResponse::Ok { data: Some(denied) } = denied else {
+            panic!("missing www refusal")
+        };
+        let raw = hex::decode(denied["http_reply"].as_str().unwrap()).unwrap();
+        assert!(String::from_utf8(raw)
+            .unwrap()
+            .contains("X-Elastos-Carrier-Refusal: carrier_www_unavailable"));
+        assert_eq!(
+            model_provider_egress_decision::offer_state(dir.path(), offer_id).unwrap(),
+            "none"
+        );
+        www::set_policy(dir.path(), true, None).unwrap();
+        approve_fixture(
+            dir.path(),
+            offer_id,
+            "text",
+            "POST",
+            &destination,
+            &proof,
+            Some((&run_id, request_id)),
+        );
+
         let changed = bridge.request(probe("altered")).await.unwrap();
         let ProviderResponse::Ok {
             data: Some(changed),
@@ -3707,7 +4703,24 @@ mod tests {
             serde_json::from_str(captured.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["messages"], messages);
         sink_task.abort();
+        #[cfg(target_os = "linux")]
+        assert!(Arc::strong_count(&bridge) > owners_before_start);
         bridge.shutdown().await.unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(bridge.confined_model_identity(), None);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while Arc::strong_count(&bridge) > owners_before_start {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("broker still holds the bridge after shutdown");
+            assert_eq!(
+                UnixStream::connect(hosted_socket).await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

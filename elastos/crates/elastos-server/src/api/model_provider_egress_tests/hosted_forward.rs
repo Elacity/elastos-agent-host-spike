@@ -8,10 +8,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::test_support::HeavyTestPermit;
 use elastos_runtime::provider::bridge::{
     BridgeError, ProviderConfig, ProviderRequest, ProviderResponse,
 };
-use elastos_runtime::provider::ProviderBridge;
+use elastos_runtime::provider::{CheckedExecutable, ProviderBridge, ProviderError};
 
 use super::{create_grant_after_decision, egress_scope, resolve_effect, EffectRequest};
 
@@ -96,17 +97,202 @@ fn compile_hosted_probe(base: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(binary)
 }
 
-/// Sends one hosted effect through the production confined model spawn.
-/// The returned text is the broker reply the child read.
-pub(crate) async fn forward_hosted_text_for_test(
-    dir: &Arc<tempfile::TempDir>,
-    runs_create: &serde_json::Value,
-    run_id: &str,
-    request_id: &str,
-) -> anyhow::Result<String> {
+// The 120 s row deadline covers launch and forwarding under load. The bridge
+// keeps its own 10 s init and 30 s request deadlines. Cleanup runs afterwards.
+pub(crate) const HOSTED_ROW_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(crate) struct HostedBroker {
+    operation: &'static str,
+    bridge: Option<Arc<ProviderBridge>>,
+    spawn_slot: Option<tokio::sync::MutexGuard<'static, ()>>,
+}
+
+impl HostedBroker {
+    fn finish_spawn(&mut self) {
+        drop(self.spawn_slot.take());
+    }
+}
+
+pub(crate) async fn with_hosted_broker_timeout<T>(
+    budget: Duration,
+    prepare: impl FnOnce() -> anyhow::Result<T>,
+    forward: impl AsyncFnOnce(&HeavyTestPermit, T, &mut HostedBroker) -> anyhow::Result<String>,
+) -> Result<String, ProviderError> {
+    static SPAWN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    with_spawn_slot(&SPAWN, budget, prepare, forward).await
+}
+
+async fn with_spawn_slot<T>(
+    slot: &'static tokio::sync::Mutex<()>,
+    budget: Duration,
+    prepare: impl FnOnce() -> anyhow::Result<T>,
+    forward: impl AsyncFnOnce(&HeavyTestPermit, T, &mut HostedBroker) -> anyhow::Result<String>,
+) -> Result<String, ProviderError> {
+    let thread = std::thread::current();
+    let row = thread.name().unwrap_or("hosted agent");
+    // Only log fixed operation names. Provider errors can include request data.
+    let failed = |operation: &str| {
+        eprintln!("{row}: {operation} failed");
+        ProviderError::Provider(format!("hosted {operation} failed"))
+    };
+    let waiting = std::time::Instant::now();
     let heavy = crate::test_support::enter_heavy_test().await;
-    let data_dir = dir.path();
-    let base = data_dir.canonicalize()?;
+    eprintln!("{row}: acquired heavy permit after {:?}", waiting.elapsed());
+    let probe = prepare().map_err(|_| failed("probe compilation"))?;
+    // Take the heavy permit first, then the hosted spawn slot. Neither wait
+    // spends the row budget. Only launches compete for this slot.
+    let mut broker = HostedBroker {
+        operation: "confined model spawn",
+        bridge: None,
+        spawn_slot: Some(slot.lock().await),
+    };
+    let result = tokio::time::timeout(budget, forward(&heavy, probe, &mut broker)).await;
+    // Drop the spawn slot before cleanup. A fixture that already released it
+    // is a no-op. Inner deadlines stay 10 s init and 30 s request. The outer
+    // row budget is 120 s. Lock order is the heavy permit, then the spawn slot.
+    broker.finish_spawn();
+    if let Some(bridge) = broker.bridge {
+        if bridge.shutdown().await.is_err() {
+            eprintln!("{row}: provider cleanup failed");
+        }
+    }
+    result
+        .map_err(|_| {
+            eprintln!("{row}: timed out during {}", broker.operation);
+            ProviderError::Provider("hosted broker timed out".to_string())
+        })?
+        .map_err(|_| failed(broker.operation))
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_row_allows_a_slow_spawn_but_bounds_a_stall() {
+    let reply = with_hosted_broker_timeout(
+        HOSTED_ROW_TIMEOUT,
+        || Ok(()),
+        async |_, (), _| {
+            tokio::time::sleep(Duration::from_secs(21)).await;
+            Ok("ready".to_owned())
+        },
+    )
+    .await;
+    assert!(matches!(&reply, Ok(value) if value == "ready"), "{reply:?}");
+
+    let stalled = with_hosted_broker_timeout(
+        HOSTED_ROW_TIMEOUT,
+        || Ok(()),
+        async |_, (), _| {
+            tokio::time::sleep(Duration::from_secs(121)).await;
+            Ok("late".to_owned())
+        },
+    )
+    .await;
+    assert!(matches!(
+        stalled,
+        Err(ProviderError::Provider(message)) if message == "hosted broker timed out"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_row_spawns_do_not_overlap() {
+    // Both calls reuse this thread's permit, even if other rows fill the gate.
+    let _permit = crate::test_support::enter_heavy_test().await;
+    let spawning = std::sync::atomic::AtomicBool::new(false);
+    let run = || {
+        with_hosted_broker_timeout(
+            HOSTED_ROW_TIMEOUT,
+            || Ok(()),
+            async |_, (), _| {
+                use std::sync::atomic::Ordering;
+                assert!(!spawning.swap(true, Ordering::SeqCst), "overlapping spawns");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                spawning.store(false, Ordering::SeqCst);
+                Ok("ready".to_owned())
+            },
+        )
+    };
+    let (first, second) = tokio::join!(run(), run());
+    assert_eq!(first.unwrap(), "ready");
+    assert_eq!(second.unwrap(), "ready");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_row_wait_excludes_spawn_queue_and_forwarding_can_overlap() {
+    // An unrelated executor could hold the shared slot while this paused
+    // clock jumps to the first call's deadline. Keep both waiters local.
+    static SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _permit = crate::test_support::enter_heavy_test().await;
+    let forwarding = tokio::sync::Barrier::new(2);
+    let first = with_spawn_slot(
+        &SLOT,
+        HOSTED_ROW_TIMEOUT,
+        || Ok(()),
+        async |_, (), broker| {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            broker.finish_spawn();
+            forwarding.wait().await;
+            Ok("first".to_owned())
+        },
+    );
+    let second = with_spawn_slot(
+        &SLOT,
+        Duration::from_secs(1),
+        || Ok(()),
+        async |_, (), broker| {
+            broker.finish_spawn();
+            forwarding.wait().await;
+            Ok("second".to_owned())
+        },
+    );
+    let (first, second) = tokio::join!(biased; first, second);
+    assert_eq!(first.unwrap(), "first");
+    assert_eq!(second.unwrap(), "second");
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_broker_timeout_starts_after_the_heavy_permit() {
+    // Each thread gets its own slot. A second entry on one thread reuses it.
+    fn hold_permit() -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (ready, acquired) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _permit = crate::test_support::enter_heavy_test_blocking();
+            ready.send(()).unwrap();
+            let _ = held.recv();
+        });
+        acquired.recv().unwrap();
+        (release, holder)
+    }
+
+    let (first, first_thread) = hold_permit();
+    let (second, second_thread) = hold_permit();
+    let budget = Duration::from_millis(250);
+    let started = tokio::time::Instant::now();
+    let broker = with_hosted_broker_timeout(
+        budget,
+        || Ok(()),
+        async |_, (), _| {
+            assert!(
+                started.elapsed() > budget,
+                "broker ran before a permit was released"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            Ok("HTTP/1.1 200 OK".to_owned())
+        },
+    );
+    let (reply, ()) = tokio::join!(biased; broker, async move {
+        tokio::time::sleep(budget * 2).await;
+        drop(first);
+    });
+    drop(second);
+    first_thread.join().unwrap();
+    second_thread.join().unwrap();
+    assert_eq!(reply.unwrap(), "HTTP/1.1 200 OK");
+}
+
+pub(crate) fn prepare_hosted_probe(
+    dir: &Path,
+) -> anyhow::Result<(CheckedExecutable, ProviderConfig)> {
+    let base = dir.canonicalize()?;
     let binary = compile_hosted_probe(&base)?;
     let journal = base.join("providers/model-provider/journal");
     let config = ProviderConfig {
@@ -119,6 +305,21 @@ pub(crate) async fn forward_hosted_text_for_test(
         ..Default::default()
     };
     let checked = crate::test_support::fixture_executable(&binary);
+    Ok((checked, config))
+}
+
+/// Sends one hosted effect through the production confined model spawn.
+/// The returned text is the broker reply the child read.
+pub(crate) async fn forward_hosted_text_for_test(
+    heavy: &HeavyTestPermit,
+    (checked, config): (CheckedExecutable, ProviderConfig),
+    broker: &mut HostedBroker,
+    dir: &Arc<tempfile::TempDir>,
+    runs_create: &serde_json::Value,
+    run_id: &str,
+    request_id: &str,
+) -> anyhow::Result<String> {
+    let data_dir = dir.path();
     let mut attempts = 0u32;
     let spawned = loop {
         match crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
@@ -136,56 +337,49 @@ pub(crate) async fn forward_hosted_text_for_test(
             other => break other,
         }
     };
+    broker.finish_spawn();
     let (bridge, _, _, confined_config, listener) =
         spawned.map_err(|err| anyhow::anyhow!("confined model spawn failed: {err}"))?;
     let bridge = Arc::new(bridge);
+    broker.bridge = Some(bridge.clone());
     let settling = bridge.clone();
-    let dir_hold = dir.clone();
-    heavy.keep_until_released(dir_hold);
+    // Admission covers cleanup even when the timed future is cancelled.
+    heavy.keep_until_released(dir.clone());
+    let cleanup_row = std::thread::current()
+        .name()
+        .unwrap_or("hosted agent")
+        .to_owned();
     heavy.on_release(async move {
-        settling.shutdown().await.expect("test provider cleanup");
+        assert!(
+            settling.shutdown().await.is_ok(),
+            "{cleanup_row}: provider cleanup failed"
+        );
     });
-    if let Err(err) = super::start(listener, bridge.clone(), data_dir.to_path_buf()) {
-        let _ = bridge.shutdown().await;
-        anyhow::bail!("hosted broker did not start: {err}");
-    }
-    let sent = bridge.send_raw(runs_create).await;
+    broker.operation = "broker start";
+    super::start(listener, bridge.clone(), data_dir.to_path_buf())?;
+    broker.operation = "probe runs_create";
+    bridge.send_raw(runs_create).await?;
+    broker.operation = "effect preparation";
     let offer_id = runs_create["offer_id"].as_str().unwrap_or("");
-    let effect =
-        hosted_text_effect(data_dir, offer_id, run_id, request_id).and_then(|mut effect| {
-            let mut body: serde_json::Value = serde_json::from_slice(&effect.body)?;
-            body["stream"] = serde_json::json!(true);
-            effect.body = serde_json::to_vec(&body)?;
-            Ok(effect)
-        });
+    let effect = hosted_text_effect(data_dir, offer_id, run_id, request_id)?;
+    let mut body: serde_json::Value = serde_json::from_slice(&effect.body)?;
+    body["stream"] = serde_json::json!(true);
+    broker.operation = "hosted socket lookup";
     let hosted_socket = confined_config.extra["runtime_hosted_socket"]
         .as_str()
-        .map(str::to_owned);
-    let asked = match (sent, effect, hosted_socket) {
-        (Ok(_), Ok(effect), Some(hosted_socket)) => {
-            let path = format!(
-                "{hosted_socket}|{offer_id}|{run_id}|{request_id}|{}",
-                hex::encode(&effect.body)
-            );
-            bridge
-                .request(ProviderRequest::Exists {
-                    path,
-                    token: String::new(),
-                })
-                .await
-        }
-        (Err(err), _, _) => Err(err),
-        (_, Err(err), _) => {
-            let _ = bridge.shutdown().await;
-            return Err(err);
-        }
-        (_, _, None) => {
-            let _ = bridge.shutdown().await;
-            anyhow::bail!("hosted socket was not recorded");
-        }
-    };
-    let _ = bridge.shutdown().await;
-    let response = asked.map_err(|err| anyhow::anyhow!("hosted probe request failed: {err}"))?;
+        .ok_or_else(|| anyhow::anyhow!("hosted socket was not recorded"))?;
+    let path = format!(
+        "{hosted_socket}|{offer_id}|{run_id}|{request_id}|{}",
+        hex::encode(serde_json::to_vec(&body)?)
+    );
+    broker.operation = "probe request";
+    let response = bridge
+        .request(ProviderRequest::Exists {
+            path,
+            token: String::new(),
+        })
+        .await?;
+    broker.operation = "probe reply decoding";
     let ProviderResponse::Ok { data: Some(data) } = response else {
         anyhow::bail!("hosted probe returned no reply");
     };

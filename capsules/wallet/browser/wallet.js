@@ -318,7 +318,7 @@ function boot() {
 
 function walletSelectionBlocked() {
   return Boolean((modalNode && !modalNode.hidden)
-    || document.querySelector("#wallet-settings-drawer:not([hidden]), #wallet-activity-drawer:not([hidden]), .wallet-request button:disabled")
+    || document.querySelector("#wallet-settings-drawer:not([hidden]), #wallet-activity-drawer:not([hidden]), .wallet-request button:disabled:not([data-wallet-review])")
     || heroNode?.classList.contains("is-flipped") || accountsSectionNode?.classList.contains("is-flipped"));
 }
 
@@ -862,6 +862,7 @@ function renderHeroAccount(accounts) {
     accountCardNode.hidden = true;
     heroSceneNode?.classList.remove("has-account-card");
     if (accountCardCopyNode) {
+      delete accountCardCopyNode.dataset.walletCopyLabel;
       accountCardCopyNode.replaceChildren();
     }
     return;
@@ -891,9 +892,19 @@ function renderHeroAccount(accounts) {
     accountCardNetworkNode.textContent = networkText;
   }
   if (accountCardCopyNode) {
-    accountCardCopyNode.replaceChildren(
-      copyIconButton(account.address, `Copy ${displayName} address`),
-    );
+    // Balance and post-send refreshes call renderAll while copyText is still
+    // waiting on Home Clipboard. Keep this button when the address and display
+    // name are unchanged so the Copied pulse stays on the connected node.
+    const copyLabel = `Copy ${displayName} address`;
+    const existing = accountCardCopyNode.querySelector(".wallet-copy-icon");
+    const sameAddress = existing?.dataset.walletCopyAddress === account.address;
+    const sameLabel = accountCardCopyNode.dataset.walletCopyLabel === displayName;
+    if (!(existing && sameAddress && sameLabel)) {
+      accountCardCopyNode.dataset.walletCopyLabel = displayName;
+      accountCardCopyNode.replaceChildren(
+        copyIconButton(account.address, copyLabel),
+      );
+    }
   }
 }
 
