@@ -129,7 +129,13 @@ impl Provider for ContractPlane {
 }
 
 #[cfg(unix)]
-struct CurrentCarrier {
+type CurrentCarrier = ContractCarrier<false>;
+#[cfg(unix)]
+type WebGatewayCarrier = ContractCarrier<true>;
+
+#[cfg(unix)]
+struct ContractCarrier<const WEB: bool> {
+    gateway_port: Option<u16>,
     sender_node: CarrierNode,
     receiver_node: CarrierNode,
     sender_registry: Arc<ProviderRegistry>,
@@ -144,7 +150,7 @@ struct CurrentCarrier {
 }
 
 #[cfg(unix)]
-impl CurrentCarrier {
+impl<const WEB: bool> ContractCarrier<WEB> {
     async fn gossip(registry: &ProviderRegistry, request: Value) -> Result<Value, ProviderError> {
         let op = request["op"].as_str().unwrap_or_default().to_string();
         registry
@@ -162,6 +168,10 @@ impl CurrentCarrier {
     }
 
     async fn new() -> Self {
+        Self::configured(None).await
+    }
+
+    async fn configured(gateway: Option<(u16, String)>) -> Self {
         let sender_dir = tempfile::tempdir().unwrap();
         let receiver_dir = tempfile::tempdir().unwrap();
         let sender_registry = Arc::new(ProviderRegistry::new());
@@ -172,7 +182,13 @@ impl CurrentCarrier {
         let (sender_key, sender_did) = elastos_identity::derive_did(&seed);
         seed[31] ^= 0xff;
         let (receiver_key, receiver_did) = elastos_identity::derive_did(&seed);
-        let sender_node = start_isolated_carrier_node_with_registry(
+        if let Some((port, _)) = &gateway {
+            std::fs::write(sender_dir.path().join("config.toml"), format!(
+                "[[carrier.web_gateway.allowlist]]\norigin='https://localhost:{port}'\ngateway_did='{}'\npeer_dids=['{receiver_did}']",
+                unknown_did()
+            )).unwrap();
+        }
+        let mut sender_node = start_isolated_carrier_node_with_registry(
             &sender_key,
             &sender_did,
             sender_dir.path().to_path_buf(),
@@ -205,7 +221,13 @@ impl CurrentCarrier {
             .addrs
             .iter()
             .any(|item| matches!(item, iroh::TransportAddr::Ip(_))));
-        sender_node.memory_lookup.add_endpoint_info(address.clone());
+        let gateway_port = gateway.as_ref().map(|(port, _)| *port);
+        if WEB {
+            let client = Arc::get_mut(sender_node.web_gateway.as_mut().unwrap()).unwrap();
+            client.ca = Some(gateway.unwrap().1);
+        } else {
+            sender_node.memory_lookup.add_endpoint_info(address.clone());
+        }
         let receiver_address = address
             .addrs
             .iter()
@@ -216,8 +238,8 @@ impl CurrentCarrier {
             .unwrap();
         sender_registry
             .set_carrier_invoker(Arc::new(
-                CarrierProviderInvoker::with_carrier_endpoint_and_registry(
-                    sender_node.endpoint.clone(),
+                CarrierProviderInvoker::with_carrier_node_and_registry(
+                    &sender_node,
                     Arc::downgrade(&sender_registry),
                 ),
             ))
@@ -251,6 +273,7 @@ impl CurrentCarrier {
             .await
             .unwrap();
         Self {
+            gateway_port,
             sender_node,
             receiver_node,
             sender_registry,
@@ -340,7 +363,7 @@ impl CurrentCarrier {
 
 #[async_trait]
 #[cfg(unix)]
-impl CarrierUnderTest for CurrentCarrier {
+impl<const WEB: bool> CarrierUnderTest for ContractCarrier<WEB> {
     async fn request_reply(
         &self,
         peer_did: &str,
@@ -486,6 +509,12 @@ impl CarrierUnderTest for CurrentCarrier {
     }
     fn assert_private_answer(&self, answer: &Value) {
         let serialized = answer.to_string();
+        if let Some(port) = self.gateway_port {
+            let port = port.to_string();
+            for needle in ["https:", "localhost", &port, "Location", "302 Found"] {
+                assert!(!serialized.contains(needle), "{serialized}");
+            }
+        }
         let needles = [
             self.receiver_address.clone(),
             self.receiver_port.clone(),
@@ -1246,4 +1275,91 @@ fn carrier_contract_receiver_is_backend_neutral() {
     }
     assert!(receiver.contains("CARRIER_PEER_REQUEST_MAX_BYTES"));
     assert!(receiver.contains("CARRIER_PEER_LINE_WAIT"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn web_gateway_ambiguous_peer_is_refused_before_bind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (key, did) = elastos_identity::derive_did(&[17; 32]);
+    let peer = unknown_did();
+    let config = ["first", "second"].map(|name| format!(
+        "[[carrier.web_gateway.allowlist]]\norigin='https://{name}.example'\ngateway_did='{}'\npeer_dids=['{peer}']\n", unknown_did()
+    )).concat();
+    std::fs::write(dir.path().join("config.toml"), config).unwrap();
+    use crate::carrier::start_carrier_node_with_registry_bound as start;
+    let addr = Some("127.0.0.1:0".parse().unwrap());
+    let result = start(&key, &did, dir.path().into(), None, addr, &[]).await;
+    if let Ok(node) = result {
+        node.shutdown().await;
+        panic!("ambiguous gateway route was installed");
+    }
+    let error = result.err().unwrap();
+    assert_eq!(error.to_string(), "A peer has more than one gateway.");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn web_gateway_peer_did_without_direct_route() -> anyhow::Result<()> {
+    use axum::{body::Bytes, http::StatusCode, response::IntoResponse, routing, Router};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use ContractRow::*;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let dir = tempfile::tempdir()?;
+    let provider = crate::tls_provider::process_provider();
+    let tls = elastos_tls::load_or_create_tls_config(dir.path(), provider).await?;
+    let ca = std::fs::read_to_string(dir.path().join("ca.pem"))?;
+    let carrier = WebGatewayCarrier::configured(Some((port, ca))).await;
+    let receiver = carrier.receiver_node.web_receiver.clone();
+    let sender = carrier.sender_did().to_owned();
+    let redirect = Arc::new(AtomicBool::new(false));
+    let mode = redirect.clone();
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let next = saved.clone();
+    let handler = move |bytes: Bytes| async move {
+        let mut forged: Value = serde_json::from_slice(&bytes).unwrap();
+        forged["signature"] = json!("00".repeat(64));
+        let invalid = serde_json::to_vec(&forged).unwrap();
+        assert!(receiver.receive(&sender, &invalid).await.is_err());
+        let reply = receiver.receive(&sender, &bytes).await.unwrap();
+        let replay = receiver.receive(&sender, &bytes).await.unwrap_err();
+        assert_eq!(replay.to_string(), "Repeated message");
+        if mode.load(Ordering::SeqCst) {
+            *saved.lock().unwrap() = reply;
+            let other = format!("https://127.0.0.1:{port}/next");
+            (StatusCode::FOUND, [("location", other)]).into_response()
+        } else {
+            reply.into_response()
+        }
+    };
+    let app = Router::new().route("/", routing::post(handler)).route(
+        "/next",
+        routing::get(move || async move { next.lock().unwrap().clone() }),
+    );
+    let server = axum_server::from_tcp_rustls(listener, tls)?.serve(app.into_make_service());
+    let exercise = async {
+        let result = carrier.request_reply(carrier.peer_did(), b"privacy").await;
+        assert!(result.is_ok(), "expected a signed reply: {result:?}");
+        let reply = result.unwrap();
+        assert_eq!(reply.bytes, b"privacy");
+        assert_no_topology(&reply.answer, &carrier);
+        for row in [R1, R2, R3, R4, R5, R6, M3, N3] {
+            run_contract(&carrier, Some(row)).await;
+        }
+        redirect.store(true, Ordering::SeqCst);
+        let refused = carrier.request_reply(carrier.peer_did(), b"redirect").await;
+        let err = refused.unwrap_err();
+        assert_no_topology(&json!(err.to_string()), &carrier);
+        let code = crate::carrier::SERVICE_PROVIDER_UNREACHABLE;
+        assert!(matches!(err, ProviderError::Unavailable(s) if s == code));
+    };
+    tokio::select! {
+        () = exercise => (),
+        _ = server => panic!("listener stopped"),
+    }
+    carrier.stop().await;
+    Ok(())
 }

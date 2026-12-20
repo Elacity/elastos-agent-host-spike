@@ -84,6 +84,9 @@ mod peer_receive;
 mod peer_route;
 #[path = "carrier_relay.rs"]
 mod relay;
+#[path = "carrier_web_gateway.rs"]
+pub mod web_gateway;
+use web_gateway::WebGatewayClient;
 #[path = "carrier_web_gateway_policy.rs"]
 pub mod web_gateway_policy;
 use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
@@ -786,6 +789,8 @@ fn now_secs() -> u64 {
 /// A running Carrier node with file serving and gossip.
 /// Topics join through configured bootstrap peers or explicit connect tickets.
 pub struct CarrierNode {
+    pub(crate) web_gateway: Option<Arc<WebGatewayClient>>,
+    pub web_receiver: web_gateway::Receiver,
     pub endpoint: Endpoint,
     _router: Router,
     pub gossip_state: Arc<Mutex<GossipState>>,
@@ -2275,8 +2280,6 @@ pub async fn start_carrier_node_with_registry_bound(
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
 ) -> Result<CarrierNode> {
-    // Startup checks local policy only. DNS belongs to the outbound dial.
-    web_gateway_policy::load_from_data_dir(&data_dir)?;
     let selected = relay::ClientSettings::configured()?;
     let network = if selected.relay.is_some() {
         CarrierNodeNetwork::Public
@@ -2353,6 +2356,7 @@ async fn start_carrier_node_with_network(
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
 ) -> Result<CarrierNode> {
+    let web_gateway = WebGatewayClient::load(&data_dir, signing_key)?;
     let CarrierNetworkPolicy {
         network,
         relay: approved,
@@ -2482,6 +2486,7 @@ async fn start_carrier_node_with_network(
         peers: gossip_state.lock().await.peers.clone(),
         request_serial: Arc::new(Mutex::new(())),
     });
+    let web_receiver = web_gateway::Receiver(file_handler.clone(), Default::default());
     let router = Router::builder(endpoint.clone())
         .accept(CARRIER_ALPN, file_handler)
         .accept(OPERATOR_ALPN, operator_handler)
@@ -2545,6 +2550,8 @@ async fn start_carrier_node_with_network(
     }
 
     Ok(CarrierNode {
+        web_gateway,
+        web_receiver,
         endpoint,
         _router: router,
         gossip_state,
@@ -9839,6 +9846,7 @@ async fn recv_loop(
 /// provider effect.
 #[derive(Default)]
 pub struct CarrierProviderInvoker {
+    web_gateway: Option<Arc<WebGatewayClient>>,
     peer_endpoint: Option<Endpoint>,
     relay_pin: Option<iroh::RelayUrl>,
     provider_registry: Weak<ProviderRegistry>,
@@ -9882,6 +9890,7 @@ impl CarrierProviderInvoker {
         Self {
             peer_endpoint: Some(node.endpoint.clone()),
             relay_pin: node.relay_pin.clone(),
+            web_gateway: node.web_gateway.clone(),
             provider_registry,
             // The node's policy already installed this lookup behind its
             // relay pin; the invoker only records tickets into it.
@@ -10129,6 +10138,19 @@ impl ProviderCarrierInvoker for CarrierProviderInvoker {
                 ..
             } => {
                 let dial_did = self.dial_did_for_peer_route(peer_did)?;
+                if let Some(web) = &self.web_gateway {
+                    if let Some(entry) = web.routes.get(&dial_did) {
+                        return web
+                            .post(entry, dial_did, *reply_wait_ms, invocation, request)
+                            .await
+                            .map_err(|e| match e.downcast_ref::<CarrierProviderDecision>() {
+                                Some(d) => ProviderError::Provider(d.code.into()),
+                                None => {
+                                    ProviderError::Unavailable(SERVICE_PROVIDER_UNREACHABLE.into())
+                                }
+                            });
+                    }
+                }
                 peer_route::Route(self)
                     .invoke_peer_did(&dial_did, reply_wait_ms, timeout_secs, invocation, request)
                     .await
