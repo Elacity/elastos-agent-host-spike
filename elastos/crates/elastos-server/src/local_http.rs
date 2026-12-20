@@ -227,12 +227,29 @@ mod tests {
     }
 
     /// Failing-first: `loopback_http_client_does_not_follow_redirects`.
+    /// The target listener accepts while the request is in flight, and the
+    /// whole send is bounded at 2 seconds, so deleting `Policy::none` fails
+    /// this assertion instead of hanging.
     #[tokio::test]
     async fn loopback_http_client_does_not_follow_redirects() {
         let target = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind redirect target");
         let target_addr = target.local_addr().expect("target addr");
+        let target_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        let target_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = target.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+            }
+        });
 
         let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -240,30 +257,36 @@ mod tests {
         let origin_addr = origin.local_addr().expect("origin addr");
         let location = format!("http://{target_addr}/hit");
         let origin_task = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = origin.accept().await {
+            loop {
+                let Ok((mut stream, _)) = origin.accept().await else {
+                    break;
+                };
                 let mut buf = vec![0u8; 1024];
                 let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
                 let response = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
             }
         });
 
         let client = LoopbackHttpClient::new(&format!("http://{origin_addr}")).expect("client");
-        let response = client
-            .get("/redirect")
-            .expect("relative get")
-            .send()
-            .await
-            .expect("send");
+        // One timeout bounds the whole request. A followed redirect must
+        // not wait on the target after this 2 second deadline.
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.get("/redirect").expect("relative get").send(),
+        )
+        .await
+        .expect("redirect request hung")
+        .expect("send");
         assert_eq!(response.status().as_u16(), 302);
-        let followed =
-            tokio::time::timeout(std::time::Duration::from_millis(200), target.accept()).await;
-        assert!(
-            followed.is_err(),
-            "redirect target must receive zero hits within the wait"
+        assert_eq!(
+            target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect target must receive zero hits"
         );
         origin_task.abort();
+        target_task.abort();
     }
 }
