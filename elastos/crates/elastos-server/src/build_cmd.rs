@@ -126,6 +126,10 @@ fn build_component(dir: &Path, modules: &Modules) -> anyhow::Result<Vec<u8>> {
         .join(format!("{cdylib}.wasm"));
     let core = std::fs::read(&core_path)
         .map_err(|_| anyhow::anyhow!("missing built core module {}", core_path.display()))?;
+    // Encoding nests the core, hiding its record from the outer section scan.
+    if elastos_module_record::module_record_sections(&core)? != 0 {
+        return Err(elastos_module_record::ModuleRecordError::DuplicateRecordSection.into());
+    }
     let component = encode::componentize_core(&core, Some(ELASTOS_BUS_V2_CONTRACT))?;
     scan_forbidden_host_paths(&component, &remaps.forbidden_paths)?;
     Ok(component)
@@ -2526,6 +2530,213 @@ fail("unexpected cargo command " + command)
             let err =
                 super::bundle_file(&dir, Path::new("modules/helper.wasm"), false).unwrap_err();
             assert_eq!(err.downcast_ref(), Some(&nix::errno::Errno::ELOOP));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn component_script_checks_inputs_and_signs_sorted_module_pins() {
+        use elastos_module_record::{encode_ed25519_did_key, verify_signed_wasm, ModuleDependency};
+        use std::fs;
+        let (root, project) = {
+            let _guard = build_lock();
+            generated()
+        };
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../scripts/build-component-capsule.sh");
+        let result = Command::new("python3")
+            .current_dir(root.path())
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_TARGET_DIR", root.path().join("target"))
+            .env("CARGO_BUILD_BUILD_DIR", root.path().join("build"))
+            .env("REAL_CARGO", env!("CARGO"))
+            .args(["-I", "-c"])
+            .arg(
+                r##"import json, os, signal, subprocess, sys
+from pathlib import Path
+
+# Use the real Cargo and componentizer. Replace the key only after the guest builds.
+wrapper = Path("cargo-wrapper")
+wrapper.write_text("""#!/bin/bash
+set -eu
+[[ -z ${ELASTOS_SIGN_KEY_FILE+x} ]]
+if [[ $1 == run && -n ${SWAP:-} ]]; then
+    mv seed original
+    case $SWAP in
+        link) ln -s original seed ;;
+        fifo) mkfifo seed ;;
+    esac
+fi
+exec "$REAL_CARGO" "$@"
+""")
+wrapper.chmod(0o700)
+os.environ["CARGO_BIN"] = "./cargo-wrapper"
+alias = Path("alias")
+alias.symlink_to("hello")
+out = alias / "hello.component.wasm"
+seed = Path("seed")
+secret = "-key path: 🔑"
+inline = ("ELASTOS_SIGN_KEY", "ELASTOS_PRIVATE_KEY", "ELASTOS_SIGNING_KEY",
+          "ELASTOS_KEY", "SIGN_KEY", "PRIVATE_KEY", "SIGNING_KEY")
+for name in inline:
+    os.environ.pop(name, None)
+
+def build(error=None, key="seed", **extra):
+    env = dict(os.environ, ELASTOS_SIGN_KEY_FILE=key, **extra)
+    p = subprocess.Popen(["/bin/bash", "-x", sys.argv[1], "alias"], env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        stdout, stderr = p.communicate(timeout=180)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise
+    log = (stdout + stderr).decode()
+    assert secret not in log and "inline-value" not in log
+    if error:
+        assert p.returncode == 1 and error in log.splitlines(), (error, log)
+        assert not out.exists()
+    else:
+        assert p.returncode == 0 and out.is_file(), log
+        print(stdout.decode().strip())
+
+for name in inline:
+    build("pass the signing key in a file with ELASTOS_SIGN_KEY_FILE", **{name: "inline-value"})
+regular = "choose a regular signing key file"
+build(regular)
+seed.write_bytes(bytes(33))
+build("Error: signing key file must be 32 bytes")
+seed.write_bytes(bytes([7]) * 32)
+Path(secret).symlink_to(seed)
+build(regular, secret)
+Path(secret).unlink()
+manifest = alias / "capsule.json"
+original = manifest.read_bytes()
+manifest.write_text(json.dumps(dict(json.loads(original), name="..")))
+build("invalid capsule module name")
+manifest.write_bytes(original)
+modules = alias / "modules"
+modules.symlink_to("src")
+build("modules must be a directory without links")
+modules.unlink()
+modules.mkdir()
+leaf = modules / "first.wasm"
+leaf.symlink_to("../capsule.json")
+build("modules/first.wasm must be a regular file")
+leaf.unlink()
+for name in ("a..b", ".bad", "a?", "a#", "[::1]", ""):
+    bad = modules / (name + ".wasm")
+    bad.touch()
+    build("invalid module file name: " + bad.name)
+    bad.unlink()
+for i in range(33):
+    (modules / f"dep{i}.wasm").touch()
+build("too many module dependencies")
+for dep in modules.iterdir():
+    dep.unlink()
+with leaf.open("wb") as f:
+    f.truncate(64 * 1024 * 1024 + 1)
+build("bundle exceeds byte budget")
+for path in (alias.absolute(), alias.resolve()):
+    leaf.write_bytes(os.fsencode(path))
+    build("module first contains an unremapped host path")
+leaf.unlink()
+(modules / "zHelpers.wasm").write_bytes(b"second")
+(modules / "A.wasm").write_bytes(b"first")
+for kind in ("link", "fifo"):
+    build("Error: " + regular, SWAP=kind)
+    Path("original").replace(seed)
+seed.rename(secret)
+build(key=secret)
+"##,
+            )
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        println!("{}", String::from_utf8_lossy(&result.stdout));
+        let bytes = fs::read(project.join("hello.component.wasm")).unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let did = encode_ed25519_did_key(key.as_bytes()).unwrap();
+        let deps = [
+            ModuleDependency {
+                name: "A",
+                bytes: b"first",
+            },
+            ModuleDependency {
+                name: "zHelpers",
+                bytes: b"second",
+            },
+        ];
+        let verified = verify_signed_wasm(&bytes, &deps, &[&did]).unwrap();
+        assert_eq!(verified.name, "hello");
+        println!("Verified {} with pins A and zHelpers", verified.name);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capsule_build_refuses_a_record_before_nesting_the_core() {
+        let signed =
+            super::sign::sign_validated_wasm(&[7; 32], "hello", &bus_v2_core(), &[]).unwrap();
+        with_fake_cargo(&signed.wasm, |dir| {
+            let key = dir.with_file_name("seed");
+            std::fs::write(&key, [7; 32]).unwrap();
+            let out = dir.with_file_name("bundle");
+            let build = super::run_with_options(super::BuildOptions {
+                dir: dir.to_owned(),
+                out: Some(out.clone()),
+                json: true,
+                sign_key_file: Some(key),
+            });
+            for result in [build, run(dir.to_owned())] {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.downcast_ref(),
+                    Some(&elastos_module_record::ModuleRecordError::DuplicateRecordSection)
+                );
+                assert_eq!(
+                    error.to_string(),
+                    "duplicate elastos.module.v1 custom section"
+                );
+            }
+            assert!(!out.exists());
+            assert!(!dir.join("hello.component.wasm").exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capsule_build_refuses_linked_and_fifo_signing_keys() {
+        use nix::sys::stat::Mode;
+        use std::fs;
+        with_fake_cargo(&bus_v2_core(), |dir| {
+            let seed = dir.with_file_name("seed");
+            fs::write(&seed, [7; 32]).unwrap();
+            let link = dir.with_file_name("link");
+            std::os::unix::fs::symlink(&seed, &link).unwrap();
+            let fifo = dir.with_file_name("fifo");
+            nix::unistd::mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+            let out = dir.with_file_name("bundle");
+            for path in [&link, &fifo, dir] {
+                let err = super::run_with_options(super::BuildOptions {
+                    dir: dir.to_owned(),
+                    out: Some(out.clone()),
+                    json: true,
+                    sign_key_file: Some(path.to_owned()),
+                })
+                .unwrap_err();
+                assert_eq!(err.to_string(), "choose a regular signing key file");
+                assert!(!out.exists());
+            }
+            // The componentizer calls the reader directly after Cargo exits.
+            let err = super::sign::read_seed_file(&link)
+                .err()
+                .expect("followed signing key link");
+            assert_eq!(err.to_string(), "choose a regular signing key file");
         });
     }
 

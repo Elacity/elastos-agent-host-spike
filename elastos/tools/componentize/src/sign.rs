@@ -41,8 +41,45 @@ impl Drop for SecretSeed {
     }
 }
 
+#[cfg(any(unix, windows))]
+fn open_seed_file(path: &Path) -> anyhow::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    // Check the handle we read, even when the caller already checked the path.
+    let refused = || anyhow::anyhow!("choose a regular signing key file");
+    let file = options.open(path).map_err(|_| refused())?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        anyhow::ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            refused()
+        );
+    }
+    anyhow::ensure!(meta.is_file(), refused());
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_seed_file(_: &Path) -> anyhow::Result<File> {
+    anyhow::bail!("this platform cannot open signing keys without following links")
+}
+
 pub(crate) fn read_seed_file(path: &Path) -> anyhow::Result<SecretSeed> {
-    let mut file = File::open(path)?;
+    let mut file = open_seed_file(path)?;
     let mut buf = [0u8; 33];
     let result = read_exact_seed(&mut file, &mut buf);
     buf.zeroize();
@@ -725,6 +762,36 @@ mod tests {
         assert_eq!(seed.bytes(), &[0x5a; 32]);
         seed.wipe();
         assert_eq!(seed.bytes(), &[0u8; 32]);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn seed_file_refuses_a_link_to_a_valid_key() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        let dir = std::env::temp_dir().join(format!("elastos-seed-link-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let key = dir.join("key");
+        let link = dir.join("link");
+        std::fs::write(&key, [7; 32]).unwrap();
+        symlink(&key, &link).unwrap();
+        let result = read_seed_file(&link);
+        std::fs::remove_dir_all(dir).unwrap();
+        let error = result.err().expect("the signer followed a key link");
+        assert_eq!(error.to_string(), "choose a regular signing key file");
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    #[test]
+    fn seed_file_requires_a_platform_with_no_follow_open() {
+        let error = read_seed_file(Path::new("key")).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "this platform cannot open signing keys without following links"
+        );
     }
 
     #[test]

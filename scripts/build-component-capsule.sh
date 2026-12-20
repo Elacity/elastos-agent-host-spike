@@ -150,6 +150,8 @@ except FileNotFoundError:
 except OSError:
     raise SystemExit("modules must be a directory without links")
 stage.mkdir()
+forbidden = {os.fsencode(alias) for path in (manifest.parent, *sys.argv[2:]) if path
+             for alias in (path, os.path.realpath(path))}
 left = 64 * 1024 * 1024
 names = []
 with os.scandir(fd) as entries:
@@ -168,7 +170,7 @@ with os.scandir(fd) as entries:
         left -= len(data)
         if left < 0:
             raise SystemExit("bundle exceeds byte budget")
-        if any(os.fsencode(p) in data for p in [manifest.parent, *sys.argv[2:]] if p):
+        if any(path in data for path in forbidden):
             raise SystemExit(f"module {leaf[:-5]} contains an unremapped host path")
         (stage / leaf).write_bytes(data)
         names.append(leaf[:-5])
@@ -178,7 +180,7 @@ PY
 )"
     {
         read -r module_name
-        COMPONENTIZE_ARGS+=(--sign-key-file "$sign_file" "--module-name=$module_name")
+        COMPONENTIZE_ARGS+=("--sign-key-file=$sign_file" "--module-name=$module_name")
         while read -r dep; do
             COMPONENTIZE_ARGS+=("--module-dep=$dep=$BUILD_ROOT/modules/$dep.wasm")
         done
