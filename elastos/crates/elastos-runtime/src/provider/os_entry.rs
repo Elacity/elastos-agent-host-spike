@@ -314,16 +314,7 @@ pub(super) fn start_generic_child(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        failure_record::start_generic(spec).map_err(|error| match error {
-            failure_record::LaunchError::BeforeFork(reason) => reason,
-            failure_record::LaunchError::ChildFailed { pid, reason } => {
-                format!("{reason} (child pid {pid})")
-            }
-            failure_record::LaunchError::ExitedBeforeCheck { pid, code } => {
-                let reason = failure_record::exited_before_check_reason(code);
-                format!("{reason} (child pid {pid})")
-            }
-        })
+        failure_record::start_generic(spec).map_err(launch_error)
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
     {
@@ -468,20 +459,7 @@ pub(crate) fn start_path_allow_args(
                     Some(env.as_c_str()),
                 )
             })
-            .map_err(|error| match error {
-                failure_record::LaunchError::BeforeFork(reason) => StartRefusal {
-                    reason,
-                    exited: None,
-                },
-                failure_record::LaunchError::ChildFailed { pid, reason } => StartRefusal {
-                    reason: format!("{reason} (child pid {pid})"),
-                    exited: None,
-                },
-                failure_record::LaunchError::ExitedBeforeCheck { code, .. } => StartRefusal {
-                    reason: failure_record::exited_before_check_reason(code),
-                    exited: Some(code),
-                },
-            })?;
+            .map_err(path_allow_refusal)?;
             (pid, verified)
         };
         Ok(Launched {
@@ -661,16 +639,7 @@ fn dispatch(
         Some(stdio.stdin.as_raw_fd()),
         Some(stdio.stdout.as_raw_fd()),
     )
-    .map_err(|error| match error {
-        failure_record::LaunchError::BeforeFork(reason) => reason,
-        failure_record::LaunchError::ChildFailed { pid, reason } => {
-            format!("{reason} (child pid {pid})")
-        }
-        failure_record::LaunchError::ExitedBeforeCheck { pid, code } => {
-            let reason = failure_record::exited_before_check_reason(code);
-            format!("{reason} (child pid {pid})")
-        }
-    })?;
+    .map_err(launch_error)?;
     Ok(Launched {
         pid,
         to_child: stdio.to_child,
@@ -1310,6 +1279,22 @@ impl Drop for OwnedLaunchPid {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+fn path_allow_refusal(error: failure_record::LaunchError) -> StartRefusal {
+    let exited = match &error {
+        failure_record::LaunchError::ExitedBeforeCheck { code, .. } => Some(*code),
+        _ => None,
+    };
+    StartRefusal {
+        reason: launch_error(error),
+        exited,
+    }
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn launch_error(error: failure_record::LaunchError) -> String {
     match error {
         failure_record::LaunchError::BeforeFork(reason) => reason,
@@ -1445,6 +1430,44 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn path_allow_refusal_keeps_child_pid_and_exit_code() {
+        let refusal = path_allow_refusal(failure_record::LaunchError::ExitedBeforeCheck {
+            pid: 4321,
+            code: 61,
+        });
+        assert_eq!(refusal.exited, Some(61));
+        assert_eq!(
+            refusal.reason,
+            "seccomp install report refused: the child reported 0 bytes and one record is 12, and it exited with status 61 before its executable could be checked (child pid 4321)"
+        );
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn path_allow_launcher_failures_have_no_provider_exit_code() {
+        let before = path_allow_refusal(failure_record::LaunchError::BeforeFork(
+            "before fork".into(),
+        ));
+        assert_eq!(before.reason, "before fork");
+        assert_eq!(before.exited, None);
+        let child = path_allow_refusal(failure_record::LaunchError::ChildFailed {
+            pid: 1234,
+            reason: "install refused".into(),
+        });
+        assert_eq!(child.reason, "install refused (child pid 1234)");
+        assert_eq!(child.exited, None);
+    }
 
     fn create_test_launcher(
         run: Box<dyn FnOnce() + Send>,

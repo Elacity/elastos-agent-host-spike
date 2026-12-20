@@ -4437,6 +4437,8 @@ impl PoolShareWrapperForTest {
         // Seatbelt grants the canonical custody directory. Send the probe
         // that path in Init so it does not have to resolve /var on macOS.
         let home = fs::canonicalize(temp.path()).unwrap();
+        owner_only_dir(&home.join("protected-content"));
+        owner_only_dir(&home.join("protected-content/custody-provider"));
         let state_root = inactive_custody_state_root(&home);
         owner_only_dir(&state_root);
         let answer_path = state_root.join("pool-share-answer.json");

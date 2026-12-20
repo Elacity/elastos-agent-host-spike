@@ -75,6 +75,63 @@ impl ProviderProcess {
     }
 }
 
+#[tokio::test]
+async fn custody_launch_and_provision_refuse_loose_directories_before_start() {
+    use elastos_runtime::provider::{
+        bridge::BridgeError, ProviderBridge, CUSTODY_FENCE_ROOT_RELATIVE,
+    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let home = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(home.path()).unwrap();
+    let state = custody_test_support::state_root(&data);
+    fs::remove_dir(&state).unwrap();
+    let binary =
+        custody_test_support::checked(Path::new(env!("CARGO_BIN_EXE_custody-provider")), &data);
+    let authority = elastos_common::ProviderAuthority {
+        reason: "runtime grant".into(),
+        capabilities: Vec::new(),
+        audit_events: Vec::new(),
+        rights: Vec::new(),
+        engine_rights: Vec::new(),
+    };
+    for name in ["protected-content", CUSTODY_FENCE_ROOT_RELATIVE] {
+        let path = data.join(name);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+        let expected = format!("provider start is refused: {name} has mode 0775. Set it to 0700, then start Home again.");
+        let start = ProviderBridge::spawn_path_allow(
+            "custody-provider",
+            &authority,
+            &binary,
+            &data,
+            Default::default(),
+        )
+        .await;
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o775);
+        let Err(BridgeError::Refused(reason)) = start else {
+            panic!("expected a custody directory refusal before Init for {name}");
+        };
+        assert_eq!(reason, expected);
+        let error = ProviderBridge::spawn_custody_provision(
+            &binary,
+            &data,
+            "inactive",
+            &runtime_issuer_hex(0x42),
+            8192,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!("custody-provider provisioning refused: {expected}")
+        );
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o775);
+        assert!(!state.exists());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 fn run_provision_command(root: &Path, trusted_runtime_issuer: &str) -> serde_json::Value {
     let output = custody_test_support::provision(
         Path::new(env!("CARGO_BIN_EXE_custody-provider")),
