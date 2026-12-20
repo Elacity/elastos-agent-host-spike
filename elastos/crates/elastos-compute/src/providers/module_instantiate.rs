@@ -355,6 +355,38 @@ async fn child_admission() {
 
 #[cfg(test)]
 #[test]
+fn child_exports_and_allocation() {
+    let slot = Arc::new(Semaphore::new(1));
+    let call = |memory: &str, alloc: &str, run: &str| {
+        let bytes = wat::parse_str(format!(
+            r#"(module
+                (memory (export "memory") {memory})
+                (func (export "alloc") (param i32) {alloc})
+                (func (export "run") (param i32 i32) {run}))"#
+        ))
+        .unwrap();
+        let permit = slot.clone().try_acquire_owned().unwrap();
+        with_compiled_child(&bytes, permit, |module| execute(module, b"x"))
+    };
+    let alloc = "(result i32) i32.const 65535";
+    let run = "(result i64) i64.const 0xffff00000001";
+    let wrong = Err("invalid memory, alloc or run export");
+    assert_eq!(call("i64 1", alloc, run), wrong);
+    assert_eq!(call("1", "(result i64) i64.const 0", run), wrong);
+    assert_eq!(call("1", alloc, "(result i32) i32.const 0"), wrong);
+    assert_eq!(
+        call("1", "(result i32) unreachable", run),
+        Err("alloc trapped")
+    );
+    assert_eq!(
+        call("1", "(result i32) i32.const 65536", run),
+        Err("input outside child memory")
+    );
+    assert_eq!(call("1", alloc, run).unwrap(), b"x");
+}
+
+#[cfg(test)]
+#[test]
 fn child_sandbox() {
     let slot = Arc::new(Semaphore::new(1));
     let run = |bytes: &[u8], input: &[u8]| {
