@@ -1,0 +1,13 @@
+[package]
+name = "elastos-capsule-os"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Typed document builder and host calls for a capsule guest."
+
+[dependencies]
+elastos-frame-rules = { path = "../elastos-frame-rules" }
+
+[features]
+fake = []

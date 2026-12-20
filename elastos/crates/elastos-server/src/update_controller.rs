@@ -103,7 +103,6 @@ const LAUNCH_ENVIRONMENT: &[&str] = &[
     "ELASTOS_CAPSULE_BIN_DIR",
     "ELASTOS_IPFS_KUBO_PATH",
     "ELASTOS_IPFS_PROVIDER_BIN",
-    "ELASTOS_POLICY_FILE",
     "ELASTOS_CARRIER_NETWORK",
     "ELASTOS_CARRIER_MDNS",
     "ELASTOS_RELAY_URL",
@@ -2444,6 +2443,32 @@ pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>
     );
     validate_retained_receipt(&receipt)?;
     Ok(Some(receipt.binary))
+}
+
+/// Controllers through 2.0.2 freeze capsules without their archives. A controller
+/// can own several updates in one session, so use its signed receipt for the version.
+#[cfg(unix)]
+pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
+    let path = data.join(DIRECTORY).join(RECEIPT);
+    if !path_present(&path)? {
+        return Ok(false);
+    }
+    let receipt: Receipt = read_private_json(&path)?;
+    let freezes_without_archives =
+        semver::Version::parse(&receipt.trusted_source.installed_version).is_ok_and(|version| {
+            version
+                .cmp_precedence(&semver::Version::new(2, 0, 2))
+                .is_le()
+        });
+    if !freezes_without_archives || !InstallTransaction::has_pending_recovery(&receipt.binary) {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        receipt.data_dir == fs::canonicalize(data)?,
+        "Controller receipt belongs to another Home"
+    );
+    validate_retained_receipt(&receipt)?;
+    Ok(true)
 }
 
 /// Host preflight keeps the prior receipt's installation while a signed controller repair is pending.

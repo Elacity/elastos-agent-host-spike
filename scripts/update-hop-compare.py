@@ -3544,8 +3544,11 @@ def cli_private_json(path, limit=256 * 1024, private=True):
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
             info = os.fstat(stream.fileno())
-            # A rename can retire the open inode before fstat. Validate each new descriptor.
-            if attempt < 2 and info.st_nlink == 0:
+            # A checkpoint rename can retire the inode between open and fstat.
+            # Validate each replacement, with at most three opens in total.
+            if attempt < 2 and info.st_nlink == 0 and (
+                    Path(path).parts[-2:] == ("update-controller", "status.json")
+                    or Path(path).name == ".elastos.update-journal.json"):
                 continue
             mode = stat.S_IMODE(info.st_mode)
             need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1

@@ -112,15 +112,17 @@ pub async fn run_capsule(
             elastos_common::CapsuleType::MicroVM => {
                 let runtime =
                     crate::create_folder_runtime(crate::default_data_dir().join("storage")).await?;
-                let bytes = runtime
-                    .admit_folder(&capsule_dir, expected_cid.as_ref())
+                let admission = runtime
+                    .admit_folder_with_signer(&capsule_dir, expected_cid.as_ref())
                     .await?;
-                let admitted = elastos_server::bundle_admission::ordinary_manifest(&bytes)?;
+                let admitted =
+                    elastos_server::bundle_admission::ordinary_manifest(admission.manifest())?;
                 anyhow::ensure!(
                     admitted.execution_type() == elastos_common::CapsuleType::MicroVM,
                     "bundle_cid_mismatch: capsule type changed before admission"
                 );
-                return run_microvm_via_operator_runtime(&admitted, &capsule_args).await;
+                return run_microvm_via_operator_runtime(&admitted, admission.cid(), &capsule_args)
+                    .await;
             }
             elastos_common::CapsuleType::Wasm => {
                 if !manifest.is_component_capsule() {
@@ -376,6 +378,7 @@ async fn operator_runtime_coords() -> anyhow::Result<crate::runtime_control::Run
 #[cfg(unix)]
 async fn run_microvm_via_operator_runtime(
     manifest: &elastos_common::CapsuleManifest,
+    admitted_cid: &str,
     capsule_args: &[String],
 ) -> anyhow::Result<()> {
     let coords = operator_runtime_coords().await?;
@@ -395,12 +398,16 @@ async fn run_microvm_via_operator_runtime(
         .header("Authorization", format!("Bearer {}", tokens.shell_token))
         .json(&serde_json::json!({
             "name": &manifest.name,
+            "admitted_cid": admitted_cid,
             "config": {},
             "interactive": true,
             "capsule_args": capsule_args,
         }))
         .send()
         .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Launch failed: {}", resp.text().await?);
+    }
     let body: serde_json::Value = resp.json().await?;
     if body.get("status").and_then(|s| s.as_str()) != Some("ok") {
         anyhow::bail!(
@@ -428,6 +435,7 @@ async fn run_microvm_via_operator_runtime(
 #[cfg(windows)]
 async fn run_microvm_via_operator_runtime(
     _manifest: &elastos_common::CapsuleManifest,
+    _admitted_cid: &str,
     _capsule_args: &[String],
 ) -> anyhow::Result<()> {
     Err(elastos_server::supervisor::MicroVmUnavailable.into())
@@ -611,6 +619,8 @@ mod tests {
         }
 
         let run = production_text(include_str!("run_cmd.rs"));
+        assert_eq!(run.matches("\"admitted_cid\": admitted_cid,").count(), 1);
+        assert!(run.contains("run_microvm_via_operator_runtime(&admitted, admission.cid(),"));
         assert_eq!(run.matches("\"config\": {},").count(), 1, "run config");
         assert_eq!(
             run.matches("\"interactive\": true,").count(),

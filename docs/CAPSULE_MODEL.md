@@ -118,6 +118,13 @@ A Component capsule receives the `elastos:bus@v1` capsule-kernel surface. It is
 the in-capsule ABI used to request effects without exposing host topology. The
 host Runtime core and any general-purpose OS remain separate layers.
 
+Bus v1 removal date: **2027-03-31** (`BUS_V1_REMOVAL_DATE` in
+`elastos/crates/elastos-common/src/manifest.rs`). Until that UTC day, Runtime
+admits existing Bus v1 capsules and prints a deprecation notice, and
+`elastos init` can still scaffold Bus v1. On or after that day, `elastos init`
+refuses a Bus v1 scaffold and writes no project. Runtime refuses
+`elastos:bus@v1` and requires `elastos:bus@2.0.0`.
+
 The imported surface is limited to:
 
 - capability requests

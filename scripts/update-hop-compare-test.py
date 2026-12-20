@@ -2420,6 +2420,57 @@ class CliFixtureTests(unittest.TestCase):
                             observer.cli_private_json(path)
                     self.assertEqual(checked.call_count, min(changes + 1, 3))
 
+    def test_controller_replaces_status_between_open_and_fstat(self):
+        directory = self.root / "update-controller"
+        directory.mkdir()
+        path = directory / "status.json"
+        replacement = directory / "next.tmp"
+        real_open = os.open
+
+        def open_during_publish(*args):
+            descriptor = real_open(*args)
+            if replacement.exists():
+                replacement.replace(path)
+                self.assertEqual(os.fstat(descriptor).st_nlink, 0)
+            return descriptor
+
+        for mode in (0o600, 0o644):
+            with self.subTest(mode=mode):
+                path.write_text('{"phase":"ready"}')
+                path.chmod(0o600)
+                replacement.write_text('{"phase":"downloading"}')
+                replacement.chmod(mode)
+                with patch.object(observer.os, "open", side_effect=open_during_publish) as opened:
+                    if mode == 0o600:
+                        self.assertEqual(observer.cli_private_json(path), {"phase": "downloading"})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "ownership"):
+                            observer.cli_private_json(path)
+                    self.assertEqual(opened.call_count, 2)
+
+    def test_private_json_refuses_replaced_non_checkpoint_without_retry(self):
+        real_fstat = os.fstat
+        for relative in ("status.json", "update-controller/active-request.json", "host-process.lock",
+                         "update-controller/STATUS.JSON", "update-controller/Status.json",
+                         "update-controllers/status.json", "updateController/status.json",
+                         ".elastos.update-journals.json", ".elastos.updateJournal.json",
+                         ".elastos.update-journal.json?", ".elastos.update-journal.json#"):
+            path = self.root / relative
+            path.parent.mkdir(exist_ok=True)
+            self.write_private(path, {"version": 0})
+            replacement = self.root / "next.tmp"
+            self.write_private(replacement, {"version": 1})
+
+            def publish(fd):
+                if replacement.exists():
+                    replacement.replace(path)
+                return real_fstat(fd)
+
+            with self.subTest(path=relative), patch.object(os, "fstat", side_effect=publish) as checked:
+                with self.assertRaisesRegex(ValueError, "^private Home record ownership or bound differs$"):
+                    observer.cli_private_json(path, private=relative != "host-process.lock")
+                self.assertEqual(checked.call_count, 1)
+
     def test_initial_home_response_and_private_records_keep_their_bounds(self):
         with patch.object(observer.urllib.request, "build_opener") as opener:
             reply = opener.return_value.open.return_value.__enter__.return_value

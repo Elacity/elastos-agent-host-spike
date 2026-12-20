@@ -1,7 +1,10 @@
 //! Foreign-user enclave primitives: validated slot IDs, errors, and locked RAM keys.
 
 pub mod key;
+pub mod store;
+pub mod wipe;
 pub use key::{EnclaveKey, EnclaveKeyId, ENCLAVE_KEY_BYTES};
+pub use store::{EnclaveRelPath, EnclaveStore};
 
 use std::fmt;
 
@@ -32,22 +35,34 @@ impl fmt::Display for EnclaveId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnclaveError {
     InvalidEnclaveId,
+    InvalidPath,
     UnsupportedPlatform,
+    WipeVerificationFailed,
     MemoryLockFailed { detail: String },
     KeyEntropyInvalid,
+    UnsafeSlot(&'static str),
+    NotFound,
+    AuthenticationFailed,
+    LimitExceeded(String),
     OsCallFailed(&'static str, String),
 }
 impl fmt::Display for EnclaveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidEnclaveId => f.write_str("enclave id refused: must be 1..=64 [a-z0-9_-]"),
-            Self::UnsupportedPlatform => f.write_str("enclave key refused: unsupported OS"),
+            Self::InvalidPath => f.write_str("enclave path refused: invalid relative path"),
+            Self::UnsupportedPlatform => f.write_str("enclave refused: unsupported OS"),
+            Self::WipeVerificationFailed => f.write_str("enclave wipe failed verification"),
             Self::MemoryLockFailed { detail } => write!(
                 f,
                 "enclave key is refused: mlock failed ({detail}); raise the process memory-lock limit (RLIMIT_MEMLOCK / ulimit -l / LimitMEMLOCK)"
             ),
             Self::KeyEntropyInvalid => f.write_str("enclave key refused: generated key was zero"),
-            Self::OsCallFailed(op, d) => write!(f, "enclave key refused: {op} failed ({d})"),
+            Self::UnsafeSlot(why) => write!(f, "enclave slot refused: {why}"),
+            Self::NotFound => f.write_str("enclave file not found"),
+            Self::AuthenticationFailed => f.write_str("enclave file refused: auth failed"),
+            Self::LimitExceeded(why) => write!(f, "enclave limit refused: {why}"),
+            Self::OsCallFailed(op, d) => write!(f, "enclave refused: {op} failed ({d})"),
         }
     }
 }

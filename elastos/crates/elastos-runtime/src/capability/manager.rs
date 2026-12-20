@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::store::CapabilityStore;
-use super::token::{Action, CapabilityToken, ResourceId, TokenConstraints, TokenId};
+use super::token::{
+    Action, CapabilityToken, CapabilityTokenParts, ResourceId, TokenConstraints, TokenId,
+};
 use crate::primitives::audit::AuditLog;
 use crate::primitives::metrics::MetricsManager;
 use crate::primitives::time::SecureTimestamp;
@@ -18,16 +20,40 @@ use crate::primitives::time::SecureTimestamp;
 pub enum ValidationError {
     InvalidSignature,
     UntrustedIssuer,
-    WrongCapsule { expected: String, got: String },
-    WrongAction { expected: Action, got: Action },
-    WrongResource { expected: String, got: String },
+    WrongCapsule {
+        expected: String,
+        got: String,
+    },
+    WrongPrincipalDid {
+        expected: Option<String>,
+        got: Option<String>,
+    },
+    WrongAction {
+        expected: Action,
+        got: Action,
+    },
+    WrongResource {
+        expected: String,
+        got: String,
+    },
     TokenRevoked,
     TokenExpired,
     FutureDatedToken,
-    UseLimitExceeded { current: u32, max: u32 },
-    ClassificationUnavailable { token: u8 },
-    ClassificationExceeded { token: u8, resource: u8 },
-    InvalidVersion { expected: u8, got: u8 },
+    UseLimitExceeded {
+        current: u32,
+        max: u32,
+    },
+    ClassificationUnavailable {
+        token: u8,
+    },
+    ClassificationExceeded {
+        token: u8,
+        resource: u8,
+    },
+    InvalidVersion {
+        expected: u8,
+        got: u8,
+    },
     DelegationNotAllowed,
     DelegationScopeWidened,
 }
@@ -39,6 +65,14 @@ impl std::fmt::Display for ValidationError {
             Self::UntrustedIssuer => write!(f, "token issuer not trusted"),
             Self::WrongCapsule { expected, got } => {
                 write!(f, "wrong capsule: expected {}, got {}", expected, got)
+            }
+            Self::WrongPrincipalDid { expected, got } => {
+                write!(
+                    f,
+                    "wrong principal: expected {}, got {}",
+                    expected.as_deref().unwrap_or("none"),
+                    got.as_deref().unwrap_or("none"),
+                )
             }
             Self::WrongAction { expected, got } => {
                 write!(f, "wrong action: expected {}, got {}", expected, got)
@@ -82,6 +116,14 @@ impl std::fmt::Display for ValidationError {
 }
 
 impl std::error::Error for ValidationError {}
+
+/// Principal a recurring check expects, and whether a success is audited.
+///
+/// One value, so the check stays within the argument limit.
+pub struct RecurringPrincipal<'a> {
+    pub expected_principal_did: Option<&'a str>,
+    pub audit_success: bool,
+}
 
 /// Capability manager - the authority for all capability operations
 pub struct CapabilityManager {
@@ -314,6 +356,19 @@ impl CapabilityManager {
         constraints: TokenConstraints,
         expiry: Option<SecureTimestamp>,
     ) -> CapabilityToken {
+        self.grant_for_principal_did(capsule_id, None, resource, action, constraints, expiry)
+    }
+
+    /// Grant a token bound to `principal_did`. `None` is unbound.
+    pub fn grant_for_principal_did(
+        &self,
+        capsule_id: &str,
+        principal_did: Option<String>,
+        resource: ResourceId,
+        action: Action,
+        constraints: TokenConstraints,
+        expiry: Option<SecureTimestamp>,
+    ) -> CapabilityToken {
         let issued_at = SecureTimestamp::now();
 
         // Ensure token epoch is at least current epoch
@@ -322,15 +377,16 @@ impl CapabilityManager {
             constraints.epoch = self.store.current_epoch();
         }
 
-        let mut token = CapabilityToken::new(
-            capsule_id.to_string(),
-            self.public_key_bytes(),
-            resource.clone(),
+        let mut token = CapabilityToken::new_for_principal(CapabilityTokenParts {
+            capsule: capsule_id.to_string(),
+            principal_did,
+            issuer: self.public_key_bytes(),
+            resource: resource.clone(),
             action,
             constraints,
             issued_at,
             expiry,
-        );
+        });
 
         // Sign the token
         token.sign(&self.signing_key);
@@ -347,7 +403,7 @@ impl CapabilityManager {
 
     /// Validate a token for use
     ///
-    /// This performs all 12 validation checks as specified in PHASE3.md.
+    /// This performs every validation check, including the principal binding.
     /// ALWAYS emits an audit event.
     pub async fn validate(
         &self,
@@ -357,20 +413,44 @@ impl CapabilityManager {
         requested_resource: &ResourceId,
         resource_classification: Option<u8>,
     ) -> Result<(), ValidationError> {
-        self.validate_recurring(
+        self.validate_for_principal(
             token,
             caller_capsule_id,
+            None,
             requested_action,
             requested_resource,
             resource_classification,
-            true,
+        )
+        .await
+    }
+
+    /// Validate for `expected_principal_did`. `None` accepts only an unbound token.
+    pub async fn validate_for_principal(
+        &self,
+        token: &CapabilityToken,
+        caller_capsule_id: &str,
+        expected_principal_did: Option<&str>,
+        requested_action: Action,
+        requested_resource: &ResourceId,
+        resource_classification: Option<u8>,
+    ) -> Result<(), ValidationError> {
+        self.validate_recurring_for_principal(
+            token,
+            caller_capsule_id,
+            RecurringPrincipal {
+                expected_principal_did,
+                audit_success: true,
+            },
+            requested_action,
+            requested_resource,
+            resource_classification,
         )
         .await
     }
 
     /// Validate a token that a Runtime-owned worker presents on a fixed cadence.
     ///
-    /// Runs the same 12 checks as [`Self::validate`] against the live store on
+    /// Runs the same checks as [`Self::validate`] against the live store on
     /// every call; nothing is remembered between calls. Failures are always
     /// audited. A success emits `CapabilityUse` only when `audit_success` is
     /// true, so the caller can coalesce repeated successes (for example one
@@ -384,7 +464,31 @@ impl CapabilityManager {
         resource_classification: Option<u8>,
         audit_success: bool,
     ) -> Result<(), ValidationError> {
-        // 1. Version verification
+        self.validate_recurring_for_principal(
+            token,
+            caller_capsule_id,
+            RecurringPrincipal {
+                expected_principal_did: None,
+                audit_success,
+            },
+            requested_action,
+            requested_resource,
+            resource_classification,
+        )
+        .await
+    }
+
+    /// Recurring validation for one principal, before any use is counted.
+    pub async fn validate_recurring_for_principal(
+        &self,
+        token: &CapabilityToken,
+        caller_capsule_id: &str,
+        principal: RecurringPrincipal<'_>,
+        requested_action: Action,
+        requested_resource: &ResourceId,
+        resource_classification: Option<u8>,
+    ) -> Result<(), ValidationError> {
+        // 1. Stored version 1 grants can be revoked but cannot authorize use.
         if token.version != CapabilityToken::CURRENT_VERSION {
             self.audit_validation_failure(token, caller_capsule_id, "invalid_version");
             return Err(ValidationError::InvalidVersion {
@@ -411,6 +515,15 @@ impl CapabilityManager {
             return Err(ValidationError::WrongCapsule {
                 expected: token.capsule.clone(),
                 got: caller_capsule_id.to_string(),
+            });
+        }
+
+        // Before any use is counted, so a wrong principal cannot spend a one-use grant.
+        if token.principal_did.as_deref() != principal.expected_principal_did {
+            self.audit_validation_failure(token, caller_capsule_id, "wrong_principal_did");
+            return Err(ValidationError::WrongPrincipalDid {
+                expected: principal.expected_principal_did.map(str::to_string),
+                got: token.principal_did.clone(),
             });
         }
 
@@ -494,7 +607,7 @@ impl CapabilityManager {
         }
 
         // SUCCESS - emit audit event (recurring callers coalesce successes)
-        if audit_success {
+        if principal.audit_success {
             self.audit_log.capability_use(
                 &token.id,
                 caller_capsule_id,
@@ -581,7 +694,7 @@ impl CapabilityManager {
         Ok(token)
     }
 
-    /// Whether a token this Runtime issued could still validate: its epoch is
+    /// Whether a token this Runtime issued could still validate: its version and epoch are
     /// current, it is not revoked by id, it has uses left and it has not
     /// expired. Read-only: no use is counted and nothing is audited. The
     /// caller-, action- and resource-bound checks of `validate` are not here.
@@ -590,7 +703,8 @@ impl CapabilityManager {
         let max_uses = token.constraints.max_uses.unwrap_or(u32::MAX);
         let spent = self.store.has_exceeded_uses(&token.id, max_uses).await;
         let expired = token.expiry.is_some_and(|expiry| expiry.is_expired());
-        self.store.is_epoch_valid(token.constraints.epoch)
+        token.version == CapabilityToken::CURRENT_VERSION
+            && self.store.is_epoch_valid(token.constraints.epoch)
             && !self.store.is_token_revoked(&token.id).await
             && !spent
             && !expired
@@ -598,11 +712,10 @@ impl CapabilityManager {
 
     /// Whether `token` could still validate, read-only, for `caller_capsule_id`:
     /// every check `validate` makes that a read can make for the token's own
-    /// action and resource, plus the caller. Steps 1-3 (version, signature,
-    /// issuer), 4 (caller), 9 (future-dated) and 11 (classification, refused
-    /// for any ceiling because no classification is supplied) are compared
-    /// here; steps 7, 8, 10 and the read-only form of step 12's use check are
-    /// `can_still_validate`. Steps 5 and 6 (action and resource) are made
+    /// action and resource, plus the caller. The principal check also verifies
+    /// the signature, issuer, caller, issue time and classification ceiling.
+    /// `can_still_validate` checks the version, epoch, revocation, expiry and
+    /// remaining uses. Steps 5 and 6 (action and resource) are made
     /// against the token's own values and so always pass: a path may mint a
     /// token that names a narrower action or resource than its record. The
     /// Browser operator does exactly that, filing its record for
@@ -617,7 +730,18 @@ impl CapabilityManager {
         token: &CapabilityToken,
         caller_capsule_id: &str,
     ) -> bool {
-        token.version == CapabilityToken::CURRENT_VERSION
+        self.can_still_validate_for_principal(token, caller_capsule_id, None)
+            .await
+    }
+
+    /// Read-only form of `validate_for_principal`. `None` matches only an unbound token.
+    pub async fn can_still_validate_for_principal(
+        &self,
+        token: &CapabilityToken,
+        caller_capsule_id: &str,
+        expected_principal_did: Option<&str>,
+    ) -> bool {
+        token.principal_did.as_deref() == expected_principal_did
             && token.verify_signature(&self.verifying_key)
             && token.issuer == self.public_key_bytes()
             && token.capsule == caller_capsule_id
@@ -1794,5 +1918,298 @@ mod tests {
             )
             .await
             .expect("fresh signing key must issue a valid token");
+    }
+
+    #[tokio::test]
+    async fn forged_principal_did_in_a_signed_token_fails_signature() {
+        let manager = create_test_manager();
+        let resource = ResourceId::new("localhost://Users/self/Documents/test.txt");
+        let token = manager.grant(
+            "test-capsule",
+            resource.clone(),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        );
+        let mut value = serde_json::to_value(&token).unwrap();
+        value["principal_did"] = "did:key:z6MkForged".into();
+        let tampered = serde_json::from_value(value).unwrap();
+        let result = manager
+            .validate(&tampered, "test-capsule", Action::Read, &resource, None)
+            .await;
+        assert_eq!(result, Err(ValidationError::InvalidSignature));
+        assert_eq!(CapabilityToken::CURRENT_VERSION, 2);
+    }
+
+    #[tokio::test]
+    async fn changing_a_bound_principal_on_the_wire_invalidates_the_signature() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+        let manager = create_test_manager();
+        let person = "did:key:z6MkPersonBound";
+        let resource = ResourceId::new(format!("localhost://Users/self/{person}"));
+        let token = manager.grant_for_principal_did(
+            person,
+            Some(person.into()),
+            resource.clone(),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        );
+        let encoded = token.to_base64().unwrap();
+        let stored = CapabilityToken::from_base64(&encoded).unwrap();
+        assert_eq!(stored.version(), 2);
+        assert_eq!(stored.principal_did(), Some(person));
+        manager
+            .validate_for_principal(&stored, person, Some(person), Action::Read, &resource, None)
+            .await
+            .unwrap();
+
+        // The last field is the principal, even when other fields contain the same text.
+        let mut bytes = BASE64.decode(encoded).unwrap();
+        assert!(bytes.ends_with(person.as_bytes()));
+        *bytes.last_mut().unwrap() = b'X';
+        let tampered = CapabilityToken::from_base64(&BASE64.encode(bytes)).unwrap();
+        assert_eq!(tampered.principal_did(), Some("did:key:z6MkPersonBounX"));
+        assert_eq!(
+            manager
+                .validate(&tampered, person, Action::Read, &resource, None)
+                .await,
+            Err(ValidationError::InvalidSignature)
+        );
+    }
+
+    fn one_use() -> TokenConstraints {
+        TokenConstraints {
+            max_uses: Some(1),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unbound_grant_requires_version_two_and_no_principal() {
+        let manager = create_test_manager();
+        let resource = ResourceId::new("localhost://Users/self/Shared folder: 📁");
+        let token = manager.grant(
+            "test-capsule",
+            resource.clone(),
+            Action::Read,
+            one_use(),
+            None,
+        );
+        let encoded = token.to_base64().unwrap();
+        let stored = CapabilityToken::from_base64(&encoded).unwrap();
+        assert_eq!(stored.version(), 2);
+        assert_eq!(stored.principal_did(), None);
+        let person = "did:key:z6MkPerson";
+        assert_eq!(
+            manager
+                .validate_for_principal(
+                    &stored,
+                    "test-capsule",
+                    Some(person),
+                    Action::Read,
+                    &resource,
+                    None
+                )
+                .await,
+            Err(ValidationError::WrongPrincipalDid {
+                expected: Some(person.into()),
+                got: None
+            })
+        );
+        assert!(
+            !manager
+                .can_still_validate_for_principal(&stored, "test-capsule", Some(person))
+                .await
+        );
+        assert_eq!(manager.store.get_use_count(stored.id()).await, 0);
+        manager
+            .validate(&stored, "test-capsule", Action::Read, &resource, None)
+            .await
+            .unwrap();
+        assert_eq!(manager.store.get_use_count(stored.id()).await, 1);
+    }
+
+    #[tokio::test]
+    async fn principal_binding_refuses_a_different_principal_without_spending_a_use() {
+        let manager = create_test_manager();
+        let resource = ResourceId::new("localhost://Users/self/Documents/test.txt");
+        let person = "did:key:z6MkPerson";
+        let other = "did:key:z6MkOther";
+        let token = manager.grant_for_principal_did(
+            "test-capsule",
+            Some(person.to_string()),
+            resource.clone(),
+            Action::Read,
+            one_use(),
+            None,
+        );
+        assert_eq!(token.principal_did(), Some(person));
+        let wrong = manager
+            .validate_recurring_for_principal(
+                &token,
+                "test-capsule",
+                RecurringPrincipal {
+                    expected_principal_did: Some(other),
+                    audit_success: false,
+                },
+                Action::Read,
+                &resource,
+                None,
+            )
+            .await;
+        assert_eq!(
+            wrong,
+            Err(ValidationError::WrongPrincipalDid {
+                expected: Some(other.to_string()),
+                got: Some(person.to_string()),
+            })
+        );
+        let unbound = manager
+            .validate(&token, "test-capsule", Action::Read, &resource, None)
+            .await;
+        assert_eq!(
+            unbound,
+            Err(ValidationError::WrongPrincipalDid {
+                expected: None,
+                got: Some(person.to_string()),
+            })
+        );
+        assert_eq!(manager.store.get_use_count(token.id()).await, 0);
+        assert!(
+            manager
+                .can_still_validate_for_principal(&token, "test-capsule", Some(person))
+                .await
+        );
+        assert!(
+            !manager
+                .can_still_validate_for_caller(&token, "test-capsule")
+                .await
+        );
+        let audited = manager.audit_log().recent_events(100).iter().any(|event| {
+            matches!(
+                event,
+                crate::primitives::audit::AuditEvent::SecurityWarning { details, .. }
+                    if details.contains("wrong_principal_did")
+            )
+        });
+        assert!(
+            audited,
+            "a wrong principal emits a validation-failure audit"
+        );
+        assert!(wrong.unwrap_err().to_string().contains("wrong principal"));
+
+        manager
+            .validate_for_principal(
+                &token,
+                "test-capsule",
+                Some(person),
+                Action::Read,
+                &resource,
+                None,
+            )
+            .await
+            .expect("the matching principal may spend the one use");
+        assert_eq!(manager.store.get_use_count(token.id()).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_version_one_token_is_refused() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+        let manager = create_test_manager();
+        let caller = "test-capsule";
+        let resource = ResourceId::new("localhost://Users/self/Documents/test.txt");
+        let mut token = manager.grant(caller, resource.clone(), Action::Read, one_use(), None);
+        token.version = 1;
+        token.sign(&manager.signing_key);
+        // The original bincode layout has no principal field.
+        let encoded = BASE64.encode(
+            bincode::serialize(&(
+                token.version,
+                token.id,
+                &token.capsule,
+                token.issuer,
+                &token.resource,
+                token.action,
+                &token.constraints,
+                token.issued_at,
+                token.expiry,
+                BASE64.encode(token.signature),
+            ))
+            .unwrap(),
+        );
+        let stored = CapabilityToken::from_base64(&encoded).unwrap();
+        assert_eq!(stored.version(), 1);
+        assert_eq!(stored.id(), token.id());
+        assert!(stored.verify_signature(&manager.verifying_key));
+        assert_eq!(stored.principal_did(), None);
+        let other = Some("did:key:z6MkOther");
+        let expected = ValidationError::InvalidVersion {
+            expected: 2,
+            got: 1,
+        };
+        assert_eq!(
+            manager
+                .validate(&stored, caller, Action::Read, &resource, None)
+                .await,
+            Err(expected.clone())
+        );
+        assert!(manager
+            .audit_log()
+            .recent_events(1)
+            .iter()
+            .any(|event| matches!(
+                event, crate::primitives::audit::AuditEvent::SecurityWarning { details, .. }
+                    if details.contains("invalid_version")
+            )));
+        assert_eq!(
+            manager
+                .validate_recurring(&stored, caller, Action::Read, &resource, None, false)
+                .await,
+            Err(expected.clone())
+        );
+        assert_eq!(
+            manager
+                .validate_for_principal(&stored, caller, other, Action::Read, &resource, None)
+                .await,
+            Err(expected.clone())
+        );
+        assert_eq!(
+            manager
+                .delegate(&stored, caller, "child", resource.clone(), None)
+                .await
+                .unwrap_err(),
+            expected
+        );
+        assert!(!manager.can_still_validate(&stored).await);
+        assert!(!manager.can_still_validate_for_caller(&stored, caller).await);
+        assert_eq!(manager.store.get_use_count(stored.id()).await, 0);
+
+        assert_eq!(
+            stored.to_bytes().unwrap_err(),
+            "token serialization failed: expected version 2, got 1"
+        );
+        token.principal_did = Some("did:key:z6MkForged".into());
+        assert!(!token.verify_signature(&manager.verifying_key));
+        token.principal_did = None;
+        token.version = 0;
+        token.sign(&manager.signing_key);
+        assert_eq!(
+            manager
+                .validate(&token, caller, Action::Read, &resource, None)
+                .await,
+            Err(ValidationError::InvalidVersion {
+                expected: 2,
+                got: 0
+            })
+        );
+        assert_eq!(manager.store.get_use_count(token.id()).await, 0);
+        manager
+            .revoke(*stored.id(), "retire old grant")
+            .await
+            .unwrap();
+        assert!(manager.store.is_token_revoked(token.id()).await);
     }
 }

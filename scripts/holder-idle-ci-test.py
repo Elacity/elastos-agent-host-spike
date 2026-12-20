@@ -76,7 +76,7 @@ class ProviderRegistrationTests(unittest.TestCase):
         first = next(i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'") + 1
         last = next(i for i in range(first, len(lines)) if lines[i].strip() == "PY")
         sources = [(scripts / "update-hop-compare.py", (scripts / "update-hop-compare.py").read_text(),
-                    ['host_identity["pid"]', 'published_host["pid"]', 'host["pid"]', 'host.pid']),
+                    ['host_identity["pid"]', 'child["pid"]', 'published_host["pid"]', 'host["pid"]', 'host.pid']),
                    (scripts / "holder-idle-ci.py", (scripts / "holder-idle-ci.py").read_text(),
                     ['holder.pid', 'consumer.pid']),
                    (workflow, "\n".join(line[10:] for line in lines[first:last]),
@@ -97,7 +97,7 @@ class ProviderRegistrationTests(unittest.TestCase):
                     class Host(dict):
                         pid = 100
                     host = Host(pid=100)
-                    namespace = {"processes": manager, "holder": host, "consumer": host,
+                    namespace = {"processes": manager, "holder": host, "consumer": host, "child": host,
                                  "gateway": host, "host": host, "host_identity": host, "published_host": host}
                     def kill(pid, sig):
                         rows.clear()
