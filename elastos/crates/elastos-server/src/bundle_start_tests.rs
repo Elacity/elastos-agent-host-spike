@@ -13,7 +13,7 @@ use ed25519_dalek::SigningKey;
 use elastos_compute::providers::{ComponentProvider, SEALED_BRIDGE};
 use elastos_storage::providers::LocalFSProvider;
 
-use crate::bundle_admission::tests::{did, file_for, key, sign_by_hand, signed};
+use crate::bundle_admission::tests::{did, file_for, key, sign_by_hand, signed, signed_record};
 use crate::bundle_admission::{
     bundle_signature_path, bundle_slot, BundleRefusal, BUNDLE_MANIFEST_KEYS,
     BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET, PROVIDER_BUNDLE_MANIFEST_KEYS,
@@ -1902,23 +1902,36 @@ async fn what_is_not_an_app_component_of_the_contract_is_refused() {
 #[tokio::test]
 async fn a_bundle_with_two_module_records_is_refused_before_it_loads() {
     use wasm_encoder::Encode;
+    let publisher = key(53);
     let with_records = |count: usize| {
         let mut bytes = quiet_component();
+        let record = signed_record(&bytes, "one-record", &publisher);
         for _ in 0..count {
             bytes.push(0); // custom section id
             wasm_encoder::CustomSection {
                 name: "elastos.module.v1".into(),
-                data: (&b"record"[..]).into(),
+                data: record.as_slice().into(),
             }
             .encode(&mut bytes);
         }
         bytes
     };
-    let publisher = key(53);
     let home = Home::trusting(&[&publisher]).await;
 
     let folder = home.bundle("two-records", &manifest("two-records"), &with_records(2));
-    let cid = home.stage(&folder, &publisher).await;
+    assert_eq!(
+        admit_staged(&home, &folder, &publisher).await,
+        Err(BundleRefusal::RecordUnparsed(
+            "duplicate elastos.module.v1 custom section".into()
+        ))
+    );
+    // An older slot still has to pass the independent start check.
+    let cid = home.plant_slot(
+        "two-records",
+        &manifest("two-records"),
+        &with_records(2),
+        &publisher,
+    );
     let refusal = home.run(&cid, None).await.unwrap_err();
     assert_eq!(refusal.code(), "bundle_not_a_component");
     assert!(
@@ -5833,29 +5846,12 @@ async fn stage_pin(home: &Home, key: &SigningKey) -> String {
         .await
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(bytes))
-}
-
-fn module_record(name: &str, creator_did: &str, module_sha256: &str) -> String {
-    serde_json::json!({
-        "schema": "elastos.module.v1",
-        "name": name,
-        "creator_did": creator_did,
-        "module_sha256": module_sha256,
-        "dependencies": [],
-        "signature": "00",
-    })
-    .to_string()
-}
-
 fn write_bundle(
     home: &Home,
     label: &str,
     manifest: &serde_json::Value,
     binary: &[u8],
-    record: Option<&str>,
+    record: Option<&[u8]>,
 ) -> PathBuf {
     let folder = home.dir.path().join("source").join(label);
     fs::create_dir_all(&folder).unwrap();
@@ -5906,8 +5902,7 @@ async fn carrier_bundle_record_over_other_bytes_is_refused() {
     let home = Home::trusting(&[&publisher]).await;
     let named = b"carrier-binary-a";
     let shipped = b"carrier-binary-b";
-    let signer = did(&publisher.verifying_key());
-    let record = module_record("carrier", &signer, &sha256_hex(named));
+    let record = signed_record(named, "carrier", &publisher);
     let folder = write_bundle(
         &home,
         "carrier-other",
@@ -5936,11 +5931,7 @@ async fn carrier_bundle_record_creator_is_not_the_signer_is_refused() {
     let stranger = key(213);
     let home = Home::trusting(&[&publisher]).await;
     let shipped = b"carrier-binary-b";
-    let record = module_record(
-        "carrier",
-        &did(&stranger.verifying_key()),
-        &sha256_hex(shipped),
-    );
+    let record = signed_record(shipped, "carrier", &stranger);
     let folder = write_bundle(
         &home,
         "carrier-creator",
@@ -5987,11 +5978,7 @@ async fn carrier_bundle_record_over_its_own_bytes_is_admitted() {
     let publisher = key(215);
     let home = Home::trusting(&[&publisher]).await;
     let shipped = b"carrier-binary-b";
-    let record = module_record(
-        "carrier",
-        &did(&publisher.verifying_key()),
-        &sha256_hex(shipped),
-    );
+    let record = signed_record(shipped, "carrier", &publisher);
     let folder = write_bundle(
         &home,
         "carrier-own",
@@ -6028,11 +6015,7 @@ async fn carrier_library_stages_and_stdio_claim_is_refused() {
     let publisher = key(215);
     let home = Home::trusting(&[&publisher]).await;
     let shipped = b"carrier-binary-b";
-    let record = module_record(
-        "carrier",
-        &did(&publisher.verifying_key()),
-        &sha256_hex(shipped),
-    );
+    let record = signed_record(shipped, "carrier", &publisher);
     let sig = home.dir.path().join("library.sig.json");
     for (index, claim) in ["elastos://carrier", "elastos://carrier/*"]
         .into_iter()
@@ -6130,11 +6113,7 @@ async fn carrier_library_kind_is_distinct_and_refused_by_stdio_start_and_capsule
     let publisher = key(220);
     let home = Home::trusting(&[&publisher]).await;
     let shipped = b"carrier-binary-kind";
-    let record = module_record(
-        "carrier",
-        &did(&publisher.verifying_key()),
-        &sha256_hex(shipped),
-    );
+    let record = signed_record(shipped, "carrier", &publisher);
     let folder = write_bundle(
         &home,
         "library-kind",
@@ -6201,11 +6180,7 @@ async fn stage_signed_library(
     label: &str,
     bytes: &[u8],
 ) -> String {
-    let record = module_record(
-        "carrier",
-        &did(&publisher.verifying_key()),
-        &sha256_hex(bytes),
-    );
+    let record = signed_record(bytes, "carrier", publisher);
     let folder = write_bundle(
         home,
         label,
@@ -6408,11 +6383,7 @@ async fn carrier_library_manifest_over_64_kib_is_still_a_library() {
         manifest.to_string().len() > 64 * 1024,
         "the fixture must exceed the old 64 KiB sniff"
     );
-    let record = module_record(
-        "carrier",
-        &did(&publisher.verifying_key()),
-        &sha256_hex(shipped),
-    );
+    let record = signed_record(shipped, "carrier", &publisher);
     let folder = write_bundle(
         &home,
         "library-large-manifest",
@@ -6510,11 +6481,7 @@ async fn provider_bundle_record_over_other_bytes_is_refused() {
     let home = Home::trusting(&[&publisher]).await;
     let named = b"provider-binary-a";
     let shipped = b"provider-binary-b";
-    let record = module_record(
-        "example-provider",
-        &did(&publisher.verifying_key()),
-        &sha256_hex(named),
-    );
+    let record = signed_record(named, "example-provider", &publisher);
     let folder = write_bundle(
         &home,
         "provider-other",
@@ -6573,11 +6540,7 @@ async fn pinned_bundle_record_over_its_own_bytes_is_admitted() {
     let home = Home::trusting(&[&publisher]).await;
     let pin = stage_pin(&home, &publisher).await;
     let shipped = b"carrier-binary-b";
-    let record = module_record(
-        "carrier",
-        &did(&publisher.verifying_key()),
-        &sha256_hex(shipped),
-    );
+    let record = signed_record(shipped, "carrier", &publisher);
     let folder = write_bundle(
         &home,
         "carrier-pinned-own",
@@ -6604,11 +6567,7 @@ async fn pinned_bundle_record_over_other_bytes_is_refused() {
     let pin = stage_pin(&home, &publisher).await;
     let named = b"carrier-binary-a";
     let shipped = b"carrier-binary-b";
-    let record = module_record(
-        "carrier",
-        &did(&publisher.verifying_key()),
-        &sha256_hex(named),
-    );
+    let record = signed_record(named, "carrier", &publisher);
     let folder = write_bundle(
         &home,
         "carrier-pinned-other",
