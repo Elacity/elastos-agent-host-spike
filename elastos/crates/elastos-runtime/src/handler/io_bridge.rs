@@ -114,7 +114,7 @@ fn wait_readable_fd(fd: i32, deadline: Instant) -> std::io::Result<()> {
             return Err(error);
         }
         if ready == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            continue;
         }
         return Ok(());
     }
@@ -308,21 +308,22 @@ fn read_bounded_line<R: BufRead + FrameSource>(reader: &mut R, deadline: Instant
 
 async fn read_bounded_line_async(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
-    deadline: Instant,
+    deadline: tokio::time::Instant,
 ) -> BoundedLine {
     use tokio::io::AsyncBufReadExt;
     let mut buf = Vec::new();
     let mut pending_cr = false;
     loop {
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return BoundedLine::Timeout;
         }
         let available = match reader.fill_buf().await {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return BoundedLine::Timeout,
             Err(_) => return BoundedLine::Io,
         };
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return BoundedLine::Timeout;
         }
         let step = step_bounded_line(&mut buf, &mut pending_cr, available);
@@ -441,13 +442,13 @@ impl CapsuleIoBridge {
         mut writer: impl tokio::io::AsyncWrite + Unpin,
     ) {
         loop {
-            // Inner Instant deadline and outer tokio timeout are both
-            // FRAME_READ_TIMEOUT (15s). The Instant check covers a reader that
-            // stays Ready and never yields; the tokio timeout covers a pending
-            // fill_buf. fill_buf is not started while holding a lock.
-            let deadline = Instant::now() + FRAME_READ_TIMEOUT;
-            let frame = match tokio::time::timeout(
-                FRAME_READ_TIMEOUT,
+            // One tokio::time::Instant deadline (FRAME_READ_TIMEOUT, 15s) drives
+            // both the inner check (for a reader that stays Ready without
+            // yielding) and the outer timeout_at (for a pending fill_buf).
+            // fill_buf is not started while holding a lock.
+            let deadline = tokio::time::Instant::now() + FRAME_READ_TIMEOUT;
+            let frame = match tokio::time::timeout_at(
+                deadline,
                 read_bounded_line_async(&mut reader, deadline),
             )
             .await
@@ -1278,6 +1279,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn frame_limit_nested_bufreader_reads_inner_buffer() {
         use std::io::Write;
@@ -1300,6 +1302,56 @@ mod tests {
             )
             .await;
         holder.join().unwrap();
+        let first = output.split(|b| *b == b'\n').next().unwrap();
+        let reply: ResponseEnvelope = serde_json::from_slice(first).unwrap();
+        assert_eq!(reply.id, 3);
+        assert!(
+            matches!(reply.response, RuntimeResponse::Pong),
+            "nested reader timed out with data still buffered: {:?}",
+            reply.response
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_limit_nested_bufreader_uses_inner_buffered_len() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct OneShotSource {
+            payload: Option<&'static [u8]>,
+            waited: AtomicBool,
+        }
+        impl std::io::Read for OneShotSource {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(bytes) = self.payload.take() else {
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                };
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+        }
+        impl FrameSource for OneShotSource {
+            fn wait_readable(&self, _deadline: Instant) -> std::io::Result<()> {
+                if !self.waited.swap(true, Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                }
+            }
+        }
+
+        let (bridge, _) = create_test_bridge().await;
+        let source = OneShotSource {
+            payload: Some(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n"),
+            waited: AtomicBool::new(false),
+        };
+        let mut output = Vec::new();
+        bridge
+            .process_lines(
+                BufReader::with_capacity(1, BufReader::with_capacity(8192, source)),
+                &mut output,
+            )
+            .await;
         let first = output.split(|b| *b == b'\n').next().unwrap();
         let reply: ResponseEnvelope = serde_json::from_slice(first).unwrap();
         assert_eq!(reply.id, 3);

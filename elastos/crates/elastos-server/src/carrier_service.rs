@@ -129,7 +129,7 @@ impl ChildIo {
                 )));
             }
             if ready == 0 {
-                return Err(Self::timed_out());
+                continue;
             }
             return Ok(());
         }
@@ -340,8 +340,10 @@ impl CarrierServiceBridge {
 
     fn kill_and_wait(child: &mut Child) {
         #[cfg(unix)]
+        if let Some(pid) = libc::pid_t::try_from(child.id())
+            .ok()
+            .filter(|&pid| pid > 0)
         {
-            let pid = child.id() as i32;
             unsafe {
                 libc::killpg(pid, libc::SIGKILL);
             }
@@ -661,6 +663,70 @@ exec sleep 21
         assert!(
             elapsed >= super::CARRIER_SERVICE_READ_TIMEOUT,
             "timed out too soon: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_limit_timeout_kills_service_process_group() {
+        let (_root, data) = home();
+        let binary = install_signed(
+            &data,
+            br#"#!/bin/sh
+read -r init
+printf '{"status":"ok"}\n'
+read -r request
+printf '{"status":"ok"}'
+sleep 21 &
+printf '%s %s\n' "$$" "$!" > "$REQUESTS"
+wait
+"#,
+        );
+        let pid_file = data.join("pids");
+        let service = provider(&data, &binary, &pid_file);
+        let start = std::time::Instant::now();
+        let result = service.send_raw(&serde_json::json!({"op":"ping"})).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= super::CARRIER_SERVICE_READ_TIMEOUT,
+            "timed out too soon: {elapsed:?}"
+        );
+        assert!(
+            elapsed < super::CARRIER_SERVICE_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "read took {elapsed:?}"
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
+        let text = std::fs::read_to_string(pid_file).unwrap();
+        let mut parts = text.split_whitespace();
+        let shell_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
+        let child_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(shell_pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut child_gone = false;
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(child_pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                child_gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !child_gone {
+            unsafe {
+                libc::kill(child_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            child_gone,
+            "service grandchild {child_pid} survived process-group kill"
         );
     }
 
