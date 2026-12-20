@@ -474,6 +474,7 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         component_text: str | None = None,
         out_dir: pathlib.Path | None = None,
         plant_symlink: tuple[pathlib.Path, pathlib.Path] | None = None,
+        rewrite_manifest: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         target_capsule = capsule_dir if capsule_dir is not None else self.capsule
         (target_capsule / "Cargo.toml").write_text(
@@ -497,6 +498,10 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
                     "    core = target_dir / 'wasm32-unknown-unknown' / 'release' / (crate_name.replace('-', '_') + '.wasm')",
                     "    core.parent.mkdir(parents=True, exist_ok=True)",
                     "    core.write_bytes(b'fake-core')",
+                    "    rewrite = os.environ.get('FAKE_REWRITE_MANIFEST')",
+                    "    if rewrite:",
+                    "        manifest = pathlib.Path(args[args.index('--manifest-path') + 1]).resolve().parent / 'capsule.json'",
+                    "        manifest.write_text(rewrite, encoding='utf-8')",
                     "elif cmd == 'run':",
                     "    sep = args.index('--')",
                     "    out_path = pathlib.Path(args[sep + 2])",
@@ -532,6 +537,7 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         env.pop("FAKE_COMPONENT_SIZE", None)
         env.pop("FAKE_COMPONENT_TEXT", None)
         env.pop("FAKE_PLANT_SYMLINK", None)
+        env.pop("FAKE_REWRITE_MANIFEST", None)
         env["CARGO_BIN"] = str(cargo_sh)
         env["RUSTC_BIN"] = str(rustc_sh)
         env["FAKE_PYTHON"] = sys.executable
@@ -546,6 +552,8 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
             env["COMPONENT_CAPSULE_OUT_DIR"] = str(out_dir)
         if plant_symlink is not None:
             env["FAKE_PLANT_SYMLINK"] = f"{plant_symlink[0]}={plant_symlink[1]}"
+        if rewrite_manifest is not None:
+            env["FAKE_REWRITE_MANIFEST"] = rewrite_manifest
 
         return subprocess.run(
             ["/bin/bash", str(ROOT / "scripts" / "build-component-capsule.sh"), str(target_capsule)],
@@ -1060,6 +1068,7 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
             timeout=30,
         )
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "Windows has no mkfifo FIFOs")
     def test_gate_reads_refuse_fifo_inputs_without_blocking(self) -> None:
         # perf1u1-r10 finding 2 class: every gate read checks the file type
         # before reading. A FIFO must be refused, not block the gate.
@@ -1186,6 +1195,103 @@ class StandardAppBundleBudgetTests(unittest.TestCase):
         unlisted = self._run_check("--release-root", str(staging), str(self.root))
         self.assertNotEqual(unlisted.returncode, 0)
         self.assertIn("no measured archive for standard app(s): documents", unlisted.stderr)
+
+    def test_build_component_capsule_refuses_a_manifest_changed_during_build(self) -> None:
+        # perf1u1-r13 finding 1: the shell captures the entrypoint before Cargo
+        # runs. A rewrite of capsule.json during the build must refuse before
+        # the staged component is measured or promoted.
+        manifest_path = self.capsule / "capsule.json"
+        original = json.loads(manifest_path.read_text(encoding="utf-8"))
+        rewritten = dict(original)
+        rewritten["entrypoint"] = "other.component.wasm"
+        prior = self.capsule / original["entrypoint"]
+        prior.write_bytes(b"prior-good")
+        result = self._run_build_script(
+            component_text="drift-attempt",
+            rewrite_manifest=json.dumps(rewritten),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("capsule.json changed during the build", result.stderr)
+        self.assertIn(original["entrypoint"], result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(prior.read_bytes(), b"prior-good")
+        self.assertFalse((self.capsule / "other.component.wasm").exists())
+        self.assertEqual(
+            json.loads(manifest_path.read_text(encoding="utf-8"))["entrypoint"],
+            "other.component.wasm",
+        )
+
+    def _pack_named_archive(
+        self,
+        staging: pathlib.Path,
+        name: str,
+        folder: pathlib.Path,
+    ) -> None:
+        artifacts = staging / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(artifacts / f"{name}.tar.gz", "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            tar.add(folder, arcname=name)
+        inventory_path = staging / "components.json"
+        inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+        inventory["external"][name] = {
+            "install_path": f"capsules/{name}",
+            "platforms": {"*": {"release_path": f"{name}.tar.gz"}},
+        }
+        inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+
+    def test_release_root_keeps_the_bus_v1_exemption(self) -> None:
+        # perf1u1-r13 finding 2: a valid Bus v1 app is exempt from the 2 MiB
+        # Bus v2 budget in the directory gates, so release preparation must
+        # keep that exemption. Source-declared Bus v2 apps stay mandatory.
+        staging = self._release_staging({})
+        bus_v1 = self.root / "capsules" / "hello"
+        bus_v1.mkdir()
+        fixture = ROOT / "elastos" / "tests" / "fixtures" / "components" / "bus-v1"
+        shutil.copy(fixture / "capsule.json", bus_v1 / "capsule.json")
+        manifest = json.loads((bus_v1 / "capsule.json").read_text(encoding="utf-8"))
+        manifest["name"] = "hello"
+        (bus_v1 / "capsule.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (bus_v1 / manifest["entrypoint"]).write_bytes(b"\0" * (2 * 1024 * 1024 + 1))
+        self._pack_named_archive(staging, "hello", bus_v1)
+
+        ok = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("measured standard app archive documents.tar.gz", ok.stdout)
+        self.assertNotIn("hello.tar.gz", ok.stdout)
+
+        mixed = dict(manifest)
+        mixed["bus_contract"] = "Elastos:bus@v1"
+        (bus_v1 / "capsule.json").write_text(json.dumps(mixed), encoding="utf-8")
+        self._pack_named_archive(staging, "hello", bus_v1)
+        refused_case = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertNotEqual(refused_case.returncode, 0)
+        self.assertIn("bus_contract", refused_case.stderr)
+
+        spoofed = dict(manifest)
+        spoofed["wit_world_sha256"] = json.loads(
+            (self.capsule / "capsule.json").read_text(encoding="utf-8")
+        )["wit_world_sha256"]
+        (bus_v1 / "capsule.json").write_text(json.dumps(spoofed), encoding="utf-8")
+        self._pack_named_archive(staging, "hello", bus_v1)
+        refused_hash = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertNotEqual(refused_hash.returncode, 0)
+        self.assertIn("wit_world_sha256", refused_hash.stderr)
+
+        (bus_v1 / "capsule.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self._pack_named_archive(staging, "hello", bus_v1)
+        restored = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+
+        incomplete = self.root / "packing" / "notes"
+        incomplete.mkdir(parents=True)
+        (incomplete / "capsule.json").write_text(
+            json.dumps({"role": "app", "name": "notes", "type": "wasm"}),
+            encoding="utf-8",
+        )
+        self._pack_named_archive(staging, "notes", incomplete)
+        refused_incomplete = self._run_check("--release-root", str(staging), str(self.root))
+        self.assertNotEqual(refused_incomplete.returncode, 0)
+        self.assertIn("must be a Bus v2 standard app bundle", refused_incomplete.stderr)
 
 
 if __name__ == "__main__":

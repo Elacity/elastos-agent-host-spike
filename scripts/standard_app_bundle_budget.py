@@ -244,6 +244,14 @@ def is_standard_app_bundle(manifest: dict) -> bool:
     )
 
 
+def is_bus_v1_app_bundle(manifest: dict) -> bool:
+    return (
+        manifest.get("role") in ("app", "viewer")
+        and manifest.get("execution") == "component"
+        and manifest.get("bus_contract") == "elastos:bus@v1"
+    )
+
+
 def safe_relative_parts(
     raw: object, field_name: str, label: str, *, trim: bool = False
 ) -> list[str]:
@@ -626,9 +634,11 @@ def check_release_root(staging: pathlib.Path, root: pathlib.Path) -> list[str]:
     """Measure every standard app archive the release inventory ships.
 
     Archives are chosen by inventory and manifest metadata, never by product
-    name: any capsule archive whose manifest is an app or viewer that is not a
-    declared web projection must be a measured Bus v2 standard app, and every
-    standard app the source declares must ship a measured archive.
+    name. Validated Bus v2 standard apps are measured. Validated Bus v1 apps
+    keep the same exemption as the directory gates. An app or viewer that is
+    neither a declared web projection nor a validated Bus v1 bundle must be a
+    measured Bus v2 standard app, and every standard app the source declares
+    must ship a measured archive.
     """
     raw = read_regular_file(staging / "components.json", "release components.json")
     try:
@@ -671,17 +681,29 @@ def check_release_root(staging: pathlib.Path, root: pathlib.Path) -> list[str]:
                     )
                 continue
             manifest = archive_manifest(archive)
-            candidate = declared or (
-                manifest is not None
-                and manifest.get("role") in ("app", "viewer")
-                and not is_projection(manifest)
-            )
-            if not candidate:
+            if declared or (manifest is not None and is_standard_app_bundle(manifest)):
+                # Guarded by test_release_root_measures_every_standard_app_archive_by_metadata
+                # and test_release_root_refuses_a_source_standard_app_without_a_measured_archive.
+                check_archive(archive, root)
+                measured.append(release_path)
+                measured_names.add(name)
+                measured_names.add(install_path.split("/", 1)[1])
                 continue
-            check_archive(archive, root)
-            measured.append(release_path)
-            measured_names.add(name)
-            measured_names.add(install_path.split("/", 1)[1])
+            if manifest is None or is_projection(manifest):
+                continue
+            if manifest.get("role") not in ("app", "viewer"):
+                continue
+            # Guarded by test_release_root_keeps_the_bus_v1_exemption.
+            label = f"{archive}: capsule.json"
+            validate_manifest_metadata(manifest, label)
+            verify_component_wit_hash(manifest, root, label)
+            if is_bus_v1_app_bundle(manifest):
+                continue
+            raise SystemExit(
+                f"{archive}: release capsule must be a Bus v2 standard app bundle "
+                "(role app or viewer, type wasm, execution component, "
+                "runtime_abi elastos.component/v1, bus_contract elastos:bus@2.0.0)"
+            )
     missing = sorted(
         name for name, folder in expected.items()
         if name not in measured_names and folder not in measured_names

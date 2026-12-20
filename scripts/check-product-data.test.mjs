@@ -802,7 +802,7 @@ function copyProductionGateScripts(fixture) {
   }
 }
 
-test("product data production checks require built standard app components after a build", () => {
+test("product data production checks require built standard app components after a build", { skip: process.platform === "win32" ? "Windows has no /bin/bash" : false }, () => {
   const fixture = realpathSync(dataFixture());
   try {
     copyProductionGateScripts(fixture);

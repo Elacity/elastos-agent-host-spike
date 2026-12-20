@@ -102,6 +102,22 @@ PY
 ENTRYPOINT="${BUILD_META%%$'\t'*}"
 BUS_CONTRACT="${BUILD_META#*$'\t'}"
 
+# Snapshot the manifest bytes the entrypoint above was read from. Cargo can
+# rewrite capsule.json, so the bytes that ship must be these same bytes.
+MANIFEST_SHA256="$(python3 - "$MANIFEST" "$ROOT" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(sys.argv[2]) / "scripts"))
+import standard_app_bundle_budget as budget
+
+path = pathlib.Path(sys.argv[1])
+raw = budget.read_regular_file(path, f"{path}: capsule.json")
+print(hashlib.sha256(raw).hexdigest())
+PY
+)"
+
 # Production builds write beside the sources. A test sets this so `cargo test`
 # can componentize without rewriting the source tree.
 OUT_DIR="${COMPONENT_CAPSULE_OUT_DIR:-$CAPSULE_DIR}"
@@ -218,6 +234,26 @@ PY
 # Source-home and release builds documents through this script, not capsule build.
 # Check the staged component before promoting into OUT_DIR so an oversized build
 # never writes or clobbers OUT_DIR/$ENTRYPOINT or prints a digest.
+# Refuse a rewritten manifest first: the helper measures the current
+# capsule.json, while promotion still writes the entrypoint captured above.
+# Guarded by test_build_component_capsule_refuses_a_manifest_changed_during_build.
+python3 - "$MANIFEST" "$MANIFEST_SHA256" "$ENTRYPOINT" "$ROOT" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(sys.argv[4]) / "scripts"))
+import standard_app_bundle_budget as budget
+
+path = pathlib.Path(sys.argv[1])
+expected = sys.argv[2]
+entrypoint = sys.argv[3]
+raw = budget.read_regular_file(path, f"{path}: capsule.json")
+if hashlib.sha256(raw).hexdigest() != expected:
+    raise SystemExit(
+        f"{path}: capsule.json changed during the build; refusing to write {entrypoint}"
+    )
+PY
 python3 "$ROOT/scripts/standard_app_bundle_budget.py" \
     "$CAPSULE_DIR" "$ROOT" "$STAGED_COMPONENT" "$BUILD_ROOT"
 
