@@ -1,2 +1,2 @@
-delta = 41
-reason = "SEC-CON-1 unit 3 holds liveness locks for engine and broker sockets and recovers orphan IPC directories at Home startup"
+delta = 75
+reason = "SEC-CON-1 unit 3 locks each directory while publishing the liveness marker and recovers idle engine and broker sockets at startup"

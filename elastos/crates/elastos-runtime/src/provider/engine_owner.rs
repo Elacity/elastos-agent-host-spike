@@ -496,8 +496,6 @@ fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File), StartRefusal> {
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(fs::canonicalize("/tmp").map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())?;
-    fs::set_permissions(bind.path(), fs::Permissions::from_mode(0o700))
-        .map_err(|error| error.to_string())?;
     let bind_lock = super::checked_executable::create_ipc_liveness_lock(bind.path())
         .map_err(|error| format!("engine start refused: {error}"))?;
     Ok((bind, bind_lock))

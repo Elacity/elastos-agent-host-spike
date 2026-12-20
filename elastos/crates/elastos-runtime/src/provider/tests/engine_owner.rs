@@ -1608,7 +1608,7 @@ fn engine_ipc_owner_survives_startup() {
 }
 
 fn assert_ipc_recovery(home: &std::path::Path) {
-    use std::os::unix::fs::OpenOptionsExt;
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
     let make_dir = |prefix: &str, root: PathBuf| {
         let dir = tempfile::Builder::new()
             .prefix(prefix)
@@ -1616,18 +1616,8 @@ fn assert_ipc_recovery(home: &std::path::Path) {
             .tempdir_in(root)
             .unwrap();
         fs::write(dir.path().join("0.sock"), b"keep").unwrap();
-        let lock = fs::File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o000)
-            .open(dir.path().join(".copy-live.lock"))
-            .unwrap();
-        assert_eq!(
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
-        lock.set_permissions(fs::Permissions::from_mode(0o600))
-            .unwrap();
+        let lock = super::super::checked_executable::create_ipc_liveness_lock(dir.path()).unwrap();
+        assert_ipc_live(dir.path());
         (dir, lock)
     };
     let (bind, bind_lock) = make_dir("engine-bind-", "/tmp".into());
