@@ -124,8 +124,18 @@ pub(crate) fn validate_store(store: &Store) -> anyhow::Result<()> {
 // consume another card's headroom. Use the same pretty serializer as custody.
 #[cfg(unix)]
 fn validate_approval_capacity(store: &mut Store) -> anyhow::Result<()> {
+    const INBOX: &str = "localhost://inbox";
     let pending = std::mem::take(&mut store.pending);
     for (cid, request) in &pending {
+        // Size both copies of an Inbox ask with the longer spelling. Keep
+        // the stored request and the bytes used for step-up intact.
+        let mut request = request.clone();
+        for ask in &mut request.asks {
+            let end = ask.rfind(" (").unwrap_or(ask.len());
+            if elastos_common::localhost::canonicalize_resource_uri(&ask[..end]) == INBOX {
+                ask.replace_range(..end, INBOX);
+            }
+        }
         // Runtime-minted person/session ids fit 69 bytes; passkey proof ids
         // include an RP id capped at 253 bytes (auth.rs). 512 control bytes
         // conservatively cover each field, including worst-case JSON escaping.
@@ -138,9 +148,9 @@ fn validate_approval_capacity(store: &mut Store) -> anyhow::Result<()> {
             proof_binding_id: Some(identity.clone()),
             session_id: Some(identity.clone()),
             challenge_id: Some(cid.clone()),
-            capsule_id: Some("elastos://inbox".into()),
+            capsule_id: Some(INBOX.into()),
             result: "approved".into(),
-            reason: serde_json::to_string(request)?,
+            reason: serde_json::to_string(&request)?,
             occurred_at: u64::MAX,
             // Ed25519 did:key and base64 signature fit within these bounds.
             signer_did: Some(identity.clone()),
@@ -149,7 +159,7 @@ fn validate_approval_capacity(store: &mut Store) -> anyhow::Result<()> {
         store.grants.insert(
             cid.clone(),
             Grant {
-                request: request.clone(),
+                request,
                 granted_by_principal_id: identity.clone(),
                 proof_binding_id: identity,
                 granted_at: u64::MAX,
@@ -864,6 +874,49 @@ mod tests {
         assert_eq!(fs::read(path(dir.path())).unwrap(), before);
         assert_eq!(pending(dir.path()).unwrap().len(), 1);
     }
+    #[test]
+    fn ns1_install_refuses_a_folder_before_custody() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("data");
+        let mut invalid = surface();
+        invalid.provides = Some("localhost://users/*".into());
+        let err = record_staged_provider(&data, "cid", "did:key:test", &invalid).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"provides "localhost://users/*" names a Home folder"#
+        );
+        assert!(!data.exists());
+    }
+
+    #[test]
+    fn ns1_inbox_aliases_reserve_the_same_approval_bytes() {
+        // Pretty v1 store with this approved request, a full audit reserve and
+        // an empty padding value. Each extra ASCII byte is stored exactly once.
+        const FIXED_BYTES: usize = 22_705;
+        for uri in ["localhost://inbox", "elastos://inbox"] {
+            let mut store = empty();
+            let mut card = request();
+            card.asks.push(format!("{uri} (read)"));
+            store.pending.insert(card.bundle_cid.clone(), card);
+            store
+                .replacements
+                .insert("next".into(), "x".repeat(MAX_BYTES - FIXED_BYTES));
+            let before = serde_json::to_vec_pretty(&store).unwrap();
+            validate_approval_capacity(&mut store).unwrap();
+            assert_eq!(serde_json::to_vec_pretty(&store).unwrap(), before);
+            store.replacements.get_mut("next").unwrap().push('x');
+            let before = serde_json::to_vec_pretty(&store).unwrap();
+            assert_eq!(
+                validate_approval_capacity(&mut store)
+                    .unwrap_err()
+                    .to_string(),
+                "provider install store is full",
+                "{uri}"
+            );
+            assert_eq!(serde_json::to_vec_pretty(&store).unwrap(), before);
+        }
+    }
+
     #[test]
     fn provider_install_capacity_preflight_preserves_pending_store() {
         let mut store = empty();
