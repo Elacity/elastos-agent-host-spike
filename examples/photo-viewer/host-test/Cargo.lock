@@ -1622,6 +1622,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastos-module-record"
+version = "2.0.2"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "elastos-namespace"
 version = "2.0.2"
 dependencies = [
@@ -1782,6 +1793,7 @@ dependencies = [
  "elastos-crosvm",
  "elastos-identity",
  "elastos-model-contract",
+ "elastos-module-record",
  "elastos-namespace",
  "elastos-protected-content-contracts",
  "elastos-protected-content-custody",
@@ -1829,6 +1841,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wasm-encoder 0.254.2",
  "wasmparser 0.254.2",
  "webpki-roots 1.0.12",
  "wit-component 0.247.0",

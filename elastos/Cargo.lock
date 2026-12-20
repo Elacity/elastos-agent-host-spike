@@ -1877,6 +1877,7 @@ dependencies = [
  "elastos-compute",
  "elastos-crosvm",
  "elastos-identity",
+ "elastos-module-record",
  "elastos-model-contract",
  "elastos-namespace",
  "elastos-protected-content-contracts",

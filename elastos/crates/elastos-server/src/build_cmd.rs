@@ -6,9 +6,12 @@ use std::process::{Command, Stdio};
 use elastos_common::{
     CapsuleExecution, CapsuleManifest, CapsuleRuntimeAbi, ELASTOS_BUS_V2_CONTRACT,
 };
+use elastos_module_record::{ModuleDependency, MAX_DEPENDENCIES};
 use sha2::{Digest, Sha256};
 
-mod encode;
+pub(crate) mod encode;
+#[path = "../../../tools/componentize/src/sign.rs"]
+mod sign;
 
 const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
@@ -18,6 +21,7 @@ pub struct BuildOptions {
     pub dir: PathBuf,
     pub out: Option<PathBuf>,
     pub json: bool,
+    pub sign_key_file: Option<PathBuf>,
 }
 
 pub fn run(dir: PathBuf) -> anyhow::Result<()> {
@@ -25,7 +29,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let (manifest, _) = checked_entry(&dir)?;
     let entry = Path::new(&manifest.entrypoint);
     contained_output(&dir, entry)?;
-    let component = build_component(&dir)?;
+    let component = build_component(&dir, &Modules::new())?;
     let out = write_component(&dir, entry, &component)?;
     println!(
         "{}  {}",
@@ -46,8 +50,21 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     checked_bundle_path(&dir, &out)?;
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
-    let component = build_component(&dir)?;
-    let cid = assemble_clean_bundle(&dir, &manifest, &bytes, &component, &out)?;
+    let modules = collect_modules(&dir)?;
+    let key = options.sign_key_file.as_deref();
+    let seed = key.map(signing_seed).transpose()?;
+    let mut component = build_component(&dir, &modules)?;
+    if let Some(seed) = seed {
+        let deps: Vec<_> = modules
+            .iter()
+            .map(|(name, bytes)| ModuleDependency { name, bytes })
+            .collect();
+        let signed = sign::sign_validated_wasm(seed.bytes(), &manifest.name, &component, &deps)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        debug_assert!(signed.wasm.ends_with(&signed.record));
+        component = signed.wasm;
+    }
+    let cid = assemble_clean_bundle(&dir, &manifest, &bytes, &component, &modules, &out)?;
     if options.json {
         let receipt = serde_json::json!({
             "bundle_cid": cid,
@@ -61,7 +78,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
+fn build_component(dir: &Path, modules: &Modules) -> anyhow::Result<Vec<u8>> {
     // One byte past the embedded contract is enough to tell a longer file
     // from a match, and the read stops there.
     // A missing file is a contract mismatch. Permission errors and other I/O
@@ -81,6 +98,10 @@ fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("the build directory must stay outside the capsule");
     }
     let remaps = remap_rustflags(dir, &target_dir, home_folder)?;
+    for (name, bytes) in modules {
+        scan_forbidden_host_paths(bytes, &remaps.forbidden_paths)
+            .map_err(|_| anyhow::anyhow!("module {name} contains an unremapped host path"))?;
+    }
     let built = cargo(dir)
         .args([
             "build",
@@ -255,6 +276,7 @@ fn assemble_clean_bundle(
     manifest: &CapsuleManifest,
     manifest_bytes: &[u8],
     component_bytes: &[u8],
+    modules: &Modules,
     out_dir: &Path,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
@@ -287,6 +309,13 @@ fn assemble_clean_bundle(
             let copied = std::io::copy(&mut file.take(meta.len() + 1), &mut output)?;
             anyhow::ensure!(copied == meta.len(), "icon size changed during build");
         }
+    }
+    for (name, bytes) in modules {
+        left = left
+            .checked_sub(bytes.len() as u64)
+            .context("bundle exceeds byte budget")?;
+        let path = Path::new("modules").join(format!("{name}.wasm"));
+        bundle_file(staging.path(), &path, true)?.write_all(bytes)?;
     }
     let cid = elastos_server::stage_cmd::bundle_cid(staging.path())?;
     std::fs::rename(staging.path(), dest)?;
@@ -837,6 +866,77 @@ fn rustc_sysroot(dir: &Path) -> anyhow::Result<String> {
     Ok(sysroot.to_string())
 }
 
+type Modules = std::collections::BTreeMap<String, Vec<u8>>;
+
+fn module_name(leaf: &std::ffi::OsStr) -> anyhow::Result<&str> {
+    use anyhow::Context;
+    let leaf = leaf.to_str().context("module file name must be UTF-8")?;
+    let name = leaf.strip_suffix(".wasm").unwrap_or_default();
+    anyhow::ensure!(
+        (1..=128).contains(&name.len())
+            && !name.starts_with('.')
+            && !name.ends_with('.')
+            && !name.contains("..")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        "invalid module file name: {leaf}"
+    );
+    Ok(name)
+}
+
+fn collect_modules(dir: &Path) -> anyhow::Result<Modules> {
+    use anyhow::Context;
+    use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
+    use std::io::Read;
+
+    let root = dir.join("modules");
+    let mut modules = Modules::new();
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(modules),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => anyhow::ensure!(meta.is_dir(), "modules must be a directory without links"),
+    }
+    let mut left = BUNDLE_WALK_BUDGET.max_total_bytes;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let leaf = entry.file_name();
+        let name = module_name(&leaf)?;
+        anyhow::ensure!(
+            modules.len() < MAX_DEPENDENCIES,
+            "too many module dependencies"
+        );
+        let path = Path::new("modules").join(&leaf);
+        let regular = || format!("modules/{name}.wasm must be a regular file");
+        anyhow::ensure!(entry.file_type()?.is_file(), regular());
+        let file = bundle_file(dir, &path, false)?;
+        let meta = file.metadata()?;
+        anyhow::ensure!(meta.is_file(), regular());
+        left = left
+            .checked_sub(meta.len())
+            .context("bundle exceeds byte budget")?;
+        let mut bytes = Vec::new();
+        file.take(meta.len() + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 == meta.len(),
+            "modules/{name}.wasm changed during build"
+        );
+        anyhow::ensure!(
+            modules.insert(name.to_owned(), bytes).is_none(),
+            "duplicate module: {name}"
+        );
+    }
+    Ok(modules)
+}
+
+fn signing_seed(path: &Path) -> anyhow::Result<sign::SecretSeed> {
+    anyhow::ensure!(
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()),
+        "choose a regular signing key file"
+    );
+    sign::read_seed_file(path).map_err(|_| anyhow::anyhow!("cannot read a 32-byte signing key"))
+}
+
 fn cargo_failed(verb: &str, output: &std::process::Output) -> anyhow::Error {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = if stderr.trim().is_empty() {
@@ -1045,7 +1145,13 @@ mod tests {
             return;
         }
 
-        for (custom, json) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (custom, json, signed) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             with_fake_cargo(&bus_v2_core(), |project| {
                 let dir = project.canonicalize().unwrap();
                 let stray = dir.join("hello.component.wasm");
@@ -1056,6 +1162,19 @@ mod tests {
                 } else {
                     dir.join("dist/bundle")
                 };
+                let key = dir.with_file_name("test key");
+                let pins = [
+                    ("HELPERS", b"first".as_slice()),
+                    ("myHelper.v2", b"second".as_slice()),
+                ];
+                if signed {
+                    std::fs::write(&key, [7; 32]).unwrap();
+                    args.extend(["--sign-key-file", key.to_str().unwrap()]);
+                    std::fs::create_dir(dir.join("modules")).unwrap();
+                    for (name, bytes) in pins.iter().rev() {
+                        std::fs::write(dir.join(format!("modules/{name}.wasm")), bytes).unwrap();
+                    }
+                }
                 if custom {
                     args.extend(["--out", out.to_str().unwrap()]);
                 }
@@ -1080,6 +1199,25 @@ mod tests {
                     assert_eq!(receipt["bundle_cid"], cid);
                     assert_eq!(receipt["bundle_dir"], out.to_str().unwrap());
                     let component = std::fs::read(out.join("hello.component.wasm")).unwrap();
+                    if signed {
+                        use elastos_module_record::{
+                            encode_ed25519_did_key, verify_signed_wasm, ModuleDependency,
+                        };
+                        let public =
+                            ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+                        let did = encode_ed25519_did_key(public.as_bytes()).unwrap();
+                        let deps = pins.map(|(name, bytes)| {
+                            assert_eq!(
+                                std::fs::read(out.join(format!("modules/{name}.wasm"))).unwrap(),
+                                bytes
+                            );
+                            ModuleDependency { name, bytes }
+                        });
+                        assert_eq!(
+                            verify_signed_wasm(&component, &deps, &[&did]).unwrap().name,
+                            "hello"
+                        );
+                    }
                     assert_eq!(
                         receipt["component_sha256"],
                         hex::encode(Sha256::digest(component))
@@ -1247,6 +1385,7 @@ pub fn cabi_realloc(_: i32, _: i32, _: i32, _: i32) -> i32 { 0 }
                         dir: dir.to_owned(),
                         out: Some(out.clone()),
                         json: true,
+                        sign_key_file: None,
                     })
                     .unwrap();
                     (
@@ -1355,6 +1494,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                         dir,
                         out: Some(out.clone()),
                         json: true,
+                        sign_key_file: None,
                     });
                     assert!(
                         matches!(&result, Err(e) if e.to_string().contains("unremapped host path")),
@@ -1388,6 +1528,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                 out: Some(dir.with_file_name("out")),
                 dir,
                 json: true,
+                sign_key_file: None,
             })
             .unwrap();
             return;
@@ -1463,6 +1604,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                     dir: dir.to_owned(),
                     out: None,
                     json: false,
+                    sign_key_file: None,
                 })
             };
             let out = dir.join("dist/bundle");
@@ -2346,5 +2488,136 @@ fail("unexpected cargo command " + command)
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout}{stderr}");
         assert!(!dir.path().join("hello/hello.component.wasm").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capsule_build_copies_modules_and_refuses_a_symlink_by_name() {
+        use std::fs;
+        with_fake_cargo(&bus_v2_core(), |project| {
+            let dir = project.canonicalize().unwrap();
+            let out = dir.with_file_name("out");
+            let helper = dir.join("modules/helper.wasm");
+            fs::create_dir(dir.join("modules")).unwrap();
+            let bytes = b"\0asm\x01\0\0\0";
+            fs::write(&helper, bytes).unwrap();
+            let build = |out: &Path| {
+                super::run_with_options(super::BuildOptions {
+                    dir: dir.clone(),
+                    out: Some(out.to_owned()),
+                    json: true,
+                    sign_key_file: None,
+                })
+            };
+            build(&out).unwrap();
+            let copy = out.join("modules/helper.wasm");
+            assert!(copy.is_file(), "bundle is missing modules/helper.wasm");
+            assert_eq!(fs::read(copy).unwrap(), bytes);
+            assert_eq!(fs::read(&helper).unwrap(), bytes);
+            fs::remove_file(&helper).unwrap();
+            std::os::unix::fs::symlink("../capsule.json", helper).unwrap();
+            let refused = dir.with_file_name("refused");
+            assert_eq!(
+                build(&refused).unwrap_err().to_string(),
+                "modules/helper.wasm must be a regular file"
+            );
+            assert!(!refused.exists());
+            // Also exercise the open if a link replaces a checked directory entry.
+            let err =
+                super::bundle_file(&dir, Path::new("modules/helper.wasm"), false).unwrap_err();
+            assert_eq!(err.downcast_ref(), Some(&nix::errno::Errno::ELOOP));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capsule_build_checks_modules_before_publication() {
+        use std::fs;
+        with_fake_cargo(&bus_v2_core(), |project| {
+            let dir = project.canonicalize().unwrap();
+            let out = dir.with_file_name("out");
+            let root = dir.join("modules");
+            let refuse = |key, reason: &str| {
+                let err = super::run_with_options(super::BuildOptions {
+                    dir: dir.clone(),
+                    out: Some(out.clone()),
+                    json: true,
+                    sign_key_file: key,
+                })
+                .unwrap_err();
+                assert_eq!(err.to_string(), reason);
+                assert!(!out.exists());
+            };
+            let key = dir.with_file_name("private key: 🔒");
+            refuse(Some(key.clone()), "choose a regular signing key file");
+            fs::write(&key, [0; 33]).unwrap();
+            refuse(Some(key), "cannot read a 32-byte signing key");
+            std::os::unix::fs::symlink("src", &root).unwrap();
+            refuse(None, "modules must be a directory without links");
+            fs::remove_file(&root).unwrap();
+            fs::create_dir(&root).unwrap();
+            use std::os::unix::ffi::OsStrExt;
+            let invalid = std::ffi::OsStr::from_bytes(b"bad\xff.wasm");
+            let err = super::module_name(invalid).unwrap_err();
+            assert_eq!(err.to_string(), "module file name must be UTF-8");
+            for leaf in [
+                "x.WASM",
+                ".wasm",
+                "..wasm",
+                "...wasm",
+                "a..b.wasm",
+                "a?.wasm",
+                "a#.wasm",
+                "[::1].wasm",
+                "name with spaces.wasm",
+                "💡.wasm",
+                &format!("{}.wasm", "a".repeat(129)),
+            ] {
+                fs::write(root.join(leaf), []).unwrap();
+                refuse(None, &format!("invalid module file name: {leaf}"));
+                fs::remove_file(root.join(leaf)).unwrap();
+            }
+            let helper = root.join("helper.wasm");
+            fs::create_dir(&helper).unwrap();
+            refuse(None, "modules/helper.wasm must be a regular file");
+            fs::remove_dir(&helper).unwrap();
+            fs::write(&helper, dir.to_str().unwrap()).unwrap();
+            refuse(None, "module helper contains an unremapped host path");
+            let limit = elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes;
+            fs::File::create(&helper)
+                .unwrap()
+                .set_len(limit + 1)
+                .unwrap();
+            refuse(None, "bundle exceeds byte budget");
+            fs::write(&helper, []).unwrap();
+            for i in 1..super::MAX_DEPENDENCIES {
+                fs::write(root.join(format!("m{i}.wasm")), []).unwrap();
+            }
+            assert_eq!(
+                super::collect_modules(&dir).unwrap().len(),
+                super::MAX_DEPENDENCIES
+            );
+            fs::write(root.join("extra.wasm"), []).unwrap();
+            refuse(None, "too many module dependencies");
+        });
+    }
+
+    #[tokio::test]
+    async fn capsule_build_refuses_inline_keys() {
+        use clap::Parser;
+        for flag in ["--sign-key", "--key", "--private-key", "--signing-key"] {
+            let cli = crate::Cli::try_parse_from([
+                "elastos",
+                "capsule",
+                "build",
+                &format!("{flag}=secret"),
+            ])
+            .unwrap();
+            let err = crate::run_cli(cli).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "pass the signing key in a file with --sign-key-file"
+            );
+        }
     }
 }
