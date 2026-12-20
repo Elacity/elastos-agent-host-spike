@@ -461,6 +461,7 @@ mod tests {
             runtime_abi: None,
             bus_contract: None,
             wit_world_sha256: None,
+            wit_interfaces: Default::default(),
             execution: None,
             projections: Vec::new(),
             entrypoint: "main.wasm".to_string(),

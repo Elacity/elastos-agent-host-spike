@@ -186,9 +186,18 @@ coords_path = data / 'home-runtime-coords.json'
 assert not os.path.lexists(coords_path), 'Remove stale home-runtime-coords.json before this test'
 assert shutil.disk_usage(data).free >= 6 * 1024**3, 'Build estimate 4 GiB plus 2 GiB reserve required'
 assert 'wasm32-unknown-unknown' in run('rustup', 'target', 'list', '--installed')
+def prepare_work(work):
+    # The CLI creates its private Cargo target under TMPDIR. Cargo cannot
+    # put a path containing ':' on the dynamic library search path.
+    scratch = work
+    if os.pathsep in str(work):
+        scratch = Path('/tmp')
+        if shutil.disk_usage(scratch).free < 6 * 1024**3:
+            raise RuntimeError('Cargo temporary volume needs 4 GiB plus 2 GiB reserve')
+    work.mkdir(mode=0o700)
+    return str(scratch)
 work = data / ('kt3-journey-' + secrets.token_hex(6))
-work.mkdir(mode=0o700)
-env.update(CARGO_TARGET_DIR=str(work / 'build'), CARGO_BUILD_BUILD_DIR=str(work / 'build-cache'))
+build_tmpdir = prepare_work(work)
 if mode == 'cold':
     env['CARGO_HOME'] = str(work / 'cargo-cache')
 receipt = dict(machine=platform.node(), platform=platform.platform(), architecture=platform.machine(), release=run(binary, '--version').strip(),
@@ -261,7 +270,7 @@ def build():
     common = run('git', '-C', source, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
     with (Path(common) / 'local-ai-heavy-build.lock').open('a') as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return run(binary, 'capsule', 'build', cwd=capsule)
+        return run(binary, 'capsule', 'build', cwd=capsule, env=dict(env, TMPDIR=build_tmpdir))
 def frame():
     starter = [
         dict(kind='heading', level=1, spans=[dict(style='plain', text='Starter')]),

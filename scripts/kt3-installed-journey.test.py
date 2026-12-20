@@ -11,6 +11,7 @@ import json
 from contextlib import suppress
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from unittest.mock import Mock, call, patch
 
 SCRIPT = Path(__file__).with_name('kt3-installed-journey.sh')
 BODY = SCRIPT.read_text().split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
-NAMES = {'process_table', 'ProcessTree', 'run', 'remember_home_processes',
+NAMES = {'process_table', 'ProcessTree', 'run', 'remember_home_processes', 'prepare_work',
          'stop_home', 'cleanup_and_receipt', 'handle_signal', 'step', 'build', 'frame'}
 PROGRAM = ast.parse(BODY)
 DEFINITIONS = ast.Module(body=[node for node in PROGRAM.body
@@ -30,7 +31,7 @@ DEFINITIONS = ast.Module(body=[node for node in PROGRAM.body
 
 
 def production():
-    ns = dict(errno=errno, os=os, signal=signal, subprocess=subprocess, tempfile=tempfile,
+    ns = dict(errno=errno, os=os, signal=signal, subprocess=subprocess, tempfile=tempfile, shutil=shutil,
               time=time, suppress=suppress, sys=sys, json=json, Path=Path, fcntl=fcntl,
               env=dict(os.environ), trees=[], STOP_SIGNALS=(signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
     exec(compile(DEFINITIONS, str(SCRIPT), 'exec'), ns)
@@ -38,6 +39,60 @@ def production():
 
 
 class JourneyTests(unittest.TestCase):
+    def test_build_uses_private_scratch_on_checked_volume(self):
+        with tempfile.TemporaryDirectory(prefix='owner space 🌱 ') as directory:
+            for mode in ('warm', 'cold'):
+                with self.subTest(mode=mode):
+                    work = Path(directory) / mode
+                    capsule = work / 'kt3-resident'
+                    env = dict(TMPDIR='/other-volume', CARGO_NET_OFFLINE=str(mode == 'warm').lower())
+                    if mode == 'cold':
+                        env['CARGO_HOME'] = str(work / 'cargo-cache')
+                    ns = production()
+                    ns['build_tmpdir'] = ns['prepare_work'](work)
+                    self.assertEqual(work.stat().st_mode & 0o777, 0o700)
+                    ns.update(work=work, capsule=capsule, source=work, binary='elastos',
+                              env=env.copy(), run=Mock(side_effect=[directory, 'built']))
+                    self.assertEqual(ns['build'](), 'built')
+                    ns['run'].assert_called_with('elastos', 'capsule', 'build', cwd=capsule,
+                                                 env=dict(env, TMPDIR=str(work)))
+                    self.assertEqual(ns['env'], env)
+
+    def test_colon_in_home_uses_checked_cargo_scratch(self):
+        with tempfile.TemporaryDirectory(prefix='owner space: 🌱 ') as directory:
+            work = Path(directory) / 'journey'
+            ns = production()
+            ns.update(work=work, capsule=work / 'kt3-resident', source=work, binary='elastos',
+                      env={}, run=Mock(side_effect=[directory, 'built']))
+            with patch.object(shutil, 'disk_usage', return_value=Mock(free=6 * 1024**3)) as usage:
+                ns['build_tmpdir'] = ns['prepare_work'](work)
+                self.assertEqual(ns['build'](), 'built')
+                usage.assert_called_once_with(Path('/tmp'))
+            ns['run'].assert_called_with('elastos', 'capsule', 'build', cwd=ns['capsule'],
+                                         env=dict(TMPDIR='/tmp'))
+
+    def test_colon_in_home_refuses_short_scratch_before_build(self):
+        with tempfile.TemporaryDirectory(prefix='owner: ') as directory:
+            work = Path(directory) / 'journey'
+            with patch.object(shutil, 'disk_usage', return_value=Mock(free=6 * 1024**3 - 1)):
+                with self.assertRaisesRegex(RuntimeError, '^Cargo temporary volume needs 4 GiB plus 2 GiB reserve$'):
+                    production()['prepare_work'](work)
+            self.assertFalse(work.exists())
+
+    def test_build_scratch_follows_resolved_home_path(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as directory:
+            root = Path(directory)
+            for name in ('HOMES', 'homeDirs?#', 'Mixed Case 🌱', 'owner: one', '[::1]'):
+                with self.subTest(name=name):
+                    data = root / name
+                    data.mkdir()
+                    link = root / ('link-' + name.replace(':', '_'))
+                    link.symlink_to(data, target_is_directory=True)
+                    work = Path(f'{link}//./../{name}').resolve() / 'journey'
+                    with patch.object(shutil, 'disk_usage', return_value=Mock(free=6 * 1024**3)):
+                        scratch = production()['prepare_work'](work)
+                    self.assertEqual(scratch, '/tmp' if ':' in name else str(work))
+
     def test_installed_build_signs_and_stages_only_the_clean_bundle(self):
         # Run the script's complete sequence with the owner and Home supplied
         # by the fixture. The build takes the real lease in a private directory.
@@ -58,7 +113,7 @@ class JourneyTests(unittest.TestCase):
                             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return '{"cid":"built","signer_did":"publisher"}'
             ns = production()
-            ns.update(binary=binary, source=work, work=work, run=Mock(side_effect=command),
+            ns.update(binary=binary, source=work, work=work, env={}, build_tmpdir='/tmp', run=Mock(side_effect=command),
                       receipt=dict(steps=[]), gateway=Mock(child=Mock(pid=456)), coords_path=coords,
                       start_home=Mock(), approve=Mock(), cleanup_and_receipt=Mock(), frame=Mock(),
                       getpass=Mock(), HOME_URL='http://localhost:61883', print=Mock(),
@@ -68,7 +123,7 @@ class JourneyTests(unittest.TestCase):
             self.assertEqual(ns['run'].call_args_list, [
                 call(binary, 'init', 'kt3-resident', '--type', 'bus2', cwd=work),
                 call('git', '-C', work, 'rev-parse', '--path-format=absolute', '--git-common-dir'),
-                call(binary, 'capsule', 'build', cwd=capsule),
+                call(binary, 'capsule', 'build', cwd=capsule, env=dict(TMPDIR='/tmp')),
                 call(binary, 'sign-bundle', bundle, '--out', signature),
                 call(binary, 'stage-bundle', bundle, '--signature', signature)])
             self.assertEqual(ns['frame'].call_count, 2)
