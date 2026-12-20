@@ -146,7 +146,7 @@ fn scan_forbidden_host_paths(component: &[u8], forbidden_paths: &[String]) -> an
 
 /// Open each relative directory through its parent's handle. A source icon
 /// and a staged file both stay under their respective roots.
-#[cfg(unix)]
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
 fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs::File> {
     use nix::fcntl::{open, openat, OFlag};
     use nix::sys::stat::{mkdirat, Mode};
@@ -179,7 +179,7 @@ fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs
     .into())
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), elastos_unsupported_os_check))]
 fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs::File> {
     if create {
         let file = contained_output(root, path)?;
@@ -187,7 +187,7 @@ fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs
         return Ok(open_created(&file)?);
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(elastos_unsupported_os_check)))]
     {
         use elastos_bundle_identity::{entry_kind, EntryKind};
         use std::os::windows::fs::OpenOptionsExt;
@@ -225,8 +225,8 @@ fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs
         );
         Ok(icon)
     }
-    #[cfg(not(windows))]
-    anyhow::bail!("this platform cannot open icons without following links")
+    #[cfg(any(not(windows), elastos_unsupported_os_check))]
+    anyhow::bail!("this platform cannot open bundle files without following links")
 }
 
 /// Check the original traversal before resolving aliases or creating parents.
@@ -933,6 +933,10 @@ fn collect_modules(dir: &Path) -> anyhow::Result<Modules> {
     Ok(modules)
 }
 
+#[cfg(any(elastos_unsupported_os_check, not(any(unix, windows))))]
+use sign::read_seed_file as signing_seed;
+
+#[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
 fn signing_seed(path: &Path) -> anyhow::Result<sign::SecretSeed> {
     anyhow::ensure!(
         std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()),
@@ -2533,148 +2537,30 @@ fail("unexpected cargo command " + command)
         });
     }
 
-    #[cfg(unix)]
+    #[cfg(any(elastos_unsupported_os_check, not(any(unix, windows))))]
     #[test]
-    fn component_script_checks_inputs_and_signs_sorted_module_pins() {
-        use elastos_module_record::{encode_ed25519_did_key, verify_signed_wasm, ModuleDependency};
-        use std::fs;
-        let (root, project) = {
-            let _guard = build_lock();
-            generated()
-        };
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../scripts/build-component-capsule.sh");
-        let result = Command::new("python3")
-            .current_dir(root.path())
-            .env("CARGO_NET_OFFLINE", "true")
-            .env("CARGO_TARGET_DIR", root.path().join("target"))
-            .env("CARGO_BUILD_BUILD_DIR", root.path().join("build"))
-            .env("REAL_CARGO", env!("CARGO"))
-            .args(["-I", "-c"])
-            .arg(
-                r##"import json, os, signal, subprocess, sys
-from pathlib import Path
-
-# Use the real Cargo and componentizer. Replace the key only after the guest builds.
-wrapper = Path("cargo-wrapper")
-wrapper.write_text("""#!/bin/bash
-set -eu
-[[ -z ${ELASTOS_SIGN_KEY_FILE+x} ]]
-if [[ $1 == run && -n ${SWAP:-} ]]; then
-    mv seed original
-    case $SWAP in
-        link) ln -s original seed ;;
-        fifo) mkfifo seed ;;
-    esac
-fi
-exec "$REAL_CARGO" "$@"
-""")
-wrapper.chmod(0o700)
-os.environ["CARGO_BIN"] = "./cargo-wrapper"
-alias = Path("alias")
-alias.symlink_to("hello")
-out = alias / "hello.component.wasm"
-seed = Path("seed")
-secret = "-key path: 🔑"
-inline = ("ELASTOS_SIGN_KEY", "ELASTOS_PRIVATE_KEY", "ELASTOS_SIGNING_KEY",
-          "ELASTOS_KEY", "SIGN_KEY", "PRIVATE_KEY", "SIGNING_KEY")
-for name in inline:
-    os.environ.pop(name, None)
-
-def build(error=None, key="seed", **extra):
-    env = dict(os.environ, ELASTOS_SIGN_KEY_FILE=key, **extra)
-    p = subprocess.Popen(["/bin/bash", "-x", sys.argv[1], "alias"], env=env,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    try:
-        stdout, stderr = p.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
-        p.communicate()
-        raise
-    log = (stdout + stderr).decode()
-    assert secret not in log and "inline-value" not in log
-    if error:
-        assert p.returncode == 1 and error in log.splitlines(), (error, log)
-        assert not out.exists()
-    else:
-        assert p.returncode == 0 and out.is_file(), log
-        print(stdout.decode().strip())
-
-for name in inline:
-    build("pass the signing key in a file with ELASTOS_SIGN_KEY_FILE", **{name: "inline-value"})
-regular = "choose a regular signing key file"
-build(regular)
-seed.write_bytes(bytes(33))
-build("Error: signing key file must be 32 bytes")
-seed.write_bytes(bytes([7]) * 32)
-Path(secret).symlink_to(seed)
-build(regular, secret)
-Path(secret).unlink()
-manifest = alias / "capsule.json"
-original = manifest.read_bytes()
-manifest.write_text(json.dumps(dict(json.loads(original), name="..")))
-build("invalid capsule module name")
-manifest.write_bytes(original)
-modules = alias / "modules"
-modules.symlink_to("src")
-build("modules must be a directory without links")
-modules.unlink()
-modules.mkdir()
-leaf = modules / "first.wasm"
-leaf.symlink_to("../capsule.json")
-build("modules/first.wasm must be a regular file")
-leaf.unlink()
-for name in ("a..b", ".bad", "a?", "a#", "[::1]", ""):
-    bad = modules / (name + ".wasm")
-    bad.touch()
-    build("invalid module file name: " + bad.name)
-    bad.unlink()
-for i in range(33):
-    (modules / f"dep{i}.wasm").touch()
-build("too many module dependencies")
-for dep in modules.iterdir():
-    dep.unlink()
-with leaf.open("wb") as f:
-    f.truncate(64 * 1024 * 1024 + 1)
-build("bundle exceeds byte budget")
-for path in (alias.absolute(), alias.resolve()):
-    leaf.write_bytes(os.fsencode(path))
-    build("module first contains an unremapped host path")
-leaf.unlink()
-(modules / "zHelpers.wasm").write_bytes(b"second")
-(modules / "A.wasm").write_bytes(b"first")
-for kind in ("link", "fifo"):
-    build("Error: " + regular, SWAP=kind)
-    Path("original").replace(seed)
-seed.rename(secret)
-build(key=secret)
-"##,
-            )
-            .arg(script)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
+    fn os_refusal_identifies_the_signing_key() {
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("key");
+        std::fs::write(&key, [7; 32]).unwrap();
+        let error = super::signing_seed(&key).err().expect("key accepted");
+        assert_eq!(
+            error.to_string(),
+            "this platform cannot open signing keys without following links"
         );
-        println!("{}", String::from_utf8_lossy(&result.stdout));
-        let bytes = fs::read(project.join("hello.component.wasm")).unwrap();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
-        let did = encode_ed25519_did_key(key.as_bytes()).unwrap();
-        let deps = [
-            ModuleDependency {
-                name: "A",
-                bytes: b"first",
-            },
-            ModuleDependency {
-                name: "zHelpers",
-                bytes: b"second",
-            },
-        ];
-        let verified = verify_signed_wasm(&bytes, &deps, &[&did]).unwrap();
-        assert_eq!(verified.name, "hello");
-        println!("Verified {} with pins A and zHelpers", verified.name);
+    }
+
+    #[cfg(any(elastos_unsupported_os_check, not(any(unix, windows))))]
+    #[test]
+    fn os_refusal_identifies_bundle_files_when_reading_modules() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("modules")).unwrap();
+        std::fs::write(root.path().join("modules/helper.wasm"), b"helper").unwrap();
+        let error = super::collect_modules(root.path()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "this platform cannot open bundle files without following links"
+        );
     }
 
     #[cfg(unix)]

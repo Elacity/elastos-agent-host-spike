@@ -41,7 +41,7 @@ impl Drop for SecretSeed {
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
 fn open_seed_file(path: &Path) -> anyhow::Result<File> {
     let mut options = File::options();
     options.read(true);
@@ -73,7 +73,7 @@ fn open_seed_file(path: &Path) -> anyhow::Result<File> {
     Ok(file)
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(any(elastos_unsupported_os_check, not(any(unix, windows))))]
 fn open_seed_file(_: &Path) -> anyhow::Result<File> {
     anyhow::bail!("this platform cannot open signing keys without following links")
 }
@@ -764,7 +764,7 @@ mod tests {
         assert_eq!(seed.bytes(), &[0u8; 32]);
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
     #[test]
     fn seed_file_refuses_a_link_to_a_valid_key() {
         #[cfg(unix)]
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(error.to_string(), "choose a regular signing key file");
     }
 
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(any(elastos_unsupported_os_check, not(any(unix, windows))))]
     #[test]
     fn seed_file_requires_a_platform_with_no_follow_open() {
         let error = read_seed_file(Path::new("key")).err().unwrap();
