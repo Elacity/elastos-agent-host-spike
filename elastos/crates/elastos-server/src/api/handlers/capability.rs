@@ -130,25 +130,19 @@ pub async fn request_capability(
 
     // A launch name is the Runtime's own to answer, at once, for the program
     // of a content launch. It is never a request for the shell, from anyone.
-    if input
-        .resource
-        .starts_with(crate::resource_bridge::LAUNCH_NAMES)
-    {
+    if crate::resource_bridge::is_launch_name(&input.resource) {
         return Err((
             StatusCode::NOT_FOUND,
             "no content launch binds this name".to_string(),
         ));
     }
 
-    if input.resource == "elastos://browser/internet" {
+    if crate::resource_bridge::asks_for_browser_internet(&input.resource) {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".into(),
             request_id: None,
             token: None,
-            reason: Some(
-                "An admin of this Home can allow Browser to use the internet from its request in Inbox."
-                    .into(),
-            ),
+            reason: Some(crate::resource_bridge::BROWSER_APPROVAL.into()),
         }));
     }
     if is_system_only_backend_resource(&input.resource) {
@@ -2407,6 +2401,7 @@ mod tests {
     async fn a_launch_name_is_never_put_to_the_shell() {
         let state = test_state();
         for (resource, action) in [
+            ("localhost://launch/content/*", "read"),
             ("elastos://launch/content/*", "read"),
             ("elastos://launch/content/images/01.png", "read"),
             ("elastos://launch/output/playlist.json", "write"),
@@ -2426,6 +2421,33 @@ mod tests {
             .unwrap_err();
             assert_eq!(refused.0, StatusCode::NOT_FOUND, "{resource}");
             assert_eq!(refused.1, "no content launch binds this name");
+        }
+        assert!(state.pending_store.list_pending().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ns1_browser_permission_stays_in_inbox() {
+        let state = test_state();
+        for resource in [
+            "localhost://browser/internet",
+            "elastos://browser/./internet",
+            "localhost://browser/*",
+        ] {
+            let result = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("browser".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: "execute".into(),
+                    reason: String::new(),
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(result.status, "denied", "{resource}");
+            assert_eq!(result.reason.as_deref(), Some("An admin of this Home can allow Browser to use the internet from its request in Inbox."));
+            assert!(result.request_id.is_none() && result.token.is_none());
         }
         assert!(state.pending_store.list_pending().await.is_empty());
     }
@@ -2493,6 +2515,10 @@ mod tests {
     async fn generic_wallet_capability_requests_fail_before_pending() {
         let state = test_state();
         for (resource, action) in [
+            ("localhost://wallet/*", "read"),
+            ("localhost://wallet/meta/status", "write"),
+            ("localhost://wallet?x", "read"),
+            ("localhost://wallet#x", "read"),
             ("elastos://wallet/*", "read"),
             ("elastos://wallet/account/list", "read"),
             ("elastos://wallet/proof/challenge", "read"),

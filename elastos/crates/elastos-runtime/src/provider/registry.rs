@@ -1507,7 +1507,12 @@ impl ProviderRegistry {
             }
         }
 
-        if let Some((sub_name, sub_path)) = Self::namespace_path(&scheme, &path, uri)? {
+        // Only listing can address the file provider's empty root path.
+        let namespace = match (uri, action) {
+            ("localhost://", ResourceAction::List) => None,
+            _ => Self::namespace_path(&scheme, &path, uri)?,
+        };
+        if let Some((sub_name, sub_path)) = namespace {
             if let Some(provider) = self.namespace_provider(sub_name).await {
                 let request = ResourceRequest {
                     uri: uri.to_string(),
@@ -1682,7 +1687,12 @@ impl ProviderRegistry {
                 provider: provider.name().to_string(),
             });
         }
-        if let Some((route, _)) = Self::namespace_path(&scheme, &path, uri).ok()? {
+        // The provider manifest declares a scheme. Its wildcard is never a request path.
+        let namespace = match uri {
+            "localhost://" | "localhost://*" => None,
+            _ => Self::namespace_path(&scheme, &path, uri).ok()?,
+        };
+        if let Some((route, _)) = namespace {
             let provider = self.namespace_provider(route).await?;
             return Some(ProviderRegistration {
                 route_kind: "elastos-sub-provider".to_string(),
@@ -5279,6 +5289,32 @@ mod tests {
                 "ipfs"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ns1_localhost_declaration_is_lookup_only() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register("files", Arc::new(MockProvider::new()), false)
+            .await
+            .unwrap();
+        let root = "localhost://";
+        assert_eq!(
+            registry.registration_for_uri(root).await.unwrap().route,
+            "localhost"
+        );
+        let delete = registry
+            .route(root, "app", ResourceAction::Delete, None)
+            .await;
+        assert!(matches!(delete, Err(ProviderError::InvalidUri(value)) if value == root));
+        let uri = "localhost://*";
+        let row = registry.registration_for_uri(uri).await.unwrap();
+        assert_eq!(
+            (row.route.as_str(), row.provider.as_str()),
+            ("localhost", "mock-localhost")
+        );
+        let result = registry.route(uri, "app", ResourceAction::List, None).await;
+        assert!(matches!(result, Err(ProviderError::InvalidUri(value)) if value == uri));
     }
 
     #[tokio::test]

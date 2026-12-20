@@ -27,7 +27,6 @@ use elastos_common::{
     PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
     ELASTOS_BUS_V2_CONTRACT,
 };
-use elastos_runtime::capability::ResourceId;
 use elastos_runtime::signature::SignatureVerifier;
 use serde::de::Error as _;
 use serde::Deserialize;
@@ -1937,16 +1936,9 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         ));
     }
     manifest.validate().map_err(invalid)?;
-    // An ask names something under its scheme. One that, read as the bridge
-    // reads a pattern, covers two different names directly under the scheme
-    // covers the scheme: that is no ceiling, and this start refuses it. (A
-    // start from a folder is not held to this.)
-    let covers = |ask: &str, top: &str| {
-        let scheme = ask.split("://").next().unwrap_or_default();
-        ResourceId::new(format!("{scheme}://{top}")).matches(&ResourceId::new(ask))
-    };
+    // A CID start requires a named scope, even when the grant would be inert.
     let mut asked = manifest.asks.iter().map(|ask| &ask.resource);
-    if let Some(wide) = asked.find(|ask| covers(ask, "a") && covers(ask, "b")) {
+    if let Some(wide) = asked.find(|ask| normalize_resource_path(ask).ends_with("://*")) {
         return Err(BundleRefusal::AskTooWide(wide.clone()));
     }
     // The v2 Bus is taken by name only: `manifest.validate()` above is the
@@ -2069,11 +2061,9 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     })
 }
 
-/// The path rules of `ResourceId::normalize` (elastos-runtime
-/// `capability/token.rs`): after the scheme, drop empty and `.` segments.
-/// The ask guard uses it to tell a spelling the Runtime's own normalizer
-/// rewrites from one it compares as written. A `..` segment stays: the
-/// Runtime's own matcher keeps it too, and it covers no Runtime-owned name.
+/// Admission folds empty and dot segments even in the authority position
+/// to detect disguised scheme wildcards and reject noncanonical asks.
+/// Grant matching keeps the authority separate to avoid granting a new name.
 fn normalize_resource_path(resource: &str) -> String {
     match resource.find("://") {
         Some(scheme_end) => {
@@ -2180,6 +2170,7 @@ fn provider_name_grammar(name: &str) -> bool {
 pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+    use elastos_runtime::capability::ResourceId;
     use sha2::{Digest, Sha256};
 
     #[test]
@@ -2231,17 +2222,20 @@ pub(crate) mod tests {
         ] {
             assert!(!ask_is_canonical(resource), "{resource}");
         }
-        // Pin the private ResourceId normalizer to its public matcher. The
-        // local canonical spelling must match the exact Runtime resource.
-        for raw in [
-            "elastos:///network/*",
-            "elastos://./network/*",
-            "elastos://network/",
-            "elastos://network/.",
+        // Empty or dot authorities never become grants for the following name.
+        for (raw, matches) in [
+            ("elastos:///network/*", false),
+            ("elastos://./network/*", false),
+            ("elastos://network/", true),
+            ("elastos://network/.", true),
         ] {
             let normalized = normalize_resource_path(raw);
             assert_ne!(normalized, raw);
-            assert!(ResourceId::new(&normalized).matches(&ResourceId::new(raw)));
+            assert_eq!(
+                ResourceId::new(&normalized).matches(&ResourceId::new(raw)),
+                matches,
+                "{raw}"
+            );
         }
         for resource in ["elastos://network", "elastos://network/*"] {
             assert!(!ask_reaches_a_runtime_resource(resource), "{resource}");

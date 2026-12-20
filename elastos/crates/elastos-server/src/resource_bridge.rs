@@ -52,9 +52,20 @@ const SUBMIT_AGENT_PLAN_OPERATION: &str = "submit_agent_plan";
 /// program asks for and is granted: a read of the bare name is the listing,
 /// a read of a name under it is that file of the content.
 pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
-/// Every name of a launch starts so. The bridge answers each itself, at
-/// once: none is put to the shell and none reaches a provider.
 pub const LAUNCH_NAMES: &str = "elastos://launch/";
+
+/// Only the launch owner can answer a request under either spelling.
+pub(crate) fn is_launch_name(resource: &str) -> bool {
+    resource.starts_with(LAUNCH_NAMES) || resource.starts_with("localhost://launch/")
+}
+
+pub(crate) const BROWSER_APPROVAL: &str =
+    "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
+
+pub(crate) fn asks_for_browser_internet(resource: &str) -> bool {
+    ResourceId::new("localhost://browser/internet").matches(&ResourceId::new(resource))
+}
+
 /// The bridge's one answer where no launch binds the name for the caller.
 const NO_LAUNCH: &str = "no content launch binds this name for this capsule";
 pub const LAUNCH_CONTENT_PATTERN: &str = "elastos://launch/content/*";
@@ -4419,6 +4430,13 @@ async fn handle_request_with_launch(
                         },
                     }));
                 }
+                if asks_for_browser_internet(resource) {
+                    return Ok(bridge_error_envelope(
+                        id,
+                        "browser_internet_denied",
+                        BROWSER_APPROVAL,
+                    ));
+                }
                 let auth_dir = principal_data_dir(ctx.data_dir.as_deref());
                 let scoped_resource = match scope_current_user_alias(
                     resource,
@@ -4497,7 +4515,7 @@ async fn handle_request_with_launch(
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                if resource.starts_with(LAUNCH_NAMES) {
+                if is_launch_name(resource) {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.is_some()
                         && match resource {
@@ -5037,8 +5055,15 @@ pub async fn handle_remote_request_with_audit_dir(
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
+            if asks_for_browser_internet(resource) {
+                return Ok(bridge_error_envelope(
+                    id,
+                    "browser_internet_denied",
+                    BROWSER_APPROVAL,
+                ));
+            }
             // Nor is a launch name ever sent on to be put to the shell.
-            if resource.starts_with(LAUNCH_NAMES) {
+            if is_launch_name(resource) {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -6402,6 +6427,41 @@ pub(crate) mod tests {
             .to_string(),
             r#"{"content":[97,98,99],"size":3}"#
         );
+    }
+
+    #[tokio::test]
+    async fn ns1_restricted_requests_stay_off_both_bridges() {
+        let mut ctx = bridge_context();
+        ctx.manifest_capabilities = any_action(vec![
+            "elastos://launch/*".into(),
+            "elastos://wallet/*".into(),
+            "elastos://browser/*".into(),
+        ]);
+        let ceiling = ctx.manifest_capabilities.clone();
+        let pending = ctx.pending_store.clone();
+        let context = Some(ctx);
+        for (uri, code) in [
+            ("localhost://launch/content/*", "not_found"),
+            ("localhost://wallet/*", "generic_wallet_denied"),
+            ("localhost://browser/internet", "browser_internet_denied"),
+            ("elastos://browser/internet", "browser_internet_denied"),
+        ] {
+            let line = launch_request(uri, "read");
+            let remote = handle_remote_request(
+                &line,
+                "http://127.0.0.1:9",
+                "client-token",
+                "attached",
+                &ceiling,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(remote["response"]["code"], code, "{uri}: {remote}");
+            let local = handle_request(&line, &context).await.unwrap();
+            assert_eq!(local["response"]["code"], code, "{uri}: {local}");
+            assert!(pending.list_pending().await.is_empty());
+        }
     }
 
     /// Where no content launch binds the name, the answer comes at once and

@@ -8,7 +8,7 @@
 //! and the action map both read that table. Webspace reads the same actions.
 
 use crate::resource_bridge::{LAUNCH_CONTENT, LAUNCH_CONTENT_PATTERN, LAUNCH_OUTPUT};
-use elastos_common::localhost::rooted_localhost_uri;
+use elastos_common::localhost::{canonicalize_resource_uri, rooted_localhost_uri};
 use elastos_runtime::capability::Action;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -805,15 +805,16 @@ fn wallet_resource(op: &str) -> Result<String, String> {
 }
 
 pub fn is_wallet_resource(resource: &str) -> bool {
-    resource
-        .strip_prefix("elastos://")
+    canonicalize_resource_uri(resource)
+        .strip_prefix("localhost://")
         .and_then(|rest| rest.split(['/', '?', '#']).next())
         == Some("wallet")
 }
 
 pub fn ensure_generic_wallet_capability(resource: &str, action: Action) -> Result<(), String> {
-    if !is_wallet_resource(resource)
-        || (resource == WALLET_STATUS_RESOURCE && action == Action::Read)
+    let canonical = canonicalize_resource_uri(resource);
+    if !is_wallet_resource(&canonical)
+        || (canonical == "localhost://wallet/meta/status" && action == Action::Read)
     {
         return Ok(());
     }
@@ -2277,6 +2278,10 @@ mod tests {
             provider_operation_action("wallet", "status"),
             Some(Action::Read)
         );
+        let local = "localhost://wallet/meta/status";
+        assert!(is_wallet_resource(local));
+        assert!(ensure_generic_wallet_capability(local, Action::Read).is_ok());
+        assert!(ensure_generic_wallet_capability(local, Action::Write).is_err());
         assert!(ensure_generic_wallet_capability(WALLET_STATUS_RESOURCE, Action::Read).is_ok());
         assert!(ensure_generic_wallet_capability(WALLET_STATUS_RESOURCE, Action::Write).is_err());
     }

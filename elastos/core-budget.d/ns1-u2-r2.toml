@@ -1,0 +1,2 @@
+delta = 8
+reason = "NS-1 unit 2 sends only a root list to storage and resolves the localhost root and provider declaration during registration lookup."
