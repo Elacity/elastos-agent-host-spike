@@ -598,17 +598,6 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
-            file: "elastos-server/src/main.rs",
-            function: "serve_web_capsule",
-            call: "spawn()",
-            class: "release-component",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
             file: "elastos-server/src/page_launch.rs",
             function: "start_and_fill",
             call: "bundle start",
@@ -959,13 +948,13 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime_control.rs",
-            function: "ensure_managed_runtime",
+            function: "managed_runtime_command",
             call: "command",
             class: "own-binary",
             checks: super::managed_runtime_checks(),
             trust_root: managed_runtime_trust_root(),
             verified_when: managed_runtime_verified_when(),
-            evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
+            evidence: ["std::process::Command::", "new(executable)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -976,7 +965,7 @@ fn columns() -> Vec<TrustColumn> {
             checks: super::managed_runtime_checks(),
             trust_root: managed_runtime_trust_root(),
             verified_when: managed_runtime_verified_when(),
-            evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
+            evidence: ["managed_runtime_command(\n        ", "prepared.exec_path(),"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1003,17 +992,6 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/serve_cmd.rs",
-            function: "run_serve",
-            call: "spawn()",
-            class: "release-component",
-            checks: "checksum",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/serve_cmd.rs",
             function: "load_serve_microvm",
             call: "provider.load",
             class: "n/a",
@@ -1032,17 +1010,6 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "signed-capsule-folder",
             verified_when: "at-every-start",
             evidence: [".start(", "&handle)"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/serve_cmd.rs",
-            function: "shell_capsule_command",
-            call: "command",
-            class: "other",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new", "(shell_path)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1628,22 +1595,6 @@ struct Handoff {
 fn handoffs() -> Vec<Handoff> {
     vec![
         Handoff {
-            file: "elastos-server/src/serve_cmd.rs",
-            function: "shell_capsule_command",
-            call: "command",
-            caller_file: "elastos-server/src/serve_cmd.rs",
-            caller_function: "run_serve",
-            check: ["verify_installed_", "component_start("].concat(),
-        },
-        Handoff {
-            file: "elastos-server/src/serve_cmd.rs",
-            function: "shell_capsule_command",
-            call: "command",
-            caller_file: "elastos-server/src/main.rs",
-            caller_function: "serve_web_capsule",
-            check: ["verify_installed_", "component_start("].concat(),
-        },
-        Handoff {
             file: "elastos-server/src/server_infra.rs",
             function: "spawn_browser_local_exit",
             call: "command",
@@ -2121,19 +2072,25 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             // The caller takes its executable from the shared admission door.
             // The door, not the caller, owns the running image lookup.
             let key = (column.file, column.function, column.call);
-            let position = |expression: &str| {
-                code.match_indices(expression)
-                    .find(|(at, _)| source::enclosing_fn(&code, *at) == column.function)
-                    .map(|(at, _)| at)
-                    .unwrap_or_else(|| panic!("own binary lost {expression}: {key:?}"))
-            };
-            let admission = position("::checked_running_runtime(");
-            let preparation = position("prepared = admitted.prepare()?");
-            let command = position(&column.evidence);
-            assert!(
-                admission < preparation && preparation < command,
-                "own binary must admit and prepare the running Runtime before command creation: {key:?}"
-            );
+            if column.function == "managed_runtime_command" {
+                // Command::new moved into the helper. Admission stays in the
+                // caller, and the helper runs the prepared path that caller passes.
+                assert_managed_runtime_command_binding(&code, &column.evidence, key);
+            } else {
+                let position = |expression: &str| {
+                    code.match_indices(expression)
+                        .find(|(at, _)| source::enclosing_fn(&code, *at) == column.function)
+                        .map(|(at, _)| at)
+                        .unwrap_or_else(|| panic!("own binary lost {expression}: {key:?}"))
+                };
+                let admission = position("::checked_running_runtime(");
+                let preparation = position("prepared = admitted.prepare()?");
+                let command = position(&column.evidence);
+                assert!(
+                    admission < preparation && preparation < command,
+                    "own binary must admit and prepare the running Runtime before command creation: {key:?}"
+                );
+            }
         }
     }
 
@@ -2437,12 +2394,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
+    // Retiring the helper removes one command and two signed starts.
     // Viewer storage admits a bound content capsule with the same closure
     // as viewer content, before the bytes are read or written.
-    // Hermetic capsule build adds two unchecked PATH rows, image inspect and
-    // the docker or podman build. Same class as the cargo and rustc rows.
-    // Total: 144 + 2 = 146; none, never, other, and to_gate each gain two.
-    assert_eq!(columns.len(), 146);
+    // Hermetic builds add two unchecked PATH commands in build_cmd/hermetic.rs.
+    // inspect checks the image and run_hermetic_cargo runs Docker or Podman.
+    // Both add to other, none, never, and to_gate on each platform.
+    assert_eq!(columns.len(), 143);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&3)
@@ -2452,9 +2410,9 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&71));
     assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&40));
+    assert_eq!(classes.get("other"), Some(&39));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&21));
+    assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&13));
@@ -2464,13 +2422,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&29));
-        assert_eq!(roots.get("release-signature"), Some(&51));
+        assert_eq!(roots.get("none"), Some(&28));
+        assert_eq!(roots.get("release-signature"), Some(&49));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&39));
-        assert_eq!(roots.get("release-signature"), Some(&41));
+        assert_eq!(roots.get("none"), Some(&38));
+        assert_eq!(roots.get("release-signature"), Some(&39));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2485,23 +2443,21 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&88));
+    assert_eq!(times.get("at-every-start"), Some(&86));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&78));
+        assert_eq!(times.get("at-every-start"), Some(&76));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    // Main's 34 never rows, minus the seven this slice moved to at-every-start.
-    // Hermetic capsule build adds two never rows.
-    assert_eq!(times.get("never"), Some(&29));
+    assert_eq!(times.get("never"), Some(&28));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 18);
+    assert_eq!(to_gate, 17);
     #[cfg(windows)]
-    assert_eq!(to_gate, 23);
+    assert_eq!(to_gate, 22);
 }
 
 #[test]
@@ -2548,13 +2504,11 @@ fn installed_component_start_callers_keep_the_signed_gate() {
     );
     for (file, function) in [
         ("elastos-server/src/home_cmd.rs", "run_home_cli_renderer"),
-        ("elastos-server/src/main.rs", "serve_web_capsule"),
         (
             "elastos-server/src/protected_content_config.rs",
             "provision_custody_node_with_installed_provider",
         ),
         ("elastos-server/src/publish.rs", "start"),
-        ("elastos-server/src/serve_cmd.rs", "run_serve"),
         (
             "elastos-server/src/setup/browser_config.rs",
             "native_host_available",
@@ -2680,6 +2634,58 @@ fn dev_opt_in_start_is_one_honest_row_behind_the_installed_release() {
     );
 }
 
+/// `managed_runtime_command` builds the process. `ensure_managed_runtime` still
+/// admits the running binary and passes `prepared.exec_path()` as that command's
+/// executable. The helper's `Command::new` runs that same parameter.
+fn assert_managed_runtime_command_binding(code: &str, evidence: &str, key: (&str, &str, &str)) {
+    let at = |function: &str, expression: &str| {
+        code.match_indices(expression)
+            .find(|(offset, _)| source::enclosing_fn(code, *offset) == function)
+            .map(|(offset, _)| offset)
+            .unwrap_or_else(|| panic!("own binary lost {expression} in {function}: {key:?}"))
+    };
+    let caller = "ensure_managed_runtime";
+    let helper = "managed_runtime_command";
+    let admission = at(caller, "::checked_running_runtime(");
+    let preparation = at(caller, "prepared = admitted.prepare()?");
+    let handoff = at(caller, "managed_runtime_command(");
+    let passed = at(caller, "prepared.exec_path()");
+    let command = at(helper, evidence);
+    let signature = at(helper, "executable: &Path");
+    assert!(
+        admission < preparation && preparation < handoff && handoff < passed,
+        "own binary must admit and prepare the running Runtime before command creation: {key:?}"
+    );
+    assert!(
+        signature < command,
+        "the executable parameter must be the value Command::new runs: {key:?}"
+    );
+    assert!(
+        evidence.contains("Command::new(executable)"),
+        "managed runtime command evidence must name the executable argument: {key:?}"
+    );
+    let call = code[handoff..].trim_start();
+    let open = call
+        .find('(')
+        .unwrap_or_else(|| panic!("managed runtime command call missing: {key:?}"));
+    let first = call[open + 1..].trim_start();
+    assert!(
+        first.starts_with("prepared.exec_path()"),
+        "managed runtime command must exec the prepared path: {key:?}"
+    );
+    // Production may call the helper only from ensure_managed_runtime.
+    for (offset, _) in code.match_indices("managed_runtime_command(") {
+        if code[..offset].ends_with("fn ") {
+            continue;
+        }
+        let enclosing = source::enclosing_fn(code, offset);
+        assert_eq!(
+            enclosing, caller,
+            "managed_runtime_command must stay inside {caller}, found in {enclosing}: {key:?}"
+        );
+    }
+}
+
 #[test]
 fn own_runtime_starts_admit_the_running_binary_before_exec() {
     let sources = source::production_sources();
@@ -2709,10 +2715,6 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
         ),
         ("elastos-server/src/home_cmd.rs", "run_action"),
         ("elastos-server/src/home_cmd.rs", "run_capsule_action"),
-        (
-            "elastos-server/src/runtime_control.rs",
-            "ensure_managed_runtime",
-        ),
     ] {
         let text = &sources[file];
         let code = source::code_only(text);
@@ -2737,6 +2739,31 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
             "{file}::{function} execs before the release door"
         );
     }
+    let file = "elastos-server/src/runtime_control.rs";
+    let code = source::code_only(&sources[file]);
+    let column = columns()
+        .into_iter()
+        .find(|column| {
+            (column.file, column.function, column.call)
+                == (file, "managed_runtime_command", "command")
+        })
+        .expect("managed runtime command row");
+    assert_managed_runtime_command_binding(
+        &code,
+        &column.evidence,
+        (column.file, column.function, column.call),
+    );
+    let at = |function: &str, needle: &str| {
+        code.match_indices(needle)
+            .find(|(offset, _)| source::enclosing_fn(&code, *offset) == function)
+            .map(|(offset, _)| offset)
+            .unwrap_or_else(|| panic!("{file}::{function} lost {needle}"))
+    };
+    assert!(
+        at("ensure_managed_runtime", "prepared.exec_path()")
+            < at("ensure_managed_runtime", ".spawn()"),
+        "{file}::ensure_managed_runtime chooses the admitted executable before spawn"
+    );
 }
 
 #[test]

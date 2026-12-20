@@ -5,6 +5,10 @@
 //! `sha2` crate's internal compression buffer on the stack and in CPU
 //! registers. No library-level hash can rule those copies out. That residual
 //! risk is accepted: this module does not rewrite SHA-256 and does not zero
+//! the stack. One AES-256-GCM operation can leave transient copies on the
+//! ordinary stack, in CPU registers, and in `aes-gcm` library buffers. No
+//! library-level cipher can rule those copies out. That residual risk is
+//! accepted: this module does not rewrite AES-256-GCM and does not zero
 //! the stack.
 
 use super::EnclaveError;
@@ -25,12 +29,13 @@ pub use imp::EnclaveKey;
     not(elastos_unsupported_os_check),
     any(target_os = "linux", target_os = "macos")
 ))]
-mod imp {
+pub(super) mod imp {
     use std::fmt;
     use std::mem::MaybeUninit;
     use std::ptr::{null_mut, NonNull};
-    use std::sync::atomic::{compiler_fence, Ordering};
+    use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
+    use aes_gcm::{Aes256Gcm, KeyInit};
     use libc::{c_void, MAP_ANON, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
     use sha2::{Digest as _, Sha256};
     use subtle::ConstantTimeEq as _;
@@ -57,15 +62,43 @@ mod imp {
         fn minherit(addr: *mut c_void, len: libc::size_t, inherit: libc::c_int) -> libc::c_int;
     }
 
+    // Own the operation's cipher until the callback returns or unwinds. Wipe
+    // its storage after the library destructor runs, including any padding.
+    struct CipherSlot(MaybeUninit<Aes256Gcm>);
+    impl CipherSlot {
+        fn new(source: &aes_gcm::Key<Aes256Gcm>) -> Self {
+            #[cfg(test)]
+            CIPHER_SOURCE.with(|cell| cell.set(Some(source.as_ptr() as usize)));
+            Self(MaybeUninit::new(Aes256Gcm::new(source)))
+        }
+    }
+    impl Drop for CipherSlot {
+        fn drop(&mut self) {
+            // SAFETY: new initializes the only cipher. Its borrow has ended.
+            unsafe { self.0.assume_init_drop() };
+            std::slice::from_mut(&mut self.0).zeroize();
+            #[cfg(test)]
+            {
+                let ptr = self.0.as_ptr().cast::<u8>();
+                // SAFETY: slice zeroization just wrote every byte of this live slot.
+                let zero = (0..std::mem::size_of::<Aes256Gcm>())
+                    .all(|i| unsafe { ptr.add(i).read_volatile() } == 0);
+                WIPED_CIPHER.with(|cell| cell.set(zero.then_some(ptr as usize)));
+            }
+        }
+    }
+
     /// Ephemeral 256-bit key pinned in one dedicated `mlock`ed page and wiped on drop.
     pub struct EnclaveKey {
         ptr: NonNull<u8>,
         page_size: usize,
         id: [u8; KEY_ID_BYTES],
+        pub(in crate::enclave) writes: AtomicU64,
     }
     // SAFETY: The value owns its private mapping. Moving it moves that ownership.
     unsafe impl Send for EnclaveKey {}
-    // SAFETY: Shared use only reads the key. The id is fixed. Drop takes `&mut self`.
+    // SAFETY: Shared use only reads the key bytes. The id is fixed. The file-store
+    // write counter is atomic. Drop takes `&mut self`.
     unsafe impl Sync for EnclaveKey {}
 
     impl EnclaveKey {
@@ -84,6 +117,14 @@ mod imp {
             // cannot store the reference.
             f(unsafe { &*self.ptr.as_ptr().cast::<[u8; 32]>() })
         }
+        pub(crate) fn with_cipher<R>(&self, use_cipher: impl FnOnce(&Aes256Gcm) -> R) -> R {
+            self.with_key_bytes(|bytes| {
+                // `into` reinterprets the locked key. It does not copy those bytes.
+                let slot = CipherSlot::new(bytes.into());
+                // SAFETY: new initialized the cipher and the slot outlives this borrow.
+                use_cipher(unsafe { slot.0.assume_init_ref() })
+            })
+        }
         fn generate_with_locker(
             locker: impl FnOnce(*const c_void, usize) -> std::io::Result<()>,
             fill: impl FnOnce(&mut [u8; ENCLAVE_KEY_BYTES]) -> Result<(), EnclaveError>,
@@ -100,6 +141,7 @@ mod imp {
                 ptr,
                 page_size,
                 id: [0; KEY_ID_BYTES],
+                writes: AtomicU64::new(0),
             };
             // SAFETY: new writable page. This initializes `KeyMaterial` before a
             // reference. The key is that struct's first field.
@@ -328,6 +370,8 @@ mod imp {
         static LAST_UNMAP: Cell<Option<(usize, usize, i32)>> = const { Cell::new(None) };
         static PRE_ZERO: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
         static WIPED: Cell<Option<bool>> = const { Cell::new(None) };
+        static CIPHER_SOURCE: Cell<Option<usize>> = const { Cell::new(None) };
+        static WIPED_CIPHER: Cell<Option<usize>> = const { Cell::new(None) };
         static ENTROPY_BYTES: std::cell::RefCell<Vec<usize>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -350,12 +394,18 @@ mod imp {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use std::sync::Mutex;
 
         use super::*;
 
-        static KEY_TEST_LOCK: Mutex<()> = Mutex::new(());
+        pub(crate) static KEY_TEST_LOCK: Mutex<()> = Mutex::new(());
+        pub(crate) fn cipher_source() -> Option<usize> {
+            CIPHER_SOURCE.with(|cell| cell.take())
+        }
+        pub(crate) fn wiped_cipher() -> Option<usize> {
+            WIPED_CIPHER.with(|cell| cell.take())
+        }
         fn lock() -> std::sync::MutexGuard<'static, ()> {
             KEY_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner())
         }
@@ -430,6 +480,7 @@ mod imp {
                 Err(EnclaveError::KeyEntropyInvalid)
             );
             clear_records();
+            PRE_ZERO.with(|cell| cell.set(None));
             let zero = EnclaveKey::generate_with_locker(os_mlock, |buf| {
                 buf.fill(0);
                 Ok(())
@@ -438,6 +489,32 @@ mod imp {
             assert_eq!(zero, EnclaveError::KeyEntropyInvalid);
             assert!(zero.to_string().contains("generated key was zero"));
             assert!(recorded_release(), "zero key left its mapping behind");
+            let page = LAST_MAP.with(|cell| cell.get()).expect("mmap recorded").1;
+            assert_eq!(PRE_ZERO.with(|cell| cell.take()), Some((page, true)));
+        }
+        #[test]
+        fn entropy_failure_unmaps_the_locked_page() {
+            let _g = lock();
+            clear_records();
+            PRE_ZERO.with(|cell| cell.set(None));
+            let err = EnclaveKey::generate_with_locker(os_mlock, |buf| {
+                buf.fill(0xA5);
+                Err(EnclaveError::OsCallFailed(
+                    "getrandom",
+                    "injected entropy failure".to_string(),
+                ))
+            })
+            .unwrap_err();
+            assert_eq!(
+                err,
+                EnclaveError::OsCallFailed("getrandom", "injected entropy failure".to_string())
+            );
+            assert!(
+                recorded_release(),
+                "entropy failure left its mapping behind"
+            );
+            let page = LAST_MAP.with(|cell| cell.get()).expect("mmap recorded").1;
+            assert_eq!(PRE_ZERO.with(|cell| cell.take()), Some((page, true)));
         }
         fn poison_page(key: &EnclaveKey) {
             // SAFETY: both offsets lie in the live mapping. The stores make a
@@ -479,6 +556,10 @@ mod imp {
                 "entropy destination starts outside the locked page"
             );
             assert!(filled + ENCLAVE_KEY_BYTES <= mapped + len);
+            // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointer and is thread-safe.
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            assert_eq!(len, page, "one key locks one page");
+            assert_eq!(key.locked_bytes(), page);
             for (offset, addr) in entropy.iter().enumerate() {
                 assert!(
                     *addr >= mapped && *addr < mapped + len,

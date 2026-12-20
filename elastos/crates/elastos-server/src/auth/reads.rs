@@ -633,6 +633,14 @@ fn readiness_from_snapshot(
     Ok(preflight.notices.iter().map(ToString::to_string).collect())
 }
 
+#[cfg(unix)]
+pub(super) use super::recovery_archive_custody::existing_archive_key;
+
+#[cfg(not(unix))]
+pub(super) fn existing_archive_key(_: &Path) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
+    Err(unsupported_on_this_platform())
+}
+
 pub(super) fn recovery_kit_archive(
     protection: &PrincipalRootProtectionV1,
 ) -> anyhow::Result<&PrincipalRootRecoveryArchiveV1> {

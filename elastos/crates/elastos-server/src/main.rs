@@ -36,7 +36,7 @@ mod trust_cmd;
 mod webspace_cmd;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use security_cmd::{EmergencyCommand, TlsCommand};
+use security_cmd::{EmergencyCommand, SecurityCommand, TlsCommand};
 #[cfg(unix)]
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -44,7 +44,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use trust_cmd::KeysCommand;
 
-pub(crate) use chat_cmd::request_attached_capability;
 use elastos_runtime::{bootstrap, provider, session};
 #[cfg(test)]
 pub(crate) use elastos_server::binaries::verify_component_binary_with_data_dir;
@@ -74,6 +73,15 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     // removed by the next run.
     if argv.first().is_some_and(|arg| arg == "setup") {
         return std::io::stdout().is_terminal();
+    }
+    // The passphrase prompt owns terminal signals even with redirected output.
+    if argv.first().is_some_and(|arg| arg == "security")
+        && matches!(
+            argv.get(1).map(String::as_str),
+            Some("unlock" | "wrap-keys")
+        )
+    {
+        return std::io::stdin().is_terminal();
     }
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return false;
@@ -155,10 +163,20 @@ enum Commands {
         capsule_args: Vec<String>,
     },
 
+    /// List or answer access requests from this Home's standalone web preview
+    #[command(hide = true)]
+    Inbox {
+        #[arg(long, conflicts_with = "deny")]
+        approve: Option<String>,
+        #[arg(long)]
+        deny: Option<String>,
+    },
+
     /// Start the runtime daemon with HTTP API
     #[command(hide = true)]
     Serve {
-        /// Address to bind to (use 0.0.0.0:3000 for LAN access)
+        /// Address to bind. Content may use 0.0.0.0, [::], or a LAN IP.
+        /// Preview Inbox attaches on its own loopback port.
         #[arg(short, long, default_value = "0.0.0.0:3000")]
         addr: String,
 
@@ -396,6 +414,10 @@ enum Commands {
     /// Emergency operations (key compromise response)
     #[command(subcommand, hide = true)]
     Emergency(EmergencyCommand),
+
+    /// Lock, unlock, and wrap this Home's key vault
+    #[command(subcommand)]
+    Security(SecurityCommand),
 
     /// Initialize a new capsule project
     Init {
@@ -1532,6 +1554,13 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             return serve_cmd::run_serve(addr, storage_path, capsule, cid).await;
         }
 
+        Commands::Inbox { approve, deny } => {
+            anyhow::ensure!(
+                PREVIEW_INBOX_SUPPORTED,
+                "Preview Inbox is unavailable on this platform."
+            );
+            return api::gateway::preview_inbox(&default_data_dir(), approve, deny).await;
+        }
         Commands::Keys(keys_cmd) => {
             trust_cmd::run_keys(keys_cmd)?;
         }
@@ -1592,6 +1621,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
         Commands::Emergency(cmd) => {
             security_cmd::run_emergency(cmd)?;
+        }
+        Commands::Security(cmd) => {
+            security_cmd::run_security(cmd).await?;
         }
 
         Commands::Config(cmd) => {
@@ -2205,9 +2237,108 @@ fn web_preview_url(
     Ok(url.into())
 }
 
+const PREVIEW_INBOX_SUPPORTED: bool = cfg!(unix);
+
+struct StopPreviewInbox {
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Drop for StopPreviewInbox {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn bind_preview_inbox_listener(
+    content: std::net::SocketAddr,
+) -> anyhow::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+    let ip = match content.ip() {
+        std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    };
+    let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(ip, 0))?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    anyhow::ensure!(
+        addr.ip().is_loopback() && addr.port() != 0,
+        "preview inbox did not bind a loopback port"
+    );
+    Ok((tokio::net::TcpListener::from_std(listener)?, addr))
+}
+
+fn preview_inbox_server(
+    content: &api::server::ServerConfig,
+    secret: String,
+    listener: tokio::net::TcpListener,
+    addr: std::net::SocketAddr,
+) -> api::server::ServerConfig {
+    api::server::ServerConfig {
+        runtime: Arc::clone(&content.runtime),
+        session_registry: Arc::clone(&content.session_registry),
+        capability_manager: Arc::clone(&content.capability_manager),
+        capability_store: Arc::clone(&content.capability_store),
+        pending_store: Arc::clone(&content.pending_store),
+        namespace_store: content.namespace_store.clone(),
+        provider_registry: content.provider_registry.clone(),
+        audit_log: content.audit_log.clone(),
+        identity_state: content.identity_state.clone(),
+        docs_dir: None,
+        addr: addr.to_string(),
+        capsule_dir: None,
+        data_dir: content.data_dir.clone(),
+        local_apps_dir: content.local_apps_dir.clone(),
+        tls_config: None,
+        supervisor: content.supervisor.clone(),
+        ready_tx: None,
+        attach_secret: Some(secret),
+        host_helpers: Vec::new(),
+        agents_only: content.agents_only,
+        listener: Some(listener),
+    }
+}
+
+// Inbox is listening before this returns, so the tunnel and the review
+// hint see a live listener. The returned server owns the coordinates until
+// it stops, including when the caller cancels it. Content keeps the
+// caller's listener. Preview Inbox attaches on a second loopback listener,
+// so a LAN or tunneled content socket does not mount /api/auth/attach and
+// does not receive the attach secret.
+async fn serve_web_capsule_with(
+    mut config: api::server::ServerConfig,
+    home: &std::path::Path,
+    private_coords_supported: bool,
+    serve: impl AsyncFnOnce(api::server::ServerConfig) -> anyhow::Result<()>,
+) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
+    // Windows can serve content, but cannot store private attach coordinates.
+    let inbox = if private_coords_supported {
+        let content_addr: std::net::SocketAddr = config.addr.parse()?;
+        let (listener, inbox_addr) = bind_preview_inbox_listener(content_addr)?;
+        let (secret, guard) = runtime_control::publish_preview(home, inbox_addr)?;
+        let mut inbox_config = preview_inbox_server(&config, secret, listener, inbox_addr);
+        config.attach_secret = None;
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        inbox_config.ready_tx = Some(ready_tx);
+        let task = tokio::spawn(api::server::start_server_with_sessions(inbox_config));
+        if ready_rx.await.is_err() {
+            task.abort();
+            return Err(anyhow::anyhow!("preview inbox stopped before it listened"));
+        }
+        println!("Review access requests with elastos inbox.");
+        Some((guard, StopPreviewInbox { task }))
+    } else {
+        config.attach_secret = None;
+        println!("Preview Inbox is unavailable on this platform.");
+        None
+    };
+    Ok(async move {
+        let result = serve(config).await;
+        drop(inbox);
+        result
+    })
+}
+
 /// Serve a web capsule (or data capsule with viewer) with full runtime infrastructure.
 ///
-/// Sets up sessions, shell, storage providers, and the API server.
 /// Used by both `Commands::Run` (for data capsules) and `Commands::Serve` (for web capsules).
 async fn serve_web_capsule(
     runtime: Runtime,
@@ -2238,11 +2369,6 @@ async fn serve_web_capsule(
             }
         });
 
-        // Create sessions
-        let shell_session = infra
-            .session_registry
-            .create_session(session::SessionType::Shell, None)
-            .await;
         let app_session = infra
             .session_registry
             .create_session(session::SessionType::Capsule, None)
@@ -2259,41 +2385,41 @@ async fn serve_web_capsule(
             })
             .await;
 
-        // Spawn shell capsule (decision engine for capability requests)
-        let _shell_child = if let Some(shell_path) = find_installed_provider_binary("shell") {
-            let prepared = elastos_server::setup::verify_installed_component_start(
-                &elastos_server::sources::default_data_dir(),
-                "shell",
-                &shell_path,
-            )?;
-            let api_url = format!("http://{}", addr);
-            let (mut command, shell_mode) = serve_cmd::shell_capsule_command(
-                prepared.exec_path(),
-                &api_url,
-                &shell_session.token,
-                std::env::var("ELASTOS_SHELL_MODE").ok(),
-            );
-            prepared.attach_tokio(&mut command, false)?;
-            match command.spawn() {
-                Ok(child) => {
-                    tracing::info!(
-                        "Spawned shell capsule (PID {}, mode={})",
-                        child.id().unwrap_or(0),
-                        shell_mode
-                    );
-                    Some(child)
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to spawn shell capsule: {}", e);
-                    None
-                }
-            }
-        } else {
-            tracing::info!("Shell capsule not found, skipping spawn");
-            None
-        };
-
         let capsule_name = manifest.name.as_str();
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let addr = listener.local_addr()?;
+        let registry = infra.session_registry.clone();
+        let config = api::server::ServerConfig {
+            runtime,
+            session_registry: infra.session_registry,
+            capability_manager: infra.capability_manager,
+            capability_store: infra.capability_store,
+            pending_store: infra.pending_store,
+            namespace_store: Some(infra.namespace_store),
+            provider_registry: Some(infra.provider_registry),
+            audit_log: Some(infra.audit_log),
+            identity_state: infra.identity_state,
+            docs_dir,
+            addr: addr.to_string(),
+            capsule_dir: Some(serve_dir),
+            data_dir,
+            local_apps_dir: Some(elastos_server::sources::default_data_dir()),
+            tls_config: None,
+            supervisor: None,
+            ready_tx: None,
+            attach_secret: None,
+            host_helpers: infra.host_helpers,
+            agents_only: false,
+            listener: Some(listener),
+        };
+        let server = serve_web_capsule_with(
+            config,
+            &default_data_dir(),
+            PREVIEW_INBOX_SUPPORTED,
+            api::server::start_server_with_sessions,
+        )
+        .await?;
+
         let local_url = format!("http://{}", addr);
         let mut public_tunnel = None;
         let public_url = match public_preview_timeout_secs {
@@ -2339,30 +2465,19 @@ async fn serve_web_capsule(
             open_browser(public_preview.as_deref().unwrap_or(&local_preview));
         }
 
-        let server_result = api::server::start_server_with_sessions(api::server::ServerConfig {
-            runtime,
-            session_registry: infra.session_registry,
-            capability_manager: infra.capability_manager,
-            capability_store: infra.capability_store,
-            pending_store: infra.pending_store,
-            namespace_store: Some(infra.namespace_store),
-            provider_registry: Some(infra.provider_registry),
-            audit_log: Some(infra.audit_log),
-            identity_state: infra.identity_state,
-            docs_dir,
-            addr: addr.to_string(),
-            capsule_dir: Some(serve_dir),
-            data_dir,
-            local_apps_dir: Some(elastos_server::sources::default_data_dir()),
-            tls_config: None,
-            supervisor: None,
-            ready_tx: None,
-            attach_secret: None,
-            host_helpers: infra.host_helpers,
-            agents_only: false,
-            listener: None,
-        })
-        .await;
+        let cleanup = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let removed = registry.cleanup_stale_sessions(600).await;
+                if removed > 0 {
+                    tracing::debug!("Cleaned up {} idle attach sessions", removed);
+                }
+            }
+        });
+
+        let server_result = server.await;
+        cleanup.abort();
 
         if let Some(tunnel) = public_tunnel {
             let _ = tunnel.shutdown().await;
@@ -3506,6 +3621,557 @@ mod tests {
         cid
     }
 
+    #[tokio::test]
+    async fn serve_web_capsule_without_private_coords_serves_content_without_attach() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("viewer")).unwrap();
+        fs::write(dir.path().join("viewer/test.txt"), "preview").unwrap();
+        let config = preview_config(&dir, None).await;
+        // Exercise the Windows path on Unix hosts as well.
+        #[cfg(unix)]
+        let supported = false;
+        #[cfg(not(unix))]
+        let supported = super::PREVIEW_INBOX_SUPPORTED;
+        super::serve_web_capsule_with(config, dir.path(), supported, async |config| {
+            assert!(!dir.path().join("preview-coords.json").exists());
+            assert!(config.attach_secret.is_none());
+            let app = super::api::server::build_router(config)?;
+            let response = app
+                .clone()
+                .oneshot(Request::get("/test.txt").body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 32).await?,
+                "preview"
+            );
+            let response = app
+                .oneshot(Request::post("/api/auth/attach").body(Body::empty())?)
+                .await?;
+            assert!(matches!(response.status().as_u16(), 404 | 405));
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_capsule_publishes_coords_for_the_serving_router() {
+        use axum::{body::Body, http::Request};
+        use serde_json::{json, Value};
+        use tower::ServiceExt;
+        async fn post_inbox(
+            client: &reqwest::Client,
+            url: &str,
+            token: Option<&str>,
+            body: Value,
+        ) -> anyhow::Result<Value> {
+            let mut request = client.post(url).json(&body);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let response = request.send().await?;
+            assert_eq!(response.status(), 200, "{url}");
+            Ok(response.json().await?)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = preview_config(&dir, None).await;
+        super::serve_web_capsule_with(
+            config,
+            home,
+            super::PREVIEW_INBOX_SUPPORTED,
+            async |config| {
+                assert!(config.attach_secret.is_none());
+                let coords = super::runtime_control::preview_coords(home).unwrap();
+                let inbox: std::net::SocketAddr = coords
+                    .api_url
+                    .trim_start_matches("http://")
+                    .parse()
+                    .expect("inbox url is a socket");
+                assert!(inbox.ip().is_loopback());
+                assert_ne!(inbox.port(), 0);
+                assert_ne!(coords.api_url, format!("http://{}", config.addr));
+                let secret = coords.attach_secret.clone();
+                let session = config
+                    .session_registry
+                    .create_session(super::session::SessionType::Capsule, None)
+                    .await;
+                let app = super::api::server::build_router(config)?;
+                let refused = app
+                    .oneshot(
+                        Request::post("/api/auth/attach")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"secret": secret.clone(), "scope": "shell"}).to_string(),
+                            ))?,
+                    )
+                    .await?;
+                assert!(matches!(refused.status().as_u16(), 404 | 405));
+                let client = reqwest::Client::new();
+                let shell = post_inbox(
+                    &client,
+                    &format!("{}/api/auth/attach", coords.api_url),
+                    None,
+                    json!({"secret": secret.clone(), "scope": "shell"}),
+                )
+                .await?;
+                let token = shell["token"].as_str().unwrap();
+                for decision in ["deny", "grant"] {
+                    let request = post_inbox(
+                        &client,
+                        &format!("{}/api/capability/request", coords.api_url),
+                        Some(&session.token),
+                        json!({"resource":"elastos://peer/*","action":"execute"}),
+                    )
+                    .await?;
+                    assert_eq!(request["status"], "pending");
+                    assert!(request.get("token").is_none());
+                    let answer = post_inbox(
+                        &client,
+                        &format!("{}/api/capability/{decision}", coords.api_url),
+                        Some(token),
+                        json!({"request_id":request["request_id"]}),
+                    )
+                    .await?;
+                    assert_eq!(answer["success"], true);
+                    assert_eq!(answer["token"].is_string(), decision == "grant");
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_capsule_reports_private_coordinate_write_errors_before_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("preview-coords.json")).unwrap();
+        let result = super::serve_web_capsule_with(
+            preview_config(&dir, None).await,
+            dir.path(),
+            super::PREVIEW_INBOX_SUPPORTED,
+            super::api::server::start_server_with_sessions,
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_capsule_without_shell_requires_inbox_approval() {
+        use super::{api::gateway::preview_inbox, runtime_control};
+        // Private coords must not mint the requesting client for this journey.
+        let this = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"));
+        let start = this
+            .find("async fn serve_web_capsule_without_shell_requires_inbox_approval")
+            .expect("preview approval test");
+        let body = &this[start..];
+        let end = body
+            .find("\n    async fn serve_web_capsule_with_starts_when_bound_to_an_explicit_lan_address")
+            .or_else(|| body.find("\n    async fn preview_config"))
+            .unwrap_or(body.len());
+        let body = &body[..end];
+        let banned = ["attach", "_to_", "runtime"].concat();
+        assert!(
+            !body.contains(&banned),
+            "preview approval must use the Capsule session, not private-coord attach"
+        );
+        assert!(
+            body.contains("SessionType::Capsule") && body.contains("preview_inbox"),
+            "preview approval must keep the Capsule request and Inbox path"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert!(!home.join("bin/shell").exists());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = preview_config(&dir, None).await;
+        let pending = config.pending_store.clone();
+        let sessions = config.session_registry.clone();
+        // Same Capsule session the preview creates for the served app; do not
+        // mint a synthetic client through private Runtime coordinates.
+        let app_session = sessions
+            .create_session(super::session::SessionType::Capsule, None)
+            .await;
+        sessions
+            .get_session_mut(&app_session.token, |session| {
+                session.owner = Some("preview-app".into());
+            })
+            .await;
+        let capsule_token = app_session.token.clone();
+        config.addr = listener.local_addr().unwrap().to_string();
+        config.listener = Some(listener);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        config.ready_tx = Some(ready_tx);
+        let server = tokio::spawn(
+            super::serve_web_capsule_with(
+                config,
+                home,
+                super::PREVIEW_INBOX_SUPPORTED,
+                super::api::server::start_server_with_sessions,
+            )
+            .await
+            .unwrap(),
+        );
+        ready_rx.await.unwrap();
+        let coords = runtime_control::preview_coords(home).unwrap();
+        let before_inbox = sessions.session_count().await;
+        let client = reqwest::Client::new();
+        use super::chat_cmd::request_attached_capability as ask;
+        let url = &coords.api_url;
+        let request = ask(&client, url, &capsule_token, "elastos://peer/*", "execute");
+        let decide = async {
+            let row = loop {
+                if let Some(row) = pending.list_pending().await.pop() {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            preview_inbox(home, None, None).await.unwrap();
+            assert_eq!(pending.pending_count().await, 1);
+            let id = Some(row.id.to_string());
+            preview_inbox(home, id, None).await.unwrap();
+        };
+        let check = async { tokio::join!(request, decide).0.unwrap() };
+        use tokio::time::{timeout, Duration};
+        let grant = timeout(Duration::from_secs(5), check).await.unwrap();
+        assert!(!grant.is_empty());
+        let denied = ask(&client, url, &capsule_token, "elastos://peer/*", "execute");
+        let refuse = async {
+            let row = loop {
+                if let Some(row) = pending.list_pending().await.pop() {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            preview_inbox(home, None, Some(row.id.to_string()))
+                .await
+                .unwrap();
+        };
+        let denied = timeout(Duration::from_secs(5), async {
+            tokio::join!(denied, refuse).0
+        })
+        .await
+        .unwrap();
+        let message = denied.unwrap_err().to_string();
+        assert!(message.to_ascii_lowercase().contains("denied"), "{message}");
+        assert_eq!(
+            sessions.session_count().await,
+            before_inbox,
+            "preview inbox releases its shell session"
+        );
+        server.abort();
+        let _ = server.await;
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_capsule_with_starts_when_bound_to_an_explicit_lan_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut config = preview_config(&dir, None).await;
+        // Explicit LAN bind must not stop preview startup. Inbox is a real
+        // loopback socket, and the content config does not carry the secret.
+        config.addr = "192.168.200.50:9".into();
+        super::serve_web_capsule_with(
+            config,
+            home,
+            super::PREVIEW_INBOX_SUPPORTED,
+            async |config| {
+                assert!(config.attach_secret.is_none());
+                let coords = super::runtime_control::preview_coords(home).unwrap();
+                let inbox: std::net::SocketAddr = coords
+                    .api_url
+                    .trim_start_matches("http://")
+                    .parse()
+                    .unwrap();
+                assert!(inbox.ip().is_loopback());
+                assert_ne!(inbox.port(), 0);
+                assert_ne!(inbox.port(), 9);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    /// Content may bind a real LAN address. Inbox attaches on a different
+    /// loopback socket this process holds, and the content port on loopback
+    /// must not receive the attach secret.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_lan_preview_inbox_uses_its_own_loopback_listener() {
+        use super::chat_cmd::request_attached_capability as ask;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (content_listener, content_addr) = match bound_explicit_lan_listener() {
+            Ok(bound) => bound,
+            Err(err) if lan_bind_error_skips(&err) => {
+                eprintln!("explicit LAN preview skipped: {err}");
+                return;
+            }
+            Err(err) => {
+                panic!("bind a real non-loopback address for the content listener: {err}")
+            }
+        };
+        assert!(!content_addr.ip().is_loopback());
+        assert!(!content_addr.ip().is_unspecified());
+        assert_ne!(content_addr.port(), 0);
+        let decoy_addr = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            content_addr.port(),
+        );
+        let decoy_listener = tokio::net::TcpListener::bind(decoy_addr)
+            .await
+            .expect("the content port is free on loopback");
+        let decoy_hits = Arc::new(AtomicUsize::new(0));
+        let record_hits = Arc::clone(&decoy_hits);
+        let decoy = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                let record_hits = Arc::clone(&record_hits);
+                async move {
+                    record_hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::NOT_FOUND
+                }
+            });
+            axum::serve(decoy_listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut config = preview_config(&dir, None).await;
+        let pending = config.pending_store.clone();
+        let sessions = config.session_registry.clone();
+        let app_session = sessions
+            .create_session(super::session::SessionType::Capsule, None)
+            .await;
+        let capsule_token = app_session.token.clone();
+        config.addr = content_addr.to_string();
+        config.listener = Some(content_listener);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        config.ready_tx = Some(ready_tx);
+        let server = tokio::spawn(
+            super::serve_web_capsule_with(
+                config,
+                home,
+                super::PREVIEW_INBOX_SUPPORTED,
+                super::api::server::start_server_with_sessions,
+            )
+            .await
+            .unwrap(),
+        );
+        ready_rx
+            .await
+            .expect("content listener did not become ready");
+        let coords = super::runtime_control::preview_coords(home).unwrap();
+        let inbox: std::net::SocketAddr = coords
+            .api_url
+            .trim_start_matches("http://")
+            .parse()
+            .expect("inbox url is a socket");
+        assert!(inbox.ip().is_loopback(), "{}", coords.api_url);
+        assert_ne!(inbox.port(), 0);
+        assert_ne!(inbox.port(), content_addr.port());
+        let client = reqwest::Client::new();
+        let content_url = format!("http://{content_addr}");
+        let attach = client
+            .post(format!("{content_url}/api/auth/attach"))
+            .json(&serde_json::json!({
+                "secret": coords.attach_secret,
+                "scope": "shell"
+            }))
+            .send()
+            .await
+            .expect("content listener accepts a connection");
+        let attach_status = attach.status().as_u16();
+        let request = ask(
+            &client,
+            &content_url,
+            &capsule_token,
+            "elastos://peer/*",
+            "execute",
+        );
+        let decide = async {
+            let row = loop {
+                if let Some(row) = pending.list_pending().await.pop() {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            super::api::gateway::preview_inbox(home, None, None)
+                .await
+                .unwrap();
+            assert_eq!(pending.pending_count().await, 1);
+            super::api::gateway::preview_inbox(home, Some(row.id.to_string()), None)
+                .await
+                .unwrap();
+        };
+        let grant = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(request, decide).0
+        })
+        .await;
+        let hits = decoy_hits.load(Ordering::SeqCst);
+        decoy.abort();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(
+            hits, 0,
+            "preview inbox contacted loopback on the content port"
+        );
+        assert!(
+            matches!(attach_status, 404 | 405),
+            "content listener mounted attach and returned {attach_status}"
+        );
+        let grant = grant.expect("preview inbox timed out").expect("grant");
+        assert!(!grant.is_empty());
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    /// Inbox accepts connections before the helper returns, so a review
+    /// during tunnel startup reaches a live listener.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_inbox_answers_before_content_serve_is_polled() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = preview_config(&dir, None).await;
+        let pending = super::serve_web_capsule_with(config, home, true, async |_config| Ok(()))
+            .await
+            .unwrap();
+        let coords = super::runtime_control::preview_coords(home).unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("{}/api/health", coords.api_url))
+            .send()
+            .await;
+        let answered = response.as_ref().is_ok_and(|res| res.status().is_success());
+        drop(pending);
+        assert!(
+            answered,
+            "inbox must answer before content serve is polled: {response:?}"
+        );
+        assert!(!home.join("preview-coords.json").exists());
+    }
+
+    #[cfg(unix)]
+    fn lan_bind_error_skips(err: &std::io::Error) -> bool {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::NetworkUnreachable
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreachable_lan_probe_skips_and_other_bind_errors_do_not() {
+        let unreachable = std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "network unreachable",
+        );
+        let missing = std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no explicit LAN address",
+        );
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        assert!(lan_bind_error_skips(&unreachable));
+        assert!(lan_bind_error_skips(&missing));
+        assert!(!lan_bind_error_skips(&refused));
+    }
+
+    #[cfg(unix)]
+    fn bound_explicit_lan_listener(
+    ) -> std::io::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+        let probe = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+        // Selecting a local address does not send a datagram.
+        probe.connect("192.0.2.1:9")?;
+        let ip = probe.local_addr()?.ip();
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "no explicit LAN address",
+            ));
+        }
+        let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(ip, 0))?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        if addr.ip().is_loopback() || addr.ip().is_unspecified() || addr.port() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "LAN bind was not an explicit address",
+            ));
+        }
+        Ok((tokio::net::TcpListener::from_std(listener)?, addr))
+    }
+
+    async fn preview_config(
+        snapshot: &tempfile::TempDir,
+        data_dir: Option<std::path::PathBuf>,
+    ) -> super::api::server::ServerConfig {
+        use elastos_runtime::{
+            capability::{CapabilityManager, CapabilityStore, PendingRequestStore},
+            primitives::{audit::AuditLog, metrics::MetricsManager},
+            session::SessionRegistry,
+        };
+        use std::sync::Arc;
+
+        let audit = Arc::new(AuditLog::new());
+        let store = Arc::new(CapabilityStore::new());
+        let storage =
+            elastos_storage::providers::LocalFSProvider::new(snapshot.path().join("storage"))
+                .await
+                .unwrap();
+        let runtime =
+            super::Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+        let pending = Arc::new(PendingRequestStore::new(audit.clone()));
+        let sessions = Arc::new(SessionRegistry::new(Arc::clone(&audit)));
+        super::api::server::ServerConfig {
+            runtime: Arc::new(runtime),
+            session_registry: sessions,
+            capability_manager: Arc::new(CapabilityManager::new(
+                Arc::clone(&store),
+                Arc::clone(&audit),
+                Arc::new(MetricsManager::new()),
+            )),
+            capability_store: store,
+            pending_store: pending,
+            capsule_dir: Some(snapshot.path().join("viewer")),
+            data_dir,
+            addr: "127.0.0.1:8765".into(),
+            namespace_store: None,
+            provider_registry: None,
+            audit_log: None,
+            identity_state: None,
+            docs_dir: None,
+            local_apps_dir: None,
+            tls_config: None,
+            supervisor: None,
+            ready_tx: None,
+            attach_secret: None,
+            host_helpers: Vec::new(),
+            agents_only: false,
+            listener: None,
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) async fn assert_preview_response(
         preview: &super::AdmittedWebFolders,
@@ -3513,55 +4179,13 @@ mod tests {
         expected: &str,
     ) {
         use axum::{body::Body, http::Request};
-        use elastos_runtime::{
-            capability::{CapabilityManager, CapabilityStore, PendingRequestStore},
-            primitives::{audit::AuditLog, metrics::MetricsManager},
-            session::SessionRegistry,
-        };
-        use std::sync::Arc;
         use tower::ServiceExt as _;
-
         let snapshot = preview.snapshot().unwrap();
-        let audit = Arc::new(AuditLog::new());
-        let store = Arc::new(CapabilityStore::new());
-        let temp = tempfile::tempdir().unwrap();
-        let storage = elastos_storage::providers::LocalFSProvider::new(temp.path().join("storage"))
-            .await
-            .unwrap();
-        let runtime =
-            super::Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
-        let app =
-            elastos_server::api::server::build_router(elastos_server::api::server::ServerConfig {
-                runtime: Arc::new(runtime),
-                session_registry: Arc::new(SessionRegistry::new(Arc::clone(&audit))),
-                capability_manager: Arc::new(CapabilityManager::new(
-                    Arc::clone(&store),
-                    Arc::clone(&audit),
-                    Arc::new(MetricsManager::new()),
-                )),
-                capability_store: store,
-                pending_store: Arc::new(PendingRequestStore::new(audit)),
-                capsule_dir: Some(snapshot.path().join("viewer")),
-                data_dir: preview
-                    .data_dir
-                    .as_ref()
-                    .map(|_| snapshot.path().join("data")),
-                addr: "127.0.0.1:8765".into(),
-                namespace_store: None,
-                provider_registry: None,
-                audit_log: None,
-                identity_state: None,
-                docs_dir: None,
-                local_apps_dir: None,
-                tls_config: None,
-                supervisor: None,
-                ready_tx: None,
-                attach_secret: None,
-                host_helpers: Vec::new(),
-                agents_only: false,
-                listener: None,
-            })
-            .unwrap();
+        let data = preview
+            .data_dir
+            .as_ref()
+            .map(|_| snapshot.path().join("data"));
+        let app = super::api::server::build_router(preview_config(&snapshot, data).await).unwrap();
         let response = app
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await

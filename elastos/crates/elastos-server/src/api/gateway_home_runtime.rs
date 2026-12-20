@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::LaunchSelector;
 
 const HOME_LAUNCH_ALIASES: &[(&str, &str)] = &[("home-agent", "assistant")];
 
@@ -59,7 +60,7 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
 pub(super) async fn home_launch(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    Json(req): Json<HomeLaunchRequest>,
+    Json(mut req): Json<HomeLaunchRequest>,
     platform: &str,
 ) -> Result<Json<HomeLaunchResponse>, (StatusCode, Json<serde_json::Value>)> {
     let context =
@@ -160,6 +161,16 @@ pub(super) async fn home_launch(
             Json(serde_json::json!({ "error": "Home target not found" })),
         ));
     };
+    let input = if target_summary.attach_kind == "component" && target != "documents" {
+        component_input(target, &mut req.query).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid launch selector"})),
+            )
+        })?
+    } else {
+        HomeLaunchInput::Document(document.as_ref().filter(|_| target == "documents"))
+    };
     // Check a signed viewer before minting the launch token for it.
     if let Some(viewer) = target_summary.viewer.clone() {
         let required =
@@ -224,13 +235,13 @@ pub(super) async fn home_launch(
     let launch = if local_frame {
         // Runtime checks the walked component's signature, requirements and
         // install CID. Its refusal is a failed launch with an empty route.
-        launch_runtime_home_target(&state.data_dir, target, &context, document.as_ref(), true).await
+        launch_runtime_home_target(&state.data_dir, target, &context, input, true).await
     } else {
         launch_runtime_backed_home_target(
             &state.data_dir,
             target_summary.target.as_str(),
             &context,
-            document.as_ref(),
+            input,
         )
         .await
         .map_err(home_package_error)?
@@ -268,17 +279,18 @@ pub(super) async fn home_launch(
             )
         })?
     };
-    let capsule_id =
-        if target_summary.target == "documents" && target_summary.attach_kind == "component" {
-            launch
-                .as_ref()
-                .and_then(|summary| summary.capsule_id.as_ref())
-                .map(|_| "documents".to_string())
+    let capsule_id = launch.as_ref().and_then(|summary| {
+        let id = summary.capsule_id.as_ref()?;
+        let single =
+            target_summary.window_policy == Some(elastos_common::CapsuleWindowPolicy::Single);
+        if target_summary.attach_kind == "component"
+            && (single || target_summary.target == "documents")
+        {
+            Some(target_summary.target.clone())
         } else {
-            launch
-                .as_ref()
-                .and_then(|summary| summary.capsule_id.clone())
-        };
+            Some(id.clone())
+        }
+    });
 
     Ok(Json(HomeLaunchResponse {
         expires_at,
@@ -612,6 +624,47 @@ pub(super) fn apply_room_access(
     summary.browser_access_block_reason = access.block_reason;
 }
 
+pub(super) enum HomeLaunchInput<'a> {
+    Document(Option<&'a crate::documents::AuthorizedDocumentLaunch>),
+    Selector(LaunchSelector),
+}
+
+/// The one query key a component app may carry besides `home_origin`.
+fn component_selector_key(target: &str) -> Option<&'static str> {
+    match target {
+        "people" => Some("did"),
+        "chat-room" => Some("conversation_id"),
+        "inbox" => Some("notification_id"),
+        _ => None,
+    }
+}
+
+/// A component launch accepts `home_origin` and that app's one selector key.
+/// Any other query key is refused.
+fn component_input(
+    target: &str,
+    query: &mut BTreeMap<String, String>,
+) -> Option<HomeLaunchInput<'static>> {
+    query.remove("home_origin");
+    if query.is_empty() {
+        return Some(HomeLaunchInput::Document(None));
+    }
+    let allowed = component_selector_key(target)?;
+    if query.len() != 1 || !query.contains_key(allowed) {
+        return None;
+    }
+    serde_json::from_value::<LaunchSelector>(serde_json::json!(query))
+        .ok()
+        .filter(|selector| selector.valid_for(target))
+        .map(HomeLaunchInput::Selector)
+}
+
+impl<'a> From<Option<&'a crate::documents::AuthorizedDocumentLaunch>> for HomeLaunchInput<'a> {
+    fn from(document: Option<&'a crate::documents::AuthorizedDocumentLaunch>) -> Self {
+        Self::Document(document)
+    }
+}
+
 pub(super) fn runtime_owns_local_frame(
     summary: Option<&HomeTargetSummary>,
     err: &anyhow::Error,
@@ -627,11 +680,11 @@ pub(super) fn runtime_owns_local_frame(
             .is_some_and(|local| local.0 == target.target)
 }
 
-pub(super) async fn launch_runtime_backed_home_target(
+pub(super) async fn launch_runtime_backed_home_target<'a>(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    input: impl Into<HomeLaunchInput<'a>>,
 ) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         if err.is::<crate::setup::CapsuleAdmissionRefused>() {
@@ -643,14 +696,14 @@ pub(super) async fn launch_runtime_backed_home_target(
             detail: Some(format!("{err:#}")),
         }));
     }
-    Ok(launch_runtime_home_target(data_dir, target, context, document_uri, false).await)
+    Ok(launch_runtime_home_target(data_dir, target, context, input, false).await)
 }
 
-async fn launch_runtime_home_target(
+async fn launch_runtime_home_target<'a>(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    input: impl Into<HomeLaunchInput<'a>>,
     local_frame: bool,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     let Some(capsule_dir) = resolve_capsule_dir(data_dir, target) else {
@@ -722,7 +775,7 @@ async fn launch_runtime_home_target(
             &runtime_capsule_dir,
             &manifest.name,
             context,
-            document_uri.filter(|_| target == "documents"),
+            input,
             |request| send_runtime_capsule_launch(data_dir, request),
         )
         .await
@@ -761,18 +814,25 @@ fn materialize_source_wasm_capsule_for_runtime(
 
 /// Check and sign the Gateway launch request, then deliver it through the
 /// caller's transport. The HTTP caller and the in-process journey use this entry.
-pub(super) async fn launch_runtime_capsule<F, Fut>(
+pub(super) async fn launch_runtime_capsule<'a, F, Fut>(
     data_dir: &FsPath,
     capsule_dir: &FsPath,
     capsule_name: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    input: impl Into<HomeLaunchInput<'a>>,
     send: F,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome>
 where
     F: FnOnce(serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<GatewayRuntimeLaunchOutcome>>,
 {
+    let (document_uri, selector) = match input.into() {
+        HomeLaunchInput::Document(document) => (document, None),
+        HomeLaunchInput::Selector(selector) if selector.valid_for(capsule_name) => {
+            (None, Some(selector))
+        }
+        HomeLaunchInput::Selector(_) => anyhow::bail!("invalid launch selector"),
+    };
     if document_uri.is_some() && capsule_name != "documents" {
         anyhow::bail!("document_launch_actor_mismatch");
     }
@@ -781,7 +841,7 @@ where
     let document_uri = document_uri
         .map(|document| document.grant_uri(data_dir, context.principal_id()))
         .transpose()?;
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "path": capsule_dir.display().to_string(),
         "launch_grant": issue_home_projection_launch_token_with_context(
             data_dir,
@@ -790,6 +850,9 @@ where
             context,
         )?,
     });
+    if let Some(selector) = selector {
+        request["launch_selector"] = serde_json::json!(selector);
+    }
     send(request).await
 }
 
@@ -3172,6 +3235,304 @@ mod tests {
         assert_eq!(reply["error"], "dependency record missing");
     }
 
+    #[test]
+    fn component_launch_query_accepts_only_the_app_selector() {
+        assert_eq!(component_selector_key("people"), Some("did"));
+        assert_eq!(component_selector_key("chat-room"), Some("conversation_id"));
+        assert_eq!(component_selector_key("inbox"), Some("notification_id"));
+        assert_eq!(component_selector_key("typed-docs"), None);
+        assert_eq!(component_selector_key("documents"), None);
+
+        let origin = ("home_origin".into(), "http://localhost:61180".into());
+        let mut plain = BTreeMap::from([origin.clone()]);
+        assert!(matches!(
+            component_input("people", &mut plain),
+            Some(HomeLaunchInput::Document(None))
+        ));
+        assert!(plain.is_empty());
+
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[7; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let mut people = BTreeMap::from([origin.clone(), ("did".into(), did.clone())]);
+        assert!(matches!(
+            component_input("people", &mut people),
+            Some(HomeLaunchInput::Selector(LaunchSelector::Did(value))) if value == did
+        ));
+
+        let mut extra = BTreeMap::from([
+            origin.clone(),
+            ("did".into(), did),
+            ("zoom".into(), "1".into()),
+        ]);
+        assert!(component_input("people", &mut extra).is_none());
+
+        let mut chat = BTreeMap::from([("conversation_id".into(), "direct:42".into())]);
+        assert!(matches!(
+            component_input("chat-room", &mut chat),
+            Some(HomeLaunchInput::Selector(LaunchSelector::ConversationId(id))) if id == "direct:42"
+        ));
+        let mut chat_extra = BTreeMap::from([
+            ("conversation_id".into(), "direct:42".into()),
+            ("room".into(), "other".into()),
+        ]);
+        assert!(component_input("chat-room", &mut chat_extra).is_none());
+
+        let mut inbox = BTreeMap::from([("notification_id".into(), "contact:42".into())]);
+        assert!(matches!(
+            component_input("inbox", &mut inbox),
+            Some(HomeLaunchInput::Selector(LaunchSelector::NotificationId(id))) if id == "contact:42"
+        ));
+        let mut wrong_app = BTreeMap::from([("notification_id".into(), "contact:42".into())]);
+        assert!(component_input("people", &mut wrong_app).is_none());
+        let mut invalid = BTreeMap::from([("did".into(), "did:key:invalid".into())]);
+        assert!(component_input("people", &mut invalid).is_none());
+        let mut unknown = BTreeMap::from([("zoom".into(), "1".into())]);
+        assert!(component_input("typed-docs", &mut unknown).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn people_launch_selectors_reach_one_guest_in_order() {
+        use crate::api::routes::launch_capsule;
+        use crate::runtime::tests::{people_runtime, wait_v2_status};
+        use elastos_runtime::{primitives::audit::AuditLog, signature::SigningKey};
+        let (runtime, dir) = people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let data = dir.path();
+        let folder = data.join("people");
+        // Return the concatenated Message bodies on the second delivery.
+        let source = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
+        let rewrite = |wat: &str, from: &str, to: &str| -> String {
+            assert!(
+                wat.contains(from),
+                "fixture edit removed the selector instrumentation anchor: {from}"
+            );
+            let next = wat.replacen(from, to, 1);
+            assert_ne!(next, wat, "selector instrumentation missed: {from}");
+            next
+        };
+        let wat = rewrite(
+            source,
+            "    ;; A blocked async read",
+            r#"
+    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.ne if unreachable end
+      global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+      global.get $out i32.const 4096 i32.ne
+      global.get $out i32.const 136 i32.load i32.add global.set $out
+      if
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+        );
+        let wat = rewrite(&wat, "br_if $again)", "if OBSERVE br $again end)");
+        let wat = rewrite(&wat, "call $next return", "OBSERVE call $next return");
+        assert_eq!(wat.matches("OBSERVE").count(), 2);
+        let wat = wat.replace("OBSERVE", "call $observe if i32.const 0 return end");
+        assert!(!wat.contains("OBSERVE"));
+        assert_eq!(wat.matches("call $observe").count(), 2);
+        let wasm = wat::parse_str(wat).unwrap();
+        std::fs::write(folder.join("app.component.wasm"), wasm).unwrap();
+        let context = bind_device_session_grant(data, &[HOME_CAPSULE_ID, "people"]).unwrap();
+        let mut expected = String::new();
+        let mut ids = Vec::new();
+        let origin = ("home_origin".into(), "http://localhost:61180".into());
+        let plain = component_input("people", &mut BTreeMap::from([origin.clone()]));
+        assert!(matches!(plain, Some(HomeLaunchInput::Document(None))));
+        launch_runtime_capsule(
+            data,
+            &folder,
+            "people",
+            &context,
+            plain.unwrap(),
+            |body| async move {
+                assert!(body.get("launch_selector").is_none());
+                Ok(GatewayRuntimeLaunchOutcome::default())
+            },
+        )
+        .await
+        .unwrap();
+        for seed in [1, 2] {
+            let did = crate::crypto::encode_signing_key_did(&SigningKey::from_bytes(&[seed; 32]));
+            expected.push_str(&serde_json::json!({"did": did}).to_string());
+            let mut query = BTreeMap::from([origin.clone(), ("did".into(), did)]);
+            let input = component_input("people", &mut query).unwrap();
+            let send = |request| async {
+                let Json(reply) = launch_capsule(
+                    Extension(runtime.clone()),
+                    Extension(Arc::new(AuditLog::new())),
+                    Extension(Some(data.to_owned())),
+                    None,
+                    Json(serde_json::from_value(request)?),
+                )
+                .await
+                .unwrap();
+                let id = serde_json::json!(reply)["id"].as_str().unwrap().to_string();
+                Ok(GatewayRuntimeLaunchOutcome {
+                    status: "launched".into(),
+                    capsule_id: Some(id),
+                    detail: None,
+                })
+            };
+            let result = launch_runtime_capsule(data, &folder, "people", &context, input, send)
+                .await
+                .unwrap();
+            ids.push(result.capsule_id.unwrap());
+            if seed == 1 {
+                let running = wait_v2_status(&runtime, &ids[0], true).await;
+                assert_eq!(running.status, "running");
+                let component = runtime.component_guests().unwrap();
+                let id = elastos_common::CapsuleId::new(&ids[0]);
+                assert_eq!(component.launch_document(&id).await, None);
+            }
+        }
+        assert_eq!(ids[0], ids[1]);
+        let ended = wait_v2_status(&runtime, &ids[0], false).await;
+        let report = ended.cause.unwrap();
+        assert!(report.contains(&format!("{expected:?}")), "{report}");
+    }
+
+    #[cfg(unix)]
+    fn stage_people_fixture(checks: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let setup = r#"
+                source scripts/publish-release.sh
+                cd "$1"
+                unset RELEASE_PREPARE_SOURCE_COMMIT
+                RED= NC=
+                ensure_rust_target_installed() { touch started; }
+                mkdir -p scripts capsules/people/icons
+                printf '#!/bin/sh\nexit 0\n' > scripts/build-component-capsule.sh
+                chmod +x scripts/build-component-capsule.sh
+                manifest() {
+                    printf '{"type":"wasm","runtime_abi":"elastos.component/v1","execution":"component","entrypoint":"people.component.wasm","icon":%s}\n' "$1" > capsules/people/capsule.json
+                }
+                refuse() {
+                    if error=$(stage_wasm_capsule people capsules/people rejected 2>&1); then
+                        echo "expected refusal: $1" >&2
+                        exit 1
+                    fi
+                    [[ "$error" == "Error: people component $1" ]] || { echo "$error" >&2; exit 1; }
+                    [[ ! -e started && ! -e rejected ]] || exit 1
+                }
+                manifest '"icons"'
+                touch capsules/people/people.component.wasm
+                printf icon > capsules/people/icons/icon-32.png
+                for size in 64 128 256; do printf %s "$size" > "capsules/people/icons/icon-$size.png"; done
+            "#;
+        let status = std::process::Command::new("bash")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
+            .args(["-ec", &format!("{setup}\n{checks}"), "stage-test"])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_wasm_capsule_includes_people_icons() {
+        let dir = stage_people_fixture(
+            r#"
+                stage_wasm_capsule people capsules/people stage
+                mv capsules/people/icons saved-icons
+                mv started first-build
+                if error=$(stage_wasm_capsule people capsules/people missing 2>&1); then
+                    echo "staged a component without its declared icons" >&2
+                    exit 1
+                fi
+                [[ "$error" == "Error: people component icon directory missing: icons" ]] || exit 1
+                [[ ! -e missing && ! -e started ]] || exit 1
+                sed 's/,"icon":"icons"//' capsules/people/capsule.json > plain.json
+                mv plain.json capsules/people/capsule.json
+                stage_wasm_capsule people capsules/people plain
+                [[ -f plain/people.component.wasm && ! -e plain/icons ]] || exit 1
+                mv saved-icons capsules/people/icons
+                stage_wasm_capsule people capsules/people undeclared
+                [[ -f undeclared/people.component.wasm && ! -e undeclared/icons ]] || exit 1
+            "#,
+        );
+        assert!(dir.path().join("stage/people.component.wasm").is_file());
+        let icon = std::fs::read(dir.path().join("stage/icons/icon-32.png"));
+        assert_eq!(icon.ok().as_deref(), Some(b"icon".as_slice()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_wasm_capsule_uses_declared_icon_paths() {
+        stage_people_fixture(
+            r#"
+                for path in assets/icons 'ASSETS/AppIcons: People 🖼' browser/Icons browser; do
+                    mkdir -p "capsules/people/$path"
+                    cp capsules/people/icons/*.png "capsules/people/$path/"
+                    manifest "\"$path\""
+                    if [[ "$path" == ASSETS/* ]]; then manifest "\" $path/ \""; fi
+                    if [[ "$path" == browser* ]]; then
+                        # The browser tree already includes these files.
+                        copy_release_source_file() {
+                            [[ "$1" == */capsule.json ]] || exit 1
+                            cp "$1" "$2"
+                        }
+                    else
+                        touch "capsules/people/$path/icon-512.png"
+                    fi
+                    dest="stage/$path/people"
+                    stage_wasm_capsule people capsules/people "$dest"
+                    for size in 32 64 128 256; do
+                        file="$path/icon-$size.png"
+                        cmp "capsules/people/$file" "$dest/$file"
+                    done
+                    [[ ! -e "$dest/icons" && ! -e "$dest/$path/icon-512.png" ]] || exit 1
+                done
+            "#,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_wasm_capsule_requires_each_icon_before_build() {
+        stage_people_fixture(
+            r#"
+                for size in 32 64 128 256; do
+                    file="icons/icon-$size.png"
+                    mv "capsules/people/$file" saved
+                    refuse "icon missing: $file"
+                    mv saved "capsules/people/$file"
+                done
+            "#,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_wasm_capsule_rejects_invalid_icon_paths() {
+        stage_people_fixture(
+            r#"
+                for path in '' ' ' /icons '\\icons' . .. ./icons 'a/../icons' 'a//icons' 'a/./icons' 'icons?' 'icons#' 'http://[::1]/icons' 'a\nb'; do
+                    manifest "\"$path\""
+                    refuse "icon must be a relative directory path with valid segments"
+                done
+                manifest '{"icons":"assets/icons"}'
+                refuse "icon must be a directory string"
+                ln -s . capsules/people/alias
+                manifest '"alias/icons"'
+                refuse "icon path contains a symbolic link: alias/icons"
+                ln -s icons capsules/people/linked
+                manifest '"linked"'
+                refuse "icon path contains a symbolic link: linked"
+                manifest '"icons"'
+                mv capsules/people/icons/icon-32.png saved
+                ln -s "$PWD/saved" capsules/people/icons/icon-32.png
+                refuse "icon path contains a symbolic link: icons/icon-32.png"
+            "#,
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn home_launch_reports_typed_frame_for_a_component_target() {
@@ -3299,6 +3660,10 @@ mod tests {
         };
         let app = gateway_router_with_api_url(state, "http://localhost:61180".to_string());
 
+        // Unit-1-shaped launch helper: no selector query. Selector refusals live
+        // in `component_launch_query_accepts_only_the_app_selector` so this
+        // failing-first test compiles and runs on Unit 1 and fails only on the
+        // single-window `capsule_id` assertion below.
         let launch_target = |target: &'static str| {
             let app = app.clone();
             let home_token = home_token.clone();
@@ -3382,6 +3747,195 @@ mod tests {
         let (status, web) = launch_target("web-app").await;
         assert_eq!(status, StatusCode::OK, "{web}");
         assert_eq!(web["attach_kind"], "iframe");
+
+        // Failing-first on Unit 1: documents-only normalization keeps the
+        // activation id here. After this unit, a single-window component
+        // reports the public target name.
+        let manifest = typed_dir.join("capsule.json");
+        let mut single: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        single["window_policy"] = json!("single");
+        std::fs::write(manifest, serde_json::to_vec(&single).unwrap()).unwrap();
+        let (status, single) = launch_target("typed-docs").await;
+        assert_eq!(status, StatusCode::OK, "{single}");
+        assert_eq!(single["launch_status"], "launched");
+        assert_eq!(single["capsule_id"], "typed-docs");
+
+        runtime_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_launch_forwards_a_component_selector_and_refuses_an_invalid_query() {
+        use axum::body::Body;
+        use axum::extract::Json as ExtractJson;
+        use axum::http::Request;
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(data_dir.join("config.toml"), "dev_mode = true\n").unwrap();
+
+        let people_dir = data_dir.join("capsules/people");
+        std::fs::create_dir_all(&people_dir).unwrap();
+        std::fs::write(
+            people_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "elastos.capsule/v1",
+                "name": "people",
+                "version": "0.1.0",
+                "description": "People selector fixture",
+                "author": "elastos",
+                "role": "app",
+                "type": "wasm",
+                "runtime_abi": "elastos.component/v1",
+                "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+                "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+                "execution": "component",
+                "entrypoint": "people.wasm"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(people_dir.join("people.wasm"), b"\0asm").unwrap();
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec_pretty(&json!({
+                "external": {
+                    "people": { "install_path": "capsules/people", "platforms": {} }
+                },
+                "capsules": {},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let context = bind_device_session_grant(data_dir, &[HOME_CAPSULE_ID]).unwrap();
+        let home_token =
+            issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, &context).unwrap();
+        let state = GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(OnceLock::new()),
+            cache_dir: data_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+        };
+        let app = gateway_router_with_api_url(state, "http://localhost:61180".to_string());
+
+        let seen = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let captured = seen.clone();
+        let fake_runtime = Router::new()
+            .route(
+                "/api/health",
+                get(|| async { Json(json!({ "version": env!("ELASTOS_VERSION") })) }),
+            )
+            .route(
+                "/api/auth/attach",
+                post(|| async { Json(json!({ "token": "shell-people-selector" })) }),
+            )
+            .route(
+                "/api/capsules",
+                post(move |ExtractJson(body): ExtractJson<serde_json::Value>| {
+                    let captured = captured.clone();
+                    async move {
+                        *captured.lock().unwrap() = Some(body);
+                        Json(json!({
+                            "id": "wasm-people-instance",
+                            "name": "people",
+                            "status": "running"
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let runtime_task = tokio::spawn(async move {
+            axum::serve(listener, fake_runtime).await.unwrap();
+        });
+        let coords_path = crate::runtime_control::home_runtime_coord_path(data_dir);
+        std::fs::write(
+            &coords_path,
+            serde_json::to_vec_pretty(&json!({
+                "api_url": api_url,
+                "attach_secret": "people-selector-secret",
+                "pid": std::process::id(),
+                "runtime_kind": crate::runtime_control::RUNTIME_KIND_OPERATOR,
+                "binary_sha256": "",
+                "policy_sha256": ""
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&coords_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let launch = |query: serde_json::Value| {
+            let app = app.clone();
+            let home_token = home_token.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/apps/home/launch")
+                            .header("host", "localhost:61180")
+                            .header("origin", "http://localhost:61180")
+                            .header("sec-fetch-site", "same-origin")
+                            .header("referer", "http://localhost:61180/home/")
+                            .header("x-elastos-home-token", home_token)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                json!({ "target": "people", "query": query }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (status, body)
+            }
+        };
+
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[7; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let (status, launched) = launch(json!({
+            "home_origin": "http://localhost:61180",
+            "did": did
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{launched}");
+        assert_eq!(launched["attach_kind"], "component");
+        assert_eq!(launched["launch_status"], "launched");
+        let forwarded = seen.lock().unwrap().take().expect("runtime launch");
+        assert_eq!(forwarded["launch_selector"], json!({ "did": did }));
+
+        let (status, plain) = launch(json!({ "home_origin": "http://localhost:61180" })).await;
+        assert_eq!(status, StatusCode::OK, "{plain}");
+        let forwarded = seen.lock().unwrap().take().expect("plain runtime launch");
+        assert!(forwarded.get("launch_selector").is_none());
+
+        let (status, extra) = launch(json!({
+            "home_origin": "http://localhost:61180",
+            "did": did,
+            "zoom": "1"
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
+        assert_eq!(extra["error"], "invalid launch selector");
+        assert!(seen.lock().unwrap().is_none());
 
         runtime_task.abort();
     }
