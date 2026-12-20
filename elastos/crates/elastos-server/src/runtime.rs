@@ -6257,10 +6257,11 @@ impl Runtime {
         model_admission: Option<AgentModelCeiling>,
     ) {
         let mut ceiling = handle.manifest.resource_authority_bounds();
-        if let Some(component) = &self.component_provider {
+        // Both viewers receive the URI. Only Documents gets a one-use file read.
+        if let ("documents", Some(component)) =
+            (handle.manifest.name.as_str(), &self.component_provider)
+        {
             if let Some(uri) = component.launch_document(&handle.id).await {
-                // The verified launch owns exactly one read, independently of
-                // the package ceiling. It grants neither siblings nor writes.
                 ceiling.push(AuthorityBound {
                     resource: uri,
                     actions: Some(vec![elastos_common::AskAction::Read]),
@@ -12054,6 +12055,50 @@ pub(crate) mod tests {
         (manifest, bytes.clone())
     }
 
+    #[tokio::test]
+    async fn only_documents_can_claim_a_launch_read() {
+        use elastos_compute::providers::LaunchRead;
+        let (runtime, _dir) = component_runtime().await;
+        let provider = runtime.component_guests().unwrap();
+        let uri = "localhost://Users/self/Downloads/A note: 📄.md";
+        let names = [
+            "documents",
+            "archive-manager",
+            "DOCUMENTS",
+            "Documents",
+            "document",
+            "documentsApp",
+        ];
+        let paths = ["documents?", "documents#", ".", "..", "[::1]"];
+        for name in names.into_iter().chain(paths) {
+            let mut manifest: CapsuleManifest =
+                serde_json::from_str(include_str!("../../../../capsules/documents/capsule.json"))
+                    .unwrap();
+            manifest.name = name.into();
+            let handle = provider
+                .load_admitted(b"\0asm\x0d\0\x01\0".to_vec(), manifest)
+                .await
+                .unwrap();
+            provider
+                .set_launch_document(&handle.id, uri.into())
+                .await
+                .unwrap();
+            runtime.hold_launch_context(&handle, None, None).await;
+            let bounds = runtime
+                .bridge_bounds_for_capsule(handle.id.as_str())
+                .unwrap();
+            let claim = provider.claim_launch_read(&handle.id, uri).await;
+            let expected = if name == "documents" {
+                (1, LaunchRead::Granted)
+            } else {
+                (0, LaunchRead::Absent)
+            };
+            assert_eq!((bounds.len(), claim), expected, "{name}");
+            runtime.release_launch_context(&handle.id).await;
+            provider.forget_instance(&handle.id).await;
+        }
+    }
+
     /// Exercise the shipped guest against the real bridge and protected object
     /// storage, with the same per-document launch binding as Home.
     #[cfg(unix)]
@@ -12947,6 +12992,11 @@ pub(crate) mod tests {
                 "Stopping frame",
             )],
         );
+        let person = BridgePrincipal::for_test(principal);
+        assert!(matches!(
+            runtime.reuse_object_resident("documents", &person).await,
+            Err(ElastosError::InvalidManifest(reason)) if reason == "the app has multiple activations"
+        ));
         let hold = runtime.arm_provider_stop_hold(stopping.id.as_str());
         let gate = runtime.arm_committed_stop_gate(stopping.id.as_str());
         let stopping_runtime = runtime.clone();
@@ -12959,7 +13009,6 @@ pub(crate) mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
             .await
             .expect("the stop did not reach the provider");
-        let person = BridgePrincipal::for_test(principal);
         let reused = runtime
             .reuse_object_resident("documents", &person)
             .await

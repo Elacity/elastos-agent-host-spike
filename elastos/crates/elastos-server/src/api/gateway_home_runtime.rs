@@ -2856,6 +2856,25 @@ mod tests {
             provider.launch_document(&handle.id).await.as_deref(),
             Some(uri.as_str())
         );
+        let mut bridge =
+            crate::resource_bridge::tests::plan_wait_bridge_for_test(dir, owner, &id, &id);
+        bridge.manifest_capabilities = runtime.bridge_bounds_for_capsule(&id).unwrap();
+        let request = serde_json::json!({
+            "id": 1,
+            "request": {"type": "request_capability", "resource": uri, "action": "read"}
+        });
+        let reply = crate::resource_bridge::handle_component_resource_request_with_launch(
+            &request.to_string(),
+            bridge,
+            Some(&provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["response"]["code"], "manifest_capability_denied");
+        assert_eq!(
+            provider.claim_launch_read(&handle.id, &uri).await,
+            elastos_compute::providers::LaunchRead::Absent
+        );
         assert_eq!(open(None).await.unwrap(), id);
         let next = open(Some(ObjectSelection::Archive(&uri))).await.unwrap();
         assert_ne!(next, id);

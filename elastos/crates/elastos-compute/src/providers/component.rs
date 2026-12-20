@@ -1152,13 +1152,16 @@ impl ComponentProvider {
         Ok(())
     }
 
-    /// Consume the launch document on its first matching read. A second read of
-    /// that same URI is spent. Any other resource is absent.
+    /// Only Documents can consume a launch read. Other viewers receive the URI
+    /// as a message and use their declared capabilities.
     pub async fn claim_launch_read(&self, id: &CapsuleId, resource: &str) -> LaunchRead {
         let mut entries = self.instances.write().await;
         let Some(instance) = entries.get_mut(id) else {
             return LaunchRead::Absent;
         };
+        if instance.manifest.name != "documents" {
+            return LaunchRead::Absent;
+        }
         if instance.launch.document_uri.as_deref() == Some(resource) {
             instance.launch.spent_document = instance.launch.document_uri.take();
             return LaunchRead::Granted;
