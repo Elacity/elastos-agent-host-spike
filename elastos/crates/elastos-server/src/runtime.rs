@@ -2787,7 +2787,7 @@ impl Runtime {
             persist_revocations: true,
         });
         if let Some(ref component) = self.component_provider {
-            let tables = ComponentBridgeTables {
+            let tables = Arc::new(ComponentBridgeTables {
                 registry: registry.clone(),
                 capability_manager: capability_manager.clone(),
                 pending_store: pending_store.clone(),
@@ -2800,25 +2800,35 @@ impl Runtime {
                 launch_contents: self.launch_contents.clone(),
                 host_state: Some(self.host_state()),
                 plan_book: Arc::clone(&self.plan_book),
-            };
+            });
             // The provider owns the hostcall. A weak reference lets it release the closure.
             let launch_provider = Arc::downgrade(component);
             let host_handle = tokio::runtime::Handle::current();
-            let bridge_call: BridgeHostcallAsync =
+            let make_bridge_call = |bus_v2: bool| -> BridgeHostcallAsync {
+                let tables = Arc::clone(&tables);
+                let launch_provider = launch_provider.clone();
                 Arc::new(move |line, capsule_id, principal_id| {
                     let ctx = Self::component_bridge_context(&tables, capsule_id, principal_id);
                     let line = line.to_string();
                     let launch_provider = launch_provider.clone();
                     Box::pin(async move {
                         let component = launch_provider.upgrade();
-                        let response =
+                        let response = if bus_v2 {
+                            crate::resource_bridge::handle_v2_component_resource_request_with_launch(
+                                &line,
+                                ctx,
+                                component.as_deref(),
+                            )
+                            .await
+                        } else {
                             crate::resource_bridge::handle_component_resource_request_with_launch(
                                 &line,
                                 ctx,
                                 component.as_deref(),
                             )
                             .await
-                            .map_err(|err| err.to_string())?;
+                        }
+                        .map_err(|err| err.to_string())?;
                         serde_json::to_string(&response).map_err(|err| err.to_string())
                     })
                         as std::pin::Pin<
@@ -2828,9 +2838,10 @@ impl Runtime {
                                     > + Send,
                             >,
                         >
-                });
-            let bridge_for_v1 = bridge_call.clone();
-            component.set_bus_hostcall_async(bridge_call);
+                })
+            };
+            let bridge_for_v1 = make_bridge_call(false);
+            component.set_bus_hostcall_async(make_bridge_call(true));
             // v1 stays on the caller thread. The leg is Caller, so this does
             // not start a thread. v2 awaits `bridge_call` and never comes here.
             component.set_bus_hostcall(Arc::new(move |line, capsule_id, principal_id| {

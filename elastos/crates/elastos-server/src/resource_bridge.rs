@@ -48,6 +48,7 @@ const MAX_RESOURCE_FRAME_BYTES: usize = 1_048_576;
 /// The Runtime-owned Inspector operation an agent calls to submit a plan.
 /// The Runtime answers it and it never reaches a provider.
 const SUBMIT_AGENT_PLAN_OPERATION: &str = "submit_agent_plan";
+const CATALOG_MARKETPLACE_BUS_V2_REFUSAL: &str = "Catalog and marketplace require ElastOS Bus v2.";
 
 /// The name a content launch binds for its program, and the pattern that
 /// program asks for and is granted: a read of the bare name is the listing,
@@ -2897,6 +2898,7 @@ fn principal_data_dir(data_dir: Option<&Path>) -> Option<PathBuf> {
 async fn checks_before_plan_admit(
     request: &serde_json::Value,
     bridge_ctx: &BridgeContext,
+    bus_v2: bool,
 ) -> Result<CheckedInvoke, serde_json::Value> {
     let token_b64 = request["token"].as_str().unwrap_or("");
     let auth_dir = principal_data_dir(bridge_ctx.data_dir.as_deref());
@@ -2915,6 +2917,16 @@ async fn checks_before_plan_admit(
         elastos_runtime::capability::pending::RequestId::new()
     );
     emit_component_invoke_audit(bridge_ctx, &audit_id, &dispatch, "requested", None);
+
+    if matches!(dispatch.scheme.as_str(), "catalog" | "marketplace") && !bus_v2 {
+        return Err(finish_component_invoke(
+            bridge_ctx,
+            &audit_id,
+            &dispatch,
+            "denied",
+            resource_error_response("unavailable", CATALOG_MARKETPLACE_BUS_V2_REFUSAL),
+        ));
+    }
 
     if !manifest_allows_resource(
         &bridge_ctx.manifest_capabilities,
@@ -2987,11 +2999,19 @@ async fn authorize_and_dispatch_resource_invoke(
     request: &serde_json::Value,
     bridge_ctx: &BridgeContext,
 ) -> serde_json::Value {
+    authorize_and_dispatch_resource_invoke_for_bus(request, bridge_ctx, false).await
+}
+
+async fn authorize_and_dispatch_resource_invoke_for_bus(
+    request: &serde_json::Value,
+    bridge_ctx: &BridgeContext,
+    bus_v2: bool,
+) -> serde_json::Value {
     let CheckedInvoke {
         mut dispatch,
         audit_id,
         token,
-    } = match checks_before_plan_admit(request, bridge_ctx).await {
+    } = match checks_before_plan_admit(request, bridge_ctx, bus_v2).await {
         Ok(checked) => checked,
         Err(response) => return response,
     };
@@ -4470,24 +4490,54 @@ pub(crate) async fn handle_component_resource_request(
     handle_request(line, &Some(ctx)).await
 }
 
+/// Exercise a Bus v2 component bridge context without a launch-bound provider.
+#[cfg(test)]
+pub(crate) async fn handle_v2_component_resource_request(
+    line: &str,
+    ctx: BridgeContext,
+) -> Result<serde_json::Value> {
+    handle_request_for_bus(line, &Some(ctx), None, true).await
+}
+
 /// Component hostcalls can claim the read bound to their own activation.
+/// Non-v2 callers (Bus v1) stay fail-closed for Bus v2-only operations.
 pub(crate) async fn handle_component_resource_request_with_launch(
     line: &str,
     ctx: BridgeContext,
     component: Option<&elastos_compute::providers::ComponentProvider>,
 ) -> Result<serde_json::Value> {
-    handle_request_with_launch(line, &Some(ctx), component).await
+    handle_request_for_bus(line, &Some(ctx), component, false).await
+}
+
+/// Async Bus v2 component hostcall. Only this entry enables Bus v2-only
+/// operations such as catalog and marketplace.
+pub(crate) async fn handle_v2_component_resource_request_with_launch(
+    line: &str,
+    ctx: BridgeContext,
+    component: Option<&elastos_compute::providers::ComponentProvider>,
+) -> Result<serde_json::Value> {
+    handle_request_for_bus(line, &Some(ctx), component, true).await
 }
 
 /// Handle a single request from the guest capsule.
 async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde_json::Value> {
-    handle_request_with_launch(line, ctx, None).await
+    handle_request_for_bus(line, ctx, None, false).await
 }
 
+#[cfg(test)]
 async fn handle_request_with_launch(
     line: &str,
     ctx: &Option<BridgeContext>,
     component: Option<&elastos_compute::providers::ComponentProvider>,
+) -> Result<serde_json::Value> {
+    handle_request_for_bus(line, ctx, component, false).await
+}
+
+async fn handle_request_for_bus(
+    line: &str,
+    ctx: &Option<BridgeContext>,
+    component: Option<&elastos_compute::providers::ComponentProvider>,
+    bus_v2: bool,
 ) -> Result<serde_json::Value> {
     if line.len() > MAX_RESOURCE_FRAME_BYTES {
         return Ok(request_too_large_envelope());
@@ -4505,7 +4555,7 @@ async fn handle_request_with_launch(
             let bridge_ctx = ctx
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no bridge context"))?;
-            authorize_and_dispatch_resource_invoke(request, bridge_ctx).await
+            authorize_and_dispatch_resource_invoke_for_bus(request, bridge_ctx, bus_v2).await
         }
 
         "request_capability" => {
@@ -4590,6 +4640,15 @@ async fn handle_request_with_launch(
                             "code": "invalid_resource_invoke",
                             "message": message,
                         },
+                    }));
+                }
+                if is_catalog_or_marketplace_resource(resource) && !bus_v2 {
+                    return Ok(serde_json::json!({
+                        "id": id,
+                        "response": resource_error_response(
+                            "unavailable",
+                            CATALOG_MARKETPLACE_BUS_V2_REFUSAL,
+                        ),
                     }));
                 }
                 if !manifest_allows_resource(

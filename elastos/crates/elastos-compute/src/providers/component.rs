@@ -3294,15 +3294,7 @@ fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::Bus
         | "invalid_localhost_path"
         | "append_not_allowed"
         | "operation_not_allowed"
-        | "invalid_content"
-        | "asset_mismatch" => elastos::bus::types::BusError::Invalid(message),
-        // Marketplace custody and the manifest ceiling refuse the call. The
-        // guest keeps the sentence only when the bridge calls it a denial.
-        // `v2_json_invoke_maps_unavailable_and_principal_context_required`
-        // fails if either mapping is deleted.
-        "custody_elsewhere" | "manifest_capability_denied" => {
-            elastos::bus::types::BusError::Denied(message)
-        }
+        | "invalid_content" => elastos::bus::types::BusError::Invalid(message),
         _ => elastos::bus::types::BusError::Internal(message),
     }
 }
@@ -3857,12 +3849,12 @@ impl ComponentState {
             if self.book_closed() {
                 return Err(V2BusError::Denied(BOOK_CLOSED.into()));
             }
-            if let Some(refusal) = provider_principal_context_refusal(&raw) {
-                return Err(refusal);
-            }
-            let response = decode_bridge(raw).map_err(v2_error)?;
+            let response = decode_bridge_envelope(raw).map_err(v2_error)?;
             let (result, audit) = match response {
                 RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+                RuntimeResponse::Error { code, message } if catalog_json => {
+                    return Err(catalog_json_bus_error(&code, message));
+                }
                 other => return Err(v2_error(response_error(&other))),
             };
             if self.grants.lock().expect("grant book").blocks_read(&grant) {
@@ -3965,16 +3957,23 @@ fn runtime_spent_use(raw: &str) -> bool {
     )
 }
 
-fn decode_bridge(
+fn decode_bridge_envelope(
     raw: std::result::Result<String, String>,
 ) -> std::result::Result<RuntimeResponse, elastos::bus::types::BusError> {
     let raw = raw.map_err(bridge_failure)?;
     let envelope: ResponseEnvelope =
         serde_json::from_str(&raw).map_err(|err| bus_error("internal", err.to_string()))?;
-    if matches!(&envelope.response, RuntimeResponse::Error { .. }) {
-        return Err(response_error(&envelope.response));
-    }
     Ok(envelope.response)
+}
+
+fn decode_bridge(
+    raw: std::result::Result<String, String>,
+) -> std::result::Result<RuntimeResponse, elastos::bus::types::BusError> {
+    let response = decode_bridge_envelope(raw)?;
+    if matches!(&response, RuntimeResponse::Error { .. }) {
+        return Err(response_error(&response));
+    }
+    Ok(response)
 }
 
 impl elastos::bus::types::Host for ComponentState {}
@@ -4454,16 +4453,17 @@ fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
     V2_HOST_DEADLINE
 }
 
-/// A missing launch principal is a denial. The v1 read path still keeps
-/// `principal_context_required` as Internal.
-fn provider_principal_context_refusal(raw: &HostAnswer) -> Option<V2BusError> {
-    let text = raw.as_ref().ok()?;
-    let envelope: ResponseEnvelope = serde_json::from_str(text).ok()?;
-    match envelope.response {
-        RuntimeResponse::Error { code, message } if code == "principal_context_required" => {
-            Some(V2BusError::Denied(message))
+/// Unit 6a error mapping for the three catalog/marketplace JSON invokes.
+/// Other provider invokes and Bus v1 keep the shared `bus_error` table.
+/// `v2_json_invoke_maps_unavailable_and_principal_context_required` fails if
+/// any mapping here is deleted or leaks onto unrelated operations.
+fn catalog_json_bus_error(code: &str, message: String) -> V2BusError {
+    match code {
+        "principal_context_required" | "custody_elsewhere" | "manifest_capability_denied" => {
+            V2BusError::Denied(message)
         }
-        _ => None,
+        "asset_mismatch" => V2BusError::Invalid(message),
+        _ => v2_error(bus_error(code, message)),
     }
 }
 
@@ -8514,10 +8514,10 @@ mod tests {
         }
     }
 
-    /// A live Bus v2 guest invokes `elastos://catalog/list`. The host must
-    /// forward that non-read operation to the bridge. Deleting the provider
-    /// invoke path leaves the guest on `providers are not available in this
-    /// slice` and this test fails.
+    /// A live Bus v2 guest invokes `elastos://catalog/list` on the `elastos-compute`
+    /// host. This proves guest forwarding on a simulated bridge; end-to-end
+    /// server catalog dispatch is tested in `elastos-server`'s
+    /// `runtime_bridge_serves_live_v2_catalog_guest_and_refuses_v1`.
     #[tokio::test]
     async fn v2_guest_catalog_list_reaches_providers_invoke() {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -8693,7 +8693,11 @@ mod tests {
 
     #[test]
     fn v2_json_invoke_maps_unavailable_and_principal_context_required() {
-        let invoke_code = |code: &'static str, message: &'static str| {
+        let invoke_code = |resource: &'static str,
+                           operation: &'static str,
+                           action: &'static str,
+                           code: &'static str,
+                           message: &'static str| {
             let mut state = ComponentState::new(
                 Some(Arc::new(move |_, _, _| {
                     Ok(serde_json::json!({
@@ -8705,43 +8709,101 @@ mod tests {
                 "capsule".into(),
                 None,
             );
-            state.grants.lock().expect("grant book").hold(
-                "grant-token",
-                "elastos://catalog/list",
-                "read",
-            );
-            match finish_catalog_invoke(&mut state, &catalog_list_request()) {
-                Ok(_) => panic!("catalog invoke must refuse {code}"),
+            state
+                .grants
+                .lock()
+                .expect("grant book")
+                .hold("grant-token", resource, action);
+            let request = v2::elastos::bus::types::InvokeRequest {
+                resource: resource.into(),
+                operation: operation.into(),
+                grant: Some("grant-token".into()),
+                params: b"{}".to_vec(),
+            };
+            match finish_catalog_invoke(&mut state, &request) {
+                Ok(_) => panic!("{resource}/{operation} must refuse {code}"),
                 Err(err) => err,
             }
         };
         const PRINCIPAL_MSG: &str = "Open this app from your Home to use catalog and marketplace.";
-        assert!(matches!(
-            invoke_code("unavailable", "feature is turned off"),
-            V2BusError::Unavailable(ref m) if m == "feature is turned off"
-        ));
-        assert!(matches!(
-            invoke_code("principal_context_required", PRINCIPAL_MSG),
-            V2BusError::Denied(ref m) if m == PRINCIPAL_MSG
-        ));
-        assert!(matches!(
-            invoke_code("capability_denied", "denied by manifest"),
-            V2BusError::Denied(ref m) if m == "denied by manifest"
-        ));
-        // Deleting the Denied mapping turns these two into Internal.
-        assert!(matches!(
-            invoke_code("custody_elsewhere", "Add the pool in Custody."),
-            V2BusError::Denied(ref m) if m == "Add the pool in Custody."
-        ));
-        assert!(matches!(
-            invoke_code("manifest_capability_denied", "denied by manifest"),
-            V2BusError::Denied(ref m) if m == "denied by manifest"
-        ));
-        // Deleting the Invalid mapping turns this into Internal.
-        assert!(matches!(
-            invoke_code("asset_mismatch", "the folder does not match the item"),
-            V2BusError::Invalid(ref m) if m == "the folder does not match the item"
-        ));
+        for (resource, operation, action) in [
+            ("elastos://catalog/list", "list", "read"),
+            ("elastos://catalog/interfaces", "interfaces", "read"),
+            ("elastos://marketplace/buy", "buy", "write"),
+        ] {
+            assert!(matches!(
+                invoke_code(resource, operation, action, "unavailable", "feature is turned off"),
+                V2BusError::Unavailable(ref m) if m == "feature is turned off"
+            ));
+            assert!(matches!(
+                invoke_code(resource, operation, action, "principal_context_required", PRINCIPAL_MSG),
+                V2BusError::Denied(ref m) if m == PRINCIPAL_MSG
+            ));
+            assert!(matches!(
+                invoke_code(resource, operation, action, "capability_denied", "denied by manifest"),
+                V2BusError::Denied(ref m) if m == "denied by manifest"
+            ));
+            // Deleting the Denied mapping turns these two into Internal.
+            assert!(matches!(
+                invoke_code(resource, operation, action, "custody_elsewhere", "Add the pool in Custody."),
+                V2BusError::Denied(ref m) if m == "Add the pool in Custody."
+            ));
+            assert!(matches!(
+                invoke_code(resource, operation, action, "manifest_capability_denied", "denied by manifest"),
+                V2BusError::Denied(ref m) if m == "denied by manifest"
+            ));
+            // Deleting the Invalid mapping turns this into Internal.
+            assert!(matches!(
+                invoke_code(resource, operation, action, "asset_mismatch", "the folder does not match the item"),
+                V2BusError::Invalid(ref m) if m == "the folder does not match the item"
+            ));
+        }
+
+        // Unrelated Bus v2 provider invokes (such as object operations) and
+        // Bus v1 keep their pre-unit-6a `Internal` mapping for these codes.
+        for code in [
+            "principal_context_required",
+            "manifest_capability_denied",
+            "custody_elsewhere",
+            "asset_mismatch",
+        ] {
+            assert!(
+                matches!(
+                    invoke_code("elastos://object/stat", "stat", "read", code, "bridge detail"),
+                    V2BusError::Internal(ref m) if m == "bridge detail"
+                ),
+                "unrelated v2 provider invoke must keep {code} as Internal"
+            );
+
+            let mut v1_state = ComponentState::new(
+                Some(Arc::new(move |_, _, _| {
+                    Ok(serde_json::json!({
+                        "id": 1,
+                        "response": { "type": "error", "code": code, "message": "v1 detail" }
+                    })
+                    .to_string())
+                })),
+                "capsule".into(),
+                None,
+            );
+            let v1_err = elastos::bus::providers::Host::invoke(
+                &mut v1_state,
+                elastos::bus::types::InvokeRequest {
+                    resource: "elastos://object/stat".into(),
+                    operation: "stat".into(),
+                    body: b"{}".to_vec(),
+                    grant: Some("grant-token".into()),
+                },
+            )
+            .expect_err("v1 invoke must refuse");
+            assert!(
+                matches!(
+                    v1_err,
+                    elastos::bus::types::BusError::Internal(ref m) if m == "v1 detail"
+                ),
+                "Bus v1 must keep {code} as Internal: {v1_err:?}"
+            );
+        }
     }
 
     fn catalog_result_of_len(len: usize) -> serde_json::Value {

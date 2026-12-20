@@ -11,7 +11,9 @@ fn xwing(seed: u8) -> [u8; PQ_HYBRID_WRAP_PUBLIC_KEY_BYTES] {
 #[cfg(unix)]
 mod component_bridge {
     use super::*;
-    use crate::resource_bridge::{handle_component_resource_request, BridgeContext};
+    use crate::resource_bridge::{
+        handle_component_resource_request, handle_v2_component_resource_request, BridgeContext,
+    };
     use elastos_common::{AskAction, AuthorityBound};
     use elastos_protected_content_contracts::test_fixtures::{key_envelope_for, pool_bundle};
     use elastos_protected_content_contracts::{
@@ -81,7 +83,7 @@ mod component_bridge {
             "type": "resource_invoke", "uri": uri, "operation": op,
             "token": token.to_base64().unwrap(), "body": body,
         }});
-        handle_component_resource_request(&line.to_string(), ctx.clone())
+        handle_v2_component_resource_request(&line.to_string(), ctx.clone())
             .await
             .unwrap()["response"]
             .take()
@@ -667,7 +669,7 @@ mod component_bridge {
             "type": "resource_invoke", "uri": CATALOG_LIST, "operation": "contract_audit",
             "token": token.to_base64().unwrap(), "body": {},
         }});
-        let refused = handle_component_resource_request(&bad.to_string(), ctx.clone())
+        let refused = handle_v2_component_resource_request(&bad.to_string(), ctx.clone())
             .await
             .unwrap()["response"]
             .take();
@@ -676,7 +678,7 @@ mod component_bridge {
             "type": "resource_invoke", "uri": CATALOG_LIST, "operation": "list",
             "token": token.to_base64().unwrap(), "body": {},
         }});
-        let listed = handle_component_resource_request(&kept.to_string(), ctx.clone())
+        let listed = handle_v2_component_resource_request(&kept.to_string(), ctx.clone())
             .await
             .unwrap()["response"]
             .take();
@@ -722,7 +724,7 @@ mod component_bridge {
                 "reason": "test",
             }})
             .to_string();
-            let local_refused = handle_component_resource_request(&line, ctx.clone())
+            let local_refused = handle_v2_component_resource_request(&line, ctx.clone())
                 .await
                 .unwrap()["response"]
                 .take();
@@ -750,6 +752,322 @@ mod component_bridge {
         assert!(
             ctx.pending_store.list_pending().await.is_empty(),
             "unmapped capability requests must never enqueue pending grants"
+        );
+    }
+
+    /// Bus v1 (and microVM / non-v2) bridge callers cannot request capabilities
+    /// for or invoke catalog/marketplace operations even when authorized by
+    /// manifest ceiling, principal, and a valid one-use token. Deleting either
+    /// `!bus_v2` guard in `resource_bridge.rs` fails this test.
+    #[tokio::test]
+    async fn component_bridge_refuses_bus_v1_catalog_and_marketplace() {
+        let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = dir.path().join("home");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        let ctx = bridge(&data_dir, "person:marketplace-buyer");
+
+        for (uri, op, action_str, action) in [
+            (CATALOG_LIST, "list", "read", Action::Read),
+            (
+                "elastos://catalog/interfaces",
+                "interfaces",
+                "read",
+                Action::Read,
+            ),
+            (MARKET_BUY, "buy", "write", Action::Write),
+        ] {
+            let cap_line = json!({"id": 1, "request": {
+                "type": "request_capability",
+                "resource": uri,
+                "action": action_str,
+                "reason": "v1 probe",
+            }})
+            .to_string();
+            let cap_resp = handle_component_resource_request(&cap_line, ctx.clone())
+                .await
+                .unwrap()["response"]
+                .take();
+            assert_eq!(cap_resp["code"], "unavailable", "v1 cap {uri}: {cap_resp}");
+            assert_eq!(
+                cap_resp["message"], "Catalog and marketplace require ElastOS Bus v2.",
+                "v1 cap {uri}: {cap_resp}"
+            );
+
+            let token = ctx.capability_manager.grant(
+                &ctx.capsule_id,
+                ResourceId::new(uri),
+                action,
+                TokenConstraints::new(0, false, None, Some(1)),
+                None,
+            );
+            let invoke_line = json!({"id": 2, "request": {
+                "type": "resource_invoke",
+                "uri": uri,
+                "operation": op,
+                "token": token.to_base64().unwrap(),
+                "body": {},
+            }})
+            .to_string();
+            let invoke_resp = handle_component_resource_request(&invoke_line, ctx.clone())
+                .await
+                .unwrap()["response"]
+                .take();
+            assert_eq!(
+                invoke_resp["code"], "unavailable",
+                "v1 invoke {uri}/{op}: {invoke_resp}"
+            );
+            assert_eq!(
+                invoke_resp["message"], "Catalog and marketplace require ElastOS Bus v2.",
+                "v1 invoke {uri}/{op}: {invoke_resp}"
+            );
+            assert!(
+                invoke_resp.get("use_spent").is_none(),
+                "pre-spend v1 refusal must not mark a grant spent: {invoke_resp}"
+            );
+            assert!(
+                ctx.capability_manager
+                    .can_still_validate_for_caller(&token, &ctx.capsule_id)
+                    .await,
+                "pre-spend v1 refusal must leave one-use token unspent"
+            );
+        }
+        assert!(
+            ctx.pending_store.list_pending().await.is_empty(),
+            "v1 catalog/marketplace requests must never enqueue pending grants"
+        );
+    }
+
+    /// End-to-end live guest proof through `Runtime::set_provider_registry`:
+    /// - A live Bus v2 guest (`v2-json-invoke.wat`) requests `elastos://catalog/list`
+    ///   and invokes `list` against the real server-side catalog dispatch.
+    ///   Deleting the server-side catalog dispatch makes this live guest fail.
+    /// - Through the exact same `Runtime` wiring, Bus v1 (`set_bus_hostcall`)
+    ///   is refused for all three catalog/marketplace operations even with a
+    ///   manifest ceiling and a valid token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runtime_bridge_serves_live_v2_catalog_guest_and_refuses_v1() {
+        let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = dir.path().join("home");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        crate::api::capsule_inventory::tests::write_model_catalog_fixture(
+            &data_dir,
+            &crate::api::capsule_inventory::tests::model_catalog_fixture(),
+        );
+        let authority = passkey_authority(&data_dir);
+
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(data_dir.join("storage"))
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(elastos_compute::providers::ComponentProvider::new());
+        let runtime = crate::runtime::Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            Some(component.clone()),
+        );
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit.clone()));
+        let registry = Arc::new(ProviderRegistry::new());
+        runtime
+            .set_provider_registry(
+                registry,
+                capabilities.clone(),
+                pending.clone(),
+                data_dir.clone(),
+            )
+            .await;
+        runtime
+            .configure_capsule_admission(&data_dir, &[], true)
+            .await
+            .unwrap();
+
+        let capsule_dir = dir.path().join("v2-catalog-guest");
+        std::fs::create_dir_all(&capsule_dir).unwrap();
+        let wasm = wat::parse_str(include_str!(
+            "../../../../../tests/fixtures/components/v2-json-invoke.wat"
+        ))
+        .unwrap();
+        std::fs::write(capsule_dir.join("app.wasm"), &wasm).unwrap();
+        std::fs::write(
+            capsule_dir.join("capsule.json"),
+            serde_json::to_string(&json!({
+                "schema": "elastos.capsule/v1",
+                "name": "v2-catalog-probe",
+                "version": "0.1.0",
+                "role": "app",
+                "type": "wasm",
+                "execution": "component",
+                "runtime_abi": "elastos.component/v1",
+                "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+                "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+                "entrypoint": "app.wasm",
+                "asks": [
+                    { "resource": "elastos://catalog/*", "actions": ["read"] },
+                    { "resource": "elastos://marketplace/*", "actions": ["write"] }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (handle, _) = runtime
+            .start_local_with_signer(
+                &capsule_dir,
+                Vec::new(),
+                Some(crate::resource_bridge::BridgePrincipal::for_test(
+                    &authority.principal_id,
+                )),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Approve the live v2 guest's capability request just as Home's shell
+        // does, and while the capsule's manifest bounds are live, verify that
+        // the Bus v1 hostcall on this exact Runtime refuses catalog/marketplace.
+        let pending_req = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(req) = pending
+                    .list_pending()
+                    .await
+                    .into_iter()
+                    .find(|req| req.session_id.0 == handle.id.0)
+                {
+                    break req;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("v2 guest requested catalog capability");
+        assert_eq!(pending_req.resource.as_str(), CATALOG_LIST);
+        assert_eq!(pending_req.action, Action::Read);
+
+        for (uri, op, action_str, action) in [
+            (CATALOG_LIST, "list", "read", Action::Read),
+            (
+                "elastos://catalog/interfaces",
+                "interfaces",
+                "read",
+                Action::Read,
+            ),
+            (MARKET_BUY, "buy", "write", Action::Write),
+        ] {
+            let cap_line = json!({"id": 10, "request": {
+                "type": "request_capability",
+                "resource": uri,
+                "action": action_str,
+                "reason": "v1 check",
+            }})
+            .to_string();
+            let v1_cap = {
+                let component = component.clone();
+                let capsule = handle.id.0.clone();
+                let principal = authority.principal_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    component.call_bus_hostcall_for_test(&cap_line, &capsule, Some(&principal))
+                })
+                .await
+                .unwrap()
+                .unwrap()
+            };
+            let v1_cap: Value = serde_json::from_str(&v1_cap).unwrap();
+            assert_eq!(
+                v1_cap["response"]["code"], "unavailable",
+                "Runtime v1 hostcall cap {uri}: {v1_cap}"
+            );
+
+            let v1_token = capabilities.grant(
+                &handle.id.0,
+                ResourceId::new(uri),
+                action,
+                TokenConstraints::new(0, false, None, Some(1)),
+                None,
+            );
+            let invoke_line = json!({"id": 11, "request": {
+                "type": "resource_invoke",
+                "uri": uri,
+                "operation": op,
+                "token": v1_token.to_base64().unwrap(),
+                "body": {},
+            }})
+            .to_string();
+            let v1_invoke = {
+                let component = component.clone();
+                let capsule = handle.id.0.clone();
+                let principal = authority.principal_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    component.call_bus_hostcall_for_test(&invoke_line, &capsule, Some(&principal))
+                })
+                .await
+                .unwrap()
+                .unwrap()
+            };
+            let v1_invoke: Value = serde_json::from_str(&v1_invoke).unwrap();
+            assert_eq!(
+                v1_invoke["response"]["code"], "unavailable",
+                "Runtime v1 hostcall invoke {uri}/{op}: {v1_invoke}"
+            );
+            assert!(
+                capabilities
+                    .can_still_validate_for_caller(&v1_token, &handle.id.0)
+                    .await,
+                "Runtime v1 refusal must not spend the token"
+            );
+        }
+
+        let grant = capabilities.grant(
+            &handle.id.0,
+            pending_req.resource.clone(),
+            pending_req.action,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        );
+        pending
+            .grant_request(
+                pending_req.id.as_str(),
+                grant,
+                elastos_runtime::capability::pending::GrantDuration::Once,
+            )
+            .await
+            .unwrap();
+
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(info) = runtime.get_capsule(&handle.id.0).await {
+                    if info.ended_at.is_some() {
+                        break info;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("live v2 catalog guest finishes");
+        assert_eq!(ended.status, "stopped", "{ended:?}");
+        assert_eq!(ended.cause.as_deref(), Some("completed"), "{ended:?}");
+        assert!(
+            audit.recent_events(100).iter().any(|event| {
+                matches!(
+                    event,
+                    elastos_runtime::primitives::audit::AuditEvent::Custom {
+                        event_type,
+                        details,
+                    } if event_type == "component.invoke.completed"
+                        && details["capsule_id"] == handle.id.0
+                        && details["resource"] == CATALOG_LIST
+                        && details["operation"] == "list"
+                        && details["outcome"] == "ok"
+                )
+            }),
+            "server-side catalog invoke must complete with ok in audit log"
         );
     }
 }

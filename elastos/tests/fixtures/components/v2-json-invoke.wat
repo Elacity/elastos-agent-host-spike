@@ -89,14 +89,14 @@
     (export "done" (func $shim-done)) (export "new-set" (func $shim-new-set))
     (export "join" (func $shim-join)) (export "request" (func $shim-request)))
   (core module $guest
-    (import "host" "invoke" (func $invoke (param i32 i32) (result i32)))
-    (import "host" "read" (func $read (param i32 i32 i32) (result i32)))
-    (import "host" "future" (func $future (param i32 i32) (result i32)))
-    (import "host" "drop" (func $drop (param i32)))
-    (import "host" "done" (func $done (param i32 i32 i32 i32)))
-    (import "host" "new-set" (func $new-set (result i32)))
-    (import "host" "join" (func $join (param i32 i32)))
-    (import "host" "request" (func $request (param i32 i32) (result i32)))
+    (import "elastos:bus/providers@2.0.0" "invoke" (func $invoke (param i32 i32) (result i32)))
+    (import "elastos:bus/providers@2.0.0" "read" (func $read (param i32 i32 i32) (result i32)))
+    (import "elastos:bus/providers@2.0.0" "future" (func $future (param i32 i32) (result i32)))
+    (import "elastos:bus/providers@2.0.0" "drop" (func $drop (param i32)))
+    (import "elastos:bus/providers@2.0.0" "done" (func $done (param i32 i32 i32 i32)))
+    (import "elastos:bus/providers@2.0.0" "new-set" (func $new-set (result i32)))
+    (import "elastos:bus/providers@2.0.0" "join" (func $join (param i32 i32)))
+    (import "elastos:bus/providers@2.0.0" "request" (func $request (param i32 i32) (result i32)))
     (memory (export "memory") 1)
     ;; 128 resource, 192 grant action "read", 200 operation "list",
     ;; 208 reason, 224 params, 400 one action.
@@ -229,7 +229,7 @@
       local.get $tag i32.eqz
       if
         local.get $n i32.eqz if i32.const 6 call $fail return end
-        global.get $got local.get $n i32.add i32.const 4096 i32.gt_u if i32.const 6 call $fail return end
+        global.get $got local.get $n i32.add i32.const 1048576 i32.gt_u if i32.const 6 call $fail return end
         global.get $got local.get $n i32.add global.set $got
         call $read-more
         return
@@ -278,7 +278,7 @@
       global.get $kind i32.const 1 i32.eq if local.get $result call $on-read return end
       global.get $kind i32.const 2 i32.eq if local.get $result call $on-trailer return end
       i32.const 9 call $fail))
-  (core instance $guest-i (instantiate $guest (with "host" (instance $host))))
+  (core instance $guest-i (instantiate $guest (with "elastos:bus/providers@2.0.0" (instance $host))))
   (alias core export $guest-i "memory" (core memory $memory))
   (alias core export $guest-i "realloc" (core func $realloc))
   (core func $invoke (canon lower (func $invoke-f) (memory $memory) (realloc $realloc) string-encoding=utf8 async))
