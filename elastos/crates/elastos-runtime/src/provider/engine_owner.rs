@@ -490,7 +490,7 @@ fn classify_start_refusal(refusal: String) -> StartRefusal {
     refusal.into()
 }
 
-fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File), StartRefusal> {
+fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File, PathBuf), StartRefusal> {
     let bind = tempfile::Builder::new()
         .prefix("engine-bind-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -498,7 +498,11 @@ fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File), StartRefusal> {
         .map_err(|error| error.to_string())?;
     let bind_lock = super::checked_executable::create_ipc_liveness_lock(bind.path())
         .map_err(|error| format!("engine start refused: {error}"))?;
-    Ok((bind, bind_lock))
+    // Landlock grants ENGINE_BIND access to the whole subtree. Runtime keeps
+    // the marker in the parent while the engine owns only the socket directory.
+    let sockets = bind.path().join("s");
+    engine_plan::ensure_bind_dir(&sockets)?;
+    Ok((bind, bind_lock, sockets))
 }
 
 fn launch(
@@ -544,15 +548,14 @@ fn launch(
     )
     .map_err(StartRefusal::from)?;
     let bind_owner = engine_bind_dir()?;
-    let bind = &bind_owner.0;
-    let meta = fs::metadata(bind.path()).map_err(|error| error.to_string())?;
     let inputs = engine_plan::EngineInputs {
         copy: offer.engine.path.clone(),
         lib_dir: PathBuf::new(),
         weight: offer.weight.path.clone(),
-        bind_dir: fs::canonicalize(bind.path()).map_err(|error| error.to_string())?,
+        bind_dir: bind_owner.2,
         netns,
     };
+    let meta = fs::metadata(&inputs.bind_dir).map_err(|error| error.to_string())?;
     let socket = engine_plan::socket_path(&inputs.bind_dir)?;
     let (stdin, to_child) = pipe()?;
     let (from_child, stdout) = pipe()?;
@@ -560,7 +563,7 @@ fn launch(
         model: None,
         engine: Some((authority, &inputs, &staged, weight.as_fd())),
         root: os_entry::CheckedDirectory {
-            path: bind.path(),
+            path: &inputs.bind_dir,
             dev: meta.dev(),
             ino: meta.ino(),
         },
