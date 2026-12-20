@@ -6350,7 +6350,6 @@ async fn provider_admission_refuses_unsafe_surfaces() {
     }
     for provides in [
         "elastos://*",
-        "localhost://foo/*",
         "elastos://",
         "elastos:///",
         "elastos://.",
@@ -6509,6 +6508,12 @@ async fn provider_admission_refuses_unsafe_surfaces() {
     // The guards refuse the spellings above and still admit a scoped
     // provider: one legitimate wildcard provides, one legitimate bare-name
     // provides, and one legitimate ask.
+    let mut local = provider_manifest();
+    local["provides"] = "localhost://foo/*".into();
+    local["authority"]["capabilities"][0]["resource"] = "localhost://foo/*".into();
+    let folder = home.bundle("localhost-foo", &local.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
     let mut scoped = provider_manifest();
     scoped["provides"] = "elastos://example-sub/*".into();
     scoped["asks"][0]["resource"] = "elastos://network/photos/*".into();

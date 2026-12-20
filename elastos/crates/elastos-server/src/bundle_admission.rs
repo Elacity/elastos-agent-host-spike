@@ -23,8 +23,8 @@ use elastos_bundle_identity::{
     MANIFEST_FILE,
 };
 use elastos_common::{
-    CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, ManifestAsk,
-    PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
+    localhost, CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType,
+    ManifestAsk, PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
     ELASTOS_BUS_V2_CONTRACT,
 };
 use elastos_runtime::capability::ResourceId;
@@ -1828,7 +1828,10 @@ pub struct BundleAuthoritySurface {
 
 #[rustfmt::skip]
 impl BundleAuthoritySurface {
-    pub(crate) fn provider_scheme(&self) -> anyhow::Result<&str> { self.provides.as_deref().and_then(|s| s.strip_prefix("elastos://")).map(|s| s.strip_suffix("/*").unwrap_or(s)).ok_or_else(|| anyhow::anyhow!("provider scheme missing")) }
+    pub(crate) fn provider_scheme(&self) -> anyhow::Result<&str> {
+        let claim = self.provides.as_deref().ok_or_else(|| anyhow::anyhow!("provider scheme missing"))?;
+        provides_names_a_scoped_resource(claim).map_err(anyhow::Error::msg)
+    }
 }
 
 /// The manifest and the entrypoint of a bundle that a start by CID takes.
@@ -1959,25 +1962,10 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     // Whatever is neither is held to the program contract.
     let kind = if native_provider {
         let provides = manifest.provides.as_deref().unwrap_or_default();
-        if !provides_names_a_scoped_resource(provides) {
-            return Err(invalid(format!(
-                "provides {provides:?} must be elastos://<name> or elastos://<name>/*, \
-                 <name> matching [a-z][a-z0-9-]{{0,62}}"
-            )));
-        }
-        let scheme = provides
-            .strip_prefix("elastos://")
-            .map(|rest| rest.strip_suffix("/*").unwrap_or(rest))
-            .unwrap_or("");
-        if elastos_runtime::provider::scheme_is_reserved(scheme) {
-            return Err(invalid(format!("provider_scheme_reserved: {scheme}")));
-        }
+        provides_names_a_scoped_resource(provides).map_err(invalid)?;
         for ask in &manifest.asks {
             if ask_reaches_a_runtime_resource(&ask.resource) {
-                return Err(invalid(format!(
-                    "provider ask {:?} must use canonical allowlisted spelling outside Runtime-owned resources",
-                    ask.resource
-                )));
+                return Err(invalid(ask_refusal(&ask.resource)));
             }
         }
         BundleKind::Provider
@@ -1994,6 +1982,12 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         }
         BundleKind::Page
     } else if component_of_the_contract {
+        if let Some(ask) = manifest.asks.iter().find(|ask| {
+            ask.resource.starts_with("localhost://")
+                && (!ask_is_canonical(&ask.resource) || ask_matches_runtime_resource(&ask.resource))
+        }) {
+            return Err(invalid(ask_refusal(&ask.resource)));
+        }
         BundleKind::Program
     } else {
         return Err(BundleRefusal::NotAComponent(format!(
@@ -2095,12 +2089,32 @@ fn ask_has_final_wildcard(rest: &str) -> bool {
 }
 
 fn ask_is_canonical(resource: &str) -> bool {
-    if resource.starts_with("elastos://") {
-        normalize_resource_path(resource) == resource
-    } else if resource.starts_with("localhost://") {
-        elastos_common::localhost::rooted_localhost_uri(resource).as_deref() == Some(resource)
+    if let Some(rest) = resource.strip_prefix("elastos://") {
+        return rest != "*" && !rest.is_empty() && normalize_resource_path(resource) == resource;
+    }
+    let Some(rest) = resource.strip_prefix("localhost://") else {
+        return false;
+    };
+    if rest.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return false;
+    }
+    localhost::rooted_localhost_uri(resource).as_deref() == Some(resource)
+        || (localhost::parse_local_service_uri(resource).is_some()
+            && !ask_has_query_or_fragment(rest)
+            && ask_has_final_wildcard(rest))
+}
+
+fn ask_refusal(resource: &str) -> String {
+    if resource
+        .strip_prefix("localhost://")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(localhost::is_elastos_network_name)
+    {
+        format!("ask {resource:?} requires elastos://")
+    } else if ask_matches_runtime_resource(resource) {
+        format!("ask {resource:?} names a resource reserved for Runtime")
     } else {
-        false
+        format!("ask {resource:?} must use a canonical resource name")
     }
 }
 
@@ -2124,30 +2138,46 @@ fn ask_reaches_a_runtime_resource(resource: &str) -> bool {
 }
 
 fn ask_matches_runtime_resource(resource: &str) -> bool {
-    if elastos_common::localhost::is_system_only_backend_resource(resource) {
+    if localhost::is_system_only_backend_resource(resource) {
         return true;
     }
-    let root = "localhost://elastos";
-    if let Some(prefix) = resource.strip_suffix("/*") {
-        root == prefix
-            || root.starts_with(&format!("{prefix}/"))
-            || prefix.starts_with(&format!("{root}/"))
-    } else {
-        resource == root || resource.starts_with(&format!("{root}/"))
-    }
+    resource.strip_prefix("localhost://").is_some_and(|rest| {
+        let name = rest.split('/').next().unwrap_or_default();
+        name == "*" || name.eq_ignore_ascii_case("elastos")
+    })
 }
 
-/// Whether a provider claim is one allowlisted `elastos://` name: exactly
-/// `elastos://<name>` or `elastos://<name>/*`, where `<name>` matches
-/// `[a-z][a-z0-9-]{0,62}`. No `.`, `..`, `*`, `%`, `?`, `#`, whitespace,
-/// control, uppercase, non-ASCII or sub-path spelling is on the list: the
-/// Runtime registers a provider by one name, so the claim names one name,
-/// or one name's wildcard, and anything else is refused.
-fn provides_names_a_scoped_resource(provides: &str) -> bool {
-    let Some(rest) = provides.strip_prefix("elastos://") else {
-        return false;
-    };
-    provider_name_grammar(rest.strip_suffix("/*").unwrap_or(rest))
+/// Admission and installation must agree on the single name a provider owns.
+/// Keep the signed spelling on the surface, including a legacy service alias.
+fn provides_names_a_scoped_resource(provides: &str) -> Result<&str, String> {
+    let invalid = || format!("provides {provides:?} must name one service, with an optional /*");
+    let rest = provides
+        .strip_prefix("localhost://")
+        .or_else(|| provides.strip_prefix("elastos://"))
+        .ok_or_else(invalid)?;
+    let name = rest.strip_suffix("/*").unwrap_or(rest);
+    if localhost::is_localhost_root_name(name) {
+        return Err(format!("provides {provides:?} names a Home folder"));
+    }
+    if provides.starts_with("localhost://") && localhost::is_elastos_network_name(name) {
+        return Err(format!("provides {provides:?} requires elastos://"));
+    }
+    if !provider_name_grammar(name) {
+        return Err(invalid());
+    }
+    if localhost::is_system_only_backend_resource(provides) {
+        return Err(format!("provides {provides:?} names a system-only service"));
+    }
+    if elastos_runtime::provider::scheme_is_reserved(name) {
+        return Err(format!("provider_scheme_reserved: {name}"));
+    }
+    if !provides_is_carrier(provides)
+        && localhost::parse_local_service_uri(&localhost::canonicalize_resource_uri(provides))
+            .is_none()
+    {
+        return Err(invalid());
+    }
+    Ok(name)
 }
 
 /// The provider-name grammar of the provides allowlist: one lowercase ASCII
@@ -2259,6 +2289,255 @@ pub(crate) mod tests {
             assert!(!provider_name_grammar(name), "{name}");
         }
         assert!(provider_name_grammar(&"a".repeat(63)));
+    }
+
+    fn ns1_folder(provides: Option<&str>, ask: &str) -> tempfile::TempDir {
+        let mut manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1", "name": "demo", "version": "0.1.0",
+            "role": "app", "type": "wasm", "execution": "component",
+            "runtime_abi": "elastos.component/v1", "entrypoint": "demo.wasm",
+            "asks": [{"resource": ask, "actions": ["read"]}]
+        });
+        if let Some(claim) = provides {
+            manifest["role"] = "provider".into();
+            manifest["type"] = "native-provider".into();
+            manifest["execution"] = "native-provider".into();
+            manifest["runtime_abi"] = "elastos.provider-stdio/v1".into();
+            manifest["provides"] = claim.into();
+            manifest["authority"] = serde_json::json!({
+                "reason": "Serve demo files", "audit_events": ["demo.read"],
+                "capabilities": [{"resource": claim, "actions": ["read"], "operations": ["get"]}]
+            });
+        } else {
+            manifest["bus_contract"] = ELASTOS_BUS_V1_CONTRACT.into();
+            manifest["wit_world_sha256"] = elastos_common::elastos_bus_v1_wit_sha256().into();
+        }
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
+        std::fs::write(folder.path().join("demo.wasm"), b"demo").unwrap();
+        folder
+    }
+
+    fn ns1_admit(provides: Option<&str>, ask: &str) -> Result<AdmittedBundle, BundleRefusal> {
+        let folder = ns1_folder(provides, ask);
+        admit_bundle_manifest(&walk_folder(folder.path(), BUNDLE_WALK_BUDGET)?.bundle)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ns1_signed_stage_checks_namespace_before_writing() {
+        let publisher = key(32);
+        let public = publisher.verifying_key();
+        let config = publisher_row(
+            &did(&public),
+            &crate::publisher_key::fingerprint(&public),
+            1_700_000_000,
+        );
+        let (runtime, home) = open_home(&config).await;
+        let data = home.path().join("data");
+        let signature = home.path().join("offer.sig.json");
+        for (claim, ask) in [
+            ("localhost://users/*", "localhost://inbox"),
+            ("localhost://chain/*", "localhost://inbox"),
+            ("localhost://demo-service/*", "localhost://peer/*"),
+            ("localhost://demo-service/*", "localhost://ipfs/*"),
+        ] {
+            let source = ns1_folder(Some(claim), ask);
+            let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+            std::fs::write(&signature, signed(&cid, &publisher)).unwrap();
+            let err = crate::stage_cmd::stage_bundle(&runtime, &data, source.path(), &signature)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "bundle_manifest_invalid", "{claim} {ask}");
+            assert!(!data.exists(), "{claim} {ask}");
+        }
+        let source = ns1_folder(Some("localhost://demo-service/*"), "elastos://inbox");
+        let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+        std::fs::write(&signature, signed(&cid, &publisher)).unwrap();
+        let staged = crate::stage_cmd::stage_bundle(&runtime, &data, source.path(), &signature)
+            .await
+            .unwrap();
+        assert!(staged.files_written);
+        let pending = crate::provider_install::pending(&data).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].scheme, "demo-service");
+        assert_eq!(pending[0].bundle_cid, cid);
+        assert_eq!(pending[0].asks, ["elastos://inbox (read)"]);
+    }
+
+    #[test]
+    fn ns1_bundle_admission_accepts_localhost_local_services() {
+        for claim in [
+            "localhost://demo-service/*",
+            "localhost://demo-service",
+            "elastos://demo-service/*",
+            "elastos://demo-service",
+        ] {
+            let result = ns1_admit(Some(claim), "elastos://other-service/*");
+            assert!(result.is_ok(), "{claim}: {result:?}");
+            assert_eq!(
+                result.unwrap().surface.provider_scheme().unwrap(),
+                "demo-service"
+            );
+        }
+        for claim in [
+            "localhost://Users/*",
+            "localhost://users/*",
+            "localhost://chain/*",
+        ] {
+            assert_eq!(
+                ns1_admit(Some(claim), "elastos://other-service/*")
+                    .unwrap_err()
+                    .code(),
+                "bundle_manifest_invalid",
+                "{claim}"
+            );
+        }
+    }
+
+    #[test]
+    fn ns1_provider_asks() {
+        let result = ns1_admit(
+            Some("elastos://demo-service/*"),
+            "localhost://other-service/*",
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn ns1_app_asks() {
+        let result = ns1_admit(None, "localhost://demo-service/*");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            ns1_admit(None, "localhost://ipfs/*").unwrap_err().code(),
+            "bundle_walk_manifest_invalid"
+        );
+        assert_eq!(
+            ns1_admit(None, "localhost://chain/*").unwrap_err().code(),
+            "bundle_manifest_invalid"
+        );
+    }
+
+    #[test]
+    fn ns1_home_root_claims() {
+        for name in localhost::ALL_ROOTS {
+            for scheme in ["localhost", "elastos"] {
+                let claim = format!("{scheme}://{}/*", name.to_ascii_lowercase());
+                let err = ns1_admit(Some(&claim), "elastos://other").unwrap_err();
+                assert_eq!(
+                    err,
+                    BundleRefusal::ManifestInvalid(format!(
+                        "provides {claim:?} names a Home folder"
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ns1_peer_and_chain_claims() {
+        for name in localhost::ELASTOS_NETWORK_NAMES {
+            let claim = format!("localhost://{name}/*");
+            let err = ns1_admit(Some(&claim), "elastos://other").unwrap_err();
+            assert_eq!(
+                err,
+                BundleRefusal::ManifestInvalid(format!("provides {claim:?} requires elastos://"))
+            );
+            assert!(!ask_is_canonical(&claim));
+            for provider in [None, Some("elastos://demo-service/*")] {
+                assert_eq!(
+                    ns1_admit(provider, &claim).unwrap_err(),
+                    BundleRefusal::ManifestInvalid(format!("ask {claim:?} requires elastos://"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ns1_claim_guards() {
+        for claim in [
+            "localhost://*",
+            "localhost://",
+            "localhost://demo/",
+            "localhost://demo///*",
+            "localhost://demo/.",
+            "localhost://demo/../x",
+            "localhost://demo?x",
+            "localhost://demo#x",
+            "localhost://[::1]",
+            "localhost://demoService",
+            "localhost://DEMO",
+            "localhost://WebSpaces/*",
+            "localhost://ipfs/*",
+            "elastos://kubo",
+            "localhost://gateway",
+            "localhost://demo/extra",
+            &format!("localhost://{CID_A}"),
+            &format!("elastos://{CID_A}"),
+            &format!("localhost://{}", "a".repeat(64)),
+        ] {
+            assert_eq!(
+                ns1_admit(Some(claim), "elastos://other")
+                    .unwrap_err()
+                    .code(),
+                "bundle_manifest_invalid",
+                "{claim}"
+            );
+        }
+        for suffix in ["", "/*"] {
+            let claim = format!("elastos://carrier{suffix}");
+            assert!(provides_is_carrier(&claim));
+            assert!(ns1_admit(Some(&claim), "elastos://other").is_ok());
+            assert!(!provides_is_carrier(&format!(
+                "localhost://carrier{suffix}"
+            )));
+        }
+    }
+
+    #[test]
+    fn ns1_ask_guards() {
+        for ask in [
+            "localhost://*",
+            "elastos://*",
+            "localhost://chain/*",
+            "localhost://peer",
+            "localhost://demo//file",
+            "localhost://demo/./file",
+            "localhost://demo/../file",
+            "localhost://demo/a?x",
+            "localhost://demo/a#x",
+            "localhost://demo/*/x",
+            "localhost://Users/../Public",
+            "elastos://",
+        ] {
+            assert!(!ask_is_canonical(ask), "{ask}");
+        }
+        for ask in [
+            "localhost://ElAsToS",
+            "localhost://ElastOS/*",
+            "localhost://ELASTOS/shared",
+            "localhost://ipfs/*",
+            "elastos://IPFS/*",
+        ] {
+            assert!(ask_matches_runtime_resource(ask), "{ask}");
+        }
+        for ask in ["localhost://ElastOS/*", "localhost://demo/a#x"] {
+            assert_eq!(
+                ns1_admit(None, ask).unwrap_err().code(),
+                "bundle_manifest_invalid"
+            );
+        }
+        for ask in [
+            "localhost://Users/My files: 📷",
+            "localhost://demo-service",
+            "localhost://demo-service/*",
+            "elastos://demo-service/*",
+            "elastos://chain/*",
+            "elastos://peer/*",
+        ] {
+            assert!(ask_is_canonical(ask), "{ask}");
+            assert_eq!(ns1_admit(None, ask).unwrap().surface.needs[0].resource, ask);
+        }
     }
 
     /// A CID recorded by the lab for one of its fixtures (`web-app`); the
