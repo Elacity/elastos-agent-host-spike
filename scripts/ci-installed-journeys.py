@@ -1455,8 +1455,10 @@ def runs_installed_provider(pid, command, installed):
 
 
 def safe_process_role(name):
-    """A provider basename is a receipt role. Anything else stays other."""
-    role = str(name).replace("-", "_")
+    """A receipt role is a public component name. Anything else stays other."""
+    if not isinstance(name, str) or name not in perf_module()["public_component_names"]():
+        return "other"
+    role = name.replace("-", "_")
     if re.fullmatch(r"[a-z0-9_]{1,32}", role):
         return role
     return "other"
@@ -1495,6 +1497,39 @@ def installed_binary_name(command, data):
         if path_segment(command, name):
             return name
     return None
+
+
+MAX_HOME_CGROUP_PIDS = 512
+MAX_HOME_CGROUP_CENSUS_BYTES = 8192
+MAX_SIGNING_DIAGNOSTIC_BYTES = 65536
+
+
+def home_cgroup_pids(directory):
+    """PIDs in the measured Home cgroup. An unreadable census is refused."""
+    path = Path(directory) / "cgroup.procs"
+    try:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            raise RuntimeError("idle memory cgroup census is unreadable")
+        text = bounded_text(path, MAX_HOME_CGROUP_CENSUS_BYTES)
+        values = text.split()
+        pids = [int(value) for value in values]
+    except RuntimeError:
+        raise RuntimeError("idle memory cgroup census is unreadable") from None
+    except (OSError, UnicodeError, ValueError) as error:
+        raise RuntimeError("idle memory cgroup census is unreadable") from error
+    if (not pids or len(pids) > MAX_HOME_CGROUP_PIDS or len(set(pids)) != len(pids)
+            or any(pid <= 0 for pid in pids)):
+        raise RuntimeError("idle memory cgroup census is unreadable")
+    return set(pids)
+
+
+def require_owned_cgroup_agreement(owned, directory):
+    """Refuse a sample whose ps ownership list is not the Home cgroup census."""
+    if not isinstance(owned, dict) or not owned:
+        raise RuntimeError("owned process list is empty")
+    if home_cgroup_pids(directory) != set(owned):
+        raise RuntimeError("owned process list disagrees with the Home cgroup")
 
 
 def owned_processes(rows, runtime_pid, data):
@@ -1654,7 +1689,44 @@ def sign_fixture_install(home, data, bundle_cid_bin=None, *, package_documents=F
         command.append("--package-documents")
     if bundle_cid_bin is not None:
         command.extend(["--bundle-cid-bin", str(bundle_cid_bin)])
-    subprocess.run(command, check=True, timeout=60)
+    try:
+        subprocess.run(
+            command, check=True, timeout=60,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+        _write_signing_diagnostics(home, error)
+        raise RuntimeError("fixture signing failed") from error
+
+
+def _write_signing_diagnostics(home, error):
+    """Keep signing stdout and stderr in a private log. The public cause stays fixed."""
+    chunks = []
+    for attr in ("stdout", "stderr", "output"):
+        value = getattr(error, attr, None)
+        if isinstance(value, bytes):
+            chunks.append(value)
+        elif isinstance(value, str):
+            chunks.append(value.encode("utf-8", "replace"))
+    payload = b"".join(chunks)[:MAX_SIGNING_DIAGNOSTIC_BYTES]
+    if not payload:
+        payload = b"fixture signing failed\n"
+    path = Path(home) / "fixture-signing.private.log"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError:
+        return
+    try:
+        os.fchmod(descriptor, 0o600)
+        view = memoryview(payload)
+        while view:
+            written = os.write(descriptor, view)
+            view = view[written:]
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
 
 
 def start_holder(home, data, consumer_data, consumer_environment, evidence=None):
@@ -3762,7 +3834,10 @@ IDLE_PUBLIC_CAUSES = frozenset({
     "installation receipt names no binary",
     "owned process list is empty",
     "owned process list is missing the runtime",
+    "owned process list disagrees with the Home cgroup",
     "owned process memory sample is missing",
+    "idle memory cgroup census is unreadable",
+    "fixture signing failed",
     "the browser process is still running",
     "the browser process could not be checked",
     "passkey registration failed",
@@ -3924,7 +3999,15 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         if destination.exists() or destination.is_symlink():
             raise RuntimeError("idle memory journey requires a fresh Home")
         owned_fixture = True
-        data = fresh_fixture(home, data, destination, include_engine=False)
+        try:
+            data = fresh_fixture(home, data, destination, include_engine=False)
+        except OSError as error:
+            filename = getattr(error, "filename", None)
+            if filename is not None and Path(filename).name == "source-home-installation.json":
+                raise RuntimeError("installation receipt is unreadable") from error
+            raise
+        except (UnicodeError, json.JSONDecodeError) as error:
+            raise RuntimeError("installation receipt is unreadable") from error
         home = destination
         try:
             installation_text = (data / "receipts/source-home-installation.json").read_text(encoding="utf-8")
@@ -3978,15 +4061,18 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
                 raise RuntimeError("the browser process is still running")
             owned = {pid: row for pid, row in owned_processes(process_rows(), runtime_pid, data).items()
                      if pid != os.getpid()}
-            require_idle_providers(owned, data, platform)
-            if runtime_pid not in owned:
-                raise RuntimeError("owned process list is missing the runtime")
-            cgroup_bytes = None
             if finite is not None:
                 # Helper stays in its own leaf. Home is measured in the nested group.
                 measured = getattr(finite, "home_group", None)
                 if measured is None:
                     raise RuntimeError("idle memory cgroup isolation failed")
+                require_owned_cgroup_agreement(owned, measured)
+            require_idle_providers(owned, data, platform)
+            if runtime_pid not in owned:
+                raise RuntimeError("owned process list is missing the runtime")
+            cgroup_bytes = None
+            if finite is not None:
+                measured = finite.home_group
                 cgroup = measure["read_cgroup_memory"](measured)
                 if cgroup is None:
                     raise RuntimeError("cgroup memory sample is unreadable")

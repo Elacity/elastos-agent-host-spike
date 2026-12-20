@@ -762,7 +762,7 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertEqual(owned[4]["role"], "runtime")
         self.assertEqual(owned[5]["role"], "did_provider")
         self.assertEqual(owned[6]["role"], "wallet_provider")
-        self.assertEqual(owned[7]["role"], "did_provider_extra")
+        self.assertEqual(owned[7]["role"], "other")
         self.assertEqual(owned[8]["role"], "other")
         counts = self.journey.process_counts(owned)
         self.assertEqual(counts["runtime"], 1)
@@ -1022,6 +1022,9 @@ class IdleRamJourneyTest(unittest.TestCase):
                         self.binding = {"MainPID": str(fake_pid + 1)}
 
                     def start(self):
+                        home = self.home_group
+                        home.mkdir(parents=True, exist_ok=True)
+                        (home / "cgroup.procs").write_text(f"{fake_pid}\n", encoding="utf-8")
                         return self
 
                     def finish(self):
@@ -1181,6 +1184,9 @@ class IdleRamJourneyTest(unittest.TestCase):
                 self.binding = {"MainPID": str(fake_pid + 1)}
 
             def start(self):
+                home = self.home_group
+                home.mkdir(parents=True, exist_ok=True)
+                (home / "cgroup.procs").write_text(f"{fake_pid}\n", encoding="utf-8")
                 return self
 
             def finish(self):
@@ -1399,6 +1405,9 @@ class IdleRamJourneyTest(unittest.TestCase):
                 self.binding = {"MainPID": str(helper_pid)}
 
             def start(self):
+                home = self.home_group
+                home.mkdir(parents=True, exist_ok=True)
+                (home / "cgroup.procs").write_text(f"{runtime_pid}\n", encoding="utf-8")
                 return self
 
             def finish(self):
@@ -1787,6 +1796,10 @@ class IdleRamJourneyTest(unittest.TestCase):
                 self.binding = {"MainPID": str(runtime_pid + 2)}
 
             def start(self):
+                home = self.home_group
+                home.mkdir(parents=True, exist_ok=True)
+                (home / "cgroup.procs").write_text(
+                    f"{runtime_pid}\n{provider_pid}\n", encoding="utf-8")
                 return self
 
             def finish(self):
@@ -2185,6 +2198,289 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertNotIn(private, published)
         self.assertNotIn("private-label", published)
         self.assertEqual(json.loads(published)["cause"], "installed binary is a debug build")
+
+    def _linux_idle_patches(self, fake_fresh, fake_measure, fake_finite, owned, commit, tree):
+        return (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install"),
+            mock.patch.object(self.journey, "free_port", return_value=12345),
+            mock.patch.object(self.journey, "wait_healthy"),
+            mock.patch.object(self.journey, "register_configured_home", return_value=({}, "--elastos-idle-passkey=" + "0" * 32)),
+            mock.patch.object(self.journey, "_remember_owned_browser_processes", return_value={}),
+            mock.patch.object(self.journey, "process_rows", return_value={}),
+            mock.patch.object(self.journey, "owned_processes", return_value=owned),
+            mock.patch.object(self.journey, "require_idle_providers"),
+            mock.patch.object(self.journey.time, "sleep"),
+            mock.patch.object(self.journey, "FiniteRuntime", fake_finite),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.subprocess, "Popen", return_value=mock.Mock(pid=next(iter(owned)))),
+            mock.patch.object(self.journey.sys, "platform", "linux"),
+        )
+
+    def test_idle_sample_requires_home_cgroup_census(self):
+        """A Home cgroup PID missing from the ps ownership list cannot pass."""
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        run_home = self.root / "census-home"
+        run_ev = self.root / "census-evidence"
+        run_home.mkdir()
+        run_ev.mkdir()
+        runtime_pid = os.getpid() + 100000
+        hidden_pid = runtime_pid + 7
+        listed = 200 * 1024 * 1024
+        hidden = 60 * 1024 * 1024
+        cgroup = 220 * 1024 * 1024
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            return self._idle_home_fixture(dest, commit, tree)
+
+        class FakeFinite:
+            def __init__(self, *_args, **_kwargs):
+                self.pid = runtime_pid
+                self.error = None
+                self.group = run_home / "cgroup"
+                self.home_group = self.group / "home"
+                self.binding = {"MainPID": str(runtime_pid + 1)}
+
+            def start(self):
+                self.home_group.mkdir(parents=True, exist_ok=True)
+                (self.home_group / "cgroup.procs").write_text(
+                    f"{runtime_pid}\n{hidden_pid}\n", encoding="utf-8")
+                return self
+
+            def finish(self):
+                return {"status": "passed"}
+
+        def sample_process(pid):
+            if pid == runtime_pid:
+                return {"checked_bytes": listed, "rss_bytes": listed}
+            if pid == hidden_pid:
+                return {"checked_bytes": hidden, "rss_bytes": hidden}
+            raise AssertionError(f"unexpected pid {pid}")
+
+        fake_measure = dict(measure)
+        fake_measure["sample_process"] = sample_process
+        fake_measure["read_cgroup_memory"] = lambda _group: {
+            "current_bytes": cgroup, "peak_bytes": cgroup}
+        owned = {runtime_pid: {"role": "runtime", "command": "elastos"}}
+        patches = self._linux_idle_patches(
+            fake_fresh, fake_measure, FakeFinite, owned, commit, tree)
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(RuntimeError) as caught:
+                self.journey.run_perf_idle_ram(
+                    run_home, run_home / "data", run_ev, False, fake_measure)
+        self.assertEqual(
+            str(caught.exception),
+            "owned process list disagrees with the Home cgroup")
+        published = json.loads((run_ev / "perf-idle-ram.json").read_text(encoding="utf-8"))
+        self.assertFalse(published["pass"])
+        self.assertEqual(
+            published["cause"],
+            "owned process list disagrees with the Home cgroup")
+        self.assertNotIn("peak_bytes", published)
+        source = inspect.getsource(self.journey.run_perf_idle_ram)
+        word = "require_owned_cgroup_agreement"
+        self.assertIn(word, source)
+        missing = source.replace(word, "")
+        self.assertNotIn(word, missing)
+        with self.assertRaises(AssertionError):
+            self.assertIn(word, missing)
+        self.assertLess(source.index(word), source.index("collect_sample"))
+        matched = self.root / "matched-cgroup"
+        matched.mkdir()
+        (matched / "cgroup.procs").write_text(f"{runtime_pid}\n", encoding="utf-8")
+        self.journey.require_owned_cgroup_agreement(owned, matched)
+        extra_owned = dict(owned)
+        extra_owned[hidden_pid] = {"role": "other", "command": "/proc/self/fd/9"}
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_owned_cgroup_agreement(extra_owned, matched)
+        self.assertEqual(
+            str(caught.exception),
+            "owned process list disagrees with the Home cgroup")
+        missing_file = self.root / "missing-cgroup"
+        missing_file.mkdir()
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_owned_cgroup_agreement(owned, missing_file)
+        self.assertEqual(str(caught.exception), "idle memory cgroup census is unreadable")
+        linked = self.root / "linked-cgroup"
+        linked.mkdir()
+        (linked / "cgroup.procs").symlink_to(matched / "cgroup.procs")
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.require_owned_cgroup_agreement(owned, linked)
+        self.assertEqual(str(caught.exception), "idle memory cgroup census is unreadable")
+        for bad in ("", "0\n", "-1\n", "1 1\n", "abc\n", "1?\n", "1#\n"):
+            with self.subTest(census=bad):
+                group = self.root / ("bad-census-" + hashlib.sha256(bad.encode()).hexdigest()[:8])
+                group.mkdir()
+                (group / "cgroup.procs").write_text(bad, encoding="utf-8")
+                with self.assertRaises(RuntimeError) as caught:
+                    self.journey.home_cgroup_pids(group)
+                self.assertEqual(str(caught.exception), "idle memory cgroup census is unreadable")
+        over_bytes = self.root / "census-over-bytes"
+        over_bytes.mkdir()
+        (over_bytes / "cgroup.procs").write_bytes(b"1\n" + b"2" * self.journey.MAX_HOME_CGROUP_CENSUS_BYTES)
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.home_cgroup_pids(over_bytes)
+        self.assertEqual(str(caught.exception), "idle memory cgroup census is unreadable")
+        over_pids = self.root / "census-over-pids"
+        over_pids.mkdir()
+        (over_pids / "cgroup.procs").write_text(
+            "".join(f"{pid}\n" for pid in range(1, self.journey.MAX_HOME_CGROUP_PIDS + 2)),
+            encoding="utf-8")
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.home_cgroup_pids(over_pids)
+        self.assertEqual(str(caught.exception), "idle memory cgroup census is unreadable")
+        at_limit = self.root / "census-at-limit"
+        at_limit.mkdir()
+        (at_limit / "cgroup.procs").write_text(
+            "".join(f"{pid}\n" for pid in range(1, self.journey.MAX_HOME_CGROUP_PIDS + 1)),
+            encoding="utf-8")
+        self.assertEqual(len(self.journey.home_cgroup_pids(at_limit)), self.journey.MAX_HOME_CGROUP_PIDS)
+
+    def test_receipt_roles_use_public_component_names(self):
+        public = self.journey.perf_module()["public_component_names"]()
+        self.assertIn("did-provider", public)
+        self.assertEqual(self.journey.safe_process_role("did-provider"), "did_provider")
+        self.assertEqual(self.journey.safe_process_role("shell"), "shell")
+        self.assertEqual(self.journey.safe_process_role("elastos"), "elastos")
+        private = "private-label-provider"
+        self.assertNotIn(private, public)
+        self.assertEqual(self.journey.safe_process_role(private), "other")
+        self.assertEqual(self.journey.safe_process_role("did-provider-extra"), "other")
+        for bad in (
+            "DID-PROVIDER", "Did-Provider", "did-providers", "didProvider",
+            "did-provider?", "did-provider#", "", ".", "..", "did provider",
+            "did-provider/../x",
+        ):
+            with self.subTest(name=bad):
+                self.assertEqual(self.journey.safe_process_role(bad), "other")
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        runtime = bindir / "elastos"
+        runtime.write_bytes(b"runtime")
+        (bindir / private).write_bytes(b"private")
+        rows = {
+            4: {"ppid": 1, "start": "boot", "command": str(runtime) + " gateway"},
+            5: {"ppid": 4, "start": "boot", "command": str(bindir / private)},
+        }
+        with self._mock_proc_exe():
+            owned = self.journey.owned_processes(rows, 4, self.root)
+        self.assertEqual(owned[5]["role"], "other")
+        self.assertEqual(self.journey.process_counts(owned)["other"], 1)
+        measure = self.journey.perf_module()
+        sample = measure["collect_sample"](
+            owned,
+            lambda _pid: {"checked_bytes": 1024, "rss_bytes": 1024},
+            None)
+        roles = [row["role"] for row in sample["processes"]]
+        self.assertEqual(roles, ["runtime", "other"])
+        self.assertNotIn("private_label_provider", roles)
+        self.assertEqual(sample["process_bytes"], 2048)
+        commit, tree = "a" * 40, "b" * 40
+        run_home = self.root / "role-home"
+        run_ev = self.root / "role-evidence"
+        run_home.mkdir()
+        run_ev.mkdir()
+        runtime_pid = os.getpid() + 100000
+        private_pid = runtime_pid + 3
+        copied_holder = {}
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            copied = self._idle_home_fixture(dest, commit, tree)
+            binary = copied / "bin" / private
+            binary.write_bytes(b"private")
+            binary.chmod(0o700)
+            copied_holder["data"] = copied
+            return copied
+
+        def process_rows():
+            data = copied_holder["data"]
+            return {
+                runtime_pid: {"ppid": 1, "start": "boot",
+                              "command": str(data / "bin/elastos") + " gateway"},
+                private_pid: {"ppid": runtime_pid, "start": "boot",
+                              "command": str(data / "bin" / private)},
+            }
+
+        patches = (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install"),
+            mock.patch.object(self.journey, "free_port", return_value=12345),
+            mock.patch.object(self.journey, "wait_healthy"),
+            mock.patch.object(self.journey, "register_configured_home", return_value=({}, "--elastos-idle-passkey=" + "0" * 32)),
+            mock.patch.object(self.journey, "_remember_owned_browser_processes", return_value={}),
+            mock.patch.object(self.journey, "process_rows", side_effect=process_rows),
+            mock.patch.object(self.journey, "require_idle_providers"),
+            mock.patch.object(self.journey.time, "sleep"),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.subprocess, "Popen", return_value=mock.Mock(pid=runtime_pid)),
+            mock.patch.object(self.journey.sys, "platform", "darwin"),
+            mock.patch.object(self.journey.host_platform, "machine", return_value="arm64"),
+        )
+        fake_measure = dict(measure)
+        fake_measure["sample_process"] = lambda _pid: {"checked_bytes": 1024, "rss_bytes": 1024}
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            self.journey.run_perf_idle_ram(
+                run_home, run_home / "data", run_ev, False, fake_measure)
+        published = (run_ev / "perf-idle-ram.json").read_text(encoding="utf-8")
+        receipt = json.loads(published)
+        self.assertTrue(receipt["pass"])
+        self.assertNotIn(private, published)
+        self.assertNotIn("private_label_provider", published)
+        self.assertIn("other", [row["role"] for row in receipt["processes"]])
+
+    def test_fixture_signing_hides_private_diagnostics(self):
+        home = self.root / "sign-home"
+        data = home / "data"
+        home.mkdir()
+        data.mkdir()
+        leaked = "/Users/someone/Library/private-home/secret-token"
+        error = subprocess.CalledProcessError(
+            1, ["sign-install", str(home)], stderr=leaked.encode("utf-8"))
+        with mock.patch.object(self.journey.subprocess, "run", side_effect=error):
+            with self.assertRaises(Exception) as caught:
+                self.journey.sign_fixture_install(home, data)
+        self.assertIsInstance(caught.exception, RuntimeError)
+        self.assertEqual(str(caught.exception), "fixture signing failed")
+        self.assertNotIn(leaked, str(caught.exception))
+        self.assertNotIn("private-home", str(caught.exception))
+        private = home / "fixture-signing.private.log"
+        self.assertTrue(private.is_file(), "signing failure left no private log")
+        self.assertEqual(private.stat().st_mode & 0o777, 0o600)
+        self.assertIn(leaked, private.read_text(encoding="utf-8"))
+        timeout = subprocess.TimeoutExpired(["sign-install"], 60, stderr=leaked.encode("utf-8"))
+        with mock.patch.object(self.journey.subprocess, "run", side_effect=timeout):
+            with self.assertRaises(Exception) as caught:
+                self.journey.sign_fixture_install(home, data)
+        self.assertIsInstance(caught.exception, RuntimeError)
+        self.assertEqual(str(caught.exception), "fixture signing failed")
+        self.assertNotIn(leaked, str(caught.exception))
+
+    def test_missing_installation_receipt_keeps_its_cause(self):
+        home = self.root / "missing-receipt-home"
+        data = home / "data"
+        evidence = self.root / "missing-receipt-evidence"
+        (data / "bin").mkdir(parents=True)
+        (data / "receipts").mkdir()
+        (data / "components.json").write_text("{}\n", encoding="utf-8")
+        evidence.mkdir()
+        with self.assertRaises(Exception) as caught:
+            self.journey.run_perf_idle_ram(
+                home, data, evidence, False, self.journey.perf_module())
+        published = json.loads((evidence / "perf-idle-ram.json").read_text(encoding="utf-8"))
+        self.assertFalse(published["pass"])
+        self.assertEqual(published["cause"], "installation receipt is unreadable")
+        self.assertIsInstance(caught.exception, RuntimeError)
+        self.assertEqual(str(caught.exception), "installation receipt is unreadable")
+        self.assertNotIn(str(data), published["cause"])
 
 
 if __name__ == "__main__":
