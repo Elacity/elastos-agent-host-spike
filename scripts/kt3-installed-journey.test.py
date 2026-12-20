@@ -6,6 +6,8 @@ rows require permission to run ps; the model rows also run in restricted sandbox
 """
 import ast
 import errno
+import fcntl
+import json
 from contextlib import suppress
 import os
 from pathlib import Path
@@ -15,23 +17,91 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 SCRIPT = Path(__file__).with_name('kt3-installed-journey.sh')
 BODY = SCRIPT.read_text().split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
 NAMES = {'process_table', 'ProcessTree', 'run', 'remember_home_processes',
-         'stop_home', 'cleanup_and_receipt', 'handle_signal', 'step'}
-DEFINITIONS = ast.Module(body=[node for node in ast.parse(BODY).body
+         'stop_home', 'cleanup_and_receipt', 'handle_signal', 'step', 'build', 'frame'}
+PROGRAM = ast.parse(BODY)
+DEFINITIONS = ast.Module(body=[node for node in PROGRAM.body
                               if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                               and node.name in NAMES], type_ignores=[])
 
 
 def production():
     ns = dict(errno=errno, os=os, signal=signal, subprocess=subprocess, tempfile=tempfile,
-              time=time, suppress=suppress, sys=sys, json=__import__('json'),
+              time=time, suppress=suppress, sys=sys, json=json, Path=Path, fcntl=fcntl,
               env=dict(os.environ), trees=[], STOP_SIGNALS=(signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
     exec(compile(DEFINITIONS, str(SCRIPT), 'exec'), ns)
     return ns
+
+
+class JourneyTests(unittest.TestCase):
+    def test_installed_build_signs_and_stages_only_the_clean_bundle(self):
+        # Run the script's complete sequence with the owner and Home supplied
+        # by the fixture. The build takes the real lease in a private directory.
+        with tempfile.TemporaryDirectory(prefix='owner space: ') as directory:
+            work = Path(directory)
+            binary = work / 'bin/elastos'
+            capsule = work / 'kt3-resident'
+            bundle = capsule / 'dist/bundle'
+            signature = work / 'bundle.sig.json'
+            coords = work / 'coords.json'
+            coords.write_text('{"pid": 123}')
+            def command(*args, **kwargs):
+                if args[0] == 'git':
+                    return directory
+                if args[1:3] == ('capsule', 'build'):
+                    with (work / 'local-ai-heavy-build.lock').open('a') as lease:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return '{"cid":"built","signer_did":"publisher"}'
+            ns = production()
+            ns.update(binary=binary, source=work, work=work, run=Mock(side_effect=command),
+                      receipt=dict(steps=[]), gateway=Mock(child=Mock(pid=456)), coords_path=coords,
+                      start_home=Mock(), approve=Mock(), cleanup_and_receipt=Mock(), frame=Mock(),
+                      getpass=Mock(), HOME_URL='http://localhost:61883', print=Mock(),
+                      http=Mock(side_effect=['{"id":"resident"}', '', 'bundle_trust_set_empty']))
+            journey = ast.Module(body=[PROGRAM.body[-1]], type_ignores=[])
+            exec(compile(journey, str(SCRIPT), 'exec'), ns)
+            self.assertEqual(ns['run'].call_args_list, [
+                call(binary, 'init', 'kt3-resident', '--type', 'bus2', cwd=work),
+                call('git', '-C', work, 'rev-parse', '--path-format=absolute', '--git-common-dir'),
+                call(binary, 'capsule', 'build', cwd=capsule),
+                call(binary, 'sign-bundle', bundle, '--out', signature),
+                call(binary, 'stage-bundle', bundle, '--signature', signature)])
+            self.assertEqual(ns['frame'].call_count, 2)
+            self.assertEqual(ns['receipt']['result'], 'passed')
+
+    def test_frame_waits_for_both_bus2_starter_spans(self):
+        heading = dict(kind='heading', level=1, spans=[dict(style='plain', text='Starter')])
+        paragraph = dict(kind='paragraph', spans=[dict(style='plain', text='Presses: 0. Note: '),
+                                                  dict(style='plain', text='')])
+        pressed = dict(kind='paragraph', spans=[dict(style='plain', text='Presses: 1. Note: ')])
+        button = dict(kind='button', action='increment', spans=[dict(style='plain', text='Add one')])
+        responses = [json.dumps(dict(revision=1, nodes=nodes)) for nodes in
+                     ([], [heading], [paragraph], [heading, pressed], [heading, paragraph, button])]
+        ns = production()
+        ns.update(http=Mock(side_effect=responses), launched=dict(id='resident'), time=Mock(), print=Mock())
+        ns['frame']()
+        self.assertEqual(ns['http'].call_args_list, [call('/api/apps/home/frame?app=resident')] * len(responses))
+        ns['print'].assert_called_once_with(responses[-1], flush=True)
+
+    def test_old_greeting_is_refused_after_100_frame_reads(self):
+        ns = production()
+        ns.update(http=Mock(return_value='{"nodes":[],"message":"Hello from Bus v2"}'),
+                  launched=dict(id='resident'), time=Mock(), print=Mock())
+        with self.assertRaisesRegex(RuntimeError, '^Expected Bus v2 frame missing$'):
+            ns['frame']()
+        self.assertEqual(ns['http'].call_count, 100)
+
+    def test_frame_refuses_incomplete_json(self):
+        ns = production()
+        ns.update(http=Mock(return_value='{"nodes":['), launched=dict(id='resident'), time=Mock())
+        with self.assertRaises(json.JSONDecodeError):
+            ns['frame']()
+        ns['http'].assert_called_once_with('/api/apps/home/frame?app=resident')
 
 
 class OwnershipTests(unittest.TestCase):
@@ -299,17 +369,51 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(tree.session_id, child.pid)
         session.assert_called_once_with(child.pid)
 
-    def test_spawn_session_mismatch_fails_before_observation(self):
-        ns = production()
-        child = Mock(pid=91001)
-        with patch.object(signal, 'pthread_sigmask', return_value=set()), \
-             patch.object(subprocess, 'Popen', return_value=child), \
-             patch.object(os, 'getsid', return_value=92001), \
-             patch.dict(ns, process_table=Mock()) as patched:
-            with self.assertRaisesRegex(AssertionError, 'expected session'):
-                ns['ProcessTree'](['fixture-command'])
-            patched['process_table'].assert_not_called()
-        self.assertEqual(ns['trees'][0].child, child)
+    def test_spawn_rejects_live_leader_without_expected_session(self):
+        for lookup in (92001, ProcessLookupError(errno.ESRCH, 'No such process')):
+            ns = production()
+            ns['process_table'] = Mock(return_value=self.rows)
+            child = Mock(pid=91001)
+            with self.subTest(lookup=lookup), patch.object(subprocess, 'Popen', return_value=child), \
+                 patch.object(os, 'getsid', side_effect=[lookup]), patch.object(os, 'killpg') as kill:
+                with self.assertRaisesRegex(AssertionError, '^Spawn did not create the expected session$'):
+                    ns['ProcessTree'](['fixture-command'])
+                ns['process_table'].assert_called_once_with()
+                os.getsid.assert_called_once_with(child.pid)
+                kill.assert_not_called()
+                child.wait.assert_not_called()
+                self.assertEqual(ns['trees'][0].child, child)
+                self.assertEqual(ns['trees'][0].start_times, {})
+
+    def test_spawn_accepts_only_an_owned_zombie_when_session_is_unavailable(self):
+        row = self.rows[91001]
+        self.rows = {91001: (*row[:3], 'Z', row[4])}
+        for lookup in (ProcessLookupError(errno.ESRCH, 'No such process'), 0):
+            with self.subTest(lookup=lookup), patch.object(subprocess, 'Popen', return_value=Mock(pid=91001)), \
+                 patch.object(os, 'getsid', side_effect=[lookup]), patch.object(os, 'killpg') as kill:
+                tree = self.ns['ProcessTree'](['fixture-command'])
+                self.assertEqual(tree.start_times, {91001: row[4]})
+                tree.stop()
+                tree.child.wait.assert_called_once_with(timeout=1)
+                kill.assert_not_called()
+
+    def test_spawn_rejects_a_zombie_in_the_wrong_group(self):
+        row = self.rows[91001]
+        self.rows[91001] = (row[0], 92001, row[2], 'Z', row[4])
+        with patch.object(subprocess, 'Popen', return_value=self.tree.child), \
+             patch.object(os, 'getsid', side_effect=ProcessLookupError), patch.object(os, 'killpg') as kill:
+            with self.assertRaisesRegex(AssertionError, '^Spawn did not create the expected process group$'):
+                self.ns['ProcessTree'](['fixture-command'])
+            kill.assert_not_called()
+
+    def test_spawn_requires_the_same_user_when_the_leader_exits(self):
+        row = self.rows[91001]
+        self.rows[91001] = (*row[:2], row[2] + 1, 'Z', row[4])
+        with patch.object(subprocess, 'Popen', return_value=self.tree.child), \
+             patch.object(os, 'getsid', return_value=0), patch.object(os, 'killpg') as kill:
+            with self.assertRaisesRegex(AssertionError, '^Lost direct child ownership$'):
+                self.ns['ProcessTree'](['fixture-command'])
+            kill.assert_not_called()
 
 
 class LiveProcessTests(unittest.TestCase):

@@ -196,7 +196,9 @@ async fn post_gateway(
     cli: bool,
 ) -> (StatusCode, String) {
     let mut req = if cli {
-        Request::builder().header(HOST, "localhost:61180")
+        Request::builder()
+            .header(HOST, "localhost:61180")
+            .header(CONTENT_TYPE, "application/json")
     } else {
         let mut request = printed_owner_request(token.unwrap_or_default());
         request
@@ -205,13 +207,13 @@ async fn post_gateway(
             .remove("x-elastos-home-token");
         request
     };
-    req = req
-        .method("POST")
-        .uri(path)
-        .header(CONTENT_TYPE, "application/json");
+    req = req.method("POST").uri(path);
     if let Some(token) = token {
         req = req.header("x-elastos-home-token", token);
     }
+    let headers = req.headers_ref().unwrap();
+    assert_eq!(headers.get_all(CONTENT_TYPE).iter().count(), 1);
+    assert_eq!(headers[CONTENT_TYPE], "application/json");
     let response = app
         .clone()
         .oneshot(

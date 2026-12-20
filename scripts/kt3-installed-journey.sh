@@ -55,16 +55,24 @@ class ProcessTree:
             self.pids.add(self.child.pid)
             self.groups.add(self.child.pid)
             trees.append(self)
-            assert os.getsid(self.child.pid) == self.session_id, 'Spawn did not create the expected session'
+            try:
+                session = os.getsid(self.child.pid)
+            except ProcessLookupError:
+                session = None
+            if session != self.session_id:
+                self.observe(require_zombie=True)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
 
-    def observe(self):
+    def observe(self, *, require_zombie=False):
         assert not self.closed, 'Direct child has already been reaped'
         rows = process_table()
         leader = rows.get(self.child.pid)
         assert leader is not None and leader[2] == os.geteuid(), 'Lost direct child ownership'
         assert leader[1] == self.child.pid, 'Spawn did not create the expected process group'
+        # Reject a live session mismatch before recording any members.
+        if require_zombie and 'Z' not in leader[3]:
+            raise AssertionError('Spawn did not create the expected session')
         members = {}
         for pid, row in rows.items():
             if row[2] != os.geteuid():
@@ -253,11 +261,16 @@ def build():
     common = run('git', '-C', source, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
     with (Path(common) / 'local-ai-heavy-build.lock').open('a') as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return run(source / 'scripts/build-component-capsule.sh', capsule)
+        return run(binary, 'capsule', 'build', cwd=capsule)
 def frame():
+    starter = [
+        dict(kind='heading', level=1, spans=[dict(style='plain', text='Starter')]),
+        dict(kind='paragraph', spans=[dict(style='plain', text='Presses: 0. Note: '),
+                                      dict(style='plain', text='')]),
+    ]
     for _ in range(100):
         content = http('/api/apps/home/frame?app=' + launched['id'])
-        if 'Hello from Bus v2' in content:
+        if json.loads(content)['nodes'][:2] == starter:
             print(content, flush=True)
             return
         time.sleep(.1)
@@ -303,11 +316,11 @@ try:
         step('start_home', start_home)
         step('init', lambda: run(binary, 'init', 'kt3-resident', '--type', 'bus2', cwd=work))
         capsule = work / 'kt3-resident'
-        step('lockfile', lambda: run('cargo', 'generate-lockfile', '--manifest-path', capsule / 'Cargo.toml'))
         step('build', build)
-        signed = json.loads(step('sign', lambda: run(binary, 'sign-bundle', capsule, '--out', work / 'bundle.sig.json')))
+        bundle = capsule / 'dist' / 'bundle'
+        signed = json.loads(step('sign', lambda: run(binary, 'sign-bundle', bundle, '--out', work / 'bundle.sig.json')))
         step('publisher_approval', approve)
-        staged = json.loads(step('stage', lambda: run(binary, 'stage-bundle', capsule, '--signature', work / 'bundle.sig.json')))
+        staged = json.loads(step('stage', lambda: run(binary, 'stage-bundle', bundle, '--signature', work / 'bundle.sig.json')))
         assert staged['cid'] == signed['cid']
         print(f'Supply the Home-page token bound to your human admin passkey from your signed-in session at {HOME_URL}/home/.', flush=True)
         token = step('owner_token', lambda: getpass.getpass('Owner Home token: '))
