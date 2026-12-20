@@ -4918,18 +4918,9 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             items: items.into_iter().map(host_item).collect(),
         },
         Guest::Choice(choice) => host_choice(choice),
-        Guest::Table(table) => Block::Table {
-            headers: table.headers,
-            rows: table.rows,
-        },
-        Guest::Card(card) => Block::Card {
-            title: card.title,
-            body: card.body,
-        },
-        Guest::StatusBadge(badge) => Block::StatusBadge {
-            label: badge.label,
-            state: badge.state,
-        },
+        Guest::Table(t) => Block::Table(t.headers, t.rows),
+        Guest::Card(c) => Block::Card(c.title, c.body),
+        Guest::StatusBadge(b) => Block::StatusBadge(b.label, b.state),
         Guest::Tabs(tabs) => Block::Tabs {
             tabs: tabs
                 .into_iter()
@@ -5823,7 +5814,9 @@ mod tests {
             let bytes = wat::parse_str(source).unwrap();
             Component::from_binary(&ComponentProvider::v2_engine().unwrap(), &bytes)
                 .unwrap_or_else(|err| panic!("UI fixture compiles: {err:#}"));
-            load_v2_fixture(&provider, bytes).await;
+            let handle = load_v2_fixture(&provider, bytes).await;
+            provider.start(&handle).await.unwrap();
+            provider.stop(&handle).await.unwrap();
         }
     }
 
@@ -7935,44 +7928,30 @@ mod tests {
         use serde_json::json;
         use v2::elastos::bus::ui::{Block as Guest, Card, StatusBadge, Table};
 
-        let (provider, mut state, _events) = press_fixture().await;
-        let document = vec![
-            Guest::Table(Table {
-                headers: vec!["File".into()],
-                rows: vec![vec!["My file: 📄".into()]],
-            }),
-            Guest::Card(Card {
-                title: "Notes".into(),
-                body: "Line 1\nLine 2".into(),
-            }),
-            Guest::StatusBadge(StatusBadge {
-                label: "Save".into(),
-                state: "Ready".into(),
-            }),
+        let (provider, mut host, _events) = press_fixture().await;
+        let (headers, rows) = (vec!["File".into()], vec![vec!["My file: 📄".into()]]);
+        let (title, body) = ("Notes".into(), "Line 1\nLine 2".into());
+        let (label, state) = ("Save".into(), "Ready".into());
+        let document = [
+            Guest::Table(Table { headers, rows }),
+            Guest::Card(Card { title, body }),
+            Guest::StatusBadge(StatusBadge { label, state }),
         ];
-        state
-            .present_document(document.into_iter().map(host_block).collect())
+        host.present_document(document.map(host_block).into())
             .unwrap();
-        let app = state.capsule_id.clone();
+        let app = host.capsule_id.clone();
         let read = || provider.read_v2_frame(Some("person:a"), &app);
         let frame = read().await.unwrap();
         let wire = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
         assert_eq!(wire.revision, frame.revision);
-        assert_eq!(
-            wire.nodes,
-            [
-                json!({"kind":"table","headers":["File"],"rows":[["My file: 📄"]]}),
-                json!({"kind":"card","title":"Notes","body":"Line 1\nLine 2"}),
-                json!({"kind":"status_badge","label":"Save","state":"Ready"}),
-            ]
-        );
-        let invalid = host_block(Guest::Table(Table {
-            headers: vec![],
-            rows: vec![],
-        }));
-        let err = state
-            .present_document(vec![Block::Rule, invalid])
-            .unwrap_err();
+        let expected = [
+            json!({"kind":"table","headers":["File"],"rows":[["My file: 📄"]]}),
+            json!({"kind":"card","title":"Notes","body":"Line 1\nLine 2"}),
+            json!({"kind":"status_badge","label":"Save","state":"Ready"}),
+        ];
+        assert_eq!(wire.nodes, expected);
+        let invalid = vec![Block::Rule, Block::Table(vec![], vec![])];
+        let err = host.present_document(invalid).unwrap_err();
         assert!(matches!(err, V2BusError::Invalid(why) if why == "a table has 1 to 8 columns"));
         assert_eq!(read().await.unwrap(), frame);
     }

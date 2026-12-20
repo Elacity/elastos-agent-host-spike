@@ -8,6 +8,7 @@ use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block as UiBlock, Button, Image, Item, Nested, Span as UiSpan};
 use elastos::bus::{capabilities, providers, ui};
 use wit_bindgen::StreamResult;
+use UiBlock::{Card, ModalConfirm, StatusBadge, Table, Tabs};
 
 pub use elastos_frame_rules::{
     control_refusal, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH,
@@ -345,9 +346,9 @@ impl Room {
             UiBlock::Button(_)
             | UiBlock::Composer(_)
             | UiBlock::Choice(_)
-            | UiBlock::Table(_)
-            | UiBlock::Card(_)
-            | UiBlock::StatusBadge(_)
+            | Table(_)
+            | Card(_)
+            | StatusBadge(_)
             | UiBlock::Tabs(_)
             | UiBlock::ModalConfirm(_) => {
                 self.cut = true;
@@ -415,11 +416,7 @@ fn as_nested(block: UiBlock) -> Nested {
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
         UiBlock::Choice(v) => Nested::Choice(v),
-        UiBlock::Table(_)
-        | UiBlock::Card(_)
-        | UiBlock::StatusBadge(_)
-        | UiBlock::Tabs(_)
-        | UiBlock::ModalConfirm(_) => {
+        Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
             unreachable!("Documents uses static nested blocks")
         }
         UiBlock::Rule => Nested::Rule,
@@ -588,25 +585,18 @@ mod tests {
     }
     #[test]
     fn document_prefix_stops_at_app_display_blocks() {
-        use elastos::bus::ui::{Card, StatusBadge, Table};
+        let (headers, rows) = (vec!["File".into()], vec![]);
+        let (title, body) = ("Note".into(), "Text".into());
+        let (label, state) = ("Save".into(), "Ready".into());
         for block in [
-            UiBlock::Table(Table {
-                headers: vec!["File".into()],
-                rows: vec![],
-            }),
-            UiBlock::Card(Card {
-                title: "Note".into(),
-                body: "Text".into(),
-            }),
-            UiBlock::StatusBadge(StatusBadge {
-                label: "Save".into(),
-                state: "Ready".into(),
-            }),
+            Table(ui::Table { headers, rows }),
+            Card(ui::Card { title, body }),
+            StatusBadge(ui::StatusBadge { label, state }),
         ] {
             let kept = fit(vec![(UiBlock::Rule, 0), (block, 0), (UiBlock::Rule, 0)]);
             assert!(
-                matches!(kept.as_slice(), [UiBlock::Rule, UiBlock::Paragraph(spans)]
-                if matches!(spans.as_slice(), [UiSpan::Plain(s)] if s == TRUNCATION_NOTICE))
+                matches!(&kept[..], [UiBlock::Rule, UiBlock::Paragraph(spans)]
+                if matches!(&spans[..], [UiSpan::Plain(s)] if s == TRUNCATION_NOTICE))
             );
         }
     }
@@ -696,11 +686,7 @@ mod tests {
             UiBlock::Choice(choice) => {
                 choice.control.action.len() + span_len(&choice.control.label)
             }
-            UiBlock::Table(_)
-            | UiBlock::Card(_)
-            | UiBlock::StatusBadge(_)
-            | UiBlock::Tabs(_)
-            | UiBlock::ModalConfirm(_) => {
+            Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
                 unreachable!("Documents only adds Outline and Document buttons")
             }
         }
