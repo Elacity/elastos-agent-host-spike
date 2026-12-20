@@ -1215,6 +1215,16 @@ mod tests {
         for (grant, expected) in [
             ("elastos://model/*", Ok(())),
             ("localhost://model/*", Ok(())),
+            ("elastos://chain/*", Err((
+                StatusCode::FORBIDDEN,
+                "Capability denied: wrong resource: expected elastos://chain/*, got localhost://model/offers".into(),
+            ))),
+            ("elastos://object/*", Err((
+                StatusCode::FORBIDDEN,
+                "Capability denied: wrong resource: expected elastos://object/*, got localhost://model/offers".into(),
+            ))),
+            ("localhost:///model/*", Err(denied.clone())),
+            ("localhost://./model/*", Err(denied.clone())),
             ("localhost://*", Err(denied.clone())),
             ("elastos://*", Err(denied)),
         ] {
@@ -1226,6 +1236,16 @@ mod tests {
             let result = enforce_capability(&state, &session, &headers, uri, Action::Read).await;
             assert_eq!(result, expected, "{grant}");
         }
+        assert!(manager
+            .audit_log()
+            .recent_events(20)
+            .iter()
+            .any(|event| matches!(
+                event,
+                elastos_runtime::primitives::audit::AuditEvent::CapabilityUse {
+                    resource, success: false, ..
+                } if resource == "elastos://chain/*"
+            )));
     }
 
     #[test]

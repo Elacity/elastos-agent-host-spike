@@ -52,9 +52,13 @@ const SUBMIT_AGENT_PLAN_OPERATION: &str = "submit_agent_plan";
 /// program asks for and is granted: a read of the bare name is the listing,
 /// a read of a name under it is that file of the content.
 pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
-/// Every name of a launch starts so. The bridge answers each itself, at
-/// once: none is put to the shell and none reaches a provider.
 pub const LAUNCH_NAMES: &str = "elastos://launch/";
+
+/// Only the launch owner can answer a request under either spelling.
+pub(crate) fn is_launch_name(resource: &str) -> bool {
+    resource.starts_with(LAUNCH_NAMES) || resource.starts_with("localhost://launch/")
+}
+
 /// The bridge's one answer where no launch binds the name for the caller.
 const NO_LAUNCH: &str = "no content launch binds this name for this capsule";
 pub const LAUNCH_CONTENT_PATTERN: &str = "elastos://launch/content/*";
@@ -2695,10 +2699,7 @@ fn resource_invoke_dispatch(
         .unwrap_or_else(|| serde_json::json!({}));
     if scheme == "wallet" {
         if canonicalize_resource_uri(&uri) != WALLET_STATUS_RESOURCE || operation != "status" {
-            return Err(
-                "Only Wallet status is available here. Use the private Runtime Wallet Bus for other operations."
-                    .into(),
-            );
+            return Err("Only the Wallet status operation is available here.".into());
         }
         body = serde_json::json!({});
     }
@@ -4521,11 +4522,10 @@ async fn handle_request_with_launch(
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                let binding = launch_binding_name(resource);
-                if binding.starts_with(LAUNCH_NAMES) {
+                if is_launch_name(resource) {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.is_some()
-                        && match binding.as_ref() {
+                        && match launch_binding_name(resource).as_ref() {
                             LAUNCH_CONTENT_PATTERN => action == Read,
                             LAUNCH_OUTPUT_PATTERN => matches!(action, Read | Write),
                             _ => false,
@@ -5063,7 +5063,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
             // Nor is a launch name ever sent on to be put to the shell.
-            if launch_binding_name(resource).starts_with(LAUNCH_NAMES) {
+            if is_launch_name(resource) {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -8892,7 +8892,11 @@ pub(crate) mod tests {
             .err()
             .expect("generic Wallet operations must fail closed");
 
-            assert!(error.contains("private Runtime Wallet Bus"), "{error}");
+            assert_eq!(error.code, "invalid_resource_invoke");
+            assert_eq!(
+                error.message,
+                "Only the Wallet status operation is available here."
+            );
         }
     }
 
@@ -8975,7 +8979,10 @@ pub(crate) mod tests {
             let req = serde_json::json!({"uri":uri, "operation":"status"});
             let err = resource_invoke_dispatch(&req, None, None).err().unwrap();
             assert_eq!(err.code, "invalid_resource_invoke");
-            assert_eq!(err.message, "Only Wallet status is available here. Use the private Runtime Wallet Bus for other operations.");
+            assert_eq!(
+                err.message,
+                "Only the Wallet status operation is available here."
+            );
         }
     }
 

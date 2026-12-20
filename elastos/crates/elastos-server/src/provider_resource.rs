@@ -18,19 +18,27 @@ use sha2::{Digest, Sha256};
 
 pub const WALLET_STATUS_RESOURCE: &str = "localhost://wallet/meta/status";
 
-/// Keep the requested path and use the spelling of a scoped service grant.
-/// Runtime still checks the complete path, action, caller and signed token.
-/// A scheme-wide grant cannot acquire the new local service namespace.
+/// Runtime checks the original signed grant against the canonical request.
+/// Keep scheme-wide grants out of the local service namespace.
 pub(crate) fn resource_for_grant(resource: &str, grant: &ResourceId) -> Option<ResourceId> {
-    let canonical = canonicalize_resource_uri(resource);
-    if parse_local_service_uri(&canonical).is_some() {
-        parse_local_service_uri(&canonicalize_resource_uri(grant.as_str()))?;
-        if grant.as_str().starts_with("elastos://") {
-            let target = canonical.strip_prefix("localhost://")?;
-            return Some(ResourceId::new(format!("elastos://{target}")));
+    let id = ResourceId::new(canonicalize_resource_uri(resource).into_owned());
+    if parse_local_service_uri(id.as_str()).is_some() {
+        let scope = canonicalize_resource_uri(grant.as_str());
+        if parse_local_service_uri(&scope).is_none() {
+            let name = scope.strip_prefix("elastos://")?.split('/').next()?;
+            return elastos_common::localhost::is_elastos_network_name(name).then_some(id);
+        }
+        // Older runtimes compare the spelling too. Only select the legacy
+        // request if Runtime matches that exact path to this scoped grant.
+        if grant.as_str().starts_with("elastos://") && !id.matches(grant) {
+            let target = id.as_str().strip_prefix("localhost://")?;
+            let legacy = ResourceId::new(format!("elastos://{target}"));
+            if legacy.matches(grant) {
+                return Some(legacy);
+            }
         }
     }
-    Some(ResourceId::new(canonical.into_owned()))
+    Some(id)
 }
 
 /// Build the capability resource string for a provider request.
@@ -848,7 +856,9 @@ pub fn ensure_generic_wallet_capability(resource: &str, action: Action) -> Resul
     {
         return Ok(());
     }
-    Err(format!("Generic Wallet access permits only a read of {WALLET_STATUS_RESOURCE}. Use the private Runtime Wallet Bus for other operations."))
+    Err(format!(
+        "Apps can only read Wallet status at {WALLET_STATUS_RESOURCE}."
+    ))
 }
 
 fn model_resource(op: &str, request: &Value) -> Result<String, String> {
@@ -981,7 +991,8 @@ mod tests {
     #[test]
     fn ns1_wallet_aliases_allow_only_status_reads() {
         let check = ensure_generic_wallet_capability;
-        let denied = Err("Generic Wallet access permits only a read of localhost://wallet/meta/status. Use the private Runtime Wallet Bus for other operations.".to_string());
+        let denied =
+            Err("Apps can only read Wallet status at localhost://wallet/meta/status.".to_string());
         for prefix in ["localhost", "elastos"] {
             let wallet = format!("{prefix}://wallet");
             for suffix in [

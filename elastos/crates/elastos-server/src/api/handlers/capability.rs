@@ -11,7 +11,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use elastos_common::localhost::{is_supported_resource_scheme, is_system_only_backend_resource};
+use elastos_common::localhost::{
+    canonicalize_resource_uri, is_supported_resource_scheme, is_system_only_backend_resource,
+};
 use elastos_runtime::capability::{
     pending::{PendingCapabilityRequest, PendingRequestStore, MAX_PENDING_REQUESTS},
     Action, CapabilityManager, CapabilityStore, GrantDuration, PolicyEvaluator, PolicyOutcome,
@@ -130,10 +132,7 @@ pub async fn request_capability(
 
     // A launch name is the Runtime's own to answer, at once, for the program
     // of a content launch. It is never a request for the shell, from anyone.
-    if input
-        .resource
-        .starts_with(crate::resource_bridge::LAUNCH_NAMES)
-    {
+    if crate::resource_bridge::is_launch_name(&input.resource) {
         return Err((
             StatusCode::NOT_FOUND,
             "no content launch binds this name".to_string(),
@@ -586,7 +585,7 @@ pub async fn create_request_retiring(
         if let Some(existing) = store.list_requests().await.into_iter().find(|request| {
             request.is_pending()
                 && request.session_id.as_str() == session_id.as_str()
-                && request.resource.as_str() == resource.as_str()
+                && plan_submit_reuses_its_card(&request.resource)
                 && request.action == action
         }) {
             return existing;
@@ -599,7 +598,8 @@ pub async fn create_request_retiring(
 /// One plan submit keeps one live card. A denied or expired row is not
 /// pending, so the next submit is new. Any other ask is a new request.
 fn plan_submit_reuses_its_card(resource: &ResourceId) -> bool {
-    crate::agents::build_allows() && resource.as_str() == "elastos://inspect/submit_agent_plan"
+    crate::agents::build_allows()
+        && canonicalize_resource_uri(resource.as_str()) == "localhost://inspect/submit_agent_plan"
 }
 
 /// At capacity, settle each granted record whose token can no longer
@@ -1147,6 +1147,84 @@ mod tests {
         } else {
             assert_ne!(first.id.as_str(), second.id.as_str());
             assert_eq!(state.pending_store.list_pending().await.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_http_plan_cards_follow_the_exact_ask_across_aliases() {
+        let local = "localhost://inspect/submit_agent_plan";
+        let legacy = "elastos://inspect/submit_agent_plan";
+        for (first, repeat) in [(local, local), (legacy, local), (local, legacy)] {
+            let state = test_state();
+            let session = Session::new_capsule("planner".into());
+            let ask = async |caller: &Session, uri: &str, action: &str| {
+                let result = request_capability(
+                    State(state.clone()),
+                    Extension(caller.clone()),
+                    Json(RequestCapabilityInput {
+                        resource: uri.into(),
+                        action: action.into(),
+                        reason: "Plan: 📚".into(),
+                    }),
+                )
+                .await
+                .unwrap()
+                .0;
+                assert_eq!(result.status, "pending");
+                result.request_id.unwrap()
+            };
+            let unrelated = ask(&session, "localhost://inspect/submit_agent_plan?x", "write").await;
+            let id = ask(&session, first, "write").await;
+            assert_ne!(id, unrelated);
+            let again = ask(&session, repeat, "write").await;
+            let reuse = crate::agents::build_allows();
+            assert_eq!(id == again, reuse, "{first} then {repeat}");
+            let pending = state.pending_store.list_pending().await;
+            assert_eq!(pending.len(), if reuse { 2 } else { 3 });
+            let original = state.pending_store.get_request(&id).await.unwrap();
+            assert_eq!(original.resource.as_str(), first);
+            assert_ne!(id, ask(&session, repeat, "read").await);
+            let other = Session::new_capsule("other".into());
+            assert_ne!(id, ask(&other, repeat, "write").await);
+            state
+                .pending_store
+                .deny_request_by(&id, "declined", Settler::Shell)
+                .await
+                .unwrap();
+            assert_ne!(id, ask(&session, repeat, "write").await);
+        }
+    }
+
+    #[test]
+    fn ns1_only_the_exact_plan_submit_can_reuse_a_card() {
+        for prefix in ["localhost", "elastos"] {
+            for name in [
+                "inspect",
+                "INSPECT",
+                "InSpect",
+                "inspects",
+                "inspectPlan",
+                "",
+                ".",
+                "..",
+                "[::1]",
+                "inspect/",
+                "inspect/.",
+                "inspect/..",
+                "inspect?x",
+                "inspect#x",
+            ] {
+                let uri = ResourceId::new(format!("{prefix}://{name}/submit_agent_plan"));
+                assert_eq!(
+                    plan_submit_reuses_its_card(&uri),
+                    name == "inspect" && crate::agents::build_allows(),
+                    "{uri}"
+                );
+            }
+            for suffix in ["?x", "#x", "/", "s", "Step", "/..", "/*"] {
+                let uri = ResourceId::new(format!("{prefix}://inspect/submit_agent_plan{suffix}"));
+                assert!(!plan_submit_reuses_its_card(&uri), "{uri}");
+            }
         }
     }
 
@@ -2407,6 +2485,9 @@ mod tests {
     async fn a_launch_name_is_never_put_to_the_shell() {
         let state = test_state();
         for (resource, action) in [
+            ("localhost://launch/content/*", "read"),
+            ("localhost://launch/output/a: b🌍", "write"),
+            ("localhost://launch/anything?x#y", "admin"),
             ("elastos://launch/content/*", "read"),
             ("elastos://launch/content/images/01.png", "read"),
             ("elastos://launch/output/playlist.json", "write"),
@@ -2514,11 +2595,9 @@ mod tests {
 
             assert_eq!(output.status, "denied", "{resource} {action}");
             assert_eq!(output.request_id, None, "{resource} {action}");
-            assert!(
-                output
-                    .reason
-                    .unwrap()
-                    .contains("private Runtime Wallet Bus"),
+            assert_eq!(
+                output.reason.as_deref(),
+                Some("Apps can only read Wallet status at localhost://wallet/meta/status."),
                 "{resource} {action}"
             );
         }
