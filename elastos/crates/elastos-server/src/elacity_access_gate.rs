@@ -19,6 +19,15 @@ pub(crate) async fn provider_access_gate(
     registry: Arc<ProviderRegistry>,
     data_dir: PathBuf,
 ) -> Arc<dyn AccessGate> {
+    let home = crate::api::gateway::home_launch_auth_data_dir(&data_dir);
+    #[cfg(unix)]
+    if data_dir == crate::runtime_control::managed_home_child_data_dir(&home) {
+        return Arc::new(managed::Gateway(home));
+    }
+    local_gate(registry, home).await
+}
+
+async fn local_gate(registry: Arc<ProviderRegistry>, data_dir: PathBuf) -> Arc<dyn AccessGate> {
     let ready = registry.sub_provider_schemes().await;
     if ready.iter().any(|s| s == "wallet") && ready.iter().any(|s| s == "chain") {
         Arc::new(ElacityAccessGate { registry, data_dir })
@@ -55,16 +64,17 @@ fn wallet<'a>(row: &'a Value, person: &str, target: &str) -> Option<&'a str> {
     let proof = row["proof_type"].as_str()?;
     let address = row["address"].as_str()?;
     (row["principal_id"] == person
-        && row["revoked_at"].is_null()
+        && row.get("revoked_at")?.is_null()
         && !row["proof_binding_id"].as_str()?.trim().is_empty()
         && matches!(proof, "siwe" | "managed_evm" | "siwe_erc1271")
         && ns.strip_prefix("eip155:")?.parse::<u64>().ok()? > 0
         && account_serves_chain_namespace(ns, proof, target)
+        && address.len() == 42
         && elastos_runtime::auth::validate_evm_address(address).is_ok())
     .then_some(address)
 }
 
-// Limit both lists before scanning. Only the first 17 eligible rows are needed to detect overflow.
+// Limit both lists before scanning. Only the first 17 distinct wallets are needed to detect overflow.
 fn list<'a>(data: &'a Option<Value>, field: &str, msg: &str) -> Result<&'a [Value], AccessDenial> {
     let rows = data.as_ref().and_then(|v| v[field].as_array());
     match rows {
@@ -133,7 +143,7 @@ impl ElacityAccessGate {
             && r["network"] == p.chain
             && r["chain_id"] == chain_id
             && r["wallet"].as_str()?.eq_ignore_ascii_case(address)
-            && r["ledger"] == p.contract
+            && r["ledger"].as_str()?.eq_ignore_ascii_case(&p.contract)
             && r["token_id"] == token
             && at > 0)
             .then_some((r["has_access"].as_bool()?, block, at))
@@ -158,7 +168,11 @@ impl AccessGate for ElacityAccessGate {
         let chain_id = found
             .next()
             .filter(|r| {
-                r["kind"] == "evm_json_rpc" && r["configured"] == true && found.next().is_none()
+                r["kind"] == "evm_json_rpc"
+                    && r["configured"] == true
+                    // Each advertised rights method carries its own configured bit.
+                    && r["rights_methods"][0]["configured"] == true
+                    && found.next().is_none()
             })
             .and_then(|r| r["chain_id"].as_u64())
             .filter(|id| *id > 0)
@@ -166,9 +180,13 @@ impl AccessGate for ElacityAccessGate {
         let target = format!("eip155:{chain_id}");
         let accounts = self.accounts(q).await;
         let rows = list(&accounts, "accounts", "the wallet list could not be read")?;
+        // One EOA can have a row per chain. Keep the first eligible spelling
+        // and order. The set holds at most 17 validated 42-byte addresses.
+        let mut seen = std::collections::HashSet::new();
         let wallets = rows
             .iter()
             .filter_map(|r| wallet(r, &q.principal_id, &target))
+            .filter(|address| seen.insert(address.to_ascii_lowercase()))
             .take(17)
             .collect::<Vec<_>>();
         if wallets.is_empty() {
@@ -194,6 +212,196 @@ impl AccessGate for ElacityAccessGate {
     }
 }
 
+#[cfg(test)]
+mod quantities {
+    use super::decimal_uint256_to_hex_quantity;
+    #[test]
+    fn full_uint256() {
+        let hex = decimal_uint256_to_hex_quantity;
+        let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        assert_eq!(hex("0").as_deref(), Some("0x0"));
+        assert_eq!(hex("42").as_deref(), Some("0x2a"));
+        let mid = u128::MAX;
+        assert_eq!(hex(&mid.to_string()), Some(format!("{mid:#x}")));
+        assert_eq!(hex(max), Some(format!("0x{}", "f".repeat(64))));
+        let overflow = format!("{}6", &max[..77]);
+        for bad in ["", "-1", "00", "x", "٤٢", &format!("{max}0"), &overflow] {
+            assert_eq!(hex(bad), None);
+        }
+    }
+}
+
+// A managed Home asks the gateway that owns the live wallet. A second wallet
+// process would cache stale links and could miss a revocation. Only the decision
+// crosses the private control channel. No account list or provider route does.
+#[cfg(unix)]
+pub(crate) mod managed {
+    use super::*;
+    use crate::runtime_control as control;
+    use aes_gcm::{
+        aead::{Aead, Payload},
+        Aes256Gcm, KeyInit,
+    };
+    use axum::{body::Bytes, extract::DefaultBodyLimit, http::StatusCode, routing::post, Router};
+    use serde::{Deserialize, Serialize};
+    use std::time::Duration;
+
+    const PATH: &str = "/api/home/check-access";
+    const LIMIT: usize = 4096;
+    pub(super) struct Gateway(pub(super) PathBuf);
+
+    // Keep the wire representation private to this adapter.
+    #[derive(Serialize, Deserialize)]
+    #[serde(remote = "AccessDenial")]
+    enum Refusal {
+        NotConfigured,
+        PrincipalRequired,
+        NoVerifiedWallet,
+        UnsupportedChain(String),
+        OwnershipDenied,
+        Unavailable(String),
+    }
+
+    #[derive(Serialize, Deserialize)]
+    enum Decision {
+        Grant(String, u64, u64),
+        Deny(#[serde(with = "Refusal")] AccessDenial),
+    }
+
+    // Derive a separate channel key for this gateway generation. The attach
+    // secret stays in the private coordinates. Each response authenticates
+    // the exact randomized request as associated data.
+    fn cipher(secret: &str) -> Option<Aes256Gcm> {
+        let secret: [u8; 32] = hex::decode(secret).ok()?.try_into().ok()?;
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        hkdf::Hkdf::<sha2::Sha256>::new(None, &secret)
+            .expand(b"home/access/v1", &mut *key)
+            .ok()?;
+        Aes256Gcm::new_from_slice(&*key).ok()
+    }
+
+    fn seal(key: &Aes256Gcm, value: impl Serialize, aad: &[u8]) -> Option<Vec<u8>> {
+        let mut nonce = [0; 12];
+        getrandom::getrandom(&mut nonce).ok()?;
+        // Reserve 12 bytes for the nonce and 16 for the authentication tag.
+        const MAX_PLAIN: usize = LIMIT - 12 - 16;
+        let mut plain = [0u8; MAX_PLAIN];
+        let mut remaining = plain.as_mut_slice();
+        serde_json::to_writer(&mut remaining, &value).ok()?;
+        let len = MAX_PLAIN - remaining.len();
+        let msg = &plain[..len];
+        let ciphertext = key.encrypt((&nonce).into(), Payload { msg, aad }).ok()?;
+        Some([nonce.as_slice(), &ciphertext].concat())
+    }
+
+    #[test]
+    fn bounded_authenticated_packet() {
+        let secret = hex::encode(rand::random::<[u8; 32]>());
+        let key = cipher(&secret).unwrap();
+        let value = "a".repeat(LIMIT - 30); // nonce, tag and two JSON quotes
+        let packet = seal(&key, &value, b"check").unwrap();
+        assert_eq!(packet.len(), LIMIT);
+        assert_eq!(open::<String>(&key, &packet, b"check"), Some(value.clone()));
+        assert!(seal(&key, value + "a", b"check").is_none());
+        assert!(open::<String>(&key, &packet[..11], b"check").is_none());
+        assert!(cipher("bad").is_none());
+    }
+
+    fn open<T: serde::de::DeserializeOwned>(
+        key: &Aes256Gcm,
+        packet: &[u8],
+        aad: &[u8],
+    ) -> Option<T> {
+        let (nonce, msg) = packet.split_at_checked(12)?;
+        let plain = key.decrypt(nonce.into(), Payload { msg, aad }).ok()?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    pub(crate) fn router(registry: Arc<ProviderRegistry>, home: PathBuf, secret: &str) -> Router {
+        let key = cipher(secret).map(Arc::new);
+        Router::new()
+            .route(
+                PATH,
+                post(move |packet: Bytes| async move {
+                    let key = key.as_deref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                    let (principal_id, policy, session) =
+                        open(key, &packet, PATH.as_bytes()).ok_or(StatusCode::FORBIDDEN)?;
+                    let query = AccessQuery {
+                        principal_id,
+                        policy,
+                        session,
+                    };
+                    let gate = local_gate(registry, home).await;
+                    let decision = match gate.check_access(&query).await {
+                        Ok(g) => Decision::Grant(g.holder_did, g.block, g.checked_at),
+                        Err(e) => Decision::Deny(e),
+                    };
+                    seal(key, decision, &packet).ok_or(StatusCode::SERVICE_UNAVAILABLE)
+                }),
+            )
+            .layer(DefaultBodyLimit::max(LIMIT))
+    }
+
+    impl Gateway {
+        pub(super) async fn ask(
+            &self,
+            q: &AccessQuery,
+            send: impl AsyncFnOnce(url::Url, Vec<u8>) -> Option<reqwest::Response>,
+        ) -> Option<Result<AccessGrant, AccessDenial>> {
+            let path = control::gateway_runtime_coord_path(&self.0);
+            let bytes = tokio::task::spawn_blocking(move || {
+                control::read_private_runtime_coord_bytes(&path)
+            })
+            .await
+            .ok()??;
+            let coords: control::RuntimeCoords = serde_json::from_slice(&bytes).ok()?;
+            if !coords.is_gateway_runtime() || !control::pid_is_alive(coords.pid) {
+                return None;
+            }
+            let base = crate::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
+            let key = cipher(&coords.attach_secret)?;
+            let request = seal(
+                &key,
+                (&q.principal_id, &q.policy, &q.session),
+                PATH.as_bytes(),
+            )?;
+            let response = send(base.join(PATH).ok()?, request.clone()).await?;
+            if response.status() != StatusCode::OK || response.content_length()? > LIMIT as u64 {
+                return None;
+            }
+            Some(match open(&key, &response.bytes().await.ok()?, &request)? {
+                Decision::Grant(holder_did, block, checked_at) => Ok(AccessGrant {
+                    holder_did,
+                    block,
+                    checked_at,
+                }),
+                Decision::Deny(e) => Err(e),
+            })
+        }
+    }
+
+    async fn post_check(url: url::Url, request: Vec<u8>) -> Option<reqwest::Response> {
+        // The provider bridge has a 30s deadline per call. The outer
+        // request allows 18 calls (lists + 16 wallets) plus 5s for IPC.
+        let client = crate::tls_provider::reqwest_client_builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(545))
+            .build()
+            .ok()?;
+        client.post(url).body(request).send().await.ok()
+    }
+
+    #[async_trait]
+    impl AccessGate for Gateway {
+        async fn check_access(&self, q: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
+            self.ask(q, post_check).await.unwrap_or_else(|| {
+                Err(Unavailable("Home could not answer the rights check".into()))
+            })
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -204,7 +412,7 @@ mod tests {
 
     const BOTH: &[&str] = &["wallet", "chain"];
     const PERSON: &str = "person:local:paid";
-    const LEDGER: &str = "0x1111111111111111111111111111111111111111";
+    const LEDGER: &str = "0x11111111111111111111111111111111111111ab";
     const ADDRESS: &str = "0x22222222222222222222222222222222222222aB";
 
     struct Pair {
@@ -212,16 +420,18 @@ mod tests {
         accounts: Value,
         answers: Value,
         calls: AtomicUsize,
+        lists: AtomicUsize,
     }
 
     fn pair() -> Pair {
         Pair {
-            chains: json!([{"id":"base","kind":"evm_json_rpc","configured":true,"chain_id":8453}]),
+            chains: json!([{"id":"base","kind":"evm_json_rpc","configured":true,"chain_id":8453,"rights_methods":[{"id":"has_access_by_content_id","configured":true}]}]),
             accounts: json!([{"principal_id":PERSON,"chain_namespace":"eip155:8453",
                 "address":ADDRESS,"proof_type":"managed_evm","proof_binding_id":"proof:managed:1",
                 "revoked_at":null,"label":"Ada: wallet 🪙"}]),
             answers: json!([true]),
             calls: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
         }
     }
 
@@ -240,6 +450,7 @@ mod tests {
             let data = match q["op"].as_str().unwrap() {
                 "networks" => json!({"networks":self.chains}),
                 WALLET_BUS_OPERATION => {
+                    self.lists.fetch_add(1, Ordering::SeqCst);
                     let r: WalletProviderRequestV2 =
                         serde_json::from_value(q["request"].clone()).unwrap();
                     r.validate_at(crate::auth::now_ts()).unwrap();
@@ -272,7 +483,14 @@ mod tests {
                         "has_access":self.answers[i],"finalized_block_number":9001,"observed_at":1800000000});
                     if let Some(field) = self.answers[i].as_str() {
                         reply["has_access"] = json!(true);
-                        reply[field] = json!(if field == "observed_at" { 0 } else { -1 });
+                        match field {
+                            "ledger_case" => reply["ledger"] = json!(LEDGER.replace("ab", "AB")),
+                            "other_wallet" => reply["wallet"] = json!(LEDGER),
+                            "other_ledger" => reply["ledger"] = json!(ADDRESS),
+                            "other_token" => reply["token_id"] = json!("0x2b"),
+                            "observed_at" => reply[field] = json!(0),
+                            _ => reply[field] = json!(-1),
+                        }
                     }
                     reply
                 }
@@ -301,6 +519,9 @@ mod tests {
         let spec = json!({"chain":"base","contract":LEDGER,"item_id":"42"});
         let mut policy: AccessPolicy = serde_json::from_value(spec).unwrap();
         let result = rt.check_capsule_access(PERSON, &policy, None).await;
+        if matches!(result, Err(UnsupportedChain(_))) {
+            assert_eq!(p.lists.load(Ordering::SeqCst), 0);
+        }
         if let Ok(grant) = &result {
             assert_eq!(grant.holder_did, did);
             let missing = rt.check_capsule_access("unknown", &policy, None).await;
@@ -312,22 +533,13 @@ mod tests {
         } else if !matches!(result, Err(OwnershipDenied)) && result != Err(outage()) {
             assert_eq!(p.calls.load(Ordering::SeqCst), 0);
         }
-        result
-    }
-
-    #[test]
-    fn full_uint256() {
-        let hex = decimal_uint256_to_hex_quantity;
-        let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
-        assert_eq!(hex("0").as_deref(), Some("0x0"));
-        assert_eq!(hex("42").as_deref(), Some("0x2a"));
-        let mid = u128::MAX;
-        assert_eq!(hex(&mid.to_string()), Some(format!("{mid:#x}")));
-        assert_eq!(hex(max), Some(format!("0x{}", "f".repeat(64))));
-        let overflow = format!("{}6", &max[..77]);
-        for bad in ["", "-1", "00", "x", &format!("{max}0"), &overflow] {
-            assert_eq!(hex(bad), None);
+        if result == Err(OwnershipDenied) {
+            assert_eq!(
+                p.calls.load(Ordering::SeqCst),
+                p.answers.as_array().unwrap().len()
+            );
         }
+        result
     }
 
     #[tokio::test]
@@ -344,6 +556,205 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_home_uses_parent_profile() {
+        let parent = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_test_profile(parent.path(), PERSON, "Ada");
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+        let mut p = pair();
+        p.accounts = json!([]);
+        assert_eq!(check(p, BOTH).await, Err(NoVerifiedWallet));
+        let mut p = pair();
+        p.accounts = json!([]);
+        let _missing =
+            crate::api::gateway::set_test_home_launch_auth_data_dir(&parent.path().join("missing"));
+        assert_eq!(
+            check(p, BOTH).await,
+            Err(Unavailable("the signed profile could not be read".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_home_does_not_use_a_child_wallet() {
+        let parent = tempfile::tempdir().unwrap();
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+        let child = crate::runtime_control::managed_home_child_data_dir(parent.path());
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register_sub_provider("chain", Arc::new(pair()))
+            .await
+            .unwrap();
+        let gate = provider_access_gate(registry, child).await;
+        let query = AccessQuery {
+            principal_id: PERSON.into(),
+            session: None,
+            policy: AccessPolicy {
+                chain: "base".into(),
+                contract: LEDGER.into(),
+                item_id: "42".into(),
+            },
+        };
+        assert_eq!(
+            gate.check_access(&query).await,
+            Err(Unavailable("Home could not answer the rights check".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_home_asks_the_live_gateway_and_binds_the_answer() {
+        use crate::runtime_control as control;
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, Response, StatusCode},
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use tower::ServiceExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let home = parent.path();
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_test_profile(home, PERSON, "Ada");
+        let did = load_runtime_custody_profile_did(home, PERSON).unwrap();
+        let secret = hex::encode(rand::random::<[u8; 32]>());
+        let coord = control::gateway_runtime_coord_path(home);
+        let mut coords: control::RuntimeCoords = serde_json::from_value(json!({
+            "pid":std::process::id(), "runtime_kind":"gateway",
+            "api_url":"http://[::1]:1234", "attach_secret":secret,
+        }))
+        .unwrap();
+        control::write_runtime_coords(&coord, &coords).unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let pair = Arc::new(pair());
+        for name in BOTH {
+            registry
+                .register_sub_provider(name, pair.clone())
+                .await
+                .unwrap();
+        }
+        let app =
+            crate::api::gateway_local_control::test_gateway_router(home, registry.clone(), secret);
+        let post = async |url: url::Url, body: Vec<u8>| {
+            let request = Request::post(url.path()).body(Body::from(body)).unwrap();
+            let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+            Some(reqwest::Response::from(Response::from_parts(
+                parts,
+                to_bytes(body, 4096).await.unwrap(),
+            )))
+        };
+        let gateway = managed::Gateway(home.into());
+        let q = AccessQuery {
+            principal_id: PERSON.into(),
+            session: Some("test-session".into()),
+            policy: AccessPolicy {
+                chain: "base".into(),
+                contract: LEDGER.into(),
+                item_id: "42".into(),
+            },
+        };
+        let mut reply = None;
+        let oversized = AccessQuery {
+            session: Some("x".repeat(4096)),
+            ..q.clone()
+        };
+        assert!(gateway
+            .ask(&oversized, async |_, _| panic!("oversized"))
+            .await
+            .is_none());
+        let result = gateway
+            .ask(&q, async |url: url::Url, body: Vec<u8>| {
+                assert_eq!(
+                    post(url.clone(), vec![0; 4097]).await.unwrap().status(),
+                    StatusCode::PAYLOAD_TOO_LARGE
+                );
+                let mut corrupt = body.clone();
+                corrupt[0] ^= 1;
+                assert_eq!(
+                    post(url.clone(), corrupt).await.unwrap().status(),
+                    StatusCode::FORBIDDEN
+                );
+                assert_eq!(pair.lists.load(Ordering::SeqCst), 0);
+                let response = post(url, body).await.unwrap();
+                let bytes = response.bytes().await.unwrap();
+                reply = Some(bytes.clone());
+                Some(reqwest::Response::from(Response::new(bytes)))
+            })
+            .await;
+        assert_eq!(
+            result,
+            Some(Ok(AccessGrant {
+                holder_did: did,
+                block: 9001,
+                checked_at: 1800000000
+            }))
+        );
+        assert!(gateway
+            .ask(&q, async |_, _| Some(reqwest::Response::from(
+                Response::new(reply.unwrap())
+            )))
+            .await
+            .is_none());
+        registry.unregister_sub_provider("wallet").await.unwrap();
+        assert!(matches!(
+            gateway.ask(&q, post).await,
+            Some(Err(NotConfigured))
+        ));
+        for (kind, pid, url) in [
+            ("operator", std::process::id(), "http://localhost"),
+            ("gateway", 0, "http://localhost"),
+            ("gateway", std::process::id(), "http://example.org"),
+            ("gateway", std::process::id(), "http://localhost/?wrong"),
+            ("gateway", std::process::id(), "http://localhost/#wrong"),
+            (
+                "gateway",
+                std::process::id(),
+                "http://localhost/checkAccess",
+            ),
+            ("gateway", std::process::id(), "http://localhost/WALLETS"),
+            ("gateway", std::process::id(), ""),
+        ] {
+            coords.runtime_kind = kind.into();
+            coords.api_url = url.into();
+            coords.pid = pid;
+            control::write_runtime_coords(&coord, &coords).unwrap();
+            assert!(gateway
+                .ask(&q, async |_, _| panic!("invalid Home"))
+                .await
+                .is_none());
+        }
+        coords.api_url = "http://localhost".into();
+        control::write_runtime_coords(&coord, &coords).unwrap();
+        let moved = home.join("original");
+        std::fs::rename(&coord, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &coord).unwrap();
+        assert!(gateway
+            .ask(&q, async |_, _| panic!("symlink"))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn chain_without_rights_stops_before_wallet_lookup() {
+        for methods in [
+            json!([]),
+            Value::Null,
+            json!({}),
+            json!([{"configured":false}]),
+        ] {
+            let mut p = pair();
+            p.chains[0]["rights_methods"] = methods;
+            assert_eq!(check(p, BOTH).await, Err(UnsupportedChain("base".into())));
+        }
+    }
+
+    #[tokio::test]
+    async fn ledger_case_preserves_the_grant() {
+        let mut p = pair();
+        p.answers = json!(["ledger_case"]);
+        assert_eq!(check(p, BOTH).await.map(|g| g.block), Ok(9001));
+    }
+
+    #[tokio::test]
     async fn only_one_configured_evm_chain() {
         let base = pair().chains[0].clone();
         let names = "BASE|Base|bases|baseCoin|base?|base#||.|..|::1";
@@ -352,7 +763,15 @@ mod tests {
             p.chains[0]["id"] = json!(name);
             assert_eq!(check(p, BOTH).await, Err(UnsupportedChain("base".into())));
         }
+        let changed = |field: &str, value: Value| {
+            let mut row = base.clone();
+            row[field] = value;
+            json!([row])
+        };
         for chains in [
+            changed("kind", json!("bitcoin_rest")),
+            changed("configured", json!(false)),
+            changed("chain_id", json!(0)),
             json!([]),
             json!([base, base]),
             json!([{"id":"base","kind":"bitcoin_rest","chain_id":8453,"configured":true}]),
@@ -365,10 +784,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wallet_needs_explicit_active_state_and_an_exact_address() {
+        let mut p = pair();
+        p.accounts[0].as_object_mut().unwrap().remove("revoked_at");
+        assert_eq!(check(p, BOTH).await, Err(NoVerifiedWallet));
+        for address in [
+            "",
+            ".",
+            "..",
+            "::1",
+            "walletAddresses",
+            "WALLETS",
+            "Wallet",
+            &format!("{ADDRESS}?"),
+            &format!("{ADDRESS}#"),
+            &format!(" {ADDRESS}"),
+        ] {
+            let mut p = pair();
+            p.accounts[0]["address"] = json!(address);
+            assert_eq!(check(p, BOTH).await, Err(NoVerifiedWallet));
+        }
+        let mut p = pair();
+        p.accounts[0].as_object_mut().unwrap().remove("address");
+        p.accounts[0][ADDRESS] = json!("address");
+        assert_eq!(check(p, BOTH).await, Err(NoVerifiedWallet));
+    }
+
+    #[tokio::test]
     async fn wallets_are_verified_active_and_scoped() {
         let mut p = pair();
         p.accounts[0]["chain_namespace"] = json!("eip155:1");
+        p.accounts[0]["metadata"] =
+            json!({"wallets":{"Wallet":{"label":"Ada: wallet 🪙","sha256":"ab".repeat(32)}}});
         assert!(check(p, BOTH).await.is_ok());
+        let mut contract = pair();
+        contract.accounts[0]["proof_type"] = json!("siwe_erc1271");
+        assert!(check(contract, BOTH).await.is_ok());
         for (proof, field, value) in [
             ("siwe", "principal_id", json!("other")),
             ("siwe", "revoked_at", json!(1)),
@@ -409,7 +860,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_unbound_chain_replies() {
         let fields = "schema request_id network chain_id ledger wallet token_id \
-            finalized_block_number observed_at has_access";
+            finalized_block_number observed_at has_access other_wallet other_ledger other_token";
         for field in fields.split_whitespace() {
             let mut p = pair();
             p.answers = json!([field]);
@@ -431,14 +882,44 @@ mod tests {
         }
     }
 
+    fn wallets(count: usize) -> Pair {
+        let mut p = pair();
+        p.accounts = Value::Array(
+            (0..count)
+                .map(|i| {
+                    let mut row = p.accounts[0].clone();
+                    row["address"] = json!(format!("0xab{i:038x}"));
+                    row
+                })
+                .collect(),
+        );
+        p
+    }
+
+    #[tokio::test]
+    async fn distinct_wallet_limit_ignores_cross_chain_duplicates() {
+        for count in [1, 9, 16] {
+            let mut p = wallets(count);
+            let mut duplicates = p.accounts.clone();
+            for row in duplicates.as_array_mut().unwrap() {
+                row["chain_namespace"] = json!("eip155:20");
+                row["address"] = json!(row["address"].as_str().unwrap().replace("ab", "Ab"));
+            }
+            p.accounts
+                .as_array_mut()
+                .unwrap()
+                .extend(duplicates.as_array().unwrap().iter().cloned());
+            p.answers = json!(vec![false; count]);
+            assert_eq!(check(p, BOTH).await, Err(OwnershipDenied));
+        }
+    }
+
     #[tokio::test]
     async fn wallet_limit_precedes_item_reads() {
-        let mut p = pair();
-        p.accounts = Value::Array(vec![p.accounts[0].clone(); 16]);
+        let mut p = wallets(16);
         p.answers = json!(vec![false; 16]);
         assert_eq!(check(p, BOTH).await, Err(OwnershipDenied));
-        let mut p = pair();
-        p.accounts = Value::Array(vec![p.accounts[0].clone(); 17]);
+        let p = wallets(17);
         let limit = Unavailable("over 16 eligible wallets".into());
         assert_eq!(check(p, BOTH).await, Err(limit));
     }

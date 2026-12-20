@@ -53,7 +53,8 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     let session_registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
     let browser_operators =
         super::gateway::register_browser_operator_sessions(data_dir, session_registry.clone());
-    let app = gateway_local_control_router(registry, session_registry, attach_secret.clone());
+    let app =
+        gateway_local_control_router(data_dir, registry, session_registry, attach_secret.clone());
     let (shutdown, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let connections = axum_server::Handle::new();
@@ -130,10 +131,15 @@ impl Drop for GatewayLocalControl {
 }
 
 fn gateway_local_control_router(
+    data_dir: &Path,
     registry: Arc<ProviderRegistry>,
     session_registry: Arc<SessionRegistry>,
     attach_secret: String,
 ) -> Router {
+    #[cfg(unix)]
+    let rights = crate::home_access_router(registry.clone(), data_dir.into(), &attach_secret);
+    #[cfg(not(unix))]
+    let _ = data_dir;
     let attach = Router::new()
         .route("/api/auth/attach", post(handlers::attach::attach))
         .with_state(handlers::attach::AttachState {
@@ -152,11 +158,24 @@ fn gateway_local_control_router(
             middleware::auth_middleware,
         ))
         .with_state(GatewayPeerControlState { registry });
-    Router::new()
+    let control = Router::new()
         .route("/api/health", get(routes::health))
         .merge(community_status)
         .merge(attach)
-        .merge(peer)
+        .merge(peer);
+    #[cfg(unix)]
+    let control = control.merge(rights);
+    control
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn test_gateway_router(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    secret: String,
+) -> Router {
+    let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+    gateway_local_control_router(data_dir, registry, sessions, secret)
 }
 
 async fn peer_get_ticket(
