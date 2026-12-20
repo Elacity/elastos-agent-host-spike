@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -117,13 +118,17 @@ impl ThrowawayHome {
         if !directories_only(&target, Path::new(env!("CARGO_MANIFEST_DIR"))) {
             return Err("lane target must be a directory without symlinks");
         }
-        fs::create_dir(root).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                "throwaway root is not fresh"
-            } else {
-                "could not create the throwaway root"
-            }
-        })?;
+        // The signed operator executable lives directly in this fresh root.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    "throwaway root is not fresh"
+                } else {
+                    "could not create the throwaway root"
+                }
+            })?;
         let identity =
             fs::symlink_metadata(root).map_err(|_| "could not inspect the fresh root")?;
         let mut owned = Self {

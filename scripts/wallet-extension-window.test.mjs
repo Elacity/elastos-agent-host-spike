@@ -577,6 +577,20 @@ for (const engine of ['chromium','webkit']) test(`${engine} MetaMask: typed data
       const f=await fixture(browser,'metamask',{saved:true,requests:'transaction'});
       try{
         await f.state('transaction-waiting');
+        if(mode==='approve'){
+          await f.top.evaluate(()=>testState.mode='unconfirmed');
+          await f.action('send-request').click();
+          await f.action('open-wallet').waitFor({timeout:3000});
+          assert.equal(await f.frame.locator('.connection-status').innerText(),'Review and confirm in Wallet first');
+          assert.deepEqual(await f.top.evaluate(()=>testState.calls),[]);
+          const select=()=>f.top.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({type:'home:wallet-connector-event',connectorId:'wallet-metamask',event:'select-request',value:'approval-1'},'*'));
+          await select(); await f.state('transaction-waiting');
+          const pending=await f.top.evaluate(()=>testState.requests.pop());
+          await f.frame.evaluate(()=>window.dispatchEvent(new Event('focus'))); await f.state('request-unavailable');
+          await f.top.evaluate(row=>testState.requests.push(row),pending);
+          await select();
+          await f.state('transaction-waiting');
+        }
         await f.top.evaluate(mode=>{testState.mode=mode==='approve'||mode==='stop'||mode==='timeout'?'pending':'decline';},mode);
         await f.action('send-request').click();
         if(mode==='decline'){

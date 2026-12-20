@@ -1,5 +1,6 @@
 //! Hash-bound support trees share the release journal and its recovery owner.
 use super::*;
+use crate::capsule_record::Admission;
 
 pub(super) const SCRATCH: &str = ".elastos.update-support";
 
@@ -220,7 +221,11 @@ fn remove(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare(tx: &InstallTransaction, paths: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+pub(super) fn prepare(
+    tx: &InstallTransaction,
+    paths: &[(PathBuf, PathBuf)],
+    _admission: Option<&Admission>,
+) -> anyhow::Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -237,6 +242,10 @@ pub(super) fn prepare(tx: &InstallTransaction, paths: &[(PathBuf, PathBuf)]) -> 
                 || source.is_dir(),
             "new support root must be a directory"
         );
+        #[cfg(unix)]
+        if relative == Path::new("capsules") {
+            stage_capsule_records(&tx.data_dir, source, _admission)?;
+        }
         journal.support.push(Entry {
             path: relative.clone(),
             original: state(&tx.data_dir.join(relative))?,
@@ -266,7 +275,6 @@ pub(super) fn prepare(tx: &InstallTransaction, paths: &[(PathBuf, PathBuf)]) -> 
             }
             if entry.original.is_some() {
                 copy_tree(&tx.data_dir.join(&entry.path), &scratch(tx, index, false))?;
-                copy_tree(&scratch(tx, index, false), &delivery(tx, index, false))?;
             }
             require_original(tx, &journal.support)?;
         }
@@ -281,22 +289,87 @@ pub(super) fn require_original(tx: &InstallTransaction, entries: &[Entry]) -> an
     require_installed(tx, entries, true)
 }
 
-/// Each support folder that is a component capsule keeps the Home's record of
-/// the walk CID of the bytes now at its path, so a start reads an accepted
-/// folder. A support path that is not a capsule folder keeps no record.
-pub(super) fn record_capsule_folders(tx: &InstallTransaction, entries: &[Entry]) {
+// A complete capsules root already contains its ledger and sidecars. Host
+// tools can also contain capsule.json, but their identity is the signed archive.
+pub(super) fn is_capsule_folder(relative: &Path, source: &Path) -> bool {
+    relative.starts_with("capsules")
+        && relative != Path::new("capsules")
+        && !source.as_os_str().is_empty()
+        && source.join("capsule.json").is_file()
+}
+
+fn record_capsule_folders(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Result<()> {
     for entry in entries {
         let dest = tx.data_dir.join(&entry.path);
-        if entry.path == Path::new("capsules") {
-            if let Ok(children) = fs::read_dir(dest) {
-                for child in children.flatten() {
-                    crate::setup::record_installed_capsule_folder(&tx.data_dir, &child.path());
-                }
-            }
-        } else {
-            crate::setup::record_installed_capsule_folder(&tx.data_dir, &dest);
+        if is_capsule_folder(&entry.path, &dest) {
+            crate::setup::write_install_cid(&tx.data_dir, &dest, &dest)?;
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn verify_archive(
+    dir: &Path,
+    admission: Option<&Admission>,
+    error: anyhow::Error,
+) -> anyhow::Result<()> {
+    use crate::bundle_admission::{archive_walk_limit, walk_refusal};
+    use elastos_bundle_identity::Refusal;
+    // Only the two size limits can defer to archive identity. Replay the signed
+    // release check, which compares streamed file digests without a folder CID.
+    let Some(pins) = admission.and_then(|a| a.pins.as_deref()) else {
+        return Err(error);
+    };
+    let refusal = error.downcast::<Refusal>()?;
+    if !archive_walk_limit(&walk_refusal(refusal.clone())) {
+        return Err(refusal.into());
+    }
+    let store = dir.ancestors().nth(2).context("missing capsule store")?;
+    let row = pins
+        .resolve_installed_path(store, dir)
+        .context("capsule outside signed destinations")?;
+    futures_lite::future::block_on(crate::setup::judge_installed_closure(store, &row, pins))
+}
+
+#[cfg(unix)]
+fn stage_capsule_records(
+    data_dir: &Path,
+    stage: &Path,
+    admission: Option<&Admission>,
+) -> anyhow::Result<()> {
+    let mut rows = BTreeMap::new();
+    let root = data_dir.join("capsules");
+    for child in fs::read_dir(stage)? {
+        let dir = child?.path();
+        if dir.join("capsule.json").is_file() {
+            match crate::setup::write_install_record(&dir, &dir) {
+                Ok(cid) => {
+                    let dest = root.join(dir.file_name().unwrap());
+                    rows.insert(dest.to_string_lossy().into_owned(), cid);
+                }
+                Err(error) => verify_archive(&dir, admission, error)?,
+            }
+        }
+    }
+    let ledger = stage.join(crate::setup::INSTALL_CID_LEDGER);
+    write_new(&ledger, &serde_json::to_vec_pretty(&rows)?, 0o600)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cli_stages_capsule_records_for_non_utf8_data_dir() -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let stage = tempfile::tempdir()?;
+    let dir = super::restart_tests::stage_test_capsule(stage.path(), "probe")?;
+    let data_dir = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff"));
+    stage_capsule_records(data_dir, stage.path(), None)?;
+    let rows: BTreeMap<String, String> = serde_json::from_slice(&fs::read(
+        stage.path().join(crate::setup::INSTALL_CID_LEDGER),
+    )?)?;
+    let cid = fs::read_to_string(crate::setup::install_cid_record(&dir)?)?;
+    assert_eq!(rows["/home/\u{fffd}/capsules/probe"], cid.trim());
+    Ok(())
 }
 
 pub(super) fn require_installed(
@@ -312,8 +385,9 @@ pub(super) fn require_installed(
                 } else {
                     entry.candidate.clone()
                 },
-            "installed release support changed at {}. Keep recovery files and run `elastos home --browser` to finish recovery.",
-            tx.data_dir.join(&entry.path).display()
+            "installed release support changed at {}. Keep recovery files and run `elastos {}` to finish recovery.",
+            tx.data_dir.join(&entry.path).display(),
+            if tx.restart_record_if_any()?.is_some() { "home --browser" } else { "update" }
         );
     }
     Ok(())
@@ -324,6 +398,8 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
     if !directory.exists() {
         if !journal.support.is_empty() && journal.phase != Phase::Staging {
             let previous = match journal.restart.as_ref().map(|restart| restart.phase) {
+                None if journal.phase == Phase::Committed => false,
+                None if journal.phase == Phase::Recovering => true,
                 Some(RestartPhase::CandidateReady) => false,
                 Some(RestartPhase::PreviousReady) => true,
                 _ => bail!("support scratch missing; retain recovery journal"),
@@ -343,13 +419,19 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
                 {
                     // An interrupted copy has no activation authority.
                     if journal.phase != Phase::Staging {
+                        // A late write to the parked original requires an intact snapshot.
+                        let parked = !candidate
+                            && entry.original.is_some()
+                            && journal.phase != Phase::Prepared
+                            && item.path() == delivery(tx, index, false);
                         anyhow::ensure!(
                             state(&item.path())?
                                 == if candidate {
                                     entry.candidate.clone()
                                 } else {
                                     entry.original.clone()
-                                },
+                                }
+                                || parked && state(&scratch(tx, index, false))? == entry.original,
                             "release support scratch changed at {}. Keep recovery files for operator repair.", item.path().display()
                         );
                     }
@@ -379,8 +461,15 @@ pub(super) fn activate(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Re
         }
         let destination = tx.data_dir.join(&entry.path);
         tx.check_parent(destination.parent().unwrap(), true)?;
-        remove(&destination)?;
-        sync_directory(destination.parent().unwrap())?;
+        if entry.original.is_some() {
+            // Park the whole tree atomically. The snapshot stays independent of live handles.
+            let previous = delivery(tx, index, false);
+            anyhow::ensure!(state(&previous)?.is_none(), "support restore path occupied");
+            fs::rename(&destination, &previous)?;
+            sync_directory(destination.parent().unwrap())?;
+            sync_directory(previous.parent().unwrap())?;
+            anyhow::ensure!(state(&previous)? == entry.original, "support changed");
+        }
         if entry.candidate.is_some() {
             let prepared = delivery(tx, index, true);
             // Journals from older controllers have only the stage copy.
@@ -524,18 +613,25 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
         {
             repair_cache_tree(&destination, &recorded)?;
         } else {
+            let parked = delivery(tx, index, false);
+            let refill = || -> anyhow::Result<()> {
+                remove(&parked)?;
+                copy_tree(&recorded, &parked)?;
+                anyhow::ensure!(state(&parked)? == entry.original, "rollback changed");
+                Ok(())
+            };
+            if entry.original.is_some() && state(&parked)? != entry.original {
+                refill()?;
+            }
             remove(&destination)?;
             if entry.original.is_some() {
-                let prepared = delivery(tx, index, false);
-                // Preserve compatibility with journals made before delivery copies.
-                fs::rename(
-                    if fs::symlink_metadata(&prepared).is_ok() {
-                        prepared
-                    } else {
-                        recorded
-                    },
-                    &destination,
-                )?;
+                fs::rename(&parked, &destination)?;
+                if state(&destination)? != entry.original {
+                    refill()?;
+                    remove(&destination)?;
+                    fs::rename(&parked, &destination)?;
+                }
+                sync_directory(recorded.parent().unwrap())?;
             }
         }
         sync_directory(destination.parent().unwrap())?;
@@ -606,6 +702,20 @@ pub(super) fn repair_installed(
 
 pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Result<()> {
     validate_scratch(tx, journal)?;
-    remove(&tx.data_dir.join(SCRATCH))?;
+    let scratch = tx.data_dir.join(SCRATCH);
+    if journal.phase == Phase::Committed || journal.restart.is_some() {
+        record_capsule_folders(tx, &journal.support)?;
+    }
+    if journal.support.is_empty() {
+        remove(&scratch)?;
+        return sync_directory(&tx.data_dir);
+    }
+    let retired = scratch.with_added_extension(&journal.transaction_id);
+    if scratch.exists() {
+        anyhow::ensure!(!retired.try_exists()?, "cleanup path occupied");
+        fs::rename(scratch, &retired)?;
+        sync_directory(&tx.data_dir)?;
+    }
+    remove(&retired)?;
     sync_directory(&tx.data_dir)
 }

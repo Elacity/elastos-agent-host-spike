@@ -14,7 +14,11 @@ lab/capsule-identity/recipes/** -text
 # Manifest ABI hashes include these WIT files as raw bytes.
 elastos/wit/elastos-bus-v1.wit -text
 elastos/wit-bus-v2/elastos-bus-v2.wit -text
+elastos/wit-bus-v2/deps/**/*.wit -text
 examples/bus2-proof/wit/bus2.wit -text
+examples/bus2-proof/wit/deps/**/*.wit -text
+# Modular pin digests hash these package files as raw bytes.
+elastos/wit/packages/**/*.wit -text
 # Minified upstream template literals retain meaningful whitespace in the bundle.
 capsules/wallet-walletconnect/vendor/reown-appkit.js -whitespace linguist-generated=true
 # This file keeps upstream licence bytes verbatim.

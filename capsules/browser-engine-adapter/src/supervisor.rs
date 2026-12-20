@@ -93,7 +93,7 @@ pub(super) fn run_supervisor_launch(
 ) -> Result<SupervisorLaunchResult, SupervisorLaunchError> {
     let mut request = json!({
         "schema": "elastos.browser.engine.launch-request/v1",
-        "verified_rootfs": context.verified_rootfs,
+        "verified_rootfs": context.verified_rootfs.as_ref().map(|(seed, _)| seed),
         "adapter": &adapter.id,
         "engine": adapter.kind,
         "url": context.url,
@@ -111,6 +111,10 @@ pub(super) fn run_supervisor_launch(
         "display_mode": context.display_mode,
         "guarantee_level": context.guarantee_level,
     });
+    if let Some((_, [kernel, initrd])) = &context.verified_rootfs {
+        request["kernel_sha256"] = json!(kernel);
+        request["initrd_sha256"] = json!(initrd);
+    }
     if let Some(viewport) = context.viewport {
         request["viewport"] = json!(viewport);
     }

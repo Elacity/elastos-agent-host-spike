@@ -66,9 +66,9 @@ narrow checks. `just verify` adds the source, lint and contract gates; a plain
 
 The trusted core is `crates/elastos-runtime`. The goal is about 10,000 lines of
 code: small enough to review in full and to put on a chip, with everything
-else in capsules. [`CORE-BUDGET`](CORE-BUDGET) holds the most code lines the
-core may have, and the `core-size` CI job fails above it, or more than 50
-lines below it. From the repository root:
+else in capsules. [`CORE-BUDGET`](CORE-BUDGET) is the base. Each file
+`core-budget.d/<slug>.toml` adds a delta and a reason. The job fails above
+that sum, or more than 50 lines below it. From the repository root:
 
 ```bash
 python3 scripts/core-size.py           # the table
@@ -88,10 +88,10 @@ are counted), a file the module tree does not reach, a module declared in a
 function body or macro, an `include!` of a computed path, an `include!` or
 `#[path]` that is not a plain relative ASCII path (no escapes, no `..`), a raw
 identifier such as `r#include`, a Cargo.toml target not written as a plain
-`[lib]` or `[[bin]]` table, or a cfg_attr that sets cfg or path. To grow the core, raise `CORE-BUDGET` in the same
-pull request, so reviewers see the growth. The budget ratchets down: when the
-core falls more than 50 lines below it, the check fails until the same pull
-request lowers the budget to the new count, so freed room cannot be spent
+`[lib]` or `[[bin]]` table, or a cfg_attr that sets cfg or path. To grow the core, add `core-budget.d/<slug>.toml`
+with a delta and a reason in the same pull request. When the core falls more than 50
+lines below the sum, the check fails until that pull request records a negative delta
+or lowers the base, so freed room cannot be spent
 again. Until the M1 hardening pass the CI job runs with
 `CORE_BUDGET_MODE=advisory`, which turns a failed verdict into a warning; it
 then flips to `enforce`, which fails the job (refusals fail it in both modes).

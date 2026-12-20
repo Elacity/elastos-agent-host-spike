@@ -90,6 +90,9 @@ struct PathAttr {
 
 pub(super) struct Prepared {
     pub(super) worker: bool,
+    /// Engine, model-provider, and worker: chdir("/") and RLIMIT_CORE = 0
+    /// before the filter installs. Other helpers keep the inherited cwd.
+    pub(super) harden_process: bool,
     plan: landlock_plan::Plan,
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
@@ -195,6 +198,10 @@ fn assemble(
         plan,
         seccomp_program::program(provider, admitted, host_audit_arch()),
         matches!(provider, RuntimeProviderId::Worker),
+        matches!(
+            provider,
+            RuntimeProviderId::Worker | RuntimeProviderId::Model
+        ),
     )
 }
 
@@ -202,6 +209,7 @@ fn assemble_filter(
     plan: landlock_plan::Plan,
     filter: Vec<[u32; 4]>,
     worker: bool,
+    harden_process: bool,
 ) -> Result<Prepared, String> {
     // Refuse a NUL path before fork. The child never reads these strings.
     let _paths = plan
@@ -221,6 +229,7 @@ fn assemble_filter(
         filters,
         fds,
         worker,
+        harden_process,
         isolate_netns: None,
     })
 }
@@ -248,6 +257,7 @@ pub(super) fn prepare_engine(
         plan,
         seccomp_program::engine_program(&admitted, host_audit_arch()),
         false,
+        true,
     )?;
     // Abstract Unix sockets belong to a network namespace, and neither Landlock
     // nor the bind rule reaches them. Only the engine may bind and listen.
@@ -398,7 +408,7 @@ pub(super) fn prepare_path_allow(
 mod tests {
     use super::super::super::{path_allow, root_pin};
     use super::*;
-    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -438,16 +448,44 @@ mod tests {
 
     #[test]
     fn installed_child_closes_fds_and_denies_outside_file_and_socket() {
+        // The inherited marker is the first duplicate at or above 3, so it
+        // sits in [3, report). close_except has to start at 3 to close it.
+        // The upper marker sits above the kept report. Each duplicate keeps
+        // FD_CLOEXEC, which install requires of the report.
+        fn duplicate_at_least(source: i32, floor: i32) -> OwnedFd {
+            let duplicated = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, floor) };
+            assert!(
+                duplicated >= floor,
+                "fcntl F_DUPFD_CLOEXEC floor {floor} returned {duplicated}, errno {}",
+                unsafe { *libc::__errno_location() }
+            );
+            unsafe { OwnedFd::from_raw_fd(duplicated) }
+        }
+
         landlock_plan::kernel_abi().expect("this kernel has no Landlock");
         let root = tempfile::tempdir().unwrap();
         let allowed_path = root.path().join("allowed");
         std::fs::write(&allowed_path, b"ok").unwrap();
         let allowed_path = CString::new(allowed_path.as_os_str().as_bytes()).unwrap();
-        let marker = std::fs::File::open("/dev/null").unwrap();
-        let report = std::fs::File::open("/dev/null").unwrap();
-        let upper_marker = std::fs::File::open("/dev/null").unwrap();
-        assert!(report.as_raw_fd() > 3);
+        let source = std::fs::File::open("/dev/null").unwrap();
+        let marker = duplicate_at_least(source.as_raw_fd(), 3);
+        let report = duplicate_at_least(source.as_raw_fd(), marker.as_raw_fd() + 1);
+        let upper_marker = duplicate_at_least(source.as_raw_fd(), report.as_raw_fd() + 1);
+        drop(source);
+        assert!(marker.as_raw_fd() >= 3);
+        assert!(report.as_raw_fd() > marker.as_raw_fd());
         assert!(upper_marker.as_raw_fd() > report.as_raw_fd());
+        for copied in [
+            marker.as_raw_fd(),
+            report.as_raw_fd(),
+            upper_marker.as_raw_fd(),
+        ] {
+            let flags = unsafe { libc::fcntl(copied, libc::F_GETFD) };
+            assert!(
+                flags >= 0 && (flags & libc::FD_CLOEXEC) != 0,
+                "descriptor {copied} is missing FD_CLOEXEC, flags {flags}"
+            );
+        }
         let admitted = super::super::super::rights::admit_runtime_grant(RuntimeProviderId::Did);
         let prepared = prepare(
             RuntimeProviderId::Did,

@@ -733,36 +733,29 @@ mod tests {
             session: "launch-session-interop".to_string(),
             expires_at: 1_800_000_600,
             signer_did: signer_did.clone(),
+            nonce: vec![0x7Eu8; 32],
         };
         let message = proof.canonical_bytes().unwrap();
         let signature = signing_key.sign(&message).to_bytes();
 
         let trusted = [signer_did.as_str()];
+        let challenge = elastos_common::AccessProofChallenge {
+            trusted_signer_dids: &trusted,
+            expected_item_id: &proof.item_id,
+            expected_holder_did: &proof.holder_did,
+            expected_session: &proof.session,
+            expected_nonce: &proof.nonce,
+            now_unix_secs: 1_800_000_000,
+        };
         assert_eq!(
-            elastos_common::access_proof::verify(
-                &proof,
-                &signature,
-                &trusted,
-                &proof.item_id,
-                &proof.holder_did,
-                &proof.session,
-                1_800_000_000,
-            ),
+            elastos_common::access_proof::verify(&proof, &signature, &challenge),
             Ok(())
         );
 
         let mut mutated = proof.clone();
         mutated.block += 1;
         assert_eq!(
-            elastos_common::access_proof::verify(
-                &mutated,
-                &signature,
-                &trusted,
-                &proof.item_id,
-                &proof.holder_did,
-                &proof.session,
-                1_800_000_000,
-            ),
+            elastos_common::access_proof::verify(&mutated, &signature, &challenge),
             Err(elastos_common::AccessProofError::InvalidSignature)
         );
     }

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Decide whether a pull request must run the installed-app CI jobs.
 
-source-home-linux, source-home-linux-arm64 and update-hop-linux build the whole
-installed app and drive it. A pull request skips them only when every path it
-changes is a notes or lab path that those jobs never read. An empty change
-list, one path outside the list or a failed `git diff` runs them.
+source-home-linux, source-home-linux-arm64, update-hop-linux and
+update-hop-linux-arm64 build and drive the installed app. The path filter
+skips these jobs only for pull requests that change notes or lab files
+outside the build inputs. An empty change list, one path outside the list
+or a failed `git diff` runs them.
 
 The installed-app-paths job in .github/workflows/ci.yml runs this on a pull
 request, with BASE_REF and HEAD_SHA set and the full history checked out.
