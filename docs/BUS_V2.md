@@ -55,6 +55,13 @@ scheme and required capability action; they include operations that are mapped
 but not dispatchable, which the resource builder currently refuses. `wit` rows
 name each imported interface and function; `types` supplies data types only,
 and lifecycle is a guest export.
+
+The table uses the full interface ID for the separate `elastos:messaging@0.1.0`
+package. Its `types` interface supplies data only. The contract lets apps send
+WebSpace references to a person and await inbox events. The `received` event
+contains the message ID, sender, body and list of WebSpace references, in that
+order. Runtime owns device selection. Host dispatch is pending.
+
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch
 or installed behavior. Existing count and dispatch-gap checks remain useful limits.
@@ -87,6 +94,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
+| wit | carrier | Messaging service for a person | elastos:messaging/inbox@0.1.0 | - | send next-event |
 | mapped | internal | Local Assistant bridge reads the caller's workspace. The generic provider builder refuses this operation. | assistant | Read | get |
 | mapped | internal | Local Assistant bridge saves the caller's workspace. The generic provider builder refuses this operation. | assistant | Write | put |
 | mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |
@@ -121,8 +129,8 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider | ipfs | Delete | unpin |
 | mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Read | offers_list runs_get runs_events |
 | mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Execute | runs_create runs_cancel |
-| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Read | roots list stat read download status events list_runtime_custody open_viewer read_viewer close_viewer |
-| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy download_owned_copy |
+| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Read | roots list stat read download status events list_runtime_custody open_viewer read_viewer close_viewer archive_entries archive_preview_entry |
+| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy download_owned_copy archive_extract_entries |
 | mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Delete | delete_permanently empty_trash |
 | mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Read | status metadata_index read_bytes |
 | mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Write | write_bytes |

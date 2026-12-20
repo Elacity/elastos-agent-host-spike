@@ -99,7 +99,8 @@ struct RunningCapsule {
 
 struct RunningGateway {
     addr: String,
-    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<()>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,9 +125,8 @@ pub struct Supervisor {
     next_cid: Arc<RwLock<u32>>,
     /// crosvm configuration (paths to binary, kernel, etc.)
     crosvm_config: CrosvmConfig,
-    /// Shell session token — only injected into the shell capsule VM
+    /// Runtime session for the host side of the resource bridge.
     shell_token: Option<String>,
-    /// API address injected into VM boot args (set by forward_to_shell)
     api_addr: Option<String>,
     /// Session registry for minting per-capsule tokens
     session_registry: Option<Arc<SessionRegistry>>,
@@ -144,7 +144,7 @@ pub struct Supervisor {
         Option<crate::collaboration_discovery_runtime::CollaborationDiscoveryService>,
     /// Capability manager for minting real tokens in the microVM resource bridge.
     capability_manager: Option<Arc<elastos_runtime::capability::CapabilityManager>>,
-    /// Pending capability request store for shell-mediated approval.
+    /// Pending capability request store for Inbox approval.
     pending_store: Option<Arc<elastos_runtime::capability::pending::PendingRequestStore>>,
     /// Home's grant projection, shared with Runtime and capability handlers.
     host_state: Option<Arc<elastos_compute::providers::HostState>>,
@@ -302,9 +302,7 @@ impl Supervisor {
         }
     }
 
-    /// Set shell session credentials and session registry for minting capsule tokens.
-    /// The shell token is only used for the shell VM itself. Other capsules get
-    /// fresh Capsule-type tokens via the session registry.
+    /// Keep the host token on the bridge. Each guest gets a fresh Capsule session.
     pub fn set_session(
         &mut self,
         shell_token: String,
@@ -368,7 +366,7 @@ impl Supervisor {
         self.capability_manager = Some(capability_manager);
     }
 
-    /// Attach pending request store for shell-mediated capability approval.
+    /// Attach pending request store for Inbox capability approval.
     pub fn set_pending_store(
         &mut self,
         pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
@@ -650,6 +648,10 @@ impl Supervisor {
             "launch_name_not_walked: requested '{name}', walked '{}'",
             manifest.name
         );
+        anyhow::ensure!(
+            !manifest.has_pinned_requirements(),
+            "pinned requirements need signed bundle admission"
+        );
         Ok(manifest)
     }
 
@@ -878,8 +880,7 @@ impl Supervisor {
 
     /// Launch a capsule in a crosvm VM. Returns (handle, vsock_cid).
     ///
-    /// `config` is an opaque JSON payload from the CLI command. For the shell
-    /// capsule, this contains the forwarded command (e.g. `{"command":"chat",...}`).
+    /// `config` is an opaque JSON payload from the CLI command.
     /// It is base64-encoded and passed via the `elastos.command` kernel boot arg.
     async fn launch_capsule(
         &self,
@@ -1030,28 +1031,10 @@ impl Supervisor {
             }
         }
 
-        // Inject session credentials — shell gets its privileged token,
-        // all other capsules get a fresh Capsule-type token.
         if let Some(api_addr) = &self.api_addr {
-            let token = if name == "shell" {
-                self.shell_token.clone()
-            } else {
-                // Mint a fresh Capsule token via the session registry
-                match &self.session_registry {
-                    Some(reg) => {
-                        let session = reg.create_session(SessionType::Capsule, None).await;
-                        Some(session.token)
-                    }
-                    None => {
-                        eprintln!(
-                            "[supervisor] Warning: no session registry, capsule '{}' gets no token",
-                            name
-                        );
-                        None
-                    }
-                }
-            };
-            if let Some(t) = &token {
+            if let Some(registry) = &self.session_registry {
+                let session = registry.create_session(SessionType::Capsule, None).await;
+                let t = &session.token;
                 if let Some(ref net) = vm_config.network {
                     // TAP path: inject HTTP API address via guest IP
                     let api_port = api_addr
@@ -1122,7 +1105,6 @@ impl Supervisor {
         // The bridge listens on the Unix socket; crosvm connects to it on launch.
         if let Some(ref registry) = self.provider_registry {
             let session_token = self.shell_token.clone().unwrap_or_default();
-            // Build BridgeContext for shell-mediated capability approval.
             // When None (gateway/infrastructure path), the bridge denies capability
             // requests — infrastructure capsules run under service authority.
             let bridge_ctx =
@@ -1481,6 +1463,17 @@ impl Supervisor {
         Ok(dest)
     }
 
+    pub(crate) async fn shutdown_gateway(&self) -> Result<()> {
+        let running = self.gateway.write().await.take();
+        if let Some(running) = running {
+            // A process signal may already have started the drain. Either way
+            // the gateway owns the vault lock and its signed audit record.
+            let _ = running.stop.send(());
+            running.task.await.context("join gateway shutdown")??;
+        }
+        Ok(())
+    }
+
     /// Start the runtime content gateway once and reuse it across commands.
     async fn start_gateway(&self, addr: &str, cache_dir: Option<String>) -> Result<String> {
         {
@@ -1509,29 +1502,35 @@ impl Supervisor {
         let carrier_endpoint = self.carrier_endpoint.clone();
         let capability_manager = self.capability_manager.clone();
 
+        let shutdown = crate::api::gateway::shutdown_signal()?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn({
             let listen_addr = listen_addr.clone();
             let cache_path = cache_path.clone();
             let data_dir = self.data_dir.clone();
             async move {
-                if let Err(e) =
-                    crate::api::gateway::start_gateway_server_with_collaboration_context(
-                        &listen_addr,
-                        Some(registry),
-                        crate::api::gateway::GatewayCollaborationContext {
-                            capability_manager,
-                            chat_product_port: collaboration_chat_product_port,
-                            presence_product_port: collaboration_presence_product_port,
-                            discovery_service: collaboration_discovery_service,
-                            carrier_endpoint,
-                        },
-                        cache_path,
-                        data_dir,
-                    )
-                    .await
-                {
-                    tracing::error!("Gateway server exited with error: {}", e);
-                }
+                crate::api::gateway::start_gateway_server_with_shutdown(
+                    &listen_addr,
+                    Some(registry),
+                    crate::api::gateway::GatewayCollaborationContext {
+                        capability_manager,
+                        chat_product_port: collaboration_chat_product_port,
+                        presence_product_port: collaboration_presence_product_port,
+                        discovery_service: collaboration_discovery_service,
+                        carrier_endpoint,
+                    },
+                    cache_path,
+                    data_dir,
+                    None,
+                    async move {
+                        tokio::select! {
+                            () = shutdown => {},
+                            Ok(()) = stopped => {},
+                        }
+                    },
+                )
+                .await
+                .inspect_err(|e| tracing::error!("Gateway server exited with error: {}", e))
             }
         });
 
@@ -1539,6 +1538,7 @@ impl Supervisor {
             let mut gateway = self.gateway.write().await;
             *gateway = Some(RunningGateway {
                 addr: listen_addr.clone(),
+                stop,
                 task,
             });
         }
@@ -1599,8 +1599,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let manifest: elastos_common::CapsuleManifest =
-            serde_json::from_str(include_str!("../../../capsules/shell/capsule.json")).unwrap();
+        let manifest = test_capsule_manifest("pipe-test");
 
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -2234,6 +2233,40 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[cfg(feature = "passphrase-unlock")]
+    #[tokio::test]
+    async fn public_gateway_stop_waits_for_vault_lock_and_audit() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        let manifest = serde_json::from_str(r#"{"external":{},"profiles":{}}"#).unwrap();
+        let sup = Supervisor::new(dir.to_owned(), manifest);
+        let data = dir.to_owned();
+        // Model the gateway still draining a connection when the command stops.
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            stopped.await?;
+            tokio::task::yield_now().await;
+            crate::home_key_custody::lock_and_record(&data, None, "gateway shutdown")
+        });
+        *sup.gateway.write().await = Some(RunningGateway {
+            addr: "127.0.0.1:0".into(),
+            stop,
+            task,
+        });
+        assert!(crate::HomeKeyVault::is_unlocked(dir));
+        crate::gateway_cmd::stop_public_gateway(&sup, &[])
+            .await
+            .unwrap();
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        let state = crate::auth::load_auth_state(dir).unwrap();
+        assert_eq!(state.audit.last().unwrap().event_type, "auth.home.locked");
+        crate::auth::verify_auth_audit_chain_ready(dir).unwrap();
     }
 
     #[test]
@@ -2915,9 +2948,7 @@ mod tests {
         );
     }
 
-    /// The supervisor's ordinary manifest loader rejects a CID-pinned requirement.
-    /// The serde text is
-    /// under the context line, so the whole chain is read (`{:#}`).
+    /// A name-only supervisor launch cannot verify a pinned dependency.
     #[tokio::test]
     async fn the_supervisor_manifest_loader_rejects_a_pinned_requirement() {
         use crate::runtime::tests::{write_fixture_capsule, PINNED_MANIFEST};
@@ -2952,7 +2983,7 @@ mod tests {
             .await
             .unwrap_err();
         let chain = format!("{error:#}");
-        let expected = "parsing capsule.json for 'pinned-fixture': unknown field `cid`";
+        let expected = "pinned requirements need signed bundle admission";
         assert!(chain.starts_with(expected), "{chain}");
         assert!(supervisor.running.read().await.is_empty());
     }

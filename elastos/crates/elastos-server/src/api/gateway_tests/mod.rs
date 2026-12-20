@@ -1624,6 +1624,8 @@ mod gba;
 mod home_agent;
 mod home_authority_inventory;
 mod home_held_authority;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+mod home_lock;
 pub(in crate::api) mod home_system;
 mod inbox_audit_rows;
 mod inspect;
@@ -1638,6 +1640,8 @@ mod model;
 mod model_installed_fixture;
 #[cfg(unix)]
 pub(crate) mod provider_install;
+#[cfg(unix)]
+mod provider_route;
 #[cfg(unix)]
 mod public_ipfs;
 mod r3_stored_roots;
@@ -1723,3 +1727,34 @@ fn a_new_home_has_minted_no_agent_launch_grant() {
 }
 
 mod publisher_trust;
+
+#[cfg(all(unix, not(feature = "passphrase-unlock")))]
+#[tokio::test]
+async fn disabled_home_unlock_reports_the_missing_feature() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let owner = passkey_authority(dir);
+    let enc = crate::auth::auth_state_path(dir)
+        .unwrap()
+        .with_file_name("recovery-archive.key.enc");
+    crate::auth_state_files::write_secret_bytes_atomic(&enc, b"{}").unwrap();
+    let response = gateway_router(test_state(dir))
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/auth/home/unlock")
+                .header("x-elastos-home-token", owner.home_token)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"passphrase":"test Home passphrase"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+        crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED
+    );
+}
