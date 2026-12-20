@@ -143,9 +143,14 @@ pub(crate) struct ResidentFrameQuery {
 /// One stored frame. The shell token returns the frame for the principal
 /// stored when it was minted. The query principal is ignored.
 ///
-/// Runtime verifies the Home launch token before binding a signed-in
-/// person to a frame shell. The shell keeps that principal for each read
-/// and press. An ordinary device shell has no frame principal.
+/// Attach refuses a posted principal. The gateway mint posts only the attach
+/// secret, shell scope, and verified Home launch token. Runtime verifies
+/// that token before binding a signed-in person to a frame shell. Attach
+/// reads the principal from that token and binds the shell to it. The shell
+/// keeps that principal for each read and press. A presenter of the
+/// resulting shell token reads that stored principal's frame. An ordinary
+/// device shell has no frame principal. A guest session, a Home app
+/// session, and no session are refused by name.
 pub(crate) async fn resident_frame(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
