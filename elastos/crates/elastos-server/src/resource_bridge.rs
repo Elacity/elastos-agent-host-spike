@@ -6804,12 +6804,13 @@ pub(crate) mod tests {
             "invalid_resource_invoke"
         );
         assert_eq!(hashes(&one), 0);
-        let branch = launch_response(
-            one.launch.as_deref(),
-            playlist,
-            "digest",
-            &serde_json::json!({"path": playlist}),
+        let request = serde_json::json!({"path": format!("{LAUNCH_OUTPUT}playlist.json")});
+        let direct = |op| launch_response(one.launch.as_deref(), playlist, op, &request);
+        assert_eq!(
+            direct("read")["result"]["data"]["content"],
+            serde_json::json!(b"abc")
         );
+        let branch = direct("digest");
         assert_eq!(branch["code"], "not_found", "{branch}");
         assert_eq!(hashes(&one), 0);
     }

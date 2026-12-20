@@ -563,13 +563,14 @@ fn launch_resource(op: &str, request: &Value) -> Result<String, String> {
         .get("path")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
+    let name = canonicalize_resource_uri(name);
     if let Some(path) = name.strip_prefix(LAUNCH_OUTPUT) {
         return match path {
             "" => Err(format!(
                 "a launch's output is named by a name under {LAUNCH_OUTPUT}"
             )),
             _ if op == "digest" => Err("a digest names content, not the output".to_string()),
-            _ => Ok(name.to_string()),
+            _ => Ok(name.into_owned()),
         };
     }
     match name.strip_prefix(LAUNCH_CONTENT) {
@@ -583,7 +584,7 @@ fn launch_resource(op: &str, request: &Value) -> Result<String, String> {
             "a digest names one file of a launch's content, under {LAUNCH_CONTENT}, not its listing"
         )),
         Some("") => Ok(LAUNCH_CONTENT_PATTERN.to_string()),
-        Some(_) => Ok(name.to_string()),
+        Some(_) => Ok(name.into_owned()),
     }
 }
 
@@ -975,6 +976,85 @@ mod tests {
         ] {
             assert!(build_capability_resource("ipfs", op, &serde_json::json!({})).is_err());
             assert!(provider_operation_action("ipfs", op).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_inspect_previews_both_launch_spellings() {
+        use crate::inspect_provider::{AggregateInspectSource, InspectProvider};
+        use elastos_runtime::provider::Provider;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let inspector = InspectProvider::new(Arc::new(AggregateInspectSource::new(vec![])));
+        for scheme in ["elastos", "localhost"] {
+            for (op, path, scope, action) in [
+                (
+                    "read",
+                    "content/images/01.png",
+                    "content/images/01.png",
+                    "read",
+                ),
+                ("read", "content/", "content/*", "read"),
+                ("digest", "content/A: 🌍", "content/A: 🌍", "read"),
+                ("read", "output/list.json", "output/list.json", "read"),
+                ("write", "output/list.json", "output/list.json", "write"),
+            ] {
+                let preview = inspector
+                    .send_raw(&json!({
+                        "op": "plan", "scheme": "launch", "operation": op,
+                        "request": {"path": format!("{scheme}://launch/{path}")}
+                    }))
+                    .await
+                    .unwrap();
+                assert_eq!(preview["status"], "ok", "{preview}");
+                let data = &preview["data"];
+                assert_eq!(data["dispatch"], false);
+                assert_eq!(data["operation"], op);
+                assert_eq!(
+                    data["capabilities"],
+                    json!([{
+                        "resource": format!("localhost://launch/{scope}"), "actions": [action]
+                    }])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ns1_launch_aliases_keep_content_read_only_and_output_digest_free() {
+        for scheme in ["elastos", "localhost"] {
+            for authority in [
+                "LAUNCH",
+                "LaUnCh",
+                "launches",
+                "launchNow",
+                "launch?",
+                "launch#",
+                "",
+                ".",
+                "..",
+                "[::1]",
+                "chain",
+                "Users",
+            ] {
+                let path = format!("{scheme}://{authority}/content/images/01.png");
+                let body = serde_json::json!({"path": path, "elastos://launch/content/x": {}});
+                let preview = crate::inspect_provider::plan_scheme("read", "launch", &body);
+                assert_eq!(preview["code"], "invalid_request", "{body}");
+            }
+            let build = |op, path: &str| {
+                let body = serde_json::json!({"path": format!("{scheme}://launch/{path}")});
+                build_capability_resource("launch", op, &body)
+            };
+            assert_eq!(
+                build("write", "content/images/01.png").unwrap_err(),
+                "a launch's content is read only"
+            );
+            assert_eq!(
+                build("digest", "output/playlist.json").unwrap_err(),
+                "a digest names content, not the output"
+            );
         }
     }
 
