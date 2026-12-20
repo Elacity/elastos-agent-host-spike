@@ -294,6 +294,7 @@ pub(crate) mod managed {
         Some([nonce.as_slice(), &ciphertext].concat())
     }
 
+    #[cfg(test)]
     #[test]
     fn bounded_authenticated_packet() {
         let secret = hex::encode(rand::random::<[u8; 32]>());
@@ -555,12 +556,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn managed_home_uses_parent_profile() {
-        let parent = tempfile::tempdir().unwrap();
+    fn home_with_profile() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         write_test_profile(parent.path(), PERSON, "Ada");
+        parent
+    }
+
+    #[tokio::test]
+    async fn managed_home_uses_parent_profile() {
+        let parent = home_with_profile();
         let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
         let mut p = pair();
         p.accounts = json!([]);
@@ -575,18 +581,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn managed_home_does_not_use_a_child_wallet() {
-        let parent = tempfile::tempdir().unwrap();
-        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
-        let child = crate::runtime_control::managed_home_child_data_dir(parent.path());
-        let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register_sub_provider("chain", Arc::new(pair()))
-            .await
-            .unwrap();
-        let gate = provider_access_gate(registry, child).await;
-        let query = AccessQuery {
+    fn paid_query() -> AccessQuery {
+        AccessQuery {
             principal_id: PERSON.into(),
             session: None,
             policy: AccessPolicy {
@@ -594,11 +590,79 @@ mod tests {
                 contract: LEDGER.into(),
                 item_id: "42".into(),
             },
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_home_does_not_use_a_child_wallet() {
+        let parent = home_with_profile();
+        let home = parent.path();
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(home);
+        let child = crate::runtime_control::managed_home_child_data_dir(home);
+        let providers = Arc::new(pair());
+        let registry = registered_pair(&providers).await;
+        let gate = provider_access_gate(registry.clone(), child).await;
+        let query = paid_query();
         assert_eq!(
             gate.check_access(&query).await,
             Err(Unavailable("Home could not answer the rights check".into()))
         );
+        assert_eq!(providers.lists.load(Ordering::SeqCst), 0);
+        assert_eq!(providers.calls.load(Ordering::SeqCst), 0);
+
+        // The same providers would grant access if the child fell back to a local check.
+        let local = local_gate(registry, home.into()).await;
+        assert_eq!(local.check_access(&query).await.map(|g| g.block), Ok(9001));
+    }
+
+    async fn registered_pair(providers: &Arc<Pair>) -> Arc<ProviderRegistry> {
+        let registry = Arc::new(ProviderRegistry::new());
+        for name in BOTH {
+            registry
+                .register_sub_provider(name, providers.clone())
+                .await
+                .unwrap();
+        }
+        registry
+    }
+
+    #[tokio::test]
+    async fn managed_home_checks_access_over_loopback_http() {
+        use crate::api::gateway_local_control::start_gateway_local_control;
+
+        let parent = home_with_profile();
+        let home = parent.path();
+        let holder_did = load_runtime_custody_profile_did(home, PERSON).unwrap();
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(home);
+        let child = crate::runtime_control::managed_home_child_data_dir(home);
+        let child_pair = Arc::new(pair());
+        let child_registry = registered_pair(&child_pair).await;
+        let gateway_pair = Arc::new(pair());
+        let registry = registered_pair(&gateway_pair).await;
+        let control = start_gateway_local_control(home, registry.clone())
+            .await
+            .unwrap();
+        let gate = provider_access_gate(child_registry, child).await;
+        let query = paid_query();
+        let grant = gate.check_access(&query).await;
+        registry.unregister_sub_provider("wallet").await.unwrap();
+        let refusal = gate.check_access(&query).await;
+        control.shutdown().await.unwrap();
+
+        assert_eq!(
+            grant,
+            Ok(AccessGrant {
+                holder_did,
+                block: 9001,
+                checked_at: 1800000000
+            })
+        );
+        assert_eq!(refusal, Err(NotConfigured));
+        assert_eq!(gateway_pair.lists.load(Ordering::SeqCst), 1);
+        assert_eq!(gateway_pair.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(child_pair.lists.load(Ordering::SeqCst), 0);
+        assert_eq!(child_pair.calls.load(Ordering::SeqCst), 0);
+        assert!(!crate::runtime_control::gateway_runtime_coord_path(home).exists());
     }
 
     #[tokio::test]
@@ -608,13 +672,10 @@ mod tests {
             body::{to_bytes, Body},
             http::{Request, Response, StatusCode},
         };
-        use std::os::unix::fs::PermissionsExt;
         use tower::ServiceExt;
 
-        let parent = tempfile::tempdir().unwrap();
+        let parent = home_with_profile();
         let home = parent.path();
-        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        write_test_profile(home, PERSON, "Ada");
         let did = load_runtime_custody_profile_did(home, PERSON).unwrap();
         let secret = hex::encode(rand::random::<[u8; 32]>());
         let coord = control::gateway_runtime_coord_path(home);
@@ -624,14 +685,8 @@ mod tests {
         }))
         .unwrap();
         control::write_runtime_coords(&coord, &coords).unwrap();
-        let registry = Arc::new(ProviderRegistry::new());
         let pair = Arc::new(pair());
-        for name in BOTH {
-            registry
-                .register_sub_provider(name, pair.clone())
-                .await
-                .unwrap();
-        }
+        let registry = registered_pair(&pair).await;
         let app =
             crate::api::gateway_local_control::test_gateway_router(home, registry.clone(), secret);
         let post = async |url: url::Url, body: Vec<u8>| {
@@ -644,13 +699,8 @@ mod tests {
         };
         let gateway = managed::Gateway(home.into());
         let q = AccessQuery {
-            principal_id: PERSON.into(),
             session: Some("test-session".into()),
-            policy: AccessPolicy {
-                chain: "base".into(),
-                contract: LEDGER.into(),
-                item_id: "42".into(),
-            },
+            ..paid_query()
         };
         let mut reply = None;
         let oversized = AccessQuery {
@@ -688,12 +738,12 @@ mod tests {
                 checked_at: 1800000000
             }))
         );
-        assert!(gateway
-            .ask(&q, async |_, _| Some(reqwest::Response::from(
-                Response::new(reply.unwrap())
-            )))
-            .await
-            .is_none());
+        let replay = reply.unwrap();
+        let len = replay.len() as u64;
+        let response = reqwest::Response::from(Response::new(replay));
+        // The replay must reach authentication, past the response length check.
+        assert_eq!(response.content_length(), Some(len));
+        assert!(gateway.ask(&q, async |_, _| Some(response)).await.is_none());
         registry.unregister_sub_provider("wallet").await.unwrap();
         assert!(matches!(
             gateway.ask(&q, post).await,
