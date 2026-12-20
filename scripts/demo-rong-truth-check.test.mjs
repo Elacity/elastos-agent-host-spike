@@ -1,281 +1,195 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-
-const repo = fileURLToPath(new URL("../", import.meta.url));
-const checker = "scripts/demo-rong-truth-check.mjs";
-const matrix = "docs/V3_TRUTH_IN_LABELING.md";
-const cargo = "elastos/crates/elastos-server/Cargo.toml";
-// One leaf process at a time, 5 s within the 60 s test budget. Neither probe starts workers.
+const repo = fileURLToPath(new URL("../", import.meta.url)), checker = "scripts/demo-rong-truth-check.mjs";
+const matrix = "docs/V3_TRUTH_IN_LABELING.md", cargo = "elastos/crates/elastos-server/Cargo.toml", manifest = "components.json";
+const shipped = "shipped-v3.0", partial = "partial-v3.0-continued-v3.1", planned = "planned-v3.1";
+const agents = "Line 3 claims agents that the default build omits.", hidden = "Line 3 claims a component outside the default Home profile.";
+const missing = "Line 3 needs an existing file inside the repository.", invalid = "Check the matrix table and status values.";
+const oversized = "Each input file must fit in 256 KiB.", limit = 256 * 1024, open = id => `Line 3 claims protection still open under #${id}.`;
+const gaps = [[178, "Trusted-display approval"], [209, "Hosted operator protection", "hostedOperatorProtection"],
+  [210, "Locked Home OS user protection", "Locked-Home OS-user protection"]];
+const header = "| ID | Area | Status | Shipped in v3.0 (proved) | Follows in v3.1 (not in v3.0) | Proof paths & commands |\n| --- | --- | --- | --- | --- | --- |\n";
+const row = (claim, status = shipped, area = "Install", proof = "`docs/check.md`") =>
+  `${header}| TIL-01 | ${area} | ${status} | ${claim} | Agents and services by default (#178, #209, #210) | ${proof} |\n`;
+// One leaf at a time, 5 s within the 60 s test budget. Neither probe starts workers.
 const options = { cwd: repo, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 65536 };
-
 function cli(...args) {
-  const result = spawnSync(process.execPath, [checker, "--json", ...args], options);
-  assert.ifError(result.error);
-  assert.equal(result.stderr, "");
-  const report = JSON.parse(result.stdout);
-  assert.equal(result.status, report.ok ? 0 : 1);
+  const result = spawnSync(process.execPath, [checker, "--json", ...args], options), report = JSON.parse(result.stdout);
+  assert.deepEqual([result.error, result.stderr, result.status], [undefined, "", report.ok ? 0 : 1]);
   return report;
 }
-
 test("real matrix passes and binds the exact bytes", () => {
   assert.equal(existsSync(join(repo, checker)), true, checker);
   const digest = createHash("sha256").update(readFileSync(join(repo, matrix))).digest("hex");
   assert.deepEqual(cli(), { ok: true, matrix_sha256: digest, errors: [] });
 });
-
-const shipped = "shipped-v3.0";
-const partial = "partial-v3.0-continued-v3.1";
-const planned = "planned-v3.1";
-const header = "| ID | Area | Status | Shipped in v3.0 (proved) | Follows in v3.1 (not in v3.0) | Proof paths & commands |\n| --- | --- | --- | --- | --- | --- |\n";
-function row(claim, status = shipped, proof = "`docs/check.md`", area = "Install") {
-  return `${header}| TIL-01 | ${area} | ${status} | ${claim} | Agents and services by default (#178, #209, #210) | ${proof} |\n`;
-}
-async function fixture(t) {
+const fixture = (name, run) => test(name, async t => {
   assert.equal(existsSync(join(repo, checker)), true, checker);
-  const root = mkdtempSync(join(tmpdir(), "truth-"));
+  const { checkTruthMatrix } = await import("./demo-rong-truth-check.mjs");
+  const root = mkdtempSync(join(tmpdir(), "truth-")), path = file => join(root, file);
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  function put(name, data) {
-    mkdirSync(dirname(join(root, name)), { recursive: true });
-    writeFileSync(join(root, name), data);
-  }
+  function put(file, data) { mkdirSync(dirname(path(file)), { recursive: true }); writeFileSync(path(file), data); }
   put(cargo, '[features]\ndefault = ["home"] # "prototype-agents"\nprototype-agents = []\n');
-  put("components.json", JSON.stringify({ external: { services: {}, "custody-provider": {}, "test-tool": {} },
+  put(manifest, JSON.stringify({ external: { services: {}, "custody-provider": {}, "test-tool": {}, custody: {}, creator: {}, node: {} },
     capsules: { extras: {} }, profiles: { home: { components: ["wallet"] } } }));
   put("SECURITY.md", "Open issues #178, #209, #210");
-  put("docs/check.md", "proof");
-  const { checkTruthMatrix } = await import("./demo-rong-truth-check.mjs");
-  function check(text, message) {
+  for (const file of ["docs/check.md", "docs/Plan A: 😀.md", "scripts/run.mjs", "INPUT.md"]) put(file, "ok");
+  function verify(text, error) {
     put(matrix, text);
-    const report = checkTruthMatrix({ root });
-    assert.deepEqual(report.errors, message ? [message] : [], text.slice(-180));
-    assert.equal(report.ok, !message);
+    const { ok, errors } = checkTruthMatrix({ root });
+    assert.deepEqual([ok, errors], [!error, error ? [error] : []], text.slice(-180));
   }
-  return { root, put, check };
-}
-
-test("strict checks pending rows in the selected matrix", async t => {
-  const { root, put } = await fixture(t);
+  const check = (claims, error, status, area) => [claims].flat().forEach(c => verify(row(c, status, area), error));
+  const source = (file, data, error, claim = "Ready") => { put(file, data); check(claim, error); };
+  const proof = (text, error, status) => verify(row("Ready", status, undefined, text), error);
+  symlinkSync(join(repo, checker), path("alias.mjs"));
+  run({ root, path, put, source, check, verify, proof });
+});
+fixture("strict checks pending rows in the selected matrix", ({ root, path, put }) => {
   put("extra.md", row("Under review", "pending-v3.0-check"));
   const args = ["--root", root, "--matrix", "extra.md"];
-  assert.equal(cli(...args).ok, true);
-  assert.deepEqual(cli(...args, "--strict").errors, ["Line 3 needs a final status."]);
-  assert.deepEqual(cli("--matrix").errors, ["Check the command options."]);
-  assert.deepEqual(cli("--root", join(root, "gone")).errors, ["Check the repository root."]);
-  assert.deepEqual(cli("--root", root).errors, ["Check that the matrix is readable UTF-8."]);
-  symlinkSync(join(repo, checker), join(root, "alias.mjs"));
-  const alias = spawnSync(process.execPath, [join(root, "alias.mjs"), ...args, "--strict"], options);
-  assert.equal(alias.status, 1);
-  assert.equal(alias.stderr.trim(), "Line 3 needs a final status.");
+  assert.deepEqual([cli(...args).ok, cli(...args, "--strict").errors], [true, ["Line 3 needs a final status."]]);
+  for (const [error, ...argv] of [["Check the command options.", "--matrix"], ["Check the repository root.", "--root", path("gone")],
+    ["Check that the matrix is readable UTF-8.", "--root", root]]) assert.deepEqual(cli(...argv).errors, [error]);
+  const alias = spawnSync(process.execPath, [path("alias.mjs"), ...args, "--strict"], options);
+  assert.deepEqual([alias.status, alias.stderr.trim()], [1, "Line 3 needs a final status."]);
 });
-
-test("proof paths stay inside the checkout and every citation counts", async t => {
-  const { check, root, put } = await fixture(t);
-  put("docs/Plan A: 😀.md", "ok");
-  put("scripts/run.mjs", "ok");
-  symlinkSync("check.md", join(root, "docs/link.md"));
-  symlinkSync(join(repo, matrix), join(root, "docs/out.md"));
-  check(row("Ready", partial, "`docs/Plan A: 😀.md`; `docs/link.md`; `node scripts/run.mjs --check`"));
-  check(row("Ready", shipped, "`node scripts/run.mjs --check`"));
-  for (const path of ["docs/missing.md", "docs/out.md", "docs", "docs/./check.md", "docs//check.md",
-    "docs/../docs/check.md", "/docs/check.md", "docs/check.md?", "docs/check.md#x", "[::1]/x",
-    "node scripts/run.mjs docs/gone.md", "scripts/run.mjs --file=docs/gone.md", "scripts/gone.sh --check", "MISSING.md", ""]) {
-    check(row("Ready", planned, "`docs/check.md`; `" + path + "`"), "Line 3 needs an existing file inside the repository.");
-  }
-  for (const status of [shipped, partial]) {
-    check(row("Ready", status, "`components.json`"), "Line 3 needs a test, script or document as proof.");
-  }
-  check(row("Ready", planned, "Later"));
-  check(row("Ready", shipped, "`docs/check.md"), "Line 3 has an incomplete proof citation.");
+fixture("preserved CLI symlink uses the real checkout", ({ path }) => {
+  const result = spawnSync(process.execPath, ["--preserve-symlinks-main", path("alias.mjs")], options);
+  assert.deepEqual([result.status, result.stdout.trim()], [0, "Truth matrix passed."]);
 });
-
-test("Cargo defaults control agent claims", async t => {
-  const { check, put } = await fixture(t);
-  const reason = "Line 3 claims agents that the default build omits.";
-  for (const name of ["AGENTS", "Agent", "prototypeAgents", "PrOtOtYpE-AgEnTs"]) check(row(name + " on by default"), reason);
-  check(row("Ready", shipped, undefined, "Agents under shared authority"), reason);
-  check(row("No default-on agent product path", shipped, undefined, "Agents"), reason);
-  check(row("defaultEnabledAgents", partial), reason);
-  check(row("Default-enabled agents", partial), reason);
-  check(row("Agents available on request", partial));
-  put(cargo, "[features]\ndefault = [\n  'prototype-agents',\n]\n");
-  check(row("Agents enabled by default"));
-  for (const data of ["", "[features]\ndefault = [broken]", "[features]\ndefault = []\ndefault = []"]) {
-    put(cargo, data);
-    check(row("Ready"), "Check the Cargo feature defaults.");
-  }
+for (const file of [cargo, manifest, "SECURITY.md"]) fixture(file + " stays in the checkout", ({ path, check }) => {
+  renameSync(path(file), path("inside")); symlinkSync(path("inside"), path(file));
+  check("Ready");
+  renameSync(path(file), path("link")); symlinkSync(join(repo, file), path(file));
+  check("Ready", `Keep ${basename(file)} inside the repository.`);
 });
-
-test("Home profile controls default component claims", async t => {
-  const { check, put } = await fixture(t);
-  const reason = "Line 3 claims a component outside the default Home profile.";
-  for (const name of ["SERVICES", "custodyProvider", "CuStOdY-Provider", "test-tool", "extras"]) {
-    check(row(name + " is installed by default in Home", partial), reason);
-    check(row("Default Home includes " + name), reason);
-  }
-  check(row("Installed by default", shipped, undefined, "Services"), reason);
-  check(row("Services ship with Home"), reason);
-  check(row("Wallet stays optional; servicesInstalledByDefault", partial), reason);
-  check(row("Services are optional but custody-providers ship by default", partial), reason);
-  check(row("Services installed by default and custody stays optional", partial), reason);
-  check(row("Services installed by default, not in v3.1"), reason);
-  check(row("Wallet installed by default; services stay optional"));
-  check(row("Services are not installed by default", partial));
-  put("components.json", '{"profiles":{"home":{"components":["services"]}},"extra":{"title":"A: 😀"}}');
-  check(row("Home installs services by default"));
-  put("components.json", '{"external":{"custody":{}},"profiles":{"home":{"components":["custody-provider"]}}}');
-  check(row("Home installs custody-provider by default"));
-  check(row("Home installs custody by default"), reason);
-  for (const bad of ["{", "{}", '{"profiles":{"home":{"components":[1]}}}']) {
-    put("components.json", bad);
-    check(row("Ready"), "Check the Home component list.");
-  }
-});
-
-test("open findings apply to shipped claims and clear with the source", async t => {
-  const { check, put } = await fixture(t);
-  for (const [id, name] of [[178, "Trusted-display approval"], [209, "hostedOperatorProtection"],
-    [210, "Locked-Home OS-user protection"]]) {
-    const reason = `Line 3 claims protection still open under #${id}.`;
-    check(row(name), reason);
-    check(row("Ready (#" + id + ")"), reason);
-    check(row(name, partial), reason);
-    check(row(name, planned));
-  }
-  put("SECURITY.md", "Other findings #1780 and #2090");
-  check(row("Trusted display approval, hosted operator protection and locked Home OS user protection"));
-});
-
-test("malformed or oversized inputs refuse without printing their contents", async t => {
-  const { check, put } = await fixture(t);
-  for (const bad of ["", header, row("Ready", "typo"), row("a|b")]) check(bad, "Check the matrix table and status values.");
-  const valid = row("Ready");
-  const limit = 256 * 1024;
-  check(valid.padEnd(limit));
-  check(valid.padEnd(limit + 1), "Each input file must fit in 256 KiB.");
-  put("SECURITY.md", "");
-  check(valid, "SECURITY.md needs a statement of current limits.");
-  put("SECURITY.md", Buffer.from([255]));
-  check(valid, "Check that SECURITY.md is readable UTF-8.");
-});
-
-test("qualifiers cannot hide a default claim", async t => {
-  const { check } = await fixture(t);
-  for (const status of [partial, shipped]) {
-    for (const claim of ["Default Home includes services, not in v3.1", "Optional services ship by default",
-      "Services installed by default (not in v3.1)", "Services ship by default not in the experimental profile",
-      "Default Home includes services (not installed in v3.1)", "Default Home includes services, hidden from guests",
-      "Services (hidden from guests) ship by default", "Services not installed in v3.1 ship by default in v3.0",
-      "No extra setup and services installed by default", "Default Home includes wallet, services",
-      "Wallet is hidden from default Home but services ship by default"]) {
-      check(row(claim, status), "Line 3 claims a component outside the default Home profile.");
-    }
-    check(row("Default-enabled agents (not in v3.1)", status), "Line 3 claims agents that the default build omits.");
-    check(row("Default-enabled agents (not enabled in v3.1)", status), "Line 3 claims agents that the default build omits.");
-  }
-  for (const claim of ["Default Home excludes services", "Home omits services by default", "Agents are off by default",
-    "Services are hidden from default Home", "Services are not installed by default", "Agents are not enabled by default"]) check(row(claim));
-  check(row("Services stay optional; wallet ships by default", partial, undefined, "Services and Wallet"));
-  check(row("Installed by default", partial, undefined, "Services"), "Line 3 claims a component outside the default Home profile.");
-  check(row("Enabled by default (not in v3.1)", partial, undefined, "Agents"), "Line 3 claims agents that the default build omits.");
-  check(row("Wallet is enabled by default", partial, undefined, "Agents and Wallet"));
-  check(row("Default-enabled Wallet", partial, undefined, "Agents and Wallet"));
-});
-
-test("shipped areas and optional protections still count", async t => {
-  const { check } = await fixture(t);
-  check(row("No extra setup needed", shipped, undefined, "Services"), "Line 3 claims a component outside the default Home profile.");
-  for (const [id, name] of [[178, "Trusted-display approval"], [209, "Hosted operator protection"], [210, "Locked Home OS user protection"]]) {
-    const reason = `Line 3 claims protection still open under #${id}.`;
-    check(row("No extra setup needed", shipped, undefined, name), reason);
-    for (const suffix of [" (optional)", ", not in v3.1", " not on older devices"]) check(row(name + suffix, partial), reason);
-    check(row("Optional protection (#" + id + ")"), reason);
-  }
-});
-
-test("component names distinguish Home installs from ordinary custody and node usage", async t => {
-  const { check, put } = await fixture(t);
-  put("components.json", JSON.stringify({ external: { custody: {}, node: {}, creator: {} },
-    profiles: { home: { components: ["Wallet"] } } }));
-  for (const status of [partial, shipped]) {
-    check(row("Default key custody on a local node", status, undefined, "Passkey sign-in, locked-Home custody and Recovery Kit"));
-    check(row("Default creator name and local node", status));
-    check(row("Home uses a local node by default; key custody by default", status));
-  }
-  for (const name of ["custody", "node", "creator"]) {
-    check(row("Home installs " + name + " by default", partial), "Line 3 claims a component outside the default Home profile.");
-  }
-  check(row("Ready", shipped, undefined, "Custody capsule"), "Line 3 claims a component outside the default Home profile.");
-  check(row("Default Home includes Wallet and custody", partial), "Line 3 claims a component outside the default Home profile.");
-});
-
-test("catalog keys and Home values match across case and word breaks", async t => {
-  const { check, put } = await fixture(t);
-  put("components.json", JSON.stringify({ external: { "Mixed-Tool": {} }, capsules: { "Extra-App": {}, "LOCAL-App": {} },
-    profiles: { home: { components: ["Wallet", "Local-App"] } } }));
-  for (const name of ["MIXED-TOOLS", "mixedTool", "extraApp"]) {
-    check(row("Default Home includes " + name, partial), "Line 3 claims a component outside the default Home profile.");
-  }
-  check(row("Default Home includes localApp and WALLET"));
-});
-
-test("Cargo follows local feature edges once, including cycles", async t => {
-  const { put, check } = await fixture(t);
-  const features = '[features]\ndefault = ["bundle"]\nbundle = ["extras", "dep:prototype-agents", "other/prototype-agents"]\n';
-  put(cargo, features + 'extras = ["bundle", "prototype-agents"]\n');
-  check(row("Agents enabled by default"));
-  put(cargo, features + 'extras = ["bundle"]\n');
-  check(row("Agents enabled by default"), "Line 3 claims agents that the default build omits.");
-  put(cargo, (features + "extras = []").padEnd(256 * 1024));
-  check(row("Ready"));
-  for (const bad of ['extras = [broken]', 'extras = []\nextras = []', 'extras = ["broken"']) {
-    put(cargo, features + bad);
-    check(row("Ready"), "Check the Cargo feature defaults.");
-  }
-  put(cargo, (features + "extras = []").padEnd(256 * 1024 + 1));
-  check(row("Ready"), "Each input file must fit in 256 KiB.");
-});
-
-test("proof commands verify root files after flags", async t => {
-  const { check, put } = await fixture(t);
-  put("scripts/run.mjs", "ok");
-  put("INPUT.md", "ok");
-  put("docs/Plan A: 😀.md", "ok");
-  const proof = args => row("Ready", shipped, "`node scripts/run.mjs " + args + "`");
-  for (const args of ["--matrix MISSING.md", "--check MISSING.md", "--matrix=missing.JSON", "--mode fast missing.md",
-    "--check INPUT.md missing.md", "--matrix INPUT.md?", "--file=INPUT.md#x", "--file=[::1]/x", "--file=/INPUT.md",
-    "--matrix", "--file=", "--file=docs/./check.md", "--file=docs/../docs/check.md", "--file=docs//check.md"]) {
-    check(proof(args), "Line 3 needs an existing file inside the repository.");
-  }
-  check(proof("--matrix INPUT.md --file=components.json --mode fast"));
-  check(proof('--matrix "docs/Plan A: 😀.md" --commit abcdef0 --digest ' + "a".repeat(64)));
-});
-
-test("matrix selection stays in the checkout and planned rows need proof text", async t => {
-  const { root, check } = await fixture(t);
-  symlinkSync(join(repo, matrix), join(root, "outside.md"));
-  for (const path of ["outside.md", join(repo, matrix)]) {
-    assert.deepEqual(cli("--root", root, "--matrix", path), { ok: false, matrix_sha256: null, errors: ["Select a matrix inside the repository."] });
-  }
-  check(row("Later", planned, ""), "Check the matrix table and status values.");
-  check(row("Later", planned, "Pending review"));
-  symlinkSync(matrix, join(root, "inside.md"));
+fixture("matrix selection stays in the checkout and planned rows need proof text", ({ root, path, proof }) => {
+  symlinkSync(join(repo, matrix), path("outside.md"));
+  for (const file of ["outside.md", join(repo, matrix)]) assert.deepEqual(cli("--root", root, "--matrix", file),
+    { ok: false, matrix_sha256: null, errors: ["Select a matrix inside the repository."] });
+  proof("", invalid, planned); proof("Pending review", null, planned);
+  symlinkSync(matrix, path("inside.md"));
   assert.equal(cli("--root", root, "--matrix", "inside.md").ok, true);
 });
-
+fixture("proof paths stay inside the checkout and every citation counts", ({ path, proof }) => {
+  symlinkSync("check.md", path("docs/link.md")); symlinkSync(join(repo, matrix), path("docs/out.md"));
+  proof("`docs/Plan A: 😀.md`; `docs/link.md`; `node scripts/run.mjs --check`", null, partial);
+  proof("`node scripts/run.mjs --check`");
+  for (const file of ["docs/missing.md", "docs/out.md", "docs", "docs/./check.md", "docs//check.md", "docs/../docs/check.md", "/docs/check.md",
+    "docs/check.md?", "docs/check.md#x", "[::1]/x", "node scripts/run.mjs docs/gone.md", "scripts/run.mjs --file=docs/gone.md",
+    "scripts/gone.sh --check", "MISSING.md", ""]) proof("`docs/check.md`; `" + file + "`", missing, planned);
+  for (const status of [shipped, partial]) proof("`components.json`", "Line 3 needs a test, script or document as proof.", status);
+  proof("Later", null, planned); proof("`docs/check.md", "Line 3 has an incomplete proof citation.");
+});
+fixture("proof commands verify root files after flags", ({ proof }) => {
+  for (const arg of ["--commit missing.md", "--matrix MISSING.md", "--check MISSING.md", "--matrix=missing.JSON", "--mode fast missing.md", "--check INPUT.md missing.md",
+    "--matrix INPUT.md?", "--file=INPUT.md#x", "--file=[::1]/x", "--file=/INPUT.md", "--matrix", "--file=", "--file=docs/./check.md",
+    "--file=docs/../docs/check.md", "--file=docs//check.md"]) proof("`node scripts/run.mjs " + arg + "`", missing);
+  proof("`node scripts/run.mjs --matrix INPUT.md --file=components.json --mode fast`");
+  proof('`node scripts/run.mjs --matrix "docs/Plan A: 😀.md" --commit abcdef0 --digest ' + "a".repeat(64) + "`");
+});
+fixture("proof flags check extensionless names", ({ proof, put }) => {
+  for (const flag of ["--check", "--mode fast"]) proof("`docs/check.md " + flag + " LICENSE`", missing);
+  put("LICENSE", "ok"); proof("`docs/check.md --check LICENSE`");
+});
+fixture("malformed or oversized inputs refuse without printing their contents", ({ verify, source }) => {
+  for (const bad of ["", header, row("Ready", "typo"), row("a|b")]) verify(bad, invalid);
+  verify(row("Ready").padEnd(limit)); verify(row("Ready").padEnd(limit + 1), oversized);
+  source("SECURITY.md", "", "SECURITY.md needs a statement of current limits.");
+  source("SECURITY.md", Buffer.from([255]), "Check that SECURITY.md is readable UTF-8.");
+});
+fixture("Cargo defaults control agent claims", ({ check, source }) => {
+  for (const name of ["AGENTS", "Agent", "prototypeAgents", "PrOtOtYpE-AgEnTs"]) check(name + " on by default", agents);
+  check("Ready", agents, shipped, "Agents under shared authority"); check("No default-on agent product path", agents, shipped, "Agents");
+  check(["defaultEnabledAgents", "Default-enabled agents"], agents, partial); check("Agents available on request", null, partial);
+  source(cargo, "[features]\ndefault = [\n  'prototype-agents',\n]\n", null, "Agents enabled by default");
+  for (const bad of ["", "[features]\ndefault = [broken]", "[features]\ndefault = []\ndefault = []"]) source(cargo, bad, "Check the Cargo feature defaults.");
+});
+fixture("Cargo follows local feature edges once, including cycles", ({ source }) => {
+  const features = '[features]\ndefault = ["bundle"]\nbundle = ["extras", "dep:prototype-agents", "other/prototype-agents"]\n';
+  source(cargo, features + 'extras = ["bundle", "prototype-agents"]\n', null, "Agents enabled by default");
+  source(cargo, features + 'extras = ["bundle"]\n', agents, "Agents enabled by default");
+  for (const bad of ['extras = [broken]', 'extras = []\nextras = []', 'extras = ["broken"']) source(cargo, features + bad, "Check the Cargo feature defaults.");
+  for (const [size, error] of [[limit], [limit + 1, oversized]]) source(cargo, (features + "extras = []").padEnd(size), error);
+});
+fixture("Home profile controls default component claims", ({ check, source }) => {
+  const names = ["SERVICES", "custodyProvider", "CuStOdY-Provider", "test-tool", "extras"];
+  check(names.map(n => n + " is installed by default in Home"), hidden, partial); check(names.map(n => "Default Home includes " + n), hidden);
+  check("Installed by default", hidden, shipped, "Services");
+  check(["Services ship with Home", "Services installed by default, not in v3.1"], hidden);
+  check(["Wallet stays optional; servicesInstalledByDefault", "Services are optional but custody-providers ship by default",
+    "Services installed by default and custody stays optional"], hidden, partial);
+  check("Wallet installed by default; services stay optional"); check("Services are not installed by default", null, partial);
+  source(manifest, '{"profiles":{"home":{"components":["services"]}},"extra":{"title":"A: 😀"}}', null, "Home installs services by default");
+  source(manifest, '{"external":{"custody":{}},"profiles":{"home":{"components":["custody-provider"]}}}', null, "Home installs custody-provider by default");
+  check("Home installs custody by default", hidden);
+  for (const bad of ["{", "{}", '{"profiles":{"home":{"components":[1]}}}']) source(manifest, bad, "Check the Home component list.");
+});
+fixture("open findings apply to shipped claims and clear with the source", ({ check, source }) => {
+  for (const [id, title, name = title] of gaps) {
+    check([name, "Ready (#" + id + ")"], open(id)); check(name, open(id), partial); check(name, null, planned);
+  }
+  source("SECURITY.md", "Other findings #1780 and #2090", null, "Trusted display approval, hosted operator protection and locked Home OS user protection");
+});
+fixture("shipped areas and optional protections still count", ({ check }) => {
+  check("No extra setup needed", hidden, shipped, "Services");
+  for (const [id, name] of gaps) {
+    check("No extra setup needed", open(id), shipped, name); check("Optional protection (#" + id + ")", open(id));
+    for (const suffix of [" (optional)", ", not in v3.1", " not on older devices"]) check(name + suffix, open(id), partial);
+  }
+});
+fixture("partial predicates with modifiers inherit the area", ({ check }) => {
+  check("Installed by default in Home", hidden, partial, "Services"); check("Enabled by default in v3.0", agents, partial, "Agents");
+  for (const [id, name] of gaps) check(["Default-enabled for Home", "Enabled by default in Home"], open(id), partial, name);
+});
+fixture("partial shipped claims count without default", ({ check }) => {
+  check(["Services ship with Home", "Custody is installed", "Home includes Creator"], hidden, partial);
+  check(["Agents ship with Home", "Home enables agents", "Namespace for agents ships with Home", "Namespace for agents by default"], agents, partial);
+  check(["Ships with Home", "Installed in Home", "Enabled by default with Home", "installedByDefaultInHome"], hidden, partial, "Services");
+});
+fixture("negative predicates accept release qualifiers", ({ check }) => check("Services are not installed by default in v3.0", null, partial));
+fixture("qualifiers cannot hide a default claim", ({ check }) => {
+  for (const status of [partial, shipped]) {
+    check(["Default Home includes services, not in v3.1", "Optional services ship by default", "Services installed by default (not in v3.1)",
+      "Services ship by default not in the experimental profile", "Default Home includes services (not installed in v3.1)",
+      "Default Home includes services, hidden from guests", "Services (hidden from guests) ship by default",
+      "Services not installed in v3.1 ship by default in v3.0", "No extra setup and services installed by default",
+      "Default Home includes wallet, services", "Wallet is hidden from default Home but services ship by default"], hidden, status);
+    check(["Default-enabled agents (not in v3.1)", "Default-enabled agents (not enabled in v3.1)"], agents, status);
+  }
+  check(["Default Home excludes services", "Home omits services by default", "Agents are off by default", "Services are hidden from default Home",
+    "Services are not installed by default", "Agents are not enabled by default"]);
+  check("Services stay optional; wallet ships by default", null, partial, "Services and Wallet");
+  check("Installed by default", hidden, partial, "Services"); check("Enabled by default (not in v3.1)", agents, partial, "Agents");
+  check(["Wallet is enabled by default", "Default-enabled Wallet"], null, partial, "Agents and Wallet");
+});
+fixture("component names distinguish Home installs from ordinary custody and node usage", ({ check }) => {
+  for (const status of [partial, shipped]) {
+    check("Default key custody on a local node", null, status, "Passkey sign-in, locked-Home custody and Recovery Kit");
+    check(["Default creator name and local node", "Home uses a local node by default; key custody by default"], null, status);
+  }
+  for (const name of ["custody", "node", "creator"]) check("Home installs " + name + " by default", hidden, partial);
+  check("Ready", hidden, shipped, "Custody capsule"); check("Default Home includes Wallet and custody", hidden, partial);
+});
+fixture("hidden components include enablement claims", ({ check }) => {
+  for (const name of ["custody", "creator", "node", "CrEaToRs", "NODES"])
+    check(["Default-enabled " + name, name + " enabled by default", "Default Home enables " + name], hidden, partial);
+  check(["defaultEnabledCustody", "Default Home enables custody?", "Default Home enables #creator", "Default Home enables custody (optional)"], hidden, partial);
+});
+fixture("catalog keys and Home values match across case and word breaks", ({ check, put }) => {
+  put(manifest, '{"external":{"Mixed-Tool":{}},"capsules":{"Extra-App":{},"LOCAL-App":{}},"profiles":{"home":{"components":["Wallet","Local-App"]}}}');
+  for (const name of ["MIXED-TOOLS", "mixedTool", "extraApp"]) check("Default Home includes " + name, hidden, partial);
+  check(["Default Home includes localApp and WALLET", "LocalApp enabled by default"]);
+});
 test("product-data runs the checker and propagates a refusal", () => {
-  const gate = "scripts/test-source-gate.sh";
-  const result = spawnSync("bash", ["-c", `
-    python3() { :; }
-    bash() { :; }
-    node() { if [[ "$*" == scripts/demo-rong-truth-check.mjs ]]; then return 23; fi; }
-    source "$0" product-data
-  `, gate], options);
-  assert.ifError(result.error);
-  assert.equal(result.status, 23, result.stderr);
+  const stubs = 'python3() { :; }; bash() { :; }; node() { if [[ "$*" == scripts/demo-rong-truth-check.mjs ]]; then return 23; fi; }';
+  const result = spawnSync("bash", ["-c", stubs + '; source "$0" product-data', "scripts/test-source-gate.sh"], options);
+  assert.deepEqual([result.error, result.status], [undefined, 23], result.stderr);
 });
