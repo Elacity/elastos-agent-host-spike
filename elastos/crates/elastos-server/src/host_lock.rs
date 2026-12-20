@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context as _};
 use serde::{Deserialize, Serialize};
 
-/// An exclusive flock held for this guard's scope.
+/// A flock held for this guard's scope.
 #[derive(Debug)]
 pub struct FileLock {
     file: Option<fs::File>,
@@ -27,6 +27,16 @@ impl FileLock {
     /// Takes the exclusive lock now or fails with `WouldBlock`.
     pub(crate) fn try_exclusive(file: fs::File) -> std::io::Result<Self> {
         Self::exclusive_within(file, Duration::ZERO)
+    }
+
+    /// Read the current root without waiting for activation or cleanup.
+    #[cfg(unix)]
+    pub(crate) fn try_shared(file: fs::File) -> std::io::Result<Self> {
+        file.try_lock_shared()?;
+        Ok(Self {
+            file: Some(file),
+            host_dir: None,
+        })
     }
 
     /// Retries a busy lock until `wait` passes, then fails with `WouldBlock`.

@@ -1785,6 +1785,141 @@ async fn runtime_refuses_local_sync_before_object_dispatch() {
 }
 
 #[test]
+fn object_archive_metadata_preserves_io_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("file");
+    std::fs::write(&file, b"kept").unwrap();
+    let error = check_object_archive_key(&file.join("recovery-archive.key")).unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotADirectory)
+    );
+    assert_eq!(
+        provider_error_from("library_error", &error)["message"],
+        "Home could not check the recovery archive key file"
+    );
+    assert_eq!(std::fs::read(file).unwrap(), b"kept");
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn object_metadata_does_not_fence_home_unlock() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let principal = "person:local:ada";
+    elastos_identity::load_or_create_did(dir)?;
+    let root = crate::auth::store_test_principal_root_protection(dir, principal).localhost_root;
+    crate::HomeKeyVault::unlock_for_test(dir)?;
+    crate::HomeKeyVault::lock(dir);
+    let migration = crate::auth::lock_principal_root_lifecycle(dir)?;
+    let roots = json!({"op":"roots","principal_id":principal});
+    let list = json!({"op":"list","principal_id":principal,"uri":root});
+    let stat = json!({"op":"stat","principal_id":principal,"uri":root});
+    let mut pending = Vec::new();
+    for request in [roots, list, stat] {
+        let line = object_line(dir, &request.to_string())?;
+        let raw: Value = serde_json::from_str(&line.wire)?;
+        assert_eq!(
+            raw["_runtime_object_authority"]["access"]["mode"],
+            "metadata"
+        );
+        assert!(raw.get("_runtime_object_dek").is_none());
+        assert!(line.parent_lifecycle.is_none());
+        pending.push(line);
+    }
+    drop(migration);
+    crate::HomeKeyVault::open(
+        dir,
+        zeroize::Zeroizing::new("test Home passphrase".to_owned()),
+        Some(&|| Ok("session".into())),
+    )?;
+    assert!(crate::HomeKeyVault::is_unlocked(dir));
+    drop(pending);
+    crate::HomeKeyVault::lock(dir);
+    Ok(())
+}
+
+#[test]
+fn object_admission_shares_readiness_but_excludes_activation() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_principal_root_protection(dir, principal).localhost_root;
+    let request = json!({"op":"list","principal_id":principal,"uri":root}).to_string();
+    let declaration = crate::auth::PrincipalRootUpgradeDeclarationV1 {
+        principal_id: principal.into(),
+        inventory: crate::api::auth_gateway::principal_root_protected_object_inventory(dir, &root),
+        localhost_root: root,
+    };
+    let pending = object_line(dir, &request)?;
+    let busy = "another process owns principal-root migration or cleanup; retry after it finishes";
+    assert_eq!(
+        crate::auth::lock_principal_root_lifecycle(dir)
+            .unwrap_err()
+            .to_string(),
+        busy
+    );
+    crate::auth::verify_declared_principal_roots_ready(dir, std::slice::from_ref(&declaration))?;
+    drop(pending);
+    crate::auth::reads::configured_principal_roots_ready(dir, |_| {
+        assert_eq!(
+            crate::auth::lock_principal_root_lifecycle(dir)
+                .unwrap_err()
+                .to_string(),
+            busy
+        );
+        let line = object_line(dir, &request)?;
+        let raw: Value = serde_json::from_str(&line.wire)?;
+        assert_eq!(
+            raw["_runtime_object_authority"]["access"]["mode"],
+            "protected"
+        );
+        Ok(vec![declaration])
+    })?;
+    let _migration = crate::auth::lock_principal_root_lifecycle(dir)?;
+    assert_eq!(
+        crate::auth::reads::configured_principal_roots_ready(dir, |_| Ok(vec![]))
+            .unwrap_err()
+            .to_string(),
+        busy
+    );
+    assert_eq!(object_line(dir, &request).err().unwrap().to_string(), busy);
+    Ok(())
+}
+
+#[test]
+fn object_child_write_shares_both_lifecycles() -> anyhow::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let child = tempfile::tempdir()?;
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_human_principal(child.path(), principal).localhost_root;
+    let uri = format!("{root}/Documents/file.txt");
+    let request =
+        json!({"op":"write","principal_id":principal,"uri":uri,"data":"bmV3"}).to_string();
+    let _launch = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+    crate::auth::prepare_principal_root_lifecycle(parent.path())?;
+    let pending = object_line(child.path(), &request)?;
+    for dir in [child.path(), parent.path()] {
+        let error = crate::auth::lock_principal_root_lifecycle(dir).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        crate::auth::reads::configured_principal_roots_ready(dir, |_| Ok(vec![]))?;
+    }
+    drop(pending);
+    let _activation = crate::auth::lock_principal_root_lifecycle(parent.path())?;
+    assert!(object_line(child.path(), &request)
+        .err()
+        .unwrap()
+        .is::<crate::auth::ProtectedRecordKeptElsewhere>());
+    let _released = crate::auth::lock_principal_root_lifecycle(child.path())?;
+    Ok(())
+}
+
+#[test]
 fn object_line_names_a_missing_archive_key() {
     let home = tempfile::tempdir().unwrap();
     let principal = "person:local:ada";
@@ -1931,9 +2066,26 @@ fn child_object_requests_follow_parent_root_protection() {
     assert_eq!(call(&write)["status"], "error");
     crate::auth::prepare_principal_root_lifecycle(parent.path()).unwrap();
     let admitted = object_line(child.path(), &write.to_string()).unwrap();
+    // Other readers can enter. Activation still has to wait on each root.
+    let second = object_line(child.path(), &write.to_string()).unwrap();
+    let parent_guard = crate::auth::reads::guard_child_root(child.path(), principal, &root)
+        .unwrap()
+        .expect("child must keep the parent guard");
+    drop(second);
+    drop(parent_guard);
+    for dir in [child.path(), parent.path()] {
+        let error = crate::auth::lock_principal_root_lifecycle(dir).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    drop(admitted);
+    let activation = crate::auth::lock_principal_root_lifecycle(parent.path()).unwrap();
     assert!(object_line(child.path(), &write.to_string()).is_err());
     assert!(crate::auth::reads::guard_child_root(child.path(), principal, &root).is_err());
-    drop(admitted);
+    assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+    drop(activation);
     let reply = call(&write);
     assert_eq!(reply["status"], "ok", "{reply}");
     assert_eq!(std::fs::read(&path).unwrap(), b"new");

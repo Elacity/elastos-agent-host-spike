@@ -4819,18 +4819,20 @@ fn open_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::
 // short state lock while protection or receipts are written.
 #[cfg(unix)]
 pub(crate) fn lock_principal_root_lifecycle(data_dir: &Path) -> anyhow::Result<FileLock> {
-    lock_principal_root_lifecycle_file(data_dir, true)
+    lock_principal_root_lifecycle_file(data_dir, true, FileLock::try_exclusive)
 }
 
 #[cfg(unix)]
-fn lock_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::Result<FileLock> {
+fn lock_principal_root_lifecycle_file(
+    data_dir: &Path,
+    create: bool,
+    acquire: fn(File) -> std::io::Result<FileLock>,
+) -> anyhow::Result<FileLock> {
     let file = open_principal_root_lifecycle_file(data_dir, create)?;
-    #[cfg(unix)]
     let metadata = file.metadata()?;
-    let lock = FileLock::try_exclusive(file).context(
+    let lock = acquire(file).context(
         "another process owns principal-root migration or cleanup; retry after it finishes",
     )?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let path = auth_state_path(data_dir)?.with_file_name(PRINCIPAL_ROOT_LIFECYCLE_LOCK_FILE);
@@ -4845,11 +4847,6 @@ fn lock_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::
 
 #[cfg(not(unix))]
 pub(crate) fn lock_principal_root_lifecycle(_data_dir: &Path) -> anyhow::Result<FileLock> {
-    Err(unsupported_on_this_platform())
-}
-
-#[cfg(not(unix))]
-fn lock_principal_root_lifecycle_file(_data_dir: &Path, _create: bool) -> anyhow::Result<FileLock> {
     Err(unsupported_on_this_platform())
 }
 

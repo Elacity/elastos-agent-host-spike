@@ -953,6 +953,25 @@ fn private_archive_key_mode(mode: u32) -> bool {
     mode & 0o7777 == 0o600
 }
 
+#[cfg(unix)]
+fn check_object_archive_key(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING)
+        }
+        Err(error) => {
+            return Err(error).context("Home could not check the recovery archive key file")
+        }
+    };
+    anyhow::ensure!(
+        metadata.is_file() && private_archive_key_mode(metadata.permissions().mode()),
+        crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS
+    );
+    Ok(())
+}
+
 #[cfg(any(unix, test))]
 fn object_line(
     data_dir: &Path,
@@ -989,43 +1008,46 @@ fn object_line(
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
     let mut key = None;
-    // Bridge I/O -> local lifecycle -> parent lifecycle. Both file locks
-    // are nonblocking (0 ms). Snapshot only after locking. The bridge
-    // keeps the guards through the reply, including lazy migration.
-    let local = auth::lock_principal_root_lifecycle(data_dir)?;
+    let browse = matches!(op, Op::List { .. } | Op::Stat { .. });
+    let roots = matches!(op, Op::Roots { .. });
+    let snapshot = || -> anyhow::Result<_> {
+        let protection = auth::load_principal_root_protection(data_dir, principal, root)?;
+        #[cfg(unix)]
+        if protection.is_some() {
+            let archive = auth::reads::archive_key_state(data_dir)?;
+            return Ok((protection, archive.locked, archive.wrapped_path.is_none()));
+        }
+        Ok((protection, false, false))
+    };
+    // Only metadata can use an unfenced snapshot. Before granting content,
+    // take the shared locks in bridge I/O -> local (0 ms) -> parent (0 ms)
+    // order and keep them through the reply, including lazy migration.
+    let mut local = None;
     let mut parent_lifecycle = None;
-    let protection = auth::load_principal_root_protection(data_dir, principal, root)?;
-    // A wrapped Home always takes its key from the vault. Locking after
-    // this snapshot makes key acquisition return HomeLockedError too.
-    #[cfg(unix)]
-    let archive = protection
-        .as_ref()
-        .map(|_| auth::reads::archive_key_state(data_dir))
-        .transpose()?;
-    #[cfg(unix)]
-    let locked = archive.as_ref().is_some_and(|state| state.locked);
+    let mut read_locked = || {
+        local = Some(auth::reads::share_principal_root_lifecycle(data_dir, true)?);
+        snapshot()
+    };
+    let (protection, locked, plaintext) = if roots || browse {
+        match snapshot()? {
+            state @ (_, true, _) => state,
+            state if roots => state,
+            _ => read_locked()?,
+        }
+    } else {
+        read_locked()?
+    };
     #[cfg(not(unix))]
-    let locked = false;
-    let access = if matches!(op, Op::Roots { .. })
-        || locked && matches!(op, Op::List { .. } | Op::Stat { .. })
-    {
+    let _ = plaintext;
+    let access = if roots || locked && browse {
+        local = None;
         json!({"mode":"metadata"})
     } else if let Some(protection) = protection {
         #[cfg(unix)]
         if locked {
             return Err(crate::home_key_custody::HomeLockedError.into());
-        } else if archive.is_some_and(|state| state.wrapped_path.is_none()) {
-            use std::os::unix::fs::PermissionsExt;
-            let path = data_dir.join("ElastOS/System/Auth/recovery-archive.key");
-            match std::fs::symlink_metadata(&path) {
-                Ok(metadata)
-                    if metadata.is_file()
-                        && private_archive_key_mode(metadata.permissions().mode()) => {}
-                Ok(_) => {
-                    anyhow::bail!(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS)
-                }
-                Err(_) => anyhow::bail!(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING),
-            }
+        } else if plaintext {
+            check_object_archive_key(&data_dir.join("ElastOS/System/Auth/recovery-archive.key"))?;
         }
         key = Some(auth::principal_root_data_key_from_protection(
             data_dir,
@@ -1059,7 +1081,7 @@ fn object_line(
     );
     Ok(elastos_runtime::provider::bridge::ObjectLine {
         wire: Box::new(KeyText(wire)),
-        parent_lifecycle: Some(Box::new((local, parent_lifecycle))),
+        parent_lifecycle: local.map(|guard| Box::new((guard, parent_lifecycle)) as Box<dyn Send>),
     })
 }
 

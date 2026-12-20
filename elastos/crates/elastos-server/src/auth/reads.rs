@@ -427,6 +427,21 @@ impl<'a> PrincipalRootView<'a> {
     }
 }
 
+/// Readers share the same validated inode that activation locks exclusively.
+/// A child may only open its parent's existing lock. Both attempts take 0 ms.
+#[cfg(unix)]
+pub(crate) fn share_principal_root_lifecycle(
+    data_dir: &Path,
+    create: bool,
+) -> anyhow::Result<FileLock> {
+    lock_principal_root_lifecycle_file(data_dir, create, FileLock::try_shared)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn share_principal_root_lifecycle(_: &Path, _: bool) -> anyhow::Result<FileLock> {
+    Err(unsupported_on_this_platform())
+}
+
 /// Hold parent activation off until the child has finished the operation.
 /// Only the launch Runtime can create the lifecycle file.
 pub(crate) fn guard_child_root(
@@ -438,8 +453,8 @@ pub(crate) fn guard_child_root(
     if parent == data_dir {
         return Ok(None);
     }
-    let guard = lock_principal_root_lifecycle_file(&parent, false)
-        .map_err(|_| ProtectedRecordKeptElsewhere)?;
+    let guard =
+        share_principal_root_lifecycle(&parent, false).map_err(|_| ProtectedRecordKeptElsewhere)?;
     if principal_root_protected_elsewhere(&parent, principal_id, localhost_root) {
         return Err(ProtectedRecordKeptElsewhere.into());
     }
@@ -617,7 +632,8 @@ fn with_verified_snapshot<T>(
     let _object_guard = super::principal_root_object_mutation_lock(data_dir)
         .lock()
         .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
-    let _lifecycle = super::lock_principal_root_lifecycle(data_dir)?;
+    // As for activation, take the object mutex first, then try the file lock (0 ms).
+    let _lifecycle = share_principal_root_lifecycle(data_dir, true)?;
     super::require_no_principal_root_migration_journal(data_dir)?;
     let verified = verify_ready(data_dir)?;
     body(&verified)
