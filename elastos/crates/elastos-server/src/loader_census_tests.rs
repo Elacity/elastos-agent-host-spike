@@ -953,7 +953,16 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/setup.rs",
-            "ensure_capsule_component_for_home_launch",
+            "ensure_capsule_component_for_home_launch_with_contract",
+            "component install",
+            "release component",
+            "CID+DID+closure",
+            "P2-2",
+            1,
+        ),
+        row(
+            "elastos-server/src/setup.rs",
+            "download_component",
             "component install",
             "release component",
             "CID+DID+closure",
@@ -1315,6 +1324,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
             ("browser capsule admission", "admit_browser_capsule_folder("),
             ("release capsule", "verify_installed_release_capsule("),
             ("component install", "download_component("),
+            ("component install", "download_component_with_contract("),
             ("signed stage", "stage_bundle_observed("),
             ("release install", "install_release("),
         ] {
@@ -1753,6 +1763,11 @@ fn calls(body: &str) -> Vec<String> {
     found
 }
 
+fn extracts_release_tarball(body: &str) -> bool {
+    body.contains("extract_release_tarball(")
+        || body.contains("extract_release_tarball_with_contract(")
+}
+
 fn choose<'a>(
     index: &'a BTreeMap<String, Vec<(String, String)>>,
     name: &str,
@@ -1771,7 +1786,7 @@ fn choose<'a>(
         // Windows and other hosts each have a copy. The installing copy is
         // the one that extracts an archive.
         same.iter()
-            .find(|(_, body)| body.contains("extract_release_tarball("))
+            .find(|(_, body)| extracts_release_tarball(body))
             .map(|(_, body)| body.as_str())
     } else {
         None
@@ -1805,9 +1820,9 @@ fn reachable(
             } else if defs.len() == 1 {
                 Some(defs[0].0.clone())
             } else if same > 1
-                && defs.iter().any(|(def_file, body)| {
-                    def_file == &file && body.contains("extract_release_tarball(")
-                })
+                && defs
+                    .iter()
+                    .any(|(def_file, body)| def_file == &file && extracts_release_tarball(body))
             {
                 Some(file.clone())
             } else {
@@ -1859,6 +1874,11 @@ fn binds() -> Vec<Bind> {
             let release_artifact = [
                 "ensure_home_target_package",
                 "ensure_capsule_component_for_home_launch",
+                "ensure_capsule_component_for_home_launch_with_contract",
+                "ensure_home_bus_v2_viewer_package",
+                "ensure_bus_v2_viewer_for_home_launch",
+                "download_component",
+                "download_component_with_contract",
                 "ensure_component_capsule_metadata",
                 "prepare_selected_component_prerequisites",
                 "refresh_support",
@@ -2130,7 +2150,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 33, "a closure row was added or dropped");
+    assert_eq!(closure, 34, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2138,7 +2158,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        33,
+        34,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2199,7 +2219,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     // The CLI adds 13 binds and the browser adds 3 to the original 43.
     assert_eq!(
         binds.len(),
-        60,
+        61,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

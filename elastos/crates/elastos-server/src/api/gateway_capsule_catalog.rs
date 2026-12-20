@@ -771,6 +771,14 @@ fn preparation_invoke_error(error: anyhow::Error) -> (StatusCode, &'static str, 
     )
 }
 
+fn catalog_capsule_is_bus_v2_component(capsule: &read_model::CapsuleSummary) -> bool {
+    capsule.execution.as_ref() == Some(&elastos_common::CapsuleExecution::Component)
+        && crate::api::browser_capsules::is_typed_frame_contract(
+            capsule.runtime_abi.as_ref(),
+            capsule.bus_contract.as_deref(),
+        )
+}
+
 async fn dispatch_capsule_launch_affordance(
     state: &GatewayState,
     context: &HomeLaunchTokenContext,
@@ -839,7 +847,10 @@ async fn dispatch_capsule_launch_affordance(
         {
             let name = catalog.capsules[target_index].name.clone();
             let viewer = catalog.capsules[target_index].viewer.clone();
-            admit_package(&name).await?;
+            if bound_content || catalog_capsule_is_bus_v2_component(&catalog.capsules[target_index])
+            {
+                admit_package(&name).await?;
+            }
             if let Some(viewer) = viewer.as_deref() {
                 admit_bus_v2_viewer(viewer).await?;
             }

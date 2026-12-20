@@ -12604,6 +12604,97 @@ async fn missing_signed_legacy_viewer_is_not_recovered_on_launch_or_open() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn installed_legacy_viewer_missing_page_is_not_restored_on_capsule_open() {
+    use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
+    use crate::setup::release_closure_tests::transport;
+
+    let mut fixture = crate::installed_release::tests::Fixture::new();
+    let data = fixture.data.clone();
+    let data = data.as_path();
+    let state = test_state_without_source_mode(data);
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, HOME_CLI_SHELL_ID, "shell", None);
+    write_test_browser_capsule(
+        data,
+        "legacy-viewer",
+        "viewer",
+        "Legacy web viewer",
+        Some("<!doctype html><title>Legacy Viewer</title>"),
+    );
+    let viewer_manifest_path = data.join("capsules/legacy-viewer/capsule.json");
+    let mut viewer_manifest: Value =
+        serde_json::from_slice(&std::fs::read(&viewer_manifest_path).unwrap()).unwrap();
+    viewer_manifest["type"] = json!("web-projection");
+    viewer_manifest["runtime_abi"] = json!("elastos.runtime-projection/v1");
+    viewer_manifest["bus_contract"] = json!("elastos.runtime-projection/v1");
+    viewer_manifest["execution"] = json!("web-projection");
+    viewer_manifest["projections"] = json!(["web"]);
+    viewer_manifest["entrypoint"] = json!("browser/index.html");
+    std::fs::write(
+        &viewer_manifest_path,
+        serde_json::to_vec_pretty(&viewer_manifest).unwrap(),
+    )
+    .unwrap();
+    install_shell_open_interfaces(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data,
+        &[HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID, "legacy-viewer"],
+    );
+    fixture.bind_components_with_records(true);
+    let served = signed_capsule_transport_files(data);
+    let page = data.join("capsules/legacy-viewer/browser/index.html");
+    std::fs::remove_file(&page).unwrap();
+    assert!(data.join("capsules/legacy-viewer/capsule.json").is_file());
+    assert!(!page.exists());
+    assert!(home_launch_target(data, "legacy-viewer").is_none());
+    let catalog = capsule_catalog_summary(data);
+    let row = catalog
+        .capsules
+        .iter()
+        .find(|capsule| capsule.name == "legacy-viewer")
+        .expect("legacy viewer remains installed in the catalog");
+    assert!(row.installed);
+    assert!(!row.launchable);
+    assert!(crate::setup::capsule_component_has_release_identity(
+        data,
+        "legacy-viewer"
+    ));
+
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(data, bus, "legacy-viewer-page-no-restore").await;
+    let app = gateway_router(state);
+    let owner = passkey_authority(data);
+
+    for (shell, iface) in [
+        (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
+        (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
+    ] {
+        let shell_token = shell_capsule_open_token(data, &owner, shell);
+        let before = sigs(data);
+        let (st, opened) = transport::FILES
+            .scope(
+                served.clone(),
+                invoke_shell_open_with_token(&app, &shell_token, shell, iface, "legacy-viewer"),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{shell} {opened}");
+        assert_eq!(opened["code"], "target_not_launchable", "{shell} {opened}");
+        assert_eq!(sigs(data), before, "{shell} signed a token");
+        assert!(
+            !page.exists(),
+            "{shell} restored browser/index.html for legacy-viewer"
+        );
+        assert!(home_launch_target(data, "legacy-viewer").is_none());
+        assert_ne!(
+            opened["output"]["attach_kind"], "iframe",
+            "{shell} {opened}"
+        );
+    }
+    assert!(runtime.launch_requests.lock().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn legacy_documents_manifest_is_refused_by_home_discovery_and_viewer_handlers() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();

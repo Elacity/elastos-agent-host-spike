@@ -1019,21 +1019,31 @@ mod tests {
             let file_path = doc_dir.join(rel_file);
             fs::create_dir_all(file_path.parent().unwrap()).unwrap();
             fs::write(&file_path, "<!doctype html><title>Legacy Docs</title>").unwrap();
+            let mut manifest = serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "documents",
+                "version": "0.1.0",
+                "description": "Legacy Documents viewer",
+                "author": "elastos",
+                "role": "viewer",
+                "type": capsule_type,
+                "entrypoint": entrypoint
+            });
+            if capsule_type == "web-projection" {
+                manifest["runtime_abi"] = serde_json::json!("elastos.runtime-projection/v1");
+                manifest["bus_contract"] = serde_json::json!("elastos.runtime-projection/v1");
+                manifest["execution"] = serde_json::json!("web-projection");
+                manifest["projections"] = serde_json::json!(["web"]);
+            }
             fs::write(
                 doc_dir.join("capsule.json"),
-                serde_json::to_vec_pretty(&serde_json::json!({
-                    "schema": "elastos.capsule/v1",
-                    "name": "documents",
-                    "version": "0.1.0",
-                    "description": "Legacy Documents viewer",
-                    "author": "elastos",
-                    "role": "viewer",
-                    "type": capsule_type,
-                    "entrypoint": entrypoint
-                }))
-                .unwrap(),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
             )
             .unwrap();
+            assert!(
+                load_capsule_manifest(&doc_dir, "documents").is_some(),
+                "legacy {capsule_type} documents fixture must pass manifest validation"
+            );
 
             activate_test_capsule(data, "doc-note");
             let note_dir = data.join("capsules/doc-note");
@@ -1097,6 +1107,54 @@ mod tests {
                 "legacy {capsule_type} documents bound content must not resolve"
             );
         }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        activate_test_capsule(data, "notes-viewer");
+        let viewer_dir = data.join("capsules/notes-viewer");
+        fs::create_dir_all(viewer_dir.join("browser")).unwrap();
+        fs::write(
+            viewer_dir.join("browser/index.html"),
+            "<!doctype html><title>Notes</title>",
+        )
+        .unwrap();
+        fs::write(
+            viewer_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "notes-viewer",
+                "version": "0.1.0",
+                "description": "Legacy notes viewer",
+                "author": "elastos",
+                "role": "viewer",
+                "type": "web-projection",
+                "runtime_abi": "elastos.runtime-projection/v1",
+                "bus_contract": "elastos.runtime-projection/v1",
+                "execution": "web-projection",
+                "projections": ["web"],
+                "entrypoint": "browser/index.html"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_capsule_manifest(&viewer_dir, "notes-viewer").is_some(),
+            "unlisted web-projection viewer fixture must pass manifest validation"
+        );
+        assert!(
+            load_browser_capsule(&viewer_dir, "notes-viewer").is_some(),
+            "equivalent unlisted web-projection viewer must load"
+        );
+        assert!(
+            resolve_browser_capsule(data, "notes-viewer").is_ok(),
+            "equivalent unlisted web-projection viewer must resolve"
+        );
+        assert!(
+            list_launchable_browser_capsules(data)
+                .iter()
+                .any(|capsule| capsule.name == "notes-viewer"),
+            "equivalent unlisted web-projection viewer must appear in discovery"
+        );
     }
 
     use crate::api::gateway::WALLET_WALLETCONNECT_CAPSULE_ID;

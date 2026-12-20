@@ -1160,13 +1160,24 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/setup.rs",
-            function: "ensure_capsule_component_for_home_launch",
+            function: "ensure_capsule_component_for_home_launch_with_contract",
             call: "component install",
             class: "n/a",
             checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-install-only",
-            evidence: ["download_", "component("].concat(),
+            evidence: ["download_component_with_", "contract("].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/setup.rs",
+            function: "download_component",
+            call: "component install",
+            class: "n/a",
+            checks: "CID+DID+closure",
+            trust_root: "release-signature",
+            verified_when: "at-install-only",
+            evidence: ["download_component_with_", "contract("].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -2415,7 +2426,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 144);
+    assert_eq!(columns.len(), 145);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&3)
@@ -2423,7 +2434,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&71));
+    assert_eq!(classes.get("n/a"), Some(&72));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2438,12 +2449,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&27));
-        assert_eq!(roots.get("release-signature"), Some(&51));
+        assert_eq!(roots.get("release-signature"), Some(&52));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&37));
-        assert_eq!(roots.get("release-signature"), Some(&41));
+        assert_eq!(roots.get("release-signature"), Some(&42));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2466,7 +2477,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
-    assert_eq!(times.get("at-install-only"), Some(&7));
+    assert_eq!(times.get("at-install-only"), Some(&8));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
     // Main's 34 never rows, minus the seven this slice moved to at-every-start.
     assert_eq!(times.get("never"), Some(&27));
