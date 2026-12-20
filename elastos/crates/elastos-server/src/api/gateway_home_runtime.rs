@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::{archive_launch_path, is_object_uri_v2_app};
 
 const HOME_LAUNCH_ALIASES: &[(&str, &str)] = &[("home-agent", "assistant")];
 
@@ -160,6 +161,20 @@ pub(super) async fn home_launch(
             Json(serde_json::json!({ "error": "Home target not found" })),
         ));
     };
+    // The web viewer still owns its query until it becomes a typed frame.
+    let selected = req.query.get("uri").filter(|uri| !uri.trim().is_empty());
+    let selection = match (target, target_summary.attach_kind.as_str(), selected) {
+        ("archive-manager", "component", Some(uri)) => {
+            archive_launch_path(&state.data_dir, context.principal_id(), uri).map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": err.to_string()})),
+                )
+            })?;
+            Some(ObjectSelection::Archive(uri))
+        }
+        _ => document.as_ref().map(ObjectSelection::Document),
+    };
     // Check a signed viewer before minting the launch token for it.
     if let Some(viewer) = target_summary.viewer.clone() {
         let required =
@@ -224,13 +239,13 @@ pub(super) async fn home_launch(
     let launch = if local_frame {
         // Runtime checks the walked component's signature, requirements and
         // install CID. Its refusal is a failed launch with an empty route.
-        launch_runtime_home_target(&state.data_dir, target, &context, document.as_ref(), true).await
+        launch_runtime_home_target(&state.data_dir, target, &context, selection, true).await
     } else {
         launch_runtime_backed_home_target(
             &state.data_dir,
             target_summary.target.as_str(),
             &context,
-            document.as_ref(),
+            selection,
         )
         .await
         .map_err(home_package_error)?
@@ -268,12 +283,13 @@ pub(super) async fn home_launch(
             )
         })?
     };
+    let public_name = target_summary.target.as_str();
     let capsule_id =
-        if target_summary.target == "documents" && target_summary.attach_kind == "component" {
+        if is_object_uri_v2_app(public_name) && target_summary.attach_kind == "component" {
             launch
                 .as_ref()
                 .and_then(|summary| summary.capsule_id.as_ref())
-                .map(|_| "documents".to_string())
+                .map(|_| public_name.to_owned())
         } else {
             launch
                 .as_ref()
@@ -627,11 +643,22 @@ pub(super) fn runtime_owns_local_frame(
             .is_some_and(|local| local.0 == target.target)
 }
 
+pub(super) enum ObjectSelection<'a> {
+    Document(&'a crate::documents::AuthorizedDocumentLaunch),
+    Archive(&'a str),
+}
+
+impl<'a> From<&'a crate::documents::AuthorizedDocumentLaunch> for ObjectSelection<'a> {
+    fn from(doc: &'a crate::documents::AuthorizedDocumentLaunch) -> Self {
+        Self::Document(doc)
+    }
+}
+
 pub(super) async fn launch_runtime_backed_home_target(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    document_uri: Option<ObjectSelection<'_>>,
 ) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         if err.is::<crate::setup::CapsuleAdmissionRefused>() {
@@ -650,7 +677,7 @@ async fn launch_runtime_home_target(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    document_uri: Option<ObjectSelection<'_>>,
     local_frame: bool,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     let Some(capsule_dir) = resolve_capsule_dir(data_dir, target) else {
@@ -722,7 +749,7 @@ async fn launch_runtime_home_target(
             &runtime_capsule_dir,
             &manifest.name,
             context,
-            document_uri.filter(|_| target == "documents"),
+            document_uri.filter(|_| is_object_uri_v2_app(target)),
             |request| send_runtime_capsule_launch(data_dir, request),
         )
         .await
@@ -761,31 +788,40 @@ fn materialize_source_wasm_capsule_for_runtime(
 
 /// Check and sign the Gateway launch request, then deliver it through the
 /// caller's transport. The HTTP caller and the in-process journey use this entry.
-pub(super) async fn launch_runtime_capsule<F, Fut>(
+pub(super) async fn launch_runtime_capsule<'a, F, Fut>(
     data_dir: &FsPath,
     capsule_dir: &FsPath,
     capsule_name: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    document_uri: Option<impl Into<ObjectSelection<'a>>>,
     send: F,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome>
 where
     F: FnOnce(serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<GatewayRuntimeLaunchOutcome>>,
 {
-    if document_uri.is_some() && capsule_name != "documents" {
+    if document_uri.is_some() && !is_object_uri_v2_app(capsule_name) {
         anyhow::bail!("document_launch_actor_mismatch");
     }
-    // The token carries the URI authorization accepted. The runtime resolves
-    // that to the readable object when it checks the grant.
-    let document_uri = document_uri
-        .map(|document| document.grant_uri(data_dir, context.principal_id()))
-        .transpose()?;
+    let principal = context.principal_id();
+    let selected = match document_uri.map(Into::into) {
+        None => capsule_name,
+        Some(ObjectSelection::Document(doc)) => doc.grant_uri(data_dir, principal)?,
+        Some(ObjectSelection::Archive(uri)) if capsule_name == "archive-manager" => uri,
+        Some(ObjectSelection::Archive(_)) => anyhow::bail!("document_launch_actor_mismatch"),
+    };
+    // Archive grants name a rooted Library path. Runtime restores the fixed
+    // localhost scheme and checks this same file in the trusted Home.
+    let selected = if capsule_name == "archive-manager" && selected != capsule_name {
+        archive_launch_path(data_dir, principal, selected)?
+    } else {
+        selected
+    };
     let request = serde_json::json!({
         "path": capsule_dir.display().to_string(),
         "launch_grant": issue_home_projection_launch_token_with_context(
             data_dir,
-            document_uri.unwrap_or(capsule_name),
+            selected,
             capsule_name,
             context,
         )?,
@@ -2654,6 +2690,117 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn launch_runtime_capsule_accepts_authorized_uri_for_archive_manager() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        let (context, _) = home_grant(&data);
+        let owner = context.principal_id();
+        let root = crate::auth::store_test_principal_root_protection(dir, owner).localhost_root;
+        let uri = format!("{root}/Downloads/selection.md");
+        let path = elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"selected object").unwrap();
+        let approved = crate::documents::authorize_launch_uri(dir, owner, &uri).unwrap();
+        let app = "archive-manager";
+        let result = launch_runtime_capsule(
+            dir,
+            &dir.join(app),
+            app,
+            &context,
+            Some(&approved),
+            |request| async move {
+                let grant = request["launch_grant"].as_str().unwrap();
+                let checked = require_carried_home_launch_token(dir, grant, &[app])?;
+                assert_eq!(checked.context.principal_id(), owner);
+                let selected = checked.launch_context.selected_resource;
+                assert_eq!(format!("localhost://{selected}"), uri);
+                assert_eq!(checked.launch_context.executable_actor, app);
+                assert!(request.get("uri").is_none());
+                Ok(GatewayRuntimeLaunchOutcome::default())
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_selection_reaches_the_owner_component() {
+        use crate::runtime::tests::{people_runtime, wait_v2_status};
+        use axum::Extension;
+        let (runtime, data) = people_runtime().await;
+        let runtime = std::sync::Arc::new(runtime);
+        let dir = data.path();
+        let app = "archive-manager";
+        let folder = dir.join(app);
+        std::fs::rename(dir.join("people"), &folder).unwrap();
+        let manifest = folder.join("capsule.json");
+        let source = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(manifest, source.replace("people", app)).unwrap();
+        let (context, _) = home_grant(&data);
+        let owner = context.principal_id();
+        let root = crate::auth::store_test_principal_root_protection(dir, owner).localhost_root;
+        let uri = format!("{root}/Downloads/My Archive.ZIP");
+        let path = elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"selected").unwrap();
+        let invalid = ["", "a/./b", "a/../b", "a//b", "a?b", "a#b", "a*b", "a\nb"];
+        for name in invalid {
+            let bad = format!("{root}/Downloads/{name}");
+            let error = archive_launch_path(dir, owner, &bad).unwrap_err();
+            assert_eq!(error.to_string(), "document_launch_uri_unauthorized");
+        }
+        let foreign = archive_launch_path(dir, "person:local:other", &uri).unwrap_err();
+        assert_eq!(foreign.to_string(), "document_launch_uri_unauthorized");
+        let long = "x".repeat(crate::documents::DOCUMENT_URI_MAX_BYTES + 1);
+        let error = archive_launch_path(dir, owner, &long).unwrap_err();
+        assert_eq!(error.to_string(), "document_launch_uri_too_long");
+        let send = async |request| {
+            let response = crate::api::routes::launch_capsule(
+                Extension(runtime.clone()),
+                Extension(std::sync::Arc::new(
+                    elastos_runtime::primitives::audit::AuditLog::new(),
+                )),
+                Extension(Some(dir.to_owned())),
+                None,
+                Json(serde_json::from_value(request)?),
+            )
+            .await
+            .map_err(|(_, reason)| anyhow::anyhow!(reason))?;
+            let body = serde_json::to_value(response.0)?;
+            let id = body["id"].as_str().unwrap().to_owned();
+            Ok(GatewayRuntimeLaunchOutcome {
+                capsule_id: Some(id),
+                ..Default::default()
+            })
+        };
+        let open = async |selected: Option<ObjectSelection<'_>>| {
+            launch_runtime_capsule(dir, &folder, app, &context, selected, send)
+                .await
+                .map(|out| out.capsule_id.unwrap())
+        };
+        assert_eq!(
+            open(None).await.unwrap_err().to_string(),
+            "Select an archive to open."
+        );
+        let id = open(Some(ObjectSelection::Archive(&uri))).await.unwrap();
+        let running = wait_v2_status(&runtime, &id, true).await;
+        assert_eq!(running.status, "running");
+        let provider = runtime.component_guests().unwrap();
+        let handle = running.handle.unwrap();
+        assert_eq!(
+            provider.launch_document(&handle.id).await.as_deref(),
+            Some(uri.as_str())
+        );
+        assert_eq!(open(None).await.unwrap(), id);
+        let next = open(Some(ObjectSelection::Archive(&uri))).await.unwrap();
+        assert_ne!(next, id);
+        assert_eq!(wait_v2_status(&runtime, &id, false).await.status, "stopped");
+        runtime.stop_capsule_by_id(&next).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn agent_plane_post_dispatch_task_ended_keeps_transport_error() {
         let dir = tempfile::tempdir().unwrap();
         crate::api::agent_plane::arm_task_fault(dir.path(), crate::api::agent_plane::TASK_ENDED);
@@ -2694,9 +2841,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn home_token_projection_lapsed_grant_returns_unauthorized() {
-        let data = tempfile::tempdir().unwrap();
+    fn home_grant(
+        data: &tempfile::TempDir,
+    ) -> (
+        HomeLaunchTokenContext,
+        elastos_runtime::auth::AuthSessionGrantV1,
+    ) {
         let context = HomeLaunchTokenContext::for_test(
             "person:local:alice",
             "auth:alice",
@@ -2705,7 +2855,7 @@ mod tests {
             crate::auth::PrincipalKind::Human,
         );
         let now = now_ts();
-        let mut grant = elastos_runtime::auth::AuthSessionGrantV1 {
+        let grant = elastos_runtime::auth::AuthSessionGrantV1 {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
             principal_id: context.principal_id().to_string(),
             session_id: context.session_id.clone(),
@@ -2718,6 +2868,14 @@ mod tests {
         // The verifier reads the principal's stored root; give the fixture one.
         crate::auth::store_test_human_principal(data.path(), context.principal_id());
         crate::auth::store_session_grant(data.path(), grant.clone()).unwrap();
+        (context, grant)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_token_projection_lapsed_grant_returns_unauthorized() {
+        let data = tempfile::tempdir().unwrap();
+        let (context, mut grant) = home_grant(&data);
         let token =
             issue_home_launch_token_with_context(data.path(), HOME_CAPSULE_ID, &context).unwrap();
         let mut headers = HeaderMap::new();

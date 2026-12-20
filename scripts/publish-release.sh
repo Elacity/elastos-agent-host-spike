@@ -684,11 +684,34 @@ with open(archive, "wb") as output:
 PY
 }
 
+component_icon_dir() {
+    python3 - "$1" <<'PY'
+import json
+from pathlib import Path, PureWindowsPath
+import sys
+
+root = Path(sys.argv[1]).resolve(strict=True)
+manifest = json.loads((root / "capsule.json").read_text(encoding="utf-8"))
+if "icon" not in manifest:
+    sys.exit(0)
+icon = manifest["icon"]
+if (not isinstance(icon, str) or not icon.strip() or PureWindowsPath(icon).drive
+        or any(part in ("", ".", "..") for part in icon.split("/"))
+        or any(c in "\\?#[]" or ord(c) < 32 for c in icon)):
+    sys.exit("Invalid component icon directory")
+directory = root / icon
+if (not directory.is_dir() or directory.resolve() != directory
+        or any(entry.is_symlink() for entry in directory.rglob("*"))):
+    sys.exit("Invalid component icon directory")
+print(icon)
+PY
+}
+
 stage_wasm_capsule() {
     local capsule_name="$1"
     local capsule_dir="$2"
     local dest="$3"
-    local entrypoint runtime_abi built_wasm candidates candidate
+    local entrypoint runtime_abi built_wasm candidates candidate icon_dir=""
 
     entrypoint=$(capsule_manifest_field "$capsule_name" "entrypoint")
     [[ -n "$entrypoint" ]] || die "${capsule_name} capsule manifest missing entrypoint"
@@ -702,6 +725,7 @@ stage_wasm_capsule() {
     fi
 
     if [[ "$runtime_abi" == "elastos.component/v1" ]]; then
+        icon_dir=$(component_icon_dir "$capsule_dir") || return
         ensure_rust_target_installed "wasm32-unknown-unknown" || return
         info "  Building ${capsule_name} Component..." >&2
         scripts/build-component-capsule.sh "$capsule_dir" >&2 || return
@@ -727,8 +751,8 @@ stage_wasm_capsule() {
         mkdir -p "${dest}/browser" || return
         copy_clean_capsule_tree "${capsule_dir}/browser" "${dest}/browser" || return
     fi
-    if [[ "$capsule_name" == "documents" && "$runtime_abi" == "elastos.component/v1" ]]; then
-        copy_clean_capsule_tree "${capsule_dir}/icons" "${dest}/icons" || return
+    if [[ -n "$icon_dir" ]]; then
+        copy_clean_capsule_tree "${capsule_dir}/${icon_dir}" "${dest}/${icon_dir}" || return
     fi
     if [[ "$capsule_name" == wallet-walletconnect && -d "${capsule_dir}/vendor" ]]; then
         copy_clean_capsule_tree "${capsule_dir}/vendor" "${dest}/vendor" || return

@@ -235,6 +235,47 @@ impl RetentionSweeper {
     }
 }
 
+pub(crate) fn is_object_uri_v2_app(name: &str) -> bool {
+    matches!(name, "documents" | "archive-manager")
+}
+
+/// Archive selections use Library's file and envelope checks without the
+/// Markdown/text extension filter. Only a canonical local object can be signed.
+pub(crate) fn archive_launch_path<'a>(
+    dir: &Path,
+    principal: &str,
+    uri: &'a str,
+) -> anyhow::Result<&'a str> {
+    if uri.len() > crate::documents::DOCUMENT_URI_MAX_BYTES {
+        anyhow::bail!("document_launch_uri_too_long");
+    }
+    let path = uri
+        .strip_prefix("localhost://")
+        .filter(|path| {
+            !path.contains(['*', '?', '#'])
+                && !path.bytes().any(|c| c.is_ascii_control())
+                && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        })
+        .ok_or_else(|| anyhow::anyhow!("document_launch_uri_unauthorized"))?;
+    crate::library::authorize_document_launch_object(dir, principal, uri, false)
+        .map_err(|_| anyhow::anyhow!("document_launch_uri_unauthorized"))?;
+    Ok(path)
+}
+
+pub(crate) fn selection_required(name: &str) -> &'static str {
+    if name == "archive-manager" {
+        "Select an archive to open."
+    } else {
+        DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT
+    }
+}
+
+fn object_uri_component(manifest: &CapsuleManifest) -> bool {
+    is_object_uri_v2_app(&manifest.name)
+        && manifest.is_component_capsule()
+        && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+}
+
 fn single_v2_app(manifest: &CapsuleManifest) -> bool {
     manifest.is_component_capsule()
         && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
@@ -4807,21 +4848,17 @@ impl Runtime {
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
         }
-        if document_uri.is_some()
-            && (manifest.name != "documents"
-                || manifest.bus_contract.as_deref()
-                    != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT))
-        {
-            return Err(ElastosError::InvalidManifest(
-                "document launch requires the Documents Bus v2 capsule".into(),
-            ));
+        if document_uri.is_some() && !object_uri_component(&manifest) {
+            let reason = match manifest.name.as_str() {
+                "documents" => "document launch requires the Documents Bus v2 capsule",
+                "archive-manager" => "Opening an archive requires the Archive Bus v2 capsule.",
+                _ => "This app cannot open a selected file.",
+            };
+            return Err(ElastosError::InvalidManifest(reason.into()));
         }
-        if document_uri.is_none()
-            && manifest.name == "documents"
-            && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if document_uri.is_none() && object_uri_component(&manifest) {
             return Err(ElastosError::InvalidManifest(
-                DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into(),
+                selection_required(&manifest.name).into(),
             ));
         }
         if grant_name.is_some_and(|name| manifest.name != name) {
@@ -5920,11 +5957,6 @@ impl Runtime {
         Ok(())
     }
 
-    async fn live_documents(&self, principal: &str) -> Vec<RunningCapsuleInfo> {
-        self.live_residents_matching("documents", |id| id == principal)
-            .await
-    }
-
     async fn live_residents_matching<F>(
         &self,
         name: &str,
@@ -5945,8 +5977,10 @@ impl Runtime {
             .collect()
     }
 
-    async fn stop_documents_residents(&self, principal: &str) -> Result<()> {
-        let live = self.live_documents(principal).await;
+    async fn stop_object_residents(&self, name: &str, principal: &str) -> Result<()> {
+        let live = self
+            .live_residents_matching(name, |id| id == principal)
+            .await;
         for info in live {
             self.stop_capsule_with_reason(&info.id, "replaced").await?;
         }
@@ -5967,35 +6001,29 @@ impl Runtime {
             .clone()
     }
 
-    /// The turn for this person's Documents opens, when this start is one.
+    /// The turn for this person's selected file opens, when this start is one.
     /// Other capsules do not take it. The caller holds it across replacement
     /// and registration, then drops it.
-    fn documents_resident_turn(
+    fn object_resident_turn(
         &self,
         handle: &CapsuleHandle,
         principal: Option<&str>,
     ) -> Option<LaunchTurn> {
-        if handle.manifest.name != "documents"
-            || handle.manifest.bus_contract.as_deref()
-                != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if !object_uri_component(&handle.manifest) {
             return None;
         }
         let principal = principal?;
         Some(self.resident_turn_for_principal(BridgePrincipal::turn_key_for_id(principal)))
     }
 
-    /// A document open replaces every live Documents resident for this person.
+    /// A file open replaces only this person's residents of the same viewer.
     /// The activation being started is not registered yet, so it is not stopped.
-    async fn replace_documents_resident(
+    async fn replace_object_resident(
         &self,
         handle: &CapsuleHandle,
         principal: Option<&str>,
     ) -> Result<()> {
-        if handle.manifest.name != "documents"
-            || handle.manifest.bus_contract.as_deref()
-                != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        if !object_uri_component(&handle.manifest) {
             return Ok(());
         }
         let Some(component) = &self.component_provider else {
@@ -6007,7 +6035,8 @@ impl Runtime {
         let Some(principal) = principal else {
             return Ok(());
         };
-        self.stop_documents_residents(principal).await
+        self.stop_object_residents(&handle.manifest.name, principal)
+            .await
     }
 
     pub(crate) fn activation_is_stopping(&self, id: &str) -> bool {
@@ -6046,13 +6075,14 @@ impl Runtime {
     }
 
     /// Dock and Launcher share the turn a file open holds across replacement.
-    pub(crate) async fn reuse_documents_resident(
+    pub(crate) async fn reuse_object_resident(
         &self,
+        name: &str,
         principal: &crate::resource_bridge::BridgePrincipal,
     ) -> Result<Option<RunningCapsuleInfo>> {
         let turn = self.resident_turn_for_principal(principal.turn_key());
         let _guard = turn.lock().await;
-        self.reuse_single_resident("documents", principal).await
+        self.reuse_single_resident(name, principal).await
     }
 
     /// Under the caller's launch turn, keep the live resident with a visible frame.
@@ -6067,14 +6097,17 @@ impl Runtime {
         let running: Vec<_> = live
             .into_iter()
             .filter(|info| {
-                name == "documents"
-                    || info
-                        .handle
-                        .as_ref()
-                        .is_some_and(|h| single_v2_app(&h.manifest))
+                info.handle.as_ref().is_some_and(|h| {
+                    object_uri_component(&h.manifest) || single_v2_app(&h.manifest)
+                })
             })
             .filter(|info| !self.activation_is_stopping(&info.id))
             .collect();
+        if is_object_uri_v2_app(name) && running.len() > 1 {
+            return Err(ElastosError::InvalidManifest(
+                "the app has multiple activations".into(),
+            ));
+        }
         if running.is_empty() {
             return Ok(None);
         }
@@ -6168,12 +6201,12 @@ impl Runtime {
         handle.args = args;
 
         if let Some(component) = detached_component {
-            let documents_turn = self.documents_resident_turn(handle, principal_id.as_deref());
-            let _documents_guard = match documents_turn.as_ref() {
+            let object_turn = self.object_resident_turn(handle, principal_id.as_deref());
+            let object_guard = match object_turn.as_ref() {
                 Some(turn) => Some(turn.lock().await),
                 None => None,
             };
-            self.replace_documents_resident(handle, principal_id.as_deref())
+            self.replace_object_resident(handle, principal_id.as_deref())
                 .await?;
             // The concurrent-open test yields here. The person's turn is still
             // held, so the other open cannot pass the resident check yet.
@@ -6206,7 +6239,7 @@ impl Runtime {
                 component,
                 held.expect("detached context"),
             );
-            drop(_documents_guard);
+            drop(object_guard);
             return Ok(());
         }
 
@@ -12706,7 +12739,9 @@ pub(crate) mod tests {
         );
         left_end.unwrap();
         right_end.unwrap();
-        let live = runtime.live_documents(principal).await;
+        let live = runtime
+            .live_residents_matching("documents", |id| id == principal)
+            .await;
         assert_eq!(live.len(), 1, "{live:?}");
         let survivor = live[0].id.clone();
         let left_id = left.id.0.clone();
@@ -12843,7 +12878,10 @@ pub(crate) mod tests {
         assert_eq!(staged.status, CAPSULE_RUNNING);
         assert!(staged.ended_at.is_none(), "{staged:?}");
         assert!(!runtime.activation_stop_requested_for_test(&id));
-        let reused = runtime.reuse_documents_resident(&person).await.unwrap();
+        let reused = runtime
+            .reuse_object_resident("documents", &person)
+            .await
+            .unwrap();
         assert!(reused.is_none(), "a staged stop was launched: {reused:?}");
         hold.release_one();
         tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered())
@@ -12853,7 +12891,10 @@ pub(crate) mod tests {
         assert_eq!(committed.status, CAPSULE_RUNNING);
         assert!(committed.ended_at.is_none(), "{committed:?}");
         assert!(runtime.activation_stop_requested_for_test(&id));
-        let reused = runtime.reuse_documents_resident(&person).await.unwrap();
+        let reused = runtime
+            .reuse_object_resident("documents", &person)
+            .await
+            .unwrap();
         assert!(
             reused.is_none(),
             "a committed stop was launched: {reused:?}"
@@ -12922,7 +12963,7 @@ pub(crate) mod tests {
             .expect("the stop did not reach the provider");
         let person = BridgePrincipal::for_test(principal);
         let reused = runtime
-            .reuse_documents_resident(&person)
+            .reuse_object_resident("documents", &person)
             .await
             .unwrap()
             .unwrap();
@@ -12933,7 +12974,7 @@ pub(crate) mod tests {
             .await
             .expect("the stop did not commit");
         let reused = runtime
-            .reuse_documents_resident(&person)
+            .reuse_object_resident("documents", &person)
             .await
             .unwrap()
             .unwrap();
@@ -13001,7 +13042,7 @@ pub(crate) mod tests {
         let reusing = Arc::clone(&runtime);
         let reuse_task = tokio::spawn(async move {
             reusing
-                .reuse_documents_resident(&BridgePrincipal::for_test(principal))
+                .reuse_object_resident("documents", &BridgePrincipal::for_test(principal))
                 .await
         });
         let answered = tokio::time::timeout(std::time::Duration::from_millis(300), async {

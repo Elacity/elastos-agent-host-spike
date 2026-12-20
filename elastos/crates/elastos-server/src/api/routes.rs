@@ -14,7 +14,7 @@ use elastos_runtime::primitives::SecureTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::resource_bridge::BridgePrincipal;
-use crate::runtime::Runtime;
+use crate::runtime::{is_object_uri_v2_app, selection_required, Runtime};
 
 const SERVER_VERSION: &str = env!("ELASTOS_VERSION");
 
@@ -495,6 +495,9 @@ async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<Strin
         }
         return Ok(first.id.clone());
     }
+    if is_object_uri_v2_app(app) {
+        return Err("the app is not running");
+    }
     if let Some(exact) = capsules.iter().find(|c| c.id == app) {
         if exact.principal.as_deref() != Some(caller) {
             return Err("the frame belongs to another principal");
@@ -665,14 +668,17 @@ pub async fn launch_capsule(
             (Some(launcher), Some(admission), None, None, Some(audit))
         }
     };
-    if document_uri.is_none() && grant_name.as_deref() == Some("documents") {
+    if let Some(name) = grant_name
+        .as_deref()
+        .filter(|name| document_uri.is_none() && is_object_uri_v2_app(name))
+    {
         let Some(launcher) = launcher.as_ref() else {
             return Err((
                 StatusCode::BAD_REQUEST,
-                crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
+                selection_required(name).to_string(),
             ));
         };
-        return match runtime.reuse_documents_resident(launcher).await {
+        return match runtime.reuse_object_resident(name, launcher).await {
             Ok(Some(info)) => Ok(Json(LaunchResponse {
                 id: info.id.clone(),
                 name: info.name,
@@ -681,7 +687,7 @@ pub async fn launch_capsule(
             })),
             Ok(None) => Err((
                 StatusCode::BAD_REQUEST,
-                crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
+                selection_required(name).to_string(),
             )),
             Err(err) => Err((StatusCode::BAD_REQUEST, err.to_string())),
         };
@@ -884,6 +890,21 @@ fn principal_from_capsule_name(
         &[capsule_name],
     )
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    if capsule_name == "archive-manager" {
+        // The shell check above owns the bridge principal. Read the signed
+        // selection from that same grant, never from a request field.
+        let token =
+            super::gateway::require_carried_home_launch_token(data_dir, &grant, &[capsule_name])
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+        let selected = token.launch_context.selected_resource;
+        if selected != capsule_name {
+            let uri = format!("localhost://{selected}");
+            let dir = super::gateway::home_launch_auth_data_dir(data_dir);
+            crate::runtime::archive_launch_path(&dir, token.context.principal_id(), &uri)
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+            return Ok((Some(principal), Some(uri)));
+        }
+    }
     Ok((Some(principal), document))
 }
 
@@ -1757,6 +1778,56 @@ pub(crate) mod tests {
         let starting = entry("new", guest, "starting");
         runtime.register_capsule(starting).await;
         assert_eq!(resolve("people").await, None);
+    }
+
+    #[test]
+    fn object_viewer_names_are_exact() {
+        let case = ["ARCHIVE-MANAGER", "archiveManager", "Archive-Manager"];
+        let paths = ["archives", "", ".", "..", "[::1]", "a?", "a#"];
+        for name in case.into_iter().chain(paths) {
+            assert!(!is_object_uri_v2_app(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resident_app_id_resolves_archive_manager_for_owner() {
+        let (runtime, _dir) = crate::runtime::tests::people_runtime().await;
+        let app = "archive-manager";
+        let entry = |id: &str, name: &str, owner: &str| crate::runtime::RunningCapsuleInfo {
+            id: id.into(),
+            name: name.into(),
+            status: "running".into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: id.into(),
+            principal: Some(owner.into()),
+            cause: None,
+            ended_at: None,
+        };
+        runtime
+            .register_capsule(entry("foreign", app, "other"))
+            .await;
+        runtime.register_capsule(entry("mine", app, "owner")).await;
+        assert_eq!(
+            resident_app_id(&runtime, app, "owner").await.as_deref(),
+            Some("mine")
+        );
+        runtime
+            .register_capsule(entry("second", app, "owner"))
+            .await;
+        assert_eq!(
+            resolve_app(&runtime, app, "owner").await,
+            Err("the app has multiple activations")
+        );
+        // An unrelated instance id cannot stand in for an absent public name.
+        runtime
+            .register_capsule(entry(app, "people", "guest"))
+            .await;
+        assert_eq!(resident_app_id(&runtime, app, "guest").await, None);
+        assert_eq!(
+            resolve_app(&runtime, app, "guest").await,
+            Err("the app is not running")
+        );
     }
 
     #[tokio::test]
