@@ -10,6 +10,16 @@ import { checkProductData, validateProductWording, parsePublishData, validatePub
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
+test("archive-manager depends on the shared frame rules", () => {
+  const path = join(root, "capsules/archive-manager/Cargo.toml");
+  assert.ok(readdirSync(dirname(path)).includes("Cargo.toml"), "archive-manager needs Cargo.toml");
+  const manifest = readFileSync(path, "utf8");
+  const usesRules = text => /^elastos-frame-rules\s*=/m.test(text.split(/^\[dependencies\]$/m)[1]?.split(/^\[/m)[0] ?? "");
+  assert.ok(usesRules(manifest));
+  assert.ok(!usesRules(manifest.replace("elastos-frame-rules", "other")));
+  assert.ok(!usesRules(manifest.replace("[dependencies]", "[dev-dependencies]")));
+});
+
 test("product wording uses the rejected terms list across release, docs and capsule sources", () => {
   const dir = mkdtempSync(join(tmpdir(), "product-wording-"));
   try {
