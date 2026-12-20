@@ -1613,6 +1613,9 @@ mod tests {
         let denied = Some(StatusCode::FORBIDDEN);
         for (scope, uri, status) in [
             (local, offers, None),
+            (offers, local, None),
+            (resource, offers, denied),
+            ("elastos://chain/esc/balance", local, denied),
             (local, "elastos://model/runs", denied),
             ("elastos://*", offers, denied),
             ("localhost://*", local, denied),
@@ -1628,6 +1631,11 @@ mod tests {
                 assert_eq!(
                     result.unwrap_err().1,
                     "This capability must name a provider."
+                );
+            } else if scope == resource || scope.starts_with("elastos://chain/") {
+                assert_eq!(
+                    result.unwrap_err().1,
+                    format!("Capability denied: wrong resource: expected {scope}, got {local}")
                 );
             }
         }

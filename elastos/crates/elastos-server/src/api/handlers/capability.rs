@@ -1131,6 +1131,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ns1_http_refuses_localhost_as_a_service_before_queueing() {
+        let state = test_state();
+        let session = Session::new_capsule("reader".into());
+        for uri in [
+            "localhost://localhost/x",
+            "elastos://localhost/x",
+            "localhost://./LocalHost?x",
+            "elastos://LOCALHOST#x",
+        ] {
+            let reply = service_ask(&state, &session, uri, "read").await;
+            assert_eq!(reply.status, "denied", "{uri}");
+            assert_eq!(
+                reply.reason.as_deref(),
+                Some("Choose a local file root or a valid provider name.")
+            );
+            assert!(reply.request_id.is_none() && reply.token.is_none());
+        }
+        assert!(state.pending_store.list_requests().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn ns1_http_checks_local_approval_names() {
         let state = test_state();
         let session = Session::new_capsule("browser".into());

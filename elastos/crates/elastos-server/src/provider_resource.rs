@@ -7,10 +7,11 @@
 //! Localhost operations live in one table in this file. The resource builder
 //! and the action map both read that table. Webspace reads the same actions.
 
-use crate::resource_bridge::{LAUNCH_CONTENT, LAUNCH_CONTENT_PATTERN, LAUNCH_OUTPUT};
-use elastos_common::localhost::{
-    canonicalize_resource_uri, parse_local_service_uri, rooted_localhost_uri,
+use crate::resource_bridge::{
+    canonical_provider_scheme, local_service_name, LAUNCH_CONTENT, LAUNCH_CONTENT_PATTERN,
+    LAUNCH_OUTPUT,
 };
+use elastos_common::localhost::{canonicalize_resource_uri, rooted_localhost_uri};
 use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -21,9 +22,11 @@ pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
 /// explicit local service can change schemes. The signed scope stays intact.
 pub(crate) fn resource_for_grant(resource: &str, grant: &ResourceId) -> Option<ResourceId> {
     let target = canonicalize_resource_uri(resource);
-    if parse_local_service_uri(&target).is_some() {
+    if local_service_name(&target).is_some() {
         let scope = canonicalize_resource_uri(grant.as_str());
-        parse_local_service_uri(&scope)?;
+        // A file root or chain is a valid scope. Runtime checks the original
+        // token and reports the mismatch against the requested service.
+        canonical_provider_scheme(&scope).ok()?;
         if scope != grant.as_str() {
             let path = target.strip_prefix("localhost://")?;
             return Some(ResourceId::new(format!("elastos://{path}")));

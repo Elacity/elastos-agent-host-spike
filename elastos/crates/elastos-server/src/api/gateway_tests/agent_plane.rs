@@ -2108,6 +2108,71 @@ async fn a_plane_refusal_signs_that_the_grant_was_not_given() {
 }
 
 #[tokio::test]
+async fn ns1_inbox_approves_local_services_for_a_live_agent() {
+    use elastos_runtime::capability::{Action, ResourceId};
+    let home = Home::open();
+    let dir = home._temp.path().join("probe");
+    let agent = home.create_agent("Notes", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let session = home.launch(&agent, &dir).await;
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let (store, _, _) = crate::api::agent_plane::plane_runtime(&home.data)
+        .unwrap()
+        .instance_authority_plane()
+        .unwrap();
+    for (uri, action) in [
+        ("localhost://inspect/submit_agent_plan", Action::Write),
+        ("localhost://model/offers", Action::Read),
+    ] {
+        let ask = store
+            .create_request_with_reason(
+                elastos_runtime::session::SessionId::from_string(&session),
+                ResourceId::new(uri),
+                action,
+                "use the service".into(),
+            )
+            .await;
+        let id = ask.id.as_str();
+        let (seen, summary) = home_http(
+            &gateway.addr,
+            &token,
+            reqwest::Method::GET,
+            "/api/apps/inbox/summary",
+        )
+        .await;
+        let (status, body) = http_approve(&gateway.addr, &token, id).await;
+        assert_eq!(status, 200, "{uri} {body}");
+        assert_eq!(seen, 200, "{summary}");
+        assert!(summary.contains(&format!("capability-approve-request:agent:{id}")));
+        assert!(summary.contains(uri));
+        assert!(usable_grant(&home.data, id).await);
+        let granted = store.get_request(id).await.unwrap();
+        let grant = granted.granted_token().unwrap();
+        assert_eq!(grant.resource().as_str(), uri);
+        assert_eq!(grant.action(), action);
+        assert_eq!(grant.capsule(), session);
+    }
+    let outside = store
+        .create_request_with_reason(
+            elastos_runtime::session::SessionId::from_string(session),
+            ResourceId::new("localhost://UsersAI/other/notes"),
+            Action::Read,
+            "read notes".into(),
+        )
+        .await;
+    let id = outside.id.as_str();
+    let (status, body) = http_approve(&gateway.addr, &token, id).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body,
+        "This request cannot be approved. Choose a service or a file in the agent's own folder."
+    );
+    assert!(store.get_request(id).await.unwrap().is_denied());
+    assert!(!usable_grant(&home.data, id).await);
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
 async fn two_inbox_approvals_mint_one_grant() {
     let home = Home::open();
     let dir = home._temp.path().join("probe");

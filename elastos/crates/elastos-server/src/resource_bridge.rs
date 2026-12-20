@@ -4357,13 +4357,21 @@ fn provider_scheme_for_resource_uri(uri: &str) -> Result<String, String> {
     canonical_provider_scheme(&canonicalize_resource_uri(uri))
 }
 
-fn canonical_provider_scheme(uri: &str) -> Result<String, String> {
+const INVALID_PROVIDER: &str = "Choose a local file root or a valid provider name.";
+
+/// The file provider is selected by a root, never by its own scheme name.
+pub(crate) fn local_service_name(uri: &str) -> Option<&str> {
+    let (name, _) = parse_local_service_uri(uri)?;
+    (name != "localhost").then_some(name)
+}
+
+pub(crate) fn canonical_provider_scheme(uri: &str) -> Result<String, String> {
     if uri.starts_with("localhost://") && rooted_localhost_uri(uri).is_some() {
         return Ok("localhost".into());
     }
     // Only the authority selects a provider. Keep the complete URI for its policy.
     let target = uri.split(['?', '#']).next().unwrap_or_default();
-    if let Some((service, _)) = parse_local_service_uri(target) {
+    if let Some(service) = local_service_name(target) {
         return Ok(service.into());
     }
     let (scheme, rest) = target.split_once("://").unwrap_or_default();
@@ -4377,7 +4385,7 @@ fn canonical_provider_scheme(uri: &str) -> Result<String, String> {
     if scheme == "localhost" && is_elastos_network_name(name) {
         return Err("Use elastos:// for this service.".into());
     }
-    Err("Choose a local file root or a valid provider name.".into())
+    Err(INVALID_PROVIDER.into())
 }
 
 /// Only the launch owner can answer a request under either spelling.
@@ -4400,7 +4408,11 @@ fn asks_for_browser_internet(resource: &str) -> bool {
 }
 
 pub(crate) fn capability_request_refusal(resource: &str) -> Option<(&'static str, &'static str)> {
-    if resource.starts_with("localhost://") && service_parts(resource).next() == Some("*") {
+    let name = service_parts(resource).next();
+    if name.is_some_and(|name| name.eq_ignore_ascii_case("localhost")) {
+        return Some(("unsupported_resource", INVALID_PROVIDER));
+    }
+    if resource.starts_with("localhost://") && name == Some("*") {
         return Some((
             "invalid_resource",
             "Choose a local file root or a specific provider.",
@@ -5385,6 +5397,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ns1_bridge_reserves_localhost_for_file_roots() {
+        for scheme in ["elastos", "localhost"] {
+            for name in [
+                "localhost",
+                "LOCALHOST",
+                "localHost",
+                "localhost?x",
+                "localhost#x",
+            ] {
+                let uri = format!("{scheme}://{name}/x");
+                let message = "Choose a local file root or a valid provider name.";
+                assert_eq!(provider_scheme_for_resource_uri(&uri), Err(message.into()));
+                let err = capability_resource(1, &uri).unwrap_err();
+                assert_eq!(err["response"]["code"], "unsupported_resource");
+                assert_eq!(err["response"]["message"], message);
+            }
+        }
+        assert_eq!(
+            provider_scheme_for_resource_uri("localhost://localhosts/x"),
+            Ok("localhosts".into())
+        );
+    }
+
+    #[test]
     fn ns1_bridge_checks_provider_names_and_chain_paths() {
         let malformed = [
             "", "*", "/object", ".", "..", "./object", "[::1]", "*?object", "?#",
@@ -5402,6 +5438,8 @@ pub(crate) mod tests {
         }
         for (uri, provider) in [
             ("localhost://objects/list", "objects"),
+            ("localhost://models?name=A: B🌍", "models"),
+            ("localhost://my-service#part", "my-service"),
             ("localhost://object?x", "object"),
             ("elastos://object#x", "object"),
             ("localhost://my-service/a: b🌍", "my-service"),
@@ -5501,6 +5539,16 @@ pub(crate) mod tests {
                 "Choose a local file root or a specific provider.",
             ),
             ("localhost://./launch/content/*", "not_found", NO_LAUNCH),
+            (
+                "localhost://localhost/x",
+                "unsupported_resource",
+                "Choose a local file root or a valid provider name.",
+            ),
+            (
+                "elastos://localhost/x",
+                "unsupported_resource",
+                "Choose a local file root or a valid provider name.",
+            ),
             ("localhost://PeEr#x", "unsupported_resource", reserved),
             ("localhost://CARRIER/x", "unsupported_resource", reserved),
             ("elastos://browser/internet", browser, inbox),
@@ -5603,6 +5651,25 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(answer.await.unwrap()["response"]["message"], "test done");
+    }
+
+    #[tokio::test]
+    async fn ns1_bridge_validates_file_and_chain_grants_before_refusing_a_service() {
+        let mut ctx = bridge_context();
+        let uri = "localhost://model/offers";
+        ctx.manifest_capabilities = any_action(vec![uri.into()]);
+        for scope in [
+            "localhost://Users/self/A: B🌍",
+            "elastos://chain/esc/balance",
+        ] {
+            let (grant, token) = once_read_token(&ctx, scope);
+            let request = serde_json::json!({"uri":uri, "operation":"offers_list", "token":token});
+            let reply = authorize_and_dispatch_resource_invoke(&request, &ctx).await;
+            assert_eq!(reply["code"], "capability_denied");
+            assert_eq!(reply["message"], "Capability validation failed");
+            assert_ne!(reply["use_spent"], true);
+            assert!(ctx.capability_manager.can_still_validate(&grant).await);
+        }
     }
 
     #[tokio::test]

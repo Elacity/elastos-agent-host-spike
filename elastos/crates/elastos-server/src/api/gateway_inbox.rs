@@ -523,12 +523,28 @@ fn own_rest<'a>(resource: &'a str, root: &str) -> Option<&'a str> {
     Some(rest)
 }
 
+// Display and approval accept the same service authorities under either
+// spelling. File roots always go through the agent's own folder check.
+fn agent_service(resource: &str) -> bool {
+    use elastos_common::localhost::{canonicalize_resource_uri, ELASTOS_NETWORK_NAMES};
+    if resource.split(['/', '?', '#']).any(|part| part == "..") {
+        return false;
+    }
+    let canonical = canonicalize_resource_uri(resource);
+    crate::resource_bridge::local_service_name(&canonical).is_some()
+        || canonical
+            .strip_prefix("elastos://")
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|name| ELASTOS_NETWORK_NAMES.contains(&name))
+}
+
 fn ask_sentence(agent: &OwnedAgent, ask: &RuntimeCapabilityPendingRequest) -> Option<String> {
     let word = match ask.action.as_str() {
         "read" | "write" => ask.action.as_str(),
         _ => "use",
     };
-    let place = if ask.resource.starts_with("localhost://") {
+    let service = agent_service(&ask.resource);
+    let place = if !service {
         match own_rest(&ask.resource, &agent.root)?.rsplit_once('/') {
             Some((dir, _)) if !dir.is_empty() => format!("{dir} in its own folder"),
             _ => "its own folder".to_string(),
@@ -536,7 +552,7 @@ fn ask_sentence(agent: &OwnedAgent, ask: &RuntimeCapabilityPendingRequest) -> Op
     } else {
         ask.resource.clone()
     };
-    let who = if ask.resource.starts_with("elastos://") {
+    let who = if service {
         format!("{} ({})", agent.name, agent.id)
     } else {
         agent.name.clone()
@@ -1468,11 +1484,11 @@ async fn answer_agent_ask(
         let _ = decide_capability(&coords, request_id, false).await;
         return Err(error);
     }
-    if ask.resource.starts_with("localhost://") && own_rest(&ask.resource, &agent.root).is_none() {
+    if !agent_service(&ask.resource) && own_rest(&ask.resource, &agent.root).is_none() {
         sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
         decide_capability(&coords, request_id, false).await?;
-        anyhow::bail!("a path outside the agent's own folder is not pending");
+        anyhow::bail!("This request cannot be approved. Choose a service or a file in the agent's own folder.");
     }
     // One answer at a time, so two approvals of one ask mint one grant.
     #[cfg(test)]
@@ -2008,6 +2024,71 @@ mod tests {
     }
 
     #[test]
+    fn ns1_inbox_names_the_agent_and_the_local_service() {
+        for (uri, action) in [
+            ("localhost://inspect/submit_agent_plan", "write"),
+            ("localhost://model/offers", "read"),
+            ("localhost://models/list?name=A: B🌍", "read"),
+            ("localhost://my-service/list#part", "read"),
+            ("elastos://model/offers", "read"),
+            ("elastos://chain/esc/balance", "read"),
+        ] {
+            let mut cards = HomeNotificationsSummary::default();
+            let agents = [agent("owner-a")];
+            let asks = [ask(uri, action)];
+            append_agent_asks(&mut cards, "owner-b", &agents, &asks);
+            assert!(cards.entries.is_empty());
+            append_agent_asks(&mut cards, "owner-a", &agents, &asks);
+            assert_eq!(cards.entries.len(), 1, "{uri}");
+            let card = &cards.entries[0];
+            assert_eq!(
+                card.body,
+                format!(
+                    "Notes (agent-1) asks to {action} {uri}. It requests {action} access to {uri}."
+                )
+            );
+            assert_eq!(
+                capability_decision(&card.action_ref.as_ref().unwrap().action_id),
+                Some(("agent:req-1", true))
+            );
+        }
+        let invalid = ["", ".", "..", "[::1]", "*", "chain", "localhost"];
+        let reserved = ["Users", "usersAI", "USERSAI", "MODEL", "myModel"];
+        for authority in invalid.into_iter().chain(reserved) {
+            let uri = format!("localhost://{authority}/other");
+            assert!(
+                ask_sentence(&agent("owner-a"), &ask(&uri, "read")).is_none(),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn ns1_inbox_keeps_invalid_services_out_of_agent_cards() {
+        for uri in [
+            "elastos://model/../UsersAI/other",
+            "localhost://model/../UsersAI/other",
+            "localhost://model/..?x",
+            "elastos://model/..#x",
+            "elastos://localhost/file",
+            "elastos://UsersAI/other",
+            "elastos://*",
+            "elastos://./model/offers",
+            "elastos:///model/offers",
+            "elastos://model?x",
+            "elastos://model#x",
+            "elastos://MODEL/x",
+            "elastos://myModel/x",
+            "elastos://[::1]/x",
+        ] {
+            assert!(
+                ask_sentence(&agent("owner-a"), &ask(uri, "read")).is_none(),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
     fn an_elastos_ask_stays_approvable_for_its_owner() {
         let body = ask_sentence(
             &agent("owner-a"),
@@ -2018,6 +2099,71 @@ mod tests {
         assert!(
             body.contains("access to elastos://inspect/submit_agent_plan."),
             "{body}"
+        );
+    }
+
+    #[cfg(all(unix, feature = "prototype-agents"))]
+    #[tokio::test]
+    async fn ns1_inbox_shows_the_stored_agents_bridge_request() {
+        use crate::resource_bridge::{
+            handle_component_resource_request, tests::open_submit_agent_plan,
+        };
+        use elastos_runtime::capability::{Action, GrantDuration};
+
+        let (home, ctx, agent_id, owner) = open_submit_agent_plan().await.unwrap();
+        let uri = "localhost://inspect/submit_agent_plan";
+        let line = r#"{"id":1,"request":{"type":"request_capability","resource":"elastos://inspect/submit_agent_plan","action":"write"}}"#;
+        let answer = handle_component_resource_request(line, ctx.clone());
+        tokio::pin!(answer);
+        tokio::select! {
+            biased;
+            result = &mut answer => panic!("Expected a pending request, got {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let pending = ctx.pending_store.list_pending().await;
+        assert_eq!(pending.len(), 1);
+        let row = &pending[0];
+        assert_eq!(row.resource.as_str(), uri);
+        assert_eq!(row.action, Action::Write);
+        let ask = RuntimeCapabilityPendingRequest {
+            request_id: row.id.to_string(),
+            session_id: row.session_id.to_string(),
+            agent_id,
+            resource: row.resource.to_string(),
+            action: row.action.to_string(),
+            requested_at: row.requested_at.unix_secs,
+        };
+        let mut cards = HomeNotificationsSummary::default();
+        append_agent_asks(&mut cards, &owner, &owned_agents(home.path()), &[ask]);
+        assert_eq!(cards.entries.len(), 1);
+        let action = &cards.entries[0].action_ref.as_ref().unwrap().action_id;
+        let (target, approve) = capability_decision(action).unwrap();
+        assert!(approve);
+        let id = target.strip_prefix("agent:").unwrap();
+        assert_eq!(id, row.id.as_str());
+        let grant = ctx.capability_manager.grant(
+            row.session_id.as_str(),
+            row.resource.clone(),
+            row.action,
+            Default::default(),
+            None,
+        );
+        ctx.pending_store
+            .grant_request(id, grant, GrantDuration::Session)
+            .await
+            .unwrap();
+        let token = answer.await.unwrap()["response"]["token"].clone();
+        let invoke = serde_json::json!({"id":2,"request":{
+            "type":"resource_invoke", "uri":uri, "operation":"submit_agent_plan", "token":token,
+            "body":{"steps":[{"scheme":"localhost", "operation":"write",
+                "request":{"path":"localhost://UsersAI/self/Documents/plan.md","content":[65]}}]}
+        }});
+        let reply = handle_component_resource_request(&invoke.to_string(), ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply["response"]["result"]["data"]["status"], "pending",
+            "{reply}"
         );
     }
 
