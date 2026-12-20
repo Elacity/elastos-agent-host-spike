@@ -124,9 +124,8 @@ pub struct Supervisor {
     next_cid: Arc<RwLock<u32>>,
     /// crosvm configuration (paths to binary, kernel, etc.)
     crosvm_config: CrosvmConfig,
-    /// Shell session token — only injected into the shell capsule VM
+    /// Runtime session for the host side of the resource bridge.
     shell_token: Option<String>,
-    /// API address injected into VM boot args (set by forward_to_shell)
     api_addr: Option<String>,
     /// Session registry for minting per-capsule tokens
     session_registry: Option<Arc<SessionRegistry>>,
@@ -144,7 +143,7 @@ pub struct Supervisor {
         Option<crate::collaboration_discovery_runtime::CollaborationDiscoveryService>,
     /// Capability manager for minting real tokens in the microVM resource bridge.
     capability_manager: Option<Arc<elastos_runtime::capability::CapabilityManager>>,
-    /// Pending capability request store for shell-mediated approval.
+    /// Pending capability request store for Inbox approval.
     pending_store: Option<Arc<elastos_runtime::capability::pending::PendingRequestStore>>,
     /// Home's grant projection, shared with Runtime and capability handlers.
     host_state: Option<Arc<elastos_compute::providers::HostState>>,
@@ -302,9 +301,7 @@ impl Supervisor {
         }
     }
 
-    /// Set shell session credentials and session registry for minting capsule tokens.
-    /// The shell token is only used for the shell VM itself. Other capsules get
-    /// fresh Capsule-type tokens via the session registry.
+    /// Keep the host token on the bridge. Each guest gets a fresh Capsule session.
     pub fn set_session(
         &mut self,
         shell_token: String,
@@ -368,7 +365,7 @@ impl Supervisor {
         self.capability_manager = Some(capability_manager);
     }
 
-    /// Attach pending request store for shell-mediated capability approval.
+    /// Attach pending request store for Inbox capability approval.
     pub fn set_pending_store(
         &mut self,
         pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
@@ -882,8 +879,7 @@ impl Supervisor {
 
     /// Launch a capsule in a crosvm VM. Returns (handle, vsock_cid).
     ///
-    /// `config` is an opaque JSON payload from the CLI command. For the shell
-    /// capsule, this contains the forwarded command (e.g. `{"command":"chat",...}`).
+    /// `config` is an opaque JSON payload from the CLI command.
     /// It is base64-encoded and passed via the `elastos.command` kernel boot arg.
     async fn launch_capsule(
         &self,
@@ -1034,28 +1030,10 @@ impl Supervisor {
             }
         }
 
-        // Inject session credentials — shell gets its privileged token,
-        // all other capsules get a fresh Capsule-type token.
         if let Some(api_addr) = &self.api_addr {
-            let token = if name == "shell" {
-                self.shell_token.clone()
-            } else {
-                // Mint a fresh Capsule token via the session registry
-                match &self.session_registry {
-                    Some(reg) => {
-                        let session = reg.create_session(SessionType::Capsule, None).await;
-                        Some(session.token)
-                    }
-                    None => {
-                        eprintln!(
-                            "[supervisor] Warning: no session registry, capsule '{}' gets no token",
-                            name
-                        );
-                        None
-                    }
-                }
-            };
-            if let Some(t) = &token {
+            if let Some(registry) = &self.session_registry {
+                let session = registry.create_session(SessionType::Capsule, None).await;
+                let t = &session.token;
                 if let Some(ref net) = vm_config.network {
                     // TAP path: inject HTTP API address via guest IP
                     let api_port = api_addr
@@ -1126,7 +1104,6 @@ impl Supervisor {
         // The bridge listens on the Unix socket; crosvm connects to it on launch.
         if let Some(ref registry) = self.provider_registry {
             let session_token = self.shell_token.clone().unwrap_or_default();
-            // Build BridgeContext for shell-mediated capability approval.
             // When None (gateway/infrastructure path), the bridge denies capability
             // requests — infrastructure capsules run under service authority.
             let bridge_ctx =
@@ -1603,8 +1580,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let manifest: elastos_common::CapsuleManifest =
-            serde_json::from_str(include_str!("../../../capsules/shell/capsule.json")).unwrap();
+        let manifest = test_capsule_manifest("pipe-test");
 
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
