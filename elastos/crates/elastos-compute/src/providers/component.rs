@@ -12607,7 +12607,6 @@ mod tests {
             "append_not_allowed",
             "operation_not_allowed",
             "invalid_content",
-            "asset_mismatch",
         ] {
             assert!(
                 matches!(invoke_with(code), elastos::bus::types::BusError::Invalid(_)),
@@ -12615,12 +12614,18 @@ mod tests {
             );
         }
         // A failure that may come after storage stays Internal, and a token
-        // refusal stays Denied.
+        // refusal stays Denied. Unit 6a mappings stay on Bus v2 catalog and
+        // marketplace JSON invokes; Bus v1 keeps Internal for those codes.
+        // `v2_json_invoke_maps_unavailable_and_principal_context_required`
+        // fails if the Bus v2 catalog mappings are deleted.
         for code in [
             "write_failed",
             "read_failed",
             "provider_error",
             "something_new",
+            "asset_mismatch",
+            "custody_elsewhere",
+            "manifest_capability_denied",
         ] {
             assert!(
                 matches!(
@@ -12634,12 +12639,6 @@ mod tests {
             invoke_with("capability_denied"),
             elastos::bus::types::BusError::Denied(_)
         ));
-        for code in ["custody_elsewhere", "manifest_capability_denied"] {
-            assert!(
-                matches!(invoke_with(code), elastos::bus::types::BusError::Denied(_)),
-                "{code}"
-            );
-        }
         assert!(
             matches!(
                 invoke_with("principal_context_required"),

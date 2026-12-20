@@ -755,6 +755,118 @@ mod component_bridge {
         );
     }
 
+    /// Catalog and marketplace capability requests need a Home launch
+    /// principal on Bus v2, and the remote bridge refuses them because remote
+    /// invoke always refuses. Deleting either guard lets a pending grant
+    /// appear, or lets the remote path forward the ask.
+    #[tokio::test]
+    async fn component_bridge_catalog_capability_requires_home_principal() {
+        const PRINCIPAL_MSG: &str = "Open this app from your Home to use catalog and marketplace.";
+        let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = dir.path().join("home");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        let ctx = bridge(&data_dir, "person:marketplace-buyer");
+
+        let cap_line = |resource: &str, action: &str| {
+            json!({"id": 1, "request": {
+                "type": "request_capability",
+                "resource": resource,
+                "action": action,
+                "reason": "principal probe",
+            }})
+            .to_string()
+        };
+
+        for (resource, action) in [
+            (CATALOG_LIST, "read"),
+            ("elastos://catalog/interfaces", "read"),
+            (MARKET_BUY, "write"),
+        ] {
+            let line = cap_line(resource, action);
+            for (label, mutate) in [
+                (
+                    "missing principal",
+                    (|ctx: &mut BridgeContext| ctx.principal_id = None) as fn(&mut BridgeContext),
+                ),
+                ("blank principal", |ctx: &mut BridgeContext| {
+                    ctx.principal_id = Some("   ".into());
+                }),
+                ("missing data_dir", |ctx: &mut BridgeContext| {
+                    ctx.data_dir = None;
+                }),
+            ] {
+                let mut missing = ctx.clone();
+                mutate(&mut missing);
+                let refused = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    handle_v2_component_resource_request(&line, missing.clone()),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{label} {resource} must refuse before approval wait"))
+                .unwrap()["response"]
+                    .take();
+                assert_eq!(
+                    refused["code"], "principal_context_required",
+                    "{label} {resource}: {refused}"
+                );
+                assert_eq!(
+                    refused["message"], PRINCIPAL_MSG,
+                    "{label} {resource}: {refused}"
+                );
+                assert!(
+                    missing.pending_store.list_pending().await.is_empty(),
+                    "{label} {resource} must not enqueue a pending grant"
+                );
+            }
+
+            let mut remote_refused = crate::resource_bridge::handle_remote_request_with_audit_dir(
+                &line,
+                "http://127.0.0.1:9",
+                "client-token",
+                "marketplace",
+                &ctx.manifest_capabilities,
+                Some("person:marketplace-buyer"),
+                Some(data_dir.as_path()),
+            )
+            .await
+            .unwrap();
+            let remote_refused = remote_refused["response"].take();
+            assert_eq!(
+                remote_refused["code"], "principal_context_required",
+                "remote request_capability {resource}: {remote_refused}"
+            );
+            assert_eq!(
+                remote_refused["message"], PRINCIPAL_MSG,
+                "remote request_capability {resource}: {remote_refused}"
+            );
+        }
+        assert!(
+            ctx.pending_store.list_pending().await.is_empty(),
+            "refused catalog capability requests must leave the pending store empty"
+        );
+
+        // A Bus v2 ask with a usable Home principal still reaches approval.
+        let pending = ctx.pending_store.clone();
+        let line = cap_line(CATALOG_LIST, "read");
+        let wait_ctx = ctx.clone();
+        let waiter =
+            tokio::spawn(
+                async move { handle_v2_component_resource_request(&line, wait_ctx).await },
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !pending.list_pending().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a principal-scoped catalog capability request still reaches pending");
+        waiter.abort();
+        let _ = waiter.await;
+    }
+
     /// Bus v1 (and microVM / non-v2) bridge callers cannot request capabilities
     /// for or invoke catalog/marketplace operations even when authorized by
     /// manifest ceiling, principal, and a valid one-use token. Deleting either

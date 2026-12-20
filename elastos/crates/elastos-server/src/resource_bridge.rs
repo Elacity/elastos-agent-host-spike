@@ -4491,7 +4491,7 @@ pub(crate) async fn handle_component_resource_request(
 }
 
 /// Exercise a Bus v2 component bridge context without a launch-bound provider.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn handle_v2_component_resource_request(
     line: &str,
     ctx: BridgeContext,
@@ -4524,7 +4524,7 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
     handle_request_for_bus(line, ctx, None, false).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn handle_request_with_launch(
     line: &str,
     ctx: &Option<BridgeContext>,
@@ -4673,6 +4673,25 @@ async fn handle_request_for_bus(
                     return Ok(serde_json::json!({
                         "id": id,
                         "response": resource_error_response("principal_context_required", &message),
+                    }));
+                }
+                // Catalog and marketplace invokes need a Home launch principal.
+                // Refuse the capability ask before a pending grant is stored.
+                // `component_bridge_catalog_capability_requires_home_principal`
+                // fails if this check is deleted.
+                if is_catalog_or_marketplace_resource(resource)
+                    && (ctx
+                        .principal_id
+                        .as_deref()
+                        .is_none_or(|id| id.trim().is_empty())
+                        || auth_dir.is_none())
+                {
+                    return Ok(serde_json::json!({
+                        "id": id,
+                        "response": resource_error_response(
+                            "principal_context_required",
+                            "Open this app from your Home to use catalog and marketplace.",
+                        ),
                     }));
                 }
                 let resource_id = elastos_runtime::capability::ResourceId::new(resource);
@@ -5286,6 +5305,17 @@ pub async fn handle_remote_request_with_audit_dir(
                         &message,
                     ));
                 }
+                // Remote invoke always refuses catalog and marketplace, so a
+                // remote capability ask must not reach approval either.
+                // `component_bridge_catalog_capability_requires_home_principal`
+                // fails if this refusal is deleted.
+                return Ok(serde_json::json!({
+                    "id": id,
+                    "response": resource_error_response(
+                        "principal_context_required",
+                        "Open this app from your Home to use catalog and marketplace.",
+                    ),
+                }));
             }
             // The word as the Runtime will read it. One that is no action
             // word is on no ask; without asks the Runtime's API refuses it.
@@ -14616,9 +14646,28 @@ fn after() {
             1,
             "the admit witness is built in one place"
         );
-        let authorize = function_body(&source, "authorize_and_dispatch_resource_invoke");
+        let wrapper = function_body(&source, "authorize_and_dispatch_resource_invoke");
+        let authorize = function_body(&source, "authorize_and_dispatch_resource_invoke_for_bus");
         let checks = function_body(&source, "checks_before_plan_admit");
         let effect = function_body(&source, "dispatch_admitted_effect");
+        // The Bus v1 wrapper only forwards. The shared Bus path owns admit.
+        assert_eq!(
+            wrapper
+                .matches("authorize_and_dispatch_resource_invoke_for_bus(")
+                .count(),
+            1
+        );
+        for word in [
+            "checks_before_plan_admit(",
+            "admit_plan_effect(",
+            "dispatch_admitted_effect(",
+            "spend_invoked_capability(",
+        ] {
+            assert!(
+                authorize.contains(word),
+                "plan-admit scan must find {word} in authorize_and_dispatch_resource_invoke_for_bus"
+            );
+        }
         assert_eq!(authorize.matches("checks_before_plan_admit(").count(), 1);
         assert_eq!(authorize.matches("admit_plan_effect(").count(), 1);
         assert_eq!(authorize.matches("dispatch_admitted_effect(").count(), 1);
