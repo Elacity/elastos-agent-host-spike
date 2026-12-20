@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::provider_resource::{
     agents_area_refusal, build_capability_resource, ensure_generic_wallet_capability,
-    in_agents_area, provider_operation_action, resource_for_grant,
+    in_agents_area, provider_operation_action, resource_for_token,
 };
 use crate::resource_bridge::reject_localhost_user_area_path;
 use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken};
@@ -378,7 +378,8 @@ async fn enforce_capability(
         )
     })?;
 
-    let resource_id = resource_for_grant(resource, token.resource()).ok_or_else(|| {
+    let scoped = resource_for_token(resource, &token, session.id.as_str(), cap_mgr);
+    let resource_id = scoped.ok_or_else(|| {
         (
             StatusCode::FORBIDDEN,
             "This capability must name a provider.".to_string(),
@@ -1223,6 +1224,7 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "Capability denied: wrong resource: expected elastos://object/*, got localhost://model/offers".into(),
             ))),
+            ("localhost://Users/*", Err(denied.clone())),
             ("localhost:///model/*", Err(denied.clone())),
             ("localhost://./model/*", Err(denied.clone())),
             ("localhost://*", Err(denied.clone())),
@@ -1234,6 +1236,13 @@ mod tests {
             let encoded = token.to_base64().unwrap().parse().unwrap();
             headers.insert("X-Capability-Token", encoded);
             let result = enforce_capability(&state, &session, &headers, uri, Action::Read).await;
+            let success = expected.is_ok();
+            let audited = if success { uri } else { grant };
+            assert!(manager.audit_log().recent_events(3).iter().any(|event| matches!(
+                event, elastos_runtime::primitives::audit::AuditEvent::CapabilityUse {
+                    token_id, resource, success: actual, ..
+                } if token_id == &token.id().to_string() && resource == audited && *actual == success
+            )), "{grant}");
             assert_eq!(result, expected, "{grant}");
         }
         assert!(manager

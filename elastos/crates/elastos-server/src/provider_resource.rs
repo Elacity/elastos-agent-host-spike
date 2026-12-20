@@ -12,7 +12,7 @@ use elastos_common::localhost::{
     canonical_provider_resource_prefix, canonicalize_resource_uri, parse_local_service_uri,
     rooted_localhost_uri,
 };
-use elastos_runtime::capability::{Action, ResourceId};
+use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -28,17 +28,29 @@ pub(crate) fn resource_for_grant(resource: &str, grant: &ResourceId) -> Option<R
             let name = scope.strip_prefix("elastos://")?.split('/').next()?;
             return elastos_common::localhost::is_elastos_network_name(name).then_some(id);
         }
-        // Older runtimes compare the spelling too. Only select the legacy
-        // request if Runtime matches that exact path to this scoped grant.
-        if grant.as_str().starts_with("elastos://") && !id.matches(grant) {
-            let target = id.as_str().strip_prefix("localhost://")?;
-            let legacy = ResourceId::new(format!("elastos://{target}"));
-            if legacy.matches(grant) {
-                return Some(legacy);
-            }
-        }
     }
     Some(id)
+}
+
+/// Record a scope refusal before dispatch. Runtime audits the remaining
+/// requests when it validates the original token.
+pub(crate) fn resource_for_token(
+    resource: &str,
+    token: &CapabilityToken,
+    caller: &str,
+    manager: &CapabilityManager,
+) -> Option<ResourceId> {
+    let id = resource_for_grant(resource, token.resource());
+    if id.is_none() {
+        manager.audit_log().capability_use(
+            token.id(),
+            caller,
+            token.resource(),
+            token.action(),
+            false,
+        );
+    }
+    id
 }
 
 /// Build the capability resource string for a provider request.
@@ -832,18 +844,22 @@ fn wallet_resource(op: &str) -> Result<String, String> {
     }
 }
 
-fn wallet_uri(resource: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let uri = canonicalize_resource_uri(resource);
-    // Match the first meaningful segment, as the capability matcher does.
-    let path = uri
+/// Check reserved names even when the caller added empty or dot segments.
+pub(crate) fn service_name(resource: &str) -> Option<&str> {
+    let path = resource
         .strip_prefix("localhost://")
-        .or_else(|| uri.strip_prefix("elastos://"))?;
-    let name = path
-        .split(['?', '#'])
+        .or_else(|| resource.strip_prefix("elastos://"))?;
+    path.split(['?', '#'])
         .next()?
         .split('/')
-        .find(|part| !part.is_empty() && *part != ".")?;
-    name.eq_ignore_ascii_case("wallet").then_some(uri)
+        .find(|part| !part.is_empty() && *part != ".")
+}
+
+fn wallet_uri(resource: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let uri = canonicalize_resource_uri(resource);
+    service_name(&uri)?
+        .eq_ignore_ascii_case("wallet")
+        .then_some(uri)
 }
 
 pub fn is_wallet_resource(resource: &str) -> bool {
@@ -953,6 +969,17 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ns1_runtime_receives_the_canonical_request_for_v2_grants() {
+        let grant = ResourceId::new("elastos://model/*");
+        for uri in ["localhost://model/offers", "elastos://model/offers"] {
+            assert_eq!(
+                resource_for_grant(uri, &grant),
+                Some(ResourceId::new("localhost://model/offers"))
+            );
+        }
+    }
 
     #[test]
     fn ns1_model_offers_are_local() {
@@ -2404,6 +2431,10 @@ mod tests {
             provider_operation_action("wallet", "status"),
             Some(Action::Read)
         );
+        let local = "localhost://wallet/meta/status";
+        assert!(is_wallet_resource(local));
+        assert!(ensure_generic_wallet_capability(local, Action::Read).is_ok());
+        assert!(ensure_generic_wallet_capability(local, Action::Write).is_err());
         assert!(ensure_generic_wallet_capability(WALLET_STATUS_RESOURCE, Action::Read).is_ok());
         assert!(ensure_generic_wallet_capability(WALLET_STATUS_RESOURCE, Action::Write).is_err());
     }

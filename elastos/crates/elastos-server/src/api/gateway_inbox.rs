@@ -523,12 +523,21 @@ fn own_rest<'a>(resource: &'a str, root: &str) -> Option<&'a str> {
     Some(rest)
 }
 
+// Display and approval use the same boundary. Only a parsed local service
+// can skip the folder check for a localhost request.
+fn agent_service(resource: &str) -> bool {
+    resource.starts_with("elastos://")
+        || elastos_common::localhost::parse_local_service_uri(resource)
+            .is_some_and(|(_, path)| !path.split('/').any(|part| part == ".."))
+}
+
 fn ask_sentence(agent: &OwnedAgent, ask: &RuntimeCapabilityPendingRequest) -> Option<String> {
     let word = match ask.action.as_str() {
         "read" | "write" => ask.action.as_str(),
         _ => "use",
     };
-    let place = if ask.resource.starts_with("localhost://") {
+    let service = agent_service(&ask.resource);
+    let place = if !service {
         match own_rest(&ask.resource, &agent.root)?.rsplit_once('/') {
             Some((dir, _)) if !dir.is_empty() => format!("{dir} in its own folder"),
             _ => "its own folder".to_string(),
@@ -536,7 +545,7 @@ fn ask_sentence(agent: &OwnedAgent, ask: &RuntimeCapabilityPendingRequest) -> Op
     } else {
         ask.resource.clone()
     };
-    let who = if ask.resource.starts_with("elastos://") {
+    let who = if service {
         format!("{} ({})", agent.name, agent.id)
     } else {
         agent.name.clone()
@@ -1468,7 +1477,7 @@ async fn answer_agent_ask(
         let _ = decide_capability(&coords, request_id, false).await;
         return Err(error);
     }
-    if ask.resource.starts_with("localhost://") && own_rest(&ask.resource, &agent.root).is_none() {
+    if !agent_service(&ask.resource) && own_rest(&ask.resource, &agent.root).is_none() {
         sign_agent_grant(data_dir, caller, ask, request_id, "denied", "denied")
             .map_err(|error| super::inbox_audit_refusal(error, "Deny this ask again."))?;
         decide_capability(&coords, request_id, false).await?;
@@ -2005,6 +2014,42 @@ mod tests {
             &ask("localhost://UsersAI/notes/../other/file", "write")
         )
         .is_none());
+    }
+
+    #[test]
+    fn ns1_inbox_shows_services_only_to_the_agent_owner() {
+        for uri in [
+            "localhost://inspect/submit_agent_plan",
+            "localhost://model/a: b🌍",
+        ] {
+            let mut notes = HomeNotificationsSummary::default();
+            let agents = [agent("owner-a")];
+            let asks = [ask(uri, "write")];
+            append_agent_asks(&mut notes, "owner-b", &agents, &asks);
+            assert!(notes.entries.is_empty());
+            append_agent_asks(&mut notes, "owner-a", &agents, &asks);
+            assert_eq!(notes.entries.len(), 1, "{uri}");
+            assert_eq!(
+                notes.entries[0].body,
+                format!("Notes (agent-1) asks to write {uri}. It requests write access to {uri}.")
+            );
+        }
+        for uri in [
+            "localhost://*",
+            "localhost://./UsersAI/other",
+            "localhost://users/a",
+            "localhost://[::1]/a",
+            "localhost://chain/a",
+            "localhost://model/../Users/a",
+            "localhost:///inspect/x",
+            "localhost://",
+            "localhost://UsersAI/notes/./x",
+        ] {
+            assert!(
+                ask_sentence(&agent("owner-a"), &ask(uri, "read")).is_none(),
+                "{uri}"
+            );
+        }
     }
 
     #[test]

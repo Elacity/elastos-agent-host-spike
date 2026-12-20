@@ -2108,6 +2108,52 @@ async fn a_plane_refusal_signs_that_the_grant_was_not_given() {
 }
 
 #[tokio::test]
+async fn ns1_owner_approves_the_reused_local_plan_card() {
+    use elastos_runtime::capability::{Action, ResourceId};
+    let home = Home::open();
+    let dir = home._temp.path().join("probe");
+    let agent = home.create_agent("Notes", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let session = home.launch(&agent, &dir).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let (store, manager, _) = runtime.instance_authority_plane().unwrap();
+    let submit = async |uri: &str| {
+        crate::api::handlers::capability::create_request_retiring(
+            &store,
+            &manager,
+            None,
+            elastos_runtime::session::SessionId::from_string(&session),
+            ResourceId::new(uri),
+            Action::Write,
+            "submit a plan".into(),
+        )
+        .await
+        .id
+        .to_string()
+    };
+    let id = submit("localhost://inspect/submit_agent_plan").await;
+    assert_eq!(submit("elastos://inspect/submit_agent_plan").await, id);
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let (seen, summary) = home_http(
+        &gateway.addr,
+        &token,
+        reqwest::Method::GET,
+        "/api/apps/inbox/summary",
+    )
+    .await;
+    let (status, body) = http_approve(&gateway.addr, &token, &id).await;
+    let usable = usable_grant(&home.data, &id).await;
+    gateway.shutdown().await;
+    assert_eq!(seen, 200, "{summary}");
+    assert!(
+        summary.contains(&format!("capability-request:agent:{id}")),
+        "{summary}"
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(usable);
+}
+
+#[tokio::test]
 async fn two_inbox_approvals_mint_one_grant() {
     let home = Home::open();
     let dir = home._temp.path().join("probe");

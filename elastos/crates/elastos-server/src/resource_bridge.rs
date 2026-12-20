@@ -19,7 +19,8 @@ use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
     build_capability_resource, ensure_generic_wallet_capability, is_wallet_resource,
-    provider_operation_action, resource_for_grant, WALLET_STATUS_RESOURCE,
+    provider_operation_action, resource_for_grant, resource_for_token, service_name,
+    WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
 use elastos_common::localhost::{
@@ -56,7 +57,16 @@ pub const LAUNCH_NAMES: &str = "elastos://launch/";
 
 /// Only the launch owner can answer a request under either spelling.
 pub(crate) fn is_launch_name(resource: &str) -> bool {
-    resource.starts_with(LAUNCH_NAMES) || resource.starts_with("localhost://launch/")
+    service_name(resource).is_some_and(|name| name.eq_ignore_ascii_case("launch"))
+}
+
+pub(crate) const BROWSER_APPROVAL: &str =
+    "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
+
+pub(crate) fn asks_for_browser_internet(resource: &str) -> bool {
+    ResourceId::new("localhost://browser/internet").matches(&ResourceId::new(
+        canonicalize_resource_uri(resource).into_owned(),
+    ))
 }
 
 /// The bridge's one answer where no launch binds the name for the caller.
@@ -2990,7 +3000,12 @@ async fn authorize_and_dispatch_resource_invoke(
         Err(response) => return response,
     };
 
-    let Some(resource_id) = resource_for_grant(&dispatch.resource, token.resource()) else {
+    let Some(resource_id) = resource_for_token(
+        &dispatch.resource,
+        &token,
+        &bridge_ctx.capsule_id,
+        &bridge_ctx.capability_manager,
+    ) else {
         return finish_component_invoke(
             bridge_ctx,
             &audit_id,
@@ -4444,6 +4459,13 @@ async fn handle_request_with_launch(
                         },
                     }));
                 }
+                if asks_for_browser_internet(resource) {
+                    return Ok(bridge_error_envelope(
+                        id,
+                        "browser_internet_denied",
+                        BROWSER_APPROVAL,
+                    ));
+                }
                 let auth_dir = principal_data_dir(ctx.data_dir.as_deref());
                 let scoped_resource = match scope_current_user_alias(
                     resource,
@@ -5062,6 +5084,13 @@ pub async fn handle_remote_request_with_audit_dir(
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
+            if asks_for_browser_internet(resource) {
+                return Ok(bridge_error_envelope(
+                    id,
+                    "browser_internet_denied",
+                    BROWSER_APPROVAL,
+                ));
+            }
             // Nor is a launch name ever sent on to be put to the shell.
             if is_launch_name(resource) {
                 let response = resource_error_response("not_found", NO_LAUNCH);
@@ -6429,6 +6458,75 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn ns1_restricted_requests_stay_off_both_bridges() {
+        let mut ctx = bridge_context();
+        ctx.manifest_capabilities = any_action(vec![
+            "elastos://launch/*".into(),
+            "elastos://wallet/*".into(),
+            "elastos://browser/*".into(),
+        ]);
+        let ceiling = ctx.manifest_capabilities.clone();
+        let pending = ctx.pending_store.clone();
+        let context = Some(ctx);
+        for (uri, code) in [
+            ("localhost://launch/content/*", "not_found"),
+            ("localhost://wallet/*", "generic_wallet_denied"),
+            ("localhost://browser/internet", "browser_internet_denied"),
+            ("elastos://browser/internet", "browser_internet_denied"),
+        ] {
+            let line = launch_request(uri, "read");
+            let remote = handle_remote_request(
+                &line,
+                "http://127.0.0.1:9",
+                "client-token",
+                "attached",
+                &ceiling,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(remote["response"]["code"], code, "{uri}: {remote}");
+            let local = handle_request(&line, &context).await.unwrap();
+            assert_eq!(local["response"]["code"], code, "{uri}: {local}");
+            assert!(pending.list_pending().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_local_bridge_keeps_disguised_launch_names_off_the_shell() {
+        let mut ctx = bridge_context();
+        let uri = "localhost://./launch/content/*";
+        ctx.manifest_capabilities = any_action(vec![uri.into()]);
+        let pending = ctx.pending_store.clone();
+        let answer = handle_request(&launch_request(uri, "read"), &Some(ctx))
+            .await
+            .unwrap();
+        assert_eq!(answer["response"]["code"], "not_found", "{answer}");
+        assert_eq!(answer["response"]["message"], NO_LAUNCH);
+        assert!(pending.list_pending().await.is_empty());
+    }
+
+    #[test]
+    fn ns1_launch_requires_the_first_name() {
+        let reserved = ["launch", "LAUNCH", "LaUnCh?x", "launch#x", "/./launch/*"];
+        for name in reserved {
+            assert!(is_launch_name(&format!("localhost://{name}")), "{name}");
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "launches",
+            "launchApp",
+            "Users/launch",
+            "[::1]/launch",
+            "model?x=/launch",
+        ] {
+            assert!(!is_launch_name(&format!("localhost://{name}")), "{name}");
+        }
+    }
+
     /// Where no content launch binds the name, the answer comes at once and
     /// is `not_found`: that one code is how a program learns it was not
     /// launched with content. Nothing is put to the shell. A program whose
@@ -6489,6 +6587,7 @@ pub(crate) mod tests {
         let lines = [
             launch_request(LAUNCH_CONTENT_PATTERN, "read"),
             launch_request("elastos://launch/output/playlist.json", "write"),
+            launch_request("localhost://./launch/content/*", "read"),
             launch_request("localhost://launch/content/*", "read"),
             launch_read(
                 "elastos://launch/content/images/01.png",
@@ -12836,6 +12935,16 @@ pub(crate) mod tests {
             answer["response"]["message"],
             "This capability must name a provider."
         );
+        assert!(ctx
+            .capability_manager
+            .audit_log()
+            .recent_events(5)
+            .iter()
+            .any(|event| matches!(
+                event, elastos_runtime::primitives::audit::AuditEvent::CapabilityUse {
+                    resource, success: false, ..
+                } if resource == "localhost://*"
+            )));
         assert!(provider.requests().await.is_empty());
         let response = handle_request(&line(v2), &context).await.unwrap();
         assert_eq!(response["response"]["type"], "resource_result");
