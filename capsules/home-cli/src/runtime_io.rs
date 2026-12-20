@@ -43,14 +43,6 @@ where
     CLIENT.with(|client| f(&mut client.borrow_mut()))
 }
 
-fn request_capability(resource: &str, action: &str) -> Result<String> {
-    with_client(|client| {
-        client
-            .request_capability(resource, action)
-            .map_err(|e| anyhow!("Request failed: {}", e))
-    })
-}
-
 fn resource_invoke(
     token: &str,
     uri: &str,
@@ -151,9 +143,8 @@ fn main() -> Result<()> {
     let session_root = std::env::args()
         .nth(1)
         .ok_or_else(|| anyhow!("Home CLI capsule missing session root argument"))?;
-    let session_scope = format!("{}/*", session_root.trim_end_matches('/'));
-    let read_token = request_capability(&session_scope, "read")?;
-    let write_token = request_capability(&session_scope, "write")?;
+    // Home exposes just this snapshot and intent on its renderer connection.
+    let (read_token, write_token) = (String::new(), String::new());
     let snapshot_path = format!("{}/snapshot.json", session_root.trim_end_matches('/'));
     let intent_path = format!("{}/intent.json", session_root.trim_end_matches('/'));
     let snapshot = load_snapshot(&read_token, &snapshot_path)?;

@@ -109,6 +109,7 @@ pub(in crate::api) use gateway_inbox::grant_answer_gate;
 #[cfg(unix)]
 #[cfg(test)]
 pub(crate) use gateway_inbox::inbox_request_entries_for_test;
+pub use gateway_inbox::preview_inbox;
 
 pub(crate) fn forget_plane_shell(api_url: &str) {
     gateway_inbox::forget_shell_url(api_url);

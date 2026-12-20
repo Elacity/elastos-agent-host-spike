@@ -66,6 +66,7 @@
     "elastos/crates/elastos-server/src/auth/envelope_bound.rs",
     "elastos/crates/elastos-server/src/auth/verified_launch_token_signer.rs",
     "elastos/crates/elastos-server/src/collaboration_profile_authority.rs",
+    "elastos/crates/elastos-server/src/did_route_resolver.rs",
     "elastos/crates/elastos-server/src/collaboration_network.rs",
     "elastos/crates/elastos-server/src/api/gateway_home_cli_mint.rs",
     "elastos/crates/elastos-server/src/api/gateway_home_publisher_trust.rs",

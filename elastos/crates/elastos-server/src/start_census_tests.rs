@@ -241,20 +241,6 @@ fn places() -> Vec<Place> {
             "Carrier network router; outside capsule start",
         ),
         place(
-            "elastos-server/src/main.rs",
-            "serve_web_capsule",
-            "spawn()".to_string(),
-            1,
-            "shell capsule: verified installed binary; P2-2",
-        ),
-        place(
-            "elastos-server/src/serve_cmd.rs",
-            "run_serve",
-            "spawn()".to_string(),
-            1,
-            "shell capsule: verified installed binary; P2-2",
-        ),
-        place(
             "elastos-server/src/setup/browser_linux.rs",
             "run_host_command",
             "spawn()".to_string(),
