@@ -390,7 +390,7 @@ async fn third_party_provider_proxy(
         Ok(request) => request,
         Err((status, code, message)) => return provider_proxy_json_error(status, code, message),
     };
-    request["op"] = serde_json::Value::String(op);
+    request["op"] = serde_json::Value::String(op.clone());
     let Some(registry) = state.provider_registry.as_ref().cloned() else {
         return provider_proxy_json_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -405,11 +405,20 @@ async fn third_party_provider_proxy(
             format!("provider {scheme} is not running"),
         );
     };
-    if !owner.starts_with(&format!("capsule:{}:", grant.request.bundle_cid)) {
+    let Some(owner_operations) = grant.owner_operations(&owner) else {
         return provider_proxy_json_error(
             StatusCode::FORBIDDEN,
             "provider_bundle_mismatch",
             "registered provider does not belong to the approved bundle",
+        );
+    };
+    // Authorise against the grant of the bundle that receives the call: during an
+    // update window the predecessor answers only operations it was itself granted.
+    if !owner_operations.contains(&op) {
+        return provider_proxy_json_error(
+            StatusCode::FORBIDDEN,
+            "provider_operation_not_declared",
+            format!("provider {scheme} does not declare operation {op}"),
         );
     }
     // Dispatch to the checked snapshot, even if the scheme is registered again.

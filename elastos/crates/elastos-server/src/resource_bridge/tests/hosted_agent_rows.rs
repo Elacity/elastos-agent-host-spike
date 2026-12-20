@@ -26,6 +26,7 @@ use super::{
 #[cfg(target_os = "macos")]
 use crate::api::model_provider_egress::hosted_forward::{
     forward_hosted_text_for_test, prepare_hosted_probe, with_hosted_broker_timeout,
+    HOSTED_ROW_TIMEOUT,
 };
 #[cfg(target_os = "macos")]
 use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
@@ -96,7 +97,7 @@ impl Provider for BrokerModel {
                 .map_err(|err| ProviderError::Provider(err.to_string()))?;
         let run_id = elastos_model_contract::model_run_id(&binding);
         let forwarded = with_hosted_broker_timeout(
-            std::time::Duration::from_secs(20),
+            HOSTED_ROW_TIMEOUT,
             || prepare_hosted_probe(self.data_dir.path()),
             async |heavy, probe, broker| {
                 forward_hosted_text_for_test(
