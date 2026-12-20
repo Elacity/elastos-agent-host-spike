@@ -154,7 +154,20 @@ def installed(data, platform, helper, *, write_manifest=True):
     write_manifest=False prepares native rows in memory and refuses folder writes.
     """
     module = signer()
-    manifest = json.loads((data / "components.json").read_bytes())
+    def unique(pairs):
+        seen = {}
+        for key, value in pairs:
+            if key in seen:
+                raise ValueError("repeated key")
+            seen[key] = value
+        return seen
+
+    def refuse(_name):
+        raise ValueError("non-finite number")
+
+    manifest = json.loads(
+        (data / "components.json").read_bytes(),
+        object_pairs_hook=unique, parse_constant=refuse)
     manifest["capsules"] = {}
     artifacts = {}
     folders = []

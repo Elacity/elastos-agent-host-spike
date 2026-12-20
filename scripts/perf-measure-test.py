@@ -175,9 +175,12 @@ class MeasureTest(unittest.TestCase):
         self.assertIn("250", refused["cause"])
         # RSS over the 250 MiB budget must fail even when PSS/footprint and cgroup are under budget.
         rss_over = [
-            self._sample(220 * MIB, cgroup=221 * MIB, rss=300 * MIB),
-            self._sample(220 * MIB, cgroup=221 * MIB, rss=220 * MIB),
-            self._sample(220 * MIB, cgroup=221 * MIB, rss=220 * MIB),
+            dict(self._sample(220 * MIB, cgroup=221 * MIB, rss=300 * MIB),
+                 checked_bytes=300 * MIB),
+            dict(self._sample(220 * MIB, cgroup=221 * MIB, rss=220 * MIB),
+                 checked_bytes=221 * MIB),
+            dict(self._sample(220 * MIB, cgroup=221 * MIB, rss=220 * MIB),
+                 checked_bytes=221 * MIB),
         ]
         rss_refused = measure.judge_samples(
             rss_over, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)
@@ -186,13 +189,16 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(rss_refused["rss_bytes"], 300 * MIB)
         self.assertEqual(rss_refused["cgroup_bytes"], 221 * MIB)
         self.assertIn("250", rss_refused["cause"])
-        rss_at_limit = [self._sample(220 * MIB, cgroup=221 * MIB, rss=250 * MIB)] * 3
+        rss_at_limit = [dict(self._sample(220 * MIB, cgroup=221 * MIB, rss=250 * MIB),
+                             checked_bytes=250 * MIB)] * 3
         self.assertTrue(measure.judge_samples(
             rss_at_limit, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)["pass"])
-        rss_one_over = [self._sample(220 * MIB, cgroup=221 * MIB, rss=250 * MIB + 1)] * 3
+        rss_one_over = [dict(self._sample(220 * MIB, cgroup=221 * MIB, rss=250 * MIB + 1),
+                             checked_bytes=250 * MIB + 1)] * 3
         self.assertFalse(measure.judge_samples(
             rss_one_over, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)["pass"])
-        cgroup_over = [self._sample(220 * MIB, cgroup=250 * MIB + 1, rss=220 * MIB)] * 3
+        cgroup_over = [dict(self._sample(220 * MIB, cgroup=250 * MIB + 1, rss=220 * MIB),
+                            checked_bytes=250 * MIB + 1)] * 3
         self.assertFalse(measure.judge_samples(
             cgroup_over, candidate=candidate, platform="linux-amd64", binary_sha256=digest, require_cgroup=True)["pass"])
         for bad_rss in (None, -1, True, "10"):
@@ -343,6 +349,27 @@ class MeasureTest(unittest.TestCase):
         if path.is_symlink():
             path.unlink()
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        runtime = self.root / "bin" / "elastos"
+        if runtime.is_file() and not runtime.is_symlink():
+            runtime_sha = "sha256:" + hashlib.sha256(runtime.read_bytes()).hexdigest()
+            components = self.root / "components.json"
+            if not components.exists():
+                components.write_text("{}\n", encoding="utf-8")
+            capsules = receipts / "source-home-capsules.json"
+            if not capsules.exists():
+                capsules.write_text(
+                    '{"schema": "elastos.source-home.managed-capsules/v1"}\n', encoding="utf-8")
+            (receipts / "source-home-installation.json").write_text(json.dumps({
+                "schema": measure.INSTALL_SCHEMA,
+                "source": {"commit": "a" * 40, "tree": "b" * 40, "clean": True},
+                "runtime": {"parity": True, "built_sha256": runtime_sha,
+                            "installed_sha256": runtime_sha},
+                "components_sha256": "sha256:" + hashlib.sha256(components.read_bytes()).hexdigest(),
+                "source_home_capsule_metadata_receipt_sha256":
+                    "sha256:" + hashlib.sha256(capsules.read_bytes()).hexdigest(),
+                "platform": "linux-amd64",
+                "installation_time_utc": "2026-12-20T00:00:00Z",
+            }) + "\n", encoding="utf-8")
         return path
 
     def test_release_gate_refuses_a_link_and_a_changed_hash(self):
@@ -354,6 +381,11 @@ class MeasureTest(unittest.TestCase):
         note.write_bytes(b"attempt to add with overflow")
         quiet = self._release_file("chain-provider", b"chain-bytes")
         quiet.chmod(0o644)
+        self._provenance_receipt()
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("unclassified", str(caught.exception))
+        note.unlink()
         self._provenance_receipt()
         measure.assert_release_binaries(self.root)
         # A synthetic receipt with a release Runtime and a dev provider must fail.
@@ -474,7 +506,9 @@ class MeasureTest(unittest.TestCase):
             "source": {"commit": "a" * 40, "tree": "b" * 40, "clean": True},
             "runtime": {"built_sha256": runtime_sha, "installed_sha256": runtime_sha, "parity": True},
             "components_sha256": "sha256:" + "c" * 64,
+            "source_home_capsule_metadata_receipt_sha256": "sha256:" + "d" * 64,
             "platform": "linux-amd64",
+            "installation_time_utc": "2026-12-20T00:00:00Z",
         }
         inst_path.write_text(json.dumps(valid_inst, indent=2) + "\n", encoding="utf-8")
         measure.assert_release_binaries(self.root)
@@ -518,6 +552,11 @@ class MeasureTest(unittest.TestCase):
         marked = bindir / "home-cli"
         marked.write_bytes(b"unsafe precondition(s) violated")
         marked.chmod(0o755)
+        self._provenance_receipt()
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("unclassified", str(caught.exception))
+        marked.unlink()
         self._provenance_receipt()
         measure.assert_release_binaries(self.root)
         shell.unlink()
@@ -591,7 +630,9 @@ class MeasureTest(unittest.TestCase):
                 path = bindir / ignored_name
                 path.write_bytes(b"secret-bytes")
                 path.chmod(0o700)
-                measure.assert_release_binaries(self.root)
+                with self.assertRaises(measure.MeasurementError) as caught:
+                    measure.assert_release_binaries(self.root)
+                self.assertNotIn(ignored_name, str(caught.exception))
                 path.unlink()
         public = self._release_file("model-provider", b"provider-bytes")
         with self.assertRaises(measure.MeasurementError) as caught:
@@ -671,7 +712,9 @@ class MeasureTest(unittest.TestCase):
             measure.assert_release_binaries(self.root)
         self.assertEqual(str(caught.exception), "installation receipt repeats a key")
         install.write_text('{"runtime": %s}' % runtime, encoding="utf-8")
-        measure.assert_release_binaries(self.root)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertIn("conflicts with release build provenance", str(caught.exception))
         nested = '{"a": {"b": 1, "b": 2}}'
         with self.assertRaises(measure.MeasurementError) as caught:
             measure.strict_json_loads(nested, "installation receipt")
@@ -693,8 +736,8 @@ class MeasureTest(unittest.TestCase):
                 self.assertIsInstance(first.value, str)
                 forms.append("constant")
             elif isinstance(first, ast.Name):
-                self.assertEqual(first.id, "cause", ast.dump(node))
-                forms.append("cause")
+                self.assertIn(first.id, {"cause", "subject"}, ast.dump(node))
+                forms.append(first.id)
             elif isinstance(first, ast.Call):
                 self.assertIn(getattr(first.func, "id", None), vetted_calls, ast.dump(node))
                 forms.append("call")
@@ -767,7 +810,143 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(str(caught.exception), "installed release binary is missing")
         manifest = self.root / "components.json"
         manifest.write_text('{"external": {"x-provider": {}, "x-provider": {}}}', encoding="utf-8")
-        self.assertEqual(measure.public_component_names(manifest), frozenset({"elastos"}))
+        with self.assertRaises(measure.MeasurementError):
+            measure.public_component_names(manifest)
+
+    def test_unlisted_role_never_enters_a_sample_or_receipt(self):
+        owned = {1: {"role": "runtime"}, 2: {"role": "private_label_provider"}}
+        total, rows = measure.sum_owned_memory(owned, {1: 10, 2: 20})
+        self.assertEqual(total, 30)
+        self.assertEqual([row["role"] for row in rows], ["runtime", "other"])
+        self.assertNotIn("private_label_provider", [row["role"] for row in rows])
+        sample = measure.collect_sample(
+            owned, lambda _pid: {"checked_bytes": 10, "rss_bytes": 10}, None)
+        self.assertNotIn("private_label_provider", [row["role"] for row in sample["processes"]])
+        digest = "sha256:" + "ab" * 32
+        judged = measure.judge_samples(
+            [sample, sample, sample], candidate="c" * 40, platform="linux-amd64",
+            binary_sha256=digest, require_cgroup=False)
+        self.assertNotIn("private_label_provider", json.dumps(judged))
+
+    def test_judge_samples_refuses_bad_identity_and_short_checked_bytes(self):
+        digest = "sha256:" + "ab" * 32
+        sample = self._sample(10)
+        with self.assertRaises(measure.MeasurementError):
+            measure.judge_samples(
+                [sample, sample, sample], candidate="HEAD", platform="linux-amd64",
+                binary_sha256=digest, require_cgroup=False)
+        with self.assertRaises(measure.MeasurementError):
+            measure.judge_samples(
+                [sample, sample, sample], candidate="c" * 40, platform="linux-amd64",
+                binary_sha256="deadbeef", require_cgroup=False)
+        short = dict(sample, checked_bytes=1)
+        with self.assertRaises(measure.MeasurementError):
+            measure.judge_samples(
+                [short, short, short], candidate="c" * 40, platform="linux-amd64",
+                binary_sha256=digest, require_cgroup=False)
+
+    def test_ascii_uint_and_strict_reads_refuse_hostile_numbers(self):
+        with self.assertRaises(measure.MeasurementError):
+            measure.parse_ascii_uint("١٢٣", "bad")
+        with self.assertRaises(measure.MeasurementError):
+            measure.parse_ascii_uint("+1", "bad")
+        with self.assertRaises(measure.MeasurementError):
+            measure.parse_ascii_uint("1_000", "bad")
+        self.assertEqual(measure.parse_ascii_uint("42", "bad"), 42)
+        target = self.root / "budget.json"
+        target.write_text('{"home_idle_ram_mib": 250}\n', encoding="utf-8")
+        link = self.root / "budget.link"
+        link.symlink_to(target)
+        with self.assertRaises(measure.MeasurementError):
+            measure.home_idle_budget_bytes(link)
+
+    def test_build_idle_receipt_records_release_mode(self):
+        sample = {"schema": "perf-idle-ram/v1", "pass": True}
+        ungated = measure.build_idle_receipt(
+            sample_receipt=sample, release_gate=False, release_verified=False,
+            cleanup_result={"passed": True}, failure=None,
+            candidate="c" * 40, platform="linux-amd64",
+            binary_sha256="sha256:" + "ab" * 32)
+        gated = measure.build_idle_receipt(
+            sample_receipt=sample, release_gate=True, release_verified=True,
+            cleanup_result={"passed": True}, failure=None,
+            candidate="c" * 40, platform="linux-amd64",
+            binary_sha256="sha256:" + "ab" * 32)
+        self.assertEqual((ungated["release_gate"], ungated["release_verified"], ungated["pass"]),
+                         (False, False, True))
+        self.assertEqual((gated["release_gate"], gated["release_verified"], gated["pass"]),
+                         (True, True, True))
+        failed = measure.build_idle_receipt(
+            sample_receipt=sample, release_gate=True, release_verified=False,
+            cleanup_result={"passed": False}, failure=None,
+            candidate="c" * 40, platform="linux-amd64",
+            binary_sha256="sha256:" + "ab" * 32)
+        self.assertFalse(failed["pass"])
+        self.assertFalse(failed["cleanup_passed"])
+
+    def test_public_component_names_fail_closed_when_manifest_is_missing(self):
+        missing = self.root / "missing-components.json"
+        with self.assertRaises(measure.MeasurementError):
+            measure.public_component_names(missing)
+
+    def test_installation_receipt_requires_schema_capsule_hash_and_time(self):
+        digest = "sha256:" + "ab" * 32
+        receipt = {
+            "schema": measure.INSTALL_SCHEMA,
+            "source": {"commit": "c" * 40, "tree": "d" * 40, "clean": True},
+            "runtime": {"parity": True, "built_sha256": digest, "installed_sha256": digest},
+            "components_sha256": digest,
+            "source_home_capsule_metadata_receipt_sha256": digest,
+            "platform": "linux-amd64",
+            "installation_time_utc": "2026-12-20T00:00:00Z",
+        }
+        self.assertEqual(
+            measure.validate_installation_receipt(receipt, expected_platform="linux-amd64"),
+            "linux-amd64")
+        for key in ("schema", "source_home_capsule_metadata_receipt_sha256",
+                    "installation_time_utc"):
+            broken = dict(receipt)
+            broken.pop(key)
+            with self.subTest(missing=key):
+                with self.assertRaises(measure.PublicFailure):
+                    measure.validate_installation_receipt(broken)
+
+    def test_build_provenance_refuses_extra_keys(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        self._release_file("elastos", b"release-bytes")
+        path = self._provenance_receipt()
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        parsed["extra"] = True
+        path.write_text(json.dumps(parsed), encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertEqual(str(caught.exception), "build provenance receipt is invalid")
+        parsed.pop("extra")
+        parsed["binaries"]["elastos"]["note"] = "no"
+        path.write_text(json.dumps(parsed), encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertEqual(str(caught.exception), "build provenance receipt is invalid")
+
+    def test_sample_process_refuses_a_reused_pid_identity(self):
+        with self.assertRaises(measure.MeasurementError):
+            measure.sample_process(os.getpid(), identity=(os.getuid() + 1, "not-this-start"))
+
+    def test_strict_reads_refuse_symlink_and_oversize_budget(self):
+        target = self.root / "budget.json"
+        target.write_text('{"home_idle_ram_mib": 250}\n', encoding="utf-8")
+        link = self.root / "budget.link"
+        link.symlink_to(target)
+        with self.assertRaises(measure.MeasurementError):
+            measure.read_regular_bytes(link, 64, "performance budget file")
+        huge = self.root / "huge.json"
+        huge.write_bytes(b"x" * 65)
+        with self.assertRaises(measure.MeasurementError):
+            measure.read_regular_bytes(huge, 64, "performance budget file")
+        self.assertEqual(
+            measure.read_regular_bytes(target, 64, "performance budget file"),
+            target.read_bytes())
 
 
 if __name__ == "__main__":

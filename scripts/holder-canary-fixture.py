@@ -16,6 +16,24 @@ import tempfile
 from pathlib import Path
 
 
+def _strict_json_loads(raw, subject="fixture JSON"):
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+
+    def unique(pairs):
+        seen = {}
+        for key, value in pairs:
+            if key in seen:
+                raise ValueError("repeated key")
+            seen[key] = value
+        return seen
+
+    def refuse(_name):
+        raise ValueError("non-finite number")
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=refuse)
+
+
 def fixture_records_module():
     import importlib.util
     spec = importlib.util.spec_from_file_location("release_fixture_records", Path(__file__).with_name("release-fixture-records.py"))
@@ -96,7 +114,7 @@ def source_capsule_without_release_checksum(name, component, info, installed, ca
     if capsule_manifest.is_symlink() or not capsule_manifest.is_file():
         return False
     try:
-        declared = json.loads(capsule_manifest.read_text())
+        declared = _strict_json_loads(capsule_manifest.read_text())
     except (OSError, json.JSONDecodeError, UnicodeError):
         return False
     if not isinstance(declared, dict) or declared.get("name") != name:
@@ -138,7 +156,7 @@ def engine_receipt_body(path):
     if path.is_symlink() or not path.is_file():
         raise AssertionError(f"invalid fixture receipt: {path}")
     try:
-        body = json.loads(path.read_text())
+        body = _strict_json_loads(path.read_text())
     except (OSError, json.JSONDecodeError, UnicodeError) as error:
         raise AssertionError(f"invalid fixture receipt: {path}") from error
     if not isinstance(body, dict) or body.get("schema") != "elastos.local-model-engine/v2":
@@ -166,7 +184,7 @@ def capsule_archive_checksum(component, platform_key):
 def prepare_installed_components(data, allow_manifest_write=True):
     """Give installed fixture components the receipts written by release setup."""
     catalogue = data / "components.json"
-    manifest = json.loads(catalogue.read_bytes())
+    manifest = _strict_json_loads(catalogue.read_bytes())
     platform_key = component_platform()
 
     def digest(value, name):
@@ -312,7 +330,7 @@ def canonical_publisher_did(value):
 def pack_source_documents(data, run, key):
     """Give this fixture's source Documents a real signed package identity."""
     catalogue = data / "components.json"
-    manifest = json.loads(catalogue.read_text())
+    manifest = _strict_json_loads(catalogue.read_text())
     folder = data / "capsules/documents"
     component = manifest.get("external", {}).get("documents", {})
     platforms = component.get("platforms", {})
@@ -349,7 +367,7 @@ def pack_source_documents(data, run, key):
 
 def sign_install(home, data, runtime, environment, preserve_source=False, package_documents=False, *, freeze_installed=False, bundle_cid_bin=None):
     """Install a release trusted only by this fixture Home; discard its signing key."""
-    sources = json.loads((data / "sources.json").read_text()) if preserve_source else None
+    sources = _strict_json_loads((data / "sources.json").read_text()) if preserve_source else None
     selected = None
     if sources is not None:
         assert sources["schema"] == "elastos.trusted-sources/v1"
@@ -381,7 +399,7 @@ def sign_install(home, data, runtime, environment, preserve_source=False, packag
             assert receipt_path.is_file() and not receipt_path.is_symlink(), \
                 "invalid source-home installation receipt"
             try:
-                expected = json.loads(receipt_path.read_text())["components_sha256"]
+                expected = _strict_json_loads(receipt_path.read_text())["components_sha256"]
             except (OSError, ValueError, UnicodeError, KeyError, TypeError) as error:
                 raise AssertionError("invalid source-home installation receipt") from error
             assert isinstance(expected, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", expected), \
@@ -439,7 +457,7 @@ def sign_install(home, data, runtime, environment, preserve_source=False, packag
                 assert stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
                 assert metadata.st_mode & 0o077 == 0
                 path.write_bytes(contents)
-        signer_did = json.loads(head)["signer_did"]
+        signer_did = _strict_json_loads(head)["signer_did"]
         assert canonical_publisher_did(signer_did), "fixture signer is not a canonical Ed25519 did:key"
         head_cid = raw_cid(hashlib.sha256(head).digest())
         if sources is None:
@@ -488,7 +506,7 @@ def runs_provider(row, provider):
 
 def restrict_components(data, published, names):
     """Keep a publisher's full catalogue separate from its installed launch set."""
-    manifest = json.loads(published.read_bytes())
+    manifest = _strict_json_loads(published.read_bytes())
     selected = {}
     for name in names:
         entry = manifest["external"][name]

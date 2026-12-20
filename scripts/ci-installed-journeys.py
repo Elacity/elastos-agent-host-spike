@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Run journeys against this job's installed Home; save only public proof."""
 import argparse
-import ast
 import base64
 import errno
 from contextlib import ExitStack, contextmanager
@@ -32,6 +31,17 @@ from typing import NamedTuple
 TIMING = runpy.run_path(str(Path(__file__).with_name("ci-installed-model-timing.py")))
 UPSTREAM = runpy.run_path(str(Path(__file__).with_name("release-upstream-input.py")))
 DISK_RESERVE_BYTES = 2 * 1024 ** 3
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_REAL_POPEN = subprocess.Popen
+MAX_INSTALL_RECEIPT_BYTES = 256 * 1024
+MAX_CAPSULE_RECEIPT_BYTES = 16 * 1024 * 1024
+CAPSULE_RECEIPT_SCHEMA = "elastos.source-home.managed-capsules/v1"
+WASM_MAGIC = b"\x00asm"
+# Helper links a real Home may hold in bin/. Any other link is refused.
+IDLE_HELPER_LINKS = frozenset({
+    "node", "python3", "debugfs", "turnserver", "crosvm", "vmlinux", "initrd",
+    "llama-server",
+})
 
 
 def bounded_text(path, limit=16384):
@@ -72,7 +82,15 @@ def private_json(path, value=None):
         raise RuntimeError("finite journey control ownership differs")
     if len(encoded) > 65536:
         raise RuntimeError("finite journey control exceeds its bound")
-    return json.loads(encoded)
+    try:
+        text = encoded.decode("utf-8")
+    except UnicodeError as error:
+        raise RuntimeError("finite journey control is unreadable") from error
+    measure = perf_module()
+    try:
+        return measure["strict_json_loads"](text, "finite journey control")
+    except measure["MeasurementError"] as error:
+        raise RuntimeError("finite journey control is unreadable") from error
 
 
 class NoPrivateJson:
@@ -390,19 +408,19 @@ def finite_memory_preflight(platform, proc=Path("/proc"), root=Path("/sys/fs/cgr
 def require_home_cgroup_procs(path):
     """Accept only an absolute home/cgroup.procs path with no query or parent segments."""
     if not isinstance(path, str) or not path or "?" in path or "#" in path:
-        raise RuntimeError("idle memory cgroup isolation failed")
+        raise _fail("idle memory cgroup isolation failed")
     if any(part in (".", "..") for part in path.split("/")):
-        raise RuntimeError("idle memory cgroup isolation failed")
+        raise _fail("idle memory cgroup isolation failed")
     target = Path(path)
     if (not target.is_absolute() or target.name != "cgroup.procs" or target.parent.name != "home"
             or "." in target.parts or ".." in target.parts):
-        raise RuntimeError("idle memory cgroup isolation failed")
+        raise _fail("idle memory cgroup isolation failed")
     try:
         info = target.lstat()
     except OSError as error:
-        raise RuntimeError("idle memory cgroup isolation failed") from error
+        raise _fail("idle memory cgroup isolation failed") from error
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise RuntimeError("idle memory cgroup isolation failed")
+        raise _fail("idle memory cgroup isolation failed")
     return target
 
 
@@ -410,17 +428,17 @@ def place_pid_in_home_cgroup(path, pid):
     """Write one PID into the measured Home leaf before that process allocates."""
     target = require_home_cgroup_procs(path)
     if type(pid) is not int or pid <= 0:
-        raise RuntimeError("idle memory cgroup isolation failed")
+        raise _fail("idle memory cgroup isolation failed")
     payload = (str(pid) + "\n").encode("ascii")
     try:
         descriptor = os.open(target, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             if os.write(descriptor, payload) != len(payload):
-                raise RuntimeError("idle memory cgroup isolation failed")
+                raise _fail("idle memory cgroup isolation failed")
         finally:
             os.close(descriptor)
     except OSError as error:
-        raise RuntimeError("idle memory cgroup isolation failed") from error
+        raise _fail("idle memory cgroup isolation failed") from error
 
 
 HOME_CGROUP_WRAPPER = "\n".join((
@@ -469,13 +487,13 @@ def runtime_unit_helper(control):
                 while not (control / "isolate.json").exists() and time.monotonic() < deadline:
                     if (stopping.is_set() or pidfd_exited(owner_fd)
                             or (control / "stop.json").exists()):
-                        raise RuntimeError("idle memory cgroup isolation failed")
+                        raise _fail("idle memory cgroup isolation failed")
                     time.sleep(.1)
                 if not (control / "isolate.json").exists():
-                    raise RuntimeError("idle memory cgroup isolation failed")
+                    raise _fail("idle memory cgroup isolation failed")
                 isolate = private_json(control / "isolate.json")
                 if set(isolate) != {"home_cgroup_procs"}:
-                    raise RuntimeError("idle memory cgroup isolation failed")
+                    raise _fail("idle memory cgroup isolation failed")
                 home_procs = str(require_home_cgroup_procs(isolate["home_cgroup_procs"]))
             except BaseException:
                 if not (control / "runtime-stopped.json").exists():
@@ -508,7 +526,7 @@ def runtime_unit_helper(control):
                             break
                         time.sleep(.05)
                     if not placed:
-                        raise RuntimeError("idle memory cgroup isolation failed")
+                        raise _fail("idle memory cgroup isolation failed")
                     exe_deadline = time.monotonic() + 5
                     ready = False
                     while time.monotonic() < exe_deadline:
@@ -522,7 +540,7 @@ def runtime_unit_helper(control):
                             break
                         time.sleep(.05)
                     if not ready:
-                        raise RuntimeError("idle memory cgroup isolation failed")
+                        raise _fail("idle memory cgroup isolation failed")
                 except BaseException:
                     if child.poll() is None:
                         child.terminate()
@@ -572,7 +590,8 @@ EXIT_STATUS_UNKNOWN = ExitStatusUnknown()
 
 class FiniteRuntime:
     """Outside observer for one identity-bound transient CI service."""
-    def __init__(self, home, data, address, environment, gib, platform=sys.platform, isolate_home=False):
+    def __init__(self, home, data, address, environment, gib, platform=sys.platform, isolate_home=False,
+                 runtime_log=None, census_log=None):
         self.outside_group = finite_memory_preflight(platform)
         if gib not in (1, 4) or os.getuid() == 0:
             raise RuntimeError("finite journey requires runner UID and a 1 or 4 GiB budget")
@@ -602,12 +621,14 @@ class FiniteRuntime:
         self.launch_requested = False
         self.pid = None
         self.baseline_events = None
+        self.runtime_log = Path(runtime_log) if runtime_log is not None else home / "journey-runtime.private.log"
+        self.census_log = Path(census_log) if census_log is not None else self.control / "census-gap.private.log"
         allowed = ("HOME", "XDG_DATA_HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "ELASTOS_MODEL_TIMING_DIAGNOSTICS")
         private_json(self.control / "launch.json", {
             "owner": linux_process_identity(os.getpid()), "runtime": str(data / "bin/elastos"),
             "runtime_sha256": digest(data / "bin/elastos"), "address": address,
             "environment": {key: environment[key] for key in allowed if key in environment},
-            "log": str(home / "journey-runtime.private.log"),
+            "log": str(self.runtime_log),
             "isolate_home": self.isolate_home,
         })
 
@@ -648,11 +669,11 @@ class FiniteRuntime:
             while not (self.control / "helper-ready.json").exists() and time.monotonic() < deadline:
                 time.sleep(.1)
             if not (self.control / "helper-ready.json").exists():
-                raise RuntimeError("idle memory cgroup isolation failed")
+                raise _fail("idle memory cgroup isolation failed")
             ready = private_json(self.control / "helper-ready.json")
             helper = int(self.binding["MainPID"])
             if ready != {"ready": True, "pid": helper}:
-                raise RuntimeError("idle memory cgroup isolation failed")
+                raise _fail("idle memory cgroup isolation failed")
             self._prepare_home_cgroup()
             private_json(self.control / "isolate.json", {
                 "home_cgroup_procs": str(self.home_group / "cgroup.procs"),
@@ -668,7 +689,7 @@ class FiniteRuntime:
         if getattr(self, "isolate_home", False):
             if (self.home_group is None or self.pid not in self._cgroup_pids(self.home_group)
                     or cgroup_membership(self.pid) != self.home_cgroup):
-                raise RuntimeError("idle memory cgroup isolation failed")
+                raise _fail("idle memory cgroup isolation failed")
         for name in ("memory.max", "memory.swap.max", "pids.max", "memory.current", "memory.peak", "memory.events", "cgroup.events"):
             self.metric_fds[name] = os.open(self.group / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         if (self.metric("memory.max") != str(self.budget) or self.metric("memory.swap.max") != "0"
@@ -704,7 +725,7 @@ class FiniteRuntime:
             ["sudo", "-n", "tee", str(path)], input=payload, text=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10)
         if result.returncode != 0:
-            raise RuntimeError("idle memory cgroup isolation failed")
+            raise _fail("idle memory cgroup isolation failed")
 
     def _cgroup_pids(self, directory):
         pids = [int(value) for value in bounded_text(directory / "cgroup.procs", 8192).split()]
@@ -718,16 +739,16 @@ class FiniteRuntime:
         helper_group = getattr(self, "helper_group", None)
         if home_group is not None:
             if pids:
-                raise RuntimeError("idle memory cgroup isolation failed")
+                raise _fail("idle memory cgroup isolation failed")
             nested = self._cgroup_pids(home_group)
             helper = int(self.binding["MainPID"])
             if helper in nested:
-                raise RuntimeError("idle memory cgroup isolation failed")
+                raise _fail("idle memory cgroup isolation failed")
             pids.extend(nested)
             if helper_group is not None:
                 helper_pids = self._cgroup_pids(helper_group)
                 if helper_pids != [helper]:
-                    raise RuntimeError("idle memory cgroup isolation failed")
+                    raise _fail("idle memory cgroup isolation failed")
                 pids.extend(helper_pids)
         if not pids or len(pids) > 512 or len(set(pids)) != len(pids):
             raise RuntimeError("finite journey process census differs")
@@ -748,11 +769,11 @@ class FiniteRuntime:
             nested.mkdir()
         except FileExistsError:
             if nested.is_symlink() or not nested.is_dir():
-                raise RuntimeError("idle memory cgroup isolation failed")
+                raise _fail("idle memory cgroup isolation failed")
         except OSError:
             self.command("mkdir", str(nested))
             if nested.is_symlink() or not nested.is_dir():
-                raise RuntimeError("idle memory cgroup isolation failed")
+                raise _fail("idle memory cgroup isolation failed")
 
     def _chown_cgroup(self, path):
         path = Path(path)
@@ -783,13 +804,13 @@ class FiniteRuntime:
         for _attempt in range(2):
             leftover = self._cgroup_pids(self.group)
             if any(pid != helper for pid in leftover):
-                raise RuntimeError("idle memory cgroup isolation failed")
+                raise _fail("idle memory cgroup isolation failed")
             for pid in leftover:
                 self._write_cgroup(helper_dir / "cgroup.procs", str(pid))
             if not self._cgroup_pids(self.group):
                 break
         if self._cgroup_pids(self.group):
-            raise RuntimeError("idle memory cgroup isolation failed")
+            raise _fail("idle memory cgroup isolation failed")
         # Controllers are enabled only after the unit cgroup is empty.
         self._write_cgroup(self.group / "cgroup.subtree_control", "+memory")
         self.home_group = home_dir
@@ -798,9 +819,9 @@ class FiniteRuntime:
         self.helper_cgroup = self.binding["ControlGroup"] + "/helper"
         helper_pids = self._cgroup_pids(helper_dir)
         if helper_pids != [helper] or self._cgroup_pids(home_dir):
-            raise RuntimeError("idle memory cgroup isolation failed")
+            raise _fail("idle memory cgroup isolation failed")
         if cgroup_membership(helper) != self.helper_cgroup:
-            raise RuntimeError("idle memory cgroup isolation failed")
+            raise _fail("idle memory cgroup isolation failed")
         current = bounded_text(home_dir / "memory.current", 128).strip()
         if not current.isdecimal():
             raise RuntimeError("cgroup memory sample is unreadable")
@@ -883,7 +904,7 @@ class FiniteRuntime:
         # Raw argv and non-unit cgroup names stay with the private Runtime log.
         # CI uploads JSON and PNG only; this file deliberately uses .private.log.
         try:
-            private_json(self.control / "census-gap.private.log", detail)
+            private_json(getattr(self, "census_log", self.control / "census-gap.private.log"), detail)
             detail["private_capture"] = "saved"
         except (OSError, RuntimeError) as error:
             detail["private_capture"] = PUBLIC_ERROR_TYPES.get(type(error), "redacted")
@@ -1375,8 +1396,16 @@ def require_disk_space(data, needed=0):
 
 
 def engine_paths(data):
-    installation = json.loads((data / "receipts/source-home-installation.json").read_text())
-    manifest = json.loads((data / "components.json").read_text())
+    measure = perf_module()
+    try:
+        installation = measure["read_strict_json"](
+            data / "receipts/source-home-installation.json",
+            MAX_INSTALL_RECEIPT_BYTES, "installation receipt")
+        manifest = measure["read_strict_json"](
+            data / "components.json", MAX_COMPONENT_MANIFEST_BYTES,
+            "installed component manifest")
+    except measure["MeasurementError"] as error:
+        raise RuntimeError(str(error)) from error
     platform = installation["platform"]
     component = manifest["external"]["llama-server"]
     info = component["platforms"][platform]
@@ -1427,15 +1456,48 @@ def engine_receipt(data):
             "receipt_sha256": digest(path), "executable_sha256": digest(bundle / binary)}
 
 
-def process_rows():
-    output = subprocess.check_output(["ps", "-axww", "-o", "pid=,ppid=,lstart=,args="], text=True, timeout=5)
+def process_table():
+    """Fail-closed process census. Identity is pid, uid, and start time."""
+    try:
+        proc = _REAL_POPEN(
+            ["ps", "-axww", "-o", "pid=,ppid=,uid=,lstart=,args="],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        output, _err = proc.communicate(timeout=5)
+        if proc.returncode != 0:
+            raise RuntimeError("process census is unreadable")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("process census is unreadable") from error
     rows = {}
     for line in output.splitlines():
-        fields = line.strip().split(None, 7)
-        if len(fields) == 8:
-            rows[int(fields[0])] = {"ppid": int(fields[1]), "start": " ".join(fields[2:7]),
-                                   "command": fields[7]}
+        if not line.strip():
+            continue
+        fields = line.strip().split(None, 8)
+        measure = perf_module()
+        try:
+            pid = measure["parse_ascii_uint"](fields[0], "process census is unreadable") if len(fields) == 9 else None
+            ppid = measure["parse_ascii_uint"](fields[1], "process census is unreadable") if pid is not None else None
+            uid = measure["parse_ascii_uint"](fields[2], "process census is unreadable") if pid is not None else None
+        except measure["MeasurementError"] as error:
+            raise RuntimeError("process census is unreadable") from error
+        if pid is None:
+            raise RuntimeError("process census is unreadable")
+        rows[pid] = {
+            "ppid": ppid,
+            "uid": uid,
+            "start": " ".join(fields[3:8]),
+            "command": fields[8],
+        }
+    if os.getpid() not in rows:
+        raise RuntimeError("process census is unreadable")
     return rows
+
+
+def process_rows():
+    """Compatibility census for journeys outside idle RAM. Prefer process_table."""
+    table = process_table()
+    return {pid: {"ppid": row["ppid"], "start": row["start"], "command": row["command"],
+                  "uid": row["uid"]}
+            for pid, row in table.items()}
 
 
 def runs_installed_provider(pid, command, installed):
@@ -1479,23 +1541,22 @@ def path_segment(command, name):
 
 
 def installed_binary_name(command, data):
-    """The installed basename a command names. /proc exe stays with the model check."""
-    token = command.split(" ", 1)[0]
-    for folder in ("bin", "libexec"):
-        prefix = str(data / folder) + "/"
-        if token.startswith(prefix):
-            name = token[len(prefix):]
-            if name and "/" not in name:
-                return name
-    if path_segment(command, "llama-server"):
-        return "llama-server"
-    try:
-        names = [path.name for path in (data / "bin").iterdir()]
-    except OSError:
-        names = []
-    for name in sorted(names, key=len, reverse=True):
-        if path_segment(command, name):
-            return name
+    """The installed basename of argv[0] or a sandbox-exec remainder. Arguments never name a role."""
+    token = command.split(" ", 1)[0] if isinstance(command, str) else ""
+    remainder = _sandbox_exec_remainder(command) if isinstance(command, str) else None
+    candidates = [token]
+    if remainder:
+        candidates.append(remainder.split(" ", 1)[0])
+    for candidate in candidates:
+        for form in _path_forms(data):
+            for folder in ("bin", "libexec"):
+                prefix = form.rstrip("/") + "/" + folder + "/"
+                if candidate.startswith(prefix):
+                    name = candidate[len(prefix):]
+                    if name and "/" not in name:
+                        return name
+        if candidate.endswith("/llama-server") or candidate == "llama-server":
+            return "llama-server"
     return None
 
 
@@ -1507,41 +1568,111 @@ MAX_SIGNING_DIAGNOSTIC_BYTES = 65536
 def home_cgroup_pids(directory):
     """PIDs in the measured Home cgroup. An unreadable census is refused."""
     path = Path(directory) / "cgroup.procs"
+    measure = perf_module()
     try:
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            raise RuntimeError("idle memory cgroup census is unreadable")
-        text = bounded_text(path, MAX_HOME_CGROUP_CENSUS_BYTES)
+        raw = measure["read_regular_bytes"](
+            path, MAX_HOME_CGROUP_CENSUS_BYTES, "idle memory cgroup census")
+        text = raw.decode("utf-8")
         values = text.split()
-        pids = [int(value) for value in values]
+        pids = [measure["parse_ascii_uint"](value, "idle memory cgroup census is unreadable")
+                for value in values]
     except RuntimeError:
-        raise RuntimeError("idle memory cgroup census is unreadable") from None
-    except (OSError, UnicodeError, ValueError) as error:
-        raise RuntimeError("idle memory cgroup census is unreadable") from error
+        raise _fail("idle memory cgroup census is unreadable") from None
+    except (OSError, UnicodeError, ValueError, KeyError) as error:
+        raise _fail("idle memory cgroup census is unreadable") from error
+    except Exception as error:
+        if isinstance(error, measure["MeasurementError"]):
+            raise _fail("idle memory cgroup census is unreadable") from error
+        raise
     if (not pids or len(pids) > MAX_HOME_CGROUP_PIDS or len(set(pids)) != len(pids)
             or any(pid <= 0 for pid in pids)):
-        raise RuntimeError("idle memory cgroup census is unreadable")
+        raise _fail("idle memory cgroup census is unreadable")
     return set(pids)
 
 
 def require_owned_cgroup_agreement(owned, directory):
     """Refuse a sample whose ps ownership list is not the Home cgroup census."""
     if not isinstance(owned, dict) or not owned:
-        raise RuntimeError("owned process list is empty")
+        raise _fail("owned process list is empty")
     if home_cgroup_pids(directory) != set(owned):
-        raise RuntimeError("owned process list disagrees with the Home cgroup")
+        raise _fail("owned process list disagrees with the Home cgroup")
+
+
+def match_installed_executable(pid, command, data, installed_binaries=None):
+    """True when this process runs an installed Home binary, copy, or sandbox wrapper."""
+    data = Path(data)
+    names = list(installed_binaries) if installed_binaries is not None else []
+    if not names:
+        try:
+            names = [path.name for path in (data / "bin").iterdir() if path.is_file()]
+        except OSError:
+            names = []
+    executable = _proc_executable(pid) if isinstance(pid, int) else ""
+    if executable:
+        real_exe = os.path.realpath(executable)
+        for name in names:
+            installed = data / "bin" / name
+            try:
+                if real_exe == os.path.realpath(installed):
+                    return name
+            except OSError:
+                pass
+        if _is_provider_copy_path(executable, data) or _is_provider_copy_path(real_exe, data):
+            return "provider-copy"
+        return None
+    for name in names:
+        installed = data / "bin" / name
+        if _command_starts_with_path(command, installed):
+            return name
+        libexec = data / "libexec" / name
+        if _command_starts_with_path(command, libexec):
+            return name
+    if _command_starts_with_provider_copy(command, data) is not None:
+        return "provider-copy"
+    remainder = _sandbox_exec_remainder(command)
+    if remainder is not None:
+        for name in names:
+            installed = data / "bin" / name
+            if _command_starts_with_path(remainder, installed):
+                return name
+        if _command_starts_with_provider_copy(remainder, data) is not None:
+            return "provider-copy"
+    for form in _path_forms(data):
+        for folder in ("bin", "libexec"):
+            prefix = form.rstrip("/") + "/" + folder + "/"
+            token = command.split(" ", 1)[0] if isinstance(command, str) else ""
+            if token.startswith(prefix) or (isinstance(command, str) and command.startswith(prefix)):
+                return token[len(prefix):].split("/", 1)[0] or "other"
+    return None
 
 
 def owned_processes(rows, runtime_pid, data):
     owned = {}
+    data = Path(data)
     provider = str(data / "bin/model-provider")
-    root_owned = rows.get(runtime_pid, {}).get("command", "").startswith(str(data / "bin/elastos"))
+    data_forms = _path_forms(data)
+    runtime_command = rows.get(runtime_pid, {}).get("command", "")
+    root_owned = any(
+        runtime_command.startswith(form.rstrip("/") + "/bin/elastos")
+        or _command_starts_with_path(runtime_command, Path(form) / "bin/elastos")
+        for form in data_forms)
     for pid, row in rows.items():
         command = row["command"]
-        provider_process = runs_installed_provider(pid, command, provider)
-        path_owned = (provider_process
-                      or command.startswith(str(data / "bin") + "/")
-                      or command.startswith(str(data / "libexec") + "/"))
+        remainder = _sandbox_exec_remainder(command)
+        provider_process = (
+            runs_installed_provider(pid, command, provider)
+            or _process_runs_provider(pid, command, Path(provider)))
+        path_owned = (
+            provider_process
+            or any(command.startswith(form.rstrip("/") + "/bin/")
+                   or command.startswith(form.rstrip("/") + "/libexec/")
+                   for form in data_forms)
+            or _command_starts_with_provider_copy(command, data) is not None
+            or (remainder is not None and (
+                any(remainder.startswith(form.rstrip("/") + "/bin/")
+                    or remainder.startswith(form.rstrip("/") + "/libexec/")
+                    for form in data_forms)
+                or _command_starts_with_provider_copy(remainder, data) is not None)))
         parent, visited = pid, set()
         while parent in rows and parent not in visited and parent != runtime_pid:
             visited.add(parent)
@@ -1553,7 +1684,8 @@ def owned_processes(rows, runtime_pid, data):
         role = ("runtime" if pid == runtime_pid else
                 "guard" if " --internal-local-llama-guard" in command else
                 "model_provider" if provider_process else
-                "llama_server" if "/llama-server" in command else
+                "llama_server" if "/llama-server" in (
+                    remainder or command.split(" ", 1)[0]) else
                 safe_process_role(named) if named else "other")
         owned[pid] = dict(row, role=role)
     return owned
@@ -1681,7 +1813,7 @@ def serve_as_seed(data):
         path.mkdir(mode=0o700, exist_ok=True)
 
 
-def sign_fixture_install(home, data, bundle_cid_bin=None, *, package_documents=False):
+def sign_fixture_install(home, data, bundle_cid_bin=None, *, package_documents=False, log_path=None):
     """Bind this journey's final component bytes to its disposable publisher."""
     command = [sys.executable, str(Path(__file__).with_name("holder-canary-fixture.py")),
                "sign-install", str(home), str(data), str(data / "bin/elastos"), "--freeze-installed"]
@@ -1694,11 +1826,11 @@ def sign_fixture_install(home, data, bundle_cid_bin=None, *, package_documents=F
             command, check=True, timeout=60,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
-        _write_signing_diagnostics(home, error)
+        _write_signing_diagnostics(home, error, log_path=log_path)
         raise RuntimeError("fixture signing failed") from error
 
 
-def _write_signing_diagnostics(home, error):
+def _write_signing_diagnostics(home, error, log_path=None):
     """Keep signing stdout and stderr in a private log. The public cause stays fixed."""
     chunks = []
     for attr in ("stdout", "stderr", "output"):
@@ -1710,7 +1842,7 @@ def _write_signing_diagnostics(home, error):
     payload = b"".join(chunks)[:MAX_SIGNING_DIAGNOSTIC_BYTES]
     if not payload:
         payload = b"fixture signing failed\n"
-    path = Path(home) / "fixture-signing.private.log"
+    path = Path(log_path) if log_path is not None else Path(home) / "fixture-signing.private.log"
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags, 0o600)
@@ -2250,15 +2382,61 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
         raise RuntimeError("installed reply timing evidence is incomplete")
 
 
+def _refuse_fixture_symlinks(data, include_engine):
+    """Refuse links in the trees the idle journey copies, except the engine link."""
+    data = Path(data)
+    allowed = set()
+    if include_engine:
+        allowed.add(data / "bin/llama-server")
+    bindir = data / "bin"
+    if bindir.is_dir() and not bindir.is_symlink():
+        for helper in IDLE_HELPER_LINKS:
+            allowed.add(bindir / helper)
+    components = data / "components.json"
+    if components.is_symlink():
+        raise _fail("installed component manifest is unreadable")
+    for name in ("bin", "capsules", "receipts"):
+        root = data / name
+        if not root.exists():
+            continue
+        if root.is_symlink():
+            raise _fail("installed Home component holds a link")
+        for directory, dirnames, filenames in os.walk(root, followlinks=False):
+            for entry in (*dirnames, *filenames):
+                path = Path(directory) / entry
+                if path in allowed:
+                    continue
+                if path.is_symlink():
+                    raise _fail("installed Home component holds a link")
+
+
 def fresh_fixture(home, data, destination, include_engine=True):
     """Copy installed code and receipts; each run owns all mutable Home state."""
-    _, _, _, engine_bundle = engine_paths(data)
-    excluded = set() if include_engine else {data / "bin/llama-server", engine_bundle, data / "capsules/llama-server"}
+    engine_bundle = None
+    if include_engine:
+        _, _, _, engine_bundle = engine_paths(data)
+        excluded = set()
+    else:
+        excluded = {data / "bin/llama-server", data / "capsules/llama-server"}
+        try:
+            _, _, _, engine_bundle = engine_paths(data)
+            excluded.add(engine_bundle)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            engine_bundle = None
     def ignore(directory, names):
         return [name for name in names if Path(directory) / name in excluded]
     immutable = ("bin", "capsules", "libexec", "receipts", "scripts")
-    needed = sum(path.stat().st_size for name in immutable for path in (data / name).rglob("*")
-                 if path.is_file() and not path.is_symlink() and not any(parent in excluded for parent in (path, *path.parents)))
+    needed = 0
+    for name in immutable:
+        root = data / name
+        if not root.exists():
+            continue
+        for path in root.rglob("*"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            if any(parent in excluded for parent in (path, *path.parents)):
+                continue
+            needed += path.lstat().st_size
     require_disk_space(data, needed)
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     target = destination / data.relative_to(home)
@@ -2272,7 +2450,10 @@ def fresh_fixture(home, data, destination, include_engine=True):
         assert (data / "bin/llama-server").resolve() == engine_bundle / info["binary_path"]
         link.unlink()
         link.symlink_to(target / info["install_path"] / info["binary_path"])
-    shutil.copy2(data / "components.json", target / "components.json")
+    measure = perf_module()
+    raw = measure["read_regular_bytes"](
+        data / "components.json", MAX_COMPONENT_MANIFEST_BYTES, "installed component manifest")
+    (target / "components.json").write_bytes(raw)
     (target / "config.toml").write_text("dev_mode = true\ntrusted_keys = []\n")
     return target
 
@@ -3043,11 +3224,12 @@ def idle_provider_names(platform):
 def git_rev(revision):
     try:
         value = subprocess.check_output(
-            ["git", "rev-parse", revision], text=True, timeout=10).strip()
+            ["git", "-C", str(REPO_ROOT), "rev-parse", revision],
+            text=True, timeout=10).strip()
     except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError("idle memory journey candidate is unreadable") from error
+        raise _fail("idle memory journey candidate is unreadable") from error
     if not re.fullmatch(r"[0-9a-f]{40,64}", value):
-        raise RuntimeError("idle memory journey candidate is unreadable")
+        raise _fail("idle memory journey candidate is unreadable")
     return value
 
 
@@ -3057,13 +3239,14 @@ MAX_BUDGET_BYTES = 64 * 1024
 def git_show(revision, path):
     if (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40,64}", revision)
             or path != "elastos/perf-budgets.json"):
-        raise RuntimeError("performance budget is unreadable")
+        raise _fail("performance budget is unreadable")
     try:
-        raw = subprocess.check_output(["git", "show", f"{revision}:{path}"], timeout=10)
+        raw = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "show", f"{revision}:{path}"], timeout=10)
     except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError("performance budget is unreadable") from error
+        raise _fail("performance budget is unreadable") from error
     if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > MAX_BUDGET_BYTES:
-        raise RuntimeError("performance budget is unreadable")
+        raise _fail("performance budget is unreadable")
     return bytes(raw)
 
 
@@ -3071,21 +3254,23 @@ def require_candidate_idle_budget(candidate, working_path=None):
     """Read the idle-RAM budget from the candidate tree and refuse a drifted working copy."""
     blob = git_show(candidate, "elastos/perf-budgets.json")
     path = Path(working_path) if working_path is not None else Path(__file__).resolve().parents[1] / "elastos" / "perf-budgets.json"
+    measure = perf_module()
     try:
-        working = path.read_bytes()
-    except OSError as error:
-        raise RuntimeError("performance budget file is unreadable") from error
+        working = measure["read_regular_bytes"](
+            path, MAX_BUDGET_BYTES, "performance budget file")
+    except measure["MeasurementError"] as error:
+        raise _fail("performance budget file is unreadable") from error
     if working != blob:
-        raise RuntimeError("performance budget does not match this candidate")
+        raise _fail("performance budget does not match this candidate")
     try:
         text = blob.decode("utf-8")
     except UnicodeError as error:
-        raise RuntimeError("performance budget file is unreadable") from error
+        raise _fail("performance budget file is unreadable") from error
     measure = perf_module()
     try:
         return measure["home_idle_budget_bytes"](text=text), text
     except measure["MeasurementError"] as error:
-        raise RuntimeError(str(error)) from error
+        raise _fail(str(error)) from error
 
 
 def host_install_platform(sys_platform=None, machine=None):
@@ -3097,7 +3282,7 @@ def host_install_platform(sys_platform=None, machine=None):
         return "linux-arm64"
     if os_name == "darwin" and arch in ("arm64", "aarch64"):
         return "darwin-arm64"
-    raise RuntimeError("idle memory journey is unavailable on this platform")
+    raise _fail("idle memory journey is unavailable on this platform")
 
 
 IDLE_INSTALL_SCHEMA = "elastos.source-home.installation-receipt/v1"
@@ -3114,39 +3299,18 @@ IDLE_INSTALL_SOURCE_KEYS = frozenset({"commit", "tree", "clean"})
 IDLE_INSTALL_RUNTIME_KEYS = frozenset({"built_sha256", "installed_sha256", "parity"})
 
 
-def require_idle_installation(installation, candidate, tree, components_sha256, expected_platform=None):
+def require_idle_installation(installation, candidate, tree, components_sha256, expected_platform=None,
+                              capsules_sha256=None):
     """The receipt must name this checkout, a clean tree, and this host's platform."""
-    if not isinstance(installation, dict):
-        raise RuntimeError("installation receipt does not match this candidate")
-    source = installation.get("source")
-    runtime = installation.get("runtime")
-    platform = installation.get("platform")
-    components = installation.get("components_sha256")
-    if ("cargo_profile" in installation
-            or (isinstance(runtime, dict) and "cargo_profile" in runtime)):
-        raise RuntimeError("installation receipt conflicts with build provenance")
-    if ("schema" in installation and installation.get("schema") != IDLE_INSTALL_SCHEMA
-            or not set(installation).issubset(IDLE_INSTALL_KEYS)
-            or not isinstance(source, dict) or set(source) != IDLE_INSTALL_SOURCE_KEYS
-            or not isinstance(runtime, dict) or set(runtime) != IDLE_INSTALL_RUNTIME_KEYS):
-        raise RuntimeError("installation receipt does not match this candidate")
-    commit_matches = source.get("commit") == candidate
-    tree_matches = source.get("tree") == tree
-    clean = source.get("clean") is True
-    parity = runtime.get("parity") is True
-    same_binary = runtime.get("built_sha256") == runtime.get("installed_sha256")
-    same_components = (
-        isinstance(components, str) and isinstance(components_sha256, str)
-        and components == components_sha256
-        and re.fullmatch(r"sha256:[0-9a-f]{64}", components_sha256) is not None)
-    if not (commit_matches and tree_matches and clean and parity and same_binary and same_components):
-        raise RuntimeError("installation receipt does not match this candidate")
-    if not isinstance(platform, str) or not INSTALL_PLATFORM.fullmatch(platform):
-        raise RuntimeError("installation receipt names no platform")
+    measure = perf_module()
     host = host_install_platform() if expected_platform is None else expected_platform
-    if platform != host:
-        raise RuntimeError(f"installation receipt platform {platform} does not match host {host}")
-    return platform
+    try:
+        return measure["validate_installation_receipt"](
+            installation, candidate=candidate, tree=tree,
+            components_sha256=components_sha256, capsules_sha256=capsules_sha256,
+            expected_platform=host)
+    except measure["PublicFailure"] as error:
+        raise _fail(str(error)) from error
 
 
 IDLE_BINARY_LIMIT = 2 * 1024 * 1024 * 1024
@@ -3188,9 +3352,18 @@ def _command_starts_with_path(command, target):
     """True when target is the executable at argv[0], even if it contains spaces."""
     if not isinstance(command, str):
         return False
+    token = command.split(" ", 1)[0]
+    token_forms = {token} if token else set()
+    if token:
+        try:
+            token_forms.add(os.path.realpath(token))
+        except OSError:
+            pass
     for form in _path_forms(target):
         if not form:
             continue
+        if form in token_forms:
+            return True
         if command == form or (command.startswith(form) and command[len(form)].isspace()):
             return True
     return False
@@ -3441,6 +3614,8 @@ def _process_runs_provider(pid, command, installed):
         return expected is not None and _regular_sha256(direct_copy) == expected
     sandbox_remainder = _sandbox_exec_remainder(command)
     if sandbox_remainder is not None:
+        if _command_starts_with_path(sandbox_remainder, installed):
+            return True
         sandbox_copy = _command_starts_with_provider_copy(sandbox_remainder, data)
         if sandbox_copy is not None:
             expected = _regular_sha256(installed)
@@ -3451,7 +3626,7 @@ def _process_runs_provider(pid, command, installed):
 def require_idle_providers(owned, data, platform):
     """A sample that is missing an installed provider is not this Home's idle memory."""
     if not isinstance(owned, dict) or not owned:
-        raise RuntimeError("owned process list is empty")
+        raise _fail("owned process list is empty")
     missing = []
     stopped = []
     claimed = set()
@@ -3480,9 +3655,9 @@ def require_idle_providers(owned, data, platform):
         if not running:
             stopped.append(name)
     if missing:
-        raise RuntimeError("installed provider is missing: " + ", ".join(missing))
+        raise _fail("installed provider is missing: " + ", ".join(missing))
     if stopped:
-        raise RuntimeError("installed provider did not start: " + ", ".join(stopped))
+        raise _fail("installed provider did not start: " + ", ".join(stopped))
 
 
 MAX_COMPONENT_MANIFEST_BYTES = 16 * 1024 * 1024
@@ -3498,30 +3673,41 @@ PRESENCE_ONLY_NATIVE = {"kubo": "Go build from its pinned source"}
 MAX_COMPONENT_FILES = 200000
 
 
+def _public_missing(names):
+    public = perf_module()["public_component_names"]()
+    listed = [name for name in names if name in public]
+    if listed and len(listed) == len(names):
+        return "installed Home component is missing: " + ", ".join(listed)
+    return "installed Home component is missing"
+
+
 def _component_executables(data, relative, name):
-    """Every native executable inside one installed capsule tree, keyed by path."""
+    """Every native or WASM executable inside one installed capsule tree, keyed by path."""
     found, count = {}, 0
     top = Path(data) / relative
+    public = name in perf_module()["public_component_names"]()
     for directory, dirnames, filenames in os.walk(top, followlinks=False):
         for entry in (*dirnames, *filenames):
             path = Path(directory) / entry
             try:
                 mode = path.lstat().st_mode
             except OSError as error:
-                raise RuntimeError("installed Home component is unreadable") from error
+                raise _fail("installed Home component is unreadable") from error
             if stat.S_ISLNK(mode):
-                raise RuntimeError(f"installed Home component holds a link: {name}")
+                if public:
+                    raise _fail(f"installed Home component holds a link: {name}")
+                raise _fail("installed Home component holds a link")
             if entry in dirnames:
                 continue
             count += 1
             if count > MAX_COMPONENT_FILES or not stat.S_ISREG(mode):
-                raise RuntimeError("installed Home component is unreadable")
+                raise _fail("installed Home component is unreadable")
             try:
                 with path.open("rb") as handle:
                     head = handle.read(4)
             except OSError as error:
-                raise RuntimeError("installed Home component is unreadable") from error
-            if head in NATIVE_MAGIC:
+                raise _fail("installed Home component is unreadable") from error
+            if head in NATIVE_MAGIC or head == WASM_MAGIC:
                 found[path.relative_to(Path(data)).as_posix()] = name
     return found
 
@@ -3531,29 +3717,50 @@ def home_installation_binaries(data, platform, measure):
     return home_installation_inventory(data, platform, measure)[0]
 
 
-def home_installation_inventory(data, platform, measure):
+def _repo_home_components(measure, repo_root=None):
+    root = Path(repo_root) if repo_root is not None else REPO_ROOT
+    try:
+        manifest = measure["read_strict_json"](
+            root / "components.json", MAX_COMPONENT_MANIFEST_BYTES, "component manifest")
+    except measure["MeasurementError"] as error:
+        raise _fail("component manifest is unreadable") from error
+    profiles = manifest.get("profiles") if isinstance(manifest, dict) else None
+    profile = profiles.get("home") if isinstance(profiles, dict) else None
+    names = profile.get("components") if isinstance(profile, dict) else None
+    if not isinstance(names, list) or not names:
+        raise _fail("installed component manifest has no Home profile")
+    if len(names) != len(set(names)):
+        raise _fail("installed component manifest is invalid")
+    return names, manifest
+
+
+def home_installation_inventory(data, platform, measure, repo_root=None):
     """Refuse an incomplete Home. Return its bin/ executables and every native
     executable found inside its capsule trees (path -> component name)."""
-    path = Path(data) / "components.json"
+    data = Path(data)
     try:
-        info = path.lstat()
-        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
-                or info.st_size > MAX_COMPONENT_MANIFEST_BYTES):
-            raise RuntimeError("installed component manifest is unreadable")
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        raise RuntimeError("installed component manifest is unreadable") from error
-    manifest = measure["strict_json_loads"](text, "installed component manifest")
+        manifest = measure["read_strict_json"](
+            data / "components.json", MAX_COMPONENT_MANIFEST_BYTES,
+            "installed component manifest")
+    except measure["MeasurementError"] as error:
+        raise _fail(str(error) if "repeats a key" in str(error)
+                           else "installed component manifest is unreadable") from error
+    repo_names, _repo_manifest = _repo_home_components(measure, repo_root)
     profiles = manifest.get("profiles") if isinstance(manifest, dict) else None
     profile = profiles.get("home") if isinstance(profiles, dict) else None
     names = profile.get("components") if isinstance(profile, dict) else None
     external = manifest.get("external") if isinstance(manifest, dict) else None
     if not isinstance(names, list) or not names or not isinstance(external, dict):
-        raise RuntimeError("installed component manifest has no Home profile")
+        raise _fail("installed component manifest has no Home profile")
+    if len(names) != len(set(names)):
+        raise _fail("installed component manifest is invalid")
+    if names != repo_names:
+        raise _fail("installed component manifest is invalid")
     missing, native, executables = [], [], {}
+    public = measure["public_component_names"]()
     for name in names:
         if not isinstance(name, str) or len(name) > 64 or not HOME_COMPONENT_NAME.fullmatch(name):
-            raise RuntimeError("installed component manifest is invalid")
+            raise _fail("installed component manifest is invalid")
         component = external.get(name)
         platforms = component.get("platforms") if isinstance(component, dict) else None
         entry = None
@@ -3562,10 +3769,11 @@ def home_installation_inventory(data, platform, measure):
         relative = entry.get("install_path", component.get("install_path")) if isinstance(entry, dict) else None
         if (not isinstance(relative, str) or not relative or relative.startswith("/")
                 or any(part in ("", ".", "..") for part in relative.split("/"))):
-            raise RuntimeError("installed component manifest is invalid")
+            raise _fail("installed component manifest is invalid")
         is_binary = relative == f"bin/{name}"
+        target = data / relative
         try:
-            mode = (Path(data) / relative).lstat().st_mode
+            mode = target.lstat().st_mode
         except OSError:
             missing.append(name)
             continue
@@ -3574,13 +3782,242 @@ def home_installation_inventory(data, platform, measure):
             continue
         if is_binary:
             if not measure["_release_binary_name"](name) and name not in PRESENCE_ONLY_NATIVE:
-                raise RuntimeError(f"installed Home component has no release check: {name}")
+                if name in public:
+                    raise _fail(f"installed Home component has no release check: {name}")
+                raise _fail("installed Home component has no release check")
+            checksum = entry.get("checksum") if isinstance(entry, dict) else None
+            if isinstance(checksum, str) and checksum.startswith("sha256:"):
+                digest_hex = _regular_sha256(target)
+                if digest_hex is None or "sha256:" + digest_hex != checksum:
+                    raise _fail("installed binary does not match its receipt")
             native.append(name)
         elif stat.S_ISDIR(mode):
+            capsule_json = target / "capsule.json"
+            try:
+                capsule_mode = capsule_json.lstat().st_mode
+            except OSError:
+                missing.append(name)
+                continue
+            if stat.S_ISLNK(capsule_mode) or not stat.S_ISREG(capsule_mode):
+                if name in public:
+                    raise _fail(f"installed Home component holds a link: {name}")
+                raise _fail("installed Home component holds a link")
+            try:
+                declared = measure["read_strict_json"](
+                    capsule_json, MAX_COMPONENT_MANIFEST_BYTES, "installed component manifest")
+            except measure["MeasurementError"] as error:
+                raise _fail("installed Home component is unreadable") from error
+            if not isinstance(declared, dict) or declared.get("name") != name:
+                raise _fail("installed Home component is unreadable")
+            if name == "home-cli":
+                cli = target / "bin/home-cli"
+                try:
+                    cli_mode = cli.lstat().st_mode
+                except OSError:
+                    missing.append(name)
+                    continue
+                if stat.S_ISLNK(cli_mode) or not stat.S_ISREG(cli_mode):
+                    missing.append(name)
+                    continue
+                executables["capsules/home-cli/bin/home-cli"] = "home-cli"
             executables.update(_component_executables(data, relative, name))
+    if platform in IDLE_BROWSER_PLATFORMS:
+        supervisor = data / "bin/browser-vz-engine-supervisor"
+        try:
+            mode = supervisor.lstat().st_mode
+        except OSError:
+            missing.append("browser-vz-engine-supervisor")
+        else:
+            if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+                missing.append("browser-vz-engine-supervisor")
+            else:
+                native.append("browser-vz-engine-supervisor")
     if missing:
-        raise RuntimeError("installed Home component is missing: " + ", ".join(missing))
+        raise _fail(_public_missing(missing))
     return native, executables
+
+
+class VerifiedHome(NamedTuple):
+    platform: str
+    candidate: str
+    tree: str
+    binary_sha256: str
+    components_sha256: str
+    capsules_sha256: str
+    native: tuple
+    executables: dict
+    artifacts: dict
+    installation: dict
+
+
+def _hash_regular(path, measure, subject):
+    try:
+        raw_digest = measure["_file_sha256"](path)
+    except measure["MeasurementError"] as error:
+        raise _fail(str(error) if str(error) else f"{subject} is unreadable") from error
+    return raw_digest
+
+
+def _refuse_source_links(data):
+    data = Path(data)
+    components = data / "components.json"
+    if components.is_symlink():
+        raise _fail("installed component manifest is unreadable")
+    for name in ("bin", "capsules", "receipts"):
+        root = data / name
+        if not root.exists():
+            continue
+        if root.is_symlink():
+            raise _fail("installed Home component holds a link")
+        for directory, dirnames, filenames in os.walk(root, followlinks=False):
+            for entry in (*dirnames, *filenames):
+                path = Path(directory) / entry
+                if path.is_symlink() and path.name not in IDLE_HELPER_LINKS:
+                    raise _fail("installed Home component holds a link")
+
+
+def _verify_stamped_capsules(data, manifest, measure):
+    capsules = manifest.get("capsules") if isinstance(manifest, dict) else None
+    if not isinstance(capsules, dict):
+        raise _fail("installed Home component is unreadable")
+    for name, entry in capsules.items():
+        if not isinstance(entry, dict) or "entrypoint_sha256" not in entry:
+            continue
+        if not isinstance(name, str) or not HOME_COMPONENT_NAME.fullmatch(name):
+            raise _fail("installed component manifest is invalid")
+        installed = Path(data) / "capsules" / name
+        entrypoint = entry.get("entrypoint")
+        expected = entry.get("entrypoint_sha256")
+        size = entry.get("entrypoint_size")
+        if (not isinstance(entrypoint, str) or not entrypoint
+                or any(part in ("", ".", "..") for part in entrypoint.split("/"))
+                or not isinstance(expected, str) or not expected.startswith("sha256:")
+                or type(size) is not int or size < 0):
+            raise _fail("installed Home component is unreadable")
+        path = installed / entrypoint
+        digest_value = _hash_regular(path, measure, "installed Home component")
+        if digest_value != expected:
+            raise _fail("installed Home component is unreadable")
+        try:
+            actual_size = path.lstat().st_size
+        except OSError as error:
+            raise _fail("installed Home component is unreadable") from error
+        if actual_size != size:
+            raise _fail("installed Home component is unreadable")
+        assets = entry.get("browser_assets")
+        if assets is None:
+            assets = []
+        if not isinstance(assets, list):
+            raise _fail("installed Home component is unreadable")
+        for asset in assets:
+            if not isinstance(asset, dict):
+                raise _fail("installed Home component is unreadable")
+            relative = asset.get("path")
+            asset_hash = asset.get("sha256")
+            asset_size = asset.get("size")
+            if (not isinstance(relative, str) or not relative
+                    or any(part in ("", ".", "..") for part in relative.split("/"))
+                    or not isinstance(asset_hash, str) or type(asset_size) is not int):
+                raise _fail("installed Home component is unreadable")
+            asset_path = installed / relative
+            if _hash_regular(asset_path, measure, "installed Home component") != asset_hash:
+                raise _fail("installed Home component is unreadable")
+            try:
+                if asset_path.lstat().st_size != asset_size:
+                    raise _fail("installed Home component is unreadable")
+            except OSError as error:
+                raise _fail("installed Home component is unreadable") from error
+        capsule_json = installed / "capsule.json"
+        try:
+            declared = measure["read_strict_json"](
+                capsule_json, MAX_COMPONENT_MANIFEST_BYTES, "installed component manifest")
+        except measure["MeasurementError"] as error:
+            raise _fail("installed Home component is unreadable") from error
+        if not isinstance(declared, dict) or declared.get("name") != name:
+            raise _fail("installed Home component is unreadable")
+
+
+def verify_installed_home(source_data, platform, candidate, tree, repo_root, release_gate, measure):
+    """Verify the source Home before any copy or re-sign."""
+    data = Path(source_data)
+    _refuse_source_links(data)
+    try:
+        installation = measure["read_strict_json"](
+            data / "receipts/source-home-installation.json",
+            MAX_INSTALL_RECEIPT_BYTES, "installation receipt")
+    except measure["MeasurementError"] as error:
+        text = str(error)
+        if "repeats a key" in text:
+            raise _fail(text) from error
+        raise _fail("installation receipt is unreadable") from error
+    try:
+        components_raw = measure["read_regular_bytes"](
+            data / "components.json", MAX_COMPONENT_MANIFEST_BYTES,
+            "installed component manifest")
+        manifest = measure["strict_json_loads"](
+            components_raw.decode("utf-8"), "installed component manifest")
+    except (UnicodeError, measure["MeasurementError"]) as error:
+        text = str(error)
+        if "repeats a key" in text:
+            raise _fail(text) from error
+        raise _fail("installed component manifest is unreadable") from error
+    try:
+        capsules_raw = measure["read_regular_bytes"](
+            data / "receipts/source-home-capsules.json",
+            MAX_CAPSULE_RECEIPT_BYTES, "installation receipt")
+    except measure["MeasurementError"] as error:
+        raise _fail("installation receipt is unreadable") from error
+    components_sha256 = "sha256:" + hashlib.sha256(components_raw).hexdigest()
+    capsules_sha256 = "sha256:" + hashlib.sha256(capsules_raw).hexdigest()
+    try:
+        capsules_receipt = measure["strict_json_loads"](
+            capsules_raw.decode("utf-8"), "installation receipt")
+    except (UnicodeError, measure["MeasurementError"]) as error:
+        raise _fail("installation receipt is unreadable") from error
+    if (not isinstance(capsules_receipt, dict)
+            or capsules_receipt.get("schema") != CAPSULE_RECEIPT_SCHEMA):
+        raise _fail("installation receipt does not match this candidate")
+    host = platform if platform is not None else host_install_platform()
+    try:
+        bound = measure["validate_installation_receipt"](
+            installation, candidate=candidate, tree=tree,
+            components_sha256=components_sha256, capsules_sha256=capsules_sha256,
+            expected_platform=host)
+        binary = measure["runtime_sha256"](data / "bin/elastos", installation)
+    except measure["PublicFailure"] as error:
+        raise _fail(str(error)) from error
+    native, executables = home_installation_inventory(data, bound, measure, repo_root)
+    _verify_stamped_capsules(data, manifest, measure)
+    artifacts = {}
+    for name in native:
+        artifacts[name] = measure["_file_sha256"](data / "bin" / name)
+    artifacts["elastos"] = binary
+    for relative in executables:
+        artifacts[relative] = measure["_file_sha256"](data / relative)
+    bindir = data / "bin"
+    try:
+        entries = list(bindir.iterdir())
+    except OSError as error:
+        raise _fail("installed binary is unreadable") from error
+    for path in entries:
+        if path.is_symlink():
+            if path.name not in IDLE_HELPER_LINKS and path.name not in artifacts:
+                raise _fail("installed Home holds an unclassified binary")
+            continue
+        if path.is_file() and path.name not in artifacts and path.name not in IDLE_HELPER_LINKS:
+            raise _fail("installed Home holds an unclassified binary")
+    if release_gate:
+        try:
+            measure["assert_release_binaries"](
+                data, required_binaries=tuple(native), executables=executables,
+                artifacts=artifacts)
+        except measure["MeasurementError"] as error:
+            raise _fail(str(error)) from error
+    return VerifiedHome(
+        platform=bound, candidate=candidate, tree=tree, binary_sha256=binary,
+        components_sha256=components_sha256, capsules_sha256=capsules_sha256,
+        native=tuple(native), executables=dict(executables), artifacts=artifacts,
+        installation=installation)
 
 
 def perf_module():
@@ -3590,12 +4027,17 @@ def perf_module():
     return _PERF
 
 
+def _fail(sentence):
+    """A public idle-RAM failure. Shared callers still see a RuntimeError."""
+    return perf_module()["PublicFailure"].fixed(sentence)
+
+
 def perf_idle_ram_journey(sample_bytes=None, budgets_path=None, home=None, data=None, evidence=None, release_gate=False):
     measure = perf_module()
     if sample_bytes is not None:
         return measure["evaluate_idle_sample"](sample_bytes, budgets_path)
     if home is None or data is None or evidence is None:
-        raise RuntimeError("idle memory journey needs an installed Home")
+        raise _fail("idle memory journey needs an installed Home")
     run_perf_idle_ram(Path(home), Path(data), Path(evidence), release_gate, measure)
 
 
@@ -3607,24 +4049,11 @@ _PASSKEY_MARKER_RE = re.compile(r"--elastos-idle-passkey=[0-9a-f]{32}")
 
 def _browser_process_rows():
     try:
-        output = subprocess.check_output(
-            ["ps", "-axww", "-o", "pid=,ppid=,uid=,lstart=,args="], text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError("the browser process could not be checked") from error
-    rows = {}
-    for line in output.splitlines():
-        if not line.strip():
-            continue
-        fields = line.strip().split(None, 8)
-        if not (len(fields) == 9 and fields[0].isdigit() and fields[1].isdigit() and fields[2].isdigit()):
-            # A row we cannot read could be the browser. Never treat it as absent.
-            raise RuntimeError("the browser process could not be checked")
-        rows[int(fields[0])] = {
-            "ppid": int(fields[1]),
-            "uid": int(fields[2]),
-            "start": " ".join(fields[3:8]),
-            "command": fields[8],
-        }
+        rows = process_table()
+    except RuntimeError as error:
+        raise _fail("the browser process could not be checked") from error
+    if os.getpid() not in rows:
+        raise _fail("the browser process could not be checked")
     return rows
 
 
@@ -3659,7 +4088,7 @@ def _remember_owned_browser_processes(known, *, owner_proc=None, marker=None, ro
     # The census always holds this harness. Without it, an empty or partial
     # census would prove nothing about the browser.
     if not isinstance(all_rows, dict) or os.getpid() not in all_rows:
-        raise RuntimeError("the browser process could not be checked")
+        raise _fail("the browser process could not be checked")
     protected = _protected_pids(all_rows)
     uid = os.geteuid()
     live = {pid: row for pid, row in all_rows.items()
@@ -3705,7 +4134,7 @@ def stop_owned_browser_processes(known, *, marker=None, wait_s=None):
         if not remaining:
             return
     if remaining:
-        raise RuntimeError("the browser process is still running")
+        raise _fail("the browser process is still running")
 
 
 def stop_process_group(proc, wait_s=None):
@@ -3740,20 +4169,28 @@ def stop_process_group(proc, wait_s=None):
         pass
 
 
-def register_configured_home(home, browse, environment, profile):
+def register_configured_home(home, browse, environment, profile, tracker=None, diagnostics=None):
     script = home / "idle-passkey.private.mjs"
     package = Path(__file__).resolve().parents[1] / "elastos/tools/browser-playwright-engine/package.json"
     script.write_text(PASSKEY_REGISTRATION)
     marker = f"--elastos-idle-passkey={secrets.token_hex(16)}"
     env = dict(environment, PERF_PLAYWRIGHT_PACKAGE=str(package))
     proc = None
-    owned_browser = {}
+    owned_browser = tracker.browser_known if tracker is not None else {}
+    if tracker is not None:
+        tracker.browser_marker = marker
     registration_error = None
+    log_path = (diagnostics.path("idle-passkey.private.log")
+                if diagnostics is not None else home / "idle-passkey.private.log")
     try:
-        with (home / "idle-passkey.private.log").open("wb") as handle:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(log_path, flags, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
             proc = subprocess.Popen(
                 ["node", str(script), f"http://{browse}", str(profile), marker],
                 env=env, stdout=handle, stderr=handle, start_new_session=True)
+            if tracker is not None and proc is not None:
+                tracker.note_browser_owner(proc)
             deadline = time.monotonic() + PASSKEY_REGISTRATION_S
             while True:
                 _remember_owned_browser_processes(owned_browser, owner_proc=proc, marker=marker)
@@ -3761,18 +4198,19 @@ def register_configured_home(home, browse, environment, profile):
                 if returncode is not None:
                     break
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("passkey registration failed")
+                    raise _fail("passkey registration failed")
                 time.sleep(0.1)
         if returncode != 0:
-            raise RuntimeError("passkey registration failed")
+            raise _fail("passkey registration failed")
     except Exception as error:
         registration_error = error
     finally:
+        census_error = None
         if proc is not None:
             try:
                 _remember_owned_browser_processes(owned_browser, owner_proc=proc, marker=marker)
-            except RuntimeError:
-                pass
+            except RuntimeError as error:
+                census_error = error
         stop_process_group(proc)
         try:
             stop_owned_browser_processes(owned_browser, marker=marker)
@@ -3781,11 +4219,13 @@ def register_configured_home(home, browse, environment, profile):
                 registration_error = error
         finally:
             script.unlink(missing_ok=True)
+        if census_error is not None and registration_error is None:
+            registration_error = census_error
     deadline = time.monotonic() + BROWSER_EXIT_WAIT_S
     while time.monotonic() < deadline and _remember_owned_browser_processes(owned_browser, marker=marker):
         time.sleep(0.2)
     if _remember_owned_browser_processes(owned_browser, marker=marker):
-        raise RuntimeError("the browser process is still running")
+        raise _fail("the browser process is still running")
     if registration_error is not None:
         raise registration_error
     return owned_browser, marker
@@ -3812,344 +4252,411 @@ def _write_json_atomic(path, payload):
         raise
 
 
-IDLE_PUBLIC_CAUSES = frozenset({
-    "idle memory journey failed",
-    "idle memory journey needs an installed Home",
-    "idle memory journey candidate is unreadable",
-    "idle memory journey requires a fresh Home",
-    "idle memory journey is unavailable on this operating system",
-    "idle memory journey is unavailable on this platform",
-    "idle memory journey lost its process accounting",
-    "idle memory journey did not stop cleanly",
-    "idle memory evidence path is a directory",
-    "performance budget is unreadable",
-    "performance budget file is unreadable",
-    "performance budget does not match this candidate",
-    "performance budget has no home idle memory limit",
-    "installation receipt is unreadable",
-    "installation receipt does not match this candidate",
-    "installation receipt names no platform",
-    "installation receipt conflicts with build provenance",
-    "installation receipt conflicts with release build provenance",
-    "installation receipt names no binary",
-    "owned process list is empty",
-    "owned process list is missing the runtime",
-    "owned process list disagrees with the Home cgroup",
-    "owned process memory sample is missing",
-    "idle memory cgroup census is unreadable",
-    "fixture signing failed",
-    "the browser process is still running",
-    "the browser process could not be checked",
-    "passkey registration failed",
-    "cgroup memory sample is unreadable",
-    "cgroup memory sample is unexpected",
-    "idle memory cgroup isolation failed",
-    "idle memory sample is not a byte count",
-    "idle memory sample is incomplete",
-    "idle memory sample names no platform",
-    "process memory map is unreadable",
-    "process memory sample is missing",
-    "process memory status is unreadable",
-    "process memory sample is unavailable",
-    "physical footprint sample is truncated",
-    "physical footprint sample failed",
-    "physical footprint sample is empty",
-    "physical footprint sample is unavailable",
-    "resident memory sample failed",
-    "resident memory sample is empty",
-    "installed binary is unreadable",
-    "installed binary does not match its receipt",
-    "build provenance receipt is unreadable",
-    "build provenance receipt is invalid",
-    "installed release binary is missing",
-    "installed binary has no build provenance",
-    "installed binary does not match its build provenance",
-    "installed binary is a debug build",
-    "installed binary is not a release build",
-    "installed binary did not use shipped release settings",
-    "installed binary is not a regular file",
-    # Causes built from a subject or passed as an argument, not raised as one literal.
-    "process memory sample has no resident total",
-    "process memory sample has no proportional total",
-    "installed release binary is missing",
-    "build provenance receipt is missing",
-    "build provenance receipt is not a regular file",
-    "build provenance receipt repeats a key",
-    "installation receipt repeats a key",
-    "installation receipt is not a regular file",
-    "performance budget file repeats a key",
-    "installed component manifest repeats a key",
-    "installed component manifest is unreadable",
-    "installed Home health deadline",
-})
-IDLE_PUBLIC_PREFIXES = (
-    "installed provider is missing: ",
-    "installed provider did not start: ",
-)
-IDLE_NAMED_PREFIXES = (
-    "installed release binary is missing: ",
-    "installed Home component is missing: ",
-    "installed Home component holds a link: ",
-    "installed Home component has no release check: ",
-)
-IDLE_PUBLIC_BINARIES = frozenset({
-    "elastos", "shell", *IDLE_PROVIDERS, IDLE_BROWSER_PROVIDER, "browser-vz-engine-supervisor",
-})
-IDLE_BUDGET_CAUSE = re.compile(r"^idle memory is over the [0-9]+ MiB home budget$")
-IDLE_PLATFORM_CAUSE = re.compile(
-    r"^installation receipt platform (?:darwin-arm64|linux-amd64|linux-arm64) "
-    r"does not match host (?:darwin-arm64|linux-amd64|linux-arm64)$")
-IDLE_NAMED_BINARY_CAUSE = re.compile(
-    r"^installed binary ([a-z0-9]+(?:-[a-z0-9]+)*) ("
-    r"is a debug build|is not a release build|did not use shipped release settings|"
-    r"has no build provenance|does not match its build provenance|"
-    r"is not a regular file|is unreadable)$")
-# The health wait appends a private failure suffix and evidence path. Keep
-# only the fixed sentence and its exit status or signal number.
-IDLE_HEALTH_CAUSE = re.compile(r"^installed Home did not become healthy(?: \((?:exit -?[0-9]+|signal [0-9]+)\))?")
-_IDLE_RAISED_LITERALS = None
+class CleanupResult(NamedTuple):
+    passed: bool
+    cause: object
 
 
-def _raised_literals():
-    """Every fixed sentence this journey raises. Fixed repo text holds no private data."""
-    global _IDLE_RAISED_LITERALS
-    if _IDLE_RAISED_LITERALS is None:
-        found = set()
-        here = Path(__file__)
-        for source in (here, here.with_name("perf_measure.py")):
-            try:
-                tree = ast.parse(source.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, SyntaxError):
+class PrivateDiagnostics:
+    """Private logs live under evidence/, never inside the disposable Home."""
+
+    NAMES = (
+        "perf-idle-ram.private.log",
+        "fixture-signing.private.log",
+        "idle-runtime.private.log",
+        "idle-passkey.private.log",
+        "journey-runtime.private.log",
+        "census-gap.private.log",
+    )
+
+    def __init__(self, evidence_dir):
+        self.evidence = Path(evidence_dir)
+        self.evidence.mkdir(parents=True, exist_ok=True)
+
+    def path(self, name):
+        if name not in self.NAMES:
+            raise _fail("idle memory journey failed")
+        return self.evidence / name
+
+    def write(self, name, payload):
+        path = self.path(name)
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8", "replace")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            view = memoryview(payload)
+            while view:
+                written = os.write(descriptor, view)
+                view = view[written:]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def write_traceback(self, error):
+        text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        self.write("perf-idle-ram.private.log", text)
+
+
+class ProcessTracker:
+    """Monotonic ownership of Runtime, providers, and passkey browsers."""
+
+    def __init__(self, data, runtime_pid=None, finite=None, browser_marker=None):
+        self.data = Path(data)
+        self.runtime_pid = runtime_pid
+        self.finite = finite
+        self.browser_marker = browser_marker
+        self.runtime_known = {}
+        self.browser_known = {}
+        self.child = None
+
+    def note_browser_owner(self, proc):
+        if proc is None or not isinstance(getattr(proc, "pid", None), int):
+            return
+        rows = process_table()
+        row = rows.get(proc.pid)
+        if row is not None:
+            self.browser_known[proc.pid] = row
+        if self.finite is not None and proc.pid not in self.finite.outside:
+            self.finite.outside.append(proc.pid)
+
+    def observe_home(self, platform):
+        if self.finite is not None and self.finite.error:
+            raise _fail("idle memory journey lost its process accounting")
+        try:
+            rows = process_table()
+        except RuntimeError as error:
+            raise _fail("process census is unreadable") from error
+        if _remember_owned_browser_processes(
+                self.browser_known, marker=self.browser_marker, rows=rows):
+            raise _fail("the browser process is still running")
+        owned = {pid: row for pid, row in owned_processes(rows, self.runtime_pid, self.data).items()
+                 if pid != os.getpid() and not _defunct(row.get("command", ""))}
+        for pid, row in owned.items():
+            self.runtime_known[pid] = {
+                "uid": row.get("uid"), "start": row.get("start"), "role": row.get("role"),
+            }
+        if self.finite is not None:
+            measured = getattr(self.finite, "home_group", None)
+            if measured is None:
+                raise _fail("idle memory cgroup isolation failed")
+            require_owned_cgroup_agreement(owned, measured)
+        require_idle_providers(owned, self.data, platform)
+        if self.runtime_pid not in owned:
+            raise _fail("owned process list is missing the runtime")
+        return owned
+
+    def teardown(self):
+        cause = None
+        try:
+            if self.finite is not None:
+                stopped = self.finite.finish()
+                if not isinstance(stopped, dict) or stopped.get("status") != "passed":
+                    cause = RuntimeError("idle memory journey did not stop cleanly")
+            elif self.child is not None:
+                stopped = cleanup_runtime(self.child, self.data)
+                if not isinstance(stopped, dict) or stopped.get("status") != "passed":
+                    cause = RuntimeError("idle memory journey did not stop cleanly")
+        except Exception:
+            cause = RuntimeError("idle memory journey did not stop cleanly")
+        try:
+            rows = process_table()
+        except RuntimeError:
+            return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
+        survivors = []
+        for pid, ident in list(self.runtime_known.items()):
+            latest = rows.get(pid)
+            if (latest and latest.get("uid") == ident.get("uid")
+                    and latest.get("start") == ident.get("start")
+                    and not _defunct(latest.get("command", ""))):
+                survivors.append(pid)
+        try:
+            discovered = owned_processes(rows, self.runtime_pid or 0, self.data)
+        except RuntimeError:
+            return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
+        for pid, row in discovered.items():
+            latest = rows.get(pid)
+            if latest is None or _defunct(latest.get("command", "")):
                 continue
-            for node in ast.walk(tree):
-                call = node.exc if isinstance(node, ast.Raise) else None
-                if not isinstance(call, ast.Call) or not call.args:
-                    continue
-                name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
-                first = call.args[0]
-                if (name in ("RuntimeError", "AssertionError", "MeasurementError")
-                        and isinstance(first, ast.Constant) and isinstance(first.value, str)):
-                    found.add(first.value)
-        _IDLE_RAISED_LITERALS = frozenset(found)
-    return _IDLE_RAISED_LITERALS
+            ident = self.runtime_known.get(pid)
+            if ident is None:
+                self.runtime_known[pid] = {
+                    "uid": latest.get("uid"), "start": latest.get("start"),
+                    "role": row.get("role"),
+                }
+                survivors.append(pid)
+            elif (latest.get("uid") != ident.get("uid")
+                    or latest.get("start") != ident.get("start")):
+                continue
+        try:
+            browsers = _remember_owned_browser_processes(
+                self.browser_known, marker=self.browser_marker)
+        except RuntimeError:
+            return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
+        if survivors or browsers:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                current = process_table()
+                for pid in list(survivors):
+                    latest = current.get(pid)
+                    ident = self.runtime_known.get(pid, {})
+                    if (latest and latest.get("uid") == ident.get("uid")
+                            and latest.get("start") == ident.get("start")):
+                        try:
+                            os.kill(pid, sig)
+                        except OSError:
+                            pass
+                try:
+                    stop_owned_browser_processes(self.browser_known, marker=self.browser_marker)
+                except RuntimeError:
+                    pass
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    current = process_table()
+                    survivors = [
+                        pid for pid, ident in self.runtime_known.items()
+                        if pid in current
+                        and current[pid].get("uid") == ident.get("uid")
+                        and current[pid].get("start") == ident.get("start")
+                        and not _defunct(current[pid].get("command", ""))
+                    ]
+                    browsers = _remember_owned_browser_processes(
+                        self.browser_known, marker=self.browser_marker)
+                    if not survivors and not browsers:
+                        break
+            if survivors or browsers:
+                return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
+        if cause is not None:
+            return CleanupResult(False, cause)
+        return CleanupResult(True, None)
 
 
-def _validated_idle_names(text, allowed=None):
-    """Only names the public component manifest declares may reach a receipt."""
-    names = [part.strip() for part in text.split(",") if part.strip()]
-    if allowed is None:
-        allowed = perf_module()["public_component_names"]()
-    return bool(names) and all(name in allowed for name in names)
+# macOS maps /var, /tmp and /etc to /private. Those aliases are not fixture links.
+_SYSTEM_PATH_ALIASES = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
+
+
+def remove_fixture(destination):
+    """Remove a fixture only when it and every parent are real directories."""
+    destination = Path(destination)
+    current = destination
+    while True:
+        try:
+            info = current.lstat()
+        except OSError as error:
+            raise _fail("idle memory journey did not stop cleanly") from error
+        if current == destination and (
+                stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)):
+            raise _fail("idle memory journey did not stop cleanly")
+        if current != destination and stat.S_ISLNK(info.st_mode):
+            if current not in _SYSTEM_PATH_ALIASES:
+                raise _fail("idle memory journey did not stop cleanly")
+        elif current != destination and not stat.S_ISDIR(info.st_mode):
+            raise _fail("idle memory journey did not stop cleanly")
+        if current.parent == current:
+            break
+        current = current.parent
+    shutil.rmtree(destination)
+
+
+def _as_public_failure(error):
+    measure = perf_module()
+    PublicFailure = measure["PublicFailure"]
+    if isinstance(error, PublicFailure):
+        return error
+    return PublicFailure.fixed("idle memory journey failed")
 
 
 def _idle_failure_cause(error):
-    if isinstance(error, (RuntimeError, AssertionError)):
-        text = str(error).strip()
-        marker = "; evidence:"
-        if marker in text:
-            text = text.split(marker, 1)[0].strip()
-        if text in IDLE_PUBLIC_CAUSES or text in _raised_literals():
-            return text
-        if IDLE_BUDGET_CAUSE.fullmatch(text) or IDLE_PLATFORM_CAUSE.fullmatch(text):
-            return text
-        health = IDLE_HEALTH_CAUSE.match(text)
-        if health:
-            return health.group(0)
-        named = IDLE_NAMED_BINARY_CAUSE.fullmatch(text)
-        if named and perf_module()["_public_binary_name"](named.group(1)):
-            return text
-        for prefix in IDLE_PUBLIC_PREFIXES:
-            if text.startswith(prefix) and _validated_idle_names(text[len(prefix):], IDLE_PUBLIC_BINARIES):
-                return text
-        for prefix in IDLE_NAMED_PREFIXES:
-            if text.startswith(prefix) and _validated_idle_names(text[len(prefix):]):
-                return text
-    return "idle memory journey failed"
+    return str(_as_public_failure(error))
 
 
 def _idle_failure_receipt(cause, cleanup_passed, candidate=None, platform=None, binary=None):
-    receipt = {
-        "schema": "perf-idle-ram/v1",
-        "pass": False,
-        "cause": cause,
-        "cleanup_passed": cleanup_passed,
-    }
-    if isinstance(candidate, str) and candidate:
-        receipt["candidate"] = candidate
-    if isinstance(platform, str) and platform:
-        receipt["platform"] = platform
-    if isinstance(binary, str) and binary:
-        receipt["binary_sha256"] = binary
-    return receipt
+    measure = perf_module()
+    return measure["build_idle_receipt"](
+        sample_receipt=None, release_gate=False, release_verified=False,
+        cleanup_result={"passed": cleanup_passed},
+        failure=measure["PublicFailure"].fixed(cause),
+        candidate=candidate, platform=platform, binary_sha256=binary)
 
 
 def run_perf_idle_ram(home, data, evidence, release_gate, measure):
+    evidence = Path(evidence)
     evidence.mkdir(parents=True, exist_ok=True)
+    diagnostics = PrivateDiagnostics(evidence)
     receipt_path = evidence / "perf-idle-ram.json"
     if receipt_path.is_symlink() or receipt_path.exists():
         if receipt_path.is_dir() and not receipt_path.is_symlink():
-            raise RuntimeError("idle memory evidence path is a directory")
+            raise measure["PublicFailure"].fixed("idle memory evidence path is a directory")
         receipt_path.unlink()
-    destination = home.parent / ("idle-ram-home-" + secrets.token_hex(16))
+    destination = Path(home).parent / ("idle-ram-home-" + secrets.token_hex(16))
     owned_fixture = False
     candidate = platform = binary = None
-    finite = child = log = receipt = failure = cleanup_failure = None
+    finite = child = log = receipt = failure = None
     budget_text = None
-    browser_known = browser_marker = None
+    tracker = ProcessTracker(data)
+    cleanup_result = CleanupResult(True, None)
+    release_verified = False
+    fixture_ready = False
+    source_data = Path(data)
+    source_home = Path(home)
     try:
-        if destination.exists() or destination.is_symlink():
-            raise RuntimeError("idle memory journey requires a fresh Home")
-        owned_fixture = True
         try:
-            data = fresh_fixture(home, data, destination, include_engine=False)
-        except OSError as error:
-            filename = getattr(error, "filename", None)
-            if filename is not None and Path(filename).name == "source-home-installation.json":
-                raise RuntimeError("installation receipt is unreadable") from error
+            require_disk_space(evidence)
+        except RuntimeError as error:
+            if str(error) == "installed journey requires a 2 GiB free disk reserve":
+                raise _fail("installed journey requires a 2 GiB free disk reserve") from error
             raise
-        except (UnicodeError, json.JSONDecodeError) as error:
-            raise RuntimeError("installation receipt is unreadable") from error
-        home = destination
-        try:
-            installation_text = (data / "receipts/source-home-installation.json").read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as error:
-            raise RuntimeError("installation receipt is unreadable") from error
-        installation = measure["strict_json_loads"](installation_text, "installation receipt")
+        if destination.exists() or destination.is_symlink():
+            raise _fail("idle memory journey requires a fresh Home")
+        owned_fixture = True
         candidate = git_rev("HEAD")
         tree = git_rev("HEAD^{tree}")
-        try:
-            components_sha256 = "sha256:" + digest(data / "components.json")
-        except OSError as error:
-            raise RuntimeError("installation receipt does not match this candidate") from error
-        platform = require_idle_installation(installation, candidate, tree, components_sha256)
+        verified = verify_installed_home(
+            source_data, host_install_platform(), candidate, tree, REPO_ROOT,
+            release_gate, measure)
+        platform = verified.platform
+        binary = verified.binary_sha256
         _budget_bytes, budget_text = require_candidate_idle_budget(candidate)
-        binary = measure["runtime_sha256"](data / "bin/elastos", installation)
-        # Completeness comes from the Home profile, not from what runs at idle.
-        # Capsule trees are searched for native executables (home-cli ships
-        # capsules/home-cli/bin/home-cli); each needs its own release record.
-        installed, executables = home_installation_inventory(data, platform, measure)
-        if release_gate:
-            required = ["elastos", "shell", *idle_provider_names(platform),
-                        *(name for name in installed if measure["_release_binary_name"](name))]
-            if platform in IDLE_BROWSER_PLATFORMS:
-                required.append("browser-vz-engine-supervisor")
-            measure["assert_release_binaries"](
-                data, required_binaries=tuple(dict.fromkeys(required)), executables=executables)
-        # Native providers start only from a signed release digest, also in dev_mode.
-        sign_fixture_install(home, data)
+        _refuse_fixture_symlinks(source_data, False)
+        try:
+            data = fresh_fixture(source_home, source_data, destination, include_engine=False)
+        except measure["MeasurementError"] as error:
+            raise _fail(str(error)) from error
+        except RuntimeError as error:
+            if str(error) == "installed journey requires a 2 GiB free disk reserve":
+                raise _fail("installed journey requires a 2 GiB free disk reserve") from error
+            raise
+        except OSError as error:
+            filename = getattr(error, "filename", None)
+            name = Path(filename).name if filename is not None else ""
+            if name == "components.json":
+                raise _fail("installed component manifest is unreadable") from error
+            if name == "source-home-installation.json":
+                raise _fail("installation receipt is unreadable") from error
+            raise
+        home = destination
+        fixture_ready = True
+        tracker.data = Path(data)
+        copied = verify_installed_home(
+            data, platform, candidate, tree, REPO_ROOT, release_gate, measure)
+        if (copied.binary_sha256 != verified.binary_sha256
+                or copied.components_sha256 != verified.components_sha256
+                or copied.capsules_sha256 != verified.capsules_sha256):
+            raise _fail("installation receipt does not match this candidate")
+        release_verified = bool(release_gate)
+        try:
+            sign_fixture_install(
+                home, data, log_path=diagnostics.path("fixture-signing.private.log"))
+        except RuntimeError as error:
+            if str(error) == "fixture signing failed":
+                raise _fail("fixture signing failed") from error
+            raise
         number = free_port()
         address, browse = f"127.0.0.1:{number}", f"localhost:{number}"
         environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
         if sys.platform == "linux":
-            finite = FiniteRuntime(home, data, address, environment, 4, isolate_home=True)
+            finite = FiniteRuntime(
+                home, data, address, environment, 4, isolate_home=True,
+                runtime_log=diagnostics.path("journey-runtime.private.log"),
+                census_log=diagnostics.path("census-gap.private.log"))
+            tracker.finite = finite
             child = finite.start()
         elif sys.platform == "darwin":
-            log = (home / "idle-runtime.private.log").open("wb")
+            log_path = diagnostics.path("idle-runtime.private.log")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(log_path, flags, 0o600)
+            log = os.fdopen(descriptor, "wb")
             child = subprocess.Popen([str(data / "bin/elastos"), "gateway", "--addr", address],
                                      env=environment, stdout=log, stderr=log, start_new_session=True)
         else:
-            raise RuntimeError("idle memory journey is unavailable on this operating system")
-        wait_healthy(child, browse, "Home", evidence=receipt_path)
+            raise _fail("idle memory journey is unavailable on this operating system")
+        tracker.child = child
+        tracker.runtime_pid = finite.pid if finite is not None else child.pid
+        try:
+            wait_healthy(child, browse, "Home", evidence=receipt_path)
+        except (AssertionError, RuntimeError) as error:
+            if isinstance(error, measure["PublicFailure"]):
+                raise
+            text = str(error)
+            matched = re.search(r"\((exit -?[0-9]+|signal [0-9]+)\)", text)
+            if "did not become healthy" in text:
+                status = matched.group(1) if matched else None
+                raise (measure["PublicFailure"].for_health(status) if status
+                       else _fail("installed Home did not become healthy")) from error
+            if "health deadline" in text:
+                raise _fail("installed Home health deadline") from error
+            raise
         profile = home / "idle-browser-profile"
         profile.mkdir(mode=0o700)
-        browser_known, browser_marker = register_configured_home(home, browse, environment, profile)
-        samples, runtime_pid = [], finite.pid if finite is not None else child.pid
+        register_configured_home(
+            home, browse, environment, profile, tracker=tracker, diagnostics=diagnostics)
+        samples = []
         for delay in (5, 1, 1):
             time.sleep(delay)
+            owned = tracker.observe_home(platform)
             if finite is not None and finite.error:
-                raise RuntimeError("idle memory journey lost its process accounting")
-            if _remember_owned_browser_processes(browser_known, marker=browser_marker):
-                raise RuntimeError("the browser process is still running")
-            owned = {pid: row for pid, row in owned_processes(process_rows(), runtime_pid, data).items()
-                     if pid != os.getpid()}
-            if finite is not None:
-                # Helper stays in its own leaf. Home is measured in the nested group.
-                measured = getattr(finite, "home_group", None)
-                if measured is None:
-                    raise RuntimeError("idle memory cgroup isolation failed")
-                require_owned_cgroup_agreement(owned, measured)
-            require_idle_providers(owned, data, platform)
-            if runtime_pid not in owned:
-                raise RuntimeError("owned process list is missing the runtime")
+                raise _fail("idle memory journey lost its process accounting")
             cgroup_bytes = None
             if finite is not None:
                 measured = finite.home_group
                 cgroup = measure["read_cgroup_memory"](measured)
                 if cgroup is None:
-                    raise RuntimeError("cgroup memory sample is unreadable")
+                    raise _fail("cgroup memory sample is unreadable")
                 cgroup_bytes = cgroup["current_bytes"]
-            samples.append(measure["collect_sample"](owned, measure["sample_process"], cgroup_bytes))
+
+            def read_pid(pid, owned=owned):
+                row = owned.get(pid, {})
+                identity = None
+                if "uid" in row and "start" in row:
+                    identity = (row["uid"], row["start"])
+                sample = measure["sample_process"]
+                try:
+                    return sample(pid, identity=identity)
+                except TypeError:
+                    return sample(pid)
+
+            samples.append(measure["collect_sample"](owned, read_pid, cgroup_bytes))
+            if finite is not None and finite.error:
+                raise _fail("idle memory journey lost its process accounting")
         receipt = measure["judge_samples"](
             samples, candidate=candidate, platform=platform, binary_sha256=binary,
             require_cgroup=finite is not None, budgets_text=budget_text)
+        if finite is not None and finite.error:
+            raise _fail("idle memory journey lost its process accounting")
     except BaseException as error:
-        failure = error
-    finally:
         try:
-            if finite is not None:
-                stopped = finite.finish()
-            elif child is not None:
-                stopped = cleanup_runtime(child, data)
-            else:
-                stopped = {"status": "passed"}
-            if stopped.get("status") != "passed":
-                cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
-        except Exception:
-            cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
+            diagnostics.write_traceback(error)
+        except OSError:
+            pass
+        failure = _as_public_failure(error)
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            failure = _as_public_failure(error)
+    finally:
+        # Teardown scans tracker.data. Until the copy exists that path is the
+        # source Home, whose live processes this journey does not own.
+        if fixture_ready or child is not None or finite is not None:
+            cleanup_result = tracker.teardown()
         if log is not None:
             log.close()
-        if failure is not None:
-            failure_text = str(failure).strip()
-            marker = "; evidence:"
-            if marker in failure_text:
-                failure_text = failure_text.split(marker, 1)[0].strip()
-            if failure_text in (
-                "the browser process is still running",
-                "the browser process could not be checked",
-            ) and cleanup_failure is None:
-                cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
-        if browser_known is not None:
-            try:
-                if _remember_owned_browser_processes(browser_known, marker=browser_marker):
-                    cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
-            except Exception:
-                cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
         if owned_fixture and (destination.exists() or destination.is_symlink()):
-            if cleanup_failure is None:
+            if cleanup_result.passed:
                 try:
-                    if destination.is_symlink() or not destination.is_dir():
-                        raise RuntimeError("idle memory journey did not stop cleanly")
-                    shutil.rmtree(destination)
+                    remove_fixture(destination)
                 except Exception:
-                    cleanup_failure = RuntimeError("idle memory journey did not stop cleanly")
-    cleanup_passed = cleanup_failure is None
-    if receipt is None:
-        cause = _idle_failure_cause(cleanup_failure if failure is None else failure)
-        if cleanup_failure is not None and failure is not None:
-            cause = _idle_failure_cause(failure)
-        receipt = _idle_failure_receipt(
-            cause, cleanup_passed, candidate=candidate, platform=platform, binary=binary)
-        if cleanup_failure is not None:
-            receipt["cleanup_passed"] = False
-            if failure is None:
-                receipt["cause"] = str(cleanup_failure)
-    elif cleanup_failure is not None:
-        receipt["pass"] = False
-        receipt["cleanup_passed"] = False
-        receipt["cause"] = receipt.get("cause") or str(cleanup_failure)
-    elif failure is not None:
-        receipt["pass"] = False
-        receipt["cleanup_passed"] = True
-        receipt["cause"] = receipt.get("cause") or _idle_failure_cause(failure)
-    else:
-        receipt["cleanup_passed"] = True
+                    cleanup_result = CleanupResult(
+                        False, RuntimeError("idle memory journey did not stop cleanly"))
+    receipt = measure["build_idle_receipt"](
+        sample_receipt=receipt, release_gate=release_gate,
+        release_verified=release_verified, cleanup_result=cleanup_result,
+        failure=failure, candidate=candidate, platform=platform, binary_sha256=binary)
     _write_json_atomic(receipt_path, receipt)
     if failure is not None:
         raise failure
-    if cleanup_failure is not None:
-        raise cleanup_failure
+    if not cleanup_result.passed:
+        raise measure["PublicFailure"].fixed("idle memory journey did not stop cleanly")
     if not receipt["pass"]:
-        raise RuntimeError(receipt["cause"])
+        raise measure["PublicFailure"].fixed(receipt.get("cause") or "idle memory journey failed")
 
 
 def require_message_receipt(path):
@@ -4292,22 +4799,14 @@ if __name__ == "__main__":
         try:
             perf_idle_ram_journey(home=args.home.resolve(), data=args.data.resolve(),
                                   evidence=evidence_dir, release_gate=args.release_gate)
-        except Exception as error:
+        except SystemExit:
+            raise
+        except BaseException as error:
             try:
                 evidence_dir.mkdir(parents=True, exist_ok=True)
                 private = evidence_dir / "perf-idle-ram.private.log"
-                encoded = traceback.format_exc().encode("utf-8")
-                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-                descriptor = os.open(private, flags, 0o600)
-                try:
-                    os.fchmod(descriptor, 0o600)
-                    view = memoryview(encoded)
-                    while view:
-                        written = os.write(descriptor, view)
-                        view = view[written:]
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+                if not private.exists():
+                    PrivateDiagnostics(evidence_dir).write_traceback(error)
             except OSError:
                 pass
             print(_idle_failure_cause(error), file=sys.stderr)

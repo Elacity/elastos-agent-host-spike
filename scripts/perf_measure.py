@@ -16,6 +16,9 @@ RUSAGE_V4_BYTES = 296
 PHYS_FOOTPRINT_OFFSET = 72
 MAX_BINARY_BYTES = 2 * 1024 * 1024 * 1024
 MAX_PROVENANCE_BYTES = 256 * 1024
+MAX_BUDGET_BYTES = 64 * 1024
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_PROC_BYTES = 1024 * 1024
 BINARY_CHUNK = 1024 * 1024
 PROVENANCE_SCHEMA = "elastos.source-home.build-provenance/v1"
 INSTALL_SCHEMA = "elastos.source-home.installation-receipt/v1"
@@ -28,14 +31,65 @@ INSTALL_KEYS = frozenset({
     "platform",
     "installation_time_utc",
 })
+INSTALL_SOURCE_KEYS = frozenset({"commit", "tree", "clean"})
 INSTALL_RUNTIME_KEYS = frozenset({"built_sha256", "installed_sha256", "parity"})
+PROVENANCE_TOP_KEYS = frozenset({"schema", "binaries"})
+PROVENANCE_ENTRY_KEYS = frozenset({
+    "sha256", "cargo_profile", "release_settings", "profile_overrides"})
 SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
+CANDIDATE_RE = re.compile(r"^[0-9a-f]{40,64}$")
 ROLE = re.compile(r"[a-z0-9_]{1,32}")
 PLATFORM = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+SAFE_BINARY_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+PUBLIC_FIXED_ROLES = frozenset({"runtime", "guard", "other"})
 _LIB = None
 
 
-class MeasurementError(RuntimeError):
+class PublicFailure(RuntimeError):
+    """A journey failure whose sentence is safe to publish."""
+
+    @classmethod
+    def fixed(cls, sentence):
+        if not isinstance(sentence, str) or not sentence.strip():
+            return cls("idle memory journey failed")
+        return cls(sentence)
+
+    @classmethod
+    def for_components(cls, template, names):
+        listed = [name for name in names] if names is not None else []
+        public = public_component_names()
+        if listed and all(isinstance(name, str) and name in public for name in listed):
+            if "{names}" in template:
+                return cls(template.format(names=", ".join(listed)))
+            if template.endswith(": "):
+                return cls(template + ", ".join(listed))
+            return cls(template + ": " + ", ".join(listed))
+        generic = template.split(":", 1)[0].strip()
+        return cls(generic or "idle memory journey failed")
+
+    @classmethod
+    def for_budget(cls, mib):
+        if type(mib) is not int or mib <= 0:
+            return cls("idle memory journey failed")
+        return cls(f"idle memory is over the {mib} MiB home budget")
+
+    @classmethod
+    def for_platform_mismatch(cls, got, expected):
+        allowed = {"darwin-arm64", "linux-amd64", "linux-arm64"}
+        if got in allowed and expected in allowed:
+            return cls(
+                f"installation receipt platform {got} does not match host {expected}")
+        return cls("installation receipt names no platform")
+
+    @classmethod
+    def for_health(cls, status):
+        if isinstance(status, str) and re.fullmatch(
+                r"(?:exit -?[0-9]+|signal [0-9]+)", status or ""):
+            return cls(f"installed Home did not become healthy ({status})")
+        return cls("installed Home did not become healthy")
+
+
+class MeasurementError(PublicFailure):
     """A memory sample or budget cannot be trusted."""
 
 
@@ -66,6 +120,68 @@ def strict_json_loads(text, subject):
         raise MeasurementError(f"{subject} is unreadable") from error
 
 
+def parse_ascii_uint(text, subject):
+    """Parse an unsigned ASCII decimal. Signs, underscores, and Unicode digits fail."""
+    if not isinstance(text, str) or not text.isascii() or not text.isdigit():
+        raise MeasurementError(subject)
+    return int(text)
+
+
+def read_regular_bytes(path, limit, subject):
+    """Read a regular file through one O_NOFOLLOW descriptor. A symlink is refused."""
+    path = Path(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise MeasurementError(f"{subject} is unreadable") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise MeasurementError(f"{subject} is unreadable")
+        if info.st_size > 0:
+            chunks = []
+            remaining = info.st_size
+            while remaining:
+                chunk = os.read(descriptor, min(BINARY_CHUNK, remaining))
+                if not chunk:
+                    raise MeasurementError(f"{subject} is unreadable")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
+        # /proc files report size 0; read until EOF or the bound.
+        data = bytearray()
+        while True:
+            chunk = os.read(descriptor, min(BINARY_CHUNK, limit + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > limit:
+                raise MeasurementError(f"{subject} is unreadable")
+        if not data:
+            raise MeasurementError(f"{subject} is unreadable")
+        return bytes(data)
+    except MeasurementError:
+        raise
+    except OSError as error:
+        raise MeasurementError(f"{subject} is unreadable") from error
+    finally:
+        os.close(descriptor)
+
+
+def read_strict_json(path, limit, subject):
+    raw = read_regular_bytes(path, limit, subject)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError as error:
+        raise MeasurementError(f"{subject} is unreadable") from error
+    return strict_json_loads(text, subject)
+
+
 def default_budget_path():
     return Path(__file__).resolve().parents[1] / "elastos" / "perf-budgets.json"
 
@@ -73,9 +189,10 @@ def default_budget_path():
 def home_idle_budget_bytes(path=None, text=None):
     if text is None:
         source = Path(path) if path is not None else default_budget_path()
+        raw = read_regular_bytes(source, MAX_BUDGET_BYTES, "performance budget file")
         try:
-            text = source.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as error:
+            text = raw.decode("utf-8")
+        except UnicodeError as error:
             raise MeasurementError("performance budget file is unreadable") from error
     parsed = strict_json_loads(text, "performance budget file")
     value = parsed.get("home_idle_ram_mib") if isinstance(parsed, dict) else None
@@ -110,27 +227,37 @@ def evaluate_idle_sample(total_bytes, budgets_path=None, budgets_text=None):
 
 
 def _kilobytes(text, name, cause):
-    match = re.search(rf"^{re.escape(name)}:\s+(\d+)\s+kB\s*$", text, re.MULTILINE)
+    match = re.search(rf"^{re.escape(name)}:\s+(\d+)\s+kB\s*$", text, re.MULTILINE | re.ASCII)
     if not match:
         raise MeasurementError(cause)
-    return int(match.group(1)) * 1024
+    return parse_ascii_uint(match.group(1), cause) * 1024
+
+
+def _decode_regular(path, limit, subject):
+    raw = read_regular_bytes(path, limit, subject)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError as error:
+        raise MeasurementError(f"{subject} is unreadable") from error
 
 
 def read_linux_pid(pid, proc_root):
     """Read Pss and Rss. Use VmRSS only when the rollup file is absent."""
     base = Path(proc_root) / str(pid)
+    rollup = base / "smaps_rollup"
     try:
-        text = (base / "smaps_rollup").read_text(encoding="utf-8")
-    except FileNotFoundError:
+        text = _decode_regular(rollup, MAX_PROC_BYTES, "process memory map")
+    except MeasurementError as error:
+        if rollup.exists() or rollup.is_symlink():
+            raise MeasurementError("process memory map is unreadable") from error
         text = None
-    except (OSError, UnicodeError) as error:
-        raise MeasurementError("process memory map is unreadable") from error
     if text is None:
+        status = base / "status"
         try:
-            text = (base / "status").read_text(encoding="utf-8")
-        except FileNotFoundError as error:
-            raise MeasurementError("process memory sample is missing") from error
-        except (OSError, UnicodeError) as error:
+            text = _decode_regular(status, MAX_PROC_BYTES, "process memory status")
+        except MeasurementError as error:
+            if not status.exists() and not status.is_symlink():
+                raise MeasurementError("process memory sample is missing") from error
             raise MeasurementError("process memory status is unreadable") from error
         rss = _kilobytes(text, "VmRSS", "process memory sample has no resident total")
         return {"rss_bytes": rss, "pss_bytes": None, "source": "status"}
@@ -163,9 +290,9 @@ def read_ps_rss(pid):
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
         raise MeasurementError("resident memory sample failed") from error
     text = result.stdout.strip()
-    if result.returncode != 0 or not text.isdecimal():
+    if result.returncode != 0:
         raise MeasurementError("resident memory sample failed")
-    return int(text) * 1024
+    return parse_ascii_uint(text, "resident memory sample failed") * 1024
 
 
 def cross_check_footprint(footprint, rss):
@@ -193,16 +320,83 @@ def read_macos_footprint(pid):
     return {"footprint_bytes": footprint, "rss_bytes": rss}
 
 
-def sample_process(pid, proc_root=None, platform=None):
+def _pid_identity(pid, proc_root=None):
+    """Return (uid, start) for a live pid. A missing process is refused."""
+    pid = int(pid)
+    proc = Path(proc_root) if proc_root else Path("/proc")
+    status = proc / str(pid) / "status"
+    stat_path = proc / str(pid) / "stat"
+    if status.exists() or stat_path.exists():
+        try:
+            text = _decode_regular(status, MAX_PROC_BYTES, "process identity")
+        except MeasurementError as error:
+            raise MeasurementError("owned process memory sample is missing") from error
+        uid = None
+        for line in text.splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    uid = parse_ascii_uint(parts[1], "owned process memory sample is missing")
+                break
+        try:
+            stat_text = _decode_regular(stat_path, MAX_PROC_BYTES, "process identity")
+        except MeasurementError as error:
+            raise MeasurementError("owned process memory sample is missing") from error
+        close = stat_text.rfind(")")
+        fields = stat_text[close + 2:].split() if close >= 0 else []
+        if uid is None or len(fields) < 20:
+            raise MeasurementError("owned process memory sample is missing")
+        start = parse_ascii_uint(fields[19], "owned process memory sample is missing")
+        return uid, start
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "uid=,lstart=", "-p", str(pid)],
+            check=False, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        raise MeasurementError("owned process memory sample is missing") from error
+    line = result.stdout.strip()
+    if result.returncode != 0 or not line:
+        raise MeasurementError("owned process memory sample is missing")
+    parts = line.split(None, 1)
+    if len(parts) != 2:
+        raise MeasurementError("owned process memory sample is missing")
+    return parse_ascii_uint(parts[0], "owned process memory sample is missing"), parts[1]
+
+
+def _assert_pid_identity(pid, identity, proc_root=None):
+    if identity is None:
+        return
+    uid, start = identity
+    observed = _pid_identity(pid, proc_root)
+    if observed != (uid, start):
+        raise MeasurementError("owned process memory sample is missing")
+
+
+def sample_process(pid, proc_root=None, platform=None, identity=None):
     host = sys.platform if platform is None else platform
+    _assert_pid_identity(pid, identity, proc_root)
     if host == "linux":
         row = read_linux_pid(pid, Path(proc_root) if proc_root else Path("/proc"))
         checked = row["pss_bytes"] if row["source"] == "smaps_rollup" else row["rss_bytes"]
-        return {"checked_bytes": checked, "rss_bytes": row["rss_bytes"]}
-    if host == "darwin":
+        sample = {"checked_bytes": checked, "rss_bytes": row["rss_bytes"]}
+    elif host == "darwin":
         row = read_macos_footprint(pid)
-        return {"checked_bytes": row["footprint_bytes"], "rss_bytes": row["rss_bytes"]}
-    raise MeasurementError("process memory sample is unavailable")
+        sample = {"checked_bytes": row["footprint_bytes"], "rss_bytes": row["rss_bytes"]}
+    else:
+        raise MeasurementError("process memory sample is unavailable")
+    _assert_pid_identity(pid, identity, proc_root)
+    return sample
+
+
+def public_role(role):
+    """A receipt role is a public component name or runtime/guard/other."""
+    if not isinstance(role, str) or not ROLE.fullmatch(role):
+        return "other"
+    allowed = PUBLIC_FIXED_ROLES | {
+        name.replace("-", "_") for name in public_component_names()}
+    if role in allowed:
+        return role
+    return "other"
 
 
 def sum_owned_memory(owned, readings, rss_readings=None):
@@ -215,7 +409,7 @@ def sum_owned_memory(owned, readings, rss_readings=None):
         amount = readings.get(pid)
         if not ROLE.fullmatch(role or "") or type(amount) is not int or amount < 0:
             raise MeasurementError("owned process memory sample is missing")
-        entry = {"role": role, "bytes": amount}
+        entry = {"role": public_role(role), "bytes": amount}
         if rss_readings is not None:
             rss = rss_readings.get(pid)
             if type(rss) is not int or rss < 0:
@@ -248,11 +442,25 @@ def collect_sample(owned, read_pid, cgroup_bytes=None):
 def read_cgroup_memory(directory):
     current_path, peak_path = Path(directory) / "memory.current", Path(directory) / "memory.peak"
     try:
-        if not current_path.is_file() and not peak_path.is_file():
+        current_info = current_path.lstat()
+        peak_info = peak_path.lstat()
+    except FileNotFoundError:
+        if not current_path.exists() and not peak_path.exists():
             return None
-        current = int(current_path.read_text(encoding="utf-8").strip())
-        peak = int(peak_path.read_text(encoding="utf-8").strip())
-    except (OSError, UnicodeError, ValueError) as error:
+        raise MeasurementError("cgroup memory sample is unreadable")
+    except OSError as error:
+        raise MeasurementError("cgroup memory sample is unreadable") from error
+    if (stat.S_ISLNK(current_info.st_mode) or stat.S_ISLNK(peak_info.st_mode)
+            or not stat.S_ISREG(current_info.st_mode) or not stat.S_ISREG(peak_info.st_mode)):
+        raise MeasurementError("cgroup memory sample is unreadable")
+    try:
+        current = parse_ascii_uint(
+            _decode_regular(current_path, 64, "cgroup memory sample").strip(),
+            "cgroup memory sample is unreadable")
+        peak = parse_ascii_uint(
+            _decode_regular(peak_path, 64, "cgroup memory sample").strip(),
+            "cgroup memory sample is unreadable")
+    except MeasurementError as error:
         raise MeasurementError("cgroup memory sample is unreadable") from error
     if current < 0 or peak < 0:
         raise MeasurementError("cgroup memory sample is unreadable")
@@ -262,6 +470,10 @@ def read_cgroup_memory(directory):
 def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup, budgets_path=None, budgets_text=None):
     if not isinstance(platform, str) or not PLATFORM.fullmatch(platform):
         raise MeasurementError("idle memory sample names no platform")
+    if not isinstance(candidate, str) or not CANDIDATE_RE.fullmatch(candidate):
+        raise MeasurementError("idle memory sample names no candidate")
+    if not isinstance(binary_sha256, str) or not SHA256_RE.fullmatch(binary_sha256):
+        raise MeasurementError("idle memory sample names no binary")
     if not isinstance(samples, list) or len(samples) != 3:
         raise MeasurementError("idle memory sample is incomplete")
     budget, peaks, rss_peaks, process_peaks, cgroups = (
@@ -280,6 +492,7 @@ def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup
             raise MeasurementError("idle memory sample is incomplete")
         process_total = 0
         process_rss_total = 0
+        public_processes = []
         for row in processes:
             if not isinstance(row, dict):
                 raise MeasurementError("idle memory sample is incomplete")
@@ -290,12 +503,17 @@ def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup
                 raise MeasurementError("idle memory sample is incomplete")
             process_total += proc_bytes
             process_rss_total += proc_rss
+            public_processes.append(
+                {"role": public_role(role), "bytes": proc_bytes, "rss_bytes": proc_rss})
         if process_rss_total != rss or process_total != process_bytes:
             raise MeasurementError("idle memory sample is incomplete")
         if require_cgroup and (type(cgroup) is not int or cgroup < 0):
             raise MeasurementError("cgroup memory sample is unreadable")
         if not require_cgroup and cgroup is not None:
             raise MeasurementError("cgroup memory sample is unexpected")
+        floor = max(process_bytes, rss, cgroup or 0)
+        if checked < floor:
+            raise MeasurementError("idle memory sample is incomplete")
         effective = max(checked, rss)
         if type(cgroup) is int:
             effective = max(effective, cgroup)
@@ -308,7 +526,7 @@ def judge_samples(samples, *, candidate, platform, binary_sha256, require_cgroup
             "process_bytes": process_bytes,
             "rss_bytes": rss,
             "cgroup_bytes": cgroup,
-            "processes": processes,
+            "processes": public_processes,
         })
     peak = max(peaks)
     peak_worst = recorded[peaks.index(peak)]
@@ -390,9 +608,6 @@ def runtime_sha256(runtime_path, receipt, limit=MAX_BINARY_BYTES):
     return actual
 
 
-SAFE_BINARY_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-
-
 def _release_binary_name(name):
     """elastos, shell, and the native provider binaries the release gate checks."""
     return (
@@ -414,17 +629,20 @@ def public_component_names(manifest_path=None):
     if manifest_path is None and _PUBLIC_NAMES is not None:
         return _PUBLIC_NAMES
     source = Path(manifest_path) if manifest_path is not None else Path(__file__).resolve().parents[1] / "components.json"
-    names = set()
     try:
-        manifest = strict_json_loads(source.read_text(encoding="utf-8"), "component manifest")
-    except (OSError, UnicodeError, MeasurementError):
-        manifest = None
-    if isinstance(manifest, dict):
-        for section in ("external", "capsules"):
-            table = manifest.get(section)
-            if isinstance(table, dict):
-                names.update(name for name in table
-                             if isinstance(name, str) and len(name) <= 64 and SAFE_BINARY_NAME.fullmatch(name))
+        manifest = read_strict_json(source, MAX_MANIFEST_BYTES, "component manifest")
+    except MeasurementError:
+        raise
+    except (OSError, UnicodeError) as error:
+        raise MeasurementError("component manifest is unreadable") from error
+    names = set()
+    if not isinstance(manifest, dict):
+        raise MeasurementError("component manifest is unreadable")
+    for section in ("external", "capsules"):
+        table = manifest.get(section)
+        if isinstance(table, dict):
+            names.update(name for name in table
+                         if isinstance(name, str) and len(name) <= 64 and SAFE_BINARY_NAME.fullmatch(name))
     result = frozenset(names | {"elastos"})
     if manifest_path is None:
         _PUBLIC_NAMES = result
@@ -454,59 +672,93 @@ def _read_build_provenance(root):
     """Per-binary build provenance written by the Home installer (its own review unit)."""
     path = Path(root) / "receipts" / "source-home-build-provenance.json"
     try:
-        path.lstat()
+        info = path.lstat()
     except FileNotFoundError as error:
         raise MeasurementError("build provenance receipt is missing") from error
     except OSError as error:
         raise MeasurementError("build provenance receipt is unreadable") from error
-    descriptor, size = _open_regular_file(path, MAX_PROVENANCE_BYTES, "build provenance receipt")
-    try:
-        raw = b"".join(_read_bounded(descriptor, size, BINARY_CHUNK, "build provenance receipt"))
-    finally:
-        os.close(descriptor)
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeError as error:
-        raise MeasurementError("build provenance receipt is unreadable") from error
-    parsed = strict_json_loads(text, "build provenance receipt")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise MeasurementError("build provenance receipt is not a regular file")
+    parsed = read_strict_json(path, MAX_PROVENANCE_BYTES, "build provenance receipt")
     if (not isinstance(parsed, dict)
+            or set(parsed) != PROVENANCE_TOP_KEYS
             or parsed.get("schema") != PROVENANCE_SCHEMA
             or not isinstance(parsed.get("binaries"), dict)
             or not parsed["binaries"]):
         raise MeasurementError("build provenance receipt is invalid")
+    for name, entry in parsed["binaries"].items():
+        if not isinstance(name, str) or not isinstance(entry, dict) or set(entry) != PROVENANCE_ENTRY_KEYS:
+            raise MeasurementError("build provenance receipt is invalid")
     return parsed["binaries"]
+
+
+def validate_installation_receipt(parsed, *, candidate=None, tree=None,
+                                  components_sha256=None, capsules_sha256=None,
+                                  runtime_digest=None, expected_platform=None):
+    """Require the exact installation receipt key set and matching identity."""
+    if isinstance(parsed, dict) and (
+            "cargo_profile" in parsed
+            or (isinstance(parsed.get("runtime"), dict) and "cargo_profile" in parsed["runtime"])):
+        raise MeasurementError("installation receipt conflicts with build provenance")
+    if not isinstance(parsed, dict) or set(parsed) != INSTALL_KEYS:
+        raise MeasurementError("installation receipt does not match this candidate")
+    if parsed.get("schema") != INSTALL_SCHEMA:
+        raise MeasurementError("installation receipt does not match this candidate")
+    source = parsed.get("source")
+    runtime = parsed.get("runtime")
+    if (not isinstance(source, dict) or set(source) != INSTALL_SOURCE_KEYS
+            or not isinstance(runtime, dict) or set(runtime) != INSTALL_RUNTIME_KEYS):
+        raise MeasurementError("installation receipt does not match this candidate")
+    platform = parsed.get("platform")
+    if not isinstance(platform, str) or not PLATFORM.fullmatch(platform):
+        raise MeasurementError("installation receipt names no platform")
+    stamp = parsed.get("installation_time_utc")
+    if not isinstance(stamp, str) or not stamp or len(stamp) > 64:
+        raise MeasurementError("installation receipt does not match this candidate")
+    for key in ("components_sha256", "source_home_capsule_metadata_receipt_sha256"):
+        value = parsed.get(key)
+        if not isinstance(value, str) or not SHA256_RE.fullmatch(value):
+            raise MeasurementError("installation receipt does not match this candidate")
+    if candidate is not None and source.get("commit") != candidate:
+        raise MeasurementError("installation receipt does not match this candidate")
+    if tree is not None and source.get("tree") != tree:
+        raise MeasurementError("installation receipt does not match this candidate")
+    if source.get("clean") is not True or runtime.get("parity") is not True:
+        raise MeasurementError("installation receipt does not match this candidate")
+    if runtime.get("built_sha256") != runtime.get("installed_sha256"):
+        raise MeasurementError("installation receipt does not match this candidate")
+    if components_sha256 is not None and parsed.get("components_sha256") != components_sha256:
+        raise MeasurementError("installation receipt does not match this candidate")
+    if capsules_sha256 is not None and parsed.get("source_home_capsule_metadata_receipt_sha256") != capsules_sha256:
+        raise MeasurementError("installation receipt does not match this candidate")
+    if runtime_digest is not None and (
+            runtime.get("built_sha256") != runtime_digest
+            or runtime.get("installed_sha256") != runtime_digest):
+        raise MeasurementError("installation receipt conflicts with release build provenance")
+    if expected_platform is not None and platform != expected_platform:
+        raise PublicFailure.for_platform_mismatch(platform, expected_platform)
+    return platform
 
 
 def _check_installation_receipt_conflict(root, runtime_digest):
     """Refuse an installation receipt that declares conflicting or unexpected runtime metadata."""
     path = Path(root) / "receipts" / "source-home-installation.json"
     try:
-        path.lstat()
-    except FileNotFoundError:
-        return
+        info = path.lstat()
+    except FileNotFoundError as error:
+        raise MeasurementError("installation receipt is unreadable") from error
     except OSError as error:
         raise MeasurementError("installation receipt is unreadable") from error
-    descriptor, size = _open_regular_file(path, MAX_PROVENANCE_BYTES, "installation receipt")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise MeasurementError("installation receipt is not a regular file")
+    parsed = read_strict_json(path, MAX_PROVENANCE_BYTES, "installation receipt")
     try:
-        raw = b"".join(_read_bounded(descriptor, size, BINARY_CHUNK, "installation receipt"))
-    finally:
-        os.close(descriptor)
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeError as error:
-        raise MeasurementError("installation receipt is unreadable") from error
-    parsed = strict_json_loads(text, "installation receipt")
-    if not isinstance(parsed, dict) or not set(parsed).issubset(INSTALL_KEYS):
-        raise MeasurementError("installation receipt conflicts with release build provenance")
-    if "schema" in parsed and parsed.get("schema") != INSTALL_SCHEMA:
-        raise MeasurementError("installation receipt conflicts with release build provenance")
-    runtime = parsed.get("runtime")
-    if (not isinstance(runtime, dict)
-            or set(runtime) != INSTALL_RUNTIME_KEYS
-            or runtime.get("parity") is not True
-            or runtime.get("built_sha256") != runtime_digest
-            or runtime.get("installed_sha256") != runtime_digest):
-        raise MeasurementError("installation receipt conflicts with release build provenance")
+        validate_installation_receipt(parsed, runtime_digest=runtime_digest)
+    except PublicFailure as error:
+        text = str(error)
+        if "repeats a key" in text or "unreadable" in text or "not a regular file" in text:
+            raise
+        raise MeasurementError("installation receipt conflicts with release build provenance") from error
 
 
 EXECUTABLE_PATH = re.compile(r"capsules/[a-z0-9]+(?:-[a-z0-9]+)*(?:/[A-Za-z0-9._-]+)+")
@@ -517,12 +769,21 @@ def _executable_path(relative):
             and not any(part in (".", "..") for part in relative.split("/")))
 
 
-def assert_release_binaries(data, required_binaries=None, executables=None):
+def _classified_bin_name(name):
+    return (
+        _release_binary_name(name)
+        or name in ("kubo",)
+    )
+
+
+def assert_release_binaries(data, required_binaries=None, executables=None, artifacts=None):
     """Refuse any binary missing shipped release provenance, or any link in place of one.
 
     `executables` maps each native executable found inside an installed capsule
     (a path under capsules/) to its component name. Each is held to the same
     release record as a bin/ binary; its record is keyed by that path.
+    `artifacts` is the verified digest map from the Home verifier. When it is
+    given, provenance keys must match it exactly.
     """
     root = Path(data)
     executables = dict(executables or {})
@@ -532,7 +793,24 @@ def assert_release_binaries(data, required_binaries=None, executables=None):
         entries = sorted((root / "bin").iterdir(), key=lambda item: item.name)
     except OSError as error:
         raise MeasurementError("installed binary is unreadable") from error
-    binaries = {path.name: path for path in entries if _release_binary_name(path.name)}
+    binaries = {}
+    for path in entries:
+        if path.is_symlink():
+            if _classified_bin_name(path.name) or path.name in (required_binaries or ()):
+                raise MeasurementError("installed binary is not a regular file")
+            continue
+        if not path.is_file():
+            continue
+        if artifacts is not None:
+            if path.name in artifacts or _classified_bin_name(path.name):
+                binaries[path.name] = path
+            else:
+                raise MeasurementError("installed Home holds an unclassified binary")
+            continue
+        if _classified_bin_name(path.name) or _release_binary_name(path.name):
+            binaries[path.name] = path
+        else:
+            raise MeasurementError("installed Home holds an unclassified binary")
     required = {"elastos"}
     if required_binaries is not None:
         required.update(required_binaries)
@@ -544,8 +822,16 @@ def assert_release_binaries(data, required_binaries=None, executables=None):
         digests[name] = _file_sha256(path)
     for relative in sorted(executables):
         digests[relative] = _file_sha256(root / relative)
+    if artifacts is not None:
+        if set(artifacts) != set(digests):
+            raise MeasurementError("installed release binary is missing")
+        for name, digest in artifacts.items():
+            if digests.get(name) != digest:
+                raise MeasurementError(_binary_provenance_error(name, "does not match its receipt"))
     display = executables
     provenance = _read_build_provenance(root)
+    if artifacts is not None and set(provenance) != set(digests):
+        raise MeasurementError("build provenance receipt is invalid")
     for name, actual in sorted(digests.items()):
         entry = provenance.get(name)
         if not isinstance(entry, dict):
@@ -570,7 +856,41 @@ def assert_release_binaries(data, required_binaries=None, executables=None):
             missing_recorded.append(display.get(name, name))
     if missing_recorded:
         raise MeasurementError(_missing_release_binaries(sorted(missing_recorded)))
-    extra_recorded = sorted(name for name in digests if name not in provenance)
-    if extra_recorded:
-        raise MeasurementError(_binary_provenance_error(extra_recorded[0], "has no build provenance", display))
     _check_installation_receipt_conflict(root, digests["elastos"])
+
+
+def build_idle_receipt(*, sample_receipt, release_gate, release_verified, cleanup_result,
+                       failure, candidate, platform, binary_sha256):
+    """One receipt shape for every idle-RAM outcome."""
+    cleanup_passed = bool(getattr(cleanup_result, "passed", False) if cleanup_result is not None
+                          else False)
+    if isinstance(cleanup_result, dict):
+        cleanup_passed = cleanup_result.get("passed") is True
+    receipt = dict(sample_receipt) if isinstance(sample_receipt, dict) else {
+        "schema": "perf-idle-ram/v1",
+    }
+    receipt["release_gate"] = bool(release_gate)
+    receipt["release_verified"] = bool(release_verified)
+    receipt["cleanup_passed"] = cleanup_passed
+    sample_passed = bool(receipt.get("pass")) if sample_receipt is not None else False
+    cause = None
+    if failure is not None:
+        cause = str(failure) if isinstance(failure, PublicFailure) else "idle memory journey failed"
+    elif not cleanup_passed:
+        cause = "idle memory journey did not stop cleanly"
+    elif sample_receipt is not None and not sample_passed:
+        cause = receipt.get("cause") or "idle memory journey failed"
+    passed = (sample_passed and cleanup_passed and failure is None
+              and (not release_gate or release_verified))
+    receipt["pass"] = bool(passed)
+    if cause:
+        receipt["cause"] = cause
+    elif "cause" in receipt and passed:
+        receipt.pop("cause", None)
+    if isinstance(candidate, str) and candidate:
+        receipt["candidate"] = candidate
+    if isinstance(platform, str) and platform:
+        receipt["platform"] = platform
+    if isinstance(binary_sha256, str) and binary_sha256:
+        receipt["binary_sha256"] = binary_sha256
+    return receipt
