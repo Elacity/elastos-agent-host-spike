@@ -1304,7 +1304,6 @@ async fn web_gateway_peer_did_without_direct_route() -> anyhow::Result<()> {
     use axum::{body::Bytes, http::StatusCode, response::IntoResponse, routing, Router};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use ContractRow::*;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -1346,9 +1345,10 @@ async fn web_gateway_peer_did_without_direct_route() -> anyhow::Result<()> {
         let reply = result.unwrap();
         assert_eq!(reply.bytes, b"privacy");
         assert_no_topology(&reply.answer, &carrier);
-        for row in [R1, R2, R3, R4, R5, R6, M3, N3] {
-            run_contract(&carrier, Some(row)).await;
-        }
+        // The first signed reply above precedes any exchange of gossip tickets.
+        carrier.join_topic(MESSAGE_TOPIC).await;
+        carrier.join_topic(NOTICE_TOPIC).await;
+        run_contract(&carrier, None).await;
         redirect.store(true, Ordering::SeqCst);
         let refused = carrier.request_reply(carrier.peer_did(), b"redirect").await;
         let err = refused.unwrap_err();

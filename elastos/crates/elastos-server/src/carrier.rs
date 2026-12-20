@@ -791,6 +791,7 @@ fn now_secs() -> u64 {
 pub struct CarrierNode {
     pub(crate) web_gateway: Option<Arc<WebGatewayClient>>,
     pub web_receiver: web_gateway::Receiver,
+    web_listener: Option<web_gateway::Listener>,
     pub endpoint: Endpoint,
     _router: Router,
     pub gossip_state: Arc<Mutex<GossipState>>,
@@ -803,8 +804,11 @@ pub struct CarrierNode {
 }
 
 impl CarrierNode {
-    pub(crate) async fn shutdown(self) {
+    pub(crate) async fn shutdown(mut self) {
         let (tasks, gossip) = self.gossip_state.lock().await.close();
+        if let Some(listener) = self.web_listener.take() {
+            listener.stop().await;
+        }
         for task in tasks {
             task.abort();
             let _ = task.await;
@@ -2357,6 +2361,7 @@ async fn start_carrier_node_with_network(
     community_bootstrap_node_ids: &[String],
 ) -> Result<CarrierNode> {
     let web_gateway = WebGatewayClient::load(&data_dir, signing_key)?;
+    let web_binding = web_gateway::Listener::binding(&data_dir, web_gateway.as_ref())?;
     let CarrierNetworkPolicy {
         network,
         relay: approved,
@@ -2486,7 +2491,9 @@ async fn start_carrier_node_with_network(
         peers: gossip_state.lock().await.peers.clone(),
         request_serial: Arc::new(Mutex::new(())),
     });
-    let web_receiver = web_gateway::Receiver(file_handler.clone(), Default::default());
+    let web_receiver = web_gateway::Receiver(file_handler.clone());
+    let web_listener =
+        web_gateway::Listener::start(&data_dir, web_binding, web_receiver.clone()).await?;
     let router = Router::builder(endpoint.clone())
         .accept(CARRIER_ALPN, file_handler)
         .accept(OPERATOR_ALPN, operator_handler)
@@ -2552,6 +2559,7 @@ async fn start_carrier_node_with_network(
     Ok(CarrierNode {
         web_gateway,
         web_receiver,
+        web_listener,
         endpoint,
         _router: router,
         gossip_state,
@@ -10140,8 +10148,13 @@ impl ProviderCarrierInvoker for CarrierProviderInvoker {
                 let dial_did = self.dial_did_for_peer_route(peer_did)?;
                 if let Some(web) = &self.web_gateway {
                     if let Some(entry) = web.routes.get(&dial_did) {
+                        let wait = carrier_ticket_answer_wait(
+                            timeout_secs,
+                            *reply_wait_ms,
+                            bounded_content_fetch(invocation, &request),
+                        );
                         return web
-                            .post(entry, dial_did, *reply_wait_ms, invocation, request)
+                            .post(entry, dial_did, wait, invocation, request)
                             .await
                             .map_err(|e| match e.downcast_ref::<CarrierProviderDecision>() {
                                 Some(d) => ProviderError::Provider(d.code.into()),
