@@ -3900,6 +3900,10 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
+    // Custody's allow-list root and its parent must be owner-only real
+    // directories before the provider starts.
+    owner_only_dir(&data_dir.join("protected-content"));
+    owner_only_dir(&data_dir.join("protected-content/custody-provider"));
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
     let base = state_root.parent().unwrap().to_path_buf();

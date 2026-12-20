@@ -1461,6 +1461,19 @@ fn validate_existing_data_dir(data_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Linux can inherit setgid despite mkdir(0700). Set the exact mode on
+// the opened directory so a replacement symlink cannot redirect chmod.
+#[cfg(unix)]
+fn set_new_directory_mode(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+}
+
 pub(crate) fn ensure_owner_only_dir(path: &Path, label: &str) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1471,6 +1484,8 @@ pub(crate) fn ensure_owner_only_dir(path: &Path, label: &str) -> anyhow::Result<
                     .mode(0o700)
                     .create(path)
                     .with_context(|| format!("failed to create {label}"))?;
+                set_new_directory_mode(path)
+                    .with_context(|| format!("failed to set mode 0700 on {label}"))?;
             }
             #[cfg(not(unix))]
             anyhow::bail!("{label} provisioning requires a Unix host");
@@ -2479,6 +2494,66 @@ pub(crate) mod tests {
         assert!(!crate::custody_pool_setup::holds_custody_state(&data_dir).unwrap());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn new_directory_mode_refuses_a_symlink_or_file_replacement() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("new");
+        let other = home.path().join("existing");
+        owner_only_dir(&other);
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o750)).unwrap();
+        symlink(&other, &path).unwrap();
+        let error = set_new_directory_mode(&path).unwrap_err();
+        assert!(
+            matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)),
+            "{error}"
+        );
+        assert_eq!(std::fs::metadata(&other).unwrap().mode() & 0o7777, 0o750);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"existing").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            set_new_directory_mode(&path).unwrap_err().raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+    }
+
+    #[cfg(all(unix, feature = "product-bundle"))]
+    #[test]
+    fn custody_creates_private_directories_under_setgid_data_dir() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        // Linux propagates setgid to new subdirectories. Use the sticky bit
+        // for the preservation check on systems that strip setgid.
+        let existing = if cfg!(target_os = "linux") {
+            0o2700
+        } else {
+            0o1700
+        };
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(existing)).unwrap();
+        let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+        let protected = protected_content_root(data);
+        ensure_owner_only_dir(&protected, "protected-content root").unwrap();
+        assert_eq!(mode(data), existing);
+        assert_eq!(mode(&protected), 0o700);
+        let root = provisioned_custody_root(data, "inactive").unwrap();
+        let base = crate::protected_content_runtime::custody_provider_base(data);
+        assert_eq!(mode(&base), 0o700);
+        assert_eq!(mode(&base.join("pools")), 0o700);
+        assert!(!root.exists());
+
+        // Only newly created directories get a mode change.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(existing)).unwrap();
+        provisioned_custody_root(data, "inactive").unwrap();
+        assert_eq!(mode(&base), existing);
+    }
+
     /// An existing root is still checked before the provider starts. A missing
     /// root is left for the provider to publish. Deleting that check lets a
     /// group-readable, symlink, or file root reach spawn.
@@ -2490,8 +2565,9 @@ pub(crate) mod tests {
         let dir = safe_ancestor_tempdir();
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
-        let marker = dir.path().join("provider-started");
-        install_provision_probe(
+        let marker = crate::protected_content_runtime::custody_provider_base(&data_dir)
+            .join("provider-started");
+        install_checked_provision_probe(
             &data_dir,
             &format!("std::fs::write({marker:?}, b\"started\").unwrap();"),
         );
@@ -2543,6 +2619,22 @@ pub(crate) mod tests {
             "inactive custody provider configuration is missing or unsafe: custody provider state root must be an owner-only directory"
         );
         assert!(!marker.exists(), "file root started the provider");
+
+        // A permitted launch must be able to leave the same marker.
+        assert_eq!(marker.parent(), root.parent());
+        std::fs::remove_file(&root).unwrap();
+        let probe_error = run_provision_custody_node_for_test(
+            data_dir,
+            dir.path().join("control.descriptor.json"),
+            test_runtime_issuer_hex(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            probe_error.to_string(),
+            "custody provider provisioning output is invalid"
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"started");
     }
 
     /// An existing owner-only empty root still provisions: that is the shape

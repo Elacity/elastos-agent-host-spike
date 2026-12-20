@@ -3180,7 +3180,20 @@ impl Provider for TestMediaPreparationProvider {
 
 #[cfg(unix)]
 pub(super) fn owner_only_dir(path: &Path) {
-    fs::create_dir_all(path).unwrap();
+    // Custody refuses a provider start while any allow-list parent is not
+    // exactly 0700. Create every missing component at 0700, and leave an
+    // existing ancestor as it is.
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.exists() {
+        missing.push(current);
+        current = current.parent().expect("owner_only_dir has a root");
+    }
+    for dir in missing.iter().rev() {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(path.is_dir(), "not a directory: {}", path.display());
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
@@ -3781,7 +3794,7 @@ pub(super) fn write_mock_custody_provider_with_status(
     base: &Path,
     status: &Value,
 ) -> (PathBuf, PathBuf, PathBuf) {
-    fs::create_dir_all(base).unwrap();
+    owner_only_dir(base);
     fs::write(
         base.join("mock-custody-provider.status"),
         status.to_string(),
@@ -3792,7 +3805,7 @@ pub(super) fn write_mock_custody_provider_with_status(
 
 #[cfg(unix)]
 pub(super) fn custody_blocking_probe(base: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
-    fs::create_dir_all(base).unwrap();
+    owner_only_dir(base);
     fs::write(base.join("mock-custody-provider.block-status"), b"1").unwrap();
     let (binary, pid_file, request_log) = custody_mock_artifacts(base);
     (
@@ -3829,7 +3842,7 @@ pub(super) fn protected_startup_stand_in(
 ) -> (PathBuf, PathBuf, PathBuf) {
     if matches!(provider, ProtectedStartupProvider::Custody) {
         let base = custody_provider_base(data_dir);
-        fs::create_dir_all(&base).unwrap();
+        owner_only_dir(&base);
         fs::write(base.join("mock-custody-provider.status"), status).unwrap();
         return (
             custody_probe_binary(),
@@ -4328,7 +4341,7 @@ fn main() {{
 /// file live in the init base path, inside the custody grant.
 #[cfg(unix)]
 pub(super) fn write_scripted_custody_provider(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    fs::create_dir_all(base).unwrap();
+    owner_only_dir(base);
     (
         scripted_custody_probe_binary(),
         base.join("scripted-custody-provider.requests"),
@@ -8470,7 +8483,7 @@ pub(super) fn custody_status_with_roots(node_public_key_hex: &str) -> Value {
 /// the marker write on its own.
 #[cfg(unix)]
 pub(super) fn write_mock_root_set_custody_provider(base: &Path) -> (PathBuf, PathBuf) {
-    fs::create_dir_all(base).unwrap();
+    owner_only_dir(base);
     (
         root_set_probe_binary(),
         base.join("mock-root-set-custody-provider.requests"),
@@ -8481,7 +8494,7 @@ pub(super) fn write_mock_root_set_custody_provider(base: &Path) -> (PathBuf, Pat
 /// with the code in `base/shutdown-exit` when that file is present.
 #[cfg(unix)]
 pub(super) fn write_failing_root_set_custody_provider(base: &Path, shutdown_exit: u8) -> PathBuf {
-    fs::create_dir_all(base).unwrap();
+    owner_only_dir(base);
     fs::write(base.join("shutdown-exit"), shutdown_exit.to_string()).unwrap();
     root_set_probe_binary()
 }

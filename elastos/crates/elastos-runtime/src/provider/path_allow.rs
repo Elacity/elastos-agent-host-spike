@@ -168,6 +168,11 @@ fn require_real_root(
     }
     let mode = metadata.mode() & 0o7777;
     if custody && mode != 0o700 {
+        // GNU chmod preserves directory setgid with 0700. The extra zero
+        // explicitly clears special bits on an existing directory.
+        if mode >= 0o1000 {
+            return Err(format!("provider start is refused: {name} has mode {mode:04o}. In the data directory, run `chmod 00700 {name}`, then start Home again."));
+        }
         return Err(format!("provider start is refused: {name} has mode {mode:04o}. Set it to 0700, then start Home again."));
     }
     let resolved = std::fs::canonicalize(path)
@@ -1262,7 +1267,19 @@ mod tests {
             set(name, 0o700);
         }
         for name in ["protected-content", fence] {
-            for mode in [0o755, 0o775, 0o777, 0o701, 0o500, 0o000, 0o1700] {
+            for mode in [
+                0o755,
+                0o775,
+                0o777,
+                0o701,
+                0o500,
+                0o000,
+                0o1700,
+                #[cfg(target_os = "linux")]
+                0o2700,
+                #[cfg(target_os = "linux")]
+                0o2755,
+            ] {
                 set(name, mode);
                 let result = render("custody-provider", &data, Path::new(EXE), 5);
                 assert_eq!(
@@ -1270,10 +1287,11 @@ mod tests {
                     mode,
                     "{name}"
                 );
-                assert_eq!(
-                    result.unwrap_err(),
-                    format!("provider start is refused: {name} has mode {mode:04o}. Set it to 0700, then start Home again.")
-                );
+                let expected = match mode {
+                    0o2700 | 0o2755 | 0o1700 => format!("provider start is refused: {name} has mode {mode:04o}. In the data directory, run `chmod 00700 {name}`, then start Home again."),
+                    _ => format!("provider start is refused: {name} has mode {mode:04o}. Set it to 0700, then start Home again."),
+                };
+                assert_eq!(result.unwrap_err(), expected);
             }
             set(name, 0o700);
         }
