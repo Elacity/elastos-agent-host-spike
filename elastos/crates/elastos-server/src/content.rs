@@ -3419,7 +3419,13 @@ pub(crate) async fn get_shared_content_from_peer(
             return Ok(
                 if text.ends_with(crate::carrier::CARRIER_CONTENT_TOO_LARGE) {
                     SharedContentGet::TooLarge
-                } else if text.ends_with(crate::carrier::PEER_ROUTE_IN_TRANSIT) {
+                } else if matches!(
+                    text.rsplit(' ').next(),
+                    Some(
+                        crate::carrier::PEER_ROUTE_IN_TRANSIT
+                            | crate::carrier::CARRIER_CONTENT_BUSY
+                    )
+                ) {
                     SharedContentGet::SenderOffline
                 } else {
                     SharedContentGet::NotShared
@@ -4892,10 +4898,9 @@ impl ContentProvider {
             .unwrap_or("content.bin");
         let registry = self.registry()?;
         let matches = if let Some(mut file) = staged {
-            // add_path reads a private local file. Keep its guard alive through
-            // the unpinned add, including cancellation and error returns.
-            let named =
-                tempfile::NamedTempFile::new_in(&self.data_dir).map_err(ProviderError::Io)?;
+            // IPFS accepts the system temp directory even when its data root
+            // differs from Content's. Keep the private file until add_path ends.
+            let named = tempfile::NamedTempFile::new().map_err(ProviderError::Io)?;
             let mut dest = tokio::fs::File::from_std(named.reopen().map_err(ProviderError::Io)?);
             tokio::io::copy(&mut file, &mut dest)
                 .await

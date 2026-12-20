@@ -6485,8 +6485,7 @@ impl CarrierAvailabilityProvider {
         // hands back again. The distinct-DID set alone does not bound that.
         let mut fetch_attempts = 0usize;
         let mut errors = Vec::new();
-        // Every holder failed in transit (deadline, connect, lost stream) and
-        // none refused or answered badly: the caller may try the read again.
+        // A busy holder or a lost connection leaves the read retryable.
         let mut only_transit_failures = true;
         // Every holder asked refused outright and none was left unasked.
         let mut each_holder_refused = true;
@@ -6666,9 +6665,12 @@ impl CarrierAvailabilityProvider {
                         }
                         let mut final_err = err.to_string();
                         let mut in_transit = carrier_read_failed_in_transit(&err);
+                        let mut busy = carrier_read_busy(&err);
                         let mut refused = carrier_read_refused(&err);
                         no_such_file |= carrier_read_not_found(&err);
-                        if let Some(data_dir) = self.data_dir.as_deref() {
+                        // The holder answered on this route. Refreshing its
+                        // ticket cannot free a send slot.
+                        if let Some(data_dir) = self.data_dir.as_deref().filter(|_| !busy) {
                             match refresh_trusted_source_replica_ticket(
                                 data_dir,
                                 &replica.node_did,
@@ -6780,6 +6782,7 @@ impl CarrierAvailabilityProvider {
                                             }
                                             final_err = retry_err.to_string();
                                             // Any refusal for this holder keeps it permanent.
+                                            busy = in_transit && carrier_read_busy(&retry_err);
                                             in_transit &=
                                                 carrier_read_failed_in_transit(&retry_err);
                                             refused |= carrier_read_refused(&retry_err);
@@ -6797,7 +6800,9 @@ impl CarrierAvailabilityProvider {
                                 | TrustedSourceBootstrapRefresh::NotConfigured => {}
                             }
                         }
-                        self.record_peer_reputation(&replica.node_did, false).await;
+                        if !busy {
+                            self.record_peer_reputation(&replica.node_did, false).await;
+                        }
                         only_transit_failures &= in_transit;
                         each_holder_refused &= refused;
                         errors.push(final_err);
@@ -7222,8 +7227,8 @@ impl BoundedContentRead {
     }
 }
 
-/// The availability error code for a read that every holder failed only in
-/// transit; Content reports it as a typed I/O error the caller may repeat.
+/// The availability error code when every holder was busy or failed in
+/// transit. Content reports a typed I/O error the caller may repeat.
 /// A read of the holders known now answers it unless each holder it asked
 /// refused outright and none was left unasked.
 pub(crate) const CARRIER_FETCH_IN_TRANSIT_CODE: &str = "carrier_fetch_in_transit";
@@ -7234,14 +7239,23 @@ pub(crate) const CARRIER_FETCH_FAILED_CODE: &str = "carrier_fetch_failed";
 /// The availability error code for a read that found no holder to ask.
 pub(crate) const CARRIER_FETCH_NO_HOLDER_CODE: &str = "carrier_fetch_unavailable";
 
-/// A holder read failed on the way (answer deadline, connect failure, lost
-/// stream), not because the holder refused it or answered badly.
+/// A holder at capacity keeps its reputation and can serve a later read.
+fn carrier_read_busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ProviderError>(),
+        Some(ProviderError::Provider(message))
+            if message.rsplit(' ').next() == Some(CARRIER_CONTENT_BUSY)
+    )
+}
+
+/// The caller can repeat the read after a transport failure or a busy reply.
 fn carrier_read_failed_in_transit(error: &anyhow::Error) -> bool {
     match error.downcast_ref::<ProviderError>() {
         Some(ProviderError::Io(_)) => true,
-        Some(ProviderError::Provider(message)) => {
-            message.rsplit(' ').next() == Some(PEER_ROUTE_IN_TRANSIT)
-        }
+        Some(ProviderError::Provider(message)) => matches!(
+            message.rsplit(' ').next(),
+            Some(PEER_ROUTE_IN_TRANSIT | CARRIER_CONTENT_BUSY)
+        ),
         _ => false,
     }
 }
@@ -10639,10 +10653,12 @@ pub(crate) const CARRIER_PEER_REFUSED: &str = "unauthorized_provider_peer";
 pub(crate) const CARRIER_CONTENT_TOO_LARGE: &str = "content_too_large";
 /// The holder holds the folder and it has no file at the asked path.
 pub(crate) const CARRIER_CONTENT_NOT_FOUND: &str = "content_not_found";
+/// The holder has no free send slot for this request.
+pub(crate) const CARRIER_CONTENT_BUSY: &str = "busy";
 /// A peer-DID call whose stream broke in transit, after the connect.
 pub(crate) const PEER_ROUTE_IN_TRANSIT: &str = "in_transit";
 
-const CARRIER_PROVIDER_DECISION_CODES: [&str; 14] = [
+const CARRIER_PROVIDER_DECISION_CODES: [&str; 15] = [
     "denied",
     "rate_limited",
     "offer_unavailable",
@@ -10653,6 +10669,7 @@ const CARRIER_PROVIDER_DECISION_CODES: [&str; 14] = [
     "provider_registry_unavailable",
     CARRIER_CONTENT_TOO_LARGE,
     CARRIER_CONTENT_NOT_FOUND,
+    CARRIER_CONTENT_BUSY,
     crate::api::gateway::MODEL_AUTHORITY_TIMEOUT_CODE,
     DID_MESSAGE_INBOX_FULL,
     DID_MESSAGE_TOO_LARGE,
@@ -18406,6 +18423,7 @@ pub(crate) mod tests {
     pub(crate) struct ReceiverIpfs {
         pub(crate) added: StdMutex<std::collections::BTreeMap<String, Vec<u8>>>,
         pub(crate) pinned: StdMutex<std::collections::BTreeSet<String>>,
+        pub(crate) imports: StdMutex<Vec<std::path::PathBuf>>,
     }
 
     pub(crate) fn raw_bytes_cid(bytes: &[u8]) -> String {
@@ -18439,7 +18457,9 @@ pub(crate) mod tests {
                 Some("add_path") => {
                     assert_eq!(request["pin"], false, "an import adds unpinned first");
                     assert!(request.get("data").is_none());
-                    let bytes = std::fs::read(request["path"].as_str().unwrap()).unwrap();
+                    let path = std::path::PathBuf::from(request["path"].as_str().unwrap());
+                    let bytes = std::fs::read(&path).unwrap();
+                    self.imports.lock().unwrap().push(path);
                     let cid = raw_bytes_cid(&bytes);
                     self.added.lock().unwrap().insert(cid.clone(), bytes);
                     serde_json::json!({ "status": "ok", "data": { "cid": cid } })
@@ -24659,6 +24679,79 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn busy_holder_keeps_reputation_and_read_is_retryable() {
+        let (local, did) = elastos_identity::derive_did(&[151; 32]);
+        let (holder, publisher, stale, live) = holder_tickets_for_secret([77; 32]);
+        let node = iroh::SecretKey::from_bytes(&holder.to_bytes())
+            .public()
+            .to_string();
+        let (gateway, server) = serve_publisher_bootstrap(publisher_bootstrap_document(
+            &live,
+            &node,
+            "publisher",
+            "elastos.carrier.bootstrap/v1",
+        ))
+        .await;
+        let (provider, _, registry, root, cid) = availability_provider_with_trusted_source(
+            stale.clone(),
+            node,
+            publisher,
+            gateway,
+            local,
+            did,
+            vec![],
+        )
+        .await;
+        let invoker = Arc::new(ScriptedHolderInvoker::default());
+        registry.set_carrier_invoker(invoker.clone()).await;
+        let provider = provider.with_discovery_wait(Duration::ZERO);
+        let request = serde_json::json!({"op":"fetch","cid":cid});
+        invoker.failures.lock().unwrap().extend([
+            peer_did_route_failure("busy"),
+            peer_did_route_failure(PEER_ROUTE_IN_TRANSIT),
+            peer_did_route_failure("busy"),
+        ]);
+
+        // A busy reply ends this attempt on the original ticket.
+        let result = provider.send_raw(&request).await.unwrap();
+        assert_eq!(result["code"], "carrier_fetch_in_transit");
+        assert_eq!(invoker.asked.lock().unwrap().len(), 1);
+        assert!(provider.peer_reputation.lock().await.is_empty());
+        assert!(!carrier_peer_reputation_path(root.path()).exists());
+
+        // A later broken stream does refresh. The new route is busy too.
+        let result = provider.send_raw(&request).await.unwrap();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(result["code"], "carrier_fetch_in_transit");
+        assert_eq!(*invoker.asked.lock().unwrap(), [stale.clone(), stale, live]);
+        assert!(provider.peer_reputation.lock().await.is_empty());
+        assert!(!carrier_peer_reputation_path(root.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn busy_holder_leaves_shared_get_retryable() {
+        let registry = ProviderRegistry::new();
+        let invoker = ScriptedHolderInvoker::default();
+        invoker
+            .failures
+            .lock()
+            .unwrap()
+            .push_back(peer_did_route_failure("busy"));
+        registry.set_carrier_invoker(Arc::new(invoker)).await;
+        let result = crate::content::get_shared_content_from_peer(
+            &registry,
+            "peer",
+            &raw_bytes_cid(b"shared"),
+            "File: 🌎",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.as_str(), "sender_offline");
     }
 
     /// GUARD (MARKET C): a read of the holders known now is final only when

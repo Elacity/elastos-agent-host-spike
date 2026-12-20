@@ -238,10 +238,11 @@ async fn transfer_file(
             );
             let answer = serde_json::from_slice(&line)?;
             if let Some(decision) = super::CarrierProviderDecision::from_response(&answer) {
+                if decision.code == super::CARRIER_CONTENT_BUSY {
+                    return Err(anyhow::Error::new(decision)
+                        .context("The other Home is busy sending content. Try again soon."));
+                }
                 return Err(anyhow::Error::new(decision));
-            }
-            if answer["code"] == "busy" {
-                anyhow::bail!("The other Home is busy sending content. Try again soon.");
             }
             anyhow::bail!("The other Home could not send the content.");
         }
@@ -480,6 +481,41 @@ mod tests {
                 expected == SharedContentGet::Local
             );
         }
+        let imports = ipfs.imports.lock().unwrap();
+        assert_eq!(imports.len(), 2, "oversize must stop before add_path");
+        for path in imports.iter() {
+            assert_eq!(path.parent().unwrap(), std::env::temp_dir());
+            assert!(
+                !path.exists(),
+                "remove the staged file after either CID outcome"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_file_reply_preserves_only_the_retryable_decision() {
+        let mut sink = Vec::new();
+        let err = transfer_file(
+            &mut Vec::new(),
+            &mut &b"{\"ok\":false,\"code\":\"busy\",\"error\":\"private\"}\n"[..],
+            &mut sink,
+            "testfile",
+            1,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert!(sink.is_empty());
+        let detail = super::super::carrier_provider_public_invoke_error(0, &err);
+        assert_eq!(detail, "ticket[0] busy");
+        assert_eq!(
+            err.to_string(),
+            "The other Home is busy sending content. Try again soon."
+        );
+        let error = anyhow::Error::new(super::super::ProviderError::Provider(detail));
+        assert!(super::super::carrier_read_busy(&error));
+        assert!(super::super::carrier_read_failed_in_transit(&error));
+        assert!(!super::super::carrier_read_refused(&error));
     }
 
     #[tokio::test]

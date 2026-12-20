@@ -5485,9 +5485,12 @@ mod tests {
     #[test]
     fn staged_import_sends_file_unpinned_through_provider() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("release.tar.gz");
+        // Content and the IPFS store can use different Home data roots.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path();
+        assert!(!path.starts_with(root.path()));
         let payload = b"shared file bytes";
-        fs::write(&path, payload).unwrap();
+        fs::write(path, payload).unwrap();
         let request = serde_json::json!({
             "op":"add_path", "path":path, "pin":false,
             "_runtime_invocation":{"schema":"elastos.provider.invocation/v1", "op":"add_path"}
