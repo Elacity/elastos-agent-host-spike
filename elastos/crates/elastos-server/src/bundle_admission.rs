@@ -169,6 +169,10 @@ pub enum BundleRefusal {
         name: String,
         refusal: Box<BundleRefusal>,
     },
+    /// The holder does not pass the paid-item check. The text is the denial.
+    AccessDenied(String),
+    /// The paid-item check could not run. The text is the denial.
+    AccessUnavailable(String),
 }
 
 impl BundleRefusal {
@@ -208,6 +212,8 @@ impl BundleRefusal {
             BundleRefusal::ClosureTooDeep => "bundle_closure_too_deep",
             BundleRefusal::ClosureTooMany => "bundle_closure_too_many",
             BundleRefusal::Requirement { refusal, .. } => refusal.code(),
+            BundleRefusal::AccessDenied(_) => "access_denied",
+            BundleRefusal::AccessUnavailable(_) => "access_unavailable",
         }
     }
 }
@@ -297,6 +303,9 @@ impl fmt::Display for BundleRefusal {
             // The inner refusal's text begins with the code they share.
             BundleRefusal::Requirement { name, refusal } => {
                 write!(f, "{refusal} (requirement {name})")
+            }
+            BundleRefusal::AccessDenied(why) | BundleRefusal::AccessUnavailable(why) => {
+                write!(f, "{code}: {why}")
             }
         }
     }
@@ -1732,14 +1741,13 @@ fn release_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 /// [`admit_bundle_manifest`]; what starts has its asks as its ceiling, or an
 /// empty one.
 ///
-/// `access`, a paid item's policy, is not on it either: nothing yet checks
-/// that the holder owns the item before the entrypoint compiles, so a bundle
-/// that names one is refused by name until that check exists.
+/// `access` is a paid item's policy. The start checks that the holder owns
+/// the item before the entrypoint compiles.
 ///
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
 /// `asks` among them, but for its one requirement; and a page may not ask.
-pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
+pub const BUNDLE_MANIFEST_KEYS: [&str; 19] = [
     // What it is called.
     "schema",
     "name",
@@ -1777,6 +1785,7 @@ pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
     // manifest type's own rules for asks hold here as everywhere. A capsule
     // whose manifest has none is started sealed and can ask for nothing.
     "asks",
+    "access",
 ];
 
 /// Extra keys accepted only for a provider bundle.

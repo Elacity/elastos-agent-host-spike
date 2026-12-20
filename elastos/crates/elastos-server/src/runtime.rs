@@ -86,12 +86,34 @@ pub const CAPSULE_FAILED: &str = "failed";
 pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
     "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
-/// A capsule whose signed manifest names a paid item (`access`) does not
-/// start: nothing yet checks that the holder owns the item before the
-/// entrypoint compiles (P2-8 slice P8-c). Until that check exists the start
-/// fails closed.
-pub(crate) const ACCESS_NOT_ENFORCED: &str =
-    "access_policy_not_enforced: this Runtime does not yet check that the holder owns the paid item, so a capsule that declares `access` does not start";
+pub(crate) const PAID_AGENT_REFUSAL: &str = "a paid app does not start as an agent";
+
+fn access_check_unavailable(denial: &AccessDenial) -> bool {
+    matches!(
+        denial,
+        AccessDenial::NotConfigured
+            | AccessDenial::Unavailable(_)
+            | AccessDenial::UnsupportedChain(_)
+    )
+}
+
+pub(crate) fn elastos_access_error(denial: AccessDenial) -> ElastosError {
+    let text = denial.to_string();
+    if access_check_unavailable(&denial) {
+        ElastosError::Compute(text)
+    } else {
+        ElastosError::PermissionDenied(text)
+    }
+}
+
+pub(crate) fn bundle_access_refusal(denial: AccessDenial) -> BundleRefusal {
+    let text = denial.to_string();
+    if access_check_unavailable(&denial) {
+        BundleRefusal::AccessUnavailable(text)
+    } else {
+        BundleRefusal::AccessDenied(text)
+    }
+}
 
 fn is_human_principal_id(principal_id: &str) -> bool {
     principal_id
@@ -2424,7 +2446,7 @@ mod verified_bundle {
             }
             let accepted = bundle_admission::check_bundle_signature(signature, asked, trust)?;
             let admitted = bundle_admission::admit_bundle_manifest(bundle)?;
-            if admitted.kind == BundleKind::Program {
+            if admitted.kind == BundleKind::Program && admitted.manifest.access.is_none() {
                 crate::component::validate_component_imports_for_manifest(
                     &admitted.component,
                     &admitted.manifest,
@@ -2620,6 +2642,23 @@ impl Runtime {
             session: session.map(str::to_string),
         };
         gate.check_access(&query).await
+    }
+
+    pub(crate) async fn enforce_capsule_access_gate(
+        &self,
+        manifest: &CapsuleManifest,
+        principal: Option<&BridgePrincipal>,
+    ) -> std::result::Result<Option<AccessGrant>, AccessDenial> {
+        let Some(policy) = manifest.access.as_ref() else {
+            return Ok(None);
+        };
+        let Some(principal) = principal else {
+            return Err(AccessDenial::PrincipalRequired);
+        };
+        let grant = self
+            .check_capsule_access(principal.principal_str(), policy, None)
+            .await?;
+        Ok(Some(grant))
     }
 
     /// Runs one bridge future on `handle`, on this thread. A `spawn_blocking`
@@ -4636,6 +4675,9 @@ impl Runtime {
         }
         let cid = admission.bundle_cid().to_string();
         let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
+        if manifest.access.is_some() {
+            return Err(ElastosError::InvalidManifest(PAID_AGENT_REFUSAL.into()));
+        }
         self.run_signer(
             path,
             args,
@@ -5004,8 +5046,10 @@ impl Runtime {
             return Err(ElastosError::InvalidManifest(text));
         }
         if let Some(bytes) = &admitted_bytes {
-            crate::component::validate_component_imports_for_manifest(bytes, &manifest)
-                .map_err(ElastosError::InvalidManifest)?;
+            if manifest.access.is_none() {
+                crate::component::validate_component_imports_for_manifest(bytes, &manifest)
+                    .map_err(ElastosError::InvalidManifest)?;
+            }
         }
 
         // A folder start outside dev mode starts only a component whose walk
@@ -5037,13 +5081,17 @@ impl Runtime {
             ));
         }
 
-        // A paid capsule does not start until the holder's ownership of its
-        // item is checked here, before the entrypoint compiles (P8-c). Until
-        // that check exists, every start that names `access` fails closed.
+        if admitted_launch && manifest.access.is_some() {
+            return Err(ElastosError::InvalidManifest(PAID_AGENT_REFUSAL.into()));
+        }
+        self.enforce_capsule_access_gate(&manifest, principal_id.as_ref())
+            .await
+            .map_err(elastos_access_error)?;
         if manifest.access.is_some() {
-            return Err(ElastosError::InvalidManifest(
-                ACCESS_NOT_ENFORCED.to_string(),
-            ));
+            if let Some(bytes) = &admitted_bytes {
+                crate::component::validate_component_imports_for_manifest(bytes, &manifest)
+                    .map_err(ElastosError::InvalidManifest)?;
+            }
         }
 
         // Find a compute provider that supports this capsule type
@@ -5678,7 +5726,17 @@ impl Runtime {
             ));
         };
         let capsule_cid = starts.cid().to_string();
+        if let Err(denial) = self
+            .enforce_capsule_access_gate(starts.manifest(), Some(&principal))
+            .await
+        {
+            return Err(bundle_access_refusal(denial));
+        }
         let (manifest, bytes) = starts.into_component();
+        if manifest.access.is_some() {
+            crate::component::validate_component_imports_for_manifest(&bytes, &manifest)
+                .map_err(BundleRefusal::NotAComponent)?;
+        }
         let loaded = component.load_admitted(bytes, manifest).await;
         let mut handle = loaded.map_err(failed)?;
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
@@ -11675,9 +11733,7 @@ pub(crate) mod tests {
         wat::parse_str(source).expect("v2 home guest")
     }
 
-    /// P2-8: a paid Bus v2 component, signed by a trusted publisher and
-    /// installed, does not start on the launch route while nothing checks
-    /// that the holder owns its item. It is refused by name before any load.
+    /// P8-c: a paid folder start needs a signed-in holder and a rights check.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
@@ -11724,7 +11780,22 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            format!("Invalid manifest: {ACCESS_NOT_ENFORCED}")
+            format!("Permission denied: {}", AccessDenial::PrincipalRequired)
+        );
+        let error = runtime
+            .start_local_with_signer(
+                &folder,
+                Vec::new(),
+                Some(BridgePrincipal::for_test("person:local:paid")),
+                None,
+                None,
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Compute error: {}", AccessDenial::NotConfigured)
         );
         assert!(runtime.list_capsules().await.is_empty(), "nothing started");
     }

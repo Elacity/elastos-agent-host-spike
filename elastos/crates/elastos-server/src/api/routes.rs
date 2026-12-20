@@ -782,7 +782,85 @@ pub async fn launch_capsule(
         {
             Err((StatusCode::CONFLICT, message))
         }
-        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+        Err(e) => {
+            if let Some(refusal) = launch_access_http_refusal(&e) {
+                return Err(refusal);
+            }
+            Err((StatusCode::BAD_REQUEST, e.to_string()))
+        }
+    }
+}
+
+fn launch_access_http_refusal(err: &elastos_common::ElastosError) -> Option<(StatusCode, String)> {
+    use crate::access_gate::AccessDenial;
+    let denied = [
+        AccessDenial::PrincipalRequired.to_string(),
+        AccessDenial::NoVerifiedWallet.to_string(),
+        AccessDenial::OwnershipDenied.to_string(),
+    ];
+    match err {
+        elastos_common::ElastosError::PermissionDenied(text)
+            if denied.iter().any(|d| d == text) =>
+        {
+            Some((StatusCode::FORBIDDEN, text.clone()))
+        }
+        elastos_common::ElastosError::Compute(text)
+            if text == &AccessDenial::NotConfigured.to_string()
+                || text.starts_with("the rights check is unavailable:")
+                || text.starts_with("this Home has no rights check for chain ") =>
+        {
+            Some((StatusCode::SERVICE_UNAVAILABLE, text.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn resident_launch_refusal(err: crate::bundle_admission::BundleRefusal) -> (StatusCode, String) {
+    match err {
+        crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
+            (StatusCode::FORBIDDEN, "resident_name_reserved".into())
+        }
+        crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
+            (StatusCode::BAD_REQUEST, "cid_mismatch".into())
+        }
+        crate::bundle_admission::BundleRefusal::AccessDenied(_) => {
+            (StatusCode::FORBIDDEN, err.to_string())
+        }
+        crate::bundle_admission::BundleRefusal::AccessUnavailable(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
+        }
+        err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
+    }
+}
+
+#[cfg(test)]
+mod access_http_refusal_tests {
+    use super::*;
+    use crate::access_gate::AccessDenial;
+    use crate::bundle_admission::BundleRefusal;
+    use elastos_common::ElastosError;
+
+    #[test]
+    fn launch_and_resident_map_paid_refusals_to_403_and_503() {
+        let owned = AccessDenial::OwnershipDenied.to_string();
+        let closed = AccessDenial::NotConfigured.to_string();
+        assert_eq!(
+            launch_access_http_refusal(&ElastosError::PermissionDenied(owned.clone())),
+            Some((StatusCode::FORBIDDEN, owned.clone()))
+        );
+        assert_eq!(
+            launch_access_http_refusal(&ElastosError::Compute(closed.clone())),
+            Some((StatusCode::SERVICE_UNAVAILABLE, closed.clone()))
+        );
+        assert!(launch_access_http_refusal(&ElastosError::Compute("busy".into())).is_none());
+        assert_eq!(
+            resident_launch_refusal(BundleRefusal::AccessDenied(owned)).0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resident_launch_refusal(BundleRefusal::AccessUnavailable(closed)).0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
 
@@ -1464,15 +1542,7 @@ pub async fn resident_launch(
     let (handle, accepted) = runtime
         .start_resident_by_bundle(&data_dir, &req.cid, Some(principal))
         .await
-        .map_err(|err| match err {
-            crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
-                (StatusCode::FORBIDDEN, "resident_name_reserved".into())
-            }
-            crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
-                (StatusCode::BAD_REQUEST, "cid_mismatch".into())
-            }
-            err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
-        })?;
+        .map_err(resident_launch_refusal)?;
     audit_log.emit(AuditEvent::CapsuleLaunch {
         timestamp: SecureTimestamp::now(),
         capsule_id: handle.id.0.clone(),

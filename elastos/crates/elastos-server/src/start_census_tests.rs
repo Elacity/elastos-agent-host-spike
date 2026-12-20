@@ -1222,3 +1222,56 @@ fn census_source_cannot_supply_its_own_spawn_site() {
     let own = include_str!("start_census_tests.rs");
     assert!(sites("start_census_tests.rs", own).is_empty());
 }
+
+fn paid_gate_order_holds(body: &str, gate: &str, load: &str) -> bool {
+    matches!((body.find(gate), body.find(load)), (Some(g), Some(l)) if g < l)
+}
+
+#[test]
+fn census_paid_loads_run_the_access_gate_before_load_admitted() {
+    let sources = production_sources();
+    let runtime = code_only(&sources["elastos-server/src/runtime.rs"]);
+    let gate = ["enforce_capsule_", "access_gate"].concat();
+    let load = [".load_", "admitted("].concat();
+    let bounded = ["BOUNDED_V2_", "REFUSAL"].concat();
+    let agent = ["PAID_AGENT_", "REFUSAL"].concat();
+    let access = ["access.", "is_some()"].concat();
+    for needle in [&gate, &load, &bounded, &agent, &access] {
+        assert!(runtime.contains(needle.as_str()), "missing {needle}");
+    }
+    let mut seen = 0usize;
+    for (at, _) in runtime.match_indices(&load) {
+        seen += 1;
+        let function = enclosing_fn(&runtime, at);
+        let start = runtime[..at]
+            .rfind(&format!("fn {function}("))
+            .expect("load sits in a named function");
+        let body = &runtime[start..];
+        match function.as_str() {
+            "run_signer" | "start_resident_by_bundle_observed" => {
+                assert!(paid_gate_order_holds(body, &gate, &load), "{function}");
+            }
+            "start_by_bundle" => {
+                assert!(paid_gate_order_holds(body, &bounded, &load), "{function}");
+            }
+            "load_dev_unsigned_component" => {
+                let signer = &runtime[runtime.find("async fn run_signer(").unwrap()..];
+                assert!(
+                    paid_gate_order_holds(signer, &gate, "load_dev_unsigned_component("),
+                    "run_signer"
+                );
+            }
+            other => panic!("unlisted load_admitted caller {other}"),
+        }
+    }
+    assert!(seen >= 4, "expected the production load_admitted sites");
+    let admitted = &runtime[runtime.find("async fn run_local_admitted_mode(").unwrap()..];
+    assert!(paid_gate_order_holds(admitted, &agent, "run_signer("));
+
+    let planted = format!("fn run_signer() {{ component{load}; self.{gate}(); }}");
+    assert!(planted.contains(&load) && planted.contains(&gate));
+    assert!(!paid_gate_order_holds(&planted, &gate, &load));
+    for word in [&gate, &load, &bounded, &agent, &access] {
+        assert!(format!("fn sample() {{ let _ = {word}; }}").contains(word.as_str()));
+    }
+}
