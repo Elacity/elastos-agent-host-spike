@@ -913,6 +913,13 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
             .expect("the crates directory"),
     )
     .expect("the crates directory exists");
+    // build_cmd.rs compiles the componentizer's signer through #[path].
+    // Only that module has a census key outside crates/.
+    const SIGNER: &str = "tools/componentize/src/sign.rs";
+    let signer = crates
+        .parent()
+        .expect("the workspace directory")
+        .join(SIGNER);
     let mut queue = vec![
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
@@ -926,11 +933,14 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let mut sources = BTreeMap::new();
     while let Some(path) = queue.pop() {
         let path = fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
-        let file = path
-            .strip_prefix(&crates)
-            .expect("under the crates directory")
-            .to_string_lossy()
-            .replace('\\', "/");
+        let file = if path == signer {
+            format!("../{SIGNER}")
+        } else {
+            path.strip_prefix(&crates)
+                .expect("under the crates directory")
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
         if sources.contains_key(&file) {
             continue;
         }
@@ -943,6 +953,16 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         sources.insert(file, text);
     }
     sources
+}
+
+#[test]
+fn production_sources_include_the_shared_component_signer() {
+    // elastos-server/src/build_cmd.rs imports this module with #[path].
+    let signer = include_str!("../../../tools/componentize/src/sign.rs").replace("\r\n", "\n");
+    assert_eq!(
+        production_sources()["../tools/componentize/src/sign.rs"],
+        without_test_items(&signer)
+    );
 }
 
 /// Every module file and included file one source names.
