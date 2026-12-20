@@ -14,9 +14,12 @@ use crate::resource_bridge::{
     handle_component_resource_request, handle_remote_request, BridgeContext,
 };
 use crate::start_census_tests::{
-    code_only, declared_sources_from, enclosing_fn, production_sources_from, start_census_roots,
-    without_test_items,
+    code_only, declared_sources_from, decoded_strings, parse_rust, production_sources_from,
+    start_census_roots, without_test_items, Delim, TT,
 };
+use elastos_runtime::capability::token::{ResourceId, TokenConstraints};
+use elastos_runtime::capability::Action;
+use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
 
 const EXPECTED_DIRECT_ADDRESSING_REFUSAL: &str =
     "direct TCP/IP or URL addressing is refused; address peers by DID";
@@ -123,6 +126,29 @@ fn crate_production_roots(crate_dir: &Path) -> Vec<PathBuf> {
     roots.into_iter().collect()
 }
 
+/// Completeness trees for one crate: `src/` plus every production root
+/// outside `src/`, and the folder that holds an explicit out-of-tree root
+/// so a sibling such as `tools/orphan.rs` cannot escape the disk walk.
+fn crate_completeness_trees(crate_dir: &Path) -> Vec<PathBuf> {
+    let mut trees = vec![crate_dir.join("src")];
+    for root in crate_production_roots(crate_dir) {
+        if root.starts_with(crate_dir.join("src")) {
+            continue;
+        }
+        if root.exists() {
+            trees.push(root.clone());
+        }
+        if root.is_file() {
+            if let Some(parent) = root.parent() {
+                if parent != crate_dir && parent.starts_with(crate_dir) {
+                    trees.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    trees
+}
+
 fn tripwire_production_roots(crates: &Path) -> Vec<PathBuf> {
     let mut roots = crate_production_roots(&crates.join("elastos-compute"));
     roots.extend(crate_production_roots(
@@ -165,18 +191,120 @@ fn bridge_context() -> BridgeContext {
     }
 }
 
-fn peer_invoke_line(id: u64, uri: &str) -> String {
+fn peer_invoke_line_with_token(id: u64, uri: &str, token: &str) -> String {
     serde_json::json!({
         "id": id,
         "request": {
             "type": "resource_invoke",
             "uri": uri,
             "operation": "list_peers",
-            "token": "unused",
+            "token": token,
             "body": {}
         }
     })
     .to_string()
+}
+
+fn tripwire_token(ctx: &BridgeContext, resource: &str) -> String {
+    let token = ctx.capability_manager.grant(
+        &ctx.capsule_id,
+        ResourceId::new(resource),
+        Action::Message,
+        TokenConstraints::default(),
+        None,
+    );
+    token.to_base64().unwrap_or_default()
+}
+
+#[derive(Default)]
+struct CountingProvider {
+    calls: std::sync::atomic::AtomicUsize,
+    scheme: &'static str,
+}
+
+#[async_trait::async_trait]
+impl Provider for CountingProvider {
+    async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(ProviderError::Provider(
+            "counting fixture does not implement ResourceRequest".to_string(),
+        ))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec![self.scheme]
+    }
+
+    fn name(&self) -> &'static str {
+        "counting-provider"
+    }
+
+    async fn send_raw(
+        &self,
+        _request: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProviderError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(serde_json::json!({
+            "status": "ok",
+            "data": { "peers": [] }
+        }))
+    }
+}
+
+async fn counting_bridge_context() -> (BridgeContext, Arc<CountingProvider>, Arc<CountingProvider>)
+{
+    let peer = Arc::new(CountingProvider {
+        scheme: "peer",
+        ..CountingProvider::default()
+    });
+    let carrier = Arc::new(CountingProvider {
+        scheme: "carrier",
+        ..CountingProvider::default()
+    });
+    let mut ctx = bridge_context();
+    ctx.provider_registry
+        .register_sub_provider("peer", peer.clone())
+        .await
+        .expect("register counting peer");
+    ctx.provider_registry
+        .register("tripwire-carrier", carrier.clone(), false)
+        .await
+        .expect("register counting carrier");
+    ctx.manifest_capabilities = vec![
+        elastos_common::AuthorityBound::from("elastos://peer/*"),
+        elastos_common::AuthorityBound::from("elastos://carrier/*"),
+    ];
+    (ctx, peer, carrier)
+}
+
+async fn counting_loopback_api() -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind counting loopback");
+    let addr = listener.local_addr().expect("counting addr");
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            let body = r#"{"token":"tripwire-token","status":"ok","data":{"peers":[]},"request_id":"tripwire"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}"), hits, task)
 }
 
 fn capability_line(id: u64, resource: &str) -> String {
@@ -246,26 +374,43 @@ fn assert_capability_refusal(response: &serde_json::Value, resource: &str) {
 /// Deleting either guard fails the arm that lost it.
 #[tokio::test]
 async fn request_capability_on_component_bridge_refuses_direct_addressing() {
+    let ctx = bridge_context();
     for resource in direct_address_uris() {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            handle_component_resource_request(&capability_line(7, resource), bridge_context()),
+            handle_component_resource_request(&capability_line(7, resource), ctx.clone()),
         )
         .await
         .unwrap_or_else(|_| panic!("component bridge hung on {resource}"))
         .expect("bridge returns a JSON envelope");
         assert_capability_refusal(&response, resource);
+        assert!(
+            ctx.pending_store.list_pending().await.is_empty(),
+            "{resource} must leave the pending store empty"
+        );
     }
+    let control = handle_component_resource_request(
+        &capability_line(7, "elastos://peer/list_peers"),
+        ctx.clone(),
+    )
+    .await
+    .expect("bridge returns a JSON envelope");
+    assert_eq!(
+        ctx.pending_store.list_pending().await.len(),
+        1,
+        "valid peer capability request must create one pending record: {control}"
+    );
 }
 
 #[tokio::test]
 async fn request_capability_on_remote_bridge_refuses_direct_addressing() {
+    let (api_url, hits, task) = counting_loopback_api().await;
     for resource in direct_address_uris() {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             handle_remote_request(
                 &capability_line(8, resource),
-                "http://127.0.0.1:9",
+                &api_url,
                 "client-token",
                 "tripwire-capsule",
                 &[elastos_common::AuthorityBound::from("elastos://peer/*")],
@@ -276,11 +421,39 @@ async fn request_capability_on_remote_bridge_refuses_direct_addressing() {
         .unwrap_or_else(|_| panic!("remote bridge hung on {resource}"))
         .expect("bridge returns a JSON envelope");
         assert_capability_refusal(&response, resource);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{resource} must not reach the loopback HTTP server"
+        );
     }
+    let control = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle_remote_request(
+            &capability_line(8, "elastos://peer/list_peers"),
+            &api_url,
+            "client-token",
+            "tripwire-capsule",
+            &[elastos_common::AuthorityBound::from("elastos://peer/*")],
+            None,
+        ),
+    )
+    .await
+    .expect("remote control hung")
+    .expect("bridge returns a JSON envelope");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "valid peer capability request must hit the loopback HTTP server once: {control}"
+    );
+    task.abort();
 }
 
 #[tokio::test]
 async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
+    let (ctx, peer, carrier) = counting_bridge_context().await;
+    let peer_token = tripwire_token(&ctx, "elastos://peer/*");
+    let carrier_token = tripwire_token(&ctx, "elastos://carrier/*");
     for uri in [
         "elastos://peer/http://example.invalid/x",
         "elastos://peer/https://example.invalid",
@@ -304,20 +477,50 @@ async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
         "elastos://./peer/http://example.invalid/x",
         "elastos:///peer?http://127.0.0.1:8080",
     ] {
-        let response =
-            handle_component_resource_request(&peer_invoke_line(3, uri), bridge_context())
-                .await
-                .expect("bridge returns a JSON envelope");
+        let token = if uri.contains("carrier") {
+            carrier_token.as_str()
+        } else {
+            peer_token.as_str()
+        };
+        let response = handle_component_resource_request(
+            &peer_invoke_line_with_token(3, uri, token),
+            ctx.clone(),
+        )
+        .await
+        .expect("bridge returns a JSON envelope");
         let message = response["response"]["message"].as_str().unwrap_or("");
         assert!(
             message.contains(EXPECTED_DIRECT_ADDRESSING_REFUSAL),
             "uri {uri} must refuse direct addressing, got {response}"
         );
+        assert_eq!(
+            response["response"]["code"].as_str(),
+            Some("invalid_resource_invoke"),
+            "{uri} {response}"
+        );
+        assert_eq!(
+            peer.calls.load(std::sync::atomic::Ordering::SeqCst)
+                + carrier.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "uri {uri} must not reach a provider, got {response}"
+        );
     }
+    let control = handle_component_resource_request(
+        &peer_invoke_line_with_token(3, "elastos://peer/list_peers", &peer_token),
+        ctx,
+    )
+    .await
+    .expect("bridge returns a JSON envelope");
+    assert_eq!(
+        peer.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "authorized control request must increment the peer counter: {control}"
+    );
 }
 
 #[tokio::test]
 async fn resource_invoke_on_remote_bridge_refuses_direct_addressing() {
+    let (api_url, hits, task) = counting_loopback_api().await;
     for uri in [
         "elastos://peer/127.0.0.1:8080",
         "elastos:///peer/127.0.0.1:8080",
@@ -330,11 +533,14 @@ async fn resource_invoke_on_remote_bridge_refuses_direct_addressing() {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             handle_remote_request(
-                &peer_invoke_line(9, uri),
-                "http://127.0.0.1:9",
+                &peer_invoke_line_with_token(9, uri, "authorized-looking"),
+                &api_url,
                 "client-token",
                 "tripwire-capsule",
-                &[elastos_common::AuthorityBound::from("elastos://peer/*")],
+                &[
+                    elastos_common::AuthorityBound::from("elastos://peer/*"),
+                    elastos_common::AuthorityBound::from("elastos://carrier/*"),
+                ],
                 None,
             ),
         )
@@ -351,7 +557,32 @@ async fn resource_invoke_on_remote_bridge_refuses_direct_addressing() {
             Some("invalid_resource_invoke"),
             "{uri} {response}"
         );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "uri {uri} must not reach the loopback HTTP server"
+        );
     }
+    let control = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle_remote_request(
+            &peer_invoke_line_with_token(9, "elastos://peer/list_peers", "authorized-looking"),
+            &api_url,
+            "client-token",
+            "tripwire-capsule",
+            &[elastos_common::AuthorityBound::from("elastos://peer/*")],
+            None,
+        ),
+    )
+    .await
+    .expect("remote control hung")
+    .expect("bridge returns a JSON envelope");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "valid remote invoke must hit the loopback HTTP server once: {control}"
+    );
+    task.abort();
 }
 
 fn needle(parts: &[&str]) -> String {
@@ -389,6 +620,12 @@ fn forbidden_source_needles() -> Vec<String> {
         needle(&["sockaddr_", "in"]),
         needle(&["getaddr", "info"]),
         needle(&["req", "west"]),
+        needle(&["tokio", "_", "tungstenite"]),
+        needle(&["ir", "oh"]),
+        needle(&["ir", "oh", "_", "relay"]),
+        needle(&["ir", "oh", "_", "gossip"]),
+        needle(&["ax", "um", "_", "server"]),
+        needle(&["no", "q"]),
         needle(&["wasi", ":", "sockets"]),
         needle(&["wasi", ":", "http"]),
     ]
@@ -455,6 +692,31 @@ fn scan_production_sources(
     scan_production_sources_with(sources, needles, &Bindings::new())
 }
 
+/// Scan each crate with only that crate's Cargo rename map. A rename in
+/// crate A must not rewrite a local name in crate B.
+fn scan_tripwire_prefixed_sources(
+    sources: &BTreeMap<String, String>,
+    crates: &[(&str, &str)],
+    workspace: Option<&str>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut hits = BTreeMap::new();
+    for (prefix, manifest) in crates {
+        let crate_sources: BTreeMap<String, String> = sources
+            .iter()
+            .filter(|(file, _)| file.starts_with(prefix))
+            .map(|(file, text)| (file.clone(), text.clone()))
+            .collect();
+        let mut renames = Bindings::new();
+        manifest_rename_bindings(manifest, workspace, &mut renames);
+        hits.extend(scan_production_sources_with(
+            &crate_sources,
+            &forbidden_source_needles(),
+            &renames,
+        ));
+    }
+    hits
+}
+
 /// Scan with every alias the census files declare, plus `seed` (manifest
 /// renames), so `pub use tokio::net as n;` in one file still resolves where
 /// another file writes `crate::a::n::TcpSocket`.
@@ -470,8 +732,7 @@ fn scan_production_sources_with(
     let bindings = networking_bindings(&bindings, needles);
     let mut hits = BTreeMap::new();
     for (file, production) in sources {
-        let mut found = production_source_hits_with(production, needles, &bindings);
-        allow_loopback_reqwest(file, production, &mut found);
+        let found = production_source_hits_with(production, needles, &bindings);
         if !found.is_empty() {
             hits.insert(file.clone(), found);
         }
@@ -479,447 +740,26 @@ fn scan_production_sources_with(
     hits
 }
 
-fn approved_loopback_client_statement() -> String {
-    needle(&[
-        "let client = crate::tls_provider::",
-        "req",
-        "west_client();",
-    ])
-}
-
-fn normalized_statement_at(code: &str, at: usize) -> Option<String> {
-    let start = code[..at].rfind([';', '{', '}']).map_or(0, |idx| idx + 1);
-    let end = at + code[at..].find(';')? + 1;
-    let normalized = code[start..end]
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    Some(normalized)
-}
-
-fn is_approved_loopback_reqwest_site(source: &str) -> bool {
-    let code = code_only(source);
-    let reqwest = needle(&["req", "west"]);
-    if code.matches(reqwest.as_str()).count() != 1 {
-        return false;
-    }
-    let Some(at) = code.find(reqwest.as_str()) else {
-        return false;
-    };
-    if enclosing_fn(&code, at) != "handle_remote_request_with_audit_dir" {
-        return false;
-    }
-    let Some(fn_at) = code[..at].rfind("fn handle_remote_request_with_audit_dir") else {
-        return false;
-    };
-    if normalized_statement_at(&code, at).as_deref()
-        != Some(approved_loopback_client_statement().as_str())
-    {
-        return false;
-    }
-    let Some(open) = code[fn_at..at].find('{').map(|rel| fn_at + rel) else {
-        return false;
-    };
-    let Some(close) = closing_brace(&code, open) else {
-        return false;
-    };
-    // Join arguments live in string literals, which `code_only` masks.
-    // Keep those literals so the destination check can read them.
-    let kept = comments_keep_strings(source);
-    loopback_base_is_enforced(&kept[open..=close], at - open)
-}
-
-/// The `}` that closes the `{` at `open`.
-fn closing_brace(code: &str, open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, byte) in code.bytes().enumerate().skip(open) {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Positions where `name` stands alone as an identifier in `text`.
-fn token_positions(text: &str, name: &str) -> Vec<usize> {
-    text.match_indices(name)
-        .map(|(at, _)| at)
-        .filter(|at| keyword_at(text, *at, name))
-        .collect()
-}
-
-/// The end of the statement that starts at or after `from`: its `;` at
-/// bracket depth zero, or the end of `text`.
-fn statement_end(text: &str, from: usize) -> usize {
-    let mut depth = 0i32;
-    for (i, byte) in text.bytes().enumerate().skip(from) {
-        match byte {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                if depth == 0 {
-                    return i;
-                }
-                depth -= 1;
-            }
-            b';' if depth == 0 => return i,
-            _ => {}
-        }
-    }
-    text.len()
-}
-
-fn squeezed(text: &str) -> String {
-    text.split_whitespace().collect()
-}
-
-/// The contents of a `"..."` literal, or `None` when the text is not one
-/// plain literal. Escapes fail closed: a join path in this census is ASCII.
-fn quoted_ascii_literal(text: &str) -> Option<&str> {
-    let inner = text.strip_prefix('"')?;
-    let end = inner.find('"')?;
-    if end + 1 != inner.len() {
-        return None;
-    }
-    let path = &inner[..end];
-    (!path.contains('\\')).then_some(path)
-}
-
-/// The first `"..."` literal in `text`, used for `format!("...", ...)`.
-fn quoted_ascii_literal_prefix(text: &str) -> Option<&str> {
-    let inner = text.strip_prefix('"')?;
-    let end = inner.find('"')?;
-    let path = &inner[..end];
-    (!path.contains('\\')).then_some(path)
-}
-
-/// True when a join path cannot replace the validated loopback host.
-/// `LoopbackHttpBaseUrl::join` forwards to `Url::join`, which treats a
-/// scheme or a `//` prefix as a new destination. A format hole with no
-/// relative prefix (`"{}"`) is refused because the runtime value is unknown.
-fn relative_join_path(path: &str) -> bool {
-    if path.contains(':') || path.contains('\\') || path.starts_with("//") {
-        return false;
-    }
-    let trimmed = path.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return true;
-    }
-    if trimmed == "{}" || trimmed.starts_with("{}") {
-        return false;
-    }
-    true
-}
-
-/// True when `inner` is a relative path literal or a `format!` whose
-/// literal prefix cannot leave the loopback base.
-fn join_destination_stays_on_base(inner: &str) -> bool {
-    let inner = inner.trim();
-    let inner = inner.strip_prefix('&').unwrap_or(inner).trim();
-    if let Some(path) = quoted_ascii_literal(inner) {
-        return relative_join_path(path);
-    }
-    let Some(rest) = inner.strip_prefix("format!(") else {
-        return false;
-    };
-    quoted_ascii_literal_prefix(rest.trim_start()).is_some_and(relative_join_path)
-}
-
-/// True when `arg` is exactly `base.join(..)`, with an optional `?`, and
-/// the join argument is a relative path that stays on the loopback base.
-/// Deleting the destination check fails `census_pins_one_loopback_reqwest_client`.
-fn is_base_join(arg: &str, base: &str) -> bool {
-    let call = format!("{base}.join(");
-    let Some(rest) = arg.strip_prefix(&call) else {
-        return false;
-    };
-    let mut depth = 1i32;
-    for (i, c) in rest.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return matches!(&rest[i + 1..], "" | "?")
-                        && join_destination_stays_on_base(&rest[..i]);
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// True when `rhs` is `base.join(..)?`, or a `match base.join(..)` whose `Ok`
-/// arm yields the URL and whose `Err` arm returns.
-fn is_joined_url(rhs: &str, base: &str) -> bool {
-    if is_base_join(rhs, base) {
-        return true;
-    }
-    let Some(scrutinee) = rhs.strip_prefix("match") else {
-        return false;
-    };
-    let Some(arms_at) = scrutinee.find("{Ok(") else {
-        return false;
-    };
-    if !is_base_join(&scrutinee[..arms_at], base) {
-        return false;
-    }
-    let arms = &scrutinee[arms_at..];
-    let Some((ok_name, rest)) = arms["{Ok(".len()..].split_once(")=>") else {
-        return false;
-    };
-    let Some(err_arm) = rest.strip_prefix(&format!("{ok_name},Err(")) else {
-        return false;
-    };
-    err_arm.contains("return") && err_arm.matches("=>").count() == 1
-}
-
-/// The census keeps the property the loopback exception rests on: the one
-/// client sends only to URLs joined from the bound `LoopbackHttpBaseUrl`.
-/// The parse result must be bound and kept, every later binding of that name
-/// must come from it, and every client call must take `base.join(..)` or a
-/// URL bound from it. Accepting a discarded parse fails
-/// `census_pins_one_loopback_reqwest_client`.
-fn loopback_base_is_enforced(body: &str, client_at: usize) -> bool {
-    let parse = "LoopbackHttpBaseUrl::parse(";
-    if body.matches(parse).count() != 1 {
-        return false;
-    }
-    let Some(parse_at) = body.find(parse) else {
-        return false;
-    };
-    let start = body[..parse_at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
-    let binding = body[start..parse_at].split_whitespace().collect::<Vec<_>>();
-    let base = match binding.as_slice() {
-        ["let", name, "="] if parse_at < client_at => *name,
-        _ => return false,
-    };
-    if base.starts_with('_') || parse_ident(base, 0).map(|(end, _)| end) != Some(base.len()) {
-        return false;
-    }
-    base_uses_are_derived(body, base) && client_calls_use_base(body, base, client_at)
-}
-
-/// Every place `base` appears reads the validated value or rebinds the name
-/// from it. Any other shape (a closure or tuple pattern, a function argument,
-/// an `Ok(base)` pattern on another value) fails closed.
-fn base_uses_are_derived(body: &str, base: &str) -> bool {
-    let parse = "LoopbackHttpBaseUrl::parse(";
-    token_positions(body, base).into_iter().all(|at| {
-        let before = body[..at].trim_end();
-        let after = body[at + base.len()..].trim_start();
-        if before.ends_with("let") && after.starts_with('=') && !after.starts_with("==") {
-            let rhs_at = at + base.len() + body[at + base.len()..].find('=').unwrap_or(0) + 1;
-            let rhs = squeezed(&body[rhs_at..statement_end(body, rhs_at)]);
-            return rhs.starts_with(parse)
-                || (!token_positions(&rhs, base).is_empty()
-                    && !rhs.contains("::parse(")
-                    && token_positions(&rhs, "Url").is_empty());
-        }
-        if before.ends_with("Ok(") && after.starts_with(')') {
-            let arrow = after[1..].trim_start().starts_with("=>");
-            let scrutinee = before.rfind("match").map(|m| squeezed(&before[m + 5..]));
-            return arrow && scrutinee.as_deref() == Some(&format!("{base}{{Ok(")[..]);
-        }
-        after.starts_with(".join(")
-            || after.starts_with('?')
-            || (before.ends_with('{') && after.starts_with('}'))
-            || (before.ends_with("=>") && (after.starts_with(',') || after.starts_with('}')))
-            || (before.ends_with("match") && after.starts_with('{'))
-    })
-}
-
-/// Every use of `client` after its binding is one request call whose URL is
-/// `base.join(..)` or a name bound only from it.
-fn client_calls_use_base(body: &str, base: &str, client_at: usize) -> bool {
-    let Some(binding_end) = body[client_at..].find(';').map(|rel| client_at + rel) else {
-        return false;
-    };
-    let calls: Vec<usize> = token_positions(body, "client")
-        .into_iter()
-        .filter(|at| *at > binding_end)
-        .collect();
-    !calls.is_empty()
-        && calls.into_iter().all(|at| {
-            let after = squeezed(&body[at + "client".len()..statement_end(body, at)]);
-            let Some(call) = [".get(", ".post(", ".put(", ".patch(", ".delete(", ".head("]
-                .iter()
-                .find_map(|method| after.strip_prefix(method))
-            else {
-                return false;
-            };
-            let Some(arg_end) = closing_paren(call) else {
-                return false;
-            };
-            let arg = &call[..arg_end];
-            is_base_join(arg, base) || url_is_bound_from_base(body, arg, base)
-        })
-}
-
-/// The index of the `)` that closes a call whose `(` was just consumed.
-fn closing_paren(text: &str) -> Option<usize> {
-    let mut depth = 1i32;
-    for (i, c) in text.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// True when `name` is bound in `body` only by `let name = <base.join(..)>`
-/// and otherwise appears only as a method argument or inside that binding.
-fn url_is_bound_from_base(body: &str, name: &str, base: &str) -> bool {
-    if parse_ident(name, 0).map(|(end, _)| end) != Some(name.len()) {
-        return false;
-    }
-    let mut bindings = Vec::new();
-    for at in token_positions(body, name) {
-        if bindings.iter().any(|(start, end)| at > *start && at < *end) {
-            continue;
-        }
-        let before = body[..at].trim_end();
-        let after = body[at + name.len()..].trim_start();
-        if before.ends_with("let") && after.starts_with('=') && !after.starts_with("==") {
-            let rhs_at = at + name.len() + body[at + name.len()..].find('=').unwrap_or(0) + 1;
-            let end = statement_end(body, rhs_at);
-            if !is_joined_url(&squeezed(&body[rhs_at..end]), base) {
-                return false;
-            }
-            bindings.push((at, end));
-            continue;
-        }
-        // Only a method argument such as `.post(url)` reads the URL; a
-        // pattern such as `Some(url) =>` would rebind it and fails closed.
-        let method = before.strip_suffix('(').map(str::trim_end).unwrap_or("");
-        let receiver_dot = method.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        if !(after.starts_with(')')
-            && receiver_dot.trim_end().ends_with('.')
-            && receiver_dot.len() < method.len())
-        {
-            return false;
-        }
-    }
-    !bindings.is_empty()
-}
-
-fn allow_loopback_reqwest(file: &str, production: &str, found: &mut Vec<String>) {
-    let reqwest = needle(&["req", "west"]);
-    if file != "elastos-server/src/resource_bridge.rs" || !found.contains(&reqwest) {
-        return;
-    }
-    if is_approved_loopback_reqwest_site(production) {
-        found.retain(|hit| hit != &reqwest);
-    }
-}
-
-fn comments_keep_strings(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        if bytes[i..].starts_with(b"//") {
-            i = start
-                + bytes[start..]
-                    .iter()
-                    .position(|byte| *byte == b'\n')
-                    .unwrap_or(bytes.len() - start);
-        } else if bytes[i..].starts_with(b"/*") {
-            i += 2;
-            let mut depth = 1;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-        } else {
-            let raw = if bytes[i] == b'r' {
-                Some(i)
-            } else if bytes[i..].starts_with(b"br") {
-                Some(i + 1)
-            } else {
-                None
-            };
-            let mut hashes = 0;
-            if let Some(r) = raw {
-                while bytes.get(r + 1 + hashes) == Some(&b'#') {
-                    hashes += 1;
-                }
-                if bytes.get(r + 1 + hashes) == Some(&b'"') {
-                    i = r + 2 + hashes;
-                    while i < bytes.len() {
-                        if bytes[i] == b'"'
-                            && (0..hashes).all(|n| bytes.get(i + 1 + n) == Some(&b'#'))
-                        {
-                            i += 1 + hashes;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            if i == start && (bytes[i] == b'"' || bytes[i..].starts_with(b"b\"")) {
-                i += if bytes[i] == b'b' { 2 } else { 1 };
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            if i == start && bytes[i] == b'\'' {
-                let close = if bytes.get(i + 1) == Some(&b'\\') {
-                    i + 3
-                } else {
-                    i + 2
-                };
-                if bytes.get(close) == Some(&b'\'') {
-                    i = close + 1;
-                }
-            }
-        }
-        if i == start {
-            i += 1;
-        } else if bytes[start..].starts_with(b"//") || bytes[start..].starts_with(b"/*") {
-            for byte in &mut out[start..i.min(bytes.len())] {
-                if *byte != b'\n' {
-                    *byte = b' ';
-                }
-            }
-        }
-    }
-    String::from_utf8(out).expect("comment mask keeps UTF-8")
-}
-
 struct ManifestDep {
-    key: String,
-    package: String,
+    dep_key: String,
+    rust_ident: String,
+    package_rust_ident: String,
+    canonical_package: String,
     features: Vec<String>,
+}
+
+fn rust_ident_from_key(name: &str) -> String {
+    name.trim().replace('-', "_")
+}
+
+fn manifest_dep(key: &str, package: &str, features: Vec<String>) -> ManifestDep {
+    ManifestDep {
+        dep_key: key.to_string(),
+        rust_ident: rust_ident_from_key(key),
+        package_rust_ident: rust_ident_from_key(package),
+        canonical_package: normalize_crate_name(package),
+        features,
+    }
 }
 
 fn normalize_crate_name(name: &str) -> String {
@@ -982,11 +822,7 @@ fn resolve_inherited_dep(
     features.extend(spec_features(spec));
     features.sort();
     features.dedup();
-    ManifestDep {
-        key: normalize_crate_name(key),
-        package: normalize_crate_name(&spec_package(key, inherited)),
-        features,
-    }
+    manifest_dep(key, &spec_package(key, inherited), features)
 }
 
 fn collect_deps_table(
@@ -1009,11 +845,11 @@ fn collect_deps_table(
             out.push(resolve_inherited_dep(key, spec, workspace));
             continue;
         }
-        out.push(ManifestDep {
-            key: normalize_crate_name(key),
-            package: normalize_crate_name(&spec_package(key, spec)),
-            features: spec_features(spec),
-        });
+        out.push(manifest_dep(
+            key,
+            &spec_package(key, spec),
+            spec_features(spec),
+        ));
     }
 }
 
@@ -1036,8 +872,11 @@ fn production_dependencies(
 }
 
 fn resolve_feature_dep<'a>(deps: &'a [ManifestDep], name: &str) -> Option<&'a ManifestDep> {
-    deps.iter()
-        .find(|dep| dep.key == name || dep.package == name)
+    deps.iter().find(|dep| {
+        dep.dep_key == name
+            || dep.canonical_package == normalize_crate_name(name)
+            || dep.rust_ident == rust_ident_from_key(name)
+    })
 }
 
 fn feature_forward(item: &str) -> (String, Option<String>) {
@@ -1046,11 +885,11 @@ fn feature_forward(item: &str) -> (String, Option<String>) {
     if let Some((dep, feat)) = item.split_once('/') {
         let dep = dep.strip_suffix('?').unwrap_or(dep);
         (
-            normalize_crate_name(dep),
+            dep.trim().to_string(),
             Some(feat.trim().to_ascii_lowercase()),
         )
     } else {
-        (normalize_crate_name(item), None)
+        (item.to_string(), None)
     }
 }
 
@@ -1076,8 +915,8 @@ fn collect_feature_hits(manifest: &toml::Value, deps: &[ManifestDep], hits: &mut
             };
             let (dep_name, feat) = feature_forward(text);
             let package = resolve_feature_dep(deps, &dep_name)
-                .map(|dep| dep.package.clone())
-                .unwrap_or(dep_name);
+                .map(|dep| dep.canonical_package.clone())
+                .unwrap_or_else(|| normalize_crate_name(&dep_name));
             if forbidden_crates.contains(&package) {
                 push_unique(hits, package.clone());
             }
@@ -1110,14 +949,14 @@ fn manifest_hits_resolved(manifest: &str, workspace: Option<&str>) -> Vec<String
     let deps = production_dependencies(&value, workspace_value.as_ref());
     let mut hits = Vec::new();
     for dep in &deps {
-        if forbidden_crates.contains(&dep.package) {
-            hits.push(dep.package.clone());
+        if forbidden_crates.contains(&dep.canonical_package) {
+            hits.push(dep.canonical_package.clone());
         }
         for (crate_name, disallowed) in &forbidden_features {
-            if *crate_name == dep.package {
+            if *crate_name == dep.canonical_package {
                 for feat in &dep.features {
                     if disallowed.contains(&feat.as_str()) {
-                        hits.push(format!("{}:{feat}", dep.package));
+                        hits.push(format!("{}:{feat}", dep.canonical_package));
                     }
                 }
             }
@@ -1158,18 +997,28 @@ fn no_tcp_tripwire_source_census() {
     let workspace = fs::read_to_string(&workspace_path)
         .unwrap_or_else(|err| panic!("read {}: {err}", workspace_path.display()));
     // A renamed dependency is an alias too: `t = { package = "tokio" }`
-    // makes `t::net` mean `tokio::net` in that crate's files.
-    let mut renames = Bindings::new();
-    for name in [
-        "elastos-server/Cargo.toml",
-        "elastos-compute/Cargo.toml",
-        "elastos-component-worker/Cargo.toml",
+    // makes `t::net` mean `tokio::net` in that crate's files. Each crate
+    // keeps its own rename map so one crate cannot rewrite another.
+    // Merging the maps fails `census_does_not_apply_foreign_crate_renames`.
+    let mut manifests = Vec::new();
+    for (prefix, manifest_name) in [
+        ("elastos-server/", "elastos-server/Cargo.toml"),
+        ("elastos-compute/", "elastos-compute/Cargo.toml"),
+        (
+            "elastos-component-worker/",
+            "elastos-component-worker/Cargo.toml",
+        ),
     ] {
-        let path = crates.join(name);
-        let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {name}: {err}"));
-        manifest_rename_bindings(&text, Some(&workspace), &mut renames);
+        let path = crates.join(manifest_name);
+        let text =
+            fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {manifest_name}: {err}"));
+        manifests.push((prefix, text));
     }
-    let hits = scan_production_sources_with(&sources, &forbidden_source_needles(), &renames);
+    let manifest_refs: Vec<(&str, &str)> = manifests
+        .iter()
+        .map(|(prefix, text)| (*prefix, text.as_str()))
+        .collect();
+    let hits = scan_tripwire_prefixed_sources(&sources, &manifest_refs, Some(&workspace));
     assert!(
         hits.is_empty(),
         "raw TCP/IP or HTTP client primitives in capsule-facing sources: {hits:?}"
@@ -1709,222 +1558,38 @@ fn census_manifest_rejects_rustix_net_feature() {
     );
 }
 
-/// The attached-bridge loopback client is the one allowed `reqwest` site,
-/// pinned to its exact `crate::tls_provider::reqwest_client()` expression
-/// after `LoopbackHttpBaseUrl::parse`.
+/// The attached bridge holds the loopback origin in `LoopbackHttpClient`.
+/// Any `reqwest` token in `resource_bridge.rs` production text fails the
+/// census. Deleting that zero-`reqwest` rule fails this test.
 #[test]
 fn census_pins_one_loopback_reqwest_client() {
     let path = crates_dir().join("elastos-server/src/resource_bridge.rs");
     let raw =
         fs::read_to_string(&path).unwrap_or_else(|err| panic!("read resource_bridge.rs: {err}"));
     let production = without_test_items(&raw.replace("\r\n", "\n"));
+    let hits = source_hits(&production, &forbidden_source_needles());
     assert!(
-        is_approved_loopback_reqwest_site(&production),
-        "resource_bridge.rs must keep the single approved loopback client expression in handle_remote_request_with_audit_dir"
+        !hits
+            .iter()
+            .any(|hit| hit.contains("reqwest") || hit == &needle(&["req", "west"])),
+        "resource_bridge.rs must name no reqwest client, got {hits:?}"
     );
 
-    let client_line = concat!(
+    let planted = concat!(
+        "async fn handle_remote_request_with_audit_dir(api_url: &str) {\n",
+        "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n",
         "    let client = crate::tls_provider::req",
-        "west_client();\n"
-    );
-    let site = |body: &str| {
-        format!("async fn handle_remote_request_with_audit_dir(api_url: &str) {{\n{body}}}\n")
-    };
-    let passes = |body: &str| is_approved_loopback_reqwest_site(&site(body));
-
-    let direct_client = concat!(
-        "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n",
-        "    let client = req",
-        "west::Client::new();\n",
+        "west_client();\n",
         "    let _ = client.post(api_base.join(\"/x\")?);\n",
+        "}\n",
     );
+    let planted_hits = source_hits(planted, &forbidden_source_needles());
     assert!(
-        !passes(direct_client),
-        "raw reqwest::Client::new() inside handle_remote_request_with_audit_dir must not pass"
+        planted_hits
+            .iter()
+            .any(|hit| hit == &needle(&["req", "west"])),
+        "a reqwest client in resource_bridge.rs must trip the census, got {planted_hits:?}"
     );
-
-    let direct_get = concat!(
-        "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n",
-        "    let _ = req",
-        "west::get(\"http://example.invalid\").await;\n",
-    );
-    assert!(
-        !passes(direct_get),
-        "reqwest::get inside handle_remote_request_with_audit_dir must not pass"
-    );
-
-    let without_loopback_parse =
-        format!("{client_line}    let _ = client.post(api_base.join(\"/x\")?);\n");
-    assert!(
-        !passes(&without_loopback_parse),
-        "client without LoopbackHttpBaseUrl::parse must not pass"
-    );
-
-    let approved_body = format!(
-        concat!(
-            "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n",
-            "{}",
-            "    let url = match api_base.join(\"/api/provider\") {{\n",
-            "        Ok(url) => url,\n",
-            "        Err(err) => {{\n",
-            "            return Err(err);\n",
-            "        }}\n",
-            "    }};\n",
-            "    let _ = client\n",
-            "        .post(url)\n",
-            "        .send()\n",
-            "        .await;\n",
-            "    let _ = client.get(api_base.join(\"/api/capability\")?).send().await;\n",
-        ),
-        client_line
-    );
-    assert!(passes(&approved_body), "approved loopback client must pass");
-
-    let wrong_fn =
-        site(&approved_body).replace("handle_remote_request_with_audit_dir", "other_handler");
-    assert!(
-        !is_approved_loopback_reqwest_site(&wrong_fn),
-        "approved expression outside handle_remote_request_with_audit_dir must not pass"
-    );
-
-    // The parse must be bound and enforced. Each case is a client that can
-    // reach a URL the validated base did not produce.
-    let parse = "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n";
-    let unenforced = [
-        (
-            "discarded parse result",
-            format!(
-                "    let _ = LoopbackHttpBaseUrl::parse(api_url);\n{client_line}    let _ = client.get(\"http://example.invalid\");\n"
-            ),
-        ),
-        (
-            "discarded parse result with no request",
-            format!("    let _ = LoopbackHttpBaseUrl::parse(api_url);\n{client_line}"),
-        ),
-        (
-            "bound base never used",
-            format!("{parse}{client_line}    let _ = client.get(\"http://example.invalid\");\n"),
-        ),
-        (
-            "URL from another parser",
-            format!(
-                "{parse}{client_line}    let url = Url::parse(\"http://example.invalid\")?;\n    let _ = client.post(url);\n"
-            ),
-        ),
-        (
-            "base rebound to another value",
-            format!(
-                "{parse}    let api_base = Url::parse(\"http://example.invalid\")?;\n{client_line}    let _ = client.post(api_base.join(\"/x\")?);\n"
-            ),
-        ),
-        (
-            "base rebound by a pattern",
-            format!(
-                "{parse}{client_line}    if let Some(api_base) = other {{\n        let _ = client.post(api_base.join(\"/x\")?);\n    }}\n"
-            ),
-        ),
-        (
-            "joined URL replaced by a pattern",
-            format!(
-                "{parse}{client_line}    let url = api_base.join(\"/x\")?;\n    if let Some(url) = other {{\n        let _ = client.post(url);\n    }}\n"
-            ),
-        ),
-        (
-            "joined URL joined again",
-            format!(
-                "{parse}{client_line}    let _ = client.post(api_base.join(\"/x\")?.join(\"http://example.invalid\")?);\n"
-            ),
-        ),
-        (
-            "client handed away",
-            format!(
-                "{parse}{client_line}    send_anywhere(&client);\n    let _ = client.post(api_base.join(\"/x\")?);\n"
-            ),
-        ),
-        (
-            "parse after the client",
-            format!(
-                "{client_line}{parse}    let _ = client.post(api_base.join(\"/x\")?);\n"
-            ),
-        ),
-        (
-            "mutable base",
-            format!(
-                "    let mut api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n{client_line}    let _ = client.post(api_base.join(\"/x\")?);\n"
-            ),
-        ),
-        (
-            "absolute join argument",
-            format!(
-                "{parse}{client_line}    let _ = client.post(api_base.join(\"http://example.invalid\")?);\n"
-            ),
-        ),
-        (
-            "mixed-case absolute join argument",
-            format!(
-                "{parse}{client_line}    let _ = client.post(api_base.join(\"HTTP://example.invalid\")?);\n"
-            ),
-        ),
-        (
-            "scheme-relative join argument",
-            format!(
-                "{parse}{client_line}    let _ = client.post(api_base.join(\"//example.invalid/x\")?);\n"
-            ),
-        ),
-        (
-            "format join of an absolute URL",
-            format!(
-                "{parse}{client_line}    let _ = client.post(api_base.join(&format!(\"http://{{}}\", host))?);\n"
-            ),
-        ),
-        (
-            "IPv6 absolute join argument",
-            format!(
-                "{parse}{client_line}    let _ = client.post(api_base.join(\"http://[::1]/x\")?);\n"
-            ),
-        ),
-        (
-            "scheme-relative IPv6 join argument",
-            format!(
-                "{parse}{client_line}    let _ = client.post(api_base.join(\"//[::1]/x\")?);\n"
-            ),
-        ),
-        (
-            "bare format hole join argument",
-            format!(
-                "{parse}{client_line}    let _ = client.post(api_base.join(&format!(\"{{}}\", path))?);\n"
-            ),
-        ),
-        (
-            "backslash join argument",
-            format!(
-                "{parse}{client_line}    let _ = client.post(api_base.join(\"\\\\example.invalid\")?);\n"
-            ),
-        ),
-    ];
-    for (case, body) in unenforced {
-        assert!(!passes(&body), "{case} must not pass:\n{body}");
-    }
-
-    // Relative joins stay on the validated loopback host, including query,
-    // fragment, dot segments, empty path, and mixed-case path text.
-    let relative_ok = [
-        ("empty join path", "\"\""),
-        ("slash join path", "\"/\""),
-        ("dot join path", "\".\""),
-        ("dot-dot join path", "\"..\""),
-        ("query join path", "\"?x=1\""),
-        ("fragment join path", "\"#frag\""),
-        ("mixed-case relative join path", "\"/Api/Foo\""),
-        (
-            "relative format join",
-            "&format!(\"/api/provider/{}/{}\", scheme, operation)",
-        ),
-    ];
-    for (case, arg) in relative_ok {
-        let body = format!("{parse}{client_line}    let _ = client.post(api_base.join({arg})?);\n");
-        assert!(passes(&body), "{case} must pass:\n{body}");
-    }
 }
 
 /// A `mod name;` line with a trailing comment is still a production child.
@@ -2359,43 +2024,6 @@ fn crate_production_roots_include_lib_without_path() {
     );
 }
 
-fn ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn skip_ws(text: &str, mut at: usize) -> usize {
-    let bytes = text.as_bytes();
-    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-        at += 1;
-    }
-    at
-}
-
-fn parse_ident(text: &str, at: usize) -> Option<(usize, &str)> {
-    let bytes = text.as_bytes();
-    if at >= bytes.len() {
-        return None;
-    }
-    // Same tokens as the module walker: `r#name` is stored without `r#`.
-    let start = if bytes[at] == b'r'
-        && bytes.get(at + 1) == Some(&b'#')
-        && bytes
-            .get(at + 2)
-            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-    {
-        at + 2
-    } else if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
-        at
-    } else {
-        return None;
-    };
-    let mut end = start + 1;
-    while end < bytes.len() && ident_byte(bytes[end]) {
-        end += 1;
-    }
-    Some((end, &text[start..end]))
-}
-
 fn join_use_path(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_string()
@@ -2406,6 +2034,10 @@ fn join_use_path(prefix: &str, name: &str) -> String {
     }
 }
 
+fn tt_punct(trees: &[TT], at: usize, ch: char) -> bool {
+    matches!(trees.get(at), Some(TT::Punct(found, _)) if *found == ch)
+}
+
 /// One name a `use` tree brings in: its full path, and the local name it
 /// binds (`None` for a glob or `as _`).
 struct UseItem {
@@ -2414,32 +2046,32 @@ struct UseItem {
     glob: bool,
 }
 
-fn parse_use_tree(text: &str, at: usize, prefix: &str, out: &mut Vec<UseItem>) -> Option<usize> {
-    let mut cursor = skip_ws(text, at);
-    let bytes = text.as_bytes();
-    if prefix.is_empty() && text[cursor..].starts_with("::") {
-        cursor = skip_ws(text, cursor + 2);
+fn parse_use_tree_tt(
+    trees: &[TT],
+    mut i: usize,
+    prefix: &str,
+    out: &mut Vec<UseItem>,
+) -> Option<usize> {
+    if prefix.is_empty() && tt_punct(trees, i, ':') && tt_punct(trees, i + 1, ':') {
+        i += 2;
     }
-    if bytes.get(cursor) == Some(&b'{') {
-        cursor += 1;
-        loop {
-            cursor = skip_ws(text, cursor);
-            if bytes.get(cursor) == Some(&b'}') {
-                return Some(cursor + 1);
-            }
-            cursor = parse_use_tree(text, cursor, prefix, out)?;
-            cursor = skip_ws(text, cursor);
-            if bytes.get(cursor) == Some(&b',') {
-                cursor += 1;
+    if let Some(TT::Group {
+        delim: Delim::Brace,
+        children,
+        ..
+    }) = trees.get(i)
+    {
+        let mut j = 0;
+        while j < children.len() {
+            if tt_punct(children, j, ',') {
+                j += 1;
                 continue;
             }
-            if bytes.get(cursor) == Some(&b'}') {
-                return Some(cursor + 1);
-            }
-            return None;
+            j = parse_use_tree_tt(children, j, prefix, out)?;
         }
+        return Some(i + 1);
     }
-    if bytes.get(cursor) == Some(&b'*') {
+    if tt_punct(trees, i, '*') {
         if !prefix.is_empty() {
             out.push(UseItem {
                 path: prefix.to_string(),
@@ -2447,119 +2079,139 @@ fn parse_use_tree(text: &str, at: usize, prefix: &str, out: &mut Vec<UseItem>) -
                 glob: true,
             });
         }
-        return Some(cursor + 1);
+        return Some(i + 1);
     }
-    let (mut cursor, first) = parse_ident(text, cursor)?;
+    let first = trees.get(i)?.ident_name()?;
     let mut path = join_use_path(prefix, first);
+    i += 1;
     loop {
-        cursor = skip_ws(text, cursor);
-        if text[cursor..].starts_with("::") {
-            cursor = skip_ws(text, cursor + 2);
-            if bytes.get(cursor) == Some(&b'{') || bytes.get(cursor) == Some(&b'*') {
-                return parse_use_tree(text, cursor, &path, out);
+        if tt_punct(trees, i, ':') && tt_punct(trees, i + 1, ':') {
+            i += 2;
+            if matches!(
+                trees.get(i),
+                Some(TT::Group {
+                    delim: Delim::Brace,
+                    ..
+                })
+            ) || tt_punct(trees, i, '*')
+            {
+                return parse_use_tree_tt(trees, i, &path, out);
             }
-            let (next, name) = parse_ident(text, cursor)?;
+            let name = trees.get(i)?.ident_name()?;
             path = join_use_path(&path, name);
-            cursor = next;
+            i += 1;
             continue;
         }
-        if bytes.get(cursor) == Some(&b'{') {
-            return parse_use_tree(text, cursor, &path, out);
+        if matches!(
+            trees.get(i),
+            Some(TT::Group {
+                delim: Delim::Brace,
+                ..
+            })
+        ) {
+            return parse_use_tree_tt(trees, i, &path, out);
         }
         // The local name: the alias after `as`, else the last segment. An
         // alias must be kept, or `use tokio::net as n; n::TcpSocket` hides.
         let mut binding = path.rsplit("::").next().map(str::to_string);
-        if text[cursor..].starts_with("as") && bytes.get(cursor + 2).is_none_or(|b| !ident_byte(*b))
-        {
-            let (next, alias) = parse_ident(text, skip_ws(text, cursor + 2))?;
+        if trees.get(i).is_some_and(|tree| tree.is_keyword("as")) {
+            let alias = trees.get(i + 1)?.ident_name()?;
             binding = (alias != "_").then(|| alias.to_string());
-            cursor = next;
+            i += 2;
         }
         out.push(UseItem {
             path,
             binding,
             glob: false,
         });
-        return Some(cursor);
+        return Some(i);
     }
 }
 
-fn parse_use_statement(text: &str, use_at: usize) -> Option<(usize, Vec<UseItem>)> {
-    let mut cursor = skip_ws(text, use_at + 3);
-    let mut items = Vec::new();
-    cursor = parse_use_tree(text, cursor, "", &mut items)?;
-    cursor = skip_ws(text, cursor);
-    if text.as_bytes().get(cursor) != Some(&b';') {
-        return None;
-    }
-    Some((cursor + 1, items))
-}
-
-fn keyword_at(text: &str, at: usize, word: &str) -> bool {
-    if !text[at..].starts_with(word) {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let before_ok = at == 0 || (!ident_byte(bytes[at - 1]) && !text[..at].ends_with("r#"));
-    let after = at + word.len();
-    let after_ok = after >= bytes.len() || !ident_byte(bytes[after]);
-    before_ok && after_ok
-}
-
-/// Every name every `use` statement in `code` brings in. A `use` that this
+/// Every name every `use` statement in `trees` brings in. A `use` that this
 /// parser cannot read panics, so no import form can hide a path. Deleting the
 /// expansion fails `census_sees_grouped_tokio_and_libc_imports`; going back
 /// to skipping unread statements fails `census_panics_on_unparsed_use`.
-fn use_items(code: &str) -> Vec<UseItem> {
+fn use_items_from_trees(trees: &[TT]) -> Vec<UseItem> {
     let mut out = Vec::new();
-    let mut at = 0;
-    while let Some(rel) = code[at..].find("use") {
-        let use_at = at + rel;
-        at = use_at + 3;
-        if !keyword_at(code, use_at, "use") {
-            continue;
-        }
-        // `impl Trait + use<'a>` captures lifetimes; it imports nothing.
-        if code.as_bytes().get(skip_ws(code, at)) == Some(&b'<') {
-            continue;
-        }
-        let (end, items) = parse_use_statement(code, use_at)
-            .unwrap_or_else(|| panic!("unparsed use tree at byte {use_at}"));
-        out.extend(items);
-        at = end;
-    }
+    collect_use_items_tt(trees, &mut out);
     out
 }
 
-/// `extern crate name as alias;` bindings in `code`.
-fn extern_crate_bindings(code: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while let Some(rel) = code[at..].find("extern") {
-        let extern_at = at + rel;
-        at = extern_at + "extern".len();
-        let crate_at = skip_ws(code, at);
-        if !keyword_at(code, extern_at, "extern") || !keyword_at(code, crate_at, "crate") {
+fn collect_use_items_tt(trees: &[TT], out: &mut Vec<UseItem>) {
+    let mut i = 0;
+    while i < trees.len() {
+        if trees[i].is_keyword("use") {
+            // `impl Trait + use<'a>` captures lifetimes; it imports nothing.
+            if tt_punct(trees, i + 1, '<') {
+                i += 1;
+                continue;
+            }
+            let mut items = Vec::new();
+            let end = parse_use_tree_tt(trees, i + 1, "", &mut items)
+                .unwrap_or_else(|| panic!("unparsed use tree at token {i}"));
+            if !tt_punct(trees, end, ';') {
+                panic!("unparsed use tree at token {i}");
+            }
+            out.extend(items);
+            i = end + 1;
             continue;
         }
-        let (end, name) = parse_ident(code, skip_ws(code, crate_at + "crate".len()))
-            .unwrap_or_else(|| unparsed_extern_crate(extern_at));
-        let mut cursor = skip_ws(code, end);
-        let mut alias = name;
-        if keyword_at(code, cursor, "as") {
-            let (next, local) = parse_ident(code, skip_ws(code, cursor + 2))
-                .unwrap_or_else(|| unparsed_extern_crate(extern_at));
-            alias = local;
-            cursor = skip_ws(code, next);
+        if let TT::Group { children, .. } = &trees[i] {
+            collect_use_items_tt(children, out);
         }
-        if code.as_bytes().get(cursor) != Some(&b';') {
-            unparsed_extern_crate(extern_at);
-        }
-        let target = if name == "self" { "crate" } else { name };
-        out.push((alias.to_string(), target.to_string()));
-        at = cursor + 1;
+        i += 1;
     }
+}
+
+fn use_items(code: &str) -> Vec<UseItem> {
+    use_items_from_trees(&parse_rust(code))
+}
+
+/// `extern crate name as alias;` bindings in `trees`.
+fn extern_crate_bindings_from_trees(trees: &[TT]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    collect_extern_crate_tt(trees, &mut out);
     out
+}
+
+fn collect_extern_crate_tt(trees: &[TT], out: &mut Vec<(String, String)>) {
+    let mut i = 0;
+    while i < trees.len() {
+        if trees[i].is_keyword("extern") && trees.get(i + 1).is_some_and(|t| t.is_keyword("crate"))
+        {
+            let name = trees
+                .get(i + 2)
+                .and_then(TT::ident_name)
+                .unwrap_or_else(|| unparsed_extern_crate(i));
+            let mut cursor = i + 3;
+            let mut alias = name;
+            if trees.get(cursor).is_some_and(|t| t.is_keyword("as")) {
+                alias = trees
+                    .get(cursor + 1)
+                    .and_then(TT::ident_name)
+                    .unwrap_or_else(|| unparsed_extern_crate(i));
+                cursor += 2;
+            }
+            if !tt_punct(trees, cursor, ';') {
+                unparsed_extern_crate(i);
+            }
+            let target = if name == "self" { "crate" } else { name };
+            if alias != "_" {
+                out.push((alias.to_string(), target.to_string()));
+            }
+            i = cursor + 1;
+            continue;
+        }
+        if let TT::Group { children, .. } = &trees[i] {
+            collect_extern_crate_tt(children, out);
+        }
+        i += 1;
+    }
+}
+
+fn extern_crate_bindings(code: &str) -> Vec<(String, String)> {
+    extern_crate_bindings_from_trees(&parse_rust(code))
 }
 
 fn unparsed_extern_crate(at: usize) -> ! {
@@ -2588,11 +2240,18 @@ fn manifest_rename_bindings(manifest: &str, workspace: Option<&str>, bindings: &
     let workspace: Option<toml::Value> =
         workspace.map(|text| toml::from_str(text).expect("workspace Cargo.toml parses"));
     for dep in production_dependencies(&value, workspace.as_ref()) {
-        if dep.key != dep.package {
+        if dep.rust_ident != dep.package_rust_ident {
             bindings
-                .entry(dep.key.replace('-', "_"))
+                .entry(dep.rust_ident.clone())
                 .or_default()
-                .insert(dep.package.replace('-', "_"));
+                .insert(dep.package_rust_ident.clone());
+        }
+        let canonical_ident = dep.canonical_package.replace('-', "_");
+        if dep.rust_ident != canonical_ident {
+            bindings
+                .entry(dep.rust_ident.clone())
+                .or_default()
+                .insert(canonical_ident);
         }
     }
 }
@@ -2621,10 +2280,11 @@ const ALIAS_TARGETS: usize = 1024;
 /// Stopping early fails `census_follows_long_alias_chains_to_a_fixed_point`
 /// and `census_panics_on_cyclic_aliases`.
 fn networking_bindings(bindings: &Bindings, needles: &[String]) -> Bindings {
-    let path_needles: Vec<&String> = needles.iter().filter(|n| n.contains("::")).collect();
     let names_a_needle = |target: &String| {
-        let module = format!("{target}::");
-        path_needles.iter().any(|n| n.starts_with(&module))
+        needles.iter().any(|needle| {
+            !needle.starts_with("wasi:")
+                && (needle == target || needle.starts_with(&format!("{target}::")))
+        })
     };
     let mut resolved = bindings.clone();
     let mut changing = Vec::new();
@@ -2687,46 +2347,40 @@ fn networking_bindings(bindings: &Bindings, needles: &[String]) -> Bindings {
         .collect()
 }
 
-/// Every `a::b::c` path in `code`, with any space around `::` removed.
-fn code_paths(code: &str) -> Vec<Vec<&str>> {
-    let bytes = code.as_bytes();
-    let mut out = Vec::new();
+fn collect_idents_and_paths(trees: &[TT], idents: &mut Vec<String>, paths: &mut Vec<Vec<String>>) {
     let mut i = 0;
-    while i < bytes.len() {
-        if i > 0 && ident_byte(bytes[i - 1]) {
-            i += 1;
-            continue;
-        }
-        let Some((mut end, first)) = parse_ident(code, i) else {
-            i += 1;
-            continue;
-        };
-        let mut segments = vec![first];
-        loop {
-            let after = skip_ws(code, end);
-            if !code[after..].starts_with("::") {
-                break;
+    while i < trees.len() {
+        if let Some(name) = trees[i].ident_name() {
+            idents.push(name.to_string());
+            let mut segments = vec![name.to_string()];
+            let mut j = i + 1;
+            while tt_punct(trees, j, ':') && tt_punct(trees, j + 1, ':') {
+                let Some(next) = trees.get(j + 2).and_then(TT::ident_name) else {
+                    break;
+                };
+                segments.push(next.to_string());
+                j += 3;
             }
-            let Some((next, name)) = parse_ident(code, skip_ws(code, after + 2)) else {
-                break;
-            };
-            segments.push(name);
-            end = next;
+            if segments.len() > 1 {
+                paths.push(segments);
+            }
+            i = j;
+            continue;
         }
-        if segments.len() > 1 {
-            out.push(segments);
+        if let TT::Group { children, .. } = &trees[i] {
+            collect_idents_and_paths(children, idents, paths);
         }
-        i = end;
+        i += 1;
     }
-    out
 }
 
 /// `segments` joined, plus each rewrite of a networking binding in it.
-fn resolved_paths(segments: &[&str], bindings: &Bindings) -> Vec<String> {
+fn resolved_paths(segments: &[String], bindings: &Bindings) -> Vec<String> {
     let mut out = vec![segments.join("::")];
     for (k, segment) in segments.iter().enumerate() {
-        for head in bindings.get(*segment).into_iter().flatten() {
-            out.push(joined_path(head, &segments[k + 1..]));
+        for head in bindings.get(segment).into_iter().flatten() {
+            let tail: Vec<&str> = segments[k + 1..].iter().map(String::as_str).collect();
+            out.push(joined_path(head, &tail));
         }
     }
     out
@@ -2735,9 +2389,17 @@ fn resolved_paths(segments: &[&str], bindings: &Bindings) -> Vec<String> {
 /// Paths the code names once aliases are followed, one per line. A glob
 /// import of a module that holds a path needle adds that needle.
 fn resolved_use_text(code: &str, bindings: &Bindings, needles: &[String]) -> String {
-    let items = use_items(code);
-    let mut paths: Vec<Vec<&str>> = code_paths(code);
-    paths.extend(items.iter().map(|item| item.path.split("::").collect()));
+    let trees = parse_rust(code);
+    let items = use_items_from_trees(&trees);
+    let mut idents = Vec::new();
+    let mut paths = Vec::new();
+    collect_idents_and_paths(&trees, &mut idents, &mut paths);
+    paths.extend(
+        items
+            .iter()
+            .map(|item| item.path.split("::").map(str::to_string).collect()),
+    );
+    paths.extend(idents.into_iter().map(|name| vec![name]));
     let mut out = String::new();
     for segments in &paths {
         for path in resolved_paths(segments, bindings) {
@@ -2746,7 +2408,7 @@ fn resolved_use_text(code: &str, bindings: &Bindings, needles: &[String]) -> Str
         }
     }
     for item in items.iter().filter(|item| item.glob) {
-        let segments: Vec<&str> = item.path.split("::").collect();
+        let segments: Vec<String> = item.path.split("::").map(str::to_string).collect();
         for path in resolved_paths(&segments, bindings) {
             let module = format!("{path}::");
             for hit in needles.iter().filter(|n| n.starts_with(&module)) {
@@ -2781,7 +2443,7 @@ fn production_source_hits_with(
     let mut rust_haystack = code;
     rust_haystack.push('\n');
     rust_haystack.push_str(&resolved);
-    let literals = comments_keep_strings(production);
+    let literals = decoded_strings(production).join("\n");
     let mut found = Vec::new();
     for needle in needles {
         let haystack = if needle.starts_with("wasi:") {
@@ -3090,40 +2752,42 @@ fn rust_files_on_disk(path: &Path, out: &mut BTreeSet<PathBuf>) {
     }
 }
 
-/// Path of `to_file` relative to the folder that holds `from_file`.
-fn relative_from_file(from_file: &str, to_file: &str) -> String {
-    let from_dir: Vec<&str> = from_file
-        .rsplit_once('/')
-        .map(|(dir, _)| dir.split('/').collect())
-        .unwrap_or_default();
-    let to_parts: Vec<&str> = to_file.split('/').collect();
-    let mut shared = 0;
-    while shared < from_dir.len() && shared < to_parts.len() && from_dir[shared] == to_parts[shared]
-    {
-        shared += 1;
+/// Canonical paths named by decoded string literals in reached production
+/// files. Each candidate is resolved beside the file that quotes it and
+/// against the owning crate root.
+fn production_referenced_paths(
+    base: &Path,
+    reached: &BTreeMap<String, String>,
+) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    for (from, production) in reached {
+        let from_path = base.join(from);
+        let parent = from_path.parent().unwrap_or(base);
+        let crate_root = from
+            .split('/')
+            .next()
+            .map(|name| base.join(name))
+            .unwrap_or_else(|| base.to_path_buf());
+        for value in decoded_strings(production) {
+            let normalized = value.replace('\\', "/");
+            if normalized.is_empty() {
+                continue;
+            }
+            for root in [parent, crate_root.as_path(), base] {
+                let candidate = root.join(&normalized);
+                if candidate.exists() {
+                    if let Ok(canonical) = fs::canonicalize(&candidate) {
+                        found.insert(canonical);
+                    }
+                }
+            }
+        }
     }
-    let mut parts = vec![".."; from_dir.len() - shared];
-    parts.extend_from_slice(&to_parts[shared..]);
-    parts.join("/")
+    found
 }
 
-/// True when `text` holds `path` as a quoted load name.
-fn text_quotes_path(text: &str, path: &str) -> bool {
-    !path.is_empty() && text.contains(&format!("\"{path}\""))
-}
-
-/// True when a production source names `file` as a loadable path. Comments
-/// are ignored; string literals stay, because `include!` and `#[path]`
-/// carry the file name there. The match uses the path relative to each
-/// production file, so `agent_plan.rs` in another folder is a different file.
-fn production_names_file(reached: &BTreeMap<String, String>, file: &str) -> bool {
-    reached.iter().any(|(from, production)| {
-        let text = comments_keep_strings(production);
-        let relative = relative_from_file(from, file);
-        text_quotes_path(&text, file)
-            || text_quotes_path(&text, &relative)
-            || text_quotes_path(&text, &format!("./{relative}"))
-    })
+fn canonical_of(base: &Path, file: &str) -> Option<PathBuf> {
+    fs::canonicalize(base.join(file)).ok()
 }
 
 /// Fail with every path the census cannot account for:
@@ -3160,11 +2824,14 @@ fn assert_census_complete(
         })
         .collect();
     let pins: BTreeSet<&str> = pinned.iter().map(|(file, _)| *file).collect();
+    let referenced = production_referenced_paths(&base, reached);
     let mut gaps = Vec::new();
     for file in &on_disk {
         let in_production = reached.contains_key(file);
-        let test_only =
-            !in_production && declared.contains_key(file) && !production_names_file(reached, file);
+        let named = canonical_of(&base, file)
+            .map(|path| referenced.contains(&path))
+            .unwrap_or(true);
+        let test_only = !in_production && declared.contains_key(file) && !named;
         let seen = in_production || test_only;
         if !seen && !pins.contains(file.as_str()) {
             gaps.push(format!("unreached source file {file}"));
@@ -3176,10 +2843,14 @@ fn assert_census_complete(
         }
     }
     for file in pins {
-        let unreached =
-            on_disk.contains(file) && !reached.contains_key(file) && !declared.contains_key(file);
+        let named = canonical_of(&base, file)
+            .map(|path| referenced.contains(&path))
+            .unwrap_or(false);
+        let needs_pin = on_disk.contains(file)
+            && !reached.contains_key(file)
+            && (!declared.contains_key(file) || named);
         let outside = reached.contains_key(file) && !on_disk.contains(file);
-        if !unreached && !outside {
+        if !needs_pin && !outside {
             gaps.push(format!("stale census pin {file}"));
         }
     }
@@ -3199,10 +2870,10 @@ fn census_sources_cover_every_file_on_disk() {
     let crates = crates_dir();
     let server = crates.join("elastos-server/src");
     let roots = tripwire_production_roots(&crates);
-    let mut trees = vec![
-        crates.join("elastos-compute/src"),
-        crates.join("elastos-component-worker/src"),
-    ];
+    let mut trees = Vec::new();
+    for crate_name in ["elastos-compute", "elastos-component-worker"] {
+        trees.extend(crate_completeness_trees(&crates.join(crate_name)));
+    }
     for module in ["component", "resource_bridge", "provider_resource"] {
         trees.push(server.join(format!("{module}.rs")));
         trees.push(server.join(module));
@@ -3216,15 +2887,15 @@ fn census_sources_cover_every_file_on_disk() {
     );
 
     let roots = start_census_roots(&crates);
-    let trees: Vec<PathBuf> = [
+    let mut trees = Vec::new();
+    for crate_name in [
         "elastos-server",
         "elastos-runtime",
         "elastos-vz",
         "elastos-crosvm",
-    ]
-    .iter()
-    .map(|name| crates.join(name).join("src"))
-    .collect();
+    ] {
+        trees.extend(crate_completeness_trees(&crates.join(crate_name)));
+    }
     assert_census_complete(
         &crates,
         &trees,
@@ -3234,11 +2905,9 @@ fn census_sources_cover_every_file_on_disk() {
     );
 }
 
-/// A module the walk cannot see makes the completeness check fail with that
-/// file's path. Here `include!` is reached through an alias the walk does not
-/// follow, so `src/hidden.rs` is never read.
+/// An aliased `include!` is a production load. The walk follows it, so
+/// completeness sees `src/hidden.rs` as reached.
 #[test]
-#[should_panic(expected = "unreached source file src/hidden.rs")]
 fn census_completeness_names_a_file_the_walk_skips() {
     let dir = tempfile::tempdir().expect("tempdir");
     let src = dir.path().join("src");
@@ -3252,7 +2921,13 @@ fn census_completeness_names_a_file_the_walk_skips() {
     fs::write(src.join("hidden.rs"), planted_tcp_child()).expect("write hidden.rs");
     let roots = vec![src.join("lib.rs")];
     let reached = production_sources_from(dir.path(), roots.clone());
-    assert!(!reached.contains_key("src/hidden.rs"), "{reached:?}");
+    assert!(reached.contains_key("src/hidden.rs"), "{reached:?}");
+    let hits = scan_production_sources(&reached, &forbidden_source_needles());
+    assert!(
+        hits.get("src/hidden.rs")
+            .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+        "{hits:?}"
+    );
     assert_census_complete(
         dir.path(),
         &[src],
@@ -3263,13 +2938,10 @@ fn census_completeness_names_a_file_the_walk_skips() {
 }
 
 /// A file declared only through `#[cfg(test)]` is not independent evidence
-/// that production cannot include it. The aliased `include!` here is the
-/// same walker gap as `census_completeness_names_a_file_the_walk_skips`;
-/// the test module would otherwise make completeness accept the file
-/// without scanning its production contents.
+/// that production cannot include it. The aliased `include!` is followed, so
+/// the file is production-reached and scanned.
 /// Failing-first: `census_completeness_rejects_test_module_covering_a_missed_include`.
 #[test]
-#[should_panic(expected = "unreached source file src/hidden.rs")]
 fn census_completeness_rejects_test_module_covering_a_missed_include() {
     let dir = tempfile::tempdir().expect("tempdir");
     let src = dir.path().join("src");
@@ -3283,9 +2955,15 @@ fn census_completeness_rejects_test_module_covering_a_missed_include() {
     fs::write(src.join("hidden.rs"), planted_tcp_child()).expect("write hidden.rs");
     let roots = vec![src.join("lib.rs")];
     let reached = production_sources_from(dir.path(), roots.clone());
-    assert!(!reached.contains_key("src/hidden.rs"), "{reached:?}");
+    assert!(reached.contains_key("src/hidden.rs"), "{reached:?}");
     let declared = declared_sources_from(dir.path(), roots);
     assert!(declared.contains_key("src/hidden.rs"), "{declared:?}");
+    let hits = scan_production_sources(&reached, &forbidden_source_needles());
+    assert!(
+        hits.get("src/hidden.rs")
+            .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+        "{hits:?}"
+    );
     assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
 }
 
@@ -3293,7 +2971,6 @@ fn census_completeness_rejects_test_module_covering_a_missed_include() {
 /// load of that file. Completeness must refuse it even when a test module
 /// also declares `hidden`.
 #[test]
-#[should_panic(expected = "unreached source file src/hidden.rs")]
 fn census_completeness_rejects_dot_slash_include_covered_by_a_test_module() {
     let dir = tempfile::tempdir().expect("tempdir");
     let src = dir.path().join("src");
@@ -3307,7 +2984,7 @@ fn census_completeness_rejects_dot_slash_include_covered_by_a_test_module() {
     fs::write(src.join("hidden.rs"), planted_tcp_child()).expect("write hidden.rs");
     let roots = vec![src.join("lib.rs")];
     let reached = production_sources_from(dir.path(), roots.clone());
-    assert!(!reached.contains_key("src/hidden.rs"), "{reached:?}");
+    assert!(reached.contains_key("src/hidden.rs"), "{reached:?}");
     let declared = declared_sources_from(dir.path(), roots);
     assert!(declared.contains_key("src/hidden.rs"), "{declared:?}");
     assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
@@ -3460,4 +3137,457 @@ fn census_follows_long_alias_chains_to_a_fixed_point() {
 fn census_panics_on_cyclic_aliases() {
     let snippet = "use second::x as first;\nuse first::y as second;\n";
     let _ = source_hits(snippet, &forbidden_source_needles());
+}
+
+fn plant_and_scan(lib: &str, files: &[(&str, &str)]) -> BTreeMap<String, Vec<String>> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(&root, lib).expect("write lib.rs");
+    fs::create_dir_all(dir.path().join("sub")).expect("mkdir sub");
+    for (name, body) in files {
+        let path = dir.path().join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, body).expect("write child");
+    }
+    let sources = production_sources_from(dir.path(), vec![root]);
+    scan_production_sources(&sources, &forbidden_source_needles())
+}
+
+/// Failing-first: `production_sources_from_follows_raw_include_and_path`.
+#[test]
+fn production_sources_from_follows_raw_include_and_path() {
+    let tcp = planted_tcp_child();
+    for (lib, file) in [
+        ("r#include!(\"hidden.rs\");\n", "hidden.rs"),
+        ("std::r#include!(\"hidden.rs\");\n", "hidden.rs"),
+        ("#[r#path = \"hidden.rs\"] mod m;\n", "hidden.rs"),
+        (
+            "#[r#cfg_attr(unix, r#path = \"hidden.rs\")] mod m;\n",
+            "hidden.rs",
+        ),
+        ("include!(\"\\x68idden.rs\");\n", "hidden.rs"),
+        ("#[path = \"\\u{68}idden.rs\"] mod m;\n", "hidden.rs"),
+    ] {
+        let hits = plant_and_scan(lib, &[(file, tcp)]);
+        assert!(
+            hits.get(file)
+                .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+            "{lib} must reach {file}, got {hits:?}"
+        );
+    }
+}
+
+/// Failing-first: `production_sources_from_follows_include_aliases`.
+#[test]
+fn production_sources_from_follows_include_aliases() {
+    let tcp = planted_tcp_child();
+    for lib in [
+        "use std::include as pull;\npull!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+        "use core::include as pull;\npull!(\"sub/../hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+        "use std::{include as pull};\npull!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+    ] {
+        let hits = plant_and_scan(lib, &[("hidden.rs", tcp)]);
+        assert!(
+            hits.get("hidden.rs")
+                .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+            "{lib} must follow the include alias, got {hits:?}"
+        );
+    }
+}
+
+/// Failing-first: `production_sources_from_panics_on_aliased_concat_include`.
+#[test]
+#[should_panic(expected = "unresolved include")]
+fn production_sources_from_panics_on_aliased_concat_include() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        "use std::include as pull;\npull!(concat!(\"hid\", \"den.rs\"));\n#[cfg(test)]\nmod hidden;\n",
+    )
+    .expect("write lib.rs");
+    fs::write(dir.path().join("hidden.rs"), planted_tcp_child()).expect("write hidden.rs");
+    let _ = production_sources_from(dir.path(), vec![root]);
+}
+
+/// Failing-first: `census_completeness_rejects_equivalent_production_path_spellings`.
+#[test]
+fn census_completeness_rejects_equivalent_production_path_spellings() {
+    for spelling in [
+        "././hidden.rs",
+        "sub/../hidden.rs",
+        "../src/hidden.rs",
+        "sub//hidden.rs",
+        "sub\\\\hidden.rs",
+        "\\x68idden.rs",
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("sub")).expect("mkdir");
+        let named = if spelling.contains("\\x68") {
+            "hidden.rs".to_string()
+        } else {
+            spelling.replace("\\\\", "/").replace('\\', "/")
+        };
+        let mut resolved = PathBuf::from("src");
+        for segment in named.split('/') {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            if segment == ".." {
+                resolved.pop();
+                continue;
+            }
+            resolved.push(segment);
+        }
+        let hidden = dir.path().join(&resolved);
+        if let Some(parent) = hidden.parent() {
+            fs::create_dir_all(parent).expect("mkdir hidden parent");
+        }
+        let declared_mod = if resolved == Path::new("src/hidden.rs") {
+            "#[cfg(test)]\nmod hidden;\n".to_string()
+        } else {
+            format!(
+                "#[cfg(test)]\n#[path = \"{}\"]\nmod hidden;\n",
+                resolved
+                    .strip_prefix("src")
+                    .expect("under src")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            )
+        };
+        fs::write(
+            src.join("lib.rs"),
+            format!("mod seen;\nconst LOAD: &str = \"{spelling}\";\n{declared_mod}"),
+        )
+        .expect("write lib.rs");
+        fs::write(src.join("seen.rs"), "pub fn quiet() {}\n").expect("write seen.rs");
+        fs::write(&hidden, planted_tcp_child()).expect("write hidden.rs");
+        let roots = vec![src.join("lib.rs")];
+        let reached = production_sources_from(dir.path(), roots.clone());
+        let declared = declared_sources_from(dir.path(), roots);
+        let failed = std::panic::catch_unwind(|| {
+            assert_census_complete(
+                dir.path(),
+                std::slice::from_ref(&src),
+                &reached,
+                &declared,
+                &[],
+            );
+        });
+        assert!(
+            failed.is_err(),
+            "spelling {spelling} must keep {} unreached",
+            resolved.display()
+        );
+    }
+}
+
+/// Failing-first: `census_scan_sees_escaped_wasi_strings`.
+#[test]
+fn census_scan_sees_escaped_wasi_strings() {
+    for planted in [
+        "fn link() { let _ = \"wasi\\x3asockets/tcp@0.2.0\"; }\n",
+        "fn link() { let _ = \"wasi:\\u{73}ockets/tcp@0.2.0\"; }\n",
+        "fn link() { let _ = \"wasi:\\\nsockets/tcp@0.2.0\"; }\n",
+    ] {
+        let hits = source_hits(planted, &forbidden_source_needles());
+        assert!(
+            hits.iter().any(|hit| hit.contains("wasi:sockets")),
+            "{planted:?} must report wasi:sockets, got {hits:?}"
+        );
+    }
+}
+
+/// Failing-first: `census_sees_unicode_network_alias`.
+#[test]
+fn census_sees_unicode_network_alias() {
+    let snippet = "use tokio::net as α;\nfn f() { let _ = α::TcpSocket::new_v4(); }\n";
+    let hits = source_hits(snippet, &forbidden_source_needles());
+    assert!(
+        hits.contains(&needle(&["tokio", "::", "net", "::", "Tcp"])),
+        "unicode alias must resolve, got {hits:?}"
+    );
+}
+
+/// Failing-first: `census_resolves_case_preserving_cargo_renames`.
+#[test]
+fn census_resolves_case_preserving_cargo_renames() {
+    let tcp = needle(&["tokio", "::", "net", "::", "Tcp"]);
+    for (manifest, snippet) in [
+        (
+            "[dependencies]\nNetIo = { package = \"tokio\", version = \"1\" }\n",
+            "fn f() { let _ = NetIo::net::TcpSocket::new_v4(); }\n",
+        ),
+        (
+            "[dependencies]\nTokio = { package = \"tokio\", version = \"1\" }\n",
+            "fn f() { let _ = Tokio::net::TcpSocket::new_v4(); }\n",
+        ),
+    ] {
+        let mut renames = Bindings::new();
+        manifest_rename_bindings(manifest, None, &mut renames);
+        let mut sources = BTreeMap::new();
+        sources.insert("lib.rs".to_string(), snippet.to_string());
+        let hits = scan_production_sources_with(&sources, &forbidden_source_needles(), &renames);
+        assert!(
+            hits.get("lib.rs").is_some_and(|found| found.contains(&tcp)),
+            "{manifest} must resolve, got {hits:?}"
+        );
+    }
+}
+
+/// Failing-first: `census_resolves_reqwest_rename_and_alias`.
+#[test]
+fn census_resolves_reqwest_rename_and_alias() {
+    let reqwest = needle(&["req", "west"]);
+    let manifest = "[dependencies]\nhttp = { package = \"reqwest\", version = \"0.12\" }\n";
+    let mut renames = Bindings::new();
+    manifest_rename_bindings(manifest, None, &mut renames);
+    for snippet in [
+        "fn f() { let _ = http::Client::new(); }\n",
+        "use http as hc;\nfn f() { let _ = hc::get(\"x\"); }\n",
+    ] {
+        let mut sources = BTreeMap::new();
+        sources.insert("lib.rs".to_string(), snippet.to_string());
+        let hits = scan_production_sources_with(&sources, &forbidden_source_needles(), &renames);
+        assert!(
+            hits.get("lib.rs")
+                .is_some_and(|found| found.contains(&reqwest)),
+            "{snippet} must report reqwest, got {hits:?}"
+        );
+    }
+}
+
+/// Failing-first: `census_manifest_sees_case_preserving_feature_forward`.
+#[test]
+fn census_manifest_sees_case_preserving_feature_forward() {
+    // `MYTOKIO` sorts before `MyTokio`. Case-folding both keys to `mytokio`
+    // makes a first-match lookup bind the serde decoy and miss `tokio:net`.
+    let planted = "[dependencies]\nMYTOKIO = { package = \"serde\", version = \"1\" }\nMyTokio = { package = \"tokio\", version = \"1\" }\n[features]\ndefault = [\"MyTokio/net\"]\n";
+    let hits = manifest_hits(planted);
+    assert!(
+        hits.iter().any(|hit| hit == "tokio:net"),
+        "MyTokio/net must report tokio:net, got {hits:?}"
+    );
+    assert!(
+        !hits.iter().any(|hit| hit == "serde:net" || hit == "serde"),
+        "MyTokio/net must not resolve through the case-folded MYTOKIO key, got {hits:?}"
+    );
+}
+
+/// Failing-first: `census_does_not_apply_foreign_crate_renames`.
+#[test]
+fn census_does_not_apply_foreign_crate_renames() {
+    let manifest_a = "[dependencies]\nhttp = { package = \"reqwest\", version = \"0.12\" }\n";
+    let manifest_b = "[dependencies]\n";
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "crate-a/src/lib.rs".to_string(),
+        "fn f() { let _ = http::Client::new(); }\n".to_string(),
+    );
+    sources.insert(
+        "crate-b/src/lib.rs".to_string(),
+        "fn f() { http::ok(); }\n".to_string(),
+    );
+    let hits = scan_tripwire_prefixed_sources(
+        &sources,
+        &[("crate-a/", manifest_a), ("crate-b/", manifest_b)],
+        None,
+    );
+    assert!(
+        hits.get("crate-a/src/lib.rs")
+            .is_some_and(|found| found.contains(&needle(&["req", "west"]))),
+        "crate A must resolve its own reqwest rename, got {hits:?}"
+    );
+    assert!(
+        !hits.contains_key("crate-b/src/lib.rs"),
+        "crate B must not inherit crate A's manifest rename, got {hits:?}"
+    );
+}
+
+/// Failing-first: `census_needles_include_server_network_crates`.
+#[test]
+fn census_needles_include_server_network_crates() {
+    for name in [
+        needle(&["tokio", "_", "tungstenite"]),
+        needle(&["ir", "oh"]),
+        needle(&["ir", "oh", "_", "relay"]),
+        needle(&["ir", "oh", "_", "gossip"]),
+        needle(&["ax", "um", "_", "server"]),
+        needle(&["no", "q"]),
+    ] {
+        let planted = format!("fn f() {{ let _ = {name}::connect(); }}\n");
+        let hits = source_hits(&planted, &forbidden_source_needles());
+        assert!(
+            hits.iter().any(|hit| hit == &name),
+            "{name} must trip the census, got {hits:?}"
+        );
+    }
+}
+
+/// Failing-first: `census_extern_crate_underscore_is_not_a_binding`.
+#[test]
+fn census_extern_crate_underscore_is_not_a_binding() {
+    let snippet = "extern crate tokio as _;\nfn f() { let _ = _::net::TcpSocket::new_v4(); }\n";
+    let hits = source_hits(snippet, &forbidden_source_needles());
+    assert!(
+        !hits
+            .iter()
+            .any(|hit| hit.contains("tokio") || hit.contains("Tcp")),
+        "extern crate tokio as _ must not bind `_`, got {hits:?}"
+    );
+}
+
+/// Failing-first: `census_completeness_accepts_explicit_bin_outside_src`.
+#[test]
+fn census_completeness_accepts_explicit_bin_outside_src() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("src")).expect("src");
+    fs::create_dir_all(dir.path().join("tools")).expect("tools");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"x\"\n[[bin]]\nname = \"tool\"\npath = \"tools/tool.rs\"\n",
+    )
+    .expect("manifest");
+    fs::write(dir.path().join("src/lib.rs"), "pub fn quiet() {}\n").expect("lib");
+    fs::write(dir.path().join("tools/tool.rs"), "fn main() {}\n").expect("tool");
+    fs::write(dir.path().join("tools/orphan.rs"), "pub fn quiet() {}\n").expect("orphan");
+    let roots = crate_production_roots(dir.path());
+    let reached = production_sources_from(dir.path(), roots.clone());
+    let declared = declared_sources_from(dir.path(), roots);
+    assert!(
+        reached.keys().any(|file| file.ends_with("tools/tool.rs")),
+        "explicit bin tools/tool.rs must be a production root, got {reached:?}"
+    );
+    let trees = crate_completeness_trees(dir.path());
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_census_complete(dir.path(), &trees, &reached, &declared, &[]);
+    }));
+    let message = panic_message(failed.expect_err("tools/orphan.rs must be reported unreached"));
+    assert!(
+        message.contains("tools/orphan.rs"),
+        "completeness must name tools/orphan.rs, got {message}"
+    );
+    assert!(
+        !message.contains("tools/tool.rs"),
+        "explicit bin tools/tool.rs must be accepted without a pin, got {message}"
+    );
+    fs::remove_file(dir.path().join("tools/orphan.rs")).expect("remove orphan");
+    assert_census_complete(dir.path(), &trees, &reached, &declared, &[]);
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    "non-string panic".to_string()
+}
+
+/// Failing-first: `census_completeness_keeps_live_pin_for_dual_referenced_file`.
+#[test]
+fn census_completeness_keeps_live_pin_for_dual_referenced_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("src");
+    fs::write(
+        src.join("lib.rs"),
+        "mod seen;\nconst LOAD: &str = \"hidden.rs\";\n#[cfg(test)]\nmod hidden;\n",
+    )
+    .expect("lib");
+    fs::write(src.join("seen.rs"), "pub fn quiet() {}\n").expect("seen");
+    fs::write(src.join("hidden.rs"), "pub fn quiet() {}\n").expect("hidden");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    let declared = declared_sources_from(dir.path(), roots);
+    assert_census_complete(
+        dir.path(),
+        std::slice::from_ref(&src),
+        &reached,
+        &declared,
+        &[("src/hidden.rs", "named by production and declared for test")],
+    );
+    fs::write(src.join("lib.rs"), "mod seen;\n#[cfg(test)]\nmod hidden;\n").expect("rewrite");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    let declared = declared_sources_from(dir.path(), roots);
+    let stale = std::panic::catch_unwind(|| {
+        assert_census_complete(
+            dir.path(),
+            &[src],
+            &reached,
+            &declared,
+            &[("src/hidden.rs", "named by production and declared for test")],
+        );
+    });
+    assert!(
+        stale.is_err(),
+        "pin must go stale after the production name is removed"
+    );
+}
+
+/// Failing-first: `census_filter_keeps_tcp_after_comma_less_cfg_test_constructs`.
+#[test]
+fn census_filter_keeps_tcp_after_comma_less_cfg_test_constructs() {
+    let tcp = needle(&["Tcp", "Stream"]);
+    for source in [
+        "fn prod(a: u8, #[cfg(test)] b: u8) { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+        "fn prod() { if check(1, #[cfg(test)] 2) { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); } }\n",
+        "fn prod() { match (1, #[cfg(test)] 2) { _ => { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); } } }\n",
+        "fn prod(x: [u8; 2]) { if x == [1, #[cfg(test)] 2] { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); } }\n",
+        "fn prod() { let _ = |a: i32, #[cfg(test)] b: i32| { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }; }\n",
+        "fn prod() { let _ = ('r#async, '\\x22', '\\u{7b}', 'é', b'\\''); let _ = c\"{\"; let _ = cr#\"{\"#; let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+    ] {
+        let hits = source_hits(source, &forbidden_source_needles());
+        assert!(
+            hits.iter().any(|hit| hit == &tcp),
+            "production TcpStream must survive the test filter:\n{source}\n{hits:?}"
+        );
+    }
+}
+
+/// Failing-first: `census_filter_strips_cfg_test_if_else_and_inner_cfg`.
+#[test]
+fn census_filter_strips_cfg_test_if_else_and_inner_cfg() {
+    for source in [
+        "fn prod(c: bool) { #[cfg(test)] if c { hidden(); } else { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); } }\n",
+        "#![cfg(test)]\nfn t() { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+    ] {
+        let hits = source_hits(source, &forbidden_source_needles());
+        assert!(
+            hits.is_empty(),
+            "test-only TcpStream must be stripped, got {hits:?} from {source}"
+        );
+    }
+}
+
+/// Failing-first: `census_completeness_rejects_symlink_to_production_named_file`.
+#[cfg(unix)]
+#[test]
+fn census_completeness_rejects_symlink_to_production_named_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(
+        src.join("lib.rs"),
+        "mod seen;\nconst LOAD: &str = \"alias.rs\";\n#[cfg(test)]\nmod hidden;\n",
+    )
+    .expect("write lib.rs");
+    fs::write(src.join("seen.rs"), "pub fn quiet() {}\n").expect("write seen.rs");
+    fs::write(src.join("hidden.rs"), planted_tcp_child()).expect("write hidden.rs");
+    std::os::unix::fs::symlink("hidden.rs", src.join("alias.rs")).expect("symlink");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    let declared = declared_sources_from(dir.path(), roots);
+    let failed = std::panic::catch_unwind(|| {
+        assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
+    });
+    assert!(
+        failed.is_err(),
+        "a production symlink to hidden.rs must keep that file unreached"
+    );
 }

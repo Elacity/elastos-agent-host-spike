@@ -56,9 +56,43 @@ impl LoopbackHttpBaseUrl {
     }
 
     pub fn join(&self, relative: &str) -> Result<Url> {
-        self.0
+        // A join argument is a path on this origin. `Url::join` treats a
+        // scheme, a `//` prefix, or a host override as a new destination, so
+        // those forms never reach the parser. Deleting this check fails
+        // `loopback_join_refuses_off_origin_arguments`.
+        if relative.bytes().any(|byte| byte.is_ascii_control()) {
+            anyhow::bail!("loopback HTTP relative path contains a control character");
+        }
+        if relative.starts_with(|ch: char| ch.is_whitespace())
+            || relative.ends_with(|ch: char| ch.is_whitespace())
+        {
+            anyhow::bail!("loopback HTTP relative path has leading or trailing whitespace");
+        }
+        if relative.contains('\\') {
+            anyhow::bail!("loopback HTTP relative path contains a backslash");
+        }
+        if relative.starts_with("//") {
+            anyhow::bail!("loopback HTTP relative path must not start with //");
+        }
+        let before_query = relative.split(['?', '#']).next().unwrap_or(relative);
+        if before_query.contains(':') {
+            anyhow::bail!("loopback HTTP relative path must not contain a scheme or host");
+        }
+        let joined = self
+            .0
             .join(relative.trim_start_matches('/'))
-            .map_err(|e| anyhow!("invalid loopback HTTP relative path '{}': {}", relative, e))
+            .map_err(|e| anyhow!("invalid loopback HTTP relative path '{}': {}", relative, e))?;
+        if joined.scheme() != self.0.scheme()
+            || joined.host() != self.0.host()
+            || joined.port_or_known_default() != self.0.port_or_known_default()
+        {
+            anyhow::bail!(
+                "loopback HTTP join left the validated origin: {}",
+                joined.as_str()
+            );
+        }
+        validate_loopback_http_url(joined.as_str())?;
+        Ok(joined)
     }
 
     pub fn as_str(&self) -> &str {
@@ -66,9 +100,40 @@ impl LoopbackHttpBaseUrl {
     }
 }
 
+/// Loopback HTTP client whose origin is fixed at construction.
+///
+/// Callers name a relative path. The inner `reqwest::Client` never leaves
+/// this type, redirects are refused, and every request URL is produced by
+/// `LoopbackHttpBaseUrl::join`.
+pub struct LoopbackHttpClient {
+    base: LoopbackHttpBaseUrl,
+    client: reqwest::Client,
+}
+
+impl LoopbackHttpClient {
+    pub fn new(api_url: &str) -> Result<Self> {
+        let base = LoopbackHttpBaseUrl::parse(api_url)?;
+        // Redirects stay off so a 3xx from the loopback origin cannot send
+        // the next hop to another host. Deleting `Policy::none` fails
+        // `loopback_http_client_does_not_follow_redirects`.
+        let client = crate::tls_provider::reqwest_client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self { base, client })
+    }
+
+    pub fn get(&self, relative: &str) -> Result<reqwest::RequestBuilder> {
+        Ok(self.client.get(self.base.join(relative)?))
+    }
+
+    pub fn post(&self, relative: &str) -> Result<reqwest::RequestBuilder> {
+        Ok(self.client.post(self.base.join(relative)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{validate_loopback_http_url, LoopbackHttpBaseUrl};
+    use super::{validate_loopback_http_url, LoopbackHttpBaseUrl, LoopbackHttpClient};
 
     #[test]
     fn accepts_localhost() {
@@ -116,5 +181,89 @@ mod tests {
         assert!(LoopbackHttpBaseUrl::parse("http://127.0.0.1:3000/api").is_err());
         assert!(LoopbackHttpBaseUrl::parse("http://127.0.0.1:3000/?q=1").is_err());
         assert!(LoopbackHttpBaseUrl::parse("http://127.0.0.1:3000/#frag").is_err());
+    }
+
+    /// Failing-first: `loopback_join_refuses_off_origin_arguments`.
+    #[test]
+    fn loopback_join_refuses_off_origin_arguments() {
+        let base = LoopbackHttpBaseUrl::parse("http://127.0.0.1:3000").unwrap();
+        for arg in [
+            "http://evil.invalid/x",
+            "/http://evil.invalid/x",
+            "HTTP://evil.invalid/x",
+            "//evil.invalid/x",
+            "/\t//evil.invalid/x",
+            " http://evil.invalid/x",
+            "\\\\evil.invalid/x",
+            "/\\evil.invalid/x",
+            "http://127.0.0.1:4000/x",
+            "https://127.0.0.1:3000/x",
+        ] {
+            assert!(
+                base.join(arg).is_err(),
+                "join({arg:?}) must refuse an off-origin destination"
+            );
+        }
+    }
+
+    /// Failing-first: `loopback_join_keeps_relative_paths_on_the_origin`.
+    #[test]
+    fn loopback_join_keeps_relative_paths_on_the_origin() {
+        let base = LoopbackHttpBaseUrl::parse("http://127.0.0.1:3000").unwrap();
+        for arg in [
+            "/api/provider/peer/list_peers",
+            "/api/capability/request",
+            "",
+            "/",
+            "/api/capability/request/abc?x=1",
+        ] {
+            let joined = base
+                .join(arg)
+                .unwrap_or_else(|err| panic!("join({arg:?}) must stay on loopback: {err}"));
+            assert_eq!(joined.scheme(), "http", "{arg:?}");
+            assert_eq!(joined.host_str(), Some("127.0.0.1"), "{arg:?}");
+            assert_eq!(joined.port_or_known_default(), Some(3000), "{arg:?}");
+        }
+    }
+
+    /// Failing-first: `loopback_http_client_does_not_follow_redirects`.
+    #[tokio::test]
+    async fn loopback_http_client_does_not_follow_redirects() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect target");
+        let target_addr = target.local_addr().expect("target addr");
+
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind origin");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let location = format!("http://{target_addr}/hit");
+        let origin_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = origin.accept().await {
+                let mut buf = vec![0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+            }
+        });
+
+        let client = LoopbackHttpClient::new(&format!("http://{origin_addr}")).expect("client");
+        let response = client
+            .get("/redirect")
+            .expect("relative get")
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(response.status().as_u16(), 302);
+        let followed =
+            tokio::time::timeout(std::time::Duration::from_millis(200), target.accept()).await;
+        assert!(
+            followed.is_err(),
+            "redirect target must receive zero hits within the wait"
+        );
+        origin_task.abort();
     }
 }

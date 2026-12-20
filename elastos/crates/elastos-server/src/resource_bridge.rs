@@ -15,7 +15,7 @@ use std::sync::RwLock as StdRwLock;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::local_http::LoopbackHttpBaseUrl;
+use crate::local_http::LoopbackHttpClient;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
     build_capability_resource, ensure_generic_wallet_capability, is_wallet_resource,
@@ -4830,7 +4830,7 @@ pub async fn handle_remote_request_with_audit_dir(
         return Ok(request_too_large_envelope());
     }
 
-    let api_base = LoopbackHttpBaseUrl::parse(api_url).map_err(|e| {
+    let client = LoopbackHttpClient::new(api_url).map_err(|e| {
         anyhow::anyhow!(
             "attached component bridge requires a local runtime API URL; rejecting remote transport: {}",
             e
@@ -4846,12 +4846,11 @@ pub async fn handle_remote_request_with_audit_dir(
     // A resource_invoke checks the URL after its "requested" record, so a bad
     // URL still leaves a "completed / error" record. Every other request is
     // refused here, as before.
-    let api_base = if request_type == "resource_invoke" {
-        api_base
+    let client = if request_type == "resource_invoke" {
+        client
     } else {
-        Ok(api_base?)
+        Ok(client?)
     };
-    let client = crate::tls_provider::reqwest_client();
 
     let response = match request_type {
         "resource_invoke" => {
@@ -4918,8 +4917,8 @@ pub async fn handle_remote_request_with_audit_dir(
                 refusal["audit"] = serde_json::Value::String(audit_id.clone());
                 return Ok(serde_json::json!({"id": id, "response": refusal}));
             }
-            let api_base = match api_base {
-                Ok(api_base) => api_base,
+            let client = match client {
+                Ok(client) => client,
                 Err(err) => {
                     audit("completed", "error")?;
                     return Err(err);
@@ -4981,22 +4980,20 @@ pub async fn handle_remote_request_with_audit_dir(
                 !cap_token.is_empty()
             );
 
-            let url = match api_base.join(&format!(
+            let req = match client.post(&format!(
                 "/api/provider/{}/{}",
                 dispatch.scheme, dispatch.operation
             )) {
-                Ok(url) => url,
+                Ok(req) => req
+                    .header("Authorization", format!("Bearer {}", client_token))
+                    .header("X-Elastos-Capsule-Id", capsule_id)
+                    .header("X-Capability-Token", cap_token)
+                    .json(&dispatch.request),
                 Err(err) => {
                     audit("completed", "error")?;
                     return Err(err);
                 }
             };
-            let req = client
-                .post(url)
-                .header("Authorization", format!("Bearer {}", client_token))
-                .header("X-Elastos-Capsule-Id", capsule_id)
-                .header("X-Capability-Token", cap_token)
-                .json(&dispatch.request);
 
             let resp = match req.send().await {
                 Ok(resp) => resp,
@@ -5044,7 +5041,7 @@ pub async fn handle_remote_request_with_audit_dir(
             })
         }
         "request_capability" => {
-            let api_base = api_base?;
+            let client = client?;
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
@@ -5138,7 +5135,7 @@ pub async fn handle_remote_request_with_audit_dir(
             }
 
             let resp = client
-                .post(api_base.join("/api/capability/request")?)
+                .post("/api/capability/request")?
                 .header("Authorization", format!("Bearer {}", client_token))
                 .json(&serde_json::json!({
                     "resource": resource,
@@ -5177,7 +5174,7 @@ pub async fn handle_remote_request_with_audit_dir(
                     ))
                     .await;
                     let resp = client
-                        .get(api_base.join(&format!("/api/capability/request/{}", request_id))?)
+                        .get(&format!("/api/capability/request/{}", request_id))?
                         .header("Authorization", format!("Bearer {}", client_token))
                         .send()
                         .await?;

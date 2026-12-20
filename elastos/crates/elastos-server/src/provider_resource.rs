@@ -22,30 +22,73 @@ pub const DIRECT_ADDRESSING_REFUSAL: &str =
 /// Refuse `elastos://peer/...` and `elastos://carrier/...` URIs that name an
 /// IP literal, `host:port`, or a URL scheme before any provider lookup.
 ///
-/// Leading empty and `.` path segments are skipped before reading the provider
-/// name, matching `ResourceId::normalize` so equivalent resources receive the
-/// same refusal.
+/// The `elastos://` prefix is matched without regard to ASCII case. `.` and
+/// `..` path segments are resolved before the provider name is read, and the
+/// raw remainder is checked as well, so equivalent resources receive the same
+/// refusal. Percent-encoded forms are decoded until stable, up to eight
+/// rounds. Deleting this guard fails
+/// `refuse_direct_tcp_addressing_unit_cases`.
 pub fn refuse_direct_tcp_addressing(uri: &str) -> Result<(), String> {
-    let Some(rest) = uri.strip_prefix("elastos://") else {
+    let Some(rest) = strip_elastos_scheme(uri) else {
         return Ok(());
     };
-    let Some(first_segment) = rest
-        .split('/')
-        .find(|segment| !segment.is_empty() && *segment != ".")
-    else {
-        return Ok(());
+    if remainder_names_peer_or_carrier(rest) && remainder_has_direct_addressing(rest) {
+        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
+    }
+    let decoded = match percent_decode_until_stable(rest) {
+        Ok(decoded) => decoded,
+        Err(()) => {
+            // A peer or carrier remainder that does not decode is refused
+            // rather than inspected in its raw form only. Deleting this
+            // branch fails `refuse_direct_tcp_addressing_refuses_encoded_and_unusual_schemes`.
+            if remainder_names_peer_or_carrier(rest) {
+                return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
+            }
+            rest.to_string()
+        }
+    };
+    if decoded != rest
+        && remainder_names_peer_or_carrier(&decoded)
+        && remainder_has_direct_addressing(&decoded)
+    {
+        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
+    }
+    let resolved = resolve_dot_segments(rest);
+    if resolved != rest
+        && remainder_names_peer_or_carrier(&resolved)
+        && remainder_has_direct_addressing(&resolved)
+    {
+        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
+    }
+    let resolved_decoded = resolve_dot_segments(&decoded);
+    if remainder_names_peer_or_carrier(&resolved_decoded)
+        && remainder_has_direct_addressing(&resolved_decoded)
+    {
+        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
+    }
+    Ok(())
+}
+
+fn strip_elastos_scheme(uri: &str) -> Option<&str> {
+    uri.get(.."elastos://".len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case("elastos://"))
+        .map(|_| &uri["elastos://".len()..])
+}
+
+fn remainder_names_peer_or_carrier(rest: &str) -> bool {
+    let Some(first_segment) = first_provider_segment(rest) else {
+        return false;
     };
     let scheme_end = first_segment
         .find(is_scheme_delimiter)
         .unwrap_or(first_segment.len());
     let scheme = &first_segment[..scheme_end];
-    if !scheme.eq_ignore_ascii_case("peer") && !scheme.eq_ignore_ascii_case("carrier") {
-        return Ok(());
-    }
-    if remainder_has_direct_addressing(rest) {
-        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
-    }
-    Ok(())
+    scheme.eq_ignore_ascii_case("peer") || scheme.eq_ignore_ascii_case("carrier")
+}
+
+fn first_provider_segment(rest: &str) -> Option<&str> {
+    rest.split('/')
+        .find(|segment| !segment.is_empty() && *segment != ".")
 }
 
 fn is_scheme_delimiter(ch: char) -> bool {
@@ -53,79 +96,175 @@ fn is_scheme_delimiter(ch: char) -> bool {
 }
 
 fn is_address_delimiter(ch: char) -> bool {
-    matches!(ch, '/' | '?' | '#' | '&' | '=' | '@' | ',' | ';') || ch.is_whitespace()
+    matches!(
+        ch,
+        '/' | '?' | '#' | '&' | '=' | '@' | ',' | ';' | '\\' | '(' | ')' | '<' | '>' | '"' | '\''
+    ) || ch.is_whitespace()
+}
+
+/// Decode `%XX` until the text stops changing. Eight rounds is enough for
+/// nested encodings the guard must see. Invalid UTF-8 or a nest that is
+/// still changing after eight rounds fails closed.
+fn percent_decode_until_stable(text: &str) -> Result<String, ()> {
+    let mut current = text.to_string();
+    for _ in 0..8 {
+        let next = percent_decode_once(&current)?;
+        if next == current {
+            return Ok(current);
+        }
+        current = next;
+    }
+    if percent_decode_once(&current)? == current {
+        Ok(current)
+    } else {
+        Err(())
+    }
+}
+
+fn percent_decode_once(text: &str) -> Result<String, ()> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn from_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn resolve_dot_segments(rest: &str) -> String {
+    let (path, suffix) = match rest.find(['?', '#']) {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            stack.pop();
+            continue;
+        }
+        stack.push(segment);
+    }
+    let mut resolved = stack.join("/");
+    resolved.push_str(suffix);
+    resolved
 }
 
 fn remainder_has_direct_addressing(remainder: &str) -> bool {
     if remainder.is_empty() {
         return false;
     }
-    let lower = remainder.to_ascii_lowercase();
-    for scheme in ["http://", "https://", "tcp://", "udp://"] {
-        if lower.contains(scheme) {
-            return true;
-        }
+    if has_rfc3986_scheme(remainder) {
+        return true;
     }
     remainder
         .split(is_address_delimiter)
         .any(segment_is_direct_address)
 }
 
+/// True when `text` contains an RFC 3986 scheme followed by `://`.
+fn has_rfc3986_scheme(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'.' | b'-'))
+            {
+                i += 1;
+            }
+            if bytes.get(i..i + 3) == Some(b"://") && i > start {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn segment_is_direct_address(segment: &str) -> bool {
-    if segment.is_empty() || elastos_common::parse_did_shape(segment).is_ok() {
+    if segment.is_empty() {
         return false;
     }
-    if looks_like_ipv6(segment) || segment.starts_with('[') {
-        return true;
+    // DID shapes stay allowed only after the whole-remainder scheme check.
+    if elastos_common::parse_did_shape(segment).is_ok() {
+        return false;
     }
-    if looks_like_ipv4_host(segment) {
+    if looks_like_ip_or_socket(segment) || segment.starts_with('[') {
         return true;
     }
     looks_like_host_port(segment)
+}
+
+fn looks_like_ip_or_socket(text: &str) -> bool {
+    if text.parse::<core::net::IpAddr>().is_ok() {
+        return true;
+    }
+    // `host:port` with a numeric port. Bracketed IPv6 with a port is already
+    // refused by `starts_with('[')`. The SocketAddr type is not named here
+    // because the Bus census forbids that token in this file.
+    if let Some((host, port)) = split_host_port(text) {
+        if host.parse::<core::net::IpAddr>().is_ok() {
+            return true;
+        }
+        let _ = port;
+    }
+    looks_like_ipv6(text)
+}
+
+fn split_host_port(text: &str) -> Option<(&str, &str)> {
+    let (host, port) = text.rsplit_once(':')?;
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((host, port))
 }
 
 fn looks_like_ipv6(text: &str) -> bool {
     // Bracketed forms such as `[::1]:443` are refused by `segment.starts_with('[')`.
     // `core::net::Ipv6Addr` accepts IPv4-tailed literals such as
     // `2001:db8::192.0.2.1` and still rejects ordinary times such as `12:34:56`.
-    // Weakening this parse fails
+    // Zone suffixes, empty or not, are stripped before the parse so
+    // `fe80::1%` is still an address. Weakening this parse fails
     // `refuse_direct_tcp_addressing_refuses_ipv6_with_ipv4_tail`.
-    let candidate = match text.split_once('%') {
-        Some((addr, zone)) if !zone.is_empty() => addr,
-        Some(_) => return false,
-        None => text,
-    };
+    let unbracketed = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']').map(|(addr, _)| addr))
+        .unwrap_or(text);
+    let candidate = unbracketed
+        .split_once('%')
+        .map(|(addr, _)| addr)
+        .unwrap_or(unbracketed);
     candidate.parse::<core::net::Ipv6Addr>().is_ok()
 }
 
-fn looks_like_ipv4_host(text: &str) -> bool {
-    let host = text.split_once(':').map(|(host, _)| host).unwrap_or(text);
-    let mut parts = host.split('.');
-    let mut count = 0usize;
-    for part in parts.by_ref() {
-        count += 1;
-        if count > 4
-            || part.is_empty()
-            || part.len() > 3
-            || !part.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return false;
-        }
-        if part.parse::<u32>().map(|value| value > 255).unwrap_or(true) {
-            return false;
-        }
-    }
-    count == 4
-}
-
 fn looks_like_host_port(text: &str) -> bool {
-    let Some((host, port)) = text.rsplit_once(':') else {
-        return false;
-    };
-    if host.is_empty() || host.contains(':') {
-        return false;
-    }
-    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+    split_host_port(text).is_some()
 }
 
 /// Build the capability resource string for a provider request.
@@ -2606,6 +2745,10 @@ mod tests {
             "elastos://object/read",
             "elastos://object/read?http://127.0.0.1:8080",
             "localhost://Local/a",
+            "elastos://peer/list_peers",
+            "elastos://peer/12:34:56",
+            "elastos://peer/room: general",
+            "elastos://peer/alice@example.invalid",
         ] {
             assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
         }
@@ -2673,12 +2816,87 @@ mod tests {
             "elastos://carrier:443/echo",
             "elastos://peer/list_peers?peers=127.0.0.1,10.0.0.1",
             "elastos://peer/list_peers;127.0.0.1",
+            "elastos://peer/ws://example.invalid/x",
+            "elastos://peer/wss://example.invalid/x",
+            "elastos://peer/tls://example.invalid/x",
+            "elastos://peer/quic://example.invalid/x",
+            "elastos://peer/ftp://example.invalid/x",
+            "elastos://peer/socks5://example.invalid/x",
+            "elastos://peer/dns://example.invalid/x",
+            "elastos://carrier/ws://example.invalid/x",
+            "elastos://carrier/wss://example.invalid/x",
+            "elastos://carrier/tls://example.invalid/x",
+            "elastos://carrier/quic://example.invalid/x",
+            "elastos://carrier/ftp://example.invalid/x",
+            "elastos://carrier/socks5://example.invalid/x",
+            "elastos://carrier/dns://example.invalid/x",
+            "elastos://peer/http%3A%2F%2F127.0.0.1%3A8080",
+            "elastos://peer/%5B::1%5D:443",
+            "elastos://peer/127.0.0.1%3A8080",
+            "elastos://peer/http%253A%252F%252F127.0.0.1",
+            "elastos://peer/([::1]:443)",
+            "elastos://peer/<127.0.0.1:8080>",
+            "elastos://peer/\"127.0.0.1\"",
+            "elastos://peer/foo\\127.0.0.1",
+            "elastos://peer/fe80::1%",
+            "ELASTOS://peer/127.0.0.1:8080",
+            "elastos://x/../peer/127.0.0.1:8080",
         ] {
             assert_eq!(
                 refuse_direct_tcp_addressing(uri),
                 Err(DIRECT_ADDRESSING_REFUSAL.to_string()),
                 "{uri}"
             );
+        }
+    }
+
+    /// Failing-first: `refuse_direct_tcp_addressing_refuses_encoded_and_unusual_schemes`.
+    #[test]
+    fn refuse_direct_tcp_addressing_refuses_encoded_and_unusual_schemes() {
+        for uri in [
+            "elastos://peer/ws://example.invalid/x",
+            "elastos://peer/wss://example.invalid/x",
+            "elastos://peer/tls://example.invalid/x",
+            "elastos://peer/quic://example.invalid/x",
+            "elastos://peer/ftp://example.invalid/x",
+            "elastos://peer/socks5://example.invalid/x",
+            "elastos://peer/dns://example.invalid/x",
+            "elastos://carrier/ws://example.invalid/x",
+            "elastos://carrier/wss://example.invalid/x",
+            "elastos://carrier/tls://example.invalid/x",
+            "elastos://carrier/quic://example.invalid/x",
+            "elastos://carrier/ftp://example.invalid/x",
+            "elastos://carrier/socks5://example.invalid/x",
+            "elastos://carrier/dns://example.invalid/x",
+            "elastos://peer/http%3A%2F%2F127.0.0.1%3A8080",
+            "elastos://peer/%5B::1%5D:443",
+            "elastos://peer/127.0.0.1%3A8080",
+            "elastos://peer/http%253A%252F%252F127.0.0.1",
+            "elastos://peer/([::1]:443)",
+            "elastos://peer/<127.0.0.1:8080>",
+            "elastos://peer/foo\\127.0.0.1",
+            "elastos://peer/fe80::1%",
+            "ELASTOS://peer/127.0.0.1:8080",
+            "elastos://x/../peer/127.0.0.1:8080",
+            "elastos://peer/%FF",
+            "elastos://peer/%252525252525252541",
+        ] {
+            assert_eq!(
+                refuse_direct_tcp_addressing(uri),
+                Err(DIRECT_ADDRESSING_REFUSAL.to_string()),
+                "{uri}"
+            );
+        }
+        for uri in [
+            "elastos://peer/list_peers",
+            "elastos://peer/12:34:56",
+            "elastos://peer/room: general",
+            "elastos://peer/alice@example.invalid",
+            "elastos://carrier/did:web:example.com:443/echo",
+            "elastos://peer/invite?token=abc-123",
+            "elastos://peer/list peers",
+        ] {
+            assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
         }
     }
 
