@@ -497,7 +497,8 @@ fn normalized_statement_at(code: &str, at: usize) -> Option<String> {
     Some(normalized)
 }
 
-fn is_approved_loopback_reqwest_site(code: &str) -> bool {
+fn is_approved_loopback_reqwest_site(source: &str) -> bool {
+    let code = code_only(source);
     let reqwest = needle(&["req", "west"]);
     if code.matches(reqwest.as_str()).count() != 1 {
         return false;
@@ -505,13 +506,13 @@ fn is_approved_loopback_reqwest_site(code: &str) -> bool {
     let Some(at) = code.find(reqwest.as_str()) else {
         return false;
     };
-    if enclosing_fn(code, at) != "handle_remote_request_with_audit_dir" {
+    if enclosing_fn(&code, at) != "handle_remote_request_with_audit_dir" {
         return false;
     }
     let Some(fn_at) = code[..at].rfind("fn handle_remote_request_with_audit_dir") else {
         return false;
     };
-    if normalized_statement_at(code, at).as_deref()
+    if normalized_statement_at(&code, at).as_deref()
         != Some(approved_loopback_client_statement().as_str())
     {
         return false;
@@ -519,10 +520,13 @@ fn is_approved_loopback_reqwest_site(code: &str) -> bool {
     let Some(open) = code[fn_at..at].find('{').map(|rel| fn_at + rel) else {
         return false;
     };
-    let Some(close) = closing_brace(code, open) else {
+    let Some(close) = closing_brace(&code, open) else {
         return false;
     };
-    loopback_base_is_enforced(&code[open..=close], at - open)
+    // Join arguments live in string literals, which `code_only` masks.
+    // Keep those literals so the destination check can read them.
+    let kept = comments_keep_strings(source);
+    loopback_base_is_enforced(&kept[open..=close], at - open)
 }
 
 /// The `}` that closes the `{` at `open`.
@@ -575,7 +579,61 @@ fn squeezed(text: &str) -> String {
     text.split_whitespace().collect()
 }
 
-/// True when `arg` is exactly `base.join(..)`, with an optional `?`.
+/// The contents of a `"..."` literal, or `None` when the text is not one
+/// plain literal. Escapes fail closed: a join path in this census is ASCII.
+fn quoted_ascii_literal(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    if end + 1 != inner.len() {
+        return None;
+    }
+    let path = &inner[..end];
+    (!path.contains('\\')).then_some(path)
+}
+
+/// The first `"..."` literal in `text`, used for `format!("...", ...)`.
+fn quoted_ascii_literal_prefix(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    let path = &inner[..end];
+    (!path.contains('\\')).then_some(path)
+}
+
+/// True when a join path cannot replace the validated loopback host.
+/// `LoopbackHttpBaseUrl::join` forwards to `Url::join`, which treats a
+/// scheme or a `//` prefix as a new destination. A format hole with no
+/// relative prefix (`"{}"`) is refused because the runtime value is unknown.
+fn relative_join_path(path: &str) -> bool {
+    if path.contains(':') || path.contains('\\') || path.starts_with("//") {
+        return false;
+    }
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed == "{}" || trimmed.starts_with("{}") {
+        return false;
+    }
+    true
+}
+
+/// True when `inner` is a relative path literal or a `format!` whose
+/// literal prefix cannot leave the loopback base.
+fn join_destination_stays_on_base(inner: &str) -> bool {
+    let inner = inner.trim();
+    let inner = inner.strip_prefix('&').unwrap_or(inner).trim();
+    if let Some(path) = quoted_ascii_literal(inner) {
+        return relative_join_path(path);
+    }
+    let Some(rest) = inner.strip_prefix("format!(") else {
+        return false;
+    };
+    quoted_ascii_literal_prefix(rest.trim_start()).is_some_and(relative_join_path)
+}
+
+/// True when `arg` is exactly `base.join(..)`, with an optional `?`, and
+/// the join argument is a relative path that stays on the loopback base.
+/// Deleting the destination check fails `census_pins_one_loopback_reqwest_client`.
 fn is_base_join(arg: &str, base: &str) -> bool {
     let call = format!("{base}.join(");
     let Some(rest) = arg.strip_prefix(&call) else {
@@ -588,7 +646,8 @@ fn is_base_join(arg: &str, base: &str) -> bool {
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return matches!(&rest[i + 1..], "" | "?");
+                    return matches!(&rest[i + 1..], "" | "?")
+                        && join_destination_stays_on_base(&rest[..i]);
                 }
             }
             _ => {}
@@ -763,8 +822,7 @@ fn allow_loopback_reqwest(file: &str, production: &str, found: &mut Vec<String>)
     if file != "elastos-server/src/resource_bridge.rs" || !found.contains(&reqwest) {
         return;
     }
-    let code = code_only(production);
-    if is_approved_loopback_reqwest_site(&code) {
+    if is_approved_loopback_reqwest_site(production) {
         found.retain(|hit| hit != &reqwest);
     }
 }
@@ -1660,9 +1718,8 @@ fn census_pins_one_loopback_reqwest_client() {
     let raw =
         fs::read_to_string(&path).unwrap_or_else(|err| panic!("read resource_bridge.rs: {err}"));
     let production = without_test_items(&raw.replace("\r\n", "\n"));
-    let code = code_only(&production);
     assert!(
-        is_approved_loopback_reqwest_site(&code),
+        is_approved_loopback_reqwest_site(&production),
         "resource_bridge.rs must keep the single approved loopback client expression in handle_remote_request_with_audit_dir"
     );
 
@@ -1673,7 +1730,7 @@ fn census_pins_one_loopback_reqwest_client() {
     let site = |body: &str| {
         format!("async fn handle_remote_request_with_audit_dir(api_url: &str) {{\n{body}}}\n")
     };
-    let passes = |body: &str| is_approved_loopback_reqwest_site(&code_only(&site(body)));
+    let passes = |body: &str| is_approved_loopback_reqwest_site(&site(body));
 
     let direct_client = concat!(
         "    let api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n",
@@ -1723,9 +1780,8 @@ fn census_pins_one_loopback_reqwest_client() {
     );
     assert!(passes(&approved_body), "approved loopback client must pass");
 
-    let wrong_fn = code_only(
-        &site(&approved_body).replace("handle_remote_request_with_audit_dir", "other_handler"),
-    );
+    let wrong_fn =
+        site(&approved_body).replace("handle_remote_request_with_audit_dir", "other_handler");
     assert!(
         !is_approved_loopback_reqwest_site(&wrong_fn),
         "approved expression outside handle_remote_request_with_audit_dir must not pass"
@@ -1797,9 +1853,77 @@ fn census_pins_one_loopback_reqwest_client() {
                 "    let mut api_base = LoopbackHttpBaseUrl::parse(api_url)?;\n{client_line}    let _ = client.post(api_base.join(\"/x\")?);\n"
             ),
         ),
+        (
+            "absolute join argument",
+            format!(
+                "{parse}{client_line}    let _ = client.post(api_base.join(\"http://example.invalid\")?);\n"
+            ),
+        ),
+        (
+            "mixed-case absolute join argument",
+            format!(
+                "{parse}{client_line}    let _ = client.post(api_base.join(\"HTTP://example.invalid\")?);\n"
+            ),
+        ),
+        (
+            "scheme-relative join argument",
+            format!(
+                "{parse}{client_line}    let _ = client.post(api_base.join(\"//example.invalid/x\")?);\n"
+            ),
+        ),
+        (
+            "format join of an absolute URL",
+            format!(
+                "{parse}{client_line}    let _ = client.post(api_base.join(&format!(\"http://{{}}\", host))?);\n"
+            ),
+        ),
+        (
+            "IPv6 absolute join argument",
+            format!(
+                "{parse}{client_line}    let _ = client.post(api_base.join(\"http://[::1]/x\")?);\n"
+            ),
+        ),
+        (
+            "scheme-relative IPv6 join argument",
+            format!(
+                "{parse}{client_line}    let _ = client.post(api_base.join(\"//[::1]/x\")?);\n"
+            ),
+        ),
+        (
+            "bare format hole join argument",
+            format!(
+                "{parse}{client_line}    let _ = client.post(api_base.join(&format!(\"{{}}\", path))?);\n"
+            ),
+        ),
+        (
+            "backslash join argument",
+            format!(
+                "{parse}{client_line}    let _ = client.post(api_base.join(\"\\\\example.invalid\")?);\n"
+            ),
+        ),
     ];
     for (case, body) in unenforced {
         assert!(!passes(&body), "{case} must not pass:\n{body}");
+    }
+
+    // Relative joins stay on the validated loopback host, including query,
+    // fragment, dot segments, empty path, and mixed-case path text.
+    let relative_ok = [
+        ("empty join path", "\"\""),
+        ("slash join path", "\"/\""),
+        ("dot join path", "\".\""),
+        ("dot-dot join path", "\"..\""),
+        ("query join path", "\"?x=1\""),
+        ("fragment join path", "\"#frag\""),
+        ("mixed-case relative join path", "\"/Api/Foo\""),
+        (
+            "relative format join",
+            "&format!(\"/api/provider/{}/{}\", scheme, operation)",
+        ),
+    ];
+    for (case, arg) in relative_ok {
+        let body = format!("{parse}{client_line}    let _ = client.post(api_base.join({arg})?);\n");
+        assert!(passes(&body), "{case} must pass:\n{body}");
     }
 }
 
@@ -2249,14 +2373,27 @@ fn skip_ws(text: &str, mut at: usize) -> usize {
 
 fn parse_ident(text: &str, at: usize) -> Option<(usize, &str)> {
     let bytes = text.as_bytes();
-    if at >= bytes.len() || !(bytes[at].is_ascii_alphabetic() || bytes[at] == b'_') {
+    if at >= bytes.len() {
         return None;
     }
-    let mut end = at + 1;
+    // Same tokens as the module walker: `r#name` is stored without `r#`.
+    let start = if bytes[at] == b'r'
+        && bytes.get(at + 1) == Some(&b'#')
+        && bytes
+            .get(at + 2)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        at + 2
+    } else if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
+        at
+    } else {
+        return None;
+    };
+    let mut end = start + 1;
     while end < bytes.len() && ident_byte(bytes[end]) {
         end += 1;
     }
-    Some((end, &text[at..end]))
+    Some((end, &text[start..end]))
 }
 
 fn join_use_path(prefix: &str, name: &str) -> String {
@@ -2833,6 +2970,14 @@ fn census_resolves_networking_aliases() {
             "use std as s;\nfn f() { let _ = s::net::Ipv4Addr::LOCALHOST; }\n".to_string(),
             &std_net,
         ),
+        (
+            "fn f() { let _ = std::r#net::Ipv4Addr::LOCALHOST; }\n".to_string(),
+            &std_net,
+        ),
+        (
+            "use std::r#net as n;\nfn f() { let _ = n::Ipv4Addr::LOCALHOST; }\n".to_string(),
+            &std_net,
+        ),
     ];
     for (snippet, expected) in &cases {
         let hits = source_hits(snippet, &needles);
@@ -2888,6 +3033,30 @@ fn census_resolves_networking_aliases() {
     }
 }
 
+/// Raw identifiers resolve to the same path as the plain name.
+/// Failing-first: `census_sees_raw_identifier_network_paths`.
+#[test]
+fn census_sees_raw_identifier_network_paths() {
+    let needles = forbidden_source_needles();
+    let std_net = needle(&["std", "::", "net"]);
+    for snippet in [
+        "fn f() { let _ = std::r#net::Ipv4Addr::LOCALHOST; }\n",
+        "use std::r#net as n;\nfn f() { let _ = n::Ipv4Addr::LOCALHOST; }\n",
+        "fn f() { let _ = std::net::Ipv4Addr::LOCALHOST; }\n",
+        "fn f() { let _ = std :: r#net :: Ipv4Addr::LOCALHOST; }\n",
+        "fn f() { let _ = r#std::r#net::Ipv4Addr::LOCALHOST; }\n",
+    ] {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.contains(&std_net),
+            "{std_net} must trip on {snippet:?}, got {hits:?}"
+        );
+    }
+    let allowed = "fn f() { let r#type = 1; let _ = r#type; }\n";
+    let hits = source_hits(allowed, &needles);
+    assert!(hits.is_empty(), "{allowed:?} must pass, got {hits:?}");
+}
+
 /// A `use` the parser cannot read fails closed instead of being skipped.
 /// Failing-first: `census_panics_on_unparsed_use`.
 #[test]
@@ -2921,15 +3090,54 @@ fn rust_files_on_disk(path: &Path, out: &mut BTreeSet<PathBuf>) {
     }
 }
 
+/// Path of `to_file` relative to the folder that holds `from_file`.
+fn relative_from_file(from_file: &str, to_file: &str) -> String {
+    let from_dir: Vec<&str> = from_file
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').collect())
+        .unwrap_or_default();
+    let to_parts: Vec<&str> = to_file.split('/').collect();
+    let mut shared = 0;
+    while shared < from_dir.len() && shared < to_parts.len() && from_dir[shared] == to_parts[shared]
+    {
+        shared += 1;
+    }
+    let mut parts = vec![".."; from_dir.len() - shared];
+    parts.extend_from_slice(&to_parts[shared..]);
+    parts.join("/")
+}
+
+/// True when `text` holds `path` as a quoted load name.
+fn text_quotes_path(text: &str, path: &str) -> bool {
+    !path.is_empty() && text.contains(&format!("\"{path}\""))
+}
+
+/// True when a production source names `file` as a loadable path. Comments
+/// are ignored; string literals stay, because `include!` and `#[path]`
+/// carry the file name there. The match uses the path relative to each
+/// production file, so `agent_plan.rs` in another folder is a different file.
+fn production_names_file(reached: &BTreeMap<String, String>, file: &str) -> bool {
+    reached.iter().any(|(from, production)| {
+        let text = comments_keep_strings(production);
+        let relative = relative_from_file(from, file);
+        text_quotes_path(&text, file)
+            || text_quotes_path(&text, &relative)
+            || text_quotes_path(&text, &format!("./{relative}"))
+    })
+}
+
 /// Fail with every path the census cannot account for:
-/// - a `.rs` file under `trees` that neither the production walk nor the
-///   walk with test items kept reaches, and that no pin names;
+/// - a `.rs` file under `trees` that the production walk does not reach,
+///   unless a `#[cfg(test)]` walk reaches it and no production source names
+///   it, or a pin names it;
 /// - a scanned file outside every tree (an `include!` or `#[path]` that
 ///   leaves the crate), unless pinned;
 /// - a pin that no longer names either kind of file.
 ///
 /// A file the walk cannot see, in any spelling, lands in the first list, so
-/// a walker gap fails here instead of letting the file escape.
+/// a walker gap fails here instead of letting the file escape. A test-only
+/// declaration is not independent evidence that production cannot include
+/// the same file.
 fn assert_census_complete(
     base: &Path,
     trees: &[PathBuf],
@@ -2954,7 +3162,10 @@ fn assert_census_complete(
     let pins: BTreeSet<&str> = pinned.iter().map(|(file, _)| *file).collect();
     let mut gaps = Vec::new();
     for file in &on_disk {
-        let seen = reached.contains_key(file) || declared.contains_key(file);
+        let in_production = reached.contains_key(file);
+        let test_only =
+            !in_production && declared.contains_key(file) && !production_names_file(reached, file);
+        let seen = in_production || test_only;
         if !seen && !pins.contains(file.as_str()) {
             gaps.push(format!("unreached source file {file}"));
         }
@@ -3049,6 +3260,74 @@ fn census_completeness_names_a_file_the_walk_skips() {
         &declared_sources_from(dir.path(), roots),
         &[],
     );
+}
+
+/// A file declared only through `#[cfg(test)]` is not independent evidence
+/// that production cannot include it. The aliased `include!` here is the
+/// same walker gap as `census_completeness_names_a_file_the_walk_skips`;
+/// the test module would otherwise make completeness accept the file
+/// without scanning its production contents.
+/// Failing-first: `census_completeness_rejects_test_module_covering_a_missed_include`.
+#[test]
+#[should_panic(expected = "unreached source file src/hidden.rs")]
+fn census_completeness_rejects_test_module_covering_a_missed_include() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(
+        src.join("lib.rs"),
+        "mod seen;\nuse std::include as pull;\npull!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+    )
+    .expect("write lib.rs");
+    fs::write(src.join("seen.rs"), "pub fn quiet() {}\n").expect("write seen.rs");
+    fs::write(src.join("hidden.rs"), planted_tcp_child()).expect("write hidden.rs");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    assert!(!reached.contains_key("src/hidden.rs"), "{reached:?}");
+    let declared = declared_sources_from(dir.path(), roots);
+    assert!(declared.contains_key("src/hidden.rs"), "{declared:?}");
+    assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
+}
+
+/// The same missed include written as `./hidden.rs` is still a production
+/// load of that file. Completeness must refuse it even when a test module
+/// also declares `hidden`.
+#[test]
+#[should_panic(expected = "unreached source file src/hidden.rs")]
+fn census_completeness_rejects_dot_slash_include_covered_by_a_test_module() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(
+        src.join("lib.rs"),
+        "mod seen;\nuse std::include as pull;\npull!(\"./hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+    )
+    .expect("write lib.rs");
+    fs::write(src.join("seen.rs"), "pub fn quiet() {}\n").expect("write seen.rs");
+    fs::write(src.join("hidden.rs"), planted_tcp_child()).expect("write hidden.rs");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    assert!(!reached.contains_key("src/hidden.rs"), "{reached:?}");
+    let declared = declared_sources_from(dir.path(), roots);
+    assert!(declared.contains_key("src/hidden.rs"), "{declared:?}");
+    assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
+}
+
+/// A file that only a `#[cfg(test)]` module names stays accounted for.
+#[test]
+fn census_completeness_accepts_a_test_only_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(src.join("lib.rs"), "mod seen;\n#[cfg(test)]\nmod tests;\n").expect("write lib.rs");
+    fs::write(src.join("seen.rs"), "pub fn quiet() {}\n").expect("write seen.rs");
+    fs::write(src.join("tests.rs"), planted_tcp_child()).expect("write tests.rs");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    let declared = declared_sources_from(dir.path(), roots);
+    assert!(!reached.contains_key("src/tests.rs"), "{reached:?}");
+    assert!(declared.contains_key("src/tests.rs"), "{declared:?}");
+    assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
 }
 
 /// A pin explains an unreached file, and a pin that explains nothing fails.

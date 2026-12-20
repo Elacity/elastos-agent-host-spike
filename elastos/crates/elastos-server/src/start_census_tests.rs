@@ -1662,6 +1662,11 @@ fn item_end(bytes: &[u8], from: usize) -> usize {
             b'(' | b'[' => parens += 1,
             b')' | b']' => parens -= 1,
             b'{' if parens <= 0 => return skip_braced(bytes, i),
+            // A last struct field may omit its comma. Stop at the enclosing
+            // `}` and leave that brace in the output, or the next production
+            // item is consumed. That fails
+            // `test_item_filter_keeps_production_after_comma_less_cfg_test_field`.
+            b'}' if parens <= 0 => return i,
             b';' | b',' if parens <= 0 => return i + 1,
             _ => {}
         }
@@ -1737,6 +1742,29 @@ fn production() { component.start_resident(&handle); }
     assert!(!bridge.contains("test_count: usize"));
     let broker = &sources["elastos-runtime/src/provider/local_model_broker.rs"];
     assert!(!broker.contains("only_owned_engine_and_exact_route_are_forwarded"));
+}
+
+/// A final `#[cfg(test)]` field may omit its trailing comma. Removing that
+/// field must stop at the struct's closing brace and keep the next function.
+/// Failing-first: `test_item_filter_keeps_production_after_comma_less_cfg_test_field`.
+#[test]
+fn test_item_filter_keeps_production_after_comma_less_cfg_test_field() {
+    let source = r##"
+struct Example {
+    live_count: usize,
+    #[cfg(test)]
+    test_count: usize
+}
+fn production() { component.start_resident(&handle); }
+"##;
+    let filtered = without_test_items(source);
+    assert!(
+        filtered.contains("fn production()"),
+        "comma-less test field must not consume the next function:\n{filtered}"
+    );
+    assert!(filtered.contains("live_count: usize"));
+    assert!(!filtered.contains("test_count: usize"));
+    assert_eq!(sites("sample.rs", &filtered).len(), 1);
 }
 
 #[test]
