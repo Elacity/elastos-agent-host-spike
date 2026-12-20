@@ -435,7 +435,7 @@ enum Commands {
         port: Option<u16>,
     },
 
-    /// Launch a packaged capsule by name or build a Bus v2 capsule
+    /// Launch a packaged capsule, create a Bus v2 project, or build its bundle
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Capsule {
         #[command(subcommand)]
@@ -681,6 +681,16 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum CapsuleSubcommand {
+    /// Create a Bus v2 capsule project
+    Init {
+        /// Name of the new capsule and its project directory
+        name: String,
+
+        /// Parent directory for the project (defaults to the current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+
     /// Build a clean Bus v2 capsule bundle and print its CID and directory
     Build {
         /// Capsule directory
@@ -1793,6 +1803,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             lifecycle,
             interactive,
         } => match command {
+            Some(CapsuleSubcommand::Init { name, dir }) => {
+                init_cmd::run_capsule_init(name, dir)?;
+            }
             Some(CapsuleSubcommand::Build { dir, out, json }) => {
                 build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
             }
