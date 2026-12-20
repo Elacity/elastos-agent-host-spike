@@ -948,6 +948,66 @@ class MeasureTest(unittest.TestCase):
             measure.read_regular_bytes(target, 64, "performance budget file"),
             target.read_bytes())
 
+    def test_public_failure_fixed_refuses_arbitrary_text(self):
+        leaked = measure.PublicFailure.fixed("/tmp/private home failed")
+        self.assertEqual(str(leaked), "idle memory journey failed")
+        kept = measure.PublicFailure.fixed("build provenance receipt is missing")
+        self.assertEqual(str(kept), "build provenance receipt is missing")
+
+    def test_linux_identity_uses_start_ticks_not_ps_dates(self):
+        pid = 77
+        self.proc(pid, "Rss:                  8 kB\nPss:                  4 kB\n")
+        (self.root / str(pid) / "status").write_text(
+            "Uid:\t%d\t%d\t%d\t%d\n" % ((os.getuid(),) * 4), encoding="utf-8")
+        (self.root / str(pid) / "stat").write_text(
+            "77 (elastos) S 1 77 77 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 555 0\n",
+            encoding="utf-8")
+        identity = measure.canonical_pid_identity(
+            os.getuid(), "Sun Dec  7 00:00:00 2026", start_ticks=555, platform="linux")
+        sample = measure.sample_process(
+            pid, proc_root=self.root, platform="linux", identity=identity)
+        self.assertEqual(sample["checked_bytes"], 4 * 1024)
+        with self.assertRaises(measure.MeasurementError):
+            measure.sample_process(
+                pid, proc_root=self.root, platform="linux",
+                identity=(os.getuid(), "Sun Dec 7 00:00:00 2026"))
+
+    def test_kubo_provenance_accepts_a_non_cargo_digest(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        runtime = self._release_file("elastos", b"release-bytes")
+        kubo = self._release_file("kubo", b"kubo-bytes")
+        self._provenance_receipt()
+        path = self.root / "receipts/source-home-build-provenance.json"
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        parsed["binaries"]["kubo"] = {
+            "sha256": "sha256:" + hashlib.sha256(kubo.read_bytes()).hexdigest()}
+        path.write_text(json.dumps(parsed), encoding="utf-8")
+        measure.assert_release_binaries(self.root)
+        self.assertTrue(runtime.is_file())
+
+    def test_kubo_capsule_ipfs_accepts_a_non_cargo_digest(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        runtime = self._release_file("elastos", b"release-bytes")
+        kubo = self._release_file("kubo", b"kubo-bytes")
+        capsule = self.root / "capsules/kubo"
+        capsule.mkdir(parents=True)
+        ipfs = capsule / "ipfs"
+        ipfs.write_bytes(b"\x7fELF-kubo-ipfs")
+        ipfs.chmod(0o755)
+        self._provenance_receipt()
+        path = self.root / "receipts/source-home-build-provenance.json"
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        parsed["binaries"]["kubo"] = {
+            "sha256": "sha256:" + hashlib.sha256(kubo.read_bytes()).hexdigest()}
+        parsed["binaries"]["capsules/kubo/ipfs"] = {
+            "sha256": "sha256:" + hashlib.sha256(ipfs.read_bytes()).hexdigest()}
+        path.write_text(json.dumps(parsed), encoding="utf-8")
+        measure.assert_release_binaries(
+            self.root, executables={"capsules/kubo/ipfs": "kubo"})
+        self.assertTrue(runtime.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

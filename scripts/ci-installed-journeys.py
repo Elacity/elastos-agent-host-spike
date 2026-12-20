@@ -42,6 +42,42 @@ IDLE_HELPER_LINKS = frozenset({
     "node", "python3", "debugfs", "turnserver", "crosvm", "vmlinux", "initrd",
     "llama-server",
 })
+# Native providers and Browser helpers that setup-source-home.sh installs beside
+# the Home profile. A missing extra is allowed; an unclassified extra is not.
+SOURCE_HOME_EXTRA_NATIVE = (
+    "content-block-graph-provider",
+    "custody-provider",
+    "protected-content-protect-provider",
+    "media-provider",
+    "protected-content-decrypt-provider",
+    "operator-drive-adapter",
+    "availability-provider",
+    "tunnel-provider",
+)
+SOURCE_HOME_BROWSER_BIN = (
+    "browser-vm-engine-supervisor",
+    "browser-vm-engine-supervisor.mjs",
+    "browser-vm-control-service",
+    "browser-vm-control-service.mjs",
+    "browser-vm-remote-vz-launcher",
+    "browser-vm-remote-vz-launcher.mjs",
+    "browser-vm-local-crosvm-launcher",
+    "browser-vm-local-crosvm-launcher.mjs",
+    "browser-vm-prepare-rootfs-pool",
+    "browser-vm-prepare-rootfs-pool.mjs",
+)
+SOURCE_HOME_APP_CAPSULES = (
+    "home-cli", "home-gui", "home", "system", "services", "people", "browser",
+    "documents", "library", "creator", "custody", "elacity-player", "elacity-reader",
+    "marketplace", "archive-manager", "inbox", "assistant", "wallet",
+    "wallet-metamask", "wallet-unisat", "wallet-walletconnect", "gba-emulator",
+    "gba-ucity", "gba-nonogram", "chat-room",
+)
+CLASSIFIED_BIN_NAMES = frozenset(
+    SOURCE_HOME_EXTRA_NATIVE + SOURCE_HOME_BROWSER_BIN + tuple(IDLE_HELPER_LINKS) + (
+        "elastos", "shell", "kubo", "browser-vz-engine-supervisor", "llama-server",
+    )
+)
 
 
 def bounded_text(path, limit=16384):
@@ -499,8 +535,8 @@ def runtime_unit_helper(control):
                 if not (control / "runtime-stopped.json").exists():
                     private_json(control / "runtime-stopped.json", {"reaped": True})
                 raise
-        log_fd = os.open(payload["log"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(log_fd, "wb") as log:
+        log = open_private_log(payload["log"])
+        with log:
             command = [str(installed), "gateway", "--addr", payload["address"]]
             if home_procs is None:
                 child = subprocess.Popen(command, env=payload["environment"], stdout=log, stderr=log,
@@ -728,8 +764,15 @@ class FiniteRuntime:
             raise _fail("idle memory cgroup isolation failed")
 
     def _cgroup_pids(self, directory):
-        pids = [int(value) for value in bounded_text(directory / "cgroup.procs", 8192).split()]
-        if len(pids) > 512 or len(set(pids)) != len(pids):
+        measure = perf_module()
+        try:
+            pids = [
+                measure["parse_ascii_uint"](value, "finite journey process census differs")
+                for value in bounded_text(directory / "cgroup.procs", 8192).split()
+            ]
+        except measure["MeasurementError"] as error:
+            raise RuntimeError("finite journey process census differs") from error
+        if len(pids) > 512 or len(set(pids)) != len(pids) or any(pid <= 0 for pid in pids):
             raise RuntimeError("finite journey process census differs")
         return pids
 
@@ -1481,15 +1524,46 @@ def process_table():
             raise RuntimeError("process census is unreadable") from error
         if pid is None:
             raise RuntimeError("process census is unreadable")
-        rows[pid] = {
+        try:
+            start = measure["canonical_start"](" ".join(fields[3:8]))
+        except measure["MeasurementError"] as error:
+            raise RuntimeError("process census is unreadable") from error
+        row = {
             "ppid": ppid,
             "uid": uid,
-            "start": " ".join(fields[3:8]),
+            "start": start,
             "command": fields[8],
         }
+        if Path("/proc/self/stat").is_file():
+            ticks = _linux_start_ticks(pid)
+            if ticks is None:
+                # A process that exited between ps and /proc is gone. A live
+                # pid whose stat cannot be read still fails the census.
+                if not (Path("/proc") / str(pid) / "stat").exists():
+                    continue
+                raise RuntimeError("process census is unreadable")
+            row["start_ticks"] = ticks
+        rows[pid] = row
     if os.getpid() not in rows:
         raise RuntimeError("process census is unreadable")
     return rows
+
+
+def _linux_start_ticks(pid):
+    """Kernel start ticks for one live PID. A missing or unreadable stat is refused."""
+    try:
+        text = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    close = text.rfind(")")
+    fields = text[close + 2:].split() if close >= 0 else []
+    if len(fields) < 20:
+        return None
+    try:
+        return perf_module()["parse_ascii_uint"](
+            fields[19], "process census is unreadable")
+    except (TypeError, ValueError, perf_module()["MeasurementError"]):
+        return None
 
 
 def process_rows():
@@ -1604,7 +1678,16 @@ def match_installed_executable(pid, command, data, installed_binaries=None):
     names = list(installed_binaries) if installed_binaries is not None else []
     if not names:
         try:
-            names = [path.name for path in (data / "bin").iterdir() if path.is_file()]
+            measure = perf_module()
+            names = []
+            for path in (data / "bin").iterdir():
+                if not path.is_file():
+                    continue
+                name = path.name
+                if (name in CLASSIFIED_BIN_NAMES
+                        or name in SOURCE_HOME_EXTRA_NATIVE
+                        or measure["_release_binary_name"](name)):
+                    names.append(name)
         except OSError:
             names = []
     executable = _proc_executable(pid) if isinstance(pid, int) else ""
@@ -1646,6 +1729,14 @@ def match_installed_executable(pid, command, data, installed_binaries=None):
     return None
 
 
+def _same_process_identity(latest, ident):
+    if latest.get("uid") != ident.get("uid") or latest.get("start") != ident.get("start"):
+        return False
+    if "start_ticks" in ident or "start_ticks" in latest:
+        return latest.get("start_ticks") == ident.get("start_ticks")
+    return True
+
+
 def owned_processes(rows, runtime_pid, data):
     owned = {}
     data = Path(data)
@@ -1673,13 +1764,22 @@ def owned_processes(rows, runtime_pid, data):
                     or remainder.startswith(form.rstrip("/") + "/libexec/")
                     for form in data_forms)
                 or _command_starts_with_provider_copy(remainder, data) is not None)))
+        matched_early = None
+        if not path_owned:
+            # argv already named an installed path. Read /proc exe only when
+            # the command line does not, so a non-model provider still counts.
+            matched_early = match_installed_executable(pid, command, data)
+            path_owned = matched_early is not None
         parent, visited = pid, set()
         while parent in rows and parent not in visited and parent != runtime_pid:
             visited.add(parent)
             parent = rows[parent]["ppid"]
         if not path_owned and (not root_owned or parent != runtime_pid):
             continue
+        matched = matched_early
         named = installed_binary_name(command, data)
+        if named is None and matched not in (None, "provider-copy", "other"):
+            named = matched
         # The guard re-execs model-provider, so the flag stays ahead of the executable.
         role = ("runtime" if pid == runtime_pid else
                 "guard" if " --internal-local-llama-guard" in command else
@@ -3273,6 +3373,38 @@ def require_candidate_idle_budget(candidate, working_path=None):
         raise _fail(str(error)) from error
 
 
+def idle_os_name():
+    """The OS whose Runtime launch path this journey uses. Tests pin this."""
+    return sys.platform
+
+
+def idle_sample_identity(row, os_name):
+    """Census-to-sampler identity. Linux binds start ticks; Darwin binds lstart."""
+    if not isinstance(row, dict) or "uid" not in row:
+        raise _fail("owned process memory sample is missing")
+    measure = perf_module()
+    try:
+        if os_name == "linux":
+            return measure["canonical_pid_identity"](
+                row["uid"], row.get("start"),
+                start_ticks=row.get("start_ticks"), platform="linux")
+        return measure["canonical_pid_identity"](
+            row["uid"], row.get("start"), platform="darwin")
+    except measure["MeasurementError"] as error:
+        raise _fail("owned process memory sample is missing") from error
+
+
+def open_private_log(path):
+    """Create or replace a private evidence log. A leftover log is truncated."""
+    path = Path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as error:
+        raise _fail("idle memory journey failed") from error
+    return os.fdopen(descriptor, "wb")
+
+
 def host_install_platform(sys_platform=None, machine=None):
     os_name = sys.platform if sys_platform is None else sys_platform
     arch = (host_platform.machine() if machine is None else str(machine)).lower()
@@ -3734,6 +3866,114 @@ def _repo_home_components(measure, repo_root=None):
     return names, manifest
 
 
+def _manifest_component(manifest, name):
+    """Find a component by its manifest name or by its bin/ install path."""
+    external = manifest.get("external") if isinstance(manifest, dict) else None
+    if not isinstance(external, dict):
+        return None
+    component = external.get(name)
+    if isinstance(component, dict):
+        return component
+    wanted = f"bin/{name}"
+    for candidate in external.values():
+        if not isinstance(candidate, dict):
+            continue
+        if candidate.get("install_path") == wanted:
+            return candidate
+        platforms = candidate.get("platforms")
+        if isinstance(platforms, dict):
+            for slot in platforms.values():
+                if isinstance(slot, dict) and slot.get("install_path") == wanted:
+                    return candidate
+    return None
+
+
+def _recorded_checksum(manifest, name, platform):
+    component = _manifest_component(manifest, name)
+    platforms = component.get("platforms") if isinstance(component, dict) else None
+    entry = None
+    if isinstance(platforms, dict):
+        entry = platforms.get(platform, platforms.get("*"))
+    checksum = entry.get("checksum") if isinstance(entry, dict) else None
+    if isinstance(checksum, str) and checksum.startswith("sha256:"):
+        return checksum
+    if isinstance(component, dict):
+        checksum = component.get("checksum")
+        if isinstance(checksum, str) and checksum.startswith("sha256:"):
+            return checksum
+    return None
+
+
+def _require_recorded_checksum(path, manifest, name, platform):
+    checksum = _recorded_checksum(manifest, name, platform)
+    if checksum is None:
+        return
+    digest_hex = _regular_sha256(path)
+    if digest_hex is None or "sha256:" + digest_hex != checksum:
+        raise _fail("installed binary does not match its receipt")
+
+
+def _capsule_receipt_names(data, measure):
+    path = Path(data) / "receipts/source-home-capsules.json"
+    if not path.exists():
+        return []
+    try:
+        parsed = measure["read_strict_json"](
+            path, MAX_CAPSULE_RECEIPT_BYTES, "installation receipt")
+    except measure["MeasurementError"] as error:
+        raise _fail("installation receipt is unreadable") from error
+    names = parsed.get("capsules") if isinstance(parsed, dict) else None
+    if not isinstance(names, list):
+        return []
+    return [name for name in names if isinstance(name, str)]
+
+
+def require_capsule_receipt_list(parsed):
+    """The capsule writer emits a unique list of managed capsule names."""
+    if not isinstance(parsed, dict) or parsed.get("schema") != CAPSULE_RECEIPT_SCHEMA:
+        raise _fail("installation receipt does not match this candidate")
+    names = parsed.get("capsules")
+    if not isinstance(names, list) or not names:
+        raise _fail("installation receipt does not match this candidate")
+    seen = set()
+    for name in names:
+        if (not isinstance(name, str) or len(name) > 64
+                or not HOME_COMPONENT_NAME.fullmatch(name) or name in seen):
+            raise _fail("installation receipt does not match this candidate")
+        seen.add(name)
+    return names
+
+
+def _declared_capsule_executables(data, manifest):
+    declared = {"capsules/home-cli/bin/home-cli": "home-cli"}
+    capsules = manifest.get("capsules") if isinstance(manifest, dict) else None
+    if isinstance(capsules, dict):
+        for name, entry in capsules.items():
+            if not isinstance(name, str) or not isinstance(entry, dict):
+                continue
+            entrypoint = entry.get("entrypoint")
+            if isinstance(entrypoint, str) and entrypoint:
+                declared[f"capsules/{name}/{entrypoint}"] = name
+            assets = entry.get("browser_assets")
+            if isinstance(assets, list):
+                for asset in assets:
+                    relative = asset.get("path") if isinstance(asset, dict) else None
+                    if isinstance(relative, str) and relative:
+                        declared[f"capsules/{name}/{relative}"] = name
+    kubo = Path(data) / "capsules/kubo/ipfs"
+    if kubo.is_file() and not kubo.is_symlink():
+        declared["capsules/kubo/ipfs"] = "kubo"
+    return declared
+
+
+def _scan_capsule_tree(data, relative, name, declared, executables):
+    found = _component_executables(data, relative, name)
+    for path, owner in found.items():
+        if path not in declared:
+            raise _fail("installed Home holds an unclassified binary")
+        executables[path] = owner
+
+
 def home_installation_inventory(data, platform, measure, repo_root=None):
     """Refuse an incomplete Home. Return its bin/ executables and every native
     executable found inside its capsule trees (path -> component name)."""
@@ -3757,6 +3997,7 @@ def home_installation_inventory(data, platform, measure, repo_root=None):
     if names != repo_names:
         raise _fail("installed component manifest is invalid")
     missing, native, executables = [], [], {}
+    declared_executables = _declared_capsule_executables(data, manifest)
     public = measure["public_component_names"]()
     for name in names:
         if not isinstance(name, str) or len(name) > 64 or not HOME_COMPONENT_NAME.fullmatch(name):
@@ -3803,11 +4044,11 @@ def home_installation_inventory(data, platform, measure, repo_root=None):
                     raise _fail(f"installed Home component holds a link: {name}")
                 raise _fail("installed Home component holds a link")
             try:
-                declared = measure["read_strict_json"](
+                capsule_meta = measure["read_strict_json"](
                     capsule_json, MAX_COMPONENT_MANIFEST_BYTES, "installed component manifest")
             except measure["MeasurementError"] as error:
                 raise _fail("installed Home component is unreadable") from error
-            if not isinstance(declared, dict) or declared.get("name") != name:
+            if not isinstance(capsule_meta, dict) or capsule_meta.get("name") != name:
                 raise _fail("installed Home component is unreadable")
             if name == "home-cli":
                 cli = target / "bin/home-cli"
@@ -3820,7 +4061,44 @@ def home_installation_inventory(data, platform, measure, repo_root=None):
                     missing.append(name)
                     continue
                 executables["capsules/home-cli/bin/home-cli"] = "home-cli"
-            executables.update(_component_executables(data, relative, name))
+            _scan_capsule_tree(data, relative, name, declared_executables, executables)
+    scanned = set()
+    for name in names:
+        component = external.get(name)
+        platforms = component.get("platforms") if isinstance(component, dict) else None
+        entry = None
+        if isinstance(platforms, dict):
+            entry = platforms.get(platform, platforms.get("*"))
+        relative = entry.get("install_path", component.get("install_path")) if isinstance(entry, dict) else None
+        if isinstance(relative, str) and relative.startswith("capsules/"):
+            scanned.add(name)
+    for name in list(SOURCE_HOME_APP_CAPSULES) + _capsule_receipt_names(data, measure):
+        if name in scanned or name in ("android-runtime", "android-open-golf"):
+            continue
+        relative = f"capsules/{name}"
+        target = data / relative
+        if not target.exists():
+            continue
+        if target.is_symlink() or not target.is_dir():
+            raise _fail("installed Home component holds a link")
+        scanned.add(name)
+        _scan_capsule_tree(data, relative, name, declared_executables, executables)
+    kubo_ipfs = data / "capsules/kubo/ipfs"
+    if kubo_ipfs.is_file() and not kubo_ipfs.is_symlink():
+        if "capsules/kubo/ipfs" not in declared_executables:
+            raise _fail("installed Home holds an unclassified binary")
+        executables["capsules/kubo/ipfs"] = "kubo"
+    for name in SOURCE_HOME_EXTRA_NATIVE:
+        target = data / "bin" / name
+        try:
+            mode = target.lstat().st_mode
+        except OSError:
+            continue
+        if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+            raise _fail("installed Home holds an unclassified binary")
+        _require_recorded_checksum(target, manifest, name, platform)
+        if name not in native:
+            native.append(name)
     if platform in IDLE_BROWSER_PLATFORMS:
         supervisor = data / "bin/browser-vz-engine-supervisor"
         try:
@@ -3831,7 +4109,18 @@ def home_installation_inventory(data, platform, measure, repo_root=None):
             if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
                 missing.append("browser-vz-engine-supervisor")
             else:
+                _require_recorded_checksum(
+                    supervisor, manifest, "browser-vz-engine-supervisor", platform)
                 native.append("browser-vz-engine-supervisor")
+    for name in SOURCE_HOME_BROWSER_BIN:
+        target = data / "bin" / name
+        try:
+            mode = target.lstat().st_mode
+        except OSError:
+            continue
+        if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+            raise _fail("installed Home holds an unclassified binary")
+        _require_recorded_checksum(target, manifest, name, platform)
     if missing:
         raise _fail(_public_missing(missing))
     return native, executables
@@ -3974,9 +4263,7 @@ def verify_installed_home(source_data, platform, candidate, tree, repo_root, rel
             capsules_raw.decode("utf-8"), "installation receipt")
     except (UnicodeError, measure["MeasurementError"]) as error:
         raise _fail("installation receipt is unreadable") from error
-    if (not isinstance(capsules_receipt, dict)
-            or capsules_receipt.get("schema") != CAPSULE_RECEIPT_SCHEMA):
-        raise _fail("installation receipt does not match this candidate")
+    require_capsule_receipt_list(capsules_receipt)
     host = platform if platform is not None else host_install_platform()
     try:
         bound = measure["validate_installation_receipt"](
@@ -3992,6 +4279,10 @@ def verify_installed_home(source_data, platform, candidate, tree, repo_root, rel
     for name in native:
         artifacts[name] = measure["_file_sha256"](data / "bin" / name)
     artifacts["elastos"] = binary
+    for name in SOURCE_HOME_BROWSER_BIN:
+        helper = data / "bin" / name
+        if helper.is_file() and not helper.is_symlink():
+            artifacts[name] = measure["_file_sha256"](helper)
     for relative in executables:
         artifacts[relative] = measure["_file_sha256"](data / relative)
     bindir = data / "bin"
@@ -3999,12 +4290,13 @@ def verify_installed_home(source_data, platform, candidate, tree, repo_root, rel
         entries = list(bindir.iterdir())
     except OSError as error:
         raise _fail("installed binary is unreadable") from error
+    classified = set(artifacts) | CLASSIFIED_BIN_NAMES
     for path in entries:
         if path.is_symlink():
-            if path.name not in IDLE_HELPER_LINKS and path.name not in artifacts:
+            if path.name not in IDLE_HELPER_LINKS and path.name not in classified:
                 raise _fail("installed Home holds an unclassified binary")
             continue
-        if path.is_file() and path.name not in artifacts and path.name not in IDLE_HELPER_LINKS:
+        if path.is_file() and path.name not in classified:
             raise _fail("installed Home holds an unclassified binary")
     if release_gate:
         try:
@@ -4310,11 +4602,19 @@ class ProcessTracker:
         self.runtime_known = {}
         self.browser_known = {}
         self.child = None
+        self.census_failed = False
+
+    def _census(self):
+        try:
+            return process_table()
+        except RuntimeError:
+            self.census_failed = True
+            raise
 
     def note_browser_owner(self, proc):
         if proc is None or not isinstance(getattr(proc, "pid", None), int):
             return
-        rows = process_table()
+        rows = self._census()
         row = rows.get(proc.pid)
         if row is not None:
             self.browser_known[proc.pid] = row
@@ -4325,7 +4625,7 @@ class ProcessTracker:
         if self.finite is not None and self.finite.error:
             raise _fail("idle memory journey lost its process accounting")
         try:
-            rows = process_table()
+            rows = self._census()
         except RuntimeError as error:
             raise _fail("process census is unreadable") from error
         if _remember_owned_browser_processes(
@@ -4334,9 +4634,12 @@ class ProcessTracker:
         owned = {pid: row for pid, row in owned_processes(rows, self.runtime_pid, self.data).items()
                  if pid != os.getpid() and not _defunct(row.get("command", ""))}
         for pid, row in owned.items():
-            self.runtime_known[pid] = {
+            ident = {
                 "uid": row.get("uid"), "start": row.get("start"), "role": row.get("role"),
             }
+            if "start_ticks" in row:
+                ident["start_ticks"] = row.get("start_ticks")
+            self.runtime_known[pid] = ident
         if self.finite is not None:
             measured = getattr(self.finite, "home_group", None)
             if measured is None:
@@ -4361,19 +4664,19 @@ class ProcessTracker:
         except Exception:
             cause = RuntimeError("idle memory journey did not stop cleanly")
         try:
-            rows = process_table()
+            rows = self._census()
         except RuntimeError:
             return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
         survivors = []
         for pid, ident in list(self.runtime_known.items()):
             latest = rows.get(pid)
-            if (latest and latest.get("uid") == ident.get("uid")
-                    and latest.get("start") == ident.get("start")
+            if (latest and _same_process_identity(latest, ident)
                     and not _defunct(latest.get("command", ""))):
                 survivors.append(pid)
         try:
             discovered = owned_processes(rows, self.runtime_pid or 0, self.data)
         except RuntimeError:
+            self.census_failed = True
             return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
         for pid, row in discovered.items():
             latest = rows.get(pid)
@@ -4381,27 +4684,32 @@ class ProcessTracker:
                 continue
             ident = self.runtime_known.get(pid)
             if ident is None:
-                self.runtime_known[pid] = {
+                recorded = {
                     "uid": latest.get("uid"), "start": latest.get("start"),
                     "role": row.get("role"),
                 }
+                if "start_ticks" in latest:
+                    recorded["start_ticks"] = latest.get("start_ticks")
+                self.runtime_known[pid] = recorded
                 survivors.append(pid)
-            elif (latest.get("uid") != ident.get("uid")
-                    or latest.get("start") != ident.get("start")):
+            elif not _same_process_identity(latest, ident):
                 continue
         try:
             browsers = _remember_owned_browser_processes(
                 self.browser_known, marker=self.browser_marker)
         except RuntimeError:
+            self.census_failed = True
             return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
         if survivors or browsers:
             for sig in (signal.SIGTERM, signal.SIGKILL):
-                current = process_table()
+                try:
+                    current = self._census()
+                except RuntimeError:
+                    return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
                 for pid in list(survivors):
                     latest = current.get(pid)
                     ident = self.runtime_known.get(pid, {})
-                    if (latest and latest.get("uid") == ident.get("uid")
-                            and latest.get("start") == ident.get("start")):
+                    if latest and _same_process_identity(latest, ident):
                         try:
                             os.kill(pid, sig)
                         except OSError:
@@ -4413,12 +4721,14 @@ class ProcessTracker:
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     time.sleep(0.05)
-                    current = process_table()
+                    try:
+                        current = self._census()
+                    except RuntimeError:
+                        return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
                     survivors = [
                         pid for pid, ident in self.runtime_known.items()
                         if pid in current
-                        and current[pid].get("uid") == ident.get("uid")
-                        and current[pid].get("start") == ident.get("start")
+                        and _same_process_identity(current[pid], ident)
                         and not _defunct(current[pid].get("command", ""))
                     ]
                     browsers = _remember_owned_browser_processes(
@@ -4429,6 +4739,8 @@ class ProcessTracker:
                 return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
         if cause is not None:
             return CleanupResult(False, cause)
+        if self.census_failed:
+            return CleanupResult(False, RuntimeError("idle memory journey did not stop cleanly"))
         return CleanupResult(True, None)
 
 
@@ -4482,13 +4794,8 @@ def _idle_failure_receipt(cause, cleanup_passed, candidate=None, platform=None, 
 
 def run_perf_idle_ram(home, data, evidence, release_gate, measure):
     evidence = Path(evidence)
-    evidence.mkdir(parents=True, exist_ok=True)
-    diagnostics = PrivateDiagnostics(evidence)
+    diagnostics = None
     receipt_path = evidence / "perf-idle-ram.json"
-    if receipt_path.is_symlink() or receipt_path.exists():
-        if receipt_path.is_dir() and not receipt_path.is_symlink():
-            raise measure["PublicFailure"].fixed("idle memory evidence path is a directory")
-        receipt_path.unlink()
     destination = Path(home).parent / ("idle-ram-home-" + secrets.token_hex(16))
     owned_fixture = False
     candidate = platform = binary = None
@@ -4501,6 +4808,12 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
     source_data = Path(data)
     source_home = Path(home)
     try:
+        evidence.mkdir(parents=True, exist_ok=True)
+        diagnostics = PrivateDiagnostics(evidence)
+        if receipt_path.is_symlink() or receipt_path.exists():
+            if receipt_path.is_dir() and not receipt_path.is_symlink():
+                raise measure["PublicFailure"].fixed("idle memory evidence path is a directory")
+            receipt_path.unlink()
         try:
             require_disk_space(evidence)
         except RuntimeError as error:
@@ -4542,7 +4855,8 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
             data, platform, candidate, tree, REPO_ROOT, release_gate, measure)
         if (copied.binary_sha256 != verified.binary_sha256
                 or copied.components_sha256 != verified.components_sha256
-                or copied.capsules_sha256 != verified.capsules_sha256):
+                or copied.capsules_sha256 != verified.capsules_sha256
+                or copied.artifacts != verified.artifacts):
             raise _fail("installation receipt does not match this candidate")
         release_verified = bool(release_gate)
         try:
@@ -4555,18 +4869,16 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         number = free_port()
         address, browse = f"127.0.0.1:{number}", f"localhost:{number}"
         environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
-        if sys.platform == "linux":
+        if idle_os_name() == "linux":
             finite = FiniteRuntime(
                 home, data, address, environment, 4, isolate_home=True,
                 runtime_log=diagnostics.path("journey-runtime.private.log"),
                 census_log=diagnostics.path("census-gap.private.log"))
             tracker.finite = finite
             child = finite.start()
-        elif sys.platform == "darwin":
+        elif idle_os_name() == "darwin":
             log_path = diagnostics.path("idle-runtime.private.log")
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(log_path, flags, 0o600)
-            log = os.fdopen(descriptor, "wb")
+            log = open_private_log(log_path)
             child = subprocess.Popen([str(data / "bin/elastos"), "gateway", "--addr", address],
                                      env=environment, stdout=log, stderr=log, start_new_session=True)
         else:
@@ -4607,9 +4919,7 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
 
             def read_pid(pid, owned=owned):
                 row = owned.get(pid, {})
-                identity = None
-                if "uid" in row and "start" in row:
-                    identity = (row["uid"], row["start"])
+                identity = idle_sample_identity(row, idle_os_name()) if row else None
                 sample = measure["sample_process"]
                 try:
                     return sample(pid, identity=identity)
@@ -4625,10 +4935,11 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         if finite is not None and finite.error:
             raise _fail("idle memory journey lost its process accounting")
     except BaseException as error:
-        try:
-            diagnostics.write_traceback(error)
-        except OSError:
-            pass
+        if diagnostics is not None:
+            try:
+                diagnostics.write_traceback(error)
+            except OSError:
+                pass
         failure = _as_public_failure(error)
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             failure = _as_public_failure(error)
@@ -4646,17 +4957,23 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
                 except Exception:
                     cleanup_result = CleanupResult(
                         False, RuntimeError("idle memory journey did not stop cleanly"))
-    receipt = measure["build_idle_receipt"](
-        sample_receipt=receipt, release_gate=release_gate,
-        release_verified=release_verified, cleanup_result=cleanup_result,
-        failure=failure, candidate=candidate, platform=platform, binary_sha256=binary)
-    _write_json_atomic(receipt_path, receipt)
+        try:
+            receipt = measure["build_idle_receipt"](
+                sample_receipt=receipt, release_gate=release_gate,
+                release_verified=release_verified, cleanup_result=cleanup_result,
+                failure=failure, candidate=candidate, platform=platform, binary_sha256=binary)
+            if evidence.is_dir() and not evidence.is_symlink():
+                _write_json_atomic(receipt_path, receipt)
+        except BaseException as error:
+            if failure is None:
+                failure = _as_public_failure(error)
     if failure is not None:
         raise failure
     if not cleanup_result.passed:
         raise measure["PublicFailure"].fixed("idle memory journey did not stop cleanly")
-    if not receipt["pass"]:
-        raise measure["PublicFailure"].fixed(receipt.get("cause") or "idle memory journey failed")
+    if receipt is None or not receipt["pass"]:
+        cause = None if receipt is None else receipt.get("cause")
+        raise measure["PublicFailure"].fixed(cause or "idle memory journey failed")
 
 
 def require_message_receipt(path):

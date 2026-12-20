@@ -42,7 +42,141 @@ ROLE = re.compile(r"[a-z0-9_]{1,32}")
 PLATFORM = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 SAFE_BINARY_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 PUBLIC_FIXED_ROLES = frozenset({"runtime", "guard", "other"})
+PUBLIC_FAILURE_GENERIC = "idle memory journey failed"
+PUBLIC_FAILURE_EXACT = frozenset({
+    PUBLIC_FAILURE_GENERIC,
+    "Mac timing series requires three fresh journeys",
+    "build provenance receipt is invalid",
+    "build provenance receipt is missing",
+    "build provenance receipt is not a regular file",
+    "build provenance receipt is unreadable",
+    "cgroup memory sample is unexpected",
+    "cgroup memory sample is unreadable",
+    "component manifest is unreadable",
+    "finite installed journey requires Linux pidfds",
+    "finite journey kernel limits differ",
+    "finite journey process census differs",
+    "the browser process could not be checked",
+    "performance budget file is unreadable",
+    "fixture signing failed",
+    "idle memory cgroup census is unreadable",
+    "idle memory cgroup isolation failed",
+    "idle memory evidence path is a directory",
+    "idle memory journey candidate is unreadable",
+    "idle memory journey did not stop cleanly",
+    "idle memory journey is unavailable on this operating system",
+    "idle memory journey is unavailable on this platform",
+    "idle memory journey lost its process accounting",
+    "idle memory journey needs an installed Home",
+    "idle memory journey requires a fresh Home",
+    "idle memory sample is incomplete",
+    "idle memory sample is not a byte count",
+    "idle memory sample names no binary",
+    "idle memory sample names no candidate",
+    "idle memory sample names no platform",
+    "installation receipt conflicts with build provenance",
+    "installation receipt conflicts with release build provenance",
+    "installation receipt does not match this candidate",
+    "installation receipt is not a regular file",
+    "installation receipt is unreadable",
+    "installation receipt names no binary",
+    "installation receipt names no platform",
+    "installed Home component has no release check",
+    "installed Home component holds a link",
+    "installed Home component is missing",
+    "installed Home component is unreadable",
+    "installed Home did not become healthy",
+    "installed Home health deadline",
+    "installed Home holds an unclassified binary",
+    "installed binary does not match its receipt",
+    "installed binary is not a regular file",
+    "installed binary is unreadable",
+    "installed component manifest has no Home profile",
+    "installed component manifest is invalid",
+    "installed component manifest is unreadable",
+    "installed journey requires a 2 GiB free disk reserve",
+    "installed release binary is missing",
+    "owned process list disagrees with the Home cgroup",
+    "owned process list is empty",
+    "owned process list is missing the runtime",
+    "owned process memory sample is missing",
+    "passkey registration failed",
+    "performance budget does not match this candidate",
+    "performance budget file is unreadable",
+    "performance budget has no home idle memory limit",
+    "performance budget is unreadable",
+    "physical footprint sample failed",
+    "physical footprint sample is empty",
+    "physical footprint sample is truncated",
+    "physical footprint sample is unavailable",
+    "process census is unreadable",
+    "process identity is unreadable",
+    "process memory map is unreadable",
+    "process memory sample has no proportional total",
+    "process memory sample has no resident total",
+    "process memory sample is missing",
+    "process memory sample is unavailable",
+    "process memory status is unreadable",
+    "resident memory sample failed",
+    "resident memory sample is empty",
+    "the browser process could not be checked",
+    "the browser process is still running",
+})
+PUBLIC_FAILURE_PATTERNS = (
+    re.compile(r"[A-Za-z0-9 ._-]+ repeats a key"),
+    re.compile(r"[A-Za-z0-9 ._-]+ is unreadable"),
+    re.compile(r"installed provider is missing: [a-z0-9, -]+"),
+    re.compile(r"installed provider did not start: [a-z0-9, -]+"),
+    re.compile(r"installed Home component is missing: [a-z0-9, -]+"),
+    re.compile(r"installed Home component has no release check: [a-z0-9-]+"),
+    re.compile(r"installed Home component holds a link: [a-z0-9-]+"),
+    re.compile(r"installed release binary is missing: [a-z0-9, ./_-]+"),
+    re.compile(
+        r"installed binary(?: [A-Za-z0-9._/-]+)? "
+        r"(?:does not match its receipt|does not match its build provenance|"
+        r"has no build provenance|is a debug build|is not a release build|"
+        r"did not use shipped release settings)"),
+    re.compile(r"idle memory is over the [0-9]+ MiB home budget"),
+    re.compile(
+        r"installation receipt platform [a-z0-9-]+ does not match host [a-z0-9-]+"),
+    re.compile(
+        r"installed Home did not become healthy \((?:exit -?[0-9]+|signal [0-9]+)\)"),
+    re.compile(r"finite journey [a-z0-9][a-z0-9 ,'-]{0,80}"),
+)
 _LIB = None
+
+
+def public_failure_text(sentence):
+    """Return a publishable sentence. Paths and unknown text become the generic cause."""
+    if not isinstance(sentence, str):
+        return PUBLIC_FAILURE_GENERIC
+    text = sentence.strip()
+    if not text or "/" in text or "\\" in text or ".." in text:
+        return PUBLIC_FAILURE_GENERIC
+    if text in PUBLIC_FAILURE_EXACT:
+        return text
+    if any(pattern.fullmatch(text) for pattern in PUBLIC_FAILURE_PATTERNS):
+        return text
+    return PUBLIC_FAILURE_GENERIC
+
+
+def canonical_start(value):
+    """Collapse ps lstart padding so census and sampler share one Darwin identity."""
+    if not isinstance(value, str) or not value.strip():
+        raise MeasurementError("owned process memory sample is missing")
+    return " ".join(value.split())
+
+
+def canonical_pid_identity(uid, start, start_ticks=None, platform=None):
+    """Linux identity is (uid, start ticks). Darwin identity is (uid, canonical lstart)."""
+    host = sys.platform if platform is None else platform
+    if type(uid) is not int or uid < 0:
+        raise MeasurementError("owned process memory sample is missing")
+    if host == "linux" or (isinstance(host, str) and host.startswith("linux")):
+        if type(start_ticks) is not int or start_ticks < 0:
+            raise MeasurementError("owned process memory sample is missing")
+        return uid, start_ticks
+    return uid, canonical_start(start)
 
 
 class PublicFailure(RuntimeError):
@@ -50,9 +184,7 @@ class PublicFailure(RuntimeError):
 
     @classmethod
     def fixed(cls, sentence):
-        if not isinstance(sentence, str) or not sentence.strip():
-            return cls("idle memory journey failed")
-        return cls(sentence)
+        return cls(public_failure_text(sentence))
 
     @classmethod
     def for_components(cls, template, names):
@@ -360,7 +492,8 @@ def _pid_identity(pid, proc_root=None):
     parts = line.split(None, 1)
     if len(parts) != 2:
         raise MeasurementError("owned process memory sample is missing")
-    return parse_ascii_uint(parts[0], "owned process memory sample is missing"), parts[1]
+    return (parse_ascii_uint(parts[0], "owned process memory sample is missing"),
+            canonical_start(parts[1]))
 
 
 def _assert_pid_identity(pid, identity, proc_root=None):
@@ -368,6 +501,8 @@ def _assert_pid_identity(pid, identity, proc_root=None):
         return
     uid, start = identity
     observed = _pid_identity(pid, proc_root)
+    if isinstance(start, str):
+        start = canonical_start(start)
     if observed != (uid, start):
         raise MeasurementError("owned process memory sample is missing")
 
@@ -687,7 +822,15 @@ def _read_build_provenance(root):
             or not parsed["binaries"]):
         raise MeasurementError("build provenance receipt is invalid")
     for name, entry in parsed["binaries"].items():
-        if not isinstance(name, str) or not isinstance(entry, dict) or set(entry) != PROVENANCE_ENTRY_KEYS:
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            raise MeasurementError("build provenance receipt is invalid")
+        keys = set(entry)
+        if _kubo_digest_only_name(name) and keys == {"sha256"}:
+            digest = entry.get("sha256")
+            if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+                raise MeasurementError("build provenance receipt is invalid")
+            continue
+        if keys != PROVENANCE_ENTRY_KEYS:
             raise MeasurementError("build provenance receipt is invalid")
     return parsed["binaries"]
 
@@ -769,11 +912,36 @@ def _executable_path(relative):
             and not any(part in (".", "..") for part in relative.split("/")))
 
 
+SOURCE_HOME_BROWSER_BIN = frozenset({
+    "browser-vm-engine-supervisor",
+    "browser-vm-engine-supervisor.mjs",
+    "browser-vm-control-service",
+    "browser-vm-control-service.mjs",
+    "browser-vm-remote-vz-launcher",
+    "browser-vm-remote-vz-launcher.mjs",
+    "browser-vm-local-crosvm-launcher",
+    "browser-vm-local-crosvm-launcher.mjs",
+    "browser-vm-prepare-rootfs-pool",
+    "browser-vm-prepare-rootfs-pool.mjs",
+})
+
+
 def _classified_bin_name(name):
     return (
         _release_binary_name(name)
         or name in ("kubo",)
+        or name in SOURCE_HOME_BROWSER_BIN
     )
+
+
+def _cargo_provenance_name(name):
+    """Browser helper scripts are checksummed separately from Cargo provenance."""
+    return name not in SOURCE_HOME_BROWSER_BIN
+
+
+def _kubo_digest_only_name(name):
+    """Kubo is a Go build. Both the bin copy and the capsule ipfs binary qualify."""
+    return name in ("kubo", "capsules/kubo/ipfs")
 
 
 def assert_release_binaries(data, required_binaries=None, executables=None, artifacts=None):
@@ -802,10 +970,14 @@ def assert_release_binaries(data, required_binaries=None, executables=None, arti
         if not path.is_file():
             continue
         if artifacts is not None:
+            if path.name in SOURCE_HOME_BROWSER_BIN:
+                continue
             if path.name in artifacts or _classified_bin_name(path.name):
                 binaries[path.name] = path
             else:
                 raise MeasurementError("installed Home holds an unclassified binary")
+            continue
+        if path.name in SOURCE_HOME_BROWSER_BIN:
             continue
         if _classified_bin_name(path.name) or _release_binary_name(path.name):
             binaries[path.name] = path
@@ -822,15 +994,24 @@ def assert_release_binaries(data, required_binaries=None, executables=None, arti
         digests[name] = _file_sha256(path)
     for relative in sorted(executables):
         digests[relative] = _file_sha256(root / relative)
+    cargo_artifacts = None
     if artifacts is not None:
-        if set(artifacts) != set(digests):
+        cargo_artifacts = {
+            name: digest for name, digest in artifacts.items()
+            if _cargo_provenance_name(name)
+        }
+        if set(cargo_artifacts) != set(digests):
             raise MeasurementError("installed release binary is missing")
-        for name, digest in artifacts.items():
+        for name, digest in cargo_artifacts.items():
             if digests.get(name) != digest:
                 raise MeasurementError(_binary_provenance_error(name, "does not match its receipt"))
     display = executables
     provenance = _read_build_provenance(root)
-    if artifacts is not None and set(provenance) != set(digests):
+    cargo_provenance = {
+        name: entry for name, entry in provenance.items()
+        if _cargo_provenance_name(name)
+    }
+    if artifacts is not None and set(cargo_provenance) != set(digests):
         raise MeasurementError("build provenance receipt is invalid")
     for name, actual in sorted(digests.items()):
         entry = provenance.get(name)
@@ -839,6 +1020,8 @@ def assert_release_binaries(data, required_binaries=None, executables=None, arti
         expected = entry.get("sha256")
         if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected) or expected != actual:
             raise MeasurementError(_binary_provenance_error(name, "does not match its build provenance", display))
+        if _kubo_digest_only_name(name) and set(entry) == {"sha256"}:
+            continue
         profile = entry.get("cargo_profile")
         if profile == "dev":
             raise MeasurementError(_binary_provenance_error(name, "is a debug build", display))
@@ -847,7 +1030,7 @@ def assert_release_binaries(data, required_binaries=None, executables=None, arti
         if entry.get("release_settings") != "shipped" or entry.get("profile_overrides") != []:
             raise MeasurementError(_binary_provenance_error(name, "did not use shipped release settings", display))
     missing_recorded = []
-    for name in provenance:
+    for name in cargo_provenance:
         if not isinstance(name, str) or not name or name in (".", ".."):
             raise MeasurementError("build provenance receipt is invalid")
         if "/" in name and not _executable_path(name):
@@ -875,7 +1058,8 @@ def build_idle_receipt(*, sample_receipt, release_gate, release_verified, cleanu
     sample_passed = bool(receipt.get("pass")) if sample_receipt is not None else False
     cause = None
     if failure is not None:
-        cause = str(failure) if isinstance(failure, PublicFailure) else "idle memory journey failed"
+        cause = (public_failure_text(str(failure)) if isinstance(failure, PublicFailure)
+                 else PUBLIC_FAILURE_GENERIC)
     elif not cleanup_passed:
         cause = "idle memory journey did not stop cleanly"
     elif sample_receipt is not None and not sample_passed:
