@@ -14059,12 +14059,147 @@ pub(crate) mod tests {
         }
     }
 
+    /// The hosted rows pass the 120 s budget. Reverting the call site to
+    /// the old 20 s deadline fails this test. Needles are built here so
+    /// this file does not match itself.
+    #[test]
+    fn hosted_agent_rows_keep_the_120s_row_budget() {
+        let rows = include_str!("resource_bridge/tests/hosted_agent_rows.rs");
+        let seam = include_str!("api/model_provider_egress_tests/hosted_forward.rs");
+        hosted_row_budget_pin(rows, seam).unwrap_or_else(|reason| panic!("{reason}"));
+
+        let call = ["with_hosted_", "broker_timeout("].concat();
+        let budget = ["HOSTED_ROW_", "TIMEOUT"].concat();
+        let old = ["from_secs(", "20)"].concat();
+        let secs = ["from_secs(", "120)"].concat();
+        let finish = ["broker.", "finish_spawn()"].concat();
+        let timeout = ["tokio::time::", "timeout(budget"].concat();
+        let cleanup = ["bridge.", "shutdown()"].concat();
+        assert!(
+            rows.contains(&call),
+            "search word {call} did not fire on the rows file"
+        );
+        assert!(
+            rows.contains(&budget),
+            "search word {budget} did not fire on the rows file"
+        );
+        assert!(
+            !rows.contains(&old),
+            "the rows file still names the old 20 s deadline"
+        );
+        assert!(
+            seam.contains(&secs),
+            "search word {secs} did not fire on the seam file"
+        );
+        assert!(
+            seam.contains(&finish),
+            "search word {finish} did not fire on the seam file"
+        );
+        assert!(
+            seam.contains(&timeout),
+            "search word {timeout} did not fire on the seam file"
+        );
+        assert!(
+            seam.contains(&cleanup),
+            "search word {cleanup} did not fire on the seam file"
+        );
+
+        let without_call = rows.replace(&call, "with_other_timeout(");
+        assert!(
+            hosted_row_budget_pin(&without_call, seam).is_err(),
+            "removing the broker timeout call did not fail the pin"
+        );
+        let reverted = rows.replace(&budget, &format!("std::time::Duration::{old}"));
+        assert!(
+            hosted_row_budget_pin(&reverted, seam).is_err(),
+            "reverting the row budget to 20 s did not fail the pin"
+        );
+        let injected = format!("{rows}\n            std::time::Duration::{old},\n");
+        assert!(
+            hosted_row_budget_pin(&injected, seam).is_err(),
+            "injecting from_secs(20) did not fail the pin"
+        );
+        let short = seam.replace(&secs, &old);
+        assert!(
+            hosted_row_budget_pin(rows, &short).is_err(),
+            "reverting the seam constant to 20 s did not fail the pin"
+        );
+        let held = seam.replace(&finish, "()");
+        assert!(
+            hosted_row_budget_pin(rows, &held).is_err(),
+            "removing finish_spawn did not fail the pin"
+        );
+        let swapped = seam.replacen(
+            &format!("{finish};\n    if let Some(bridge)"),
+            "if let Some(bridge)",
+            1,
+        );
+        assert!(
+            hosted_row_budget_pin(rows, &swapped).is_err(),
+            "holding the spawn slot across cleanup did not fail the pin"
+        );
+    }
+
     /// True when this file declares the hosted rows module. The needle is
     /// built here so this test's own text is not that declaration.
     fn declares_hosted_rows_module(source: &str) -> bool {
         let name = format!("{}{}", "hosted_agent_", "rows");
         let line = format!("mod {name};");
         source.lines().any(|item| item.trim() == line)
+    }
+
+    /// True when the hosted rows pass `HOSTED_ROW_TIMEOUT`, the seam keeps
+    /// the 120 s constant, the fixture releases the spawn slot, and the
+    /// seam drops that slot before cleanup.
+    fn hosted_row_budget_pin(rows: &str, seam: &str) -> Result<(), String> {
+        let call = ["with_hosted_", "broker_timeout("].concat();
+        let budget = ["HOSTED_ROW_", "TIMEOUT"].concat();
+        let old = ["from_secs(", "20)"].concat();
+        let secs = ["from_secs(", "120)"].concat();
+        let finish = ["broker.", "finish_spawn()"].concat();
+        let timeout = ["tokio::time::", "timeout(budget"].concat();
+        let cleanup = ["bridge.", "shutdown()"].concat();
+        let at = rows
+            .find(&call)
+            .ok_or_else(|| format!("the rows file does not call {call}"))?;
+        let after = rows[at + call.len()..].trim_start();
+        if !after.starts_with(&budget) {
+            return Err(format!(
+                "the hosted row budget is not {budget}: {}",
+                after.lines().next().unwrap_or("")
+            ));
+        }
+        if rows.contains(&old) {
+            return Err("the rows file still names the old 20 s deadline".to_string());
+        }
+        let declared = ["HOSTED_ROW_", "TIMEOUT: Duration = Duration::"].concat();
+        if !seam.contains(&format!("{declared}{secs}")) {
+            return Err(format!("the seam constant is not {secs}"));
+        }
+        let fixture = seam
+            .find("async fn forward_hosted_text_for_test")
+            .ok_or_else(|| "the seam file has no hosted fixture".to_string())?;
+        let fixture_body = &seam[fixture..];
+        let fixture_end = fixture_body
+            .find("\n#[tokio::test]")
+            .unwrap_or(fixture_body.len());
+        if !fixture_body[..fixture_end].contains(&finish) {
+            return Err("the hosted fixture does not release the spawn slot".to_string());
+        }
+        let timed = seam
+            .find(&timeout)
+            .ok_or_else(|| format!("the seam does not call {timeout}"))?;
+        let after_timeout = &seam[timed..];
+        let released = after_timeout
+            .find(&finish)
+            .ok_or_else(|| "the seam does not release the spawn slot after the row".to_string())?;
+        let cleaned = after_timeout
+            .find(&cleanup)
+            .ok_or_else(|| "the seam does not shut the provider down after the row".to_string())?;
+        if released > cleaned {
+            return Err("the seam holds the spawn slot across provider cleanup".to_string());
+        }
+        Ok(())
     }
 
     /// A stored-record refusal uses its own code. The lock-order sentence
