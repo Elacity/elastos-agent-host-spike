@@ -52,16 +52,21 @@ pub(super) fn approval_for_launch(
 
 #[derive(Debug)]
 enum LockFailure {
-    Removed,
-    Cancelled,
+    Removed(anyhow::Error),
+    Cancelled(anyhow::Error),
 }
 impl std::fmt::Display for LockFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let action = match self {
-            Self::Removed => "The wallet method was removed.",
-            Self::Cancelled => "Wallet sign-in was cancelled.",
+        let (action, error) = match self {
+            Self::Removed(error) => ("The wallet method was removed.", error),
+            Self::Cancelled(error) => ("Wallet sign-in was cancelled.", error),
         };
-        write!(f, "{action} The wallet provider did not confirm the lock.")
+        #[cfg(unix)]
+        if let Some(detail) = error.downcast_ref::<crate::wallet_key_custody::LockFailure>() {
+            return write!(f, "{action} {}.", detail.to_string().trim_end_matches('.'));
+        }
+        let _ = error;
+        write!(f, "{action} Home could not finish the lock.")
     }
 }
 impl std::error::Error for LockFailure {}
@@ -94,8 +99,8 @@ fn response<T: Serialize>(result: anyhow::Result<T>) -> Response {
             .into_response(),
         Err(error) if error.is::<LockFailure>() => {
             let status = match error.downcast_ref::<LockFailure>().expect("lock failure") {
-                LockFailure::Removed => "removed",
-                LockFailure::Cancelled => "cancelled",
+                LockFailure::Removed(_) => "removed",
+                LockFailure::Cancelled(_) => "cancelled",
             };
             (
                 StatusCode::CONFLICT,
@@ -191,12 +196,16 @@ pub(super) async fn method_complete(
             super::drop_frame_shells_for(&a.principal_id).await;
         }
         let locked = if result["status"] == "removed" {
-            super::super::auth_gateway::lock_wallet_when_no_owner_remains(&state).await
+            super::super::auth_gateway::lock_wallet_when_no_owner_remains(
+                &state,
+                Some(&a.principal_id),
+            )
+            .await
         } else {
             Ok(())
         };
         let retired = gateway_walletconnect::retire_inactive_attempts(&state).await;
-        locked.map_err(|_| LockFailure::Removed)?;
+        locked.map_err(LockFailure::Removed)?;
         retired?;
         Ok::<_, anyhow::Error>(result)
     }
@@ -325,12 +334,16 @@ pub(super) async fn cancel(
         )?;
         // Cancelling a committed sign-in revokes its session; that person's
         // cached frame shells go before any later step can fail.
-        if let Some(principal) = revoked {
-            super::drop_frame_shells_for(&principal).await;
+        if let Some(principal) = revoked.as_deref() {
+            super::drop_frame_shells_for(principal).await;
         }
-        let locked = super::super::auth_gateway::lock_wallet_when_no_owner_remains(&state).await;
+        let locked = super::super::auth_gateway::lock_wallet_when_no_owner_remains(
+            &state,
+            revoked.as_deref(),
+        )
+        .await;
         let retired = gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await;
-        locked.map_err(|_| LockFailure::Cancelled)?;
+        locked.map_err(LockFailure::Cancelled)?;
         retired?;
         Ok::<_, anyhow::Error>(json!({"status":"cancelled"}))
     }

@@ -71,6 +71,7 @@ impl AttachShells {
 /// Shared state for the attach endpoint.
 #[derive(Clone)]
 pub struct AttachState {
+    pub data_dir: Option<std::path::PathBuf>,
     pub session_registry: Arc<SessionRegistry>,
     /// The expected secret (from runtime-coords.json).
     pub secret: String,
@@ -84,23 +85,11 @@ pub struct AttachRequest {
     /// Requested scope: "shell" or "client" (default: "client").
     #[serde(default = "default_scope")]
     pub scope: String,
-    /// The principal a frame shell is bound to. Empty for every other attach.
-    ///
-    /// The holder of the attach secret, the reader of runtime-coords.json, can
-    /// POST any principal string. This handler stores that string on the new
-    /// shell token. AttachState carries the session registry, the secret, and
-    /// the shell notes. The session it creates is owned by the device DID
-    /// (`local_session_owner`). Home launch records and the Home person do not
-    /// reach this handler, so a principal those records would not name is
-    /// accepted. `home_attach_frame_shell` is the gateway mint: it posts only
-    /// the principal on the verified `HomeLaunchTokenContext`, and a caller of
-    /// that function cannot supply a different one. A later frame read with
-    /// the shell token returns the frame for the principal stored here. The
-    /// query principal is ignored. A second process that holds the same secret
-    /// can POST a principal these records do not name, and this handler
-    /// accepts that post.
+    /// Legacy field. Runtime only accepts an empty value.
     #[serde(default)]
     pub principal: String,
+    /// Gateway carries the signed Home credential only for a frame shell.
+    pub home_token: Option<String>,
 }
 
 fn default_scope() -> String {
@@ -120,13 +109,24 @@ pub async fn attach(
     State(state): State<AttachState>,
     Json(body): Json<AttachRequest>,
 ) -> impl IntoResponse {
-    if body.secret != state.secret {
+    if body.secret != state.secret || !body.principal.is_empty() {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "invalid attach secret"})),
+            Json(serde_json::json!({"error": "invalid attach request"})),
         )
             .into_response();
     }
+
+    let principal = match (body.home_token, state.data_dir, body.scope.as_str()) {
+        (None, _, _) => None,
+        (Some(token), Some(dir), "shell") => {
+            let Ok(id) = crate::api::gateway::verify_frame_principal(&dir, &token) else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            Some(id)
+        }
+        _ => return StatusCode::FORBIDDEN.into_response(),
+    };
 
     let session_type = match body.scope.as_str() {
         "shell" => SessionType::Shell,
@@ -137,10 +137,10 @@ pub async fn attach(
         .session_registry
         .create_session(session_type, None)
         .await;
-    if session.is_shell() && !body.principal.is_empty() {
+    if let Some(principal) = principal {
         // The dropped shell is a dead session. The next poll is 401 and
         // attaches once more. An ordinary shell is not in this list.
-        if let Some(old) = state.shells.note_frame(&session.token, &body.principal) {
+        if let Some(old) = state.shells.note_frame(&session.token, &principal) {
             state.session_registry.invalidate_session(&old).await;
         }
     }
@@ -164,6 +164,7 @@ mod tests {
 
     fn test_router(secret: &str) -> Router {
         let state = AttachState {
+            data_dir: None,
             session_registry: Arc::new(SessionRegistry::new(Arc::new(AuditLog::new()))),
             secret: secret.to_string(),
             shells: AttachShells::default(),
@@ -171,6 +172,113 @@ mod tests {
         Router::new()
             .route("/api/auth/attach", post(attach))
             .with_state(state)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attach_uses_configured_home_on_both_server_routers() {
+        use crate::api::server::{build_router, ServerConfig};
+        use elastos_runtime::capability::{
+            CapabilityManager, CapabilityStore, PendingRequestStore,
+        };
+        use elastos_runtime::primitives::metrics::MetricsManager;
+
+        if !crate::binaries::run_isolated(
+            "api::handlers::attach::tests::attach_uses_configured_home_on_both_server_routers",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_DATA_HOME", home.path().join("default"));
+        std::env::remove_var("ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR");
+        let dir = tempfile::tempdir().unwrap();
+        let default = crate::sources::default_data_dir();
+        assert!(default.starts_with(home.path()));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&default)
+            .unwrap();
+        assert!(!crate::api::auth_gateway::owner_setup_completed(&default).unwrap());
+        let mut auth = crate::auth::AuthState::default();
+        auth.owner_setup_completed_at = Some(1);
+        crate::auth::save_auth_state(dir.path(), &auth, None).unwrap();
+        for agents_only in [false, true] {
+            let storage =
+                elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                    .await
+                    .unwrap();
+            let audit = Arc::new(AuditLog::new());
+            let store = Arc::new(CapabilityStore::new());
+            let app = build_router(ServerConfig {
+                runtime: Arc::new(crate::runtime::Runtime::with_providers_and_component(
+                    Arc::new(storage),
+                    vec![],
+                    None,
+                )),
+                session_registry: Arc::new(SessionRegistry::new(audit.clone())),
+                capability_manager: Arc::new(CapabilityManager::new(
+                    store.clone(),
+                    audit.clone(),
+                    Arc::new(MetricsManager::new()),
+                )),
+                capability_store: store,
+                pending_store: Arc::new(PendingRequestStore::new(audit.clone())),
+                audit_log: Some(audit),
+                namespace_store: None,
+                provider_registry: None,
+                identity_state: None,
+                docs_dir: None,
+                addr: "127.0.0.1:0".into(),
+                capsule_dir: None,
+                data_dir: Some(dir.path().into()),
+                local_apps_dir: None,
+                tls_config: None,
+                supervisor: None,
+                ready_tx: None,
+                attach_secret: Some("test-secret".into()),
+                host_helpers: vec![],
+                agents_only,
+                listener: None,
+            })
+            .unwrap();
+            for principal in [
+                "",
+                "person:local:unknown",
+                "person:other",
+                "device:did:x",
+                "agent:v2:x",
+                "other",
+            ] {
+                let expected = if principal.is_empty() {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                let body = serde_json::json!({
+                    "secret":"test-secret",
+                    "scope":"shell",
+                    "principal":principal
+                });
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/auth/attach")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "agents_only={agents_only} principal={principal}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -244,6 +352,7 @@ mod tests {
         let registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
 
         let attach_state = AttachState {
+            data_dir: None,
             session_registry: registry.clone(),
             secret: "the-secret".to_string(),
             shells: AttachShells::default(),

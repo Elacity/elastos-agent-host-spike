@@ -19,6 +19,10 @@ impl VerifiedAuth {
     pub(crate) fn protections(&self) -> &[PrincipalRootProtectionV1] {
         &self.state.principal_root_protections
     }
+
+    pub(crate) fn owner_setup_completed(&self) -> bool {
+        super::setup_lifecycle::setup_closed(&self.state)
+    }
 }
 
 /// Read and check Auth once. The device key is read only when a chain or an
@@ -138,7 +142,10 @@ impl SessionGrantView {
 /// Only a current Home owner can keep custody open. Wallet sign-in has
 /// already checked its method against this same verified Auth snapshot.
 #[cfg(unix)]
-pub(crate) fn owner_session_remains(data_dir: &Path) -> bool {
+pub(crate) fn owner_session_remains(
+    data_dir: &Path,
+    within_idle: impl Fn(&StoredAuthSession, u64) -> bool,
+) -> bool {
     let Ok(view) = SessionGrantView::read(data_dir) else {
         return false;
     };
@@ -148,6 +155,7 @@ pub(crate) fn owner_session_remains(data_dir: &Path) -> bool {
         let grant = &stored.grant;
         stored.revoked_at.is_none()
             && grant.expires_at > now
+            && within_idle(stored, now)
             && grant.apps.iter().any(|app| app == "home")
             && quarantine_reason(state, &grant.principal_id).is_none()
             && state.principals.iter().any(|person| {
@@ -656,6 +664,14 @@ fn readiness_from_snapshot(
         return Err(unencrypted.into());
     }
     Ok(preflight.notices.iter().map(ToString::to_string).collect())
+}
+
+#[cfg(unix)]
+pub(super) use super::recovery_archive_custody::existing_archive_key;
+
+#[cfg(not(unix))]
+pub(super) fn existing_archive_key(_: &Path) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
+    Err(unsupported_on_this_platform())
 }
 
 pub(super) fn recovery_kit_archive(

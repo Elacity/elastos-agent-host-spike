@@ -74,7 +74,7 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     Some(value)
 }
 
-pub(super) fn same_gateway_origin(headers: &HeaderMap) -> bool {
+fn same_gateway_origin(headers: &HeaderMap) -> bool {
     let Some(host) = single_header(headers, "host") else {
         return false;
     };
@@ -160,8 +160,8 @@ fn sign_in_route(path: &str, method: &Method) -> bool {
                     | "/api/auth/wallet/cancel"
                     | "/api/auth/owner-recovery/begin"
                     | "/api/auth/owner-recovery/complete"
-                    | "/api/auth/home/unlock"
             )
+            | ("GET", "/api/auth/home/lock-status")
     )
 }
 
@@ -343,7 +343,27 @@ pub(super) async fn gateway_admission(
     // The wallet attempt and WalletConnect transport routes skip this gate;
     // each checks its own admission, and the launch-token binding they reach
     // refuses an agent principal.
+    #[cfg(unix)]
+    let home_keys = method == Method::POST
+        && matches!(
+            path,
+            "/api/auth/home/lock" | "/api/auth/home/unlock" | "/api/auth/home/wrap-keys"
+        );
+    #[cfg(not(unix))]
+    let home_keys = false;
+    #[cfg(unix)]
+    if home_keys
+        && super::super::home_lock_gateway::owner_session(
+            &state.data_dir,
+            headers,
+            path == "/api/auth/home/wrap-keys",
+        )
+        .is_err()
+    {
+        return refused();
+    }
     if !public
+        && !home_keys
         && !sign_in
         && !wallet_attempt
         && !ticket
@@ -392,7 +412,7 @@ pub(super) async fn gateway_admission(
             Err(_) => return refused(),
         }
     }
-    if sign_in && method == Method::POST {
+    if (sign_in || home_keys) && method == Method::POST {
         let peer = request
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()

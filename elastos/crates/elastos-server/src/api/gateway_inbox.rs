@@ -934,6 +934,7 @@ async fn dispatch_inbox_action(
             },
         )
         .await?;
+        clear_tx_consent(data_dir, authority, request_id);
         let dismissed = wallet_approval_is_dismissal(&rejected["approval_request"]);
         append_wallet_approval_audit(
             data_dir,
@@ -1295,6 +1296,62 @@ impl std::fmt::Display for PlaneStatus {
 
 impl std::error::Error for PlaneStatus {}
 
+pub async fn preview_inbox(
+    data: &std::path::Path,
+    approve: Option<String>,
+    deny: Option<String>,
+) -> anyhow::Result<()> {
+    let coords =
+        crate::runtime_control::preview_coords(data).context("Start a local web preview first.")?;
+    let result = answer_preview_inbox(&coords, approve, deny).await;
+    release_preview_shell(&coords).await;
+    result
+}
+
+async fn answer_preview_inbox(
+    coords: &crate::runtime_control::RuntimeCoords,
+    approve: Option<String>,
+    deny: Option<String>,
+) -> anyhow::Result<()> {
+    let pending = read_pending(coords).await?;
+    if let Some(id) = approve.as_ref().or(deny.as_ref()) {
+        let current = pending.iter().any(|ask| &ask.request_id == id);
+        anyhow::ensure!(current, "Request is no longer pending.");
+        let answer = decide_capability(coords, id, approve.is_some()).await?;
+        println!("{answer}");
+    } else if pending.is_empty() {
+        println!("No pending preview requests.");
+    } else {
+        for ask in pending {
+            let resource = ask.resource.escape_debug();
+            println!("{}  {}  {resource}", ask.request_id, ask.action);
+        }
+        println!("Use elastos inbox --approve ID or elastos inbox --deny ID.");
+    }
+    Ok(())
+}
+
+async fn release_preview_shell(coords: &crate::runtime_control::RuntimeCoords) {
+    let token = shell_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&coords.api_url).cloned());
+    let Some(token) = token else {
+        return;
+    };
+    if let Ok(client) = crate::tls_provider::reqwest_client_builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        let _ = client
+            .post(format!("{}/api/auth/detach", coords.api_url))
+            .bearer_auth(token)
+            .send()
+            .await;
+    }
+    forget_shell_url(&coords.api_url);
+}
+
 async fn decide_capability(
     coords: &crate::runtime_control::RuntimeCoords,
     request_id: &str,
@@ -1303,7 +1360,6 @@ async fn decide_capability(
     let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()?;
-    let shell = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
     let (path, body, done) = if approve {
         (
             "grant",
@@ -1321,12 +1377,23 @@ async fn decide_capability(
             "Denied.",
         )
     };
-    let response = client
+    let mut shell = cached_shell(&client, coords).await?;
+    let mut response = client
         .post(format!("{}/api/capability/{path}", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
         .json(&body)
         .send()
         .await?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        forget_shell_url(&coords.api_url);
+        shell = cached_shell(&client, coords).await?;
+        response = client
+            .post(format!("{}/api/capability/{path}", coords.api_url))
+            .header(AUTHORIZATION, format!("Bearer {shell}"))
+            .json(&body)
+            .send()
+            .await?;
+    }
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -2055,5 +2122,99 @@ mod tests {
             message: "runtime failed".to_string(),
         });
         assert!(!plane_conflict(&other));
+    }
+
+    /// A preview Inbox command is one process. It attaches a shell to read or
+    /// decide, then releases that shell before it returns. The next command
+    /// attaches again instead of leaving the previous session idle.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_inbox_detaches_its_shell_before_returning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let attaches = Arc::new(AtomicUsize::new(0));
+        let detaches = Arc::new(AtomicUsize::new(0));
+        let bearers = Arc::new(Mutex::new(Vec::new()));
+        let attach_count = Arc::clone(&attaches);
+        let detach_count = Arc::clone(&detaches);
+        let detach_bearers = Arc::clone(&bearers);
+        let app = axum::Router::new()
+            .route(
+                "/api/auth/attach",
+                axum::routing::post(move || {
+                    let attach_count = Arc::clone(&attach_count);
+                    async move {
+                        attach_count.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "token": "preview-shell" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/capability/pending",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "requests": [] })) }),
+            )
+            .route(
+                "/api/auth/detach",
+                axum::routing::post(move |headers: axum::http::HeaderMap| {
+                    let detach_count = Arc::clone(&detach_count);
+                    let detach_bearers = Arc::clone(&detach_bearers);
+                    async move {
+                        detach_count.fetch_add(1, Ordering::SeqCst);
+                        if let Some(value) = headers.get(axum::http::header::AUTHORIZATION) {
+                            if let Ok(text) = value.to_str() {
+                                detach_bearers.lock().unwrap().push(text.to_string());
+                            }
+                        }
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut ready = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            ready,
+            "preview inbox test server did not accept a connection"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (_secret, guard) = crate::runtime_control::publish_preview(dir.path(), addr).unwrap();
+        let url = format!("http://{addr}");
+        preview_inbox(dir.path(), None, None).await.unwrap();
+        preview_inbox(dir.path(), None, None).await.unwrap();
+        drop(guard);
+        server.abort();
+        assert_eq!(
+            detaches.load(Ordering::SeqCst),
+            2,
+            "each preview inbox run detaches the shell it attached"
+        );
+        assert_eq!(
+            bearers.lock().unwrap().as_slice(),
+            [
+                "Bearer preview-shell".to_string(),
+                "Bearer preview-shell".to_string()
+            ],
+            "preview inbox detaches the shell token from that run"
+        );
+        assert_eq!(
+            attaches.load(Ordering::SeqCst),
+            2,
+            "forgetting the shell makes the next run attach again"
+        );
+        assert!(
+            shell_cache().lock().unwrap().get(&url).is_none(),
+            "preview inbox kept the shell token for {url}"
+        );
     }
 }

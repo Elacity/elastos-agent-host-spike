@@ -6519,7 +6519,7 @@ impl MockWalletProvider {
                 let payload = request.get("payload").cloned().unwrap_or_else(|| json!({}));
                 let payload_bytes = serde_json::to_vec(&payload)
                     .map_err(|err| ProviderError::Provider(err.to_string()))?;
-                let payload_hash = format!("0x{}", hex::encode(Keccak256::digest(&payload_bytes)));
+                let payload_hash = format!("0x{}", hex::encode(Sha256::digest(&payload_bytes)));
                 drop(accounts);
                 let mut approvals = self.approvals.lock().await;
                 let request_id = request

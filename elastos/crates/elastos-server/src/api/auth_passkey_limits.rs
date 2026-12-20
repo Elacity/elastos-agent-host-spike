@@ -31,7 +31,7 @@ impl CeremonyKind {
             | "/api/auth/owner-recovery/complete" => Some(Self::Registration),
             "/api/auth/passkey/authenticate/begin" => Some(Self::Authentication),
             "/api/auth/wallet/signin/begin" => Some(Self::WalletAuthentication),
-            "/api/auth/home/unlock" => Some(Self::HomeUnlock),
+            "/api/auth/home/unlock" | "/api/auth/home/wrap-keys" => Some(Self::HomeUnlock),
             _ => None,
         }
     }
@@ -77,11 +77,14 @@ impl BeginLimiter {
             }
             starts.iter().any(|window| !window.is_empty())
         });
-        let key = (
-            root.to_path_buf(),
-            elastos_identity::webauthn::signin_peer_network(peer),
-        );
-        if !self.clients.contains_key(&key)
+        let network = match kind {
+            CeremonyKind::HomeUnlock => None,
+            _ => elastos_identity::webauthn::signin_peer_network(peer),
+        };
+        let key = (root.to_path_buf(), network);
+        // Verified owners share one slot per Home, independent of peer capacity.
+        if !matches!(kind, CeremonyKind::HomeUnlock)
+            && !self.clients.contains_key(&key)
             && !key.1.is_some_and(|peer| peer.is_loopback())
             && self.clients.len() >= MAX_CLIENTS
         {
@@ -131,7 +134,7 @@ fn begin_limit_response(kind: CeremonyKind, retry: Duration) -> Response {
 }
 
 /// Gateway calls this after Host/origin validation and before body extraction.
-/// The socket peer owns the quota; forwarded headers and cookies cannot select it.
+/// Home owns the unlock and wrap quota. Other ceremonies use the socket peer.
 pub(in crate::api) fn admit_passkey_begin(
     data_dir: &Path,
     peer: Option<SocketAddr>,
@@ -162,6 +165,56 @@ pub(in crate::api) fn admit_passkey_begin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_signin_table_preserves_the_shared_home_unlock_budget() {
+        let mut limiter = BeginLimiter::default();
+        let root = Path::new("home");
+        let now = Instant::now();
+        for client in 0..MAX_CLIENTS {
+            let peer = Some(IpAddr::V4((0xc000_0200 + client as u32).into()));
+            limiter
+                .admit(root, peer, CeremonyKind::Authentication, now)
+                .unwrap();
+        }
+        let remote = Some([198, 51, 100, 1].into());
+        let local = Some([127, 0, 0, 1].into());
+        assert_eq!(
+            limiter.admit(root, remote, CeremonyKind::Authentication, now),
+            Err(CHALLENGE_WINDOW)
+        );
+        let unlock = CeremonyKind::from_path("/api/auth/home/unlock").unwrap();
+        let wrap = CeremonyKind::from_path("/api/auth/home/wrap-keys").unwrap();
+        limiter.admit(root, local, unlock, now).unwrap();
+        for _ in 1..MAX_SHORT_BEGINS {
+            limiter.admit(root, remote, wrap, now).unwrap();
+        }
+        assert_eq!(limiter.admit(root, local, wrap, now), Err(SHORT_WINDOW));
+        assert_eq!(limiter.admit(root, remote, unlock, now), Err(SHORT_WINDOW));
+    }
+
+    #[test]
+    fn unlock_and_wrap_share_one_budget_per_home_across_peers() {
+        let mut limiter = BeginLimiter::default();
+        let now = Instant::now();
+        let root = Path::new("home");
+        let unlock = CeremonyKind::from_path("/api/auth/home/unlock").unwrap();
+        let wrap = CeremonyKind::from_path("/api/auth/home/wrap-keys").unwrap();
+        for host in 1..=4 {
+            limiter
+                .admit(root, Some([192, 0, 2, host].into()), unlock, now)
+                .unwrap();
+        }
+        let peer = Some([198, 51, 100, 1].into());
+        assert_eq!(limiter.admit(root, peer, wrap, now), Err(SHORT_WINDOW));
+        assert_eq!(limiter.admit(root, None, unlock, now), Err(SHORT_WINDOW));
+        limiter
+            .admit(Path::new("other"), peer, unlock, now)
+            .unwrap();
+        limiter
+            .admit(root, peer, unlock, now + SHORT_WINDOW)
+            .unwrap();
+    }
 
     #[test]
     fn ten_wallet_retries_leave_passkey_recovery_available() {

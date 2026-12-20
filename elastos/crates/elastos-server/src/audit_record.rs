@@ -1,0 +1,600 @@
+//! Offline review of a signed repository snapshot. Trust comes from the caller.
+use crate::signature_envelope::{sign_envelope, verify_envelope, SignaturePolicy};
+use ed25519_dalek::SigningKey;
+use elastos_identity::decode_did_key_public;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, fmt, fs::File, io::Read, path::Path};
+
+const DOMAIN: &str = "elastos.security-audit.v1";
+const SCHEMA: &str = "elastos.security-audit.record/v1";
+const SURFACES: [&str; 5] = [
+    "admission",
+    "confinement",
+    "embedded-loader",
+    "enclave-wipe",
+    "paid-proof",
+];
+const FAMILIES: [&str; 4] = ["gemini-carbon", "codex", "grok", "deepseek"];
+const REPORTS: &str = "docs/security-audit/reports/";
+const FILE_LIMIT: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityAuditRecordV1 {
+    pub schema: String,
+    pub surfaces: [AuditedSurfaceV1; 5],
+    pub reviewers: [ReviewerAttestationV1; 4],
+    pub findings: Vec<AuditFindingV1>,
+    pub human_signoff: HumanSignoffV1,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditedSurfaceV1 {
+    pub name: String,
+    pub files: Vec<FileDigestV1>,
+    pub fix_author_family: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileDigestV1 {
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewerAttestationV1 {
+    pub family: String,
+    pub model: String,
+    pub verdict: String,
+    pub authored_exclusion_confirmed: bool,
+    pub surfaces: Vec<String>,
+    pub report_path: String,
+    pub report_sha256: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditFindingV1 {
+    pub id: String,
+    pub severity: String,
+    pub status: String,
+    pub regression_test: Option<String>,
+    pub tracking_issue: Option<String>,
+    pub security: bool,
+    pub changed_code: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanSignoffV1 {
+    pub custodian_did: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuditRecordError(pub &'static str);
+
+impl fmt::Display for AuditRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for AuditRecordError {}
+
+pub fn sign_audit_record(
+    key: &SigningKey,
+    record: &SecurityAuditRecordV1,
+) -> Result<Vec<u8>, AuditRecordError> {
+    const LARGE: AuditRecordError = AuditRecordError("Audit record is too large to sign");
+    let mut bytes = vec![0; crate::signature_envelope::MAX_ENVELOPE_BYTES];
+    let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
+    serde_json::to_writer(&mut writer, record).map_err(|_| LARGE)?;
+    let end = writer.position() as usize;
+    sign_envelope(key, &bytes[..end], DOMAIN).map_err(|_| LARGE)
+}
+
+fn require(ok: bool, message: &'static str) -> Result<(), AuditRecordError> {
+    ok.then_some(()).ok_or(AuditRecordError(message))
+}
+
+// Open one component at a time so a directory swap cannot redirect the read.
+#[cfg(unix)]
+fn open(root: &Path, name: &str) -> std::io::Result<File> {
+    use nix::fcntl::{openat, OFlag};
+    let mut file = File::open(root)?;
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    for part in name.split('/') {
+        file = openat(&file, part, flags, nix::sys::stat::Mode::empty())?.into();
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open(root: &Path, name: &str) -> std::io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let mut parents = Vec::new();
+    let mut path = root.to_owned();
+    for part in name.split('/') {
+        path.push(part);
+        // Backup semantics opens directories, OPEN_REPARSE_POINT exposes links.
+        let mut opts = File::options();
+        opts.read(true).share_mode(1).custom_flags(0x0220_0000);
+        let f = opts.open(&path)?;
+        if f.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        parents.push(f);
+    }
+    parents
+        .pop()
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(windows)]
+fn windows_report_id(file: &File) -> Result<(u64, [u8; 16]), AuditRecordError> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    // FILE_ID_INFO includes the full 128-bit ID, including on ReFS.
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileIdInfo {
+        volume: u64,
+        id: [u8; 16],
+    }
+    const FILE_ID_INFO_CLASS: i32 = 18;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: RawHandle,
+            class: i32,
+            info: *mut FileIdInfo,
+            size: u32,
+        ) -> i32;
+    }
+    let mut info = FileIdInfo::default();
+    // SAFETY: file owns the live handle. The output matches FileIdInfo's
+    // C layout and stays writable for the duration of the synchronous call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            &mut info,
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    require(ok != 0, "Cannot identify audit report file")?;
+    Ok((info.volume, info.id))
+}
+
+struct Evidence {
+    bytes: Vec<u8>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(windows)]
+    file: File,
+}
+
+impl Evidence {
+    fn digest(&self) -> String {
+        hex::encode(Sha256::digest(&self.bytes))
+    }
+}
+
+fn read(root: &Path, name: &str) -> Result<Evidence, AuditRecordError> {
+    let valid = !name.contains(['\\', ':', '?', '#'])
+        && name
+            .split('/')
+            .all(|p| !p.is_empty() && !p.ends_with(['.', ' ']));
+    require(valid, "Invalid evidence path")?;
+    let failed = |_| AuditRecordError("Cannot read audit evidence");
+    let file = open(root, name).map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
+    require(meta.is_file(), "Expected a regular file")?;
+    let mut bytes = Vec::new();
+    let mut reader = (&file).take(FILE_LIMIT + 1);
+    reader.read_to_end(&mut bytes).map_err(failed)?;
+    require(bytes.len() as u64 <= FILE_LIMIT, "Evidence exceeds 4 MiB")?;
+    Ok(Evidence {
+        bytes,
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        },
+        #[cfg(windows)]
+        file,
+    })
+}
+
+fn closed(root: &Path) -> Result<(), AuditRecordError> {
+    let bytes = read(root, "SECURITY.md")?.bytes;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| AuditRecordError("Invalid SECURITY.md text"))?;
+    let (mut found, mut active) = (false, false);
+    for line in text.lines() {
+        let words = line.split_whitespace().collect::<Vec<_>>();
+        let line = words.join(" ").to_ascii_lowercase();
+        if let Some(title) = line.strip_prefix("## ") {
+            active = title.trim_end_matches(['#', ' ']) == "open findings";
+            found |= active;
+        }
+        let titles = [
+            "capability state and key rotation are not restart safe",
+            "i/o bridge line reads are not bounded while reading",
+            "whole-object carrier fetch replies are held in memory",
+        ];
+        if active && titles.iter().any(|title| line.contains(title)) {
+            return Err(AuditRecordError("A required fix is still open"));
+        }
+    }
+    require(found, "Missing Open Findings section")
+}
+
+pub fn verify_signed_audit_record(
+    envelope_bytes: &[u8],
+    pins: &[&str],
+    root: &Path,
+) -> Result<SecurityAuditRecordV1, AuditRecordError> {
+    let policy = SignaturePolicy {
+        required: &["ed25519"],
+        optional: &[],
+    };
+    let (payload, signer) = verify_envelope(envelope_bytes, DOMAIN, &policy)
+        .map_err(|_| AuditRecordError("Invalid signed envelope"))?;
+    require(pins.len() <= 64, "Too many custodians")?;
+    let canonical = pins.iter().all(|d| decode_did_key_public(d).is_ok());
+    require(!pins.is_empty() && canonical, "Invalid custodian list")?;
+    require(pins.contains(&signer.as_str()), "Untrusted custodian")?;
+    let record: SecurityAuditRecordV1 =
+        serde_json::from_slice(&payload).map_err(|_| AuditRecordError("Invalid audit fields"))?;
+    require(record.schema == SCHEMA, "Wrong audit schema")?;
+    let signoff = &record.human_signoff;
+    require(signer == signoff.custodian_did, "Signoff mismatch")?;
+    let reviewers = &record.reviewers;
+    let mut reports = HashSet::new();
+    let mut report_files = HashSet::new();
+    let families = reviewers.each_ref().map(|r| r.family.as_str());
+    let complete = FAMILIES.iter().all(|f| families.contains(f));
+    require(complete, "Missing reviewer family")?;
+    for r in reviewers {
+        require(r.verdict == "PASS", "Review did not pass")?;
+        require(!r.model.trim().is_empty(), "Missing review model")?;
+        require(r.authored_exclusion_confirmed, "Unconfirmed independence")?;
+        // Compare names independently of volume case sensitivity. Read the signed spelling.
+        let valid =
+            r.report_path.starts_with(REPORTS) && reports.insert(r.report_path.to_lowercase());
+        require(valid, "Invalid report path")?;
+        let report = read(root, &r.report_path)?;
+        // Hard links, short names and Unicode aliases can name the same file.
+        // Use the handle that supplied the bytes, without reopening the path.
+        #[cfg(unix)]
+        let identity = report.identity;
+        #[cfg(windows)]
+        let identity = windows_report_id(&report.file)?;
+        require(
+            report_files.insert(identity),
+            "Reviewers share a report file",
+        )?;
+        require(report.digest() == r.report_sha256, "Report digest mismatch")?;
+        let known = r.surfaces.iter().all(|s| SURFACES.contains(&s.as_str()));
+        require(known && !r.surfaces.is_empty(), "Invalid review scope")?;
+    }
+    let surfaces = &record.surfaces;
+    let names = surfaces.each_ref().map(|s| s.name.as_str());
+    let complete = SURFACES.iter().all(|s| names.contains(s));
+    require(complete, "Incomplete audit scope")?;
+    for s in surfaces {
+        require(!s.files.is_empty(), "Missing audited files")?;
+        for f in &s.files {
+            require(
+                read(root, &f.path)?.digest() == f.sha256,
+                "Source digest mismatch",
+            )?;
+        }
+        let covers = |r: &ReviewerAttestationV1| r.surfaces.contains(&s.name);
+        let count = reviewers.iter().filter(|r| covers(r)).count();
+        let complete = match &s.fix_author_family {
+            None => count == 4,
+            Some(author) => {
+                count >= 2 && reviewers.iter().any(|r| r.family == *author && !covers(r))
+            }
+        };
+        require(complete, "Incomplete independent review")?;
+    }
+    for f in &record.findings {
+        require(!f.id.trim().is_empty(), "Missing finding id")?;
+        let present = |s: &Option<String>| s.as_ref().is_some_and(|v| !v.trim().is_empty());
+        let follow =
+            f.severity == "Low" || (f.severity == "Medium" && !f.security && !f.changed_code);
+        match (f.status.as_str(), f.severity.as_str()) {
+            ("Fixed", "Critical" | "High") => {
+                require(present(&f.regression_test), "Missing regression test")?
+            }
+            ("Fixed", "Medium" | "Low") => (),
+            ("AcceptedFollowUp", _) if follow => {
+                require(present(&f.tracking_issue), "Missing tracking issue")?
+            }
+            _ => return Err(AuditRecordError("Finding requires a fix")),
+        }
+    }
+    closed(root)?;
+    Ok(record)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use elastos_identity::encode_signing_key_did as did;
+    use serde_json::{json, Value};
+    use std::fs;
+    fn key() -> SigningKey {
+        SigningKey::from_bytes(&[61; 32])
+    }
+    pub(crate) fn setup() -> (tempfile::TempDir, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("SECURITY.md"), "## Open Findings").unwrap();
+        fs::create_dir_all(root.join(REPORTS)).unwrap();
+        let path = "source 📄.rs";
+        fs::write(root.join(path), b"source").unwrap();
+        let files = json!([{"path":path, "sha256":hex::encode(Sha256::digest(b"source"))}]);
+        let surfaces = SURFACES.map(|name| json!({"name":name,"files":files}));
+        let reviewers = FAMILIES.map(|family| {
+            let report = format!("{REPORTS}{family}.md");
+            fs::write(root.join(&report), family).unwrap();
+            json!({"family":family,"model":"Review: v1 📋","verdict":"PASS","surfaces":SURFACES,
+                "authored_exclusion_confirmed":true,"report_path":report,
+                "report_sha256":hex::encode(Sha256::digest(family))})
+        });
+        let v = json!({"schema":SCHEMA,"surfaces":surfaces,"reviewers":reviewers,
+            "human_signoff":{"custodian_did":did(&key())},"findings":[{"id":"A: 1","severity":"High",
+            "status":"Fixed","regression_test":"tests::case","security":true,"changed_code":true}]});
+        (dir, v)
+    }
+
+    pub(crate) fn check(root: &Path, v: &Value) -> Result<SecurityAuditRecordV1, AuditRecordError> {
+        let payload = serde_json::to_vec(v).unwrap();
+        let signed = sign_envelope(&key(), &payload, "elastos.security-audit.v1").unwrap();
+        verify_signed_audit_record(&signed, &[&did(&key())], root)
+    }
+
+    #[test]
+    fn custodian_and_domain() {
+        let (dir, v) = setup();
+        let mut record: SecurityAuditRecordV1 = serde_json::from_value(v).unwrap();
+        let b = sign_audit_record(&key(), &record).unwrap();
+        let verify = |b: &[u8], pins: &[&str]| verify_signed_audit_record(b, pins, dir.path());
+        let other = did(&SigningKey::from_bytes(&[7; 32]));
+        let accepted = verify(&b, &[&other, &did(&key())]).unwrap();
+        assert_eq!(accepted.reviewers[0].model, "Review: v1 📋");
+        assert_eq!(accepted.findings[0].id, "A: 1");
+        let wrong = sign_envelope(&key(), &serde_json::to_vec(&record).unwrap(), "other").unwrap();
+        let err = |b: &[u8], pins: &[&str]| verify(b, pins).unwrap_err().0;
+        assert_eq!(err(&wrong, &[&did(&key())]), "Invalid signed envelope");
+        assert_eq!(err(&b, &[other.as_str(); 65]), "Too many custodians");
+        assert_eq!(err(&b, &[]), "Invalid custodian list");
+        assert_eq!(err(&b, &[&did(&key()), "bad"]), "Invalid custodian list");
+        assert_eq!(err(&b, &[&other]), "Untrusted custodian");
+        let malformed = sign_envelope(&key(), b"{}", DOMAIN).unwrap();
+        assert_eq!(err(&malformed, &[&other]), "Untrusted custodian");
+        assert_eq!(err(&malformed, &[&did(&key())]), "Invalid audit fields");
+        record.schema = "x".repeat(65537);
+        let refusal = sign_audit_record(&key(), &record).unwrap_err();
+        assert_eq!(refusal.0, "Audit record is too large to sign");
+    }
+
+    #[test]
+    fn signed_fields() {
+        let (dir, v) = setup();
+        macro_rules! reject {
+            ($path:literal, $value:tt => $error:literal) => {{
+                let mut row = v.clone();
+                *row.pointer_mut($path).unwrap() = json!($value);
+                assert_eq!(check(dir.path(), &row).unwrap_err().0, $error, $path);
+            }};
+        }
+        reject!("/schema", "v2" => "Wrong audit schema");
+        reject!("/human_signoff/custodian_did", "other" => "Signoff mismatch");
+        reject!("/surfaces/0/name", "paid-proof" => "Incomplete audit scope");
+        reject!("/surfaces/0/files", [] => "Missing audited files");
+        reject!("/reviewers/0/family", "grok" => "Missing reviewer family");
+        reject!("/reviewers/0/verdict", "HOLD" => "Review did not pass");
+        reject!("/reviewers/0/model", " " => "Missing review model");
+        reject!("/reviewers/0/authored_exclusion_confirmed", false => "Unconfirmed independence");
+        reject!("/reviewers/0/report_sha256", "" => "Report digest mismatch");
+        reject!("/reviewers/0/report_path", "source 📄.rs" => "Invalid report path");
+        reject!("/reviewers/0/surfaces", ["admission"] => "Incomplete independent review");
+        reject!("/reviewers/0/surfaces", [] => "Invalid review scope");
+        reject!("/findings/0/status", "Open" => "Finding requires a fix");
+        reject!("/findings/0/id", " \t" => "Missing finding id");
+        reject!("/findings/0/regression_test", " " => "Missing regression test");
+        reject!("/findings/0/severity", "Unknown" => "Finding requires a fix");
+        let mut critical = v.clone();
+        critical["findings"][0]["severity"] = json!("Critical");
+        check(dir.path(), &critical).unwrap();
+        critical["findings"][0]["regression_test"] = json!(" \t");
+        assert_eq!(
+            check(dir.path(), &critical).unwrap_err().0,
+            "Missing regression test"
+        );
+        for name in ["ADMISSION", "AdMission", "admissions", "paidProof"] {
+            reject!("/reviewers/0/surfaces", [name] => "Invalid review scope");
+        }
+        reject!("/reviewers/3/report_path", "docs/security-audit/reports/grok.md" => "Invalid report path");
+        reject!("/reviewers", [] => "Invalid audit fields");
+        let mut five = v["reviewers"].as_array().unwrap().clone();
+        five.push(five[0].clone());
+        reject!("/reviewers", five => "Invalid audit fields");
+        reject!("/surfaces", [] => "Invalid audit fields");
+        let mut extra = v;
+        extra["reviewers"][0]["modelName"] = json!(true);
+        let err = check(dir.path(), &extra).unwrap_err();
+        assert_eq!(err.0, "Invalid audit fields");
+    }
+
+    #[test]
+    fn report_path_case() {
+        let (dir, mut v) = setup();
+        let root = dir.path();
+        let path = format!("{REPORTS}GrökReviews 📋.md");
+        fs::write(root.join(&path), "deepseek").unwrap();
+        v["reviewers"][3]["report_path"] = json!(path);
+        assert_eq!(check(root, &v).unwrap().reviewers[3].report_path, path);
+        let distinct = format!("{REPORTS}gro\u{308}k.md");
+        fs::write(root.join(&distinct), "grok").unwrap();
+        v["reviewers"][2]["report_path"] = json!(distinct);
+        let accepted = check(root, &v).unwrap();
+        assert_eq!(accepted.reviewers[2].report_path, distinct);
+        assert_eq!(accepted.reviewers[3].report_path, path);
+
+        // Match both the bytes and the digest, even on case-sensitive volumes.
+        v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
+        for (original, name) in [
+            ("grok.md", "Grok.md"),
+            ("grok.md", "GROK.MD"),
+            ("grok.md", "gRoK.Md"),
+            ("grök.md", "grÖk.md"),
+        ] {
+            let report = format!("{REPORTS}{original}");
+            let alias = format!("{REPORTS}{name}");
+            fs::write(root.join(&report), "grok").unwrap();
+            fs::write(root.join(&alias), "grok").unwrap();
+            v["reviewers"][2]["report_path"] = json!(report);
+            v["reviewers"][3]["report_path"] = json!(alias);
+            assert_eq!(
+                check(root, &v).unwrap_err().0,
+                "Invalid report path",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn report_file_identity() {
+        let (dir, mut v) = setup();
+        let root = dir.path();
+        let path = format!("{REPORTS}grök.md");
+        fs::write(root.join(&path), "grok").unwrap();
+        v["reviewers"][2]["report_path"] = json!(path);
+        v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
+        fs::write(root.join(REPORTS).join("deepseek.md"), "grok").unwrap();
+        check(root, &v).unwrap();
+        for name in ["another.md", "gro\u{308}k.md"] {
+            let alias = format!("{REPORTS}{name}");
+            // APFS resolves the decomposed spelling directly. Use the same
+            // file via a hard link where the two spellings are distinct.
+            if !root.join(&alias).try_exists().unwrap() {
+                fs::hard_link(root.join(&path), root.join(&alias)).unwrap();
+            }
+            v["reviewers"][3]["report_path"] = json!(alias);
+            assert_eq!(
+                check(root, &v).unwrap_err().0,
+                "Reviewers share a report file"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn report_id_unavailable() {
+        let device = File::open("NUL").unwrap();
+        assert_eq!(
+            windows_report_id(&device).unwrap_err().0,
+            "Cannot identify audit report file"
+        );
+    }
+
+    #[test]
+    fn live_bytes() {
+        let (dir, v) = setup();
+        let root = dir.path();
+        let error = || check(root, &v).unwrap_err().0;
+        let file = root.join("source 📄.rs");
+        fs::write(&file, b"sourcE").unwrap();
+        assert_eq!(error(), "Source digest mismatch");
+        // Windows evidence reads require the writer to be closed.
+        File::create(&file)
+            .unwrap()
+            .set_len(FILE_LIMIT + 1)
+            .unwrap();
+        assert_eq!(error(), "Evidence exceeds 4 MiB");
+        fs::remove_file(&file).unwrap();
+        assert_eq!(error(), "Cannot read audit evidence");
+        fs::create_dir(&file).unwrap();
+        assert_eq!(error(), "Expected a regular file");
+        fs::write(root.join(format!("{REPORTS}codex.md")), b"Codex").unwrap();
+        assert_eq!(error(), "Report digest mismatch");
+    }
+
+    #[test]
+    fn paths() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let (dir, mut v) = setup();
+        let mut report = v.clone();
+        for path in [
+            "", "/a", "a//b", "./a", "a/../b", "a\\b", "C:/a", "x?", "a#", "[::1]", "grok.md.",
+            "grok.md ", "dir./a", "dir /a",
+        ] {
+            report["reviewers"][2]["report_path"] = json!(format!("{REPORTS}{path}"));
+            let err = check(dir.path(), &report).unwrap_err();
+            assert_eq!(err.0, "Invalid evidence path", "{path}");
+            v["surfaces"][0]["files"][0]["path"] = json!(path);
+            let err = check(dir.path(), &v).unwrap_err();
+            assert_eq!(err.0, "Invalid evidence path", "{path}");
+        }
+        symlink_dir(dir.path(), dir.path().join("link")).unwrap();
+        v["surfaces"][0]["files"][0]["path"] = json!("link/source 📄.rs");
+        let err = check(dir.path(), &v).unwrap_err();
+        assert_eq!(err.0, "Cannot read audit evidence");
+        symlink_file("grok.md", dir.path().join(REPORTS).join("link.md")).unwrap();
+        report["reviewers"][2]["report_path"] = json!(format!("{REPORTS}link.md"));
+        let err = check(dir.path(), &report).unwrap_err();
+        assert_eq!(err.0, "Cannot read audit evidence");
+    }
+
+    #[test]
+    fn fix_author() {
+        let (dir, mut v) = setup();
+        v["surfaces"][0]["fix_author_family"] = json!("codex");
+        let error = "Incomplete independent review";
+        assert_eq!(check(dir.path(), &v).unwrap_err().0, error);
+        let rest = json!(&SURFACES[1..]);
+        v["reviewers"][1]["surfaces"] = rest.clone();
+        v["reviewers"][2]["surfaces"] = rest.clone();
+        check(dir.path(), &v).unwrap();
+        v["reviewers"][0]["surfaces"] = rest;
+        assert_eq!(check(dir.path(), &v).unwrap_err().0, error);
+    }
+
+    #[test]
+    fn follow_up() {
+        let (dir, mut v) = setup();
+        v["findings"][0]["status"] = json!("AcceptedFollowUp");
+        v["findings"][0]["tracking_issue"] = json!("#22");
+        for (severity, security, changed, ok) in [
+            ("Critical", false, false, false),
+            ("High", false, false, false),
+            ("Medium", true, false, false),
+            ("Medium", false, true, false),
+            ("Medium", false, false, true),
+            ("Low", true, true, true),
+        ] {
+            let f = &mut v["findings"][0];
+            f["severity"] = json!(severity);
+            f["security"] = json!(security);
+            f["changed_code"] = json!(changed);
+            let outcome = check(dir.path(), &v).err().map(|e| e.0);
+            assert_eq!(outcome, (!ok).then_some("Finding requires a fix"));
+        }
+        v["findings"][0]["tracking_issue"] = json!(" ");
+        let err = check(dir.path(), &v).unwrap_err();
+        assert_eq!(err.0, "Missing tracking issue");
+    }
+}

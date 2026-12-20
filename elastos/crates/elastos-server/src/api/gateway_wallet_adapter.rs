@@ -511,7 +511,7 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 128)
             .await
             .unwrap();
-        assert_eq!(body, "Unlock the wallet first.");
+        assert_eq!(body, "Unlock Home first.");
     }
 
     #[tokio::test]
@@ -527,7 +527,7 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 128)
             .await
             .unwrap();
-        assert_eq!(body, "Unlock the wallet first.");
+        assert_eq!(body, "Unlock Home first.");
     }
 
     #[tokio::test]
@@ -552,7 +552,7 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 128)
             .await
             .unwrap();
-        assert_eq!(body, "Unlock the wallet first.");
+        assert_eq!(body, "Unlock Home first.");
     }
 
     #[tokio::test]

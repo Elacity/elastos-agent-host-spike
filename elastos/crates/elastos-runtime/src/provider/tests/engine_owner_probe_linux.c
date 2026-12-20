@@ -16,6 +16,8 @@
 #define EXECVE 59
 #define KILL 62
 #define WAITID 247
+#define GETCWD 79
+#define PRLIMIT64 302
 static long raw(long n, long a, long b, long c, long d) {
     register long r10 __asm__("r10") = d;
     __asm__ volatile("syscall" : "+a"(n) : "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
@@ -39,6 +41,8 @@ __asm__(".text\n.global _start\n_start:\nmov %rsp, %rdi\nandq $-16, %rsp\ncall p
 #define EXECVE 221
 #define KILL 129
 #define WAITID 95
+#define GETCWD 17
+#define PRLIMIT64 261
 static long raw(long n, long a, long b, long c, long d) {
     register long x8 __asm__("x8") = n, x0 __asm__("x0") = a;
     register long x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d;
@@ -47,6 +51,8 @@ static long raw(long n, long a, long b, long c, long d) {
 }
 __asm__(".text\n.global _start\n_start:\nmov x0, sp\nbl probe\nbrk #0\n");
 #endif
+#define RLIMIT_CORE 4
+struct rlimit64 { unsigned long rlim_cur; unsigned long rlim_max; };
 /* The clone child uses only raw instructions on its own stack and exits its
  * thread. A successful process clone is reaped before the probe reports failure. */
 __attribute__((noreturn)) static void finish(int code);
@@ -106,13 +112,28 @@ static struct address address(const char *path) {
     for(int i=0;path[i];i++) result.path[i]=path[i];
     return result;
 }
-static char body[512],reply[1024];
+static char body[768],reply[1280],cwd_buf[128];
 static int append(char *out,int n,const char *s) { while(*s) out[n++]=*s++; return n; }
-static int number(char *out,int n,int value) {
-    char digits[16]; int count=0;
+static int number(char *out,int n,unsigned long value) {
+    char digits[24]; int count=0;
     do { digits[count++]='0'+value%10;value/=10; } while(value);
     while(count) out[n++]=digits[--count];
     return n;
+}
+/* Report getcwd and prlimit64(0, RLIMIT_CORE, NULL, &old). The frozen engine
+ * filter may refuse either call with EACCES; the Rust parent then proves the
+ * values through /proc/<pid>/cwd and /proc/<pid>/limits instead. */
+static void process_limits(char **cwd_out, unsigned long *soft, unsigned long *hard) {
+    long got = raw(GETCWD, (long)cwd_buf, (long)sizeof cwd_buf, 0, 0);
+    *cwd_out = got > 0 ? cwd_buf : (char *)"";
+    struct rlimit64 core = {1, 1};
+    if (raw(PRLIMIT64, 0, RLIMIT_CORE, 0, (long)&core) >= 0) {
+        *soft = core.rlim_cur;
+        *hard = core.rlim_max;
+    } else {
+        *soft = 1;
+        *hard = 1;
+    }
 }
 static long send_message(long fd, long bytes, long count, long flags, long dest, long len) {
 #if defined(__x86_64__)
@@ -199,7 +220,9 @@ __attribute__((noreturn)) void probe(long *stack) {
         if(size>6 && request[0]=='P' && request[6]=='w') wrong_alias=1;
         if(size>6 && request[0]=='P' && request[6]=='e') exit_on_probe=1;
         if(request[0]=='P') { char byte; for(int i=0;i<2;i++) if(raw(READ,client,(long)&byte,1,0)!=1) finish(87); }
-        int n=append(body,0,"{\"data\":[{\"id\":\"");n=append(body,n,wrong_alias ? "wrong-alias" : alias);n=append(body,n,"\"}],\"answer\":\"answer\",\"probes\":");n=number(body,n,probes);n=append(body,n,",\"creation\":");n=number(body,n,process_creation_probe());n=append(body,n,"}");body[n]=0;
+        char *cwd_value; unsigned long core_soft, core_hard;
+        process_limits(&cwd_value, &core_soft, &core_hard);
+        int n=append(body,0,"{\"data\":[{\"id\":\"");n=append(body,n,wrong_alias ? "wrong-alias" : alias);n=append(body,n,"\"}],\"answer\":\"answer\",\"probes\":");n=number(body,n,probes);n=append(body,n,",\"creation\":");n=number(body,n,process_creation_probe());n=append(body,n,",\"cwd\":\"");n=append(body,n,cwd_value);n=append(body,n,"\",\"core_soft\":");n=number(body,n,core_soft);n=append(body,n,",\"core_hard\":");n=number(body,n,core_hard);n=append(body,n,"}");body[n]=0;
         int r=append(reply,0,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");r=number(reply,r,n);r=append(reply,r,"\r\nConnection: close\r\n\r\n");r=append(reply,r,body);
         send_message(client,(long)reply,r,0x4000,0,0);raw(CLOSE,client,0,0,0);
     }

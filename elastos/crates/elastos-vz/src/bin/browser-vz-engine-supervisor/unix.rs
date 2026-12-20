@@ -2393,6 +2393,12 @@ fn remove_file_if_present(path: &Path) -> Result<(), String> {
     }
 }
 
+// One boot file, kernel or initrd. A larger claim is refused before the hash
+// read, including the preflight pass that copies nothing. This is the signed
+// image bound, so a file the release signer and the installer accept is
+// accepted here.
+const MAX_BOOT_ARTIFACT_BYTES: u64 = elastos_common::MAX_SIGNED_BROWSER_VM_FILE_BYTES;
+
 // Hash the same stream we copy so a replacement after preflight cannot reach the VM.
 fn check_boot_file(
     source: &Path, expected: &str, destination: Option<&Path>, cancelled: &impl Fn() -> bool,
@@ -2402,6 +2408,11 @@ fn check_boot_file(
     let meta = input.metadata()?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(Error::other("expected a nonempty regular file"));
+    }
+    if meta.len() > MAX_BOOT_ARTIFACT_BYTES {
+        return Err(Error::other(format!(
+            "boot artifact exceeds {MAX_BOOT_ARTIFACT_BYTES} bytes"
+        )));
     }
     let mut output = destination.map(|path| {
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
@@ -4140,6 +4151,7 @@ fn browser_vm_manifest(memory_mib: u32, vcpu_count: u8) -> CapsuleManifest {
 	        runtime_abi: None,
 	        bus_contract: None,
 	        wit_world_sha256: None,
+	        wit_interfaces: Default::default(),
 	        execution: None,
 	        projections: Vec::new(),
 	        entrypoint: "rootfs.ext4".to_string(),
@@ -6369,6 +6381,29 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_boot_digests_match_admitted_image() {
+        let Ok(mode) = std::env::var("ELASTOS_TEST_VM_LAUNCH_STDIN") else {
+            return;
+        };
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw).unwrap();
+        let request: Value = serde_json::from_str(raw.trim()).unwrap();
+        let launch = request.get("launch_request").unwrap_or(&request);
+        match mode.as_str() {
+            "admitted" => {
+                let paths = LaunchPaths::from_env(launch).expect("admitted launch");
+                recheck_verified_rootfs(&paths).expect("admitted rootfs");
+            }
+            "swapped" => {
+                let error = LaunchPaths::from_env(launch).expect_err("swapped initrd");
+                assert!(error.contains("initrd_sha256"), "{error}");
+            }
+            other => panic!("unknown stdin mode {other}"),
+        }
+        println!("checked forwarded image");
+    }
+
+    #[test]
     fn boot_files_require_matching_launch_digests() {
         with_boot_files(|_, launch| {
             LaunchPaths::from_env(&launch).expect("valid boot fixture");
@@ -6390,6 +6425,20 @@ mod tests {
             std::env::remove_var("ELASTOS_BROWSER_VM_INITRAMFS");
             reject(&launch, "initrd_sha256");
         });
+    }
+
+    #[test]
+    fn boot_file_rejects_an_artifact_above_the_ceiling() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("over");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_BOOT_ARTIFACT_BYTES + 1).unwrap();
+        let error = check_boot_file(&path, &"ab".repeat(32), None, &|| false).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&MAX_BOOT_ARTIFACT_BYTES.to_string()),
+            "{message}"
+        );
     }
 
     #[test]

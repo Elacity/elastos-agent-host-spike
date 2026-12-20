@@ -42,6 +42,11 @@ pub(super) fn home() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
+pub(super) fn wrap_home(root: &Path, phrase: &str) {
+    crate::HomeKeyVault::unlock_with_kek(root, zeroize::Zeroizing::new(phrase.to_owned())).unwrap();
+    crate::HomeKeyVault::lock(root);
+}
+
 pub(super) fn private_dir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -87,6 +92,7 @@ pub(super) fn write_legacy_hex(root: &Path, text: &str) -> PathBuf {
 async fn home_unlock_defers_legacy_migration_until_provider_registration() {
     use tower::ServiceExt;
     let (_dir, root) = home();
+    wrap_home(&root, PHRASE);
     let owner = super::passkey_authority(&root);
     let plain = write_legacy_hex(&root, &"11".repeat(32));
     let (app, registry) = router(&root);
@@ -418,10 +424,12 @@ pub(super) mod confined {
 async fn home_unlock_migrates_wallet_key_and_lock_refuses_signing() {
     use tower::ServiceExt;
     let (_dir, root) = home();
+    wrap_home(&root, PHRASE);
     let owner = super::passkey_authority(&root);
     let legacy = "11".repeat(32);
     confined::seed_wallet(&root, &legacy).await;
     let hex_path = write_legacy_hex(&root, &format!("{legacy}\n"));
+    let held = std::fs::File::open(&hex_path).unwrap();
     let enc_path = hex_path.with_extension("enc");
     let mut running = confined::spawn_wallet(&root).await;
     let (app, registry) = router(&root);
@@ -438,6 +446,9 @@ async fn home_unlock_migrates_wallet_key_and_lock_refuses_signing() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let mut wiped = Vec::new();
+    std::io::Read::read_to_end(&mut &held, &mut wiped).unwrap();
+    assert!(wiped == vec![0; legacy.len() + 1]);
     confined::assert_wrapped(&root, &hex_path, &enc_path, &legacy);
     confined::assert_unlocked(&registry).await;
     let (status, body) = status_body(

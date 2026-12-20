@@ -888,6 +888,8 @@ struct HomeNotificationEntrySummary {
     body: String,
     #[serde(default)]
     action_ref: Option<HomeNotificationActionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secondary_action_ref: Option<HomeNotificationActionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_binding: Option<serde_json::Value>,
     severity: String,

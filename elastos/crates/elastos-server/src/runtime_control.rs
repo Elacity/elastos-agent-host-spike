@@ -53,7 +53,7 @@ pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TE
 #[cfg(any(unix, test))]
 const MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS: &[&str] = &["localhost-provider", "did-provider"];
 #[cfg(any(unix, test))]
-const MANAGED_RUNTIME_REQUIRED_COMPONENTS: &[&str] = &["shell"];
+const MANAGED_RUNTIME_REQUIRED_COMPONENTS: &[&str] = &[];
 
 #[cfg(any(unix, test))]
 enum ManagedRuntimeStart {
@@ -64,7 +64,7 @@ enum ManagedRuntimeStart {
 #[cfg(any(unix, test))]
 struct ManagedRuntimeStartGuard {
     path: PathBuf,
-    _file: std::fs::File,
+    owner_token: String,
 }
 
 fn default_runtime_kind() -> String {
@@ -80,60 +80,68 @@ fn managed_runtime_start_lock_path(data_dir: &Path) -> PathBuf {
 fn acquire_managed_runtime_start_lock(data_dir: &Path) -> anyhow::Result<ManagedRuntimeStart> {
     std::fs::create_dir_all(data_dir)?;
     let path = managed_runtime_start_lock_path(data_dir);
-    match create_managed_runtime_start_marker(&path) {
-        Ok(file) => Ok(ManagedRuntimeStart::Owner(ManagedRuntimeStartGuard {
-            path,
-            _file: file,
-        })),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            if managed_runtime_start_marker_is_stale(&path) {
-                let _ = std::fs::remove_file(&path);
-                let file = create_managed_runtime_start_marker(&path).map_err(|retry| {
-                    anyhow::anyhow!(
-                        "create managed runtime start lock {} after stale cleanup: {}",
-                        path.display(),
-                        retry
-                    )
-                })?;
-                return Ok(ManagedRuntimeStart::Owner(ManagedRuntimeStartGuard {
-                    path,
-                    _file: file,
-                }));
-            }
-            Ok(ManagedRuntimeStart::Waiter)
-        }
-        Err(err) => Err(anyhow::anyhow!(
-            "create managed runtime start lock {}: {}",
-            path.display(),
-            err
-        )),
+    let _edit = lock_start_marker_edits(&path)?;
+    if managed_runtime_start_marker_is_stale(&path) {
+        std::fs::remove_file(&path)?;
     }
-}
-
-#[cfg(any(unix, test))]
-fn create_managed_runtime_start_marker(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)?;
-    use std::io::Write as _;
-    writeln!(
-        file,
-        "{{\"pid\":{},\"created_at_ms\":{}}}",
+    let mut file = match std::fs::File::create_new(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(ManagedRuntimeStart::Waiter);
+        }
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "create managed runtime start lock {}: {}",
+                path.display(),
+                err
+            ))
+        }
+    };
+    // Consecutive launches can share both a process and a millisecond.
+    let owner_token = format!(
+        "{{\"pid\":{},\"created_at_ms\":{},\"owner\":\"{:032x}\"}}\n",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis())
             .unwrap_or_default()
-    )?;
-    Ok(file)
+            .as_millis(),
+        rand::random::<u128>()
+    );
+    use std::io::Write as _;
+    if let Err(err) = file.write_all(owner_token.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(err.into());
+    }
+    Ok(ManagedRuntimeStart::Owner(ManagedRuntimeStartGuard {
+        path,
+        owner_token,
+    }))
 }
 
-// The owner holds the start lock through setup and the whole readiness wait, so a
-// marker counts as abandoned only after that budget plus time for setup.
+// Keep this file in place across marker replacements. Hold it only while
+// editing the marker so stale takeover and compare-and-remove cannot race.
 #[cfg(any(unix, test))]
-const MANAGED_RUNTIME_START_LOCK_LIFETIME: Duration =
-    Duration::from_secs(RUNTIME_READY_TIMEOUT.as_secs() + 30);
+fn lock_start_marker_edits(path: &Path) -> anyhow::Result<crate::host_lock::FileLock> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path.with_extension("guard"))?;
+    anyhow::ensure!(file.metadata()?.is_file(), "invalid start marker guard");
+    Ok(crate::host_lock::FileLock::exclusive_within(
+        file,
+        Duration::from_secs(1),
+    )?)
+}
+
+// The owner publishes archives, runs setup and then waits for readiness.
+#[cfg(any(unix, test))]
+const MANAGED_RUNTIME_START_LOCK_LIFETIME: Duration = RUNTIME_READY_TIMEOUT
+    .saturating_add(Duration::from_secs(30))
+    .saturating_add(crate::release_closure::RUNTIME_PUBLICATION_TIMEOUT);
 
 #[cfg(any(unix, test))]
 fn managed_runtime_start_marker_is_stale(path: &Path) -> bool {
@@ -147,7 +155,15 @@ fn managed_runtime_start_marker_is_stale(path: &Path) -> bool {
 #[cfg(any(unix, test))]
 impl Drop for ManagedRuntimeStartGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let Ok(_edit) = lock_start_marker_edits(&self.path) else {
+            return;
+        };
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == self.owner_token.len() as u64)
+            && std::fs::read(&self.path).is_ok_and(|bytes| bytes == self.owner_token.as_bytes())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -743,6 +759,46 @@ pub(crate) struct GatewayRuntimeCoordsGuard {
     coords: RuntimeCoords,
 }
 
+// The standalone preview holds the Home host lock. Its Inbox attaches
+// separately from operator, gateway and managed Runtime clients.
+// `addr` is the loopback socket this process already bound for Inbox.
+// Rewriting a content address onto that same port would name a socket
+// this preview does not hold.
+pub fn publish_preview(
+    data: &Path,
+    addr: std::net::SocketAddr,
+) -> anyhow::Result<(String, impl Drop)> {
+    anyhow::ensure!(
+        addr.ip().is_loopback() && addr.port() != 0,
+        "preview inbox requires the bound loopback socket it listens on, not {addr}"
+    );
+    LoopbackHttpBaseUrl::parse(&format!("http://{addr}"))?;
+    let secret = hex::encode(rand::random::<[u8; 32]>());
+    let path = data.join("preview-coords.json");
+    let coords = serde_json::from_value(serde_json::json!({
+        "api_url": format!("http://{addr}"), "pid": std::process::id(),
+        "attach_secret": secret, "runtime_kind":"preview"
+    }))?;
+    write_private_runtime_coords_atomically(&path, &coords)?;
+    Ok((secret, GatewayRuntimeCoordsGuard { path, coords }))
+}
+
+pub fn preview_coords(data: &Path) -> Option<RuntimeCoords> {
+    let path = data.join("preview-coords.json");
+    let judged = read_private_runtime_coord_bytes(&path)?;
+    let coords: RuntimeCoords = serde_json::from_slice(&judged).ok()?;
+    // A dead pid is the same stale file validate_runtime_coords removes. Drop
+    // it only while the bytes just read are still the file on disk.
+    if !pid_is_alive(coords.pid) {
+        if read_private_runtime_coord_bytes(&path).as_deref() == Some(judged.as_slice()) {
+            let _ = std::fs::remove_file(&path);
+        }
+        return None;
+    }
+    LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
+    (coords.runtime_kind == "preview" && !coords.attach_secret.is_empty()).then_some(coords)
+}
+
 pub(crate) fn publish_gateway_runtime_coords(
     data_dir: &Path,
     coords: RuntimeCoords,
@@ -1089,27 +1145,40 @@ pub struct AttachTokens {
     pub client_token: String,
 }
 
-/// Exchange the attach secret for short-lived session tokens.
-///
-/// Calls `/api/auth/attach` twice — once for shell scope, once for client scope.
-pub async fn attach_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<AttachTokens> {
+fn require_attach_target(coords: &RuntimeCoords) -> anyhow::Result<LoopbackHttpBaseUrl> {
     if coords.attach_secret.is_empty() {
         anyhow::bail!(
             "runtime coords missing attach_secret; restart the runtime with:\n  elastos serve"
         );
     }
-
-    let api_base = LoopbackHttpBaseUrl::parse(&coords.api_url).map_err(|e| {
+    LoopbackHttpBaseUrl::parse(&coords.api_url).map_err(|e| {
         anyhow::anyhow!(
             "runtime API URL must remain local-only for attach/session control: {}",
             e
         )
-    })?;
+    })
+}
 
-    let client = crate::tls_provider::reqwest_client_builder()
+fn attach_http_client() -> anyhow::Result<reqwest::Client> {
+    crate::tls_provider::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(5))
-        .build()?;
+        .build()
+        .map_err(Into::into)
+}
 
+/// Exchange the attach secret for one shell session.
+pub async fn attach_shell_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<String> {
+    let api_base = require_attach_target(coords)?;
+    let client = attach_http_client()?;
+    call_attach(&client, &api_base, &coords.attach_secret, "shell").await
+}
+
+/// Exchange the attach secret for short-lived session tokens.
+///
+/// Calls `/api/auth/attach` twice — once for shell scope, once for client scope.
+pub async fn attach_to_runtime(coords: &RuntimeCoords) -> anyhow::Result<AttachTokens> {
+    let api_base = require_attach_target(coords)?;
+    let client = attach_http_client()?;
     let shell_token = call_attach(&client, &api_base, &coords.attach_secret, "shell").await?;
     let client_token = call_attach(&client, &api_base, &coords.attach_secret, "client").await?;
 
@@ -1202,12 +1271,7 @@ async fn call_attach(
         .ok_or_else(|| anyhow::anyhow!("attach response missing token"))
 }
 
-/// Ensure a runtime is running for native chat. If none exists, starts a
-/// managed background runtime with a chat-safe policy (auto-approves peer,
-/// did, and storage capabilities). Returns the runtime coords.
-///
-/// This is the one-terminal chat bootstrap: `elastos chat` works without
-/// requiring a separate `elastos serve` terminal.
+/// Attach Chat to Home or start a managed Runtime.
 pub async fn ensure_runtime_for_chat(data_dir: &Path) -> anyhow::Result<RuntimeCoords> {
     if let Some(coords) = reuse_home_runtime_for_chat(data_dir).await {
         return Ok(coords);
@@ -1216,7 +1280,6 @@ pub async fn ensure_runtime_for_chat(data_dir: &Path) -> anyhow::Result<RuntimeC
     ensure_managed_runtime(
         data_dir,
         RUNTIME_KIND_MANAGED_CHAT,
-        "chat-auto.json",
         managed_chat_allow_resources(),
         "chat",
     )
@@ -1248,13 +1311,14 @@ pub async fn ensure_runtime_for_home(data_dir: &Path) -> anyhow::Result<RuntimeC
     ensure_managed_runtime(
         data_dir,
         RUNTIME_KIND_MANAGED_HOME,
-        "home-auto.json",
         managed_home_allow_resources(),
         "home",
     )
     .await
 }
 
+// Retain the resource lists only as inputs to the managed Runtime reuse
+// fingerprint. They confer no rights and are never sent to the child.
 fn managed_chat_allow_resources() -> &'static [&'static str] {
     &[
         "elastos://peer/*",
@@ -1284,10 +1348,31 @@ fn runtime_notices_enabled() -> bool {
 }
 
 #[cfg(unix)]
+fn managed_runtime_command(
+    executable: &Path,
+    addr: &str,
+    runtime_kind: &str,
+    binary_sha256: &str,
+    policy_sha256: &str,
+    dependency_sha256: &str,
+) -> std::process::Command {
+    let mut child = std::process::Command::new(executable);
+    child
+        .arg("serve")
+        .arg("--addr")
+        .arg(addr)
+        .env_remove("ELASTOS_POLICY_FILE")
+        .env("ELASTOS_RUNTIME_KIND", runtime_kind)
+        .env("ELASTOS_RUNTIME_BINARY_SHA256", binary_sha256)
+        .env("ELASTOS_RUNTIME_POLICY_SHA256", policy_sha256)
+        .env("ELASTOS_RUNTIME_DEPENDENCY_SHA256", dependency_sha256);
+    child
+}
+
+#[cfg(unix)]
 async fn ensure_managed_runtime(
     data_dir: &Path,
     runtime_kind: &str,
-    policy_file_name: &str,
     allow_resources: &[&str],
     surface_name: &str,
 ) -> anyhow::Result<RuntimeCoords> {
@@ -1327,6 +1412,9 @@ async fn ensure_managed_runtime(
         }
     };
 
+    // A separate Runtime can only read the shared archive cache. Finish
+    // the gateway's cutover under the start lock before reuse or spawn.
+    crate::release_closure::RestartArchives::publish_for_runtime(data_dir).await?;
     let (_home_launch_signing_key, home_launch_signer_did) =
         elastos_identity::load_or_create_did(data_dir)?;
     let policy = serde_json::json!({
@@ -1455,8 +1543,6 @@ async fn ensure_managed_runtime(
     }
 
     // 2. Check that the minimal host provider binaries exist.
-    //    Native chat needs: localhost-provider (storage), shell (capability approval),
-    //    and did-provider (identity). These are provisioned by `elastos setup`.
     //    components.json alone is not sufficient — it's written by install.sh before
     //    any provider binaries are installed.
     let mut missing: Vec<&str> = Vec::new();
@@ -1482,15 +1568,6 @@ async fn ensure_managed_runtime(
     let managed_addr = reserve_managed_chat_addr()
         .map_err(|e| anyhow::anyhow!("Failed to reserve managed runtime port: {}", e))?;
 
-    // Create a chat-scoped policy for the managed runtime.
-    // This auto-approves only the capabilities native chat needs.
-    // Other commands (share, agent, etc.) that need broader capabilities
-    // should use `elastos serve` with operator-configured policy.
-    let policy_dir = data_dir.join("policy");
-    std::fs::create_dir_all(&policy_dir)?;
-    let policy_path = policy_dir.join(policy_file_name);
-    std::fs::write(&policy_path, serde_json::to_string_pretty(&policy)?)?;
-
     // 4. Create log directory
     let log_dir = data_dir.join("logs");
     std::fs::create_dir_all(&log_dir)?;
@@ -1503,17 +1580,15 @@ async fn ensure_managed_runtime(
         Some(sha) => sha,
         None => prepared.held_content_sha256().to_string(),
     };
-    let mut child = std::process::Command::new(prepared.exec_path());
+    let mut child = managed_runtime_command(
+        prepared.exec_path(),
+        &managed_addr,
+        runtime_kind,
+        &binary_sha256,
+        &policy_sha256,
+        &dependency_sha256,
+    );
     child
-        .arg("serve")
-        .arg("--addr")
-        .arg(&managed_addr)
-        .env("ELASTOS_POLICY_FILE", &policy_path)
-        .env("ELASTOS_SHELL_MODE", "agent")
-        .env("ELASTOS_RUNTIME_KIND", runtime_kind)
-        .env("ELASTOS_RUNTIME_BINARY_SHA256", &binary_sha256)
-        .env("ELASTOS_RUNTIME_POLICY_SHA256", &policy_sha256)
-        .env("ELASTOS_RUNTIME_DEPENDENCY_SHA256", &dependency_sha256)
         .stdout(std::process::Stdio::from(log_file.try_clone()?))
         .stderr(std::process::Stdio::from(log_file))
         .stdin(std::process::Stdio::null());
@@ -1605,7 +1680,6 @@ async fn ensure_managed_runtime(
 async fn ensure_managed_runtime(
     _data_dir: &Path,
     _runtime_kind: &str,
-    _policy_file_name: &str,
     _allow_resources: &[&str],
     _surface_name: &str,
 ) -> anyhow::Result<RuntimeCoords> {
@@ -1620,7 +1694,7 @@ async fn ensure_managed_runtime(
 #[tokio::test]
 async fn windows_refuses_managed_runtime_before_start() {
     let temp = tempfile::tempdir().unwrap();
-    let error = ensure_managed_runtime(temp.path(), "test", "policy.json", &[], "test")
+    let error = ensure_managed_runtime(temp.path(), "test", &[], "test")
         .await
         .err()
         .unwrap();
@@ -1668,7 +1742,7 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
     let fixture = crate::installed_release::tests::Fixture::new();
     fixture.substitute_runtime();
     let bins = tempfile::tempdir().unwrap();
-    for name in ["localhost-provider", "did-provider", "shell"] {
+    for name in ["localhost-provider", "did-provider"] {
         let path = bins.path().join(name);
         std::fs::write(&path, b"provider").unwrap();
         let key = format!(
@@ -1680,7 +1754,6 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
     let error = ensure_managed_runtime(
         &fixture.data,
         "managed-home",
-        "home-auto.json",
         &["localhost://Users/*"],
         "home",
     )
@@ -1791,8 +1864,7 @@ async fn reuse_makes_no_private_copy() {
     let result = ensure_managed_runtime(
         &fixture.data,
         RUNTIME_KIND_MANAGED_HOME,
-        "home-auto.json",
-        allow,
+        managed_home_allow_resources(),
         "home",
     )
     .await;
@@ -1984,31 +2056,103 @@ mod tests {
         assert!(matches!(exited, StartWait::Exited(1)));
     }
 
+    fn age_marker(path: &Path, age: Duration) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_lock_covers_publication_setup_and_readiness() {
+        use crate::install_transaction::InstallationGuard;
+        use crate::release_closure::RestartArchives;
+        use crate::setup::release_closure_tests::{installed_without_archives, transport};
+        use tokio::time::{timeout, Instant};
+
+        let (home, _, served) = installed_without_archives().await;
+        let writer = InstallationGuard::acquire(&home.data).unwrap();
+        let _archives = transport::FILES
+            .scope(served, RestartArchives::prepare(&home.data))
+            .await
+            .unwrap();
+        let ManagedRuntimeStart::Owner(owner) =
+            acquire_managed_runtime_start_lock(&home.data).unwrap()
+        else {
+            panic!("first launch must own the lock");
+        };
+        tokio::time::pause();
+        let start = Instant::now();
+        let publish = RestartArchives::publish_for_runtime(&home.data);
+        tokio::pin!(publish);
+        timeout(Duration::from_secs(19), &mut publish)
+            .await
+            .expect_err("the owner is still waiting for the writer");
+        let second_launch = || {
+            assert!(matches!(
+                acquire_managed_runtime_start_lock(&home.data).unwrap(),
+                ManagedRuntimeStart::Waiter
+            ));
+        };
+        second_launch();
+        drop(writer);
+        publish.await.unwrap();
+
+        // File timestamps use wall time. Include the publication delay when
+        // simulating the end of setup and the full readiness wait.
+        let age = start.elapsed() + Duration::from_secs(30) + RUNTIME_READY_TIMEOUT;
+        age_marker(&owner.path, age);
+        second_launch();
+        drop(owner);
+        assert!(!managed_runtime_start_lock_path(&home.data).exists());
+    }
+
+    #[test]
+    fn start_lock_old_owner_leaves_the_replacement_marker_intact() {
+        let data = tempfile::tempdir().unwrap();
+        let acquire = || acquire_managed_runtime_start_lock(data.path()).unwrap();
+        let ManagedRuntimeStart::Owner(old) = acquire() else {
+            panic!("first launch must own the lock");
+        };
+        age_marker(
+            &old.path,
+            MANAGED_RUNTIME_START_LOCK_LIFETIME + Duration::from_secs(1),
+        );
+        let ManagedRuntimeStart::Owner(new) = acquire() else {
+            panic!("the expired marker must be replaced");
+        };
+        let path = managed_runtime_start_lock_path(data.path());
+        let marker = std::fs::read(&path).unwrap();
+        drop(old);
+        assert_eq!(std::fs::read(&path).unwrap(), marker);
+        assert!(matches!(acquire(), ManagedRuntimeStart::Waiter));
+        drop(new);
+        assert!(!path.exists());
+    }
+
     // A start that is still waiting for a slow Runtime keeps its lock; only a
     // marker older than the whole start is taken over.
     #[test]
     fn start_lock_outlives_a_slow_owner_and_expires_after_the_budget() {
         let data = tempfile::tempdir().unwrap();
         let path = managed_runtime_start_lock_path(data.path());
-        let age_marker = |age: Duration| {
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_modified(std::time::SystemTime::now() - age)
-                .unwrap();
-        };
         let ManagedRuntimeStart::Owner(_owner) =
             acquire_managed_runtime_start_lock(data.path()).unwrap()
         else {
             panic!("first start must own the lock");
         };
-        age_marker(RUNTIME_READY_TIMEOUT - Duration::from_secs(1));
+        age_marker(&path, RUNTIME_READY_TIMEOUT - Duration::from_secs(1));
         assert!(matches!(
             acquire_managed_runtime_start_lock(data.path()).unwrap(),
             ManagedRuntimeStart::Waiter
         ));
-        age_marker(MANAGED_RUNTIME_START_LOCK_LIFETIME + Duration::from_secs(1));
+        age_marker(
+            &path,
+            MANAGED_RUNTIME_START_LOCK_LIFETIME + Duration::from_secs(1),
+        );
         assert!(matches!(
             acquire_managed_runtime_start_lock(data.path()).unwrap(),
             ManagedRuntimeStart::Owner(_)
@@ -2245,6 +2389,95 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn managed_runtime_keeps_reuse_digest_and_removes_shell_policy_file() {
+        for kind in [RUNTIME_KIND_MANAGED_HOME, RUNTIME_KIND_MANAGED_CHAT] {
+            let child = managed_runtime_command(
+                Path::new("elastos"),
+                "127.0.0.1:0",
+                kind,
+                "binary",
+                "reuse",
+                "dependencies",
+            );
+            assert!(child.get_envs().any(|(key, value)| {
+                key == "ELASTOS_RUNTIME_POLICY_SHA256" && value == Some("reuse".as_ref())
+            }));
+            // An omitted key would inherit a policy file from the parent.
+            assert!(child
+                .get_envs()
+                .any(|(key, value)| key == "ELASTOS_POLICY_FILE" && value.is_none()));
+        }
+        // Restoring the obsolete policy-file write alone must fail this pin.
+        let source = include_str!("runtime_control.rs");
+        let helper = source
+            .find("fn managed_runtime_command(")
+            .expect("managed_runtime_command");
+        let helper_body = &source[helper..];
+        let helper_end = helper_body
+            .find("\nasync fn ensure_managed_runtime(")
+            .expect("ensure_managed_runtime follows the helper");
+        let helper_body = &helper_body[..helper_end];
+        assert!(
+            helper_body.contains(".env_remove(\"ELASTOS_POLICY_FILE\")"),
+            "managed_runtime_command must clear a parent policy file"
+        );
+        assert!(
+            !helper_body.contains(".env(\"ELASTOS_POLICY_FILE\""),
+            "managed_runtime_command must not set ELASTOS_POLICY_FILE"
+        );
+        let ensure = source
+            .find("async fn ensure_managed_runtime(")
+            .expect("unix ensure_managed_runtime");
+        let ensure_body = &source[ensure..];
+        let ensure_end = ensure_body
+            .find("\n#[cfg(windows)]\nasync fn ensure_managed_runtime(")
+            .or_else(|| ensure_body.find("\nfn runtime_notices_enabled("))
+            .unwrap_or(ensure_body.len());
+        let ensure_body = &ensure_body[..ensure_end];
+        assert!(
+            !ensure_body.contains("ELASTOS_POLICY_FILE"),
+            "ensure_managed_runtime must not name ELASTOS_POLICY_FILE"
+        );
+        assert!(
+            !ensure_body.contains("policy_dir.join(")
+                && !ensure_body.contains("std::fs::write(&policy_path"),
+            "ensure_managed_runtime must not write a shell policy file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_preview_refuses_a_lan_address_that_it_does_not_listen_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let lan: std::net::SocketAddr = "192.168.50.20:8765".parse().unwrap();
+        let error = publish_preview(dir.path(), lan)
+            .map(|_| ())
+            .expect_err("a LAN address is not the inbox socket");
+        assert!(error.to_string().contains("bound loopback"), "{error}");
+        assert!(!dir.path().join("preview-coords.json").exists());
+        for raw in ["0.0.0.0:8765", "[::]:8765", "127.0.0.1:0", "[::1]:0"] {
+            let addr: std::net::SocketAddr = raw.parse().unwrap();
+            assert!(
+                publish_preview(dir.path(), addr).is_err(),
+                "{raw} must not be published as the inbox"
+            );
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (secret, guard) = publish_preview(dir.path(), addr).unwrap();
+        let coords = preview_coords(dir.path()).unwrap();
+        assert_eq!(coords.api_url, format!("http://{addr}"));
+        assert_eq!(coords.attach_secret, secret);
+        assert!(addr.ip().is_loopback());
+        assert_ne!(addr.port(), 0);
+        drop(guard);
+        assert!(!dir.path().join("preview-coords.json").exists());
+        drop(listener);
+    }
+
     #[test]
     fn managed_home_policy_uses_principal_root_namespace() {
         let allow = managed_home_allow_resources();
@@ -2361,10 +2594,11 @@ mod tests {
                 Some(child_binary)
             );
         }
-        let shell_binary = child_data_dir.join("bin").join("shell");
+        let parent_data_dir = tmp.path();
+        let shell_binary = parent_data_dir.join("bin/shell");
         assert_eq!(std::fs::read(&shell_binary).unwrap(), b"shell-binary");
         crate::binaries::verify_component_binary_with_data_dir(
-            &child_data_dir,
+            parent_data_dir,
             "shell",
             &shell_binary,
         )
@@ -2565,7 +2799,14 @@ mod tests {
     #[test]
     fn signed_home_child_starts_localhost_provider_and_did_provider() {
         let parent = sign_managed_provider_home();
+        assert!(parent.data.join("bin/shell").is_file());
         let child = sync_managed_child(&parent.data);
+        assert!(!child.join("bin/shell").exists());
+        // A previous Home can leave a helper in the child as well.
+        let leftover = child.join("bin/shell");
+        std::fs::write(&leftover, b"old helper").unwrap();
+        assert_eq!(sync_managed_child(&parent.data), child);
+        assert_eq!(std::fs::read(leftover).unwrap(), b"old helper");
         for name in ["localhost-provider", "did-provider"] {
             let child_sum = start_signed_provider(&child, name);
             let parent_sum = start_signed_provider(&parent.data, name);
@@ -2589,7 +2830,7 @@ mod tests {
             0o600
         );
         assert_eq!(projected_mode(head.parent().unwrap()), 0o700);
-        for name in ["localhost-provider", "did-provider", "shell"] {
+        for name in ["localhost-provider", "did-provider"] {
             assert_eq!(
                 projected_mode(&child.join("bin").join(name)),
                 0o755,
@@ -3052,17 +3293,31 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn subordinate_managed_runtime_requires_verified_parent_provider_binary() {
+    fn managed_home_sync_succeeds_without_shell_binary() {
         let tmp = tempfile::tempdir().unwrap();
         let home = managed_runtime_child_home_dir(tmp.path(), RUNTIME_KIND_MANAGED_HOME);
         write_managed_runtime_parent_support_artifacts(tmp.path());
         std::fs::remove_file(tmp.path().join("bin/shell")).unwrap();
 
+        let result = sync_managed_runtime_child_components_manifest(tmp.path(), &home);
+        assert!(matches!(result, Ok(())), "{result:?}");
+        let child = managed_runtime_child_data_dir(&home);
+        assert!(!child.join("bin/shell").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subordinate_managed_runtime_requires_verified_parent_provider_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = managed_runtime_child_home_dir(tmp.path(), RUNTIME_KIND_MANAGED_HOME);
+        write_managed_runtime_parent_support_artifacts(tmp.path());
+        std::fs::remove_file(tmp.path().join("bin/did-provider")).unwrap();
+
         let error = sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap_err();
 
         assert!(error
             .to_string()
-            .contains("managed home runtime requires verified 'shell' install"));
+            .contains("managed home runtime requires verified 'did-provider' install"));
     }
 
     #[test]
@@ -3299,6 +3554,42 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (url, server)
+    }
+
+    /// A crashed or interrupted preview leaves a dead pid in
+    /// `preview-coords.json`. The next read removes that file. A live preview
+    /// keeps its file.
+    #[cfg(unix)]
+    #[test]
+    fn preview_coords_unlinks_a_dead_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview-coords.json");
+        let mut coords = RuntimeCoords {
+            api_url: "http://127.0.0.1:9".to_string(),
+            attach_secret: "secret".to_string(),
+            pid: u32::MAX,
+            runtime_kind: "preview".to_string(),
+            binary_sha256: String::new(),
+            policy_sha256: String::new(),
+            dependency_sha256: String::new(),
+            generation: String::new(),
+            process_start: String::new(),
+            home_url: String::new(),
+        };
+        write_runtime_coords(&path, &coords).unwrap();
+        assert!(preview_coords(dir.path()).is_none());
+        assert!(
+            !path.exists(),
+            "a dead pid left its preview coordinates file"
+        );
+        coords.pid = std::process::id();
+        write_runtime_coords(&path, &coords).unwrap();
+        let live = preview_coords(dir.path()).expect("a live preview pid stays readable");
+        assert_eq!(live.pid, std::process::id());
+        assert!(
+            path.exists(),
+            "a live preview pid keeps its coordinates file"
+        );
     }
 
     /// A validating read must not delete a live owner's file when health,

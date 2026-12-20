@@ -4,6 +4,9 @@ use std::path::Path;
 
 const BUS_V2_WIT: &str = include_str!("../../../wit-bus-v2/elastos-bus-v2.wit");
 
+const BUS_V2_LOCK_TEMPLATE: &str =
+    include_str!("../../../tests/fixtures/components/bus-v2/Cargo.lock");
+
 const BUS_WIT: &str = include_str!("../../../wit/elastos-bus-v1.wit");
 
 fn validate_capsule_name(name: &str) -> anyhow::Result<()> {
@@ -74,6 +77,11 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
 
 fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
     validate_capsule_name(name)?;
+    if !bus2 {
+        // Refuse before any project files exist. The stdout notice below is
+        // only the pre-date sentence. Admission owns the once-per-process warning.
+        elastos_common::validate_bus_v1_sunset_for_today().map_err(anyhow::Error::msg)?;
+    }
     let dir = parent.join(name);
     if dir.exists() {
         anyhow::bail!("Directory '{}' already exists", name);
@@ -82,6 +90,9 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     write_component_capsule(&dir, name, bus2)?;
 
     let core_artifact = name.replace('-', "_");
+    if !bus2 {
+        println!("{}", elastos_common::bus_v1_deprecation_notice());
+    }
     if bus2 {
         println!("Bus v2 is a draft; a hash change needs a rebuild and reinstall");
         let sysroot = std::process::Command::new("rustc")
@@ -107,17 +118,6 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     println!();
     println!("  cd {}", name);
     if bus2 {
-        println!("  # Set ELASTOS_SOURCE to your Runtime source checkout.");
-        println!("  cargo generate-lockfile");
-        println!("  \"$ELASTOS_SOURCE/scripts/build-component-capsule.sh\" .");
-        println!(
-            "The builder compiles with --locked --lib --target wasm32-unknown-unknown --release,"
-        );
-        println!("then runs this componentize step inside the script (shown for reference):");
-        println!(
-            "  # cargo run --quiet --locked --manifest-path \"$ELASTOS_SOURCE/elastos/tools/componentize/Cargo.toml\" -- \"$CORE_WASM\" {}.component.wasm {}",
-            name, elastos_common::ELASTOS_BUS_V2_CONTRACT
-        );
         println!("{}", bus2_launch_instructions());
     } else {
         println!("  cargo build --release --target wasm32-unknown-unknown");
@@ -133,17 +133,8 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
 }
 
 fn bus2_launch_instructions() -> String {
-    let body = serde_json::json!({ "path": "<installed-capsule-dir>" });
-    format!(
-        "Sign and install the capsule in your Home, then start the resident through the Runtime API.\n\
-         Set RUNTIME_API_URL to the Runtime API URL and SHELL_BEARER_TOKEN to the shell's Bearer token.\n\
-         Replace <installed-capsule-dir> with the installed capsule directory.\n\
-         If Home issued a launch grant, add its token as the optional launch_grant JSON field.\n\
-           curl --fail-with-body -X POST \"$RUNTIME_API_URL/api/capsules\" \\\n\
-             -H \"Authorization: Bearer $SHELL_BEARER_TOKEN\" \\\n\
-             -H 'Content-Type: application/json' \\\n\
-             --data-raw '{body}'"
-    )
+    // `capsule sign` and `capsule dev` join this line once those subcommands exist.
+    "  elastos capsule build".to_string()
 }
 
 fn wasm_target_hint(sysroot: Option<&str>, rustup_present: bool) -> Option<&'static str> {
@@ -155,7 +146,24 @@ fn wasm_target_hint(sysroot: Option<&str>, rustup_present: bool) -> Option<&'sta
     (rustup_present && !present).then_some("rustup target add wasm32-unknown-unknown")
 }
 
+fn bus2_lock_text(name: &str) -> anyhow::Result<String> {
+    let root = "\nname = \"elastos-bus-v2-conformance\"\n";
+    if BUS_V2_LOCK_TEMPLATE.matches(root).count() != 1 {
+        anyhow::bail!("Bus v2 Cargo.lock template must contain the conformance package name once");
+    }
+    let pinned = format!("\nname = \"{name}\"\n");
+    if BUS_V2_LOCK_TEMPLATE.contains(&pinned) {
+        anyhow::bail!("Capsule name '{name}' is already a package in the pinned Bus v2 Cargo.lock");
+    }
+    Ok(BUS_V2_LOCK_TEMPLATE.replace(root, &pinned))
+}
+
 fn write_component_capsule(dir: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
+    let bus2_lock = if bus2 {
+        Some(bus2_lock_text(name)?)
+    } else {
+        None
+    };
     std::fs::create_dir_all(dir.join("src"))?;
     std::fs::create_dir_all(dir.join("wit"))?;
 
@@ -180,7 +188,7 @@ fn write_component_capsule(dir: &Path, name: &str, bus2: bool) -> anyhow::Result
     } else {
         r#""0.57.1""#
     };
-    let cargo_toml = format!(
+    let mut cargo_toml = format!(
         r#"[package]
 name = "{name}"
 version = "0.1.0"
@@ -199,7 +207,14 @@ opt-level = "s"
 lto = true
 "#
     );
+    if bus2 {
+        cargo_toml.push_str("codegen-units = 1\npanic = \"abort\"\nstrip = true\n");
+    }
     std::fs::write(dir.join("Cargo.toml"), cargo_toml)?;
+
+    if let Some(lock) = bus2_lock {
+        std::fs::write(dir.join("Cargo.lock"), lock)?;
+    }
 
     let lib_rs = r#"wit_bindgen::generate!({
     path: "wit",
@@ -225,19 +240,53 @@ export!(Capsule);
 });
 
 use elastos::bus::types::{BusError, Event};
-use elastos::bus::ui::{Block, Span};
+use elastos::bus::ui::{Block, Button, Span};
 
 struct Capsule;
 
+fn plain_note(text: &str) -> String {
+    text.chars()
+        .filter(|ch| (*ch as u32) >= 0x20 || *ch == '\n' || *ch == '\t')
+        .collect()
+}
+
+fn frame(count: u32, note: &str) -> Vec<Block> {
+    vec![
+        Block::Heading((1, vec![Span::Plain("Starter".to_string())])),
+        Block::Paragraph(vec![
+            Span::Plain(format!("Presses: {count}. Note: ")),
+            Span::Plain(note.to_string()),
+        ]),
+        Block::Button(Button {
+            action: "increment".to_string(),
+            label: vec![Span::Plain("Add one".to_string())],
+            grant: None,
+        }),
+        Block::Composer(Button {
+            action: "note".to_string(),
+            label: vec![Span::Plain("Write a note".to_string())],
+            grant: None,
+        }),
+    ]
+}
+
 impl exports::elastos::bus::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(
-            "Hello from Bus v2".to_string(),
-        )])])
-        .await?;
+        let mut count = 0_u32;
+        let mut note = String::new();
+        elastos::bus::ui::present(frame(count, &note)).await?;
         while let Some(event) = events.next().await {
-            if matches!(event, Event::StopRequested | Event::GrantRevoked(_)) {
-                break;
+            match event {
+                Event::Pressed(action) if action == "increment" => {
+                    count = count.saturating_add(1);
+                    elastos::bus::ui::present(frame(count, &note)).await?;
+                }
+                Event::TextSubmitted((action, text)) if action == "note" => {
+                    note = plain_note(&text);
+                    elastos::bus::ui::present(frame(count, &note)).await?;
+                }
+                Event::StopRequested | Event::GrantRevoked(_) => break,
+                _ => {}
             }
         }
         Ok(())
@@ -307,7 +356,7 @@ mod tests {
     fn generated_component_manifest_is_current_and_has_no_ambient_authority() {
         let value = component_manifest("sample-app");
         let manifest: CapsuleManifest = serde_json::from_value(value.clone()).unwrap();
-        manifest.validate().unwrap();
+        elastos_common::with_utc_ymd_override("2027-03-30", || manifest.validate().unwrap());
         assert_eq!(
             value["wit_world_sha256"],
             elastos_common::elastos_bus_v1_wit_sha256()
@@ -334,7 +383,7 @@ mod tests {
         let manifest: CapsuleManifest =
             serde_json::from_str(&std::fs::read_to_string(dir.join("capsule.json")).unwrap())
                 .unwrap();
-        manifest.validate().unwrap();
+        elastos_common::with_utc_ymd_override("2027-03-30", || manifest.validate().unwrap());
     }
 
     #[test]
@@ -417,22 +466,80 @@ mod tests {
     }
 
     #[test]
-    fn printed_bus2_launch_body_matches_runtime_request() {
+    fn printed_bus2_instructions_name_only_the_implemented_build_command() {
         let instructions = bus2_launch_instructions();
-        assert!(instructions.contains("$RUNTIME_API_URL/api/capsules"));
-        assert!(instructions.contains("Authorization: Bearer $SHELL_BEARER_TOKEN"));
-        assert!(instructions.contains("optional launch_grant JSON field"));
-        let body = instructions
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("--data-raw '"))
-            .unwrap()
-            .strip_suffix('\'')
-            .unwrap();
-        assert_eq!(body, r#"{"path":"<installed-capsule-dir>"}"#);
-        serde_json::from_str::<crate::api::routes::LaunchRequest>(body).unwrap();
-        let mut with_grant: serde_json::Value = serde_json::from_str(body).unwrap();
-        with_grant["launch_grant"] = "<Home-issued-launch-grant>".into();
-        serde_json::from_value::<crate::api::routes::LaunchRequest>(with_grant).unwrap();
+        assert_eq!(instructions, "  elastos capsule build");
+        assert!(!instructions.contains("sign"), "{instructions}");
+        assert!(!instructions.contains(" dev"), "{instructions}");
+        assert!(
+            !instructions.contains("ELASTOS_SOURCE")
+                && !instructions.contains("RUNTIME_API_URL")
+                && !instructions.contains("api/capsules"),
+            "{instructions}"
+        );
+    }
+
+    #[test]
+    fn init_refuses_bus_v1_scaffold_on_and_after_removal_date() {
+        let temp = tempfile::tempdir().unwrap();
+        for (date, name) in [
+            (elastos_common::BUS_V1_REMOVAL_DATE, "on-date"),
+            ("2027-04-01", "after-date"),
+        ] {
+            let error = elastos_common::with_utc_ymd_override(date, || {
+                init_component_capsule_in(temp.path(), name, false)
+                    .unwrap_err()
+                    .to_string()
+            });
+            assert!(error.contains("was removed"), "{date}: {error}");
+            assert!(
+                error.contains(elastos_common::BUS_V1_REMOVAL_DATE),
+                "{error}"
+            );
+            assert!(
+                error.contains(elastos_common::ELASTOS_BUS_V2_CONTRACT),
+                "{error}"
+            );
+            assert!(
+                !error.contains("will be removed"),
+                "post-date init must not use the future-tense notice: {error}"
+            );
+            assert!(!temp.path().join(name).exists(), "{date} wrote a project");
+        }
+        let before = std::time::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("one second before 1970-01-01");
+        let clock_error = elastos_common::with_system_time_override(before, || {
+            init_component_capsule_in(temp.path(), "bad-clock", false)
+                .unwrap_err()
+                .to_string()
+        });
+        assert!(clock_error.contains("1970-01-01"), "{clock_error}");
+        assert!(clock_error.contains("refused"), "{clock_error}");
+        assert!(!temp.path().join("bad-clock").exists());
+        elastos_common::with_utc_ymd_override("2027-03-30", || {
+            init_component_capsule_in(temp.path(), "before-date", false).unwrap();
+        });
+        assert!(temp.path().join("before-date/capsule.json").is_file());
+        let before_manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(temp.path().join("before-date/capsule.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            before_manifest["bus_contract"],
+            elastos_common::ELASTOS_BUS_V1_CONTRACT
+        );
+        elastos_common::with_utc_ymd_override(elastos_common::BUS_V1_REMOVAL_DATE, || {
+            init_component_capsule_in(temp.path(), "bus2-on-date", true).unwrap();
+        });
+        let bus2_manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(temp.path().join("bus2-on-date/capsule.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bus2_manifest["bus_contract"],
+            elastos_common::ELASTOS_BUS_V2_CONTRACT
+        );
     }
 
     #[test]
@@ -482,6 +589,10 @@ mod tests {
         let generated: toml::Value =
             toml::from_str(&std::fs::read_to_string(temp.path().join("Cargo.toml")).unwrap())
                 .unwrap();
+        let release = &generated["profile"]["release"];
+        assert_eq!(release["codegen-units"].as_integer(), Some(1));
+        assert_eq!(release["panic"].as_str(), Some("abort"));
+        assert_eq!(release["strip"].as_bool(), Some(true));
         let fixture: toml::Value = toml::from_str(include_str!(
             "../../../tests/fixtures/components/bus-v2/Cargo.toml"
         ))
@@ -492,11 +603,216 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bus2_scaffold_writes_locked_cargo_lock_and_interactive_guest() {
+        let temp = tempfile::tempdir().unwrap();
+        write_component_capsule(temp.path(), "hello", true).unwrap();
+        let lock_path = temp.path().join("Cargo.lock");
+        assert!(lock_path.is_file(), "Bus v2 scaffold must write Cargo.lock");
+        let lock = std::fs::read_to_string(&lock_path).unwrap();
+        assert!(lock.contains("name = \"hello\""), "{lock}");
+        assert!(lock.contains("wit-bindgen"), "{lock}");
+        assert!(!lock.contains("elastos-bus-v2-conformance"), "{lock}");
+        let parsed: toml::Value = toml::from_str(&lock).expect("Cargo.lock parses");
+        assert_eq!(parsed["version"].as_integer(), Some(4));
+        let packages = parsed["package"].as_array().expect("packages");
+        let names: Vec<&str> = packages
+            .iter()
+            .map(|package| package["name"].as_str().expect("package name"))
+            .collect();
+        assert!(!names.contains(&"elastos-bus-v2-conformance"), "{names:?}");
+        assert_eq!(names.iter().filter(|name| **name == "hello").count(), 1);
+        assert!(names.contains(&"wit-bindgen"), "{names:?}");
+        let hello = packages
+            .iter()
+            .find(|package| package["name"].as_str() == Some("hello"))
+            .expect("hello package");
+        assert!(hello.get("source").is_none(), "{hello}");
+        assert_eq!(
+            hello["dependencies"].as_array().map(|deps| deps.len()),
+            Some(1)
+        );
+        assert_eq!(hello["dependencies"][0].as_str(), Some("wit-bindgen"));
+        let guest = std::fs::read_to_string(temp.path().join("src/lib.rs")).unwrap();
+        assert!(guest.contains("Block::Button"), "{guest}");
+        assert!(guest.contains("Block::Composer"), "{guest}");
+        assert!(guest.contains("Event::Pressed"), "{guest}");
+        assert!(guest.contains("Event::TextSubmitted"), "{guest}");
+    }
+
+    #[test]
+    fn bus2_guest_keeps_a_long_note_in_its_own_span_and_drops_c0() {
+        let temp = tempfile::tempdir().unwrap();
+        write_component_capsule(temp.path(), "hello", true).unwrap();
+        let guest = std::fs::read_to_string(temp.path().join("src/lib.rs")).unwrap();
+        assert!(
+            guest.contains("Span::Plain(format!(\"Presses: {count}. Note: \"))"),
+            "{guest}"
+        );
+        assert!(guest.contains("Span::Plain(note.to_string())"), "{guest}");
+        assert!(guest.contains("note = plain_note(&text)"), "{guest}");
+        assert!(
+            guest.contains("(*ch as u32) >= 0x20 || *ch == '\\n' || *ch == '\\t'"),
+            "{guest}"
+        );
+        assert!(!guest.contains("Presses: {count}. Note: {note}"), "{guest}");
+    }
+
+    #[test]
+    fn bus2_scaffold_refuses_a_name_already_pinned_in_the_lock() {
+        for name in ["log", "wit-bindgen", "anyhow", "elastos-bus-v2-conformance"] {
+            let temp = tempfile::tempdir().unwrap();
+            let error = init_component_capsule_in(temp.path(), name, true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(name) && error.contains("Cargo.lock"),
+                "{name}: {error}"
+            );
+            assert!(
+                !temp.path().join(name).exists(),
+                "{name} must not leave a project directory"
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        write_component_capsule(temp.path(), "logbook", true).unwrap();
+        let parsed: toml::Value =
+            toml::from_str(&std::fs::read_to_string(temp.path().join("Cargo.lock")).unwrap())
+                .unwrap();
+        let names: Vec<&str> = parsed["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|package| package["name"].as_str())
+            .collect();
+        assert_eq!(names.iter().filter(|name| **name == "logbook").count(), 1);
+        assert_eq!(names.iter().filter(|name| **name == "log").count(), 1);
+    }
+
+    struct Bus2StarterFrames {
+        after_press: Vec<String>,
+        after_long_note: Vec<String>,
+        after_control_note: Vec<String>,
+    }
+
+    fn bus2_plain_spans(nodes: &[elastos_compute::providers::bus2_ui::Block]) -> Vec<String> {
+        use elastos_compute::providers::bus2_ui::{Block, Span};
+        let mut texts = Vec::new();
+        for node in nodes {
+            let spans = match node {
+                Block::Heading { spans, .. }
+                | Block::Paragraph { spans }
+                | Block::Button { spans, .. }
+                | Block::Composer { spans, .. } => spans,
+                _ => continue,
+            };
+            for span in spans {
+                if let Span::Plain(text) = span {
+                    texts.push(text.clone());
+                }
+            }
+        }
+        texts
+    }
+
+    fn bus2_frame_has_starter_controls(
+        nodes: &[elastos_compute::providers::bus2_ui::Block],
+    ) -> bool {
+        use elastos_compute::providers::bus2_ui::Block;
+        nodes
+            .iter()
+            .any(|node| matches!(node, Block::Button { action, .. } if action == "increment"))
+            && nodes
+                .iter()
+                .any(|node| matches!(node, Block::Composer { action, .. } if action == "note"))
+    }
+
+    async fn bus2_frame_when(
+        provider: &elastos_compute::providers::ComponentProvider,
+        resident: &elastos_compute::providers::ResidentActivation,
+        app: &str,
+        ready: impl Fn(&elastos_compute::providers::bus2_ui::Frame) -> bool,
+    ) -> Result<elastos_compute::providers::bus2_ui::Frame, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(frame) = provider.read_v2_frame(None, app).await {
+                if ready(&frame) {
+                    return Ok(frame);
+                }
+            }
+            if let Some(outcome) = resident.outcome() {
+                return Err(format!(
+                    "resident ended before the starter frame updated: {outcome:?}"
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("timed out waiting for the starter frame".to_string());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn bus2_starter_answered(
+        provider: &elastos_compute::providers::ComponentProvider,
+        resident: &elastos_compute::providers::ResidentActivation,
+        app: &str,
+    ) -> Result<Bus2StarterFrames, String> {
+        let first = bus2_frame_when(provider, resident, app, |frame| {
+            bus2_frame_has_starter_controls(&frame.nodes)
+                && bus2_plain_spans(&frame.nodes)
+                    .iter()
+                    .any(|text| text == "Presses: 0. Note: ")
+        })
+        .await?;
+        provider
+            .press_v2_frame(None, app, first.revision, "increment")
+            .await
+            .map_err(str::to_string)?;
+        let pressed = bus2_frame_when(provider, resident, app, |frame| {
+            frame.revision != first.revision
+                && bus2_frame_has_starter_controls(&frame.nodes)
+                && bus2_plain_spans(&frame.nodes)
+                    .iter()
+                    .any(|text| text == "Presses: 1. Note: ")
+        })
+        .await?;
+        let long_note = "a".repeat(1000);
+        provider
+            .submit_v2_frame(None, app, pressed.revision, "note", &long_note)
+            .await
+            .map_err(str::to_string)?;
+        let after_long = bus2_frame_when(provider, resident, app, |frame| {
+            frame.revision != pressed.revision
+                && bus2_frame_has_starter_controls(&frame.nodes)
+                && bus2_plain_spans(&frame.nodes)
+                    .iter()
+                    .any(|text| text == &long_note)
+        })
+        .await?;
+        provider
+            .submit_v2_frame(None, app, after_long.revision, "note", "\u{1}kept\n\t")
+            .await
+            .map_err(str::to_string)?;
+        let after_control = bus2_frame_when(provider, resident, app, |frame| {
+            frame.revision != after_long.revision
+                && bus2_frame_has_starter_controls(&frame.nodes)
+                && bus2_plain_spans(&frame.nodes)
+                    .iter()
+                    .any(|text| text == "kept\n\t")
+        })
+        .await?;
+        Ok(Bus2StarterFrames {
+            after_press: bus2_plain_spans(&pressed.nodes),
+            after_long_note: bus2_plain_spans(&after_long.nodes),
+            after_control_note: bus2_plain_spans(&after_control.nodes),
+        })
+    }
+
     #[tokio::test]
     // CI lab-standin runs this exact row after fetching the fixture dependencies.
     #[ignore = "builds a component; run explicitly in CI lab-standin with cached crates and wasm32-unknown-unknown"]
     async fn bus2_generated_guest_builds_admits_and_presents() {
-        use elastos_compute::providers::{bus2_ui::Block, ActivationOutcome, ComponentProvider};
+        use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
         use elastos_compute::{ComputeProvider, ResidentLifecycle};
         use std::time::Duration;
 
@@ -510,7 +826,11 @@ mod tests {
         assert_eq!(fixture_lock.matches(fixture_root).count(), 1);
         let guest_lock = fixture_lock.replace(fixture_root, "\nname = \"hello\"\n");
         let lock_path = temp.path().join("Cargo.lock");
-        std::fs::write(&lock_path, &guest_lock).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            guest_lock,
+            "the guest build must use the scaffolded Cargo.lock"
+        );
         let metadata = std::process::Command::new("cargo")
             .args(["metadata", "--format-version", "1", "--locked", "--offline"])
             .env("RUSTUP_AUTO_INSTALL", "0")
@@ -579,29 +899,59 @@ mod tests {
             .await
             .unwrap();
         let mut resident = provider.start_resident(&handle).await.unwrap();
-        let frame = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(frame) = provider.read_v2_frame(None, handle.id.as_str()).await {
-                    break frame;
-                }
-                if resident.outcome().is_some() {
-                    break elastos_compute::providers::bus2_ui::Frame {
-                        revision: 0,
-                        nodes: vec![],
-                    };
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        let app = handle.id.as_str().to_string();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(45),
+            bus2_starter_answered(&provider, &resident, &app),
+        )
         .await;
         // Stop the resident before assertions, including a failed presentation.
         provider.stop(&handle).await.unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(10), resident.ended())
             .await
             .expect("generated resident stops");
-        assert_eq!(
-            frame.expect("generated guest presents").nodes,
-            vec![Block::text("Hello from Bus v2")]
+        let answered = answered
+            .expect("starter interaction timed out")
+            .expect("starter interaction");
+        assert!(
+            answered
+                .after_press
+                .iter()
+                .any(|text| text == "Presses: 1. Note: "),
+            "{:?}",
+            answered.after_press
+        );
+        assert!(
+            answered
+                .after_long_note
+                .iter()
+                .any(|text| { text.len() == 1000 && text.bytes().all(|byte| byte == b'a') }),
+            "{:?}",
+            answered.after_long_note
+        );
+        assert!(
+            answered
+                .after_control_note
+                .iter()
+                .any(|text| text == "kept\n\t"),
+            "{:?}",
+            answered.after_control_note
+        );
+        assert!(
+            answered
+                .after_control_note
+                .iter()
+                .all(|text| !text.contains('\u{1}')),
+            "{:?}",
+            answered.after_control_note
+        );
+        assert!(
+            answered
+                .after_control_note
+                .iter()
+                .any(|text| text == "Presses: 1. Note: "),
+            "{:?}",
+            answered.after_control_note
         );
         assert!(
             matches!(

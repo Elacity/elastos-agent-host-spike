@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use elastos_runtime::provider::ProviderRegistry;
 use tokio::net::TcpListener;
 
-use super::{gateway_router_with_api_url, GatewayState, GATEWAY_VERSION};
+use super::{gateway_routes, GatewayState, GATEWAY_VERSION};
 
 #[derive(Clone, Default)]
 pub struct GatewayCollaborationContext {
@@ -94,7 +94,7 @@ pub(crate) async fn start_gateway_server_with_ready(
     .await
 }
 
-pub(super) async fn start_gateway_server_with_shutdown(
+pub(crate) async fn start_gateway_server_with_shutdown(
     addr: &str,
     provider_registry: Option<Arc<ProviderRegistry>>,
     collaboration: GatewayCollaborationContext,
@@ -120,6 +120,7 @@ pub(super) async fn start_gateway_server_with_shutdown(
     };
     super::gateway_frontdoor::GatewayFrontDoor::load(&data_dir, &gateway_api_url)?;
     let browser_internet = browser_internet_service(&collaboration);
+    #[cfg(unix)]
     let shutdown_registry = provider_registry.clone();
     let state = GatewayState {
         carrier_endpoint: collaboration.carrier_endpoint,
@@ -173,7 +174,14 @@ pub(super) async fn start_gateway_server_with_shutdown(
         }
     }
     let home_url = format!("{gateway_api_url}/home/");
-    let app = gateway_router_with_api_url(state, gateway_api_url);
+    #[cfg(unix)]
+    let key_tasks = crate::api::home_lock_gateway::KeyTasks::default();
+    let app = gateway_routes(
+        state,
+        gateway_api_url,
+        #[cfg(unix)]
+        key_tasks.clone(),
+    );
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
     let gateway_local_control = match local_control_registry {
@@ -248,6 +256,11 @@ pub(super) async fn start_gateway_server_with_shutdown(
         .handle(connections.clone())
         .serve(app.into_make_service_with_connect_info::<SocketAddr>());
     tokio::pin!(server);
+    #[cfg(unix)]
+    let idle = tokio::spawn(crate::home_key_custody::watch_sessions(
+        data_dir.clone(),
+        shutdown_registry.clone(),
+    ));
     let serve_result = tokio::select! {
         result = &mut server => result,
         _ = shutdown => {
@@ -257,6 +270,8 @@ pub(super) async fn start_gateway_server_with_shutdown(
             (&mut server).await
         }
     };
+    #[cfg(unix)]
+    idle.abort();
     super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
         task.abort();
@@ -270,37 +285,51 @@ pub(super) async fn start_gateway_server_with_shutdown(
     while connections.connection_count() != 0 {
         tokio::task::yield_now().await;
     }
+    let cleanup = async {
+        update_notice.shutdown().await;
+        browser_lifecycle_reconciler.cancel();
+        let reconciliation_result = browser_lifecycle_reconciler.join().await;
+        // Finish any synchronous spawn/registration before retiring this owner or
+        // closing a Terminal which may be the launcher in that critical section.
+        let ownership_lock = managed_owner
+            .as_ref()
+            .map(|owner| owner.lock())
+            .transpose()?;
+        let local_control_result = async {
+            if let Some(control) = gateway_local_control {
+                control.shutdown().await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        super::gateway_home_terminal::shutdown_home_terminal_sessions().await;
+        let managed_shutdown_result =
+            crate::runtime_control::gateway_children::shutdown(managed_owner).await;
+        drop(ownership_lock);
+        serve_result?;
+        reconciliation_result.map_err(anyhow::Error::msg)?;
+        local_control_result?;
+        managed_shutdown_result
+    };
     #[cfg(unix)]
-    if let Err(error) = crate::lock_home_wallet(&data_dir, shutdown_registry.as_deref()).await {
-        eprintln!("[gateway] Wallet provider lock could not be confirmed: {error}");
+    {
+        finish_key_shutdown(&key_tasks, &data_dir, shutdown_registry.as_deref(), cleanup).await
     }
     #[cfg(not(unix))]
-    let _ = shutdown_registry;
-    update_notice.shutdown().await;
-    browser_lifecycle_reconciler.cancel();
-    let reconciliation_result = browser_lifecycle_reconciler.join().await;
-    // Finish any synchronous spawn/registration before retiring this owner or
-    // closing a Terminal which may be the launcher in that critical section.
-    let ownership_lock = managed_owner
-        .as_ref()
-        .map(|owner| owner.lock())
-        .transpose()?;
-    let local_control_result = async {
-        if let Some(control) = gateway_local_control {
-            control.shutdown().await?;
-        }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    super::gateway_home_terminal::shutdown_home_terminal_sessions().await;
-    let managed_shutdown_result =
-        crate::runtime_control::gateway_children::shutdown(managed_owner).await;
-    drop(ownership_lock);
-    serve_result?;
-    reconciliation_result.map_err(anyhow::Error::msg)?;
-    local_control_result?;
-    managed_shutdown_result?;
-    Ok(())
+    cleanup.await
+}
+
+#[cfg(unix)]
+async fn finish_key_shutdown(
+    tasks: &crate::api::home_lock_gateway::KeyTasks,
+    dir: &std::path::Path,
+    registry: Option<&ProviderRegistry>,
+    cleanup: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    // Run all cleanup even if the provider refused. Keep that first error
+    // even if acquiring the runtime ownership lock also failed.
+    let locked = tasks.lock_on_shutdown(dir, registry).await;
+    locked.and(cleanup.await)
 }
 
 fn trusted_gateway_api_url(addr: &str) -> anyhow::Result<String> {
@@ -418,7 +447,8 @@ fn another_live_gateway_owner(data_dir: &std::path::Path) -> bool {
     }
 }
 
-fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+pub(crate) fn shutdown_signal(
+) -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -1516,7 +1546,42 @@ mod trusted_gateway_tests {
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     #[tokio::test]
+    async fn gateway_shutdown_cleans_up_after_unconfirmed_wallet_lock() {
+        use crate::api::gateway::gateway_tests::wallet_key_custody::shutdown_wallet;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let (registry, _) = shutdown_wallet(dir, true).await;
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        let mut cleaned = false;
+        let result = finish_key_shutdown(&Default::default(), dir, Some(&registry), async {
+            assert!(!crate::HomeKeyVault::is_unlocked(dir));
+            cleaned = true;
+            Ok(())
+        })
+        .await;
+        assert!(cleaned);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "The wallet provider did not confirm the lock."
+        );
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
     async fn gateway_shutdown_locks_the_home_wallet() {
+        check_shutdown(false).await;
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn gateway_shutdown_returns_wallet_lock_failure_after_cleanup() {
+        check_shutdown(true).await;
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    async fn check_shutdown(fail: bool) {
+        use crate::api::gateway::gateway_tests::wallet_key_custody::shutdown_wallet;
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().to_path_buf();
@@ -1528,6 +1593,7 @@ mod trusted_gateway_tests {
         )
         .unwrap();
         assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&data));
+        let (registry, locked) = shutdown_wallet(&data, fail).await;
         let addr = unused_localhost_address();
         let (stop_tx, stop_rx) = oneshot::channel();
         let (draining, started) = oneshot::channel();
@@ -1536,7 +1602,7 @@ mod trusted_gateway_tests {
         let server = tokio::spawn(async move {
             start_gateway_server_with_shutdown(
                 &task_addr,
-                Some(Arc::new(ProviderRegistry::new())),
+                Some(registry),
                 GatewayCollaborationContext::default(),
                 task_data.join("cache"),
                 task_data,
@@ -1568,6 +1634,8 @@ mod trusted_gateway_tests {
             .unwrap()
             .unwrap();
         assert!(interim.starts_with(b"HTTP/1.1 100 Continue"));
+        let coordinates = crate::runtime_control::gateway_runtime_coord_path(&data);
+        assert!(coordinates.exists());
         assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&data));
         let _ = stop_tx.send(());
         tokio::time::timeout(Duration::from_secs(2), started)
@@ -1580,11 +1648,32 @@ mod trusted_gateway_tests {
         );
         stream.write_all(b"{}").await.unwrap();
         drop(stream);
-        tokio::time::timeout(Duration::from_secs(20), server)
+        let result = tokio::time::timeout(Duration::from_secs(20), server)
             .await
             .unwrap()
-            .unwrap()
             .unwrap();
+        assert!(
+            !coordinates.exists(),
+            "gateway left its control coordinates"
+        );
+        crate::auth::verify_auth_audit_chain_ready(&data).unwrap();
+        let state = crate::auth::load_auth_state(&data).unwrap();
+        let row = state
+            .audit
+            .iter()
+            .rev()
+            .find(|row| row.event_type == "auth.home.locked")
+            .unwrap();
+        assert_eq!(row.result, if fail { "failed" } else { "ok" });
+        if fail {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "The wallet provider did not confirm the lock."
+            );
+        } else {
+            result.unwrap();
+            assert!(locked());
+        }
         assert!(!crate::home_key_custody::HomeKeyVault::is_unlocked(&data));
     }
 }
