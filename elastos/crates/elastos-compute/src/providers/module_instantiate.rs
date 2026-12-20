@@ -1,6 +1,8 @@
 //! A signed parent's pins authorize single-use, import-free core modules.
 use super::component::{ComponentProvider, V2BusError as Bus, COMPONENT_COMPILE_WAIT_TIMEOUT};
-use elastos_module_record::{self as record, ModuleDependency, VerifiedModuleRecord};
+use elastos_module_record as record;
+#[cfg(test)]
+use record::ModuleDependency;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::Semaphore;
 use wasmparser::{types::EntityType, ValType::*, Validator};
@@ -13,7 +15,7 @@ pub struct ModuleBundle {
     pub(super) root: Vec<u8>,
     pub(super) trusted_creators: Vec<String>,
     pub(super) dependencies: BTreeMap<String, Vec<u8>>,
-    record: VerifiedModuleRecord,
+    pins: BTreeMap<String, [u8; 32]>,
 }
 
 impl ModuleBundle {
@@ -22,19 +24,21 @@ impl ModuleBundle {
         root: Vec<u8>,
         trusted_creators: Vec<String>,
         dependencies: Vec<(String, Vec<u8>)>,
-    ) -> Result<Self, record::ModuleRecordError> {
-        // The signature covers declaration order. Verify before sorting by name.
-        let pins: Vec<_> = dependencies
-            .iter()
-            .map(|(name, bytes)| ModuleDependency { name, bytes })
-            .collect();
+    ) -> Result<Self, record::ModuleLoadError> {
         let trust: Vec<_> = trusted_creators.iter().map(String::as_str).collect();
-        let record = record::verify_signed_wasm(&root, &pins, &trust)?;
+        // The loader authenticates the root in signed order and checks each file
+        // by name before collecting it, so duplicates cannot overwrite a pin.
+        let dependencies = record::load_signed_wasm_dependencies(&root, dependencies, &trust)?;
+        // Keep the authenticated digests separate from the bytes exposed to the guest.
+        let pins = dependencies
+            .iter()
+            .map(|(name, bytes)| (name.clone(), record::content_sha256(bytes)))
+            .collect();
         Ok(Self {
             root,
             trusted_creators,
-            dependencies: dependencies.into_iter().collect(),
-            record,
+            dependencies,
+            pins,
         })
     }
 }
@@ -47,14 +51,13 @@ pub(super) async fn verify_and_run(
     input: Vec<u8>,
 ) -> Result<Vec<u8>, Bus> {
     let deny = |why: &str| Bus::Denied(format!("{why}: {name:.128}"));
-    let Some(pin) = bundle.record.dependencies.iter().find(|d| d.name == name) else {
+    let Some(pin) = bundle.pins.get(&name) else {
         return Err(deny("dependency not declared in signed module record"));
     };
     if bytes.is_empty() || bytes.len() > MAX_CHILD_MODULE_BYTES {
         return Err(deny("dependency size must be 1 to 2097152 bytes"));
     }
-    let digest = record::encode_lower_hex(&record::content_sha256(&bytes));
-    if digest != record::encode_lower_hex(&pin.sha256) {
+    if record::content_sha256(&bytes) != *pin {
         return Err(deny("dependency hash mismatch"));
     }
     if record::module_record_sections(&bytes).map_err(|e| deny(e.text()))? > 0 {
@@ -66,15 +69,18 @@ pub(super) async fn verify_and_run(
         .map_err(|_| Bus::Timeout(format!("compiler wait expired: {name}")))?
         .map_err(|_| Bus::Unavailable(format!("compiler is closed: {name}")))?;
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        run(&bytes, &input)
+        with_compiled_child(&bytes, permit, |module| execute(module, &input))
     })
     .await
     .map_err(|_| Bus::Unavailable(format!("module worker stopped: {name}")))?
     .map_err(deny)
 }
 
-fn run(bytes: &[u8], input: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn with_compiled_child(
+    bytes: &[u8],
+    permit: tokio::sync::OwnedSemaphorePermit,
+    execute: impl FnOnce(Module) -> Result<Vec<u8>, &'static str>,
+) -> Result<Vec<u8>, &'static str> {
     let types = Validator::new()
         .validate_all(bytes)
         .map_err(|_| "invalid WebAssembly")?;
@@ -101,6 +107,17 @@ fn run(bytes: &[u8], input: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
     let engine = ComponentProvider::engine().map_err(|_| "engine setup failed")?;
     let module = Module::from_binary(&engine, bytes).map_err(|_| "child compilation failed")?;
+    drop(permit);
+    execute(module)
+}
+
+fn input_len(len: usize) -> Result<u32, &'static str> {
+    u32::try_from(len).map_err(|_| "child input exceeds 4294967295 bytes")
+}
+
+fn execute(module: Module, input: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let len = input_len(input.len())?;
+    let engine = module.engine();
     let limits = StoreLimitsBuilder::new()
         .memory_size(16 * 1024 * 1024)
         .instances(1)
@@ -109,13 +126,13 @@ fn run(bytes: &[u8], input: &[u8]) -> Result<Vec<u8>, &'static str> {
         .table_elements(65536)
         .trap_on_grow_failure(true)
         .build();
-    let mut store = Store::new(&engine, limits);
+    let mut store = Store::new(engine, limits);
     store.limiter(|limits| limits);
     store
         .set_fuel(100_000_000)
         .map_err(|_| "child fuel setup failed")?;
     store.set_epoch_deadline(200); // 2 seconds at 10 ms per tick, after the 30 s compiler wait.
-    let instance = Linker::new(&engine)
+    let instance = Linker::new(engine)
         .instantiate(&mut store, &module)
         .map_err(|_| "child could not start")?;
     let mem = instance
@@ -127,7 +144,6 @@ fn run(bytes: &[u8], input: &[u8]) -> Result<Vec<u8>, &'static str> {
     let run = instance
         .get_typed_func::<(u32, u32), u64>(&mut store, "run")
         .map_err(|_| "invalid run")?;
-    let len = input.len() as u32;
     let ptr = alloc.call(&mut store, len).map_err(|_| "alloc trapped")?;
     mem.write(&mut store, ptr as usize, input)
         .map_err(|_| "input outside child memory")?;
@@ -147,26 +163,148 @@ fn run(bytes: &[u8], input: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 #[cfg(test)]
-pub(super) fn signed(mut root: Vec<u8>, helper: Option<&[u8]>) -> ModuleBundle {
+pub(super) fn signed(root: Vec<u8>, helper: Option<&[u8]>) -> ModuleBundle {
+    let pins = helper.map(|bytes| ModuleDependency {
+        name: "helper",
+        bytes,
+    });
+    let (root, trust) = signed_root(root, pins.as_slice());
+    let deps = helper.map(|b| ("helper".into(), b.to_vec()));
+    ModuleBundle::new(root, trust, deps.into_iter().collect()).unwrap()
+}
+
+#[cfg(test)]
+fn signed_root(mut root: Vec<u8>, pins: &[ModuleDependency<'_>]) -> (Vec<u8>, Vec<String>) {
     use ed25519_dalek::{Signer, SigningKey};
     use record::*;
     use wasm_encoder::{CustomSection, Section};
     let key = SigningKey::from_bytes(&[7; 32]);
     let did = encode_ed25519_did_key(key.verifying_key().as_bytes()).unwrap();
-    let name = "helper";
-    let pins = helper.map(|bytes| ModuleDependency { name, bytes });
-    let payload = canonical_payload_for_module("test", &did, &root, pins.as_slice()).unwrap();
+    let payload = canonical_payload_for_module("test", &did, &root, pins).unwrap();
     let digest = domain_separated_digest(DOMAIN, &payload);
     let sig = key.sign(&digest).to_bytes();
-    let data = canonical_record_for_module("test", &did, &root, pins.as_slice(), &sig).unwrap();
+    let data = canonical_record_for_module("test", &did, &root, pins, &sig).unwrap();
     CustomSection {
         name: SCHEMA.into(),
         data: data.into(),
     }
     .append_to(&mut root);
-    let deps = helper.map(|b| (name.into(), b.to_vec()));
-    let deps = deps.into_iter().collect();
-    ModuleBundle::new(root, vec![did], deps).unwrap()
+    (root, vec![did])
+}
+
+#[cfg(test)]
+#[test]
+fn bundle_accepts_files_in_any_order() {
+    let pins = [
+        ModuleDependency {
+            name: "zeta",
+            bytes: b"Z",
+        },
+        ModuleDependency {
+            name: "alpha",
+            bytes: b"A",
+        },
+    ];
+    let (root, trust) = signed_root(wat::parse_str("(component)").unwrap(), &pins);
+    let files = vec![
+        ("alpha".into(), b"A".to_vec()),
+        ("zeta".into(), b"Z".to_vec()),
+    ];
+    let bundle = ModuleBundle::new(root, trust, files).unwrap();
+    assert_eq!(bundle.dependencies["alpha"], b"A");
+    assert_eq!(bundle.dependencies["zeta"], b"Z");
+    assert_eq!(bundle.pins["alpha"], record::content_sha256(b"A"));
+    assert_eq!(bundle.pins["zeta"], record::content_sha256(b"Z"));
+}
+
+#[cfg(test)]
+#[test]
+fn bundle_names_rejected_dependencies() {
+    let b = signed(wat::parse_str("(component)").unwrap(), Some(b"A"));
+    let helper = ("helper".into(), b"A".to_vec());
+    for (files, expected) in [
+        (
+            vec![("helper".into(), b"B".to_vec())],
+            "dependency hash mismatch: helper",
+        ),
+        (vec![], "missing dependency: helper"),
+        (
+            vec![helper.clone(), ("rogue".into(), vec![])],
+            "extra dependency: rogue",
+        ),
+        (
+            vec![helper.clone(), helper],
+            "duplicate supplied dependency: helper",
+        ),
+    ] {
+        let err = ModuleBundle::new(b.root.clone(), b.trusted_creators.clone(), files)
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bundle_resolves_only_signed_names() {
+    use record::{ModuleLoadError::*, ModuleRecordError::BadName, MAX_DEPENDENCIES};
+    let names: Vec<_> = (0..MAX_DEPENDENCIES)
+        .map(|i| format!("helper{i}"))
+        .collect();
+    let pins: Vec<_> = names
+        .iter()
+        .map(|name| ModuleDependency { name, bytes: b"A" })
+        .collect();
+    let (root, trust) = signed_root(wat::parse_str("(component)").unwrap(), &pins);
+    let files: Vec<_> = names.iter().map(|n| (n.clone(), b"A".to_vec())).collect();
+    let load = |files| ModuleBundle::new(root.clone(), trust.clone(), files);
+    assert_eq!(load(files.clone()).unwrap().pins.len(), MAX_DEPENDENCIES);
+    for name in ["HELPER0", "Helper0", "helpers0", "myHelper0"] {
+        let mut extra = files.clone();
+        extra.push((name.into(), b"A".to_vec()));
+        assert_eq!(load(extra).err(), Some(ExtraDependency(name.into())));
+    }
+    for name in [
+        "", ".", "..", "a/b", "a/../b", "?", "#", "::1", "a b", "a:b", "🦀",
+    ] {
+        assert_eq!(
+            load(vec![(name.into(), vec![])]).err(),
+            Some(Record(BadName))
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compiler_slot_is_free_before_child_start() {
+    let bytes = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+        (func (export "alloc") (param i32) (result i32) i32.const 0)
+        (func (export "run") (param i32 i32) (result i64) local.get 1 i64.extend_i32_u))"#,
+    )
+    .unwrap();
+    let slot = Arc::new(Semaphore::new(1));
+    let permit = slot.clone().try_acquire_owned().unwrap();
+    let input = r#"{"name":"a b:c","nested":{"values":[{"emoji":"🦀"}]}}"#.as_bytes();
+    let output = with_compiled_child(&bytes, permit, |module| {
+        let _next = slot
+            .try_acquire()
+            .expect("compiler still held at child startup");
+        execute(module, input)
+    })
+    .unwrap();
+    assert_eq!(output, input);
+    assert_eq!(slot.available_permits(), 1);
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn child_input_length_fits_wasm32() {
+    assert_eq!(input_len(u32::MAX as usize), Ok(u32::MAX));
+    assert_eq!(
+        input_len(u32::MAX as usize + 1),
+        Err("child input exceeds 4294967295 bytes")
+    );
 }
 
 #[cfg(test)]
@@ -191,7 +329,9 @@ async fn child_admission() {
     let untrusted = ModuleBundle::new(other.root, vec![], vec![]);
     assert!(matches!(
         untrusted,
-        Err(record::ModuleRecordError::EmptyTrustedCreatorSet)
+        Err(record::ModuleLoadError::Record(
+            record::ModuleRecordError::EmptyTrustedCreatorSet
+        ))
     ));
     let mut bad = signed(wat::parse_str("(module)").unwrap(), None).root;
     let last = bad.len() - 3;
@@ -216,6 +356,11 @@ async fn child_admission() {
 #[cfg(test)]
 #[test]
 fn child_sandbox() {
+    let slot = Arc::new(Semaphore::new(1));
+    let run = |bytes: &[u8], input: &[u8]| {
+        let permit = slot.clone().try_acquire_owned().unwrap();
+        with_compiled_child(bytes, permit, |module| execute(module, input))
+    };
     let call = |extra: &str, body: &str| {
         let wat = format!(
             r#"(module {extra}
