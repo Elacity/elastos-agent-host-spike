@@ -2491,8 +2491,9 @@ pub async fn spawn_resource_bridge(
     Ok(())
 }
 
-/// Time a guest has to finish a frame once its first byte arrives. The wait
-/// for that first byte is not limited: an idle guest holds no frame memory.
+/// Time a guest has to finish a frame, counted from the moment the bridge
+/// first sees a byte of it. The wait for that first byte is not limited when
+/// nothing is buffered: between frames the bridge keeps no frame buffer.
 #[cfg(unix)]
 const GUEST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -2508,15 +2509,18 @@ enum GuestFrame {
 /// MAX_RESOURCE_FRAME_BYTES. A longer frame is dropped up to its newline
 /// without being stored. One deadline covers the whole frame, so a slow or
 /// silent guest cannot extend it, and a read that ends after it is refused.
+/// `seen` is when a byte of this frame was first seen, if that was earlier.
 #[cfg(unix)]
 async fn read_guest_frame(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     line: &mut Vec<u8>,
     frame_timeout: Duration,
+    seen: Option<tokio::time::Instant>,
 ) -> GuestFrame {
-    line.clear();
+    // Drop the last frame's buffer so an idle connection holds none.
+    *line = Vec::new();
     let mut too_large = false;
-    let mut deadline = None;
+    let mut deadline = seen.map(|at| at + frame_timeout);
     loop {
         let read = match deadline {
             None => reader.fill_buf().await,
@@ -2559,6 +2563,26 @@ async fn read_guest_frame(
     }
 }
 
+/// Run `work` while watching for the first byte of the next frame. When one
+/// arrives, `seen` records it, so that frame's deadline starts then and not
+/// when the bridge comes back to read it.
+#[cfg(unix)]
+async fn watch_next_frame<T>(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    seen: &mut Option<tokio::time::Instant>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    while seen.is_none() {
+        tokio::select! {
+            out = &mut work => return out,
+            // fill_buf is cancel safe and consumes nothing.
+            _ = reader.fill_buf() => *seen = Some(tokio::time::Instant::now()),
+        }
+    }
+    work.await
+}
+
 #[cfg(unix)]
 async fn serve_guest_frames(
     reader: impl tokio::io::AsyncRead + Unpin,
@@ -2568,18 +2592,36 @@ async fn serve_guest_frames(
 ) {
     let mut reader = BufReader::new(reader);
     let mut frame = Vec::new();
+    let mut seen = None;
     loop {
-        let line = match read_guest_frame(&mut reader, &mut frame, frame_timeout).await {
-            GuestFrame::Line => match std::str::from_utf8(&frame) {
-                Ok(line) => line,
-                Err(_) => break,
-            },
+        let read = read_guest_frame(&mut reader, &mut frame, frame_timeout, seen).await;
+        // Bytes still buffered belong to the next frame: its clock starts now.
+        seen = (!reader.buffer().is_empty()).then(tokio::time::Instant::now);
+        let response = match read {
+            GuestFrame::Line => {
+                let Ok(line) = std::str::from_utf8(&frame) else {
+                    break;
+                };
+                match watch_next_frame(&mut reader, &mut seen, handle_request(line, ctx)).await {
+                    Ok(resp) => {
+                        tracing::debug!(
+                            "[serial-bridge] handled request id={}",
+                            resp.get("id").and_then(|value| value.as_u64()).unwrap_or(0)
+                        );
+                        resp
+                    }
+                    Err(e) => {
+                        tracing::warn!("[serial-bridge] error: {}", e);
+                        serde_json::json!({
+                            "id": 0,
+                            "response": {"type": "error", "code": "bridge_error", "message": e.to_string()}
+                        })
+                    }
+                }
+            }
             GuestFrame::TooLarge => {
                 tracing::warn!("Resource bridge: oversized frame dropped");
-                let error = serialize_bridge_response(request_too_large_envelope());
-                let _ = writer.write_all(&error).await;
-                let _ = writer.flush().await;
-                continue;
+                request_too_large_envelope()
             }
             GuestFrame::Timeout => {
                 tracing::warn!("Resource bridge: frame not finished in time, closing");
@@ -2595,28 +2637,13 @@ async fn serve_guest_frames(
             GuestFrame::Closed => break,
         };
 
-        let response = match handle_request(line, ctx).await {
-            Ok(resp) => {
-                tracing::debug!(
-                    "[serial-bridge] handled request id={}",
-                    resp.get("id").and_then(|value| value.as_u64()).unwrap_or(0)
-                );
-                resp
-            }
-            Err(e) => {
-                tracing::warn!("[serial-bridge] error: {}", e);
-                serde_json::json!({
-                    "id": 0,
-                    "response": {"type": "error", "code": "bridge_error", "message": e.to_string()}
-                })
-            }
-        };
-
         let bytes = serialize_bridge_response(response);
-        if writer.write_all(&bytes).await.is_err() {
-            break;
-        }
-        if writer.flush().await.is_err() {
+        let sent = watch_next_frame(&mut reader, &mut seen, async {
+            writer.write_all(&bytes).await?;
+            writer.flush().await
+        })
+        .await;
+        if sent.is_err() {
             break;
         }
     }
@@ -2625,6 +2652,7 @@ async fn serve_guest_frames(
 #[cfg(all(test, unix))]
 mod guest_frame_tests {
     use super::*;
+    use std::future::Future;
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::io::ReadBuf;
@@ -2671,7 +2699,7 @@ mod guest_frame_tests {
     ) -> GuestFrame {
         tokio::time::timeout(
             Duration::from_secs(5),
-            read_guest_frame(reader, line, SHORT),
+            read_guest_frame(reader, line, SHORT, None),
         )
         .await
         .expect("frame read must end at its own deadline")
@@ -2712,7 +2740,7 @@ mod guest_frame_tests {
         let mut line = Vec::new();
         let frame = tokio::time::timeout(
             Duration::from_secs(5),
-            read_guest_frame(&mut reader, &mut line, Duration::from_secs(1)),
+            read_guest_frame(&mut reader, &mut line, Duration::from_secs(1), None),
         )
         .await
         .expect("an always-ready reader must still meet the deadline");
@@ -2777,6 +2805,107 @@ mod guest_frame_tests {
         let mut line = Vec::new();
         let frame = read_with(&mut reader, &mut line).await;
         assert!(matches!(frame, GuestFrame::Timeout));
+    }
+
+    /// Writer whose first write waits `pause`, like a slow first request.
+    struct SlowFirstWrite {
+        out: Vec<u8>,
+        pause: Duration,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        waited: bool,
+    }
+
+    impl tokio::io::AsyncWrite for SlowFirstWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if !self.waited {
+                let pause = self.pause;
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(pause)));
+                std::task::ready!(sleep.as_mut().poll(cx));
+                self.waited = true;
+            }
+            self.out.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    const REQUEST: &[u8] =
+        b"{\"id\":7,\"request\":{\"type\":\"launch_capsule\",\"cid\":\"QmExample\",\"config\":{}}}\n";
+
+    /// Serve until the bridge closes. The first reply takes PAUSE; the next
+    /// frame starts during it and then stalls, so its deadline must be counted
+    /// from when its bytes arrived, not from after that reply.
+    async fn next_frame_deadline(second_write_after: Option<Duration>) {
+        use tokio::io::AsyncWriteExt;
+        const PAUSE: Duration = Duration::from_millis(1000);
+        const FRAME: Duration = Duration::from_millis(600);
+        let (mut tx, rx) = tokio::io::duplex(1 << 12);
+        let feed = tokio::spawn(async move {
+            match second_write_after {
+                None => tx
+                    .write_all(&[REQUEST, b"{\"id\":8"].concat())
+                    .await
+                    .unwrap(),
+                Some(after) => {
+                    tx.write_all(REQUEST).await.unwrap();
+                    tokio::time::sleep(after).await;
+                    tx.write_all(b"{\"id\":8").await.unwrap();
+                }
+            }
+            tx
+        });
+        let mut writer = SlowFirstWrite {
+            out: Vec::new(),
+            pause: PAUSE,
+            sleep: None,
+            waited: false,
+        };
+        let start = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_guest_frames(rx, &mut writer, &None, FRAME),
+        )
+        .await
+        .expect("bridge must close a stalled frame");
+        let elapsed = start.elapsed();
+        drop(feed.await.unwrap());
+        let replies: Vec<serde_json::Value> = writer
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[1]["response"]["code"], "request_timeout");
+        assert!(elapsed >= PAUSE, "first reply was not slow: {elapsed:?}");
+        assert!(
+            elapsed < PAUSE + FRAME,
+            "next frame got a fresh deadline after the first reply: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_frame_deadline_counts_from_bytes_sent_with_previous_request() {
+        next_frame_deadline(None).await;
+    }
+
+    #[tokio::test]
+    async fn guest_frame_deadline_counts_from_bytes_sent_during_previous_reply() {
+        next_frame_deadline(Some(Duration::from_millis(100))).await;
     }
 
     #[tokio::test]

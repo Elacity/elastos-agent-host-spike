@@ -319,9 +319,12 @@ old `carrier_bridge.rs` has been removed.
 Each of these readers stops a line once it passes 1 MiB, without storing the
 rest of the stream, and refuses a line that finishes after its deadline.
 The microVM resource bridge drops an oversized frame up to its newline and
-answers it; once a frame's first byte arrives, the whole frame must arrive
-within 60 seconds or the bridge answers and closes. An idle guest between
-frames holds no frame memory and is not timed out. An incomplete host-process
+answers it. A frame must be complete within 60 seconds of the moment the
+bridge first sees one of its bytes, whether it sees it while reading, while
+handling the previous request or while writing that request's reply; if not,
+the bridge answers and closes. Only a guest with nothing buffered between
+frames is left to wait without a deadline; the bridge then holds its 8 KiB
+read buffer but no frame buffer. An incomplete host-process
 service reply times out after 15 seconds, and Runtime then kills and reaps
 that child; that service runs only on macOS and Linux. The runtime-control
 I/O bridge (`CapsuleIoBridge`) is built only in tests today; its sync and
