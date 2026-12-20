@@ -2331,7 +2331,10 @@ fn agent_signing_key_file_uses_the_shared_principal_root_envelope() {
     let reopened =
         crate::agent_signing_key::open_agent_signing_key_plaintext(&data_key, &expected, &shared)
             .unwrap();
-    assert_eq!(reopened, plaintext);
+    assert!(
+        reopened == plaintext,
+        "reopened signing-key plaintext did not match the created bundle"
+    );
 
     let disk: Value = serde_json::from_slice(&on_disk).unwrap();
     let written: Value = serde_json::from_slice(&shared).unwrap();
@@ -2396,16 +2399,84 @@ fn ordinary_principal_root_reader_opens_an_agent_signing_key() {
             "uri": key_uri,
         }),
     );
-    assert_eq!(library["status"], "error", "{library}");
+    assert_eq!(
+        library["status"].as_str(),
+        Some("error"),
+        "Library must refuse a read of the agent signing key"
+    );
     assert!(
         library["message"]
             .as_str()
             .unwrap_or("")
             .contains("Library cannot use an agent's signing key"),
-        "{library}"
+        "Library refusal must name the signing-key custody rule"
     );
     set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
     sign_unit(&home, &created.agent_id).unwrap();
+}
+
+/// JSON may encode `/` in the envelope schema as `\/`. The shared
+/// principal-root reader validates the decoded schema, so this valid object
+/// must still verify and sign. A raw substring check of the unescaped schema
+/// refuses it. On the current parent this test fails because that substring
+/// check returns `agent signing key bundle is missing or unreadable`.
+/// Ordinary unescaped envelopes still open, and a wrong decoded schema still
+/// refuses.
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn verify_opens_signing_key_envelope_with_escaped_schema_slash() {
+    let home = Home::new();
+    turn_on(&home);
+    let created = create_one(&home, "request-escaped-schema-slash");
+    set_active(home.path(), &home.caller(), &created.agent_id, true, 10).unwrap();
+    let key_path = signing_key_file(&home, &created.agent_id);
+    let original = std::fs::read(&key_path).unwrap();
+    let text = String::from_utf8(original.clone()).expect("signing-key.json is UTF-8");
+    let unescaped = "\"schema\": \"elastos.principal-root.object/v1\"";
+    let escaped = "\"schema\": \"elastos.principal-root.object\\/v1\"";
+    assert!(
+        text.contains(unescaped),
+        "created envelope uses the unescaped schema"
+    );
+    let rewritten = text.replace(unescaped, escaped);
+    assert!(
+        rewritten.contains(escaped),
+        "rewritten envelope encodes the schema slash"
+    );
+    assert!(
+        !rewritten.contains("elastos.principal-root.object/v1"),
+        "rewritten envelope must not keep the unescaped schema"
+    );
+    std::fs::write(&key_path, rewritten.as_bytes()).unwrap();
+    set_mode(&key_path, 0o600);
+
+    let stored = stored_created(&home, &created.agent_id);
+    let data_key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
+    let verified =
+        crate::agent_signing_key::verify_agent_signing_key(home.path(), &stored, &data_key)
+            .expect("escaped schema slash still verifies");
+    assert_eq!(verified, created.agent_did.clone().unwrap());
+    sign_unit(&home, &created.agent_id).expect("escaped schema slash still signs");
+
+    std::fs::write(&key_path, &original).unwrap();
+    set_mode(&key_path, 0o600);
+    let verified_plain =
+        crate::agent_signing_key::verify_agent_signing_key(home.path(), &stored, &data_key)
+            .expect("ordinary unescaped envelope still verifies");
+    assert_eq!(verified_plain, created.agent_did.clone().unwrap());
+
+    let mut envelope: Value = serde_json::from_slice(&original).unwrap();
+    envelope["schema"] = json!("elastos.principal-root.object/v0");
+    std::fs::write(&key_path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+    set_mode(&key_path, 0o600);
+    assert_eq!(
+        refusal_of(crate::agent_signing_key::verify_agent_signing_key(
+            home.path(),
+            &stored,
+            &data_key,
+        )),
+        "agent signing key bundle does not match this agent"
+    );
 }
 
 /// Writing the sealed bytes back, as a future restore of the agent root

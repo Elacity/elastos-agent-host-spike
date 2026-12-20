@@ -3,7 +3,6 @@ use crate::agents::{Refused, StoredAgent};
 use crate::auth::{
     decrypt_principal_root_object_envelope_bytes, encrypt_principal_root_object_bytes,
     ensure_no_symlink_components, open_principal_root_object_file, PrincipalRootObjectExpectation,
-    PRINCIPAL_ROOT_OBJECT_SCHEMA,
 };
 use ed25519_dalek::SigningKey;
 use elastos_common::localhost::rooted_localhost_fs_path;
@@ -328,8 +327,15 @@ fn open_verified_signing_key(
         file.take(len.saturating_add(1))
             .read_to_end(&mut encrypted)
             .map_err(|_| Refused(MISSING_BUNDLE.to_string()))?;
+        // Length must match the open. A body that is not JSON is unreadable.
+        // Schema is checked after decode by the shared principal-root reader,
+        // so a valid envelope whose schema slash is escaped still opens.
+        // Test `verify_opens_signing_key_envelope_with_escaped_schema_slash`
+        // fails if a raw substring check refuses that encoding. Test
+        // `sign_agent_envelope_refuses_oversized_signing_key_bundle` fails if
+        // a non-JSON body at the encrypted cap is accepted.
         if encrypted.len() as u64 != len
-            || !String::from_utf8_lossy(&encrypted).contains(PRINCIPAL_ROOT_OBJECT_SCHEMA)
+            || serde_json::from_slice::<serde_json::Value>(&encrypted).is_err()
         {
             return Err(Refused(MISSING_BUNDLE.to_string()).into());
         }
