@@ -858,6 +858,9 @@ async fn dispatch_capsule_launch_affordance(
                         .await
                     };
                     if is_bus_v2_viewer {
+                        // Setup inspects the signed replacement before swap
+                        // and skips it unless the content keeps a Bus v2
+                        // viewer binding.
                         admit_package(&name).await?;
                         recovered = true;
                     }

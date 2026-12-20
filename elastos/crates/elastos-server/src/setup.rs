@@ -1866,14 +1866,45 @@ impl std::fmt::Display for ViewerRecoveryRequiresBusV2 {
 
 impl std::error::Error for ViewerRecoveryRequiresBusV2 {}
 
+#[derive(Debug)]
+struct BoundContentRecoveryRequiresBusV2Viewer;
+
+impl std::fmt::Display for BoundContentRecoveryRequiresBusV2Viewer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("content recovery requires a Bus v2 viewer binding")
+    }
+}
+
+impl std::error::Error for BoundContentRecoveryRequiresBusV2Viewer {}
+
+fn recovery_contract_skip(err: &anyhow::Error) -> bool {
+    err.is::<ViewerRecoveryRequiresBusV2>() || err.is::<BoundContentRecoveryRequiresBusV2Viewer>()
+}
+
+fn recovery_contract_error(contract: HomeLaunchRecoveryContract) -> anyhow::Error {
+    match contract {
+        HomeLaunchRecoveryContract::BusV2BoundContent => {
+            BoundContentRecoveryRequiresBusV2Viewer.into()
+        }
+        HomeLaunchRecoveryContract::Unrestricted
+        | HomeLaunchRecoveryContract::BusV2Viewer
+        | HomeLaunchRecoveryContract::BusV2Component => ViewerRecoveryRequiresBusV2.into(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HomeLaunchRecoveryContract {
     Unrestricted,
     BusV2Viewer,
     BusV2Component,
+    BusV2BoundContent,
 }
 
-fn installed_home_launch_recovery_contract(dest: &Path, name: &str) -> HomeLaunchRecoveryContract {
+fn installed_home_launch_recovery_contract(
+    data_dir: &Path,
+    dest: &Path,
+    name: &str,
+) -> HomeLaunchRecoveryContract {
     let Ok(bytes) = elastos_common::capsule_manifest_file::read(&dest.join("capsule.json")) else {
         return HomeLaunchRecoveryContract::Unrestricted;
     };
@@ -1887,12 +1918,19 @@ fn installed_home_launch_recovery_contract(dest: &Path, name: &str) -> HomeLaunc
         HomeLaunchRecoveryContract::BusV2Viewer
     } else if crate::api::browser_capsules::is_bus_v2_component_manifest(&manifest) {
         HomeLaunchRecoveryContract::BusV2Component
+    } else if manifest.role == elastos_common::CapsuleRole::Content
+        && manifest.viewer.as_deref().is_some_and(|viewer| {
+            crate::api::browser_capsules::is_component_content_viewer(data_dir, viewer)
+        })
+    {
+        HomeLaunchRecoveryContract::BusV2BoundContent
     } else {
         HomeLaunchRecoveryContract::Unrestricted
     }
 }
 
 fn unpacked_manifest_matches_recovery_contract(
+    data_dir: &Path,
     extracted: &Path,
     name: &str,
     contract: HomeLaunchRecoveryContract,
@@ -1914,6 +1952,13 @@ fn unpacked_manifest_matches_recovery_contract(
         }
         HomeLaunchRecoveryContract::BusV2Component => {
             crate::api::browser_capsules::is_bus_v2_component_manifest(&manifest)
+        }
+        HomeLaunchRecoveryContract::BusV2BoundContent => {
+            manifest.role == elastos_common::CapsuleRole::Content
+                && manifest.capsule_type == elastos_common::CapsuleType::Data
+                && manifest.viewer.as_deref().is_some_and(|viewer| {
+                    crate::api::browser_capsules::is_component_content_viewer(data_dir, viewer)
+                })
         }
     }
 }
@@ -2044,10 +2089,11 @@ async fn ensure_capsule_component_for_home_launch_with_contract(
         .map_err(capsule_admission_error)?;
     let dest = data_dir.join(install_path);
     // A stale Bus v2 install keeps its contract: recovery inspects the signed
-    // replacement before any swap, so a legacy web viewer cannot take its place.
+    // replacement before any swap, so a legacy web viewer cannot take its place
+    // and bound content cannot switch onto a legacy viewer.
     let mut contract = require_contract;
     if dest.is_dir() {
-        match installed_home_launch_recovery_contract(&dest, name) {
+        match installed_home_launch_recovery_contract(data_dir, &dest, name) {
             HomeLaunchRecoveryContract::BusV2Viewer => {
                 contract = HomeLaunchRecoveryContract::BusV2Viewer;
             }
@@ -2055,6 +2101,9 @@ async fn ensure_capsule_component_for_home_launch_with_contract(
                 if contract == HomeLaunchRecoveryContract::Unrestricted =>
             {
                 contract = HomeLaunchRecoveryContract::BusV2Component;
+            }
+            HomeLaunchRecoveryContract::BusV2BoundContent => {
+                contract = HomeLaunchRecoveryContract::BusV2BoundContent;
             }
             _ => {}
         }
@@ -2069,11 +2118,11 @@ async fn ensure_capsule_component_for_home_launch_with_contract(
     .await
     {
         Ok(()) => {}
-        Err(err) if err.is::<ViewerRecoveryRequiresBusV2>() => {
+        Err(err) if recovery_contract_skip(&err) => {
             return Ok(CapsuleComponentEnsure {
                 name: name.to_string(),
                 status: "skipped".to_string(),
-                detail: Some(ViewerRecoveryRequiresBusV2.to_string()),
+                detail: Some(err.to_string()),
             });
         }
         Err(err) => return Err(err),
@@ -6227,7 +6276,7 @@ async fn install_first_party_component_via_carrier_with_contract(
     let is_model = dest.extension().map(|e| e == "gguf").unwrap_or(false);
     let is_tarball = is_release_tarball(release_path, platform_info);
     if contract != HomeLaunchRecoveryContract::Unrestricted && !is_tarball {
-        return Err(ViewerRecoveryRequiresBusV2.into());
+        return Err(recovery_contract_error(contract));
     }
 
     require_component_space(dest, &bytes, is_tarball)?;
@@ -6386,9 +6435,7 @@ async fn download_component_with_contract(
         // An invalid-image refusal keeps its typed error so the gateway's
         // Engine gate reports ArtifactInvalid; viewer contract skips stay
         // typed so recovery leaves non-Bus-v2 packages uninstalled.
-        if err.downcast_ref::<BrowserVmImageInvalid>().is_some()
-            || err.downcast_ref::<ViewerRecoveryRequiresBusV2>().is_some()
-        {
+        if err.downcast_ref::<BrowserVmImageInvalid>().is_some() || recovery_contract_skip(&err) {
             return err;
         }
         anyhow::anyhow!(
@@ -7736,9 +7783,14 @@ async fn extract_release_tarball_with_contract(
     let (_temp, extracted) = crate::release_closure::unpack(data, row)?;
     if contract != HomeLaunchRecoveryContract::Unrestricted
         && !(extracted.is_dir()
-            && unpacked_manifest_matches_recovery_contract(&extracted, row.name(), contract))
+            && unpacked_manifest_matches_recovery_contract(
+                data_dir,
+                &extracted,
+                row.name(),
+                contract,
+            ))
     {
-        return Err(ViewerRecoveryRequiresBusV2.into());
+        return Err(recovery_contract_error(contract));
     }
     // Inputs without a declared size and checksum keep the file-byte walk.
     let legacy =
@@ -8323,6 +8375,170 @@ pub(crate) mod tests {
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
             0o600
+        );
+    }
+
+    fn write_recovery_components(data: &Path, names: &[&str]) {
+        let external: serde_json::Map<_, _> = names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_string(),
+                    serde_json::json!({
+                        "install_path": format!("capsules/{name}"),
+                        "platforms": {
+                            "*": {
+                                "release_path": format!("{name}.tar.gz"),
+                                "extract_path": name,
+                                "install_path": format!("capsules/{name}")
+                            }
+                        }
+                    }),
+                )
+            })
+            .collect();
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "elastos.components/v1",
+                "capsules": {},
+                "external": external,
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_bus_v2_viewer_fixture(data: &Path, name: &str) {
+        let dir = data.join("capsules").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": name,
+            "version": "0.1.0",
+            "author": "elastos",
+            "role": "viewer",
+            "type": "wasm",
+            "runtime_abi": "elastos.component/v1",
+            "execution": "component",
+            "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+            "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+            "entrypoint": format!("{name}.component.wasm")
+        });
+        fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join(format!("{name}.component.wasm")), b"\0asm").unwrap();
+    }
+
+    fn write_legacy_viewer_fixture(data: &Path, name: &str) {
+        let dir = data.join("capsules").join(name);
+        fs::create_dir_all(dir.join("browser")).unwrap();
+        let manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": name,
+            "version": "0.1.0",
+            "author": "elastos",
+            "role": "viewer",
+            "type": "web-projection",
+            "runtime_abi": "elastos.runtime-projection/v1",
+            "bus_contract": "elastos.runtime-projection/v1",
+            "execution": "web-projection",
+            "projections": ["web"],
+            "entrypoint": "browser/index.html"
+        });
+        fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join("browser/index.html"), "<!doctype html>").unwrap();
+    }
+
+    fn write_bound_content_fixture(data: &Path, name: &str, viewer: &str) {
+        let dir = data.join("capsules").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": name,
+            "version": "0.1.0",
+            "author": "elastos",
+            "role": "content",
+            "type": "data",
+            "entrypoint": "note.md",
+            "viewer": viewer
+        });
+        fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join("note.md"), "note").unwrap();
+    }
+
+    #[test]
+    fn bound_content_recovery_requires_a_bus_v2_viewer_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        write_bus_v2_viewer_fixture(data, "bus-viewer");
+        write_legacy_viewer_fixture(data, "legacy-viewer");
+        write_bound_content_fixture(data, "shift-note", "bus-viewer");
+        write_recovery_components(data, &["bus-viewer", "legacy-viewer", "shift-note"]);
+
+        let dest = data.join("capsules/shift-note");
+        assert_eq!(
+            installed_home_launch_recovery_contract(data, &dest, "shift-note"),
+            HomeLaunchRecoveryContract::BusV2BoundContent
+        );
+
+        let extracted = data.join("extracted");
+        write_bound_content_fixture(&extracted, "shift-note", "bus-viewer");
+        let staged = extracted.join("capsules/shift-note");
+        assert!(unpacked_manifest_matches_recovery_contract(
+            data,
+            &staged,
+            "shift-note",
+            HomeLaunchRecoveryContract::BusV2BoundContent
+        ));
+
+        for viewer in [
+            "legacy-viewer",
+            "Bus-Viewer",
+            "busViewer",
+            "bus-viewers",
+            "bus-viewer?x",
+            "bus-viewer#x",
+            "",
+            " ",
+            ".",
+            "..",
+            "bus-viewer/../legacy-viewer",
+            "documents",
+            "::1",
+        ] {
+            write_bound_content_fixture(&extracted, "shift-note", viewer);
+            assert!(
+                !unpacked_manifest_matches_recovery_contract(
+                    data,
+                    &staged,
+                    "shift-note",
+                    HomeLaunchRecoveryContract::BusV2BoundContent
+                ),
+                "{viewer:?} must not keep a Bus v2 viewer binding"
+            );
+        }
+
+        write_bound_content_fixture(&extracted, "shift-note", "bus-viewer");
+        assert!(unpacked_manifest_matches_recovery_contract(
+            data,
+            &staged,
+            "shift-note",
+            HomeLaunchRecoveryContract::BusV2BoundContent
+        ));
+
+        write_bound_content_fixture(data, "legacy-note", "legacy-viewer");
+        write_recovery_components(
+            data,
+            &["bus-viewer", "legacy-viewer", "shift-note", "legacy-note"],
+        );
+        assert_eq!(
+            installed_home_launch_recovery_contract(
+                data,
+                &data.join("capsules/legacy-note"),
+                "legacy-note"
+            ),
+            HomeLaunchRecoveryContract::Unrestricted
         );
     }
 
