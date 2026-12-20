@@ -1735,7 +1735,7 @@ fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToke
     };
     let audit = crate::provider_install::with_store(data, false, |store| {
         let request = store.pending.get(cid).context("provider install request is not pending")?.clone();
-        if approve { anyhow::ensure!(crate::provider_install::scheme_conflict(store, &request).is_none(), "provider_scheme_held"); }
+        if approve { crate::provider_install::ensure_scheme_free(data, store, &request, None)?; }
         let event = elastos_runtime::auth::RuntimeAuditEventV1 {
             schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(), event_id: format!("audit:{}", gateway_home_token::uuid_like_token()),
             event_type: format!("provider.install.{decision}"), principal_id: Some(launch.context.principal_id().into()),

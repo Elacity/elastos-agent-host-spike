@@ -663,13 +663,9 @@ async fn duplicate_grant_refused() {
     assert_eq!(calls.lock().await.len(), 1);
 }
 
-#[tokio::test]
-async fn update_window_pair_answers_as_one_claim() {
-    let home = RouteHome::new();
-    let app_token = home.install_declaring_app();
-    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
-        .await;
-
+/// Approve a same-publisher update of `TEST_CIDV1` (`["quote"]`) to `SECOND_CID`
+/// (`["quote", "status"]`) and leave the pair in the update window.
+async fn approve_update_window(home: &RouteHome) {
     let successor = InstallRequest {
         bundle_cid: SECOND_CID.to_string(),
         publisher_did: "did:key:publisher".to_string(),
@@ -711,6 +707,16 @@ async fn update_window_pair_answers_as_one_claim() {
         .unwrap();
     let approve_response = home.app.clone().oneshot(approve_request).await.unwrap();
     assert_eq!(approve_response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn update_window_pair_answers_as_one_claim() {
+    let home = RouteHome::new();
+    let app_token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+
+    approve_update_window(&home).await;
 
     // Predecessor and successor grants coexist until the background watcher settles.
     install::with_store(home.dir.path(), false, |store| {
@@ -727,20 +733,68 @@ async fn update_window_pair_answers_as_one_claim() {
     let calls = home
         .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
         .await;
-    for op in ["quote", "status"] {
-        let (status, body) = home
-            .post_json(
-                THIRD_PARTY_SCHEME,
-                op,
-                &app_token,
-                json!({ "pair": "ELA/USDC" }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{op}: {body}");
-        assert_eq!(body["status"], "ok");
-        assert_eq!(body["data"]["op"], op);
-    }
-    assert_eq!(calls.lock().await.len(), 2);
+    let (status, body) = home
+        .post_json(
+            THIRD_PARTY_SCHEME,
+            "quote",
+            &app_token,
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "quote: {body}");
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["data"]["op"], "quote");
+    // The running predecessor was never granted "status"; it must not receive it.
+    let (status, body) = home
+        .post_json(
+            THIRD_PARTY_SCHEME,
+            "status",
+            &app_token,
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "status: {body}");
+    assert_eq!(body["code"], "provider_operation_not_declared");
+    assert_eq!(calls.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn update_window_successor_only_operation_never_reaches_predecessor() {
+    let home = RouteHome::new();
+    let app_token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+    approve_update_window(&home).await;
+
+    // The predecessor still runs; only the successor's grant allows "status".
+    let old_calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    let (status, body) = home
+        .post_json(THIRD_PARTY_SCHEME, "status", &app_token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["code"], "provider_operation_not_declared");
+    assert!(old_calls.lock().await.is_empty());
+    let (quote_status, quote_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(quote_status, StatusCode::OK, "{quote_body}");
+    assert_eq!(old_calls.lock().await.len(), 1);
+    home.withdraw_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+
+    // Once the successor receives calls, its own grant allows "status".
+    let new_calls = home
+        .register_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+    let (new_status, new_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "status", &app_token, json!({}))
+        .await;
+    assert_eq!(new_status, StatusCode::OK, "{new_body}");
+    assert_eq!(new_body["data"]["op"], "status");
+    assert_eq!(new_calls.lock().await.len(), 1);
 }
 
 #[tokio::test]

@@ -354,7 +354,7 @@ pub(crate) fn stage_provider<T>(
     with_store(data, true, |store| {
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
             anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed");
-            anyhow::ensure!(scheme_conflict(store, &request).is_none(), "provider_scheme_held");
+            ensure_scheme_free(data, store, &request, Some(kind))?;
             return Ok((persist()?, false));
         }
         // A Carrier library is not a stdio child. Slice 8 owns library load,
@@ -383,7 +383,7 @@ pub(crate) fn stage_provider<T>(
                 .context("provider_install_approval_invalid")?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
-            anyhow::ensure!(scheme_conflict(store, &request).is_none(), "provider_scheme_held");
+            ensure_scheme_free(data, store, &request, Some(kind))?;
             let mut delta = added_asks(&request, &grant.request);
             delta.rights = added_rights(surface, &previous_surface);
             if delta.scheme.is_empty() && delta.operations.is_empty() && delta.asks.is_empty() && delta.rights.is_empty() {
@@ -398,7 +398,7 @@ pub(crate) fn stage_provider<T>(
             }
             store.update_cards.insert(cid.into(), delta);
         } else {
-            anyhow::ensure!(scheme_conflict(store, &request).is_none(), "provider_scheme_held");
+            ensure_scheme_free(data, store, &request, Some(kind))?;
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
@@ -484,7 +484,16 @@ pub(crate) fn claim_age(store: &Store, scheme: &str, cid: &str) -> Option<u64> {
     age
 }
 
+#[cfg(test)]
 pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option<String> {
+    scheme_conflict_except(store, request, |_| false)
+}
+
+fn scheme_conflict_except(
+    store: &Store,
+    request: &InstallRequest,
+    skip: impl Fn(&str) -> bool,
+) -> Option<String> {
     let prior = store
         .replacements
         .get(&request.bundle_cid)
@@ -497,7 +506,7 @@ pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option
     );
     claims(store, &request.scheme)
         .into_iter()
-        .filter(|(cid, _)| *cid != request.bundle_cid && Some(*cid) != prior)
+        .filter(|(cid, _)| *cid != request.bundle_cid && Some(*cid) != prior && !skip(cid))
         .map(|(cid, _)| {
             let other = claim_age(store, &request.scheme, cid);
             ((other.is_none(), other.unwrap_or(u64::MAX), cid), cid)
@@ -508,25 +517,58 @@ pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option
         .map(|(_, cid)| cid.to_owned())
 }
 
+/// Refuse a second claim on a granted scheme, naming the bundle that holds it.
+/// `kind` is the requester's kind when its bundle is not stored yet.
+pub(crate) fn ensure_scheme_free(
+    data: &Path,
+    store: &Store,
+    request: &InstallRequest,
+    kind: Option<crate::bundle_admission::BundleKind>,
+) -> anyhow::Result<()> {
+    use crate::bundle_admission::BundleKind::CarrierLibrary;
+    let library = |cid: &str| stored_provider(data, cid).is_some_and(|b| b.kind == CarrierLibrary);
+    // A Carrier library claims no registry scheme (Slice 8 owns library load), so a
+    // later library is a new install: another library never holds a scheme against it.
+    let requester_is_library =
+        kind.map_or_else(|| library(&request.bundle_cid), |k| k == CarrierLibrary);
+    match scheme_conflict_except(store, request, |cid| requester_is_library && library(cid)) {
+        Some(holder) => anyhow::bail!(
+            "provider_scheme_held: scheme {} is held by approved bundle {holder}; uninstall that bundle first",
+            request.scheme
+        ),
+        None => Ok(()),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SchemeGrant {
     pub request: InstallRequest,
     pub granted_by_principal_id: String,
     pub replaced_bundle_cid: Option<String>,
+    pub replaced_operations: Vec<String>,
 }
 
 impl SchemeGrant {
-    pub(crate) fn allows_owner(&self, owner: &str) -> bool {
+    /// The operations granted to the bundle that owns `owner`, if it is one of the pair.
+    pub(crate) fn owner_operations(&self, owner: &str) -> Option<&[String]> {
         [
-            Some(self.request.bundle_cid.as_str()),
-            self.replaced_bundle_cid.as_deref(),
+            (
+                Some(self.request.bundle_cid.as_str()),
+                &self.request.operations,
+            ),
+            (
+                self.replaced_bundle_cid.as_deref(),
+                &self.replaced_operations,
+            ),
         ]
         .into_iter()
-        .flatten()
-        .any(|cid| {
-            !cid.trim().is_empty()
-                && !cid.contains(':')
-                && owner.starts_with(&format!("capsule:{cid}:"))
+        .find_map(|(cid, operations)| {
+            cid.filter(|cid| {
+                !cid.trim().is_empty()
+                    && !cid.contains(':')
+                    && owner.starts_with(&format!("capsule:{cid}:"))
+            })
+            .map(|_| operations.as_slice())
         })
     }
 }
@@ -535,7 +577,7 @@ impl SchemeGrant {
 pub(crate) enum SchemeGrantLookup {
     None,
     Ambiguous,
-    Unique(SchemeGrant),
+    Unique(Box<SchemeGrant>),
 }
 
 fn superseded_predecessors(store: &Store) -> BTreeSet<&str> {
@@ -564,7 +606,7 @@ pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<Sche
             return Ok((SchemeGrantLookup::Ambiguous, false));
         }
         verify_signed_grant(data, cid, grant).context("provider_install_approval_invalid")?;
-        let replaced_bundle_cid = match store
+        let (replaced_bundle_cid, replaced_operations) = match store
             .replacements
             .get(cid)
             .map(String::as_str)
@@ -579,9 +621,9 @@ pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<Sche
                 );
                 verify_signed_grant(data, old, old_grant)
                     .context("provider_install_approval_invalid")?;
-                Some(old.to_owned())
+                (Some(old.to_owned()), old_grant.request.operations.clone())
             }
-            None => None,
+            None => (None, Vec::new()),
         };
         let scheme_grants = store
             .grants
@@ -592,11 +634,12 @@ pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<Sche
             return Ok((SchemeGrantLookup::Ambiguous, false));
         }
         Ok((
-            SchemeGrantLookup::Unique(SchemeGrant {
+            SchemeGrantLookup::Unique(Box::new(SchemeGrant {
                 request: grant.request.clone(),
                 granted_by_principal_id: grant.granted_by_principal_id.clone(),
                 replaced_bundle_cid,
-            }),
+                replaced_operations,
+            })),
             false,
         ))
     })
@@ -1213,6 +1256,7 @@ mod tests {
             error.to_string().contains("provider_scheme_held"),
             "{error}"
         );
+        assert!(error.to_string().contains(holder), "{error}");
         assert_eq!(fs::read(path(dir.path())).unwrap(), before);
         assert!(pending(dir.path()).unwrap().is_empty());
 
@@ -1518,10 +1562,7 @@ fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()>
             grant.request == *expected,
             "provider_install_grant_mismatch"
         );
-        anyhow::ensure!(
-            scheme_conflict(store, expected).is_none(),
-            "provider_scheme_held"
-        );
+        ensure_scheme_free(data, store, expected, None)?;
         verify_signed_grant(data, &expected.bundle_cid, grant)
             .context("provider_install_approval_invalid")?;
         Ok(((), false))

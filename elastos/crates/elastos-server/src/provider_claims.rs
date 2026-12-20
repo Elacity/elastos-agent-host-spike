@@ -1,5 +1,5 @@
 //! Server policy owns provider claim identities; the registry owns atomic mutation.
-use elastos_runtime::provider::{ClaimReplace, Provider, ProviderError, ProviderRegistry};
+use elastos_runtime::provider::{Provider, ProviderError, ProviderRegistry};
 use std::sync::Arc;
 
 pub use elastos_runtime::provider::RESERVED_SCHEMES;
@@ -22,25 +22,6 @@ impl ClaimOwner {
         }
     }
 }
-
-#[derive(Clone, Copy, Debug)]
-pub struct CapsuleClaim<'a> {
-    owner: &'a ClaimOwner,
-    prior: Option<&'a ClaimOwner>,
-}
-
-impl<'a> From<&'a ClaimOwner> for CapsuleClaim<'a> {
-    fn from(owner: &'a ClaimOwner) -> Self {
-        Self { owner, prior: None }
-    }
-}
-
-impl<'a> From<(&'a ClaimOwner, Option<&'a ClaimOwner>)> for CapsuleClaim<'a> {
-    fn from((owner, prior): (&'a ClaimOwner, Option<&'a ClaimOwner>)) -> Self {
-        Self { owner, prior }
-    }
-}
-
 pub async fn register_builtin(
     registry: &ProviderRegistry,
     name: &'static str,
@@ -80,22 +61,13 @@ fn require_capsule_owner(owner: &ClaimOwner, schemes: &[&str]) -> Result<(), Pro
 
 pub async fn register_capsule(
     registry: &ProviderRegistry,
-    claim: impl Into<CapsuleClaim<'_>>,
+    owner: &ClaimOwner,
     provider: Arc<dyn Provider>,
 ) -> Result<(), ProviderError> {
-    let CapsuleClaim { owner, prior } = claim.into();
     let schemes = provider.schemes();
     let result = async {
         require_capsule_owner(owner, &schemes)?;
-        if let Some(prior) = prior {
-            require_capsule_owner(prior, &schemes)?;
-        }
-        let prior_key = prior.map(ClaimOwner::key).transpose()?;
-        let replace = match prior_key.as_deref() {
-            Some(prior) => ClaimReplace::Holder(prior),
-            None => ClaimReplace::Own,
-        };
-        registry.register(&owner.key()?, provider, replace).await
+        registry.register(&owner.key()?, provider, true).await
     }
     .await;
     audit(owner, &schemes, false, result)
@@ -578,7 +550,7 @@ mod tests {
             &capsule("bad:name", None),
         ] {
             assert!(
-                register_capsule(&registry, (&new, Some(bad_prior)), provider(vec!["fresh"]),)
+                transfer_capsule(&registry, bad_prior, &new, provider(vec!["fresh"]))
                     .await
                     .is_err()
             );
@@ -588,7 +560,7 @@ mod tests {
         assert!(Arc::ptr_eq(&held_provider, &first));
 
         let second = provider(vec!["fresh"]);
-        register_capsule(&registry, (&new, Some(&old)), second.clone())
+        transfer_capsule(&registry, &old, &new, second.clone())
             .await
             .unwrap();
         let (held_owner, held_provider) = registry.get_with_owner("fresh").await.unwrap();
