@@ -14,7 +14,8 @@ use crate::resource_bridge::{
     handle_component_resource_request, handle_remote_request, BridgeContext,
 };
 use crate::start_census_tests::{
-    code_only, enclosing_fn, production_sources_from, without_test_items,
+    code_only, declared_sources_from, enclosing_fn, production_sources_from, start_census_roots,
+    without_test_items,
 };
 
 const EXPECTED_DIRECT_ADDRESSING_REFUSAL: &str =
@@ -1529,8 +1530,27 @@ fn crate_production_roots_include_src_bin_targets() {
 
     #[cfg(unix)]
     {
+        // The forbidden use lives only in the link's target, outside src/bin,
+        // so the hit can only come from following the link.
+        let target_dir = crate_dir.join("linked_target");
+        fs::create_dir_all(&target_dir).expect("mkdir linked_target");
+        fs::write(
+            target_dir.join("only_here.rs"),
+            concat!(
+                "fn main() {\n",
+                "    let _ = std::net::Udp",
+                "Socket::bind(\"127.0.0.1:0\");\n",
+                "}\n",
+            ),
+        )
+        .expect("write link target");
+        assert!(
+            !hits.contains_key("linked_target/only_here.rs"),
+            "the link target is not scanned before the link exists: {hits:?}"
+        );
         let linked = crate_dir.join("src/bin/linked.rs");
-        std::os::unix::fs::symlink("sidecar.rs", &linked).expect("symlink bin");
+        std::os::unix::fs::symlink("../../linked_target/only_here.rs", &linked)
+            .expect("symlink bin");
         let linked_roots = crate_production_roots(&crate_dir);
         assert!(
             linked_roots.iter().any(|path| path.ends_with("linked.rs")),
@@ -1538,12 +1558,12 @@ fn crate_production_roots_include_src_bin_targets() {
         );
         let linked_sources = production_sources_from(&crate_dir, linked_roots);
         let linked_hits = scan_production_sources(&linked_sources, &forbidden_source_needles());
+        let through_link = linked_hits
+            .get("linked_target/only_here.rs")
+            .expect("the symlinked bin's target must be scanned through the link");
         assert!(
-            linked_hits.contains_key("src/bin/linked.rs")
-                || linked_hits
-                    .keys()
-                    .any(|file| file.ends_with("sidecar.rs") || file.ends_with("linked.rs")),
-            "symlinked bin socket use must trip the census: {linked_hits:?}"
+            through_link.contains(&needle(&["Udp", "Socket"])),
+            "expected UdpSocket hit in the link target, got {linked_hits:?}"
         );
     }
 }
@@ -2447,19 +2467,47 @@ fn joined_path(head: &str, tail: &[&str]) -> String {
         .join("::")
 }
 
+/// Alias passes before resolution must have settled. Each pass doubles the
+/// chain length it follows, so a real tree settles in a handful.
+const ALIAS_PASSES: usize = 64;
+
+/// Targets one name may resolve to before resolution counts as runaway.
+const ALIAS_TARGETS: usize = 1024;
+
 /// The bindings that can name a forbidden path: their target, after alias
-/// chains such as `use tokio as t; use t::net as n;` are followed, is a
-/// prefix of a path needle. Every other binding is dropped, which keeps the
-/// rewrite below small.
+/// chains such as `use tokio as t; use t::net as n;` are followed to a fixed
+/// point, is a prefix of a path needle. Every other binding is dropped,
+/// which keeps the rewrite below small. A name never rewrites its own
+/// target (`use log::log;` names the crate), and resolution that has not
+/// settled after `ALIAS_PASSES` panics with the names still changing, so a
+/// cycle or an over-long chain fails instead of passing half-resolved.
+/// Stopping early fails `census_follows_long_alias_chains_to_a_fixed_point`
+/// and `census_panics_on_cyclic_aliases`.
 fn networking_bindings(bindings: &Bindings, needles: &[String]) -> Bindings {
+    let path_needles: Vec<&String> = needles.iter().filter(|n| n.contains("::")).collect();
+    let names_a_needle = |target: &String| {
+        let module = format!("{target}::");
+        path_needles.iter().any(|n| n.starts_with(&module))
+    };
     let mut resolved = bindings.clone();
-    for _ in 0..4 {
+    let mut changing = Vec::new();
+    for _ in 0..ALIAS_PASSES {
+        // A later segment is a name inside a module, so only a networking
+        // re-export (`pub use tokio::net as n;`) may stand for it there.
+        let networking: BTreeSet<String> = resolved
+            .iter()
+            .filter(|(_, targets)| targets.iter().any(names_a_needle))
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut next = resolved.clone();
-        for targets in next.values_mut() {
+        for (name, targets) in next.iter_mut() {
             let mut grown = targets.clone();
             for target in targets.iter() {
                 let segments: Vec<&str> = target.split("::").collect();
                 for (k, segment) in segments.iter().enumerate() {
+                    if *segment == name.as_str() || (k > 0 && !networking.contains(*segment)) {
+                        continue;
+                    }
                     for head in resolved.get(*segment).into_iter().flatten() {
                         grown.insert(joined_path(head, &segments[k + 1..]));
                     }
@@ -2467,22 +2515,36 @@ fn networking_bindings(bindings: &Bindings, needles: &[String]) -> Bindings {
             }
             *targets = grown;
         }
-        if next == resolved {
+        changing = next
+            .iter()
+            .filter(|(name, targets)| resolved.get(*name) != Some(*targets))
+            .map(|(name, _)| name.clone())
+            .collect();
+        resolved = next;
+        if changing.is_empty() {
             break;
         }
-        resolved = next;
+        // A cycle grows its targets without end; stop it before it fills
+        // memory and report it the same way as a chain that never settles.
+        let runaway = resolved.values().any(|targets| {
+            targets.len() > ALIAS_TARGETS
+                || targets
+                    .iter()
+                    .any(|t| t.matches("::").count() >= ALIAS_PASSES)
+        });
+        if runaway {
+            break;
+        }
     }
-    let path_needles: Vec<&String> = needles.iter().filter(|n| n.contains("::")).collect();
+    if !changing.is_empty() {
+        panic!(
+            "alias resolution did not settle within {ALIAS_PASSES} passes and {ALIAS_TARGETS} targets: {changing:?}"
+        );
+    }
     resolved
         .into_iter()
         .filter_map(|(name, targets)| {
-            let kept: BTreeSet<String> = targets
-                .into_iter()
-                .filter(|target| {
-                    let module = format!("{target}::");
-                    path_needles.iter().any(|n| n.starts_with(&module))
-                })
-                .collect();
+            let kept: BTreeSet<String> = targets.into_iter().filter(names_a_needle).collect();
             (!kept.is_empty()).then_some((name, kept))
         })
         .collect()
@@ -2832,5 +2894,291 @@ fn census_resolves_networking_aliases() {
 #[should_panic(expected = "unparsed use tree")]
 fn census_panics_on_unparsed_use() {
     let snippet = "macro_rules! m {\n    () => {\n        use $crate::net as n;\n    };\n}\n";
+    let _ = source_hits(snippet, &forbidden_source_needles());
+}
+
+/// Every `.rs` file under `path` (a file or a folder), by a plain directory
+/// walk that does not depend on the module walk. A symlinked folder panics:
+/// this walk follows nothing clever.
+fn rust_files_on_disk(path: &Path, out: &mut BTreeSet<PathBuf>) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() && path.is_dir() {
+        panic!("symlinked folder in a census tree: {}", path.display());
+    }
+    if path.is_dir() {
+        let entries =
+            fs::read_dir(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            rust_files_on_disk(&entry.path(), out);
+        }
+    } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+        out.insert(
+            fs::canonicalize(path).unwrap_or_else(|err| panic!("{}: {err}", path.display())),
+        );
+    }
+}
+
+/// Fail with every path the census cannot account for:
+/// - a `.rs` file under `trees` that neither the production walk nor the
+///   walk with test items kept reaches, and that no pin names;
+/// - a scanned file outside every tree (an `include!` or `#[path]` that
+///   leaves the crate), unless pinned;
+/// - a pin that no longer names either kind of file.
+///
+/// A file the walk cannot see, in any spelling, lands in the first list, so
+/// a walker gap fails here instead of letting the file escape.
+fn assert_census_complete(
+    base: &Path,
+    trees: &[PathBuf],
+    reached: &BTreeMap<String, String>,
+    declared: &BTreeMap<String, String>,
+    pinned: &[(&str, &str)],
+) {
+    let base = fs::canonicalize(base).expect("census base");
+    let mut on_disk = BTreeSet::new();
+    for tree in trees {
+        rust_files_on_disk(tree, &mut on_disk);
+    }
+    let on_disk: BTreeSet<String> = on_disk
+        .iter()
+        .map(|file| {
+            file.strip_prefix(&base)
+                .unwrap_or_else(|_| panic!("{} outside {}", file.display(), base.display()))
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    let pins: BTreeSet<&str> = pinned.iter().map(|(file, _)| *file).collect();
+    let mut gaps = Vec::new();
+    for file in &on_disk {
+        let seen = reached.contains_key(file) || declared.contains_key(file);
+        if !seen && !pins.contains(file.as_str()) {
+            gaps.push(format!("unreached source file {file}"));
+        }
+    }
+    for file in reached.keys() {
+        if !on_disk.contains(file) && !pins.contains(file.as_str()) {
+            gaps.push(format!("scanned file outside the census trees {file}"));
+        }
+    }
+    for file in pins {
+        let unreached =
+            on_disk.contains(file) && !reached.contains_key(file) && !declared.contains_key(file);
+        let outside = reached.contains_key(file) && !on_disk.contains(file);
+        if !unreached && !outside {
+            gaps.push(format!("stale census pin {file}"));
+        }
+    }
+    assert!(gaps.is_empty(), "census misses files:\n{}", gaps.join("\n"));
+}
+
+/// Files the no-TCP census trees hold that no walk reaches, each with why.
+const TRIPWIRE_PINS: &[(&str, &str)] = &[];
+
+/// Files the start census trees hold that no walk reaches, each with why.
+const START_CENSUS_PINS: &[(&str, &str)] = &[];
+
+/// Both censuses account for every `.rs` file on disk in the trees they
+/// cover, independently of how the module walk reads Rust.
+#[test]
+fn census_sources_cover_every_file_on_disk() {
+    let crates = crates_dir();
+    let server = crates.join("elastos-server/src");
+    let roots = tripwire_production_roots(&crates);
+    let mut trees = vec![
+        crates.join("elastos-compute/src"),
+        crates.join("elastos-component-worker/src"),
+    ];
+    for module in ["component", "resource_bridge", "provider_resource"] {
+        trees.push(server.join(format!("{module}.rs")));
+        trees.push(server.join(module));
+    }
+    assert_census_complete(
+        &crates,
+        &trees,
+        &production_sources_from(&crates, roots.clone()),
+        &declared_sources_from(&crates, roots),
+        TRIPWIRE_PINS,
+    );
+
+    let roots = start_census_roots(&crates);
+    let trees: Vec<PathBuf> = [
+        "elastos-server",
+        "elastos-runtime",
+        "elastos-vz",
+        "elastos-crosvm",
+    ]
+    .iter()
+    .map(|name| crates.join(name).join("src"))
+    .collect();
+    assert_census_complete(
+        &crates,
+        &trees,
+        &production_sources_from(&crates, roots.clone()),
+        &declared_sources_from(&crates, roots),
+        START_CENSUS_PINS,
+    );
+}
+
+/// A module the walk cannot see makes the completeness check fail with that
+/// file's path. Here `include!` is reached through an alias the walk does not
+/// follow, so `src/hidden.rs` is never read.
+#[test]
+#[should_panic(expected = "unreached source file src/hidden.rs")]
+fn census_completeness_names_a_file_the_walk_skips() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(
+        src.join("lib.rs"),
+        "mod seen;\nuse std::include as pull;\npull!(\"hidden.rs\");\n",
+    )
+    .expect("write lib.rs");
+    fs::write(src.join("seen.rs"), "pub fn quiet() {}\n").expect("write seen.rs");
+    fs::write(src.join("hidden.rs"), planted_tcp_child()).expect("write hidden.rs");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    assert!(!reached.contains_key("src/hidden.rs"), "{reached:?}");
+    assert_census_complete(
+        dir.path(),
+        &[src],
+        &reached,
+        &declared_sources_from(dir.path(), roots),
+        &[],
+    );
+}
+
+/// A pin explains an unreached file, and a pin that explains nothing fails.
+#[test]
+fn census_completeness_pins_must_be_live() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(src.join("lib.rs"), "mod seen;\n").expect("write lib.rs");
+    fs::write(src.join("seen.rs"), "pub fn quiet() {}\n").expect("write seen.rs");
+    fs::write(src.join("orphan.rs"), "pub fn quiet() {}\n").expect("write orphan.rs");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    let declared = declared_sources_from(dir.path(), roots);
+    let trees = [src];
+    assert_census_complete(
+        dir.path(),
+        &trees,
+        &reached,
+        &declared,
+        &[("src/orphan.rs", "not compiled")],
+    );
+    let stale = std::panic::catch_unwind(|| {
+        assert_census_complete(
+            dir.path(),
+            &trees,
+            &reached,
+            &declared,
+            &[
+                ("src/orphan.rs", "not compiled"),
+                ("src/seen.rs", "reached, so this pin is stale"),
+            ],
+        )
+    });
+    assert!(stale.is_err(), "a stale pin must fail the check");
+}
+
+/// `include ! (..)`, a path-qualified `include!` and a comment between the
+/// tokens are all the same macro to the compiler.
+/// Failing-first: `production_sources_from_follows_spaced_include`.
+#[test]
+fn production_sources_from_follows_spaced_include() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        concat!(
+            "include ! ( \"inc_paren.rs\" );\n",
+            "std :: include ! [ \"inc_bracket.rs\" ];\n",
+            "include /* note */ ! { \"inc_brace.rs\" }\n",
+        ),
+    )
+    .expect("write lib.rs");
+    let expected = ["inc_paren.rs", "inc_bracket.rs", "inc_brace.rs"];
+    for file in expected {
+        fs::write(dir.path().join(file), planted_tcp_child()).expect("write include");
+    }
+    let sources = production_sources_from(dir.path(), vec![root]);
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    for file in expected {
+        assert!(
+            hits.get(file)
+                .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+            "{file} must be included and scanned: {:?}",
+            sources.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A comment inside a `cfg_attr` path attribute does not hide the file the
+/// compiler selects.
+/// Failing-first: `production_sources_from_reads_attributes_as_tokens`.
+#[test]
+fn production_sources_from_reads_attributes_as_tokens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        concat!(
+            "# [ path = \"plain_imp.rs\" ] mod plain;\n",
+            "#[cfg_attr(unix, /* chosen on unix */ path /* , ] */ = \"unix_imp.rs\")]\n",
+            "mod imp;\n",
+        ),
+    )
+    .expect("write lib.rs");
+    fs::write(dir.path().join("imp.rs"), "pub fn quiet() {}\n").expect("write imp.rs");
+    for file in ["unix_imp.rs", "plain_imp.rs"] {
+        fs::write(dir.path().join(file), planted_tcp_child()).expect("write child");
+    }
+    let sources = production_sources_from(dir.path(), vec![root]);
+    let hits = scan_production_sources(&sources, &forbidden_source_needles());
+    for file in ["unix_imp.rs", "plain_imp.rs"] {
+        assert!(
+            hits.get(file)
+                .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+            "{file} must be read through its attribute: {:?}",
+            sources.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A long alias chain resolves fully. The six-deep chain is the plain case;
+/// the 24-deep one is past what four passes could follow.
+/// Failing-first: `census_follows_long_alias_chains_to_a_fixed_point`.
+#[test]
+fn census_follows_long_alias_chains_to_a_fixed_point() {
+    let tcp = needle(&["tokio", "::", "net", "::", "Tcp"]);
+    let socket = needle(&["Tcp", "Socket"]);
+    for depth in [6, 24] {
+        let mut snippet = String::from("use tokio as a1;\n");
+        for level in 2..depth {
+            snippet.push_str(&format!("use a{} as a{level};\n", level - 1));
+        }
+        snippet.push_str(&format!(
+            "use a{}::net as a{depth};\nfn f() {{ let _ = a{depth}::{socket}::new_v4(); }}\n",
+            depth - 1
+        ));
+        let hits = source_hits(&snippet, &forbidden_source_needles());
+        assert!(
+            hits.contains(&tcp),
+            "a {depth}-deep alias chain must resolve, got {hits:?}"
+        );
+    }
+}
+
+/// Aliases that never settle fail instead of passing half-resolved.
+/// Failing-first: `census_panics_on_cyclic_aliases`.
+#[test]
+#[should_panic(expected = "alias resolution did not settle")]
+fn census_panics_on_cyclic_aliases() {
+    let snippet = "use second::x as first;\nuse first::y as second;\n";
     let _ = source_hits(snippet, &forbidden_source_needles());
 }

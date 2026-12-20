@@ -925,6 +925,18 @@ pub(super) fn production_sources_from(
     base: &Path,
     roots: Vec<PathBuf>,
 ) -> BTreeMap<String, String> {
+    walk_sources(base, roots, true)
+}
+
+/// Every source reachable from `roots` when test items are kept: the
+/// production files plus those only a `#[cfg(test)]` item declares. The
+/// census completeness check uses it to tell a test-only file from a file
+/// the walk missed.
+pub(super) fn declared_sources_from(base: &Path, roots: Vec<PathBuf>) -> BTreeMap<String, String> {
+    walk_sources(base, roots, false)
+}
+
+fn walk_sources(base: &Path, roots: Vec<PathBuf>, strip_tests: bool) -> BTreeMap<String, String> {
     let base = fs::canonicalize(base).unwrap_or_else(|_| panic!("missing {}", base.display()));
     let mut queue: Vec<(PathBuf, ModDir)> = roots
         .into_iter()
@@ -946,11 +958,15 @@ pub(super) fn production_sources_from(
     let mut sources = BTreeMap::new();
     while let Some((path, kind)) = queue.pop() {
         let path = fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
-        let file = path
-            .strip_prefix(&base)
-            .unwrap_or_else(|_| panic!("{} outside {}", path.display(), base.display()))
-            .to_string_lossy()
-            .replace('\\', "/");
+        let Ok(relative) = path.strip_prefix(&base) else {
+            // Only test code may reach outside the census base: the
+            // completeness check needs nothing from there.
+            if strip_tests {
+                panic!("{} outside {}", path.display(), base.display());
+            }
+            continue;
+        };
+        let file = relative.to_string_lossy().replace('\\', "/");
         if sources.contains_key(&file) {
             continue;
         }
@@ -958,7 +974,11 @@ pub(super) fn production_sources_from(
         let raw = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
             .replace("\r\n", "\n");
-        let text = without_test_items(&raw);
+        let text = if strip_tests {
+            without_test_items(&raw)
+        } else {
+            raw
+        };
         queue.extend(children(&path, kind, &text));
         sources.insert(file, text);
     }
@@ -971,7 +991,12 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the crates directory");
-    let roots = vec![
+    production_sources_from(crates, start_census_roots(crates))
+}
+
+/// The library and binary roots the start census walks from.
+pub(super) fn start_census_roots(crates: &Path) -> Vec<PathBuf> {
+    vec![
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
         // Count the staged Runtime composition even before the installer can select it.
@@ -980,8 +1005,288 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         crates.join("elastos-vz/src/lib.rs"),
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
         crates.join("elastos-crosvm/src/lib.rs"),
-    ];
-    production_sources_from(crates, roots)
+    ]
+}
+
+/// One Rust token. Comments are dropped and whitespace is gone, so nothing
+/// between two tokens can change what the walk sees. String literals keep
+/// their value; other literals and lifetimes are `Other`.
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Ident(String),
+    /// `r#name`, held without the `r#`. It is never a keyword.
+    RawIdent(String),
+    Punct(char),
+    Str(String),
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct Token {
+    tok: Tok,
+    line: usize,
+}
+
+/// `text` as tokens. Every recognition and every parse in the module walk
+/// reads only these tokens, never the source text. Recognising on masked
+/// text but parsing the original text let a comment inside
+/// `#[cfg_attr(.., path = ..)]` hide a file; that fails
+/// `production_sources_from_reads_attributes_as_tokens`.
+fn rust_tokens(text: &str) -> Vec<Token> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut line = 1;
+    let mut i = 0;
+    let at = |i: usize| chars.get(i).copied();
+    while i < chars.len() {
+        let c = chars[i];
+        let start_line = line;
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' && at(i + 1) == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && at(i + 1) == Some('*') {
+            let mut depth = 0usize;
+            while i < chars.len() {
+                if chars[i] == '/' && at(i + 1) == Some('*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && at(i + 1) == Some('/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    if chars[i] == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // String-like literals, with their optional `b`, `c` or `r` prefix.
+        let (prefix, raw) = match (c, at(i + 1), at(i + 2)) {
+            ('r', Some('"' | '#'), _) => (1, true),
+            ('b' | 'c', Some('r'), Some('"' | '#')) => (2, true),
+            ('b' | 'c', Some('"'), _) => (1, false),
+            ('"', _, _) => (0, false),
+            _ => (usize::MAX, false),
+        };
+        if prefix != usize::MAX {
+            let mut j = i + prefix;
+            let mut hashes = 0;
+            if raw {
+                while at(j) == Some('#') {
+                    hashes += 1;
+                    j += 1;
+                }
+            }
+            if at(j) == Some('"') {
+                let (value, end) = string_body(&chars, j + 1, raw, hashes);
+                line += chars[i..end].iter().filter(|ch| **ch == '\n').count();
+                let tok = if c == '"' || c == 'r' {
+                    Tok::Str(value)
+                } else {
+                    Tok::Other
+                };
+                tokens.push(Token {
+                    tok,
+                    line: start_line,
+                });
+                i = end;
+                continue;
+            }
+        }
+        if c == '\'' {
+            // A char literal is `'x'` or `'\..'`; anything else is a lifetime.
+            let end = if at(i + 1) == Some('\\') {
+                // Skip the backslash and the escaped character, so `'\''`
+                // ends at its last quote.
+                let mut j = i + 3;
+                while j < chars.len() && chars[j] != '\'' {
+                    j += 1;
+                }
+                j + 1
+            } else if at(i + 2) == Some('\'') {
+                i + 3
+            } else {
+                let mut j = i + 1;
+                while at(j).is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+                    j += 1;
+                }
+                j.max(i + 1)
+            };
+            tokens.push(Token {
+                tok: Tok::Other,
+                line: start_line,
+            });
+            i = end;
+            continue;
+        }
+        if c == 'b' && at(i + 1) == Some('\'') {
+            let mut j = i + 2;
+            if at(j) == Some('\\') {
+                j += 2;
+            }
+            while j < chars.len() && chars[j] != '\'' {
+                j += 1;
+            }
+            tokens.push(Token {
+                tok: Tok::Other,
+                line: start_line,
+            });
+            i = j + 1;
+            continue;
+        }
+        let ident_start = |ch: char| ch.is_alphabetic() || ch == '_';
+        let ident_rest = |ch: char| ch.is_alphanumeric() || ch == '_';
+        if c == 'r' && at(i + 1) == Some('#') && at(i + 2).is_some_and(ident_start) {
+            let mut j = i + 2;
+            while at(j).is_some_and(ident_rest) {
+                j += 1;
+            }
+            tokens.push(Token {
+                tok: Tok::RawIdent(chars[i + 2..j].iter().collect()),
+                line: start_line,
+            });
+            i = j;
+            continue;
+        }
+        if ident_start(c) {
+            let mut j = i;
+            while at(j).is_some_and(ident_rest) {
+                j += 1;
+            }
+            tokens.push(Token {
+                tok: Tok::Ident(chars[i..j].iter().collect()),
+                line: start_line,
+            });
+            i = j;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let mut j = i;
+            while at(j).is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+                || (at(j) == Some('.') && at(j + 1).is_some_and(|ch| ch.is_ascii_digit()))
+            {
+                j += 1;
+            }
+            tokens.push(Token {
+                tok: Tok::Other,
+                line: start_line,
+            });
+            i = j;
+            continue;
+        }
+        tokens.push(Token {
+            tok: Tok::Punct(c),
+            line: start_line,
+        });
+        i += 1;
+    }
+    tokens
+}
+
+/// The value of a string literal whose body starts at `from`, and the index
+/// just past its closing quote (and hashes).
+fn string_body(chars: &[char], from: usize, raw: bool, hashes: usize) -> (String, usize) {
+    let mut value = String::new();
+    let mut j = from;
+    while j < chars.len() {
+        let ch = chars[j];
+        if ch == '"' && (0..hashes).all(|n| chars.get(j + 1 + n) == Some(&'#')) {
+            return (value, j + 1 + hashes);
+        }
+        if ch == '\\' && !raw {
+            match chars.get(j + 1) {
+                Some('n') => value.push('\n'),
+                Some('t') => value.push('\t'),
+                Some('r') => value.push('\r'),
+                Some('0') => value.push('\0'),
+                Some('\n') => {
+                    j += 2;
+                    while chars.get(j).is_some_and(|c| c.is_whitespace()) {
+                        j += 1;
+                    }
+                    continue;
+                }
+                Some(other) => value.push(*other),
+                None => {}
+            }
+            j += 2;
+            continue;
+        }
+        value.push(ch);
+        j += 1;
+    }
+    (value, chars.len())
+}
+
+fn is_punct(tokens: &[Token], at: usize, c: char) -> bool {
+    tokens.get(at).is_some_and(|t| t.tok == Tok::Punct(c))
+}
+
+fn is_ident(tokens: &[Token], at: usize, word: &str) -> bool {
+    tokens
+        .get(at)
+        .is_some_and(|t| matches!(&t.tok, Tok::Ident(name) if name == word))
+}
+
+/// The index of the token that closes the bracket opened at `open`.
+fn closing_token(tokens: &[Token], open: usize) -> Option<usize> {
+    let (opener, closer) = match tokens.get(open)?.tok {
+        Tok::Punct('(') => ('(', ')'),
+        Tok::Punct('[') => ('[', ']'),
+        Tok::Punct('{') => ('{', '}'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (i, token) in tokens.iter().enumerate().skip(open) {
+        if token.tok == Tok::Punct(opener) {
+            depth += 1;
+        } else if token.tok == Tok::Punct(closer) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// The index of the token that opens the bracket closed at `close`.
+fn opening_token(tokens: &[Token], close: usize) -> Option<usize> {
+    let (opener, closer) = match tokens.get(close)?.tok {
+        Tok::Punct(')') => ('(', ')'),
+        Tok::Punct(']') => ('[', ']'),
+        Tok::Punct('}') => ('{', '}'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for i in (0..=close).rev() {
+        if tokens[i].tok == Tok::Punct(closer) {
+            depth += 1;
+        } else if tokens[i].tok == Tok::Punct(opener) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
 }
 
 /// Where the `mod name;` children of one source file live.
@@ -996,145 +1301,98 @@ enum ModDir {
     Either,
 }
 
-/// Every module file and included file one source names.
+/// Every module file and included file one source names, read from its
+/// tokens.
 fn children(path: &Path, kind: ModDir, text: &str) -> Vec<(PathBuf, ModDir)> {
-    // `code_only` keeps byte positions, so a `mod` or `include!` inside a
-    // comment or string is ignored. Discovering modules on unmasked text
-    // fails `production_sources_from_ignores_mod_decl_in_comment_or_string`.
-    let code = code_only(text);
-    let mut found = module_children(path, kind, text, &code);
+    let tokens = rust_tokens(text);
+    let mut found = module_children(path, kind, &tokens);
     found.extend(
-        include_children(path, text, &code)
+        include_children(path, &tokens)
             .into_iter()
             .map(|file| (file, ModDir::Either)),
     );
     found
 }
 
-/// Every file module `text` declares. `mod` is read as a keyword anywhere in
-/// code, so an attribute or another item on the same line, or a line break
-/// inside the declaration, cannot hide a file. A file module inside an inline
-/// module resolves under that module's folder, and `#[cfg_attr(.., path)]`
-/// alternatives are all read. A `mod` this walk cannot read panics. Going back
-/// to the line walk fails `production_sources_from_follows_every_mod_form`.
-fn module_children(path: &Path, kind: ModDir, text: &str, code: &str) -> Vec<(PathBuf, ModDir)> {
-    let bytes = code.as_bytes();
+/// Every file module the tokens declare. The `mod` keyword is a token, so an
+/// attribute or another item on the same line, a line break or a comment
+/// cannot hide a file. A file module inside an inline module resolves under
+/// that module's folder, and `#[cfg_attr(.., path)]` alternatives are all
+/// read. A `mod` this walk cannot read panics. Going back to the line walk
+/// fails `production_sources_from_follows_every_mod_form`.
+fn module_children(path: &Path, kind: ModDir, tokens: &[Token]) -> Vec<(PathBuf, ModDir)> {
     let mut found = Vec::new();
     // One entry per open brace: the inline module it opens, if any.
     let mut scopes: Vec<Option<String>> = Vec::new();
     let mut opens_module = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => scopes.push(opens_module.take()),
-            b'}' => {
+    for (i, token) in tokens.iter().enumerate() {
+        match &token.tok {
+            Tok::Punct('{') => scopes.push(opens_module.take()),
+            Tok::Punct('}') => {
                 scopes.pop();
             }
-            b'm' if keyword_at(code, i, "mod") => {
-                let name_at = skip_space(bytes, i + "mod".len());
-                let Some(name_end) = ident_end(bytes, name_at) else {
-                    unparsed_module(path, code, i);
+            Tok::Ident(word) if word == "mod" => {
+                let name = match tokens.get(i + 1).map(|t| &t.tok) {
+                    Some(Tok::Ident(name) | Tok::RawIdent(name)) => name.clone(),
+                    _ => unparsed_module(path, token.line),
                 };
-                let name = &code[name_at..name_end];
-                let after = skip_space(bytes, name_end);
-                let (path_attr, cfg_paths) = module_path_attributes(text, code, i);
-                match bytes.get(after) {
-                    Some(b'{') if path_attr.is_none() && cfg_paths.is_empty() => {
-                        opens_module = Some(name.to_string());
-                    }
-                    Some(b';') => {
-                        let inline: Vec<&str> =
-                            scopes.iter().flatten().map(String::as_str).collect();
-                        found.extend(resolve_module_files(
-                            path,
-                            kind,
-                            &inline,
-                            name,
-                            path_attr.as_deref(),
-                            &cfg_paths,
-                        ));
-                    }
-                    _ => unparsed_module(path, code, i),
+                let (path_attr, cfg_paths) = module_path_attributes(path, tokens, i);
+                if is_punct(tokens, i + 2, '{') && path_attr.is_none() && cfg_paths.is_empty() {
+                    opens_module = Some(name);
+                } else if is_punct(tokens, i + 2, ';') {
+                    let inline: Vec<&str> = scopes.iter().flatten().map(String::as_str).collect();
+                    found.extend(resolve_module_files(
+                        path,
+                        kind,
+                        &inline,
+                        &name,
+                        path_attr.as_deref(),
+                        &cfg_paths,
+                    ));
+                } else {
+                    unparsed_module(path, token.line);
                 }
-                i = after;
-                continue;
             }
             _ => {}
         }
-        i += 1;
     }
     found
 }
 
-fn unparsed_module(path: &Path, code: &str, at: usize) -> ! {
-    let line = code[..at].matches('\n').count() + 1;
+fn unparsed_module(path: &Path, line: usize) -> ! {
     panic!("unparsed module declaration at {}:{line}", path.display())
 }
 
-/// True when `word` starts at `at` as a whole keyword, not part of a longer
-/// or raw (`r#`) identifier.
-fn keyword_at(code: &str, at: usize, word: &str) -> bool {
-    let bytes = code.as_bytes();
-    let end = at + word.len();
-    code[at..].starts_with(word)
-        && (at == 0 || (!is_ident_byte(bytes[at - 1]) && !code[..at].ends_with("r#")))
-        && bytes.get(end).is_none_or(|byte| !is_ident_byte(*byte))
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn skip_space(bytes: &[u8], mut at: usize) -> usize {
-    while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-        at += 1;
-    }
-    at
-}
-
-/// The end of the identifier that starts at `at`.
-fn ident_end(bytes: &[u8], at: usize) -> Option<usize> {
-    let first = *bytes.get(at)?;
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
-    }
-    let mut end = at + 1;
-    while bytes.get(end).copied().is_some_and(is_ident_byte) {
-        end += 1;
-    }
-    Some(end)
-}
-
 /// The `#[path]` value and every `#[cfg_attr(.., path = ..)]` value on the
-/// item whose `mod` keyword is at `mod_at`. Visibility and every outer
-/// attribute before the keyword are read, on any line.
-fn module_path_attributes(text: &str, code: &str, mod_at: usize) -> (Option<String>, Vec<String>) {
-    let bytes = code.as_bytes();
-    let mut end = code[..mod_at].trim_end().len();
-    if code[..end].ends_with(')') {
-        if let Some(open) = matching_open(bytes, end - 1, b'(', b')') {
-            if code[..open].trim_end().ends_with("pub") {
-                end = code[..open].trim_end().len() - "pub".len();
+/// item whose `mod` keyword is token `mod_at`. Visibility and every outer
+/// attribute before the keyword are read as tokens.
+fn module_path_attributes(
+    path: &Path,
+    tokens: &[Token],
+    mod_at: usize,
+) -> (Option<String>, Vec<String>) {
+    let mut end = mod_at;
+    if end > 0 && is_punct(tokens, end - 1, ')') {
+        if let Some(open) = opening_token(tokens, end - 1) {
+            if open > 0 && is_ident(tokens, open - 1, "pub") {
+                end = open - 1;
             }
         }
-    } else if code[..end].ends_with("pub") && (end == 3 || !is_ident_byte(bytes[end - 4])) {
-        end -= "pub".len();
+    } else if end > 0 && is_ident(tokens, end - 1, "pub") {
+        end -= 1;
     }
     let mut path_attr = None;
     let mut cfg_paths = Vec::new();
-    loop {
-        end = code[..end].trim_end().len();
-        if !code[..end].ends_with(']') {
-            break;
-        }
-        let Some(open) = matching_open(bytes, end - 1, b'[', b']') else {
+    while end > 0 && is_punct(tokens, end - 1, ']') {
+        let Some(open) = opening_token(tokens, end - 1) else {
             break;
         };
-        if open == 0 || bytes[open - 1] != b'#' {
+        if open == 0 || !is_punct(tokens, open - 1, '#') {
             break;
         }
         attribute_paths(
-            &text[open + 1..end - 1],
+            path,
+            &tokens[open + 1..end - 1],
             false,
             &mut path_attr,
             &mut cfg_paths,
@@ -1144,38 +1402,19 @@ fn module_path_attributes(text: &str, code: &str, mod_at: usize) -> (Option<Stri
     (path_attr, cfg_paths)
 }
 
-/// The index of the opener that matches the closer at `close_at`.
-fn matching_open(bytes: &[u8], close_at: usize, open: u8, close: u8) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = close_at + 1;
-    while i > 0 {
-        i -= 1;
-        if bytes[i] == close {
-            depth += 1;
-        } else if bytes[i] == open {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
 /// Record a `path = ".."` attribute, or each one inside `cfg_attr`.
 fn attribute_paths(
-    attr: &str,
+    path: &Path,
+    attr: &[Token],
     conditional: bool,
     path_attr: &mut Option<String>,
     cfg_paths: &mut Vec<String>,
 ) {
-    let attr = attr.trim();
-    if let Some(rest) = attr.strip_prefix("path") {
-        let Some(value) = rest.trim_start().strip_prefix('=') else {
-            return;
+    if is_ident(attr, 0, "path") {
+        let value = match (attr.get(1).map(|t| &t.tok), attr.get(2).map(|t| &t.tok)) {
+            (Some(Tok::Punct('=')), Some(Tok::Str(value))) if attr.len() == 3 => value.clone(),
+            _ => panic!("unresolved module path attribute in {}", path.display()),
         };
-        let value = include_literal(value)
-            .unwrap_or_else(|| panic!("unresolved module path attribute: {attr}"));
         if conditional {
             cfg_paths.push(value);
         } else {
@@ -1183,39 +1422,31 @@ fn attribute_paths(
         }
         return;
     }
-    let Some(inner) = attr
-        .strip_prefix("cfg_attr")
-        .map(str::trim_start)
-        .and_then(|rest| rest.strip_prefix('('))
-        .and_then(|rest| rest.strip_suffix(')'))
-    else {
+    if !is_ident(attr, 0, "cfg_attr") {
         return;
-    };
-    for part in top_level_parts(inner).into_iter().skip(1) {
-        attribute_paths(part, true, path_attr, cfg_paths);
     }
-}
-
-/// `text` split at commas outside brackets and string literals.
-fn top_level_parts(text: &str) -> Vec<&str> {
+    if !is_punct(attr, 1, '(') || closing_token(attr, 1) != Some(attr.len() - 1) {
+        panic!("unparsed cfg_attr in {}", path.display());
+    }
+    let inner = &attr[2..attr.len() - 1];
     let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut in_string = false;
     let mut begin = 0;
-    for (i, c) in text.char_indices() {
-        match c {
-            '"' => in_string = !in_string,
-            '(' | '[' if !in_string => depth += 1,
-            ')' | ']' if !in_string => depth -= 1,
-            ',' if !in_string && depth == 0 => {
-                parts.push(&text[begin..i]);
+    let mut depth = 0i32;
+    for (i, token) in inner.iter().enumerate() {
+        match token.tok {
+            Tok::Punct('(' | '[' | '{') => depth += 1,
+            Tok::Punct(')' | ']' | '}') => depth -= 1,
+            Tok::Punct(',') if depth == 0 => {
+                parts.push(&inner[begin..i]);
                 begin = i + 1;
             }
             _ => {}
         }
     }
-    parts.push(&text[begin..]);
-    parts
+    parts.push(&inner[begin..]);
+    for part in parts.into_iter().skip(1).filter(|part| !part.is_empty()) {
+        attribute_paths(path, part, true, path_attr, cfg_paths);
+    }
 }
 
 /// Every file a `mod name;` declaration can load. A declared file that is
@@ -1283,37 +1514,32 @@ fn resolve_module_files(
     out
 }
 
-/// Every file an `include!` in `code` names.
-fn include_children(path: &Path, text: &str, code: &str) -> Vec<PathBuf> {
+/// Every file an `include!` names. `include`, `!` and the delimiter are
+/// tokens, so `include ! ( .. )` or a comment between them cannot hide a
+/// file; that fails `production_sources_from_follows_spaced_include`. A
+/// computed path, or anything but one string literal, fails closed.
+fn include_children(path: &Path, tokens: &[Token]) -> Vec<PathBuf> {
     let dir = path.parent().expect("a parent directory");
     let mut found = Vec::new();
-    // A computed production include fails closed. Brace and bracket
-    // delimiters are valid Rust. Deleting this walk fails
-    // `production_sources_from_follows_brace_and_bracket_include` and
-    // `production_sources_from_panics_on_unresolved_include`.
-    let mut search_from = 0;
-    while let Some(rel) = code[search_from..].find("include!") {
-        let at = search_from + rel;
-        if at > 0 {
-            let prev = code.as_bytes()[at - 1];
-            if prev.is_ascii_alphanumeric() || prev == b'_' {
-                search_from = at + "include!".len();
-                continue;
-            }
+    for (i, token) in tokens.iter().enumerate() {
+        if !(is_ident(tokens, i, "include") && is_punct(tokens, i + 1, '!')) {
+            continue;
         }
-        let mut cursor = at + "include!".len();
-        let bytes = code.as_bytes();
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
+        // `include != x` compares a name; it is not the macro.
+        if is_punct(tokens, i + 2, '=') {
+            continue;
         }
-        let Some(close_at) = include_delimiter_close(bytes, cursor) else {
-            panic!("unresolved include in {}", path.display());
+        let Some(close) = closing_token(tokens, i + 2) else {
+            unresolved_include(path, token.line);
         };
-        let rest = &text[cursor + 1..close_at];
-        let Some(relative) = include_literal(rest) else {
-            panic!("unresolved include in {}", path.display());
+        let relative = match &tokens[i + 3..close] {
+            [Token {
+                tok: Tok::Str(value),
+                ..
+            }] => value,
+            _ => unresolved_include(path, token.line),
         };
-        let candidate = dir.join(&relative);
+        let candidate = dir.join(relative);
         if !candidate.is_file() {
             panic!(
                 "missing include {} from {}",
@@ -1322,65 +1548,12 @@ fn include_children(path: &Path, text: &str, code: &str) -> Vec<PathBuf> {
             );
         }
         found.push(candidate);
-        search_from = close_at + 1;
     }
     found
 }
 
-/// The closing delimiter of an `include!` invocation, or `None` when the
-/// opener is missing or unmatched.
-fn include_delimiter_close(bytes: &[u8], open_at: usize) -> Option<usize> {
-    let open = *bytes.get(open_at)?;
-    let close = match open {
-        b'(' => b')',
-        b'{' => b'}',
-        b'[' => b']',
-        _ => return None,
-    };
-    let mut depth = 0i32;
-    let mut i = open_at;
-    while i < bytes.len() {
-        match bytes[i] {
-            byte if byte == open => depth += 1,
-            byte if byte == close => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// A literal path argument of `include!`, or `None` when the path is computed.
-fn include_literal(rest: &str) -> Option<String> {
-    let trimmed = rest.trim();
-    if let Some(after_open) = trimmed.strip_prefix('"') {
-        let close = after_open.find('"')?;
-        if !after_open[close + 1..].trim().is_empty() {
-            return None;
-        }
-        return Some(after_open[..close].to_string());
-    }
-    let raw = trimmed.strip_prefix('r')?;
-    let mut hashes = 0usize;
-    let raw_bytes = raw.as_bytes();
-    while raw_bytes.get(hashes) == Some(&b'#') {
-        hashes += 1;
-    }
-    if raw_bytes.get(hashes) != Some(&b'"') {
-        return None;
-    }
-    let body = &raw[hashes + 1..];
-    let close = format!("\"{}", "#".repeat(hashes));
-    let end = body.find(&close)?;
-    if !body[end + close.len()..].trim().is_empty() {
-        return None;
-    }
-    Some(body[..end].to_string())
+fn unresolved_include(path: &Path, line: usize) -> ! {
+    panic!("unresolved include in {}:{line}", path.display())
 }
 
 /// `text` with every item that carries `#[cfg(test)]` or
