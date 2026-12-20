@@ -240,9 +240,10 @@ export function parsePublishData(shellSource, rustSource) {
 
 export function validatePublishData(components, manifests, lists) {
   const installedHome = components.profiles.home.components.filter((name) => Object.hasOwn(manifests, name)).sort();
-  for (const name of ["shellDefault", "rustHome"]) same([...lists[name]].sort(), installedHome, `${name}: published capsules must match the Home profile`);
+  same([...lists.shellDefault].sort(), installedHome, "shellDefault: published capsules must match the Home profile");
+  same([...lists.rustHome].sort(), installedHome.filter((name) => name !== "shell"), "rustHome: published capsules must match Home without the legacy helper");
   for (const capsule of installedHome) assert(lists.shellRequired.includes(capsule), `shellRequired: missing Home capsule ${capsule}`);
-  same([...lists.shellRequired].sort(), [...lists.rustHome].sort(), "Shell and Rust supported publish capsules must match");
+  same([...lists.shellRequired].sort(), installedHome, "Default and supported publish capsules must match");
   for (const [name, values] of Object.entries(lists)) {
     unique(values, `${name}: publish capsules`);
     for (const capsule of values) assert(Object.hasOwn(manifests, capsule) && !obsolete.includes(capsule), `${name}: unknown or retired publish capsule ${capsule}`);

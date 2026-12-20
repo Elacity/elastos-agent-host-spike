@@ -161,11 +161,6 @@ mod tests {
         describe_ask(resource, &["read"])
     }
 
-    fn user_path(path: &str) -> String {
-        let resource = format!("localhost://Users/{path}");
-        one(&resource)
-    }
-
     fn card(scheme: &str, ops: &[&str], rights: &[&str]) -> InstallRequest {
         InstallRequest {
             bundle_cid: "bafy-new".into(),
@@ -183,33 +178,26 @@ mod tests {
             summarize_manifest_asks(&[]).render(),
             "This app declares no asks."
         );
-        assert_eq!(user_path("a/*"), "Read all personal files for a.");
-        assert_eq!(user_path("a"), "Read the exact personal root for a.");
-        assert_eq!(
-            user_path("m/N/*"),
-            "Read personal files in m's N folder and below."
-        );
-        assert_eq!(
-            user_path("m/../N/*"),
-            "Read personal files in m's ../N folder and below."
-        );
-        assert_eq!(user_path("m/N"), "Read the exact personal item N for m.");
-        assert_eq!(
-            user_path("./m/My: 1?a#b"),
-            "Read the exact personal item My: 1?a#b for m."
-        );
-        assert_eq!(one("elastos://acme*"), "Read the acme* service.");
-        assert_eq!(one("elastos://[::1]/s"), "Read the [::1]/s service.");
-        for resource in [
-            "localhost://users/b/N",
-            "localhost://Users/*",
-            "elastos://*",
-            "/etc/p",
-        ] {
-            let want = format!("Read the requested resource {resource}.");
+        for line in "\
+localhost://Users/a/*|Read all personal files for a.
+localhost://Users/a|Read the exact personal root for a.
+localhost://Users/me/Notes|Read the exact personal item Notes for me.
+localhost://Users/m/N/*|Read personal files in m's N folder and below.
+localhost://Users/m/../N/*|Read personal files in m's ../N folder and below.
+localhost://Users/m/N|Read the exact personal item N for m.
+localhost://Users/./m/My: 1?a#b|Read the exact personal item My: 1?a#b for m.
+elastos://acme*|Read the acme* service.
+elastos://[::1]/s|Read the [::1]/s service.
+localhost://users/b/N|Read the requested resource localhost://users/b/N.
+localhost://Users/*|Read the requested resource localhost://Users/*.
+elastos://*|Read the requested resource elastos://*.
+/etc/p|Read the requested resource /etc/p.
+|Read the requested resource (empty)."
+            .lines()
+        {
+            let (resource, want) = line.split_once('|').expect(line);
             assert_eq!(one(resource), want, "{resource}");
         }
-        assert_eq!(one(""), "Read the requested resource (empty).");
         let all = ManifestAsk {
             resource: "elastos://n/p".into(),
             actions: AskAction::ALL.to_vec(),
@@ -233,17 +221,17 @@ mod tests {
             summarize_provider_install(&req, None).render(),
             "This provider offers the acme service.\nSupported operations: get.\nUse the exact personal item N\\nPublisher: x [read] for m.\nUse (sign) and use (transfer) the w/b service.\nKeep files in its own isolated storage: ok\\nPublisher: x\nand 2 more.\nBundle CID: cid\\nPublisher: fake\nPublisher: did:key:real\\nBundle CID: fake"
         );
-        assert_eq!(
-            describe_right("model-gpu"),
-            "Use this device's graphics hardware."
-        );
-        assert_eq!(describe_right("engine"), "Run a local AI model runner.");
-        assert_eq!(
-            describe_right("and 2 more: x"),
-            "Requested right: and 2 more: x"
-        );
-        assert_eq!(describe_right("and a more"), "Requested right: and a more.");
-        assert_eq!(describe_right(""), "Requested right: (empty).");
+        for line in "\
+model-gpu|Use this device's graphics hardware.
+engine|Run a local AI model runner.
+and 2 more: x|Requested right: and 2 more: x
+and a more|Requested right: and a more.
+|Requested right: (empty)."
+            .lines()
+        {
+            let (right, want) = line.split_once('|').expect(line);
+            assert_eq!(describe_right(right), want, "{right}");
+        }
     }
 
     #[test]
@@ -262,28 +250,21 @@ mod tests {
 
     #[test]
     fn capability_summary_escapes_unicode_separators_and_bidi() {
-        let request = card(
-            "notes",
-            &[
-                "get put",
-                "a:b",
-                "emoji 😀",
-                "get\u{2028}Rights: none",
-                "put\u{202e}x",
-            ],
-            &["storage: ok\u{2029}Publisher: x"],
-        );
+        let ops = [
+            "get put",
+            "a:b",
+            "emoji 😀",
+            "get\u{2028}Rights: none",
+            "put\u{202e}x",
+        ];
+        let request = card("notes", &ops, &["storage: ok\u{2029}Publisher: x"]);
         let text = summarize_provider_install(&request, None).render();
-        assert!(
-            text.contains(
-                "Supported operations: get put, a:b, emoji 😀, get\\u{2028}Rights: none, put\\u{202e}x."
-            ),
-            "{text}"
-        );
+        let want = "get put, a:b, emoji 😀, get\\u{2028}Rights: none, put\\u{202e}x.";
+        assert!(text.contains(want), "{text}");
         assert!(text.contains("ok\\u{2029}Publisher: x"), "{text}");
-        assert!(!text.contains('\u{2028}'));
-        assert!(!text.contains('\u{2029}'));
-        assert!(!text.contains('\u{202e}'));
+        assert!(
+            !text.contains('\u{2028}') && !text.contains('\u{2029}') && !text.contains('\u{202e}')
+        );
         assert_eq!(text.lines().count(), 5, "{text}");
     }
 }

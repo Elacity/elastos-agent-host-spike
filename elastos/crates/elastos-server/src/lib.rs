@@ -9,6 +9,7 @@ pub(crate) mod agent_admission;
 pub(crate) mod agent_record_audit;
 pub(crate) mod agents;
 pub mod api;
+pub mod audit_record;
 pub mod auth;
 pub(crate) mod auth_state_files;
 pub mod binaries;
@@ -22,6 +23,10 @@ pub mod carrier;
 #[cfg(test)]
 mod carrier_contract_tests;
 pub mod carrier_service;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod carrier_www;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use carrier_www::set_policy as set_carrier_www_policy;
 pub mod collaboration_carrier;
 pub mod collaboration_config;
 pub(crate) mod collaboration_contact_store;
@@ -82,6 +87,7 @@ pub mod custody_pool_setup;
 pub(crate) mod custody_release_limits;
 pub mod custody_seal_completion;
 pub(crate) mod custody_surface;
+pub mod did_route_resolver;
 pub mod documents;
 pub mod enclave;
 pub mod esp_binding;
@@ -99,6 +105,7 @@ pub(crate) mod host_trust;
 pub mod remote_seal_source;
 /// A388-I1: the one host-trust entry the Runtime binary needs, at startup.
 pub use host_trust::capture_at_startup as capture_host_trust_at_startup;
+pub mod access_gate;
 pub mod init;
 pub mod inspect_provider;
 mod install_transaction;

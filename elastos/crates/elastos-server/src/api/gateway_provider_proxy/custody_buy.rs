@@ -2,6 +2,7 @@ use super::*;
 use crate::protected_content_runtime::{
     RuntimeCustodyApprovalClosed, RuntimeCustodyApprovalClosedReason,
 };
+use elastos_protected_content_contracts::Digest32;
 
 /// Carry how far a purchase has got out to the caller, keeping the stable
 /// sentence outermost for the consumers that still read it.
