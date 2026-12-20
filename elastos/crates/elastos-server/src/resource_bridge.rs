@@ -7560,16 +7560,17 @@ pub(crate) mod tests {
             expected_counts(&[("elastos-server/src/runtime.rs", 1)]),
             "BridgePrincipal::from_admission callers"
         );
-        // The accessors: routes read the typed launcher for agent admission
-        // and audit, plus `resident_launch`'s audit-owner read; Runtime reads
-        // and unwraps it once at each typed-principal boundary (`run_signer`
-        // and `start_resident_by_bundle_observed`); supervisor reads it at its
-        // own boundary. Definitions are excluded.
+        // Routes read the typed launcher for agent admission and audit, plus
+        // `resident_launch`'s audit-owner read. `run_signer` reads it for the
+        // agent check and again in `LaunchInput::Selector` to bind delivery
+        // to the admitted person for both new and reused residents.
+        // `start_resident_by_bundle_observed` and supervisor each read it once.
+        // The two Runtime conversions below stay at the launch boundaries.
         assert_eq!(
             production_counts("principal_str"),
             expected_counts(&[
                 ("elastos-server/src/api/routes.rs", 3),
-                ("elastos-server/src/runtime.rs", 2),
+                ("elastos-server/src/runtime.rs", 3),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "principal_str uses"
@@ -14408,11 +14409,13 @@ fn after() {
                 ("elastos-server/src/api/auth_gateway.rs", 3),
                 ("elastos-server/src/api/gateway_home_external_link.rs", 1),
                 ("elastos-server/src/api/gateway_home_shared_content.rs", 2),
-                // Home frame read, Documents press, the shared frame press
-                // and submit helper, active-shell token and background image.
-                // Resident frame routes admit an attach shell.
-                ("elastos-server/src/api/gateway_home_system.rs", 5),
-                ("elastos-server/src/api/gateway_home_token.rs", 3),
+                // Active-shell token and background image remain in this file.
+                // Frame read, Documents press, and the shared frame input
+                // helper call require_frame_launch, and that gate calls
+                // require_home_token_context in gateway_home_token.rs.
+                // Resident frame routes still admit one attach shell.
+                ("elastos-server/src/api/gateway_home_system.rs", 2),
+                ("elastos-server/src/api/gateway_home_token.rs", 4),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_passkey_step_up.rs", 3),
             ]),
@@ -14424,20 +14427,17 @@ fn after() {
         // v2.0.2 sync adds two: the app Wallet authority
         // (`require_app_runtime_wallet_authority`) and the launch-token binding
         // that the wallet sign-in and WalletConnect routes reach past the
-        // front door (`require_home_launch_token_binding`).
+        // front door (`require_home_launch_token_binding`). The frame
+        // principal check fences the carried Home token the same way.
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
             // Runtime also checks the carried frame credential.
             expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 8)]),
             "agent-principal refusal callers"
         );
-        // Blast radius of the one helper: the direct callers and the front
-        // door's path through `require_gateway_launch_for`, which runs only
-        // when the request is not public, not sign-in, not a wallet attempt,
-        // not a terminal ticket, not the WalletConnect transport, not a
-        // runtime session, and not a bound CLI mint request. The two wallet
-        // exclusions are v2.0.2's; the launch-token binding those routes reach
-        // refuses an agent principal (counted above).
+        // The common launch gate has eight exclusions. Home key changes
+        // require owner admission before the match. Wallet routes check their
+        // own launch-token binding and refuse agent principals.
         assert_eq!(
             production_counts_ignoring_cfg_test("require_gateway_launch("),
             expected_counts(&[
@@ -14454,10 +14454,18 @@ fn after() {
         let one_line = source.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             one_line.contains(
-                "if !public && !sign_in && !wallet_attempt && !ticket \
+                "if !public && !home_keys && !sign_in && !wallet_attempt && !ticket \
                  && !walletconnect_transport && !runtime_session && !cli_mint_request {"
             ),
-            "the front-door match keeps its seven exclusions"
+            "the front-door match keeps its eight exclusions"
+        );
+        assert!(
+            one_line.contains(
+                "if home_keys && super::super::home_lock_gateway::owner_session( \
+                 &state.data_dir, headers, path == \"/api/auth/home/wrap-keys\", \
+                 ) .is_err() { return refused(); } if !public"
+            ),
+            "Home key changes require an owner before the shared launch gate"
         );
         let start = source
             .find("match gateway_home_token::require_gateway_launch_for(")
