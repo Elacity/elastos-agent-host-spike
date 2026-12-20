@@ -1,0 +1,2 @@
+delta = 23
+reason = "CORE-3 slice 2b restricts worker clock_nanosleep to relative CLOCK_MONOTONIC sleeps and lets tests close worker stdout while keeping stdin open"
