@@ -890,21 +890,6 @@ fn principal_from_capsule_name(
         &[capsule_name],
     )
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-    if capsule_name == "archive-manager" {
-        // The shell check above owns the bridge principal. Read the signed
-        // selection from that same grant, never from a request field.
-        let token =
-            super::gateway::require_carried_home_launch_token(data_dir, &grant, &[capsule_name])
-                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-        let selected = token.launch_context.selected_resource;
-        if selected != capsule_name {
-            let uri = format!("localhost://{selected}");
-            let dir = super::gateway::home_launch_auth_data_dir(data_dir);
-            crate::runtime::archive_launch_path(&dir, token.context.principal_id(), &uri)
-                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-            return Ok((Some(principal), Some(uri)));
-        }
-    }
     Ok((Some(principal), document))
 }
 

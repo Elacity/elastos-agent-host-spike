@@ -7,6 +7,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,81 @@ def served_view(files):
 
 
 class PlatformArtifactExportTest(unittest.TestCase):
+    def stage_component(self, root, name, fields):
+        capsule = root / "capsules" / name
+        capsule.mkdir(parents=True, exist_ok=True)
+        (capsule / "capsule.json").write_text(json.dumps({
+            "name": name, "type": "wasm", "execution": "component",
+            "runtime_abi": "elastos.component/v1", "entrypoint": "app.wasm", **fields,
+        }))
+        # Use the publisher's manifest reader and copy functions. Only the
+        # compiler is a stand-in, so rejected inputs must never create app.wasm.
+        builder = root / "scripts/build-component-capsule.sh"
+        builder.parent.mkdir()
+        builder.write_text('#!/bin/sh\nprintf component > "$1/app.wasm"\n')
+        builder.chmod(0o755)
+        command = '''
+source "$1"
+cd "$2"
+ensure_rust_target_installed() { :; }
+stage_wasm_capsule "$3" "capsules/$3" stage
+'''
+        with subprocess.Popen(
+            ["/bin/bash", "-euc", command, "component-stage", str(PUBLISHER), str(root), name],
+            env={**os.environ, "RELEASE_PREPARE_SOURCE_COMMIT": ""},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        ) as process:
+            try:
+                _, error = process.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                raise
+            return process.returncode, error.strip()
+
+    def test_component_stages_only_declared_icons(self):
+        for name, icon in (("archive-manager", "UI/Archive Icons 📦"), ("documents", "icons"),
+                           ("archive-manager", None)):
+            with self.subTest(name=name, icon=icon), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                capsule = root / "capsules" / name
+                asset = Path(icon or "icons") / "icon-32.png"
+                (capsule / asset).parent.mkdir(parents=True)
+                (capsule / asset).write_bytes(b"selected icon")
+                status, error = self.stage_component(root, name, {"icon": icon} if icon else {})
+                self.assertEqual(status, 0, error)
+                stage = root / "stage"
+                self.assertEqual((stage / "app.wasm").read_bytes(), b"component")
+                self.assertEqual((stage / "capsule.json").read_bytes(), (capsule / "capsule.json").read_bytes())
+                if icon:
+                    self.assertTrue((stage / asset).is_file(), asset)
+                    self.assertEqual((stage / asset).read_bytes(), b"selected icon")
+                else:
+                    self.assertFalse((stage / "icons").exists())
+
+    def test_component_rejects_invalid_icons_before_build(self):
+        for icon in (None, {}, "", " ", ".", "..", "../outside", "UI/../UI", "UI/.", "UI//icons",
+                     "/absolute", "C:icons", "UI\\icons", "a?b", "a#b", "[::1]", "a\nb",
+                     "missing", "file", "linked", "linked/icons", "nested"):
+            with self.subTest(icon=icon), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                capsule = root / "capsules/archive-manager"
+                (capsule / "UI/icons").mkdir(parents=True)
+                (capsule.parent / "outside").mkdir()
+                (capsule / "file").write_text("file")
+                (capsule / "linked").symlink_to("UI", target_is_directory=True)
+                (capsule / "nested").mkdir()
+                (capsule / "nested/icon").symlink_to("../file")
+                if icon == "/absolute":
+                    icon = str(capsule / "UI")
+                elif icon in (" ", "C:icons", "UI\\icons", "a?b", "a#b", "[::1]", "a\nb"):
+                    # Existing directories distinguish a syntax refusal from a missing path.
+                    (capsule / icon).mkdir()
+                status, error = self.stage_component(root, "archive-manager", {"icon": icon})
+                self.assertNotEqual(status, 0)
+                self.assertEqual(error, "Invalid component icon directory")
+                self.assertFalse((capsule / "app.wasm").exists())
+                self.assertFalse((root / "stage").exists())
+
     def test_source_provider_metadata_archives_pass_admission(self):
         repo = PUBLISHER.parent.parent
         external = json.loads((repo / "components.json").read_text())["external"]

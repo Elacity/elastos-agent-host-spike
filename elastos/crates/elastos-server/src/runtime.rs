@@ -241,16 +241,15 @@ pub(crate) fn is_object_uri_v2_app(name: &str) -> bool {
 
 /// Archive selections use Library's file and envelope checks without the
 /// Markdown/text extension filter. Only a canonical local object can be signed.
-pub(crate) fn archive_launch_path<'a>(
+pub(crate) fn authorize_archive_launch_uri(
     dir: &Path,
     principal: &str,
-    uri: &'a str,
-) -> anyhow::Result<&'a str> {
+    uri: &str,
+) -> anyhow::Result<()> {
     if uri.len() > crate::documents::DOCUMENT_URI_MAX_BYTES {
         anyhow::bail!("document_launch_uri_too_long");
     }
-    let path = uri
-        .strip_prefix("localhost://")
+    uri.strip_prefix("localhost://")
         .filter(|path| {
             !path.contains(['*', '?', '#'])
                 && !path.bytes().any(|c| c.is_ascii_control())
@@ -258,8 +257,7 @@ pub(crate) fn archive_launch_path<'a>(
         })
         .ok_or_else(|| anyhow::anyhow!("document_launch_uri_unauthorized"))?;
     crate::library::authorize_document_launch_object(dir, principal, uri, false)
-        .map_err(|_| anyhow::anyhow!("document_launch_uri_unauthorized"))?;
-    Ok(path)
+        .map_err(|_| anyhow::anyhow!("document_launch_uri_unauthorized"))
 }
 
 pub(crate) fn selection_required(name: &str) -> &'static str {

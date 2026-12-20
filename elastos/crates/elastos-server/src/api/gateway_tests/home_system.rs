@@ -19919,6 +19919,105 @@ async fn passkey_revoke_drops_frame_shells_even_when_a_later_step_fails() {
     );
 }
 
+#[cfg(unix)]
+fn archive_component_home(dir: &std::path::Path) -> Router {
+    let state = test_state(dir);
+    let target = "archive-manager";
+    // Only this Home uses a component in place of the web viewer.
+    let folder = dir.join("capsules").join(target);
+    let mut manifest: Value = serde_json::from_slice(
+        &std::fs::read(dir.join("capsules/documents/capsule.json")).unwrap(),
+    )
+    .unwrap();
+    manifest["name"] = json!(target);
+    manifest["entrypoint"] = json!("archive.component.wasm");
+    std::fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
+    std::fs::write(folder.join("archive.component.wasm"), b"\0asm").unwrap();
+    gateway_router(state)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_launch_home_refuses_bad_uri_before_signing() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let app = archive_component_home(dir);
+    let owner = passkey_authority(dir);
+    let other = passkey_authority_with_name_role_credential(
+        dir,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "archive-other",
+    );
+    let root =
+        crate::auth::store_test_principal_root_protection(dir, &other.principal_id).localhost_root;
+    let foreign = format!("{root}/Downloads/other.zip");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(dir, &foreign).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, b"private").unwrap();
+    let signatures = super::super::gateway_home_token::home_launch_signature_calls_for_test;
+    let before = signatures(dir);
+    for bad in ["https://example.org/file.zip", &foreign] {
+        let (status, body) = home_test_post_json(
+            &app,
+            "/api/apps/home/launch",
+            &owner.home_token,
+            "http://localhost:61180",
+            json!({"target":"archive-manager","query":{"uri":bad}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "document_launch_uri_unauthorized");
+        assert_eq!(signatures(dir), before);
+        assert!(!crate::runtime_control::home_runtime_coord_path(dir).exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_launch_home_component_binds_owner_selection() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path();
+    let app = archive_component_home(dir);
+    let target = "archive-manager";
+    let folder = dir.join("capsules").join(target);
+    let owner = passkey_authority(dir);
+    let root =
+        crate::auth::store_test_principal_root_protection(dir, &owner.principal_id).localhost_root;
+    let uri = format!("{root}/Downloads/My Archive.ZIP");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"selected").unwrap();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(dir, bus, "archive-peer").await;
+    for (query, expected) in [(json!({"uri":uri}), uri.as_str()), (json!({}), target)] {
+        let (status, body) = home_test_post_json(
+            &app,
+            "/api/apps/home/launch",
+            &owner.home_token,
+            "http://localhost:61180",
+            json!({"target":target,"query":query}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["attach_kind"], "component");
+        assert_eq!(body["launch_status"], "launched", "{body}");
+        assert_eq!(body["capsule_id"], target);
+        assert_eq!(body["route"], "");
+        let requests = std::mem::take(&mut *runtime.launch_requests.lock().await);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["path"], folder.to_str().unwrap());
+        assert!(requests[0].get("uri").is_none());
+        let grant = requests[0]["launch_grant"].as_str().unwrap();
+        let checked = require_carried_home_launch_token(dir, grant, &[target]).unwrap();
+        assert_eq!(checked.context.principal_id(), owner.principal_id);
+        assert_eq!(checked.launch_context.executable_actor, target);
+        assert_eq!(checked.launch_context.selected_resource, expected);
+    }
+    runtime._task.abort();
+    assert!(runtime._task.await.unwrap_err().is_cancelled());
+}
+
 /// Home launches the Documents component for an owner's Downloads selection
 /// without reading the file body at the gateway.
 #[cfg(unix)]

@@ -1194,7 +1194,7 @@ pub(crate) fn require_internal_shell_content_open_context(
     Ok(required.context)
 }
 
-/// Return the bridge principal and the owner-checked document selection, if any.
+/// Return the bridge principal and the owner-checked viewer selection, if any.
 pub(crate) fn require_internal_shell_launch_grant_principal(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
@@ -1202,15 +1202,21 @@ pub(crate) fn require_internal_shell_launch_grant_principal(
 ) -> anyhow::Result<(crate::resource_bridge::BridgePrincipal, Option<String>)> {
     internal_shell_launch_grant_principal(data_dir, headers, allowed_apps, |required| {
         let selected = &required.launch_context.selected_resource;
-        if !selected.contains("://") {
+        let actor = required.launch_context.executable_actor.as_str();
+        // Home signs the viewer name for a reopen. Every other archive
+        // selection, including an old bare path, must pass the URI check.
+        if !selected.contains("://") && (actor != "archive-manager" || selected == actor) {
             return Ok(None);
         }
-        if required.launch_context.executable_actor != "documents" {
+        if !crate::runtime::is_object_uri_v2_app(actor) {
             anyhow::bail!("document_launch_actor_mismatch");
         }
-        // The guest receives the readable object after the owner check.
         let auth_dir = home_launch_auth_data_dir(data_dir);
         let principal = required.context.principal_id();
+        if actor == "archive-manager" {
+            crate::runtime::authorize_archive_launch_uri(&auth_dir, principal, selected)?;
+            return Ok(Some(selected.clone()));
+        }
         let launch = crate::documents::authorize_launch_uri(&auth_dir, principal, selected)?;
         Ok(Some(launch.selection(&auth_dir, principal)?.to_string()))
     })
