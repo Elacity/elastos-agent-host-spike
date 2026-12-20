@@ -955,6 +955,43 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
 }
 
 #[test]
+fn explicit_paths_are_native_before_the_file_lookup() {
+    let dir = fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+        .unwrap()
+        .join("src");
+    let workspace = dir.ancestors().nth(3).unwrap();
+    let signer = workspace
+        .join("tools")
+        .join("componentize")
+        .join("src")
+        .join("sign.rs");
+    let relative = "../../../tools/./componentize//src/sign.rs";
+    assert_eq!(
+        source_path(&dir, relative).unwrap().as_os_str(),
+        signer.as_os_str()
+    );
+    let literal = "Helpers/myHelper/UPPER.rs";
+    assert_eq!(
+        source_path(&dir, &format!("./{literal}"))
+            .unwrap()
+            .as_os_str(),
+        dir.join(literal).as_os_str()
+    );
+    assert_eq!(source_path(&dir, "build_cmd.rs/../main.rs"), None);
+}
+
+#[test]
+fn explicit_sources_stop_at_the_volume_root() {
+    let signer = fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/componentize/src/sign.rs"),
+    )
+    .unwrap();
+    let root = signer.ancestors().last().unwrap();
+    let relative = Path::new("..").join(signer.strip_prefix(root).unwrap());
+    assert_eq!(explicit_source(root, relative.to_str().unwrap()), None);
+}
+
+#[test]
 fn explicit_sources_resolve_to_the_canonical_signer() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     // canonicalize gives us a verbatim source path on Windows.
@@ -1044,9 +1081,28 @@ fn module_decl(line: &str) -> Option<&str> {
     Some(&name[..end])
 }
 
-/// Resolve `..` and native separators before checking a source named by a literal.
+/// A canonical Windows directory can be verbatim. Give the OS native
+/// components and resolve a link before stepping to its parent.
+fn source_path(dir: &Path, relative: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut path = dir.to_owned();
+    for part in Path::new(relative).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !path.is_dir() {
+                    return None;
+                }
+                path = fs::canonicalize(path).ok()?.parent()?.to_owned();
+            }
+            _ => path.push(part),
+        }
+    }
+    Some(path)
+}
+
 fn explicit_source(dir: &Path, relative: &str) -> Option<PathBuf> {
-    let path = fs::canonicalize(dir.join(relative)).ok()?;
+    let path = fs::canonicalize(source_path(dir, relative)?).ok()?;
     path.is_file().then_some(path)
 }
 

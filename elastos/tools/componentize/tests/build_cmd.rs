@@ -111,6 +111,10 @@ manifest.write_text(json.dumps(dict(json.loads(original), name="..")))
 build("invalid capsule module name")
 manifest.write_bytes(original)
 modules = alias / "modules"
+assert not modules.exists()
+build()
+single = out.read_bytes()
+out.unlink()
 modules.symlink_to("src")
 build("modules must be a directory without links")
 modules.unlink()
@@ -143,6 +147,8 @@ for kind in ("link", "fifo"):
     Path("original").replace(seed)
 seed.rename(secret)
 build(key=secret)
+sys.stdout.buffer.write(len(single).to_bytes(4, "little"))
+sys.stdout.buffer.write(single)
 sys.stdout.buffer.write(out.read_bytes())
 "##,
             )
@@ -159,9 +165,15 @@ sys.stdout.buffer.write(out.read_bytes())
             String::from_utf8_lossy(&result.stderr)
         );
         println!("{}", String::from_utf8_lossy(&result.stderr));
-        let bytes = result.stdout;
+        let (size, components) = result.stdout.split_at(4);
+        let (single, bytes) =
+            components.split_at(u32::from_le_bytes(size.try_into().unwrap()) as usize);
         let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
         let did = encode_ed25519_did_key(key.as_bytes()).unwrap();
+        let verified = verify_signed_wasm(single, &[], &[&did]).unwrap();
+        assert_eq!(verified.name, "hello");
+        assert!(verified.dependencies.is_empty());
+        println!("Verified hello without a modules directory");
         let deps = [
             ModuleDependency {
                 name: "A",
@@ -172,7 +184,7 @@ sys.stdout.buffer.write(out.read_bytes())
                 bytes: b"second",
             },
         ];
-        let verified = verify_signed_wasm(&bytes, &deps, &[&did]).unwrap();
+        let verified = verify_signed_wasm(bytes, &deps, &[&did]).unwrap();
         assert_eq!(verified.name, "hello");
         println!("Verified {} with pins A and zHelpers", verified.name);
     }

@@ -52,7 +52,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     entry_parts(Path::new(&manifest.entrypoint))?;
     let modules = collect_modules(&dir)?;
     let key = options.sign_key_file.as_deref();
-    let seed = key.map(signing_seed).transpose()?;
+    let seed = key.map(sign::read_seed_file).transpose()?;
     let mut component = build_component(&dir, &modules)?;
     if let Some(seed) = seed {
         let deps: Vec<_> = modules
@@ -931,18 +931,6 @@ fn collect_modules(dir: &Path) -> anyhow::Result<Modules> {
         );
     }
     Ok(modules)
-}
-
-#[cfg(any(elastos_unsupported_os_check, not(any(unix, windows))))]
-use sign::read_seed_file as signing_seed;
-
-#[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
-fn signing_seed(path: &Path) -> anyhow::Result<sign::SecretSeed> {
-    anyhow::ensure!(
-        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()),
-        "choose a regular signing key file"
-    );
-    sign::read_seed_file(path)
 }
 
 fn cargo_failed(verb: &str, output: &std::process::Output) -> anyhow::Error {
@@ -2565,7 +2553,9 @@ fail("unexpected cargo command " + command)
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("key");
         std::fs::write(&key, [7; 32]).unwrap();
-        let error = super::signing_seed(&key).err().expect("key accepted");
+        let error = super::sign::read_seed_file(&key)
+            .err()
+            .expect("key accepted");
         assert_eq!(
             error.to_string(),
             "this platform cannot open signing keys without following links"
@@ -2727,18 +2717,24 @@ fail("unexpected cargo command " + command)
     async fn capsule_build_refuses_inline_keys() {
         use clap::Parser;
         for flag in ["--sign-key", "--key", "--private-key", "--signing-key"] {
-            let cli = crate::Cli::try_parse_from([
-                "elastos",
-                "capsule",
-                "build",
-                &format!("{flag}=secret"),
-            ])
-            .unwrap();
-            let err = crate::run_cli(cli).await.unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "pass the signing key in a file with --sign-key-file"
-            );
+            let inline = format!("{flag}=secret");
+            for args in [
+                &[inline.as_str()][..],
+                &[flag, "secret"],
+                &[flag, "-secret"],
+            ] {
+                let cli = crate::Cli::try_parse_from(
+                    ["elastos", "capsule", "build"]
+                        .into_iter()
+                        .chain(args.iter().copied()),
+                )
+                .unwrap();
+                let err = crate::run_cli(cli).await.unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "pass the signing key in a file with --sign-key-file"
+                );
+            }
         }
     }
 }

@@ -177,6 +177,29 @@ pub(crate) fn sign_validated_wasm(
     Ok(SignedWasm { wasm, record })
 }
 
+#[cfg(all(test, any(unix, windows), not(elastos_unsupported_os_check)))]
+pub(super) fn seed_dir() -> impl AsRef<Path> {
+    use std::hash::BuildHasher;
+    struct SeedDir(std::path::PathBuf);
+    impl AsRef<Path> for SeedDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for SeedDir {
+        fn drop(&mut self) {
+            let result = std::fs::remove_dir_all(&self.0);
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+    let id = std::hash::RandomState::new().hash_one(std::process::id());
+    let path = std::env::temp_dir().join(format!("elastos-seed-{id:x}"));
+    std::fs::create_dir(&path).unwrap();
+    SeedDir(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,20 +783,33 @@ mod tests {
 
     #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
     #[test]
+    fn seed_directory_is_removed_on_panic() {
+        let dir = seed_dir();
+        let path = dir.as_ref().to_owned();
+        std::fs::write(path.join("key"), [7; 32]).unwrap();
+        assert!(std::panic::catch_unwind(move || {
+            let _dir = dir;
+            panic!("interrupted key test");
+        })
+        .is_err());
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
+    #[test]
     fn seed_file_refuses_a_link_to_a_valid_key() {
         #[cfg(unix)]
         use std::os::unix::fs::symlink;
         #[cfg(windows)]
         use std::os::windows::fs::symlink_file as symlink;
 
-        let dir = std::env::temp_dir().join(format!("elastos-seed-link-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let scratch = seed_dir();
+        let dir = scratch.as_ref();
         let key = dir.join("key");
         let link = dir.join("link");
         std::fs::write(&key, [7; 32]).unwrap();
         symlink(&key, &link).unwrap();
         let result = read_seed_file(&link);
-        std::fs::remove_dir_all(dir).unwrap();
         let error = result.err().expect("the signer followed a key link");
         assert_eq!(error.to_string(), "choose a regular signing key file");
     }
@@ -791,10 +827,8 @@ mod tests {
     #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
     #[test]
     fn seed_file_must_be_exactly_32_bytes() {
-        let dir =
-            std::env::temp_dir().join(format!("elastos-module-record-seed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("key.bin");
+        let dir = seed_dir();
+        let path = dir.as_ref().join("key.bin");
         std::fs::write(&path, [7u8; 32]).unwrap();
         let seed = read_seed_file(&path).unwrap();
         assert_eq!(seed.bytes(), &[7u8; 32]);
@@ -803,7 +837,6 @@ mod tests {
         assert!(read_seed_file(&path).is_err());
         std::fs::write(&path, [7u8; 33]).unwrap();
         assert!(read_seed_file(&path).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

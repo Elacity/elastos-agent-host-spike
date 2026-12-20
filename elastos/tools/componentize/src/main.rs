@@ -363,9 +363,8 @@ mod tests {
     #[cfg(all(any(unix, windows), not(elastos_unsupported_os_check)))]
     #[test]
     fn run_signs_the_emitted_component_and_a_changed_byte_is_refused() {
-        let dir =
-            std::env::temp_dir().join(format!("elastos-componentize-sign-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = sign::seed_dir();
+        let dir = scratch.as_ref();
         let input = dir.join("in.wasm");
         let output = dir.join("out.wasm");
         let record_path = dir.join("record.json");
@@ -454,7 +453,6 @@ mod tests {
         std::fs::write(&input, signed_core.wasm).unwrap();
         let result = run(&command);
         let wrote_output = output.exists() || record_path.exists();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             result.unwrap_err().to_string(),
             "duplicate elastos.module.v1 custom section"
