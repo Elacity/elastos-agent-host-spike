@@ -316,13 +316,30 @@ fn provider_reply_bound(
     (whole_content, reply_bound)
 }
 
-// Serialize directly into a capped slice, reserving one byte for LF.
 pub(super) fn legacy_content_line(value: &serde_json::Value) -> Vec<u8> {
+    content_line(value, || {
+        "This file is too large for a single reply.".into()
+    })
+}
+
+// For a range or metadata read, only the reply is known to exceed the cap.
+// Report the same limit as read_peer_line even when the holder catches it first.
+pub(super) fn bounded_content_line(value: &serde_json::Value) -> Vec<u8> {
+    content_line(value, || {
+        format!("The reply exceeds {CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES} bytes.")
+    })
+}
+
+// Serialize directly into a capped slice, reserving one byte for LF.
+fn content_line(value: &serde_json::Value, overflow: impl FnOnce() -> String) -> Vec<u8> {
     let cap = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES as usize;
     let mut line = vec![0; cap];
     let mut writer = std::io::Cursor::new(&mut line[..cap - 1]);
     if serde_json::to_writer(&mut writer, value).is_err() {
-        return b"{\"ok\":false,\"code\":\"content_too_large\",\"error\":\"This file is too large for a single reply.\"}\n".to_vec();
+        let refusal = serde_json::json!({
+            "ok": false, "code": super::CARRIER_CONTENT_TOO_LARGE, "error": overflow()
+        });
+        return format!("{refusal}\n").into_bytes();
     }
     let len = writer.position() as usize;
     line[len] = b'\n';

@@ -2906,7 +2906,11 @@ where
                 .invoke(registry, data_dir, source_endpoint_id, &data, transport)
                 .await?;
             if legacy {
-                let response = peer_wire::legacy_content_line(&response);
+                let response = if data["request"]["bounded_read"] == true {
+                    peer_wire::bounded_content_line(&response)
+                } else {
+                    peer_wire::legacy_content_line(&response)
+                };
                 send.write_all(&response).await?;
                 return context.hooks.finish(send, false).await;
             }
