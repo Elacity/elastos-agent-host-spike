@@ -69,12 +69,18 @@ fn file_mode(path: &Path) -> Result<u32> {
 fn observe_key_file(path: &Path, purpose: &str) -> Result<bool> {
     match observe_optional_regular_file_identity(path, purpose) {
         Ok(Some(_)) => {
-            if !crate::auth_state_files::is_exact_private_file_mode(file_mode(path)?) {
-                return Err(custody(
-                    crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS,
-                ));
+            let mode = file_mode(path)?;
+            if crate::auth_state_files::is_exact_private_file_mode(mode) {
+                return Ok(true);
             }
-            Ok(true)
+            // Legacy plaintext keys may still be 0644. Startup stays locked so
+            // wrap-keys can restore 0600. Every other mode stays a custody error.
+            if purpose == PURPOSE && mode & 0o7777 == 0o644 {
+                return Ok(true);
+            }
+            Err(custody(
+                crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS,
+            ))
         }
         Ok(None) => Ok(false),
         Err(error) => Err(custody(error.to_string())),

@@ -88,8 +88,8 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
         let (action, passphrase) = match cmd {
             SecurityCommand::Status => ("status", Default::default()),
             SecurityCommand::Lock => ("lock", Default::default()),
-            SecurityCommand::Unlock => ("unlock", read_home_passphrase()?),
-            SecurityCommand::WrapKeys => ("wrap-keys", read_home_passphrase()?),
+            SecurityCommand::Unlock => ("unlock", read_home_passphrase().await?),
+            SecurityCommand::WrapKeys => ("wrap-keys", read_home_passphrase().await?),
         };
         let open = post_running_home_security(&data_dir, action, passphrase).await?;
         println!(
@@ -238,24 +238,53 @@ async fn post_one_home_security(
 }
 
 #[cfg(unix)]
-fn read_home_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
+async fn read_home_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
     use std::io::{BufRead, IsTerminal, Read, Write};
+    // 4096 passphrase bytes plus CRLF. from_stdin_line then enforces 4096.
+    const LIMIT: usize = 4098;
     let stdin = std::io::stdin();
-    let terminal = stdin.is_terminal();
-    let _guard = if terminal {
-        Some(hide_stdin_echo()?)
-    } else {
-        None
-    };
-    if terminal {
-        eprint!("Type the Home passphrase, then press Enter: ");
-        std::io::stderr().flush()?;
+    if !stdin.is_terminal() {
+        let mut line = zeroize::Zeroizing::new(String::with_capacity(LIMIT));
+        stdin.lock().take(LIMIT as u64).read_line(&mut line)?;
+        return home_passphrase_from_stdin_line(&line);
     }
-    let mut line = zeroize::Zeroizing::new(String::with_capacity(4097));
-    stdin.lock().take(4097).read_line(&mut line)?;
-    if terminal {
-        eprintln!();
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let flags = OFlag::from_bits_retain(fcntl(&stdin, FcntlArg::F_GETFL)?);
+    let _guard = hide_stdin_echo(flags)?;
+    fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    let terminal = tokio::io::unix::AsyncFd::new(stdin)?;
+    eprint!("Type the Home passphrase, then press Enter: ");
+    std::io::stderr().flush()?;
+    // Ctrl-D can deliver part of a line. Keep both signals live until
+    // newline or EOF, and decode only after joining any split UTF-8.
+    let mut bytes = zeroize::Zeroizing::new([0u8; LIMIT]);
+    let mut used = 0;
+    while used < LIMIT {
+        let count = tokio::select! {
+            biased;
+            _ = interrupt.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+            _ = terminate.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+            result = terminal.async_io(tokio::io::Interest::READABLE, |fd| {
+                nix::unistd::read(fd, &mut bytes[used..]).map_err(std::io::Error::from)
+            }) => match result {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            },
+        };
+        if count == 0 {
+            break;
+        }
+        if let Some(end) = bytes[used..used + count].iter().position(|b| *b == b'\n') {
+            used += end + 1;
+            break;
+        }
+        used += count;
     }
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(LIMIT));
+    line.push_str(std::str::from_utf8(&bytes[..used])?);
     home_passphrase_from_stdin_line(&line)
 }
 
@@ -265,7 +294,7 @@ fn home_passphrase_from_stdin_line(line: &str) -> anyhow::Result<zeroize::Zeroiz
 }
 
 #[cfg(unix)]
-fn hide_stdin_echo() -> anyhow::Result<TermiosRestore> {
+fn hide_stdin_echo(flags: nix::fcntl::OFlag) -> anyhow::Result<TermiosRestore> {
     let mut saved = std::mem::MaybeUninit::<libc::termios>::uninit();
     if unsafe { libc::tcgetattr(libc::STDIN_FILENO, saved.as_mut_ptr()) } != 0 {
         anyhow::bail!("Could not disable terminal echo.");
@@ -276,18 +305,20 @@ fn hide_stdin_echo() -> anyhow::Result<TermiosRestore> {
     if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
         anyhow::bail!("Could not disable terminal echo.");
     }
-    Ok(TermiosRestore(saved))
+    Ok(TermiosRestore(saved, flags))
 }
 
 #[cfg(unix)]
-struct TermiosRestore(libc::termios);
+struct TermiosRestore(libc::termios, nix::fcntl::OFlag);
 
 #[cfg(unix)]
 impl Drop for TermiosRestore {
     fn drop(&mut self) {
+        let _ = nix::fcntl::fcntl(std::io::stdin(), nix::fcntl::FcntlArg::F_SETFL(self.1));
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0);
         }
+        eprintln!();
     }
 }
 
@@ -375,6 +406,164 @@ mod tests {
                 .to_string(),
             "Home passphrase is too long"
         );
+        let max = "a".repeat(4096);
+        assert_eq!(
+            &*home_passphrase_from_stdin_line(&format!("{max}\r\n")).unwrap(),
+            max.as_str()
+        );
+    }
+
+    #[test]
+    fn cli_reads_a_4096_byte_passphrase_with_crlf() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        if let Ok(mode) = std::env::var("HOME_PASSPHRASE_PIPE_CHILD") {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(read_home_passphrase());
+            match mode.as_str() {
+                "max" => assert!(matches!(result, Ok(line) if line.len() == 4096)),
+                "over" => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Home passphrase is too long"
+                ),
+                other => panic!("unknown mode {other}"),
+            }
+            return;
+        }
+
+        for (mode, payload) in [
+            ("max", {
+                let mut bytes = vec![b'a'; 4096];
+                bytes.extend_from_slice(b"\r\n");
+                bytes
+            }),
+            ("over", {
+                let mut bytes = vec![b'a'; 4097];
+                bytes.push(b'\n');
+                bytes
+            }),
+        ] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "security_cmd::tests::cli_reads_a_4096_byte_passphrase_with_crlf",
+                    "--nocapture",
+                ])
+                .env("HOME_PASSPHRASE_PIPE_CHILD", mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&payload).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("passphrase pipe timed out during {mode}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(child.wait().unwrap().success(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn partial_terminal_passphrase_remains_interruptible() {
+        use std::fs::File;
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::time::{Duration, Instant};
+
+        if let Ok(mode) = std::env::var("HOME_PASSPHRASE_PTY_CHILD") {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(read_home_passphrase());
+            if mode == "complete" {
+                assert!(matches!(result, Ok(line) if *line == "partial input"));
+            } else {
+                assert!(
+                    matches!(result, Err(err) if err.to_string() == "Home passphrase entry cancelled")
+                );
+            }
+            return;
+        }
+
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty writes two fresh descriptors. Each File takes ownership once.
+        let (mut master, slave) = unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    null,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        };
+        let settings = || unsafe {
+            // SAFETY: the slave remains open and tcgetattr succeeded before reading.
+            let mut attrs = std::mem::MaybeUninit::uninit();
+            assert_eq!(libc::tcgetattr(slave.as_raw_fd(), attrs.as_mut_ptr()), 0);
+            (
+                attrs.assume_init().c_lflag,
+                libc::fcntl(slave.as_raw_fd(), libc::F_GETFL),
+            )
+        };
+        let initial = settings();
+        assert_ne!(initial.0 & libc::ECHO, 0);
+        for mode in ["interrupt", "terminate", "complete"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "security_cmd::tests::partial_terminal_passphrase_remains_interruptible",
+                    "--nocapture",
+                ])
+                .env("HOME_PASSPHRASE_PTY_CHILD", mode)
+                .stdin(slave.try_clone().unwrap())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while settings().0 & libc::ECHO != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Ctrl-D makes a partial canonical line readable without a newline.
+            master.write_all(b"partial\x04").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            use nix::{
+                sys::signal::{kill, Signal},
+                unistd::Pid,
+            };
+            let pid = Pid::from_raw(child.id() as i32);
+            match mode {
+                "interrupt" => kill(pid, Signal::SIGINT).unwrap(),
+                "terminate" => kill(pid, Signal::SIGTERM).unwrap(),
+                _ => master.write_all(b" input\n").unwrap(),
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("partial passphrase timed out during {mode}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(child.wait().unwrap().success());
+            assert_eq!(settings(), initial);
+        }
     }
 
     async fn holder_actions(

@@ -969,6 +969,8 @@ mod tests {
             .await
             .unwrap();
         let (entered, release) = crate::home_key_custody::arm_unlock_publish_hold(dir);
+        let finished = crate::home_key_custody::arm_unlock_commit_done();
+        let handler_dropped = crate::home_key_custody::arm_unlock_handler_drop();
         let url = format!("{}/api/security/unlock", coords.api_url);
         let token = tokens.shell_token.clone();
         let request = tokio::spawn(async move {
@@ -991,11 +993,21 @@ mod tests {
         .unwrap();
         request.abort();
         let _ = request.await;
+        tokio::task::spawn_blocking(move || {
+            handler_dropped
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("disconnect dropped the unlock handler");
+        })
+        .await
+        .unwrap();
         release.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while crate::HomeKeyVault::is_unlocked(dir) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        tokio::task::spawn_blocking(move || {
+            finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("unlock worker finished");
+        })
+        .await
+        .unwrap();
         assert!(
             !crate::HomeKeyVault::is_unlocked(dir),
             "a disconnected unlock published the vault"

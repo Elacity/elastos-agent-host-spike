@@ -474,14 +474,22 @@ impl Drop for RecoveryKitV1 {
 #[cfg(test)]
 thread_local! {
     static RECOVERY_KIT_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECOVERY_KIT_WIPED_BYTES: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn wipe_secret_string(value: &mut String) {
     // SAFETY: we overwrite the UTF-8 bytes in place and then clear the length.
-    // The buffer remains allocated until `String` drops.
+    // The buffer remains allocated until `String` drops. Volatile writes keep
+    // the compiler from dropping the wipe as a dead store.
     unsafe {
-        value.as_mut_vec().fill(0);
+        for byte in value.as_mut_vec() {
+            std::ptr::write_volatile(byte, 0);
+        }
     }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    RECOVERY_KIT_WIPED_BYTES.with(|bytes| bytes.borrow_mut().extend_from_slice(value.as_bytes()));
     value.clear();
 }
 
@@ -1825,11 +1833,16 @@ mod tests {
             created_at: 1,
             instructions: Vec::new(),
         };
-        let mut kit = kit;
-        kit.wipe_secrets();
-        assert!(kit.recovery_phrase.is_empty());
-        assert!(kit.wrapped_data_key.is_empty());
+        RECOVERY_KIT_WIPED_BYTES.with(|bytes| bytes.borrow_mut().clear());
         drop(kit);
         assert_eq!(RECOVERY_KIT_DROPS.with(|count| count.get()), 1);
+        RECOVERY_KIT_WIPED_BYTES.with(|bytes| {
+            let wiped = bytes.borrow();
+            assert_eq!(wiped.len(), "secret phrase".len() + "wrapped".len());
+            assert!(
+                wiped.iter().all(|byte| *byte == 0),
+                "Drop left recovery-kit secret bytes in memory"
+            );
+        });
     }
 }

@@ -402,6 +402,29 @@ pub(crate) fn arm_unlock_publish_hold(
 }
 
 #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+static UNLOCK_COMMIT_DONE: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+pub(crate) fn arm_unlock_commit_done() -> std::sync::mpsc::Receiver<()> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    *UNLOCK_COMMIT_DONE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(done_tx);
+    done_rx
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+fn note_unlock_commit_done() {
+    if let Some(done) = UNLOCK_COMMIT_DONE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+    {
+        let _ = done.send(());
+    }
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
 fn wait_unlock_publish_hold(dir: &Path) {
     let mut slot = HOLD_UNLOCK_PUBLISH
         .lock()
@@ -447,6 +470,31 @@ pub(crate) struct CancelOnDrop(pub(crate) CancellationFlag);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
+        #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+        note_unlock_handler_drop();
+    }
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+static UNLOCK_HANDLER_DROP: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+pub(crate) fn arm_unlock_handler_drop() -> std::sync::mpsc::Receiver<()> {
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel();
+    *UNLOCK_HANDLER_DROP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(drop_tx);
+    drop_rx
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+fn note_unlock_handler_drop() {
+    if let Some(dropped) = UNLOCK_HANDLER_DROP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+    {
+        let _ = dropped.send(());
     }
 }
 
@@ -518,6 +566,16 @@ impl HomeKeyVault {
         }
         #[cfg(unix)]
         {
+            #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+            struct NoteUnlockCommitDone;
+            #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+            impl Drop for NoteUnlockCommitDone {
+                fn drop(&mut self) {
+                    note_unlock_commit_done();
+                }
+            }
+            #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+            let _note_done = NoteUnlockCommitDone;
             let dir = dir.canonicalize()?;
             let _guard = HeldHomeLock::acquire(&dir)?;
             let (vault, directory) = crate::auth::archive_custody::unlock(&dir, backend, wrap)?;

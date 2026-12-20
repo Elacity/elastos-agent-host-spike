@@ -180,10 +180,54 @@ fn repair_legacy_mode_before_and_after_wrapping() -> Result<()> {
     assert!(unlock_home(dir).is_err());
     assert!(!enc.exists() && !HomeKeyVault::is_unlocked(dir));
     loosen()?;
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    assert!(matches!(
+        HomeKeyVault::inspect(dir)?,
+        HomeKeyState::LockedLegacyNeedsWrap
+    ));
     unlock_home(dir)?;
     assert_eq!(mode(), 0o600);
     assert!(load_or_create_recovery_archive_key(dir)? == original);
     assert!(enc.exists() && !plain.exists());
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn legacy_0644_archive_key_lets_gateway_start_until_wrap_keys() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    let original = plant_legacy_key(dir)?;
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o644))?;
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    assert!(matches!(
+        HomeKeyVault::inspect(dir)?,
+        HomeKeyState::LockedLegacyNeedsWrap
+    ));
+    assert!(load_or_create_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o640))?;
+    let error = crate::gateway_cmd::verify_ready_after_prepare(dir)
+        .expect_err("a 0640 legacy key must still refuse startup");
+    assert!(
+        error
+            .to_string()
+            .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS),
+        "{error}"
+    );
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o644))?;
+    unlock_home(dir)?;
+    assert_eq!(
+        fs::metadata(plain.with_extension("key.enc"))?
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    assert!(load_or_create_recovery_archive_key(dir)? == original);
+    assert!(!plain.exists());
     HomeKeyVault::lock(dir);
     Ok(())
 }

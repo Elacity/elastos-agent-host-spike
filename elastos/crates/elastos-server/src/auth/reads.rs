@@ -1241,12 +1241,20 @@ mod locked_startup {
         let journal = crate::auth::auth_state_path(dir)?
             .with_file_name("principal-root-migration-journal.json");
         std::fs::write(&journal, b"{}")?;
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600))?;
+        let owner_only = super::super::recover_principal_root_migration_journal(dir)
+            .expect_err("a 0600 journal still has to parse");
+        assert!(
+            !owner_only.to_string().contains("owner-only"),
+            "0600 journal failed the permission check: {owner_only}"
+        );
         for mode in [0o1600, 0o2600, 0o4600, 0o700] {
             std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(mode))?;
-            let error = configured_principal_roots_ready(dir, |_| Ok(Vec::new()))
+            let error = super::super::recover_principal_root_migration_journal(dir)
                 .expect_err("migration journal accepted a non-0600 mode");
-            assert!(
-                error.to_string().contains("owner-only") || error.to_string().contains("migration"),
+            assert_eq!(
+                error.to_string(),
+                "principal-root migration journal must be owner-only",
                 "{mode:o}: {error}"
             );
         }
