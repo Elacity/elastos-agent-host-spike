@@ -608,10 +608,8 @@ mod scope_tests {
     const TRUSTED: &str = "elastos/trusted-code.json";
 
     fn repo() -> &'static Path {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(3)
-            .unwrap()
+        let server = Path::new(env!("CARGO_MANIFEST_DIR"));
+        server.ancestors().nth(3).unwrap()
     }
 
     #[derive(Deserialize)]
@@ -631,14 +629,9 @@ mod scope_tests {
     }
 
     fn coverage(root: &Path, manifest: &[u8], inventory: &[u8]) -> Result<(), AuditRecordError> {
-        require(
-            manifest.trim_ascii_start().starts_with(b"{"),
-            "Expected a scope object",
-        )?;
-        require(
-            inventory.trim_ascii_start().starts_with(b"{"),
-            "Expected a trusted code object",
-        )?;
+        let object = |bytes: &[u8]| bytes.trim_ascii_start().starts_with(b"{");
+        require(object(manifest), "Expected a scope object")?;
+        require(object(inventory), "Expected a trusted code object")?;
         let scope: Scope = serde_json::from_slice(manifest)
             .map_err(|_| AuditRecordError("Invalid audit scope fields"))?;
         let trusted: Trusted = serde_json::from_slice(inventory)
@@ -649,7 +642,7 @@ mod scope_tests {
         )?;
         require(!trusted.files.is_empty(), "Empty trusted code list")?;
         require(trusted.files.len() <= 1024, "Too many trusted files")?;
-        let groups = [
+        let mut groups = [
             scope.admission,
             scope.confinement,
             scope.embedded_loader,
@@ -657,51 +650,35 @@ mod scope_tests {
             scope.paid_proof,
         ];
         // Crate prefixes omit elastos/crates/elastos-. Keep this policy independent of SCOPE.json.
-        let prefixes: [&[&str]; 5] = [
-            &[
-                "bundle-identity",
-                "runtime/src/signature/",
-                "server/src/bundle_admission",
-                "server/src/release_closure",
-                "server/src/installed_release",
-                "server/src/provider_install",
-                "server/src/agent_admission",
-                "server/src/runtime.rs",
-                "server/src/loader_census",
-            ],
-            &[
-                "runtime/src/provider/",
-                "provider-fence/",
-                "component-worker/",
-                "common/src/worker_load",
-                "server/src/server_infra",
-                "server/src/confine_helper",
-            ],
-            &[
-                "module-record/",
-                "elastos/tests/fixtures/module-record-guest/",
-            ],
-            &["server/src/enclave/", "server/src/home_key_custody"],
-            &[
-                "protected-content-",
-                "server/src/protected_content_",
-                "server/src/access_gate",
-                "server/src/runtime.rs",
-            ],
+        let prefixes: [&str; 5] = [
+            "bundle-identity runtime/src/signature/ server/src/bundle_admission
+             server/src/release_closure server/src/installed_release server/src/provider_install
+             server/src/agent_admission server/src/runtime.rs server/src/loader_census",
+            "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
+             compute/src/providers/component/worker.rs server/src/server_infra
+             server/src/confine_helper",
+            "module-record/ elastos/tests/fixtures/module-record-guest/",
+            "server/src/enclave/ server/src/home_key_custody",
+            "protected-content- server/src/protected_content_ server/src/access_gate
+             server/src/runtime.rs",
         ];
-        for (paths, rules) in groups.iter().zip(prefixes) {
+        for (paths, rules) in groups.iter_mut().zip(prefixes) {
             require(!paths.is_empty(), "Empty audit surface")?;
             require(paths.len() <= 256, "Too many files on one surface")?;
-            let mut listed = HashSet::new();
-            for path in paths {
-                require(listed.insert(path.as_str()), "Duplicate audit path")?;
+            paths.sort_unstable();
+            let unique = paths.windows(2).all(|pair| pair[0] != pair[1]);
+            require(unique, "Duplicate audit path")?;
+            for path in paths.iter() {
                 read(root, path)?;
             }
             for file in &trusted.files {
                 let relative = file.strip_prefix("elastos/crates/elastos-").unwrap_or(file);
-                if rules.iter().any(|prefix| relative.starts_with(prefix)) {
+                if rules
+                    .split_ascii_whitespace()
+                    .any(|p| relative.starts_with(p))
+                {
                     require(
-                        listed.contains(file.as_str()),
+                        paths.binary_search(file).is_ok(),
                         "Trusted file missing from its surface",
                     )?;
                 }
@@ -716,7 +693,12 @@ mod scope_tests {
                 "Missing admission decision file",
             )?;
         }
-        Ok(())
+        // Pin the sorted path lists in surface order, including files outside trusted-code.json.
+        const REVIEWED: &str = "c4017f13f8aec1343fdee4018ec355594c542f39ffef1d4a07d5da6b891ab7c3";
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &groups).unwrap();
+        let actual = hex::encode(hash.finalize());
+        require(actual == REVIEWED, "Audit scope membership changed")
     }
 
     #[test]
@@ -760,13 +742,23 @@ mod scope_tests {
                 {
                     "Missing admission decision file"
                 } else {
-                    continue;
+                    "Audit scope membership changed"
                 };
                 let mut row = scope.clone();
                 row[name].as_array_mut().unwrap().remove(index);
                 reject(&row, &trusted, reason);
             }
         }
+    }
+
+    #[test]
+    fn scope_replacement() {
+        let (mut scope, trusted) = lists();
+        let paths = scope["confinement"].as_array_mut().unwrap();
+        let entry = "elastos/crates/elastos-runtime/src/provider/os_entry.rs";
+        let index = paths.iter().position(|p| p == entry).unwrap();
+        paths[index] = json!("README.md");
+        reject(&scope, &trusted, "Audit scope membership changed");
     }
 
     #[test]
@@ -781,6 +773,7 @@ mod scope_tests {
         reject(&scope, &json!([]), "Expected a trusted code object");
         reject(&scope, &json!({}), "Invalid trusted code fields");
         trusted["source"] = json!({"details":{"label":"File: 📄", "commit":"a".repeat(40), "sha256":"b".repeat(64)}});
+        scope["paid-proof"].as_array_mut().unwrap().reverse();
         let encode = |v: &Value| serde_json::to_vec(v).unwrap();
         assert_eq!(coverage(repo(), &encode(&scope), &encode(&trusted)), Ok(()));
         for prefix in [

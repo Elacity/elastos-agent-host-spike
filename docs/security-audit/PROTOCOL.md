@@ -2,7 +2,7 @@
 
 Gemini Carbon (`gemini-carbon`), Codex (`codex`), Grok (`grok`) and DeepSeek (`deepseek`) each start from the same commit, tree and [scope](SCOPE.json). Each family records its own evidence before it sees another verdict. Use [the principles](../../PRINCIPLES.md) to identify the owner of each decision.
 
-In wave 1, check the code present on the selected tree. In wave 2, update the file lists and review the changes and their effects across surfaces. Repeat affected checks after each fix. A missing path, untested required build or unresolved blocking finding means HOLD.
+In wave 1, check the code present on the selected tree. In wave 2, review each file list change and its effects across surfaces before updating the scope digest in `scope_tests`. The digest covers the compact JSON array of sorted path lists in the surface order below. Repeat affected checks after each fix. A missing path, untested required build or unresolved blocking finding means HOLD.
 
 | Surface | Decision to verify |
 | --- | --- |
@@ -34,7 +34,7 @@ Record the command, expected result, observed result and evidence for each row. 
 
 Keep raw evidence, draft reports and open findings in the [private advisory](https://github.com/elastos/elastos-runtime-ghsa-wgx8-qf6g-cj4h) or its restricted workspace. The human owner decides disputed severity and disclosure timing.
 
-Rate broad loss of control or key exposure Critical, a material unauthorized effect High, a constrained impact Medium and a minor issue Low. Fix every Critical, High and changed-line security Medium. Only Low or untouched, non-security Medium can use `AcceptedFollowUp` with a human decision and tracking issue. Record a passing regression test for each fix.
+Rate broad loss of control or key exposure Critical, a material unauthorized effect High, a constrained impact Medium and a minor issue Low. Fix every Critical and High finding. Fix every Medium finding that affects security or changed code. Only Low findings and non-security Medium findings in unchanged code qualify for `AcceptedFollowUp`. Each follow-up needs a human decision and a tracking issue. Record a passing regression test for each fix.
 
 All four families submit independent reports. A family that wrote a fix recuses itself from that surface and records the exclusion. At least two other families must each give the fix a PASS on the final tree. All four cover each surface without a fix author.
 
