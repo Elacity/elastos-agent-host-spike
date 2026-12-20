@@ -223,10 +223,16 @@ pub(crate) fn home_security_command(
             ));
         }
     }
-    // A reappeared plaintext key locks Home exactly as protected reads do.
-    let state = crate::auth::reads::archive_key_state(&dir)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    Ok(HomeKeyVault::is_unlocked(&dir) && !state.locked)
+    if !HomeKeyVault::is_unlocked(&dir) {
+        return Ok(false);
+    }
+    // Report open only when the archive-key check protected reads use passes:
+    // a plaintext key locks Home; a missing or replaced envelope is an error.
+    match crate::auth::reads::load_existing_recovery_archive_key(&dir) {
+        Ok(_) => Ok(true),
+        Err(error) if error.is::<crate::home_key_custody::HomeLockedError>() => Ok(false),
+        Err(error) => Err((StatusCode::CONFLICT, error.to_string())),
+    }
 }
 
 async fn peer_get_ticket(
@@ -548,6 +554,32 @@ mod tests {
         assert!(!run("status", ""));
         assert!(crate::HomeKeyVault::is_unlocked(dir));
         crate::HomeKeyVault::lock(dir);
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn missing_or_replaced_envelope_never_reports_unlocked() {
+        let (home, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let run = |dir: &std::path::Path, action: &str, phrase: &str| {
+            let phrase = zeroize::Zeroizing::new(phrase.to_owned());
+            home_security_command(dir.to_owned(), action.into(), phrase)
+        };
+        for dir in [home.path(), other.path()] {
+            elastos_identity::load_or_create_did(dir).unwrap();
+            assert_eq!(run(dir, "wrap-keys", "twelve chars"), Ok(true));
+        }
+        let wrapped = "ElastOS/System/Auth/recovery-archive.key.enc";
+        let enc = home.path().join(wrapped);
+        let saved = std::fs::read(&enc).unwrap();
+        std::fs::copy(other.path().join(wrapped), &enc).unwrap();
+        assert!(run(home.path(), "status", "").is_err(), "replaced envelope");
+        std::fs::write(&enc, saved).unwrap();
+        assert_eq!(run(home.path(), "status", ""), Ok(true));
+        std::fs::remove_file(&enc).unwrap();
+        assert!(run(home.path(), "status", "").is_err(), "missing envelope");
+        assert!(crate::HomeKeyVault::is_unlocked(home.path()));
+        crate::HomeKeyVault::lock(home.path());
+        crate::HomeKeyVault::lock(other.path());
     }
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]

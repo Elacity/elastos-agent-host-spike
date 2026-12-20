@@ -106,18 +106,8 @@ async fn post_running_home_security(
     action: &str,
     passphrase: zeroize::Zeroizing<String>,
 ) -> anyhow::Result<bool> {
-    use elastos_server::runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind};
-    let mut holders = Vec::new();
-    if let Some(coords) =
-        read_attachable_runtime_coords(data_dir, AttachableRuntimeKind::Gateway).await
-    {
-        holders.push(coords);
-    }
-    if let Some(coords) =
-        read_attachable_runtime_coords(data_dir, AttachableRuntimeKind::Operator).await
-    {
-        holders.push(coords);
-    }
+    // Ask every holder. One that is running but unreachable fails the command.
+    let holders = elastos_server::runtime_control::running_home_key_holders(data_dir).await?;
     anyhow::ensure!(
         !holders.is_empty(),
         "Start Home first. This command needs a running Home."
@@ -238,5 +228,46 @@ impl Drop for TermiosRestore {
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use axum::{http::StatusCode, routing, Json, Router};
+    use elastos_server::runtime_control::{write_runtime_coords, RuntimeCoords};
+
+    async fn holder(health: StatusCode) -> RuntimeCoords {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let token = || async { Json(serde_json::json!({ "token": "shell" })) };
+        let locked = || async { Json(false) };
+        let app = Router::new()
+            .route("/api/health", routing::get(move || async move { health }))
+            .route("/api/auth/attach", routing::post(token))
+            .route("/api/security/:action", routing::post(locked));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let coords = serde_json::json!({ "api_url": api_url, "attach_secret": "secret",
+            "pid": std::process::id(), "runtime_kind": "gateway" });
+        serde_json::from_value(coords).unwrap()
+    }
+
+    /// Lock succeeds only when every running holder confirms it.
+    #[tokio::test]
+    async fn lock_fails_when_a_running_holder_cannot_be_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = || post_running_home_security(dir.path(), "lock", Default::default());
+        let none = lock().await.unwrap_err().to_string();
+        assert!(none.starts_with("Start Home first"), "{none}");
+        let mut operator = holder(StatusCode::OK).await;
+        operator.runtime_kind = "operator".into();
+        write_runtime_coords(&dir.path().join("runtime-coords.json"), &operator).unwrap();
+        let gateway = dir.path().join("gateway-runtime-coords.json");
+        write_runtime_coords(&gateway, &holder(StatusCode::OK).await).unwrap();
+        assert!(!lock().await.unwrap(), "both holders confirm the lock");
+        let unreachable = holder(StatusCode::SERVICE_UNAVAILABLE).await;
+        write_runtime_coords(&gateway, &unreachable).unwrap();
+        let error = lock().await.unwrap_err().to_string();
+        assert!(error.contains("gateway process is running but did not answer"));
     }
 }

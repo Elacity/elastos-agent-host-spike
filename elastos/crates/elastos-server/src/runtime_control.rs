@@ -1099,6 +1099,36 @@ pub async fn read_attachable_runtime_coords(
     runtime_kind.matches(&coords).then_some(coords)
 }
 
+/// Every running process that may hold this Home's open key. A process that
+/// is running but cannot be asked is an error, never "not running".
+pub async fn running_home_key_holders(data_dir: &Path) -> anyhow::Result<Vec<RuntimeCoords>> {
+    let mut holders = Vec::new();
+    for (kind, name) in [
+        (AttachableRuntimeKind::Gateway, "gateway"),
+        (AttachableRuntimeKind::Operator, "operator"),
+    ] {
+        if let Some(coords) = read_attachable_runtime_coords(data_dir, kind).await {
+            holders.push(coords);
+        } else if coord_file_may_name_live_process(&kind.coord_path(data_dir)) {
+            anyhow::bail!(
+                "Home's {name} process is running but did not answer. Try again, or restart Home."
+            );
+        }
+    }
+    Ok(holders)
+}
+
+/// Discovery removes the file of a stopped process. A file it leaves, or one
+/// it cannot read, may still belong to a running process.
+fn coord_file_may_name_live_process(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        Ok(data) => serde_json::from_slice::<RuntimeCoords>(&data)
+            .ok()
+            .is_none_or(|coords| pid_is_alive(coords.pid)),
+    }
+}
+
 /// Tokens returned by the attach endpoint.
 pub struct AttachTokens {
     pub shell_token: String,
@@ -3390,6 +3420,40 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (url, server)
+    }
+
+    /// `security lock` must reach every running key holder. A stopped process
+    /// is not a holder; a running one that cannot be asked fails the command.
+    #[cfg(unix)]
+    #[test]
+    fn home_key_holders_refuse_a_running_but_unreachable_process() {
+        use axum::http::StatusCode;
+        let _guard = COORDS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _env = ScopedCoordsEnv::set(dir.path().join("runtime-coords.json"));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let holders = || running_home_key_holders(dir.path());
+            assert!(holders().await.unwrap().is_empty(), "none running");
+            let (up, up_server) = status_server(StatusCode::OK, StatusCode::OK).await;
+            let (down, down_server) =
+                status_server(StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK).await;
+            let mut operator = live_gateway_coords(&up, "secret");
+            operator.runtime_kind = RUNTIME_KIND_OPERATOR.to_string();
+            write_runtime_coords(&runtime_coord_path(dir.path()), &operator).unwrap();
+            let gateway = gateway_runtime_coord_path(dir.path());
+            write_runtime_coords(&gateway, &live_gateway_coords(&up, "secret")).unwrap();
+            assert_eq!(holders().await.unwrap().len(), 2, "both answer");
+            write_runtime_coords(&gateway, &live_gateway_coords(&down, "secret")).unwrap();
+            let error = holders().await.unwrap_err().to_string();
+            assert!(error.contains("gateway process is running but did not answer"));
+            let mut stopped = live_gateway_coords(&down, "secret");
+            stopped.pid = u32::MAX;
+            write_runtime_coords(&gateway, &stopped).unwrap();
+            assert_eq!(holders().await.unwrap().len(), 1, "a stopped gateway");
+            up_server.abort();
+            down_server.abort();
+        });
     }
 
     /// A validating read must not delete a live owner's file when health,

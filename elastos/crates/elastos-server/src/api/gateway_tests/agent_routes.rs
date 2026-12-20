@@ -576,6 +576,10 @@ mod off {
             !key_file.exists(),
             "the decision opens no key and creates no key file"
         );
+        assert!(
+            !key_file.with_extension("").exists(),
+            "the decision creates no plaintext archive key either"
+        );
         assert_eq!(std::fs::read(agent_file(home.dir.path())).unwrap(), mixed);
     }
 
