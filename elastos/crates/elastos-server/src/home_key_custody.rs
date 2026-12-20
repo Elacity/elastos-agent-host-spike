@@ -239,10 +239,11 @@ impl HomeKeyVault {
     }
 
     fn install(self, dir: &Path) -> Result<()> {
+        let dir = home_key(dir);
         VAULTS
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
-            .insert(dir.to_owned(), Box::new(self));
+            .insert(dir, Box::new(self));
         Ok(())
     }
 
@@ -264,13 +265,14 @@ impl HomeKeyVault {
     }
 
     fn finish_startup(dir: &Path) -> Result<()> {
+        let dir = home_key(dir);
         let pending = DEFERRED
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
-            .remove(dir);
+            .remove(&dir);
         if let Some(actions) = pending {
             for (task, action) in actions {
-                if let Err(error) = action(dir) {
+                if let Err(error) = action(&dir) {
                     tracing::warn!(?task, %error, "Home could not finish deferred startup work");
                 }
             }
@@ -308,6 +310,57 @@ impl HomeKeyVault {
         let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
         Ok(vault.archive.clone())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn publish_wallet_uses_the_home_behind_a_symlink() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().canonicalize()?;
+    let alias = home.join("Home alias");
+    std::os::unix::fs::symlink(&home, &alias)?;
+    HomeKeyVault {
+        _kek: Key::default(),
+        archive: Zeroizing::new([7; 32]),
+    }
+    .publish_wallet(&alias)?;
+    assert!(HomeKeyVault::is_unlocked(&home));
+    assert_eq!(*HomeKeyVault::archive_key(&alias)?, [7; 32]);
+    HomeKeyVault::lock(&home);
+    assert!(!HomeKeyVault::is_unlocked(&alias));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn resume_startup_drains_the_home_behind_a_symlink_once() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir()?;
+    let home = root.path().canonicalize()?;
+    let alias = home.join("Home alias");
+    std::os::unix::fs::symlink(&home, &alias)?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let started = runs.clone();
+    let expected = home.clone();
+    HomeKeyVault::run_startup(&home, StartupTask::PublishedCids, move |dir| {
+        HomeKeyVault::archive_key(dir)?;
+        assert_eq!(dir, expected);
+        started.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })?;
+    HomeKeyVault {
+        _kek: Key::default(),
+        archive: Key::default(),
+    }
+    .publish_wallet(&home)?;
+    HomeKeyVault::resume_startup(&alias)?;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    HomeKeyVault::resume_startup(&home)?;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    HomeKeyVault::lock(&home);
+    Ok(())
 }
 
 #[cfg(test)]

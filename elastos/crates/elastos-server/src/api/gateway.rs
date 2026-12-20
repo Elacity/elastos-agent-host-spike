@@ -2023,7 +2023,15 @@ pub(super) fn inbox_audit_refusal(error: anyhow::Error, next: &'static str) -> a
     anyhow::anyhow!("Nothing ran. {next}")
 }
 
+pub(super) fn wallet_locked_response(err: &anyhow::Error) -> Option<Response> {
+    err.is::<WalletLockedError>()
+        .then(|| (StatusCode::CONFLICT, "Unlock the wallet first.").into_response())
+}
+
 fn inbox_error_response(err: anyhow::Error) -> Response {
+    if let Some(response) = wallet_locked_response(&err) {
+        return response;
+    }
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
         return response;
     }
@@ -2082,8 +2090,8 @@ pub(super) fn protected_record_kept_elsewhere_response(err: &anyhow::Error) -> O
 }
 
 fn system_error_response(err: anyhow::Error) -> Response {
-    if err.is::<WalletLockedError>() {
-        return (StatusCode::CONFLICT, "Unlock the wallet first.").into_response();
+    if let Some(response) = wallet_locked_response(&err) {
+        return response;
     }
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
         return response;

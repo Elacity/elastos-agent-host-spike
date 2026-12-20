@@ -5919,6 +5919,9 @@ fn passkey_verified_response(
 }
 
 pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
+    if let Some(response) = super::gateway::wallet_locked_response(&err) {
+        return response;
+    }
     if let Some(capacity) = err.downcast_ref::<crate::auth::GuestRegistrationCapacityExceeded>() {
         let mut response = (StatusCode::TOO_MANY_REQUESTS, capacity.to_string()).into_response();
         if let Some(seconds) = capacity.retry_after_secs {

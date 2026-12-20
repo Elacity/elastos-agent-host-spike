@@ -497,6 +497,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inbox_approval_reports_wallet_locked() {
+        let (registry, _) = test_registry(ResponseMutation::LockedResult).await;
+        let err = RuntimeWalletAdapter::new(&registry, &test_authority())
+            .invoke(WalletProviderOperationV2::ApproveAndSignManaged {
+                request_id: "approval:locked".into(),
+                reason: "Approved in Inbox".into(),
+            })
+            .await
+            .unwrap_err();
+        let response = super::super::inbox_error_response(err.context("approve wallet request"));
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 128)
+            .await
+            .unwrap();
+        assert_eq!(body, "Unlock the wallet first.");
+    }
+
+    #[tokio::test]
+    async fn recovery_export_reports_wallet_locked() {
+        let (registry, _) = test_registry(ResponseMutation::LockedEnvelope).await;
+        let err = RuntimeWalletAdapter::new(&registry, &test_authority())
+            .invoke(WalletProviderOperationV2::ExportManagedRecoverySet {})
+            .await
+            .unwrap_err();
+        let response =
+            crate::api::auth_gateway::auth_error_response(err.context("export managed accounts"));
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 128)
+            .await
+            .unwrap();
+        assert_eq!(body, "Unlock the wallet first.");
+    }
+
+    #[tokio::test]
     async fn locked_envelope_returns_wallet_conflict() {
         check_locked_response(ResponseMutation::LockedEnvelope).await;
     }
