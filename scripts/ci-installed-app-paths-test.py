@@ -810,6 +810,7 @@ class IdleRamJourneyTest(unittest.TestCase):
             "grandchild = subprocess.Popen([\n"
             "    sys.executable, '-c',\n"
             "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)',\n"
+            "    os.environ['PASSKEY_TEST_MARKER'],\n"
             "])\n"
             "payload = json.dumps({'pid': os.getpid(), 'pgid': os.getpgid(0), 'grandchild': grandchild.pid})\n"
             "target = os.environ['PASSKEY_DETACHED_FILE']\n"
@@ -828,6 +829,7 @@ class IdleRamJourneyTest(unittest.TestCase):
             "in_group = subprocess.Popen([\n"
             "    sys.executable, '-c',\n"
             "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)',\n"
+            "    os.environ['PASSKEY_TEST_MARKER'],\n"
             "])\n"
             "subprocess.Popen(\n"
             "    [sys.executable, os.environ['PASSKEY_DETACHED_SCRIPT'], f'--user-data-dir={profile}'],\n"
@@ -842,7 +844,27 @@ class IdleRamJourneyTest(unittest.TestCase):
             encoding="utf-8")
         node.chmod(0o700)
 
+        marker = "--perf-passkey-test=" + os.urandom(16).hex()
+        identities = {}
+        exited = set()
+
+        def ours(pid, row):
+            """Signal only a process this test started: same UID, this test's
+            marker or script, and the start time first seen (never a reused pid)."""
+            command = row.get("command", "")
+            return (row.get("uid") == os.geteuid()
+                    and (marker in command or str(detached_script) in command)
+                    and identities.get(pid, row.get("start")) == row.get("start"))
+
+        def remember_identities(pids):
+            rows = self.journey._browser_process_rows()
+            for pid in pids:
+                row = rows.get(pid)
+                if row is not None and ours(pid, row):
+                    identities.setdefault(pid, row["start"])
+
         def cleanup_pids():
+            pids = []
             for path, keys in ((node_file, ("in_group",)), (detached_file, ("pid", "grandchild"))):
                 if not path.is_file():
                     continue
@@ -850,13 +872,21 @@ class IdleRamJourneyTest(unittest.TestCase):
                     data = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     continue
-                for key in keys:
-                    pid = data.get(key)
-                    if isinstance(pid, int) and pid > 1:
-                        try:
-                            os.kill(pid, 9)
-                        except OSError:
-                            pass
+                pids.extend(data.get(key) for key in keys)
+            pids = [pid for pid in pids if isinstance(pid, int) and pid > 1 and pid not in exited]
+            if not pids:
+                return
+            try:
+                rows = self.journey._browser_process_rows()
+            except RuntimeError:
+                return
+            for pid in pids:
+                row = rows.get(pid)
+                if row is not None and ours(pid, row):
+                    try:
+                        os.kill(pid, 9)
+                    except OSError:
+                        pass
 
         self.addCleanup(cleanup_pids)
         home = self.root / "passkey home"
@@ -879,6 +909,7 @@ class IdleRamJourneyTest(unittest.TestCase):
         env["PASSKEY_NODE_FILE"] = str(node_file)
         env["PASSKEY_DETACHED_FILE"] = str(detached_file)
         env["PASSKEY_DETACHED_SCRIPT"] = str(detached_script)
+        env["PASSKEY_TEST_MARKER"] = marker
         started = time.monotonic()
         with mock.patch.object(self.journey, "PASSKEY_REGISTRATION_S", 2):
             with mock.patch.object(self.journey, "PASSKEY_GROUP_STOP_S", 1):
@@ -891,6 +922,7 @@ class IdleRamJourneyTest(unittest.TestCase):
         self.assertTrue(detached_file.is_file(), "detached browser did not start before timeout")
         node_info = json.loads(node_file.read_text(encoding="utf-8"))
         detached_info = json.loads(detached_file.read_text(encoding="utf-8"))
+        remember_identities((node_info["in_group"], detached_info["pid"], detached_info["grandchild"]))
         self.assertNotEqual(
             node_info["node_pgid"], detached_info["pgid"],
             "detached browser must run in its own process group like Playwright Chromium")
@@ -909,6 +941,7 @@ class IdleRamJourneyTest(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertFalse(alive, f"passkey timeout left {label} running")
+            exited.add(pid)
 
     def test_idle_ram_invalidates_stale_receipt_and_publishes_after_cleanup(self):
         measure = self.journey.perf_module()
@@ -1918,9 +1951,10 @@ class IdleRamJourneyTest(unittest.TestCase):
                 required = []
                 gate = dict(measure)
 
-                def capture(data, required_binaries=None):
+                def capture(data, required_binaries=None, executables=None):
                     required.append(tuple(required_binaries or ()))
-                    return measure["assert_release_binaries"](data, required_binaries=required_binaries)
+                    return measure["assert_release_binaries"](
+                        data, required_binaries=required_binaries, executables=executables)
 
                 gate["assert_release_binaries"] = capture
 
@@ -1998,6 +2032,159 @@ class IdleRamJourneyTest(unittest.TestCase):
             self.assertGreater(len(literals), 20)
             for text in sorted(literals):
                 self.assertEqual(cause(RuntimeError(text)), text)
+
+
+    def test_every_home_component_executable_has_a_release_check(self):
+        """Each Home-profile component is a release-checked bin/ binary, a listed
+        non-Cargo binary, or a tree searched for native executables."""
+        manifest = json.loads((REPO / "components.json").read_text(encoding="utf-8"))
+        measure = self.journey.perf_module()
+        for platform in ("darwin-arm64", "linux-amd64", "linux-arm64"):
+            for name in manifest["profiles"]["home"]["components"]:
+                component = manifest["external"][name]
+                entry = component["platforms"].get(platform, component["platforms"].get("*"))
+                relative = entry.get("install_path", component.get("install_path"))
+                with self.subTest(platform=platform, name=name):
+                    if relative == f"bin/{name}":
+                        self.assertTrue(measure["_release_binary_name"](name)
+                                        or name in self.journey.PRESENCE_ONLY_NATIVE)
+                    else:
+                        self.assertTrue(relative.startswith("capsules/"), relative)
+        self.assertEqual(set(self.journey.PRESENCE_ONLY_NATIVE), {"kubo"})
+
+    def test_release_gate_checks_executables_inside_capsules(self):
+        measure = self.journey.perf_module()
+        commit, tree = "a" * 40, "b" * 40
+        platform = "linux-amd64"
+        # End to end: a debug-built Home CLI is refused before Home starts.
+        for profile, expected in (("dev", "installed binary home-cli is a debug build"),
+                                  ("release", "installed Home health deadline"),
+                                  (None, "installed binary home-cli has no build provenance")):
+            with self.subTest(profile=profile):
+                run_root = self.root / f"cli-{profile}"
+                run_home, run_ev = run_root / "home", run_root / "evidence"
+                run_home.mkdir(parents=True)
+                run_ev.mkdir()
+
+                def fake_fresh(_home, _data, dest, include_engine=False, profile=profile):
+                    copied = self._home_profile_fixture(
+                        dest, commit, tree, self.journey.host_install_platform())
+                    binary = copied / "capsules/home-cli/bin/home-cli"
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(b"\x7fELF-home-cli-" + str(profile).encode())
+                    binary.chmod(0o755)
+                    if profile is not None:
+                        record = copied / "receipts/source-home-build-provenance.json"
+                        receipt = json.loads(record.read_text(encoding="utf-8"))
+                        receipt["binaries"]["capsules/home-cli/bin/home-cli"] = {
+                            "sha256": "sha256:" + hashlib.sha256(binary.read_bytes()).hexdigest(),
+                            "cargo_profile": profile, "release_settings": "shipped", "profile_overrides": []}
+                        record.write_text(json.dumps(receipt), encoding="utf-8")
+                    return copied
+
+                signed = []
+                patches = (
+                    mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+                    mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+                    mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+                    mock.patch.object(self.journey, "sign_fixture_install", side_effect=lambda *a: signed.append(a)),
+                    mock.patch.object(self.journey, "free_port", return_value=12345),
+                    mock.patch.object(self.journey, "wait_healthy",
+                                      side_effect=RuntimeError("installed Home health deadline")),
+                    mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+                    mock.patch.object(self.journey.subprocess, "Popen", return_value=mock.Mock(pid=os.getpid() + 100000)),
+                    mock.patch.object(self.journey.sys, "platform", "darwin"),
+                    mock.patch.object(self.journey.host_platform, "machine", return_value="arm64"),
+                )
+                with ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    with self.assertRaises(RuntimeError) as caught:
+                        self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, True, measure)
+                self.assertEqual(str(caught.exception), expected)
+                self.assertEqual(json.loads((run_ev / "perf-idle-ram.json").read_text(encoding="utf-8"))["cause"],
+                                 expected)
+                self.assertEqual(bool(signed), profile == "release")
+        whole = self._home_profile_fixture(self.root / "inventory", commit, tree, platform)
+        cli = whole / "capsules/home-cli/bin/home-cli"
+        cli.parent.mkdir(parents=True)
+        cli.write_bytes(b"\x7fELF-home-cli")
+        cli.chmod(0o755)
+        for magic in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            other = whole / "capsules/browser/helper"
+            other.write_bytes(magic + b"-helper")
+            native, found = self.journey.home_installation_inventory(whole, platform, measure)
+            self.assertEqual(found, {"capsules/browser/helper": "browser",
+                                     "capsules/home-cli/bin/home-cli": "home-cli"})
+            other.unlink()
+        (whole / "capsules/home/script.js").write_text("// not native\n", encoding="utf-8")
+        native, found = self.journey.home_installation_inventory(whole, platform, measure)
+        self.assertEqual(found, {"capsules/home-cli/bin/home-cli": "home-cli"})
+        self.assertIn("kubo", native)
+        link = whole / "capsules/home/linked"
+        link.symlink_to(whole / "bin/elastos")
+        with self.assertRaises(RuntimeError) as caught:
+            self.journey.home_installation_inventory(whole, platform, measure)
+        self.assertEqual(str(caught.exception), "installed Home component holds a link: home")
+        link.unlink()
+
+    def test_public_receipts_never_name_a_private_lowercase_binary(self):
+        cause = self.journey._idle_failure_cause
+        private = "sample-private-label-provider"
+        for text in (
+            f"installed binary {private} is a debug build",
+            f"installed release binary is missing: {private}",
+            f"installed release binary is missing: localhost-provider, {private}",
+            f"installed Home component is missing: {private}",
+            f"installed Home component holds a link: {private}",
+            f"installed Home component has no release check: {private}",
+            f"installed provider did not start: {private}",
+            "installation receipt platform linux-private does not match host darwin-arm64",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(cause(RuntimeError(text)), "idle memory journey failed")
+        for text in ("installed binary localhost-provider is a debug build",
+                     "installed binary home-cli has no build provenance",
+                     "installed Home component holds a link: home",
+                     "installation receipt platform linux-amd64 does not match host darwin-arm64"):
+            self.assertEqual(cause(RuntimeError(text)), text)
+        # End to end: a private provider in bin/ with a debug record.
+        commit, tree = "a" * 40, "b" * 40
+        run_home, run_ev = self.root / "private-home", self.root / "private-evidence"
+        run_home.mkdir()
+        run_ev.mkdir()
+        measure = self.journey.perf_module()
+
+        def fake_fresh(_home, _data, dest, include_engine=False):
+            copied = self._home_profile_fixture(dest, commit, tree, self.journey.host_install_platform())
+            binary = copied / "bin" / private
+            binary.write_bytes(b"private-bytes")
+            record = copied / "receipts/source-home-build-provenance.json"
+            receipt = json.loads(record.read_text(encoding="utf-8"))
+            receipt["binaries"][private] = {
+                "sha256": "sha256:" + hashlib.sha256(b"private-bytes").hexdigest(),
+                "cargo_profile": "dev", "release_settings": "shipped", "profile_overrides": []}
+            record.write_text(json.dumps(receipt), encoding="utf-8")
+            return copied
+
+        patches = (
+            mock.patch.object(self.journey, "fresh_fixture", side_effect=fake_fresh),
+            mock.patch.object(self.journey, "git_rev", side_effect=lambda rev: commit if rev == "HEAD" else tree),
+            mock.patch.object(self.journey, "git_show", return_value=(REPO / "elastos/perf-budgets.json").read_bytes()),
+            mock.patch.object(self.journey, "sign_fixture_install"),
+            mock.patch.object(self.journey, "cleanup_runtime", return_value={"status": "passed"}),
+            mock.patch.object(self.journey.sys, "platform", "darwin"),
+            mock.patch.object(self.journey.host_platform, "machine", return_value="arm64"),
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with self.assertRaises(RuntimeError):
+                self.journey.run_perf_idle_ram(run_home, run_home / "data", run_ev, True, measure)
+        published = (run_ev / "perf-idle-ram.json").read_text(encoding="utf-8")
+        self.assertNotIn(private, published)
+        self.assertNotIn("private-label", published)
+        self.assertEqual(json.loads(published)["cause"], "installed binary is a debug build")
 
 
 if __name__ == "__main__":

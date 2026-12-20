@@ -707,5 +707,68 @@ class MeasureTest(unittest.TestCase):
         self.assertIn("subject", forms)
 
 
+    def test_capsule_executable_needs_its_own_release_record(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        self._release_file("elastos", b"release-bytes")
+        self._provenance_receipt()
+        cli = self.root / "capsules/home-cli/bin/home-cli"
+        cli.parent.mkdir(parents=True)
+        cli.write_bytes(b"\x7fELF-debug-home-cli")
+        cli.chmod(0o755)
+        found = {"capsules/home-cli/bin/home-cli": "home-cli"}
+        measure.assert_release_binaries(self.root)
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root, executables=found)
+        self.assertEqual(str(caught.exception), "installed binary home-cli has no build provenance")
+        path = self.root / "receipts/source-home-build-provenance.json"
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        entry = {"sha256": "sha256:" + hashlib.sha256(cli.read_bytes()).hexdigest(), "cargo_profile": "dev",
+                 "release_settings": "shipped", "profile_overrides": []}
+        receipt["binaries"]["capsules/home-cli/bin/home-cli"] = entry
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root, executables=found)
+        self.assertEqual(str(caught.exception), "installed binary home-cli is a debug build")
+        entry["cargo_profile"] = "release"
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        measure.assert_release_binaries(self.root, executables=found)
+        # A recorded capsule executable that is gone is refused, by its path never by name.
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertEqual(str(caught.exception), "installed release binary is missing")
+        cli.unlink()
+        cli.symlink_to(self.root / "bin/elastos")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root, executables=found)
+        self.assertIn("regular file", str(caught.exception))
+        for bad in ("bin/elastos", "/etc/passwd", "capsules/home-cli/../../bin/elastos", "capsules/Home/x"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(measure.MeasurementError):
+                    measure.assert_release_binaries(self.root, executables={bad: "home-cli"})
+
+    def test_lowercase_private_name_stays_out_of_errors(self):
+        names = measure.public_component_names()
+        for public in ("localhost-provider", "browser-local-exit", "home-cli", "elastos", "browser-vz-engine-supervisor"):
+            self.assertIn(public, names)
+        private = "sample-private-label-provider"
+        self.assertNotIn(private, names)
+        self.assertFalse(measure._public_binary_name(private))
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        self._release_file("elastos", b"release-bytes")
+        self._release_file(private, b"private-bytes")
+        self._provenance_receipt(overrides={private: {"cargo_profile": "dev"}})
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root)
+        self.assertEqual(str(caught.exception), "installed binary is a debug build")
+        with self.assertRaises(measure.MeasurementError) as caught:
+            measure.assert_release_binaries(self.root, required_binaries=("elastos", "other-private-provider"))
+        self.assertEqual(str(caught.exception), "installed release binary is missing")
+        manifest = self.root / "components.json"
+        manifest.write_text('{"external": {"x-provider": {}, "x-provider": {}}}', encoding="utf-8")
+        self.assertEqual(measure.public_component_names(manifest), frozenset({"elastos"}))
+
+
 if __name__ == "__main__":
     unittest.main()

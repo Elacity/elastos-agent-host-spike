@@ -3417,8 +3417,51 @@ MAX_COMPONENT_MANIFEST_BYTES = 16 * 1024 * 1024
 HOME_COMPONENT_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
+# Native file headers: ELF, then Mach-O 32/64 in both byte orders, then fat Mach-O.
+NATIVE_MAGIC = (b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
+                b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
+# Home-profile bin/ executables that are not Cargo builds. Each is checked for
+# presence only, by name, so a new non-Cargo component needs a decision here.
+PRESENCE_ONLY_NATIVE = {"kubo": "Go build from its pinned source"}
+MAX_COMPONENT_FILES = 200000
+
+
+def _component_executables(data, relative, name):
+    """Every native executable inside one installed capsule tree, keyed by path."""
+    found, count = {}, 0
+    top = Path(data) / relative
+    for directory, dirnames, filenames in os.walk(top, followlinks=False):
+        for entry in (*dirnames, *filenames):
+            path = Path(directory) / entry
+            try:
+                mode = path.lstat().st_mode
+            except OSError as error:
+                raise RuntimeError("installed Home component is unreadable") from error
+            if stat.S_ISLNK(mode):
+                raise RuntimeError(f"installed Home component holds a link: {name}")
+            if entry in dirnames:
+                continue
+            count += 1
+            if count > MAX_COMPONENT_FILES or not stat.S_ISREG(mode):
+                raise RuntimeError("installed Home component is unreadable")
+            try:
+                with path.open("rb") as handle:
+                    head = handle.read(4)
+            except OSError as error:
+                raise RuntimeError("installed Home component is unreadable") from error
+            if head in NATIVE_MAGIC:
+                found[path.relative_to(Path(data)).as_posix()] = name
+    return found
+
+
 def home_installation_binaries(data, platform, measure):
     """Refuse a Home missing any Home-profile component; return its native bin/ names."""
+    return home_installation_inventory(data, platform, measure)[0]
+
+
+def home_installation_inventory(data, platform, measure):
+    """Refuse an incomplete Home. Return its bin/ executables and every native
+    executable found inside its capsule trees (path -> component name)."""
     path = Path(data) / "components.json"
     try:
         info = path.lstat()
@@ -3435,7 +3478,7 @@ def home_installation_binaries(data, platform, measure):
     external = manifest.get("external") if isinstance(manifest, dict) else None
     if not isinstance(names, list) or not names or not isinstance(external, dict):
         raise RuntimeError("installed component manifest has no Home profile")
-    missing, native = [], []
+    missing, native, executables = [], [], {}
     for name in names:
         if not isinstance(name, str) or len(name) > 64 or not HOME_COMPONENT_NAME.fullmatch(name):
             raise RuntimeError("installed component manifest is invalid")
@@ -3458,10 +3501,14 @@ def home_installation_binaries(data, platform, measure):
             missing.append(name)
             continue
         if is_binary:
+            if not measure["_release_binary_name"](name) and name not in PRESENCE_ONLY_NATIVE:
+                raise RuntimeError(f"installed Home component has no release check: {name}")
             native.append(name)
+        elif stat.S_ISDIR(mode):
+            executables.update(_component_executables(data, relative, name))
     if missing:
         raise RuntimeError("installed Home component is missing: " + ", ".join(missing))
-    return native
+    return native, executables
 
 
 def perf_module():
@@ -3767,13 +3814,16 @@ IDLE_PUBLIC_PREFIXES = (
 IDLE_NAMED_PREFIXES = (
     "installed release binary is missing: ",
     "installed Home component is missing: ",
+    "installed Home component holds a link: ",
+    "installed Home component has no release check: ",
 )
 IDLE_PUBLIC_BINARIES = frozenset({
     "elastos", "shell", *IDLE_PROVIDERS, IDLE_BROWSER_PROVIDER, "browser-vz-engine-supervisor",
 })
 IDLE_BUDGET_CAUSE = re.compile(r"^idle memory is over the [0-9]+ MiB home budget$")
 IDLE_PLATFORM_CAUSE = re.compile(
-    r"^installation receipt platform [a-z0-9][a-z0-9-]{0,31} does not match host [a-z0-9][a-z0-9-]{0,31}$")
+    r"^installation receipt platform (?:darwin-arm64|linux-amd64|linux-arm64) "
+    r"does not match host (?:darwin-arm64|linux-amd64|linux-arm64)$")
 IDLE_NAMED_BINARY_CAUSE = re.compile(
     r"^installed binary ([a-z0-9]+(?:-[a-z0-9]+)*) ("
     r"is a debug build|is not a release build|did not use shipped release settings|"
@@ -3810,10 +3860,10 @@ def _raised_literals():
 
 
 def _validated_idle_names(text, allowed=None):
+    """Only names the public component manifest declares may reach a receipt."""
     names = [part.strip() for part in text.split(",") if part.strip()]
     if allowed is None:
-        return bool(names) and all(
-            len(name) <= 64 and HOME_COMPONENT_NAME.fullmatch(name) is not None for name in names)
+        allowed = perf_module()["public_component_names"]()
     return bool(names) and all(name in allowed for name in names)
 
 
@@ -3892,12 +3942,15 @@ def run_perf_idle_ram(home, data, evidence, release_gate, measure):
         binary = measure["runtime_sha256"](data / "bin/elastos", installation)
         if release_gate:
             # Completeness comes from the Home profile, not from what runs at idle.
-            installed = home_installation_binaries(data, platform, measure)
+            # Capsule trees are searched for native executables (home-cli ships
+            # capsules/home-cli/bin/home-cli); each needs its own release record.
+            installed, executables = home_installation_inventory(data, platform, measure)
             required = ["elastos", "shell", *idle_provider_names(platform),
                         *(name for name in installed if measure["_release_binary_name"](name))]
             if platform in IDLE_BROWSER_PLATFORMS:
                 required.append("browser-vz-engine-supervisor")
-            measure["assert_release_binaries"](data, required_binaries=tuple(dict.fromkeys(required)))
+            measure["assert_release_binaries"](
+                data, required_binaries=tuple(dict.fromkeys(required)), executables=executables)
         # Native providers start only from a signed release digest, also in dev_mode.
         sign_fixture_install(home, data)
         number = free_port()

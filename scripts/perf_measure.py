@@ -401,9 +401,39 @@ def _release_binary_name(name):
     )
 
 
+_PUBLIC_NAMES = None
+
+
+def public_component_names(manifest_path=None):
+    """Names the public component manifest declares, plus the Runtime itself.
+
+    A receipt names a component only when this list holds it. Any other name,
+    even one shaped like a provider, could be a private label and stays out.
+    """
+    global _PUBLIC_NAMES
+    if manifest_path is None and _PUBLIC_NAMES is not None:
+        return _PUBLIC_NAMES
+    source = Path(manifest_path) if manifest_path is not None else Path(__file__).resolve().parents[1] / "components.json"
+    names = set()
+    try:
+        manifest = strict_json_loads(source.read_text(encoding="utf-8"), "component manifest")
+    except (OSError, UnicodeError, MeasurementError):
+        manifest = None
+    if isinstance(manifest, dict):
+        for section in ("external", "capsules"):
+            table = manifest.get(section)
+            if isinstance(table, dict):
+                names.update(name for name in table
+                             if isinstance(name, str) and len(name) <= 64 and SAFE_BINARY_NAME.fullmatch(name))
+    result = frozenset(names | {"elastos"})
+    if manifest_path is None:
+        _PUBLIC_NAMES = result
+    return result
+
+
 def _public_binary_name(name):
-    """A receipt or error may name a binary only when the name is a public role."""
-    return isinstance(name, str) and SAFE_BINARY_NAME.fullmatch(name) is not None and _release_binary_name(name)
+    """A receipt or error may name a binary only when the public manifest names it."""
+    return isinstance(name, str) and name in public_component_names()
 
 
 def _missing_release_binaries(names):
@@ -413,7 +443,8 @@ def _missing_release_binaries(names):
     return "installed release binary is missing"
 
 
-def _binary_provenance_error(name, suffix):
+def _binary_provenance_error(name, suffix, display=None):
+    name = (display or {}).get(name, name)
     if _public_binary_name(name):
         return f"installed binary {name} {suffix}"
     return f"installed binary {suffix}"
@@ -478,9 +509,25 @@ def _check_installation_receipt_conflict(root, runtime_digest):
         raise MeasurementError("installation receipt conflicts with release build provenance")
 
 
-def assert_release_binaries(data, required_binaries=None):
-    """Refuse any binary missing shipped release provenance, or any link in place of one."""
+EXECUTABLE_PATH = re.compile(r"capsules/[a-z0-9]+(?:-[a-z0-9]+)*(?:/[A-Za-z0-9._-]+)+")
+
+
+def _executable_path(relative):
+    return (isinstance(relative, str) and len(relative) <= 512 and EXECUTABLE_PATH.fullmatch(relative) is not None
+            and not any(part in (".", "..") for part in relative.split("/")))
+
+
+def assert_release_binaries(data, required_binaries=None, executables=None):
+    """Refuse any binary missing shipped release provenance, or any link in place of one.
+
+    `executables` maps each native executable found inside an installed capsule
+    (a path under capsules/) to its component name. Each is held to the same
+    release record as a bin/ binary; its record is keyed by that path.
+    """
     root = Path(data)
+    executables = dict(executables or {})
+    if not all(_executable_path(path) and isinstance(name, str) for path, name in executables.items()):
+        raise MeasurementError("installed binary is unreadable")
     try:
         entries = sorted((root / "bin").iterdir(), key=lambda item: item.name)
     except OSError as error:
@@ -495,30 +542,35 @@ def assert_release_binaries(data, required_binaries=None):
     digests = {}
     for name, path in sorted(binaries.items()):
         digests[name] = _file_sha256(path)
+    for relative in sorted(executables):
+        digests[relative] = _file_sha256(root / relative)
+    display = executables
     provenance = _read_build_provenance(root)
     for name, actual in sorted(digests.items()):
         entry = provenance.get(name)
         if not isinstance(entry, dict):
-            raise MeasurementError(_binary_provenance_error(name, "has no build provenance"))
+            raise MeasurementError(_binary_provenance_error(name, "has no build provenance", display))
         expected = entry.get("sha256")
         if not isinstance(expected, str) or not SHA256_RE.fullmatch(expected) or expected != actual:
-            raise MeasurementError(_binary_provenance_error(name, "does not match its build provenance"))
+            raise MeasurementError(_binary_provenance_error(name, "does not match its build provenance", display))
         profile = entry.get("cargo_profile")
         if profile == "dev":
-            raise MeasurementError(_binary_provenance_error(name, "is a debug build"))
+            raise MeasurementError(_binary_provenance_error(name, "is a debug build", display))
         if profile != "release":
-            raise MeasurementError(_binary_provenance_error(name, "is not a release build"))
+            raise MeasurementError(_binary_provenance_error(name, "is not a release build", display))
         if entry.get("release_settings") != "shipped" or entry.get("profile_overrides") != []:
-            raise MeasurementError(_binary_provenance_error(name, "did not use shipped release settings"))
+            raise MeasurementError(_binary_provenance_error(name, "did not use shipped release settings", display))
     missing_recorded = []
     for name in provenance:
-        if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
+        if not isinstance(name, str) or not name or name in (".", ".."):
+            raise MeasurementError("build provenance receipt is invalid")
+        if "/" in name and not _executable_path(name):
             raise MeasurementError("build provenance receipt is invalid")
         if name not in digests:
-            missing_recorded.append(name)
+            missing_recorded.append(display.get(name, name))
     if missing_recorded:
         raise MeasurementError(_missing_release_binaries(sorted(missing_recorded)))
     extra_recorded = sorted(name for name in digests if name not in provenance)
     if extra_recorded:
-        raise MeasurementError(_binary_provenance_error(extra_recorded[0], "has no build provenance"))
+        raise MeasurementError(_binary_provenance_error(extra_recorded[0], "has no build provenance", display))
     _check_installation_receipt_conflict(root, digests["elastos"])
