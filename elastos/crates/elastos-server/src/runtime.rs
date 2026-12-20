@@ -2766,6 +2766,8 @@ impl Runtime {
         pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
         data_dir: std::path::PathBuf,
     ) {
+        let gate = crate::provider_access_gate(registry.clone(), data_dir.clone()).await;
+        self.set_access_gate(gate).await;
         wire_home_runtime(&data_dir, &self.plan_book);
         #[cfg(test)]
         self.set_plant_dir_for_test(&data_dir);
