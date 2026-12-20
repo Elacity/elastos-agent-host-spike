@@ -852,8 +852,41 @@
       }, "danger"));
     }
 
-    function confirmInternetOff(service = "browser") {
+    const sharedExitOffLabel = "Turn off Browser Exit";
+    const sharedExitOffAction = "browser-internet-turn-off:shared";
+    const sharedExitRetryAction = "browser-internet-turn-off:shared-retry";
+
+    function browserOffButton(actionId) {
+      const sharedExit = actionId === sharedExitOffAction;
+      const confirm = sharedExit ? null : document.querySelector('#browser-internet-confirm [value="off"]');
+      const label = sharedExit ? sharedExitOffLabel : confirm.dataset.original || confirm.textContent;
+      return createButton(label, async () => {
+        if (!await confirmInternetOff("browser", sharedExit)) return;
+        setButtonsDisabled(true);
+        try {
+          let stepUpToken;
+          if (!sharedExit) {
+            const current = await api("/api/apps/browser/internet");
+            if (!current.stop_pending) stepUpToken = await requestPasskeyStepUp("browser.internet.revoke", current.request);
+          }
+          await inboxAction(actionId, {step_up_token:stepUpToken});
+          await loadInbox();notifyHome();
+        } finally { setButtonsDisabled(false); }
+      }, "danger");
+    }
+
+    function confirmInternetOff(service = "browser", sharedExit = false) {
       const dialog = document.querySelector(`#${service}-internet-confirm`);
+      if (service === "browser") {
+        const question = dialog.querySelector("#browser-internet-question");
+        const confirm = dialog.querySelector('[value="off"]');
+        question.dataset.original ??= question.textContent;
+        confirm.dataset.original ??= confirm.textContent;
+        question.textContent = sharedExit
+          ? "Turn off Browser Exit? Contacts using this Home to open websites will disconnect."
+          : question.dataset.original;
+        confirm.textContent = sharedExit ? sharedExitOffLabel : confirm.dataset.original;
+      }
       return new Promise(resolve => {
         dialog.returnValue = "cancel";
         dialog.addEventListener("close", () => resolve(dialog.returnValue === "off"), {once:true});
@@ -935,19 +968,25 @@
         return;
       }
       if (entry.kind === "browser_internet_decision") {
-        if (actionId?.startsWith("browser-internet-turn-off:")) {
-          actions.appendChild(createButton("Turn off internet access", async () => {
-            if (!await confirmInternetOff()) return;
+        const sharedExit = actionId === sharedExitOffAction;
+        if (actionId === sharedExitRetryAction) {
+          actions.appendChild(createButton("Retry", async () => {
             setButtonsDisabled(true);
             try {
-              const current = await api("/api/apps/browser/internet");
-              const stepUpToken = current.stop_pending ? undefined : await requestPasskeyStepUp("browser.internet.revoke", current.request);
-              await inboxAction(actionId, {step_up_token:stepUpToken});
-              await loadInbox();notifyHome();
-            } finally { setButtonsDisabled(false); }
-          }, "danger"));
-        } else if (actionId === "browser-internet-request") {
-          actions.appendChild(createButton("Allow", () => allowInternet(), "primary"));
+              await inboxAction(actionId);
+              await loadInbox();
+              notifyHome();
+            } finally {
+              setButtonsDisabled(false);
+            }
+          }, "primary"));
+          return;
+        }
+        if (actionId?.startsWith("browser-internet-turn-off:")) {
+          actions.appendChild(browserOffButton(actionId));
+        }
+        if (sharedExit || actionId === "browser-internet-request") {
+          actions.appendChild(createButton(sharedExit ? "Allow local browsing" : "Allow", () => allowInternet(), "primary"));
         }
         return;
       }
@@ -974,6 +1013,9 @@
       } else if (typeof actionId === "string" && actionId.startsWith("browser-internet-allow:")) {
         actions.appendChild(createActionButton("Don't allow", actionId.replace("browser-internet-allow:", "browser-internet-deny:")));
         actions.appendChild(createButton("Allow", () => allowInternet(actionId), "primary"));
+        if (entry.kind === "browser_internet_request" && entry.secondary_action_ref?.action_id === sharedExitOffAction) {
+          actions.appendChild(browserOffButton(sharedExitOffAction));
+        }
       } else if (typeof actionId === "string" && actionId.startsWith("room-approve-request:")) {
         actions.appendChild(createActionButton("Approve", actionId, "primary"));
         actions.appendChild(createActionButton("Deny", "room-deny-request:" + actionId.slice("room-approve-request:".length), "danger"));

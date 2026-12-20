@@ -49,6 +49,12 @@ pub enum ReadFailure {
     Trailer(BusError),
 }
 
+impl From<BusError> for ReadFailure {
+    fn from(error: BusError) -> Self {
+        Self::Trailer(error)
+    }
+}
+
 /// Reads a whole object of at most `cap` bytes in reads of at most `chunk`
 /// bytes, then awaits its trailer. Bytes are returned only after the stream
 /// closed and the trailer succeeded; overflow, cancellation or a failed
@@ -95,7 +101,7 @@ pub async fn read_bounded_with_failure<S: ByteStream>(
         }
     }
     // Only the trailer says whether these bytes are the whole object.
-    trailer.await.map_err(ReadFailure::Trailer)?;
+    trailer.await?;
     Ok(bytes)
 }
 

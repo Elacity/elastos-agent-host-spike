@@ -1823,17 +1823,17 @@ async function waitForToastText(frame, text) {
   );
 }
 
-async function waitForRequestCount(requestLog, token, path, count) {
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    const current = requestLog.filter((entry) => entry.token === token && entry.path === path).length;
-    if (current >= count) {
-      return;
+async function waitForRequestCount(requestLog, token, path, count, { from = 0, seller, timeout = 5_000 } = {}) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const matches = requestLog.filter((entry, index) => index >= from && entry.token === token
+      && entry.path === path && (seller === undefined || entry.body?.seller === seller));
+    if (matches.length >= count) return matches[count - 1];
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${path}`, { cause: { token, path, seller, expected: count, current: matches.length } });
     }
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 10));
   }
-  const current = requestLog.filter((entry) => entry.token === token && entry.path === path).length;
-  throw new Error(`Timed out waiting for ${path}`, { cause: { token, path, expected: count, current } });
 }
 
 // The installed clock follows wall time. A slow wait after the overdue read
@@ -3745,9 +3745,11 @@ async function run() {
     const offerRow = (seller) => frame.locator(`#detail-modal .offer-row[data-seller="${seller}"]`);
     const buyOfferCount = () => requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").length;
     const pressBuy = async (seller) => {
-      const before = buyOfferCount();
+      // Explore keeps polling buy_offer while this sheet is open. Keep the
+      // first request for this seller after the click, even if a poll follows.
+      const from = requestLog.length;
       await offerRow(seller).locator('[data-action="buy-offer"]').click();
-      await waitForRequestCount(requestLog, normalToken, "/api/provider/object/buy_offer", before + 1);
+      return waitForRequestCount(requestLog, normalToken, "/api/provider/object/buy_offer", 1, { from, seller, timeout: 15_000 });
     };
     const closeSheet = async () => {
       await frame.locator('#detail-modal [data-action="close-detail"]').first().click();
@@ -3806,9 +3808,8 @@ async function run() {
       "An item of unknown readability must say nothing about where it opens and keep every Buy enabled",
       unknownSheet,
     );
-    await pressBuy(marketSellerUnreachable);
+    const unreachableRequest = await pressBuy(marketSellerUnreachable);
     await waitForToast("The market couldn’t be reached. Try again.");
-    const unreachableRequest = requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").at(-1);
     assert(
       unreachableRequest?.body?.item && !("kid" in unreachableRequest.body.item)
         && (await offerRow(marketSellerUnreachable).locator('[data-action="buy-offer"]').count()) === 1,
@@ -3915,8 +3916,7 @@ async function run() {
       "attempt_in_progress must mark the recorded seller's row and hold every other row's Buy",
       afterRace,
     );
-    await pressBuy(marketSellerRecorded);
-    const continueRequest = requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").at(-1);
+    const continueRequest = await pressBuy(marketSellerRecorded);
     assert(
       continueRequest?.body?.seller === marketSellerRecorded
         && JSON.stringify(continueRequest.body?.agreed) === JSON.stringify({ price: marketRecordedOffer.price, pay_token: mediaPayToken, quantity: "0x1" }),
@@ -3961,8 +3961,7 @@ async function run() {
       await frame.evaluate(() => document.activeElement?.dataset?.action !== "buy-offer"),
       "The repaint must not move focus onto a control that spends money",
     );
-    await pressBuy(marketSellerRecorded);
-    const goneContinueRequest = requestLog.filter((entry) => entry.path === "/api/provider/object/buy_offer").at(-1);
+    const goneContinueRequest = await pressBuy(marketSellerRecorded);
     assert(
       goneContinueRequest?.body?.seller === marketSellerRecorded
         && goneContinueRequest.body?.item?.ledger === `0x${"9".repeat(40)}`

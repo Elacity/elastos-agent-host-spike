@@ -2,15 +2,16 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::future::Future;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{ensure, Context};
-use nix::fcntl::{open, openat, OFlag};
+use nix::fcntl::{open, openat, renameat, OFlag};
 use nix::sys::stat::Mode;
+use nix::unistd::{unlinkat, UnlinkatFlags};
 use tokio::sync::watch;
 use url::Url;
 
@@ -204,9 +205,30 @@ pub(crate) fn set_policy_if(
     let flags = OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
     let folder = File::from(open(&dir, flags, Mode::empty())?);
     private(&folder)?;
-    crate::auth::atomic_write(&dir.join(FILE), &serde_json::to_vec(&policy)?)?;
+    replace_policy(&folder, &policy)?;
     signal(home).send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     Ok(Some(policy))
+}
+
+fn replace_policy(folder: &File, policy: &Policy) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(policy)?;
+    let temp = format!(".{FILE}.{:016x}.tmp", rand::random::<u64>());
+    let flags =
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+    let mut file = File::from(openat(folder, temp.as_str(), flags, mode)?);
+    let mut commit = || -> anyhow::Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        renameat(folder, temp.as_str(), folder, FILE)?;
+        Ok(())
+    };
+    if let Err(error) = commit() {
+        let _ = unlinkat(folder, temp.as_str(), UnlinkatFlags::NoRemoveDir);
+        return Err(error);
+    }
+    folder.sync_all()?;
+    Ok(())
 }
 
 pub(crate) async fn cancelled(
@@ -377,6 +399,36 @@ mod tests {
             set_policy(home.path(), true, None)?;
             check_allowed(home.path(), &url)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_stays_in_checked_folder_after_swap() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        set_policy(home.path(), true, None)?;
+        let dir = home.path().join("carrier");
+        let folder = File::open(&dir)?;
+        private(&folder)?;
+        let original = home.path().join("original");
+        fs::rename(&dir, &original)?;
+        fs::create_dir(&dir)?;
+        let mut policy = read_policy(&original)?.unwrap();
+        policy.enabled = false;
+        replace_policy(&folder, &policy)?;
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        assert!(!read_policy(&original)?.unwrap().enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_policy_rename_cleans_up_staged_file() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("carrier");
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::create_dir(dir.join(FILE))?;
+        assert!(set_policy(home.path(), false, None).is_err());
+        assert!(dir.join(FILE).is_dir());
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
         Ok(())
     }
 

@@ -2896,7 +2896,7 @@
       "edits": [
         {
           "file": "../../capsules/model-provider/src/adapters.rs",
-          "old": "            if let Some(fault) = hosted_reply_end(runtime_end_line_possible, &current_line) {\n                // Keep the text that already arrived, then say why the reply stopped.\n                if !stream_state.delta_buffer.is_empty() {\n                    flush_local_text_delta(\n                        &task.offer,\n                        &task.run_id,\n                        task.generation,\n                        &task.updates,\n                        &mut stream_state.delta_buffer,\n                        timing,\n                    )\n                    .await?;\n                }\n                return Err(fault);\n            }\n",
+          "old": "            if runtime_end_line_possible && current_line == HOSTED_ACCESS_ENDED_LINE {\n                // Keep the text that already arrived, then say why the reply stopped.\n                if !stream_state.delta_buffer.is_empty() {\n                    flush_local_text_delta(\n                        &task.offer,\n                        &task.run_id,\n                        task.generation,\n                        &task.updates,\n                        &mut stream_state.delta_buffer,\n                        timing,\n                    )\n                    .await?;\n                }\n                return Err(hosted_access_ended_during_reply_fault());\n            }\n",
           "new": ""
         }
       ],

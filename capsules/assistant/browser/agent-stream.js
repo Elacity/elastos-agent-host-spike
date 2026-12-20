@@ -750,6 +750,10 @@ function renderMarkdownBlocks(raw) {
   return html;
 }
 
+// One sentence for a www refusal, before sending and mid-reply alike.
+export const CARRIER_WWW_UNAVAILABLE_MESSAGE =
+  "The Home owner turned off web access for this service. It can be turned back on in System > Models > Web access.";
+
 export function formatStreamError(err) {
   const code = err?.code || "";
   if (code === "approval_required") {
@@ -759,13 +763,7 @@ export function formatStreamError(err) {
     return "This hosted connection was denied in Inbox. Your prompt is saved here; choose another model to send it.";
   }
   if (code === "carrier_www_unavailable") {
-    return "www blocked this request before it was sent. Open System > Models > Web access.";
-  }
-  if (code === "carrier_www_off_during_reply") {
-    return "www was turned off during this reply. Open System > Models > Web access.";
-  }
-  if (code === "carrier_www_unavailable_during_reply") {
-    return "www became unavailable during this reply. Open System > Models > Web access.";
+    return CARRIER_WWW_UNAVAILABLE_MESSAGE;
   }
   if (code === "hosted_access_ended_during_reply") {
     return "Hosted access ended during this reply. Approve the new request in Inbox to use it again.";

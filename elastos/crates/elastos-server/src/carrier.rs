@@ -46,8 +46,6 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::io;
 use tokio::io::AsyncWriteExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, BufReader};
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -83,6 +81,8 @@ mod peer_receive;
 mod peer_route;
 #[path = "carrier_relay.rs"]
 mod relay;
+#[path = "carrier_web_gateway_policy.rs"]
+pub mod web_gateway_policy;
 use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
 #[cfg(test)]
 use peer_route::{MAX_REMEMBERED_PEER_TICKETS, REMEMBERED_PEER_TICKET_TTL};
@@ -94,8 +94,8 @@ pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
 #[path = "carrier_exit.rs"]
 mod browser_exit;
 pub(crate) use browser_exit::{
-    sign_service_message, verify_service_message, BrowserExitGrant, EXIT_GRANT_MAX_STREAMS,
-    EXIT_GRANT_TTL_SECS,
+    commit_browser_exit, sign_service_message, verify_service_message, BrowserExitDrain,
+    BrowserExitGrant, BrowserExitPermit, EXIT_GRANT_MAX_STREAMS, EXIT_GRANT_TTL_SECS,
 };
 #[path = "carrier_engine.rs"]
 mod browser_engine;
@@ -2272,6 +2272,8 @@ pub async fn start_carrier_node_with_registry_bound(
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
 ) -> Result<CarrierNode> {
+    // Startup checks local policy only. DNS belongs to the outbound dial.
+    web_gateway_policy::load_from_data_dir(&data_dir)?;
     let selected = relay::ClientSettings::configured()?;
     let network = if selected.relay.is_some() {
         CarrierNodeNetwork::Public
@@ -3089,7 +3091,8 @@ async fn handle_browser_carrier_exit_stream(
         source,
         reservations,
     } = admission;
-    let admitted = async {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let admitted = BrowserExitPermit::admit_incoming(data_dir, async |permit| {
         let authority = browser_exit::BrowserExitAuthority {
             data_dir: data_dir.to_path_buf(),
             network: network.context("Exit contact authority unavailable")?,
@@ -3097,21 +3100,23 @@ async fn handle_browser_carrier_exit_stream(
             request: data.clone(),
         };
         let grant = authority.read().await?;
+        permit.check()?;
         let reservation = reservations.reserve(
             &grant,
             data["stream_id"]
                 .as_str()
                 .context("Exit stream id required")?,
         )?;
-        let relay = browser_carrier_exit_relay_path(&registry, data, &grant, &source).await?;
+        let relay =
+            browser_carrier_exit_relay_path(data_dir, &registry, data, &grant, &source).await?;
         anyhow::ensure!(
             authority.read().await? == grant,
             "Exit authority changed during admission"
         );
-        Ok::<_, anyhow::Error>((authority, grant, reservation, relay))
-    };
-    let admitted = tokio::time::timeout(std::time::Duration::from_secs(5), admitted).await;
-    let (authority, grant, _reservation, (relay_path, relay_stream_id)) = match admitted {
+        Ok((authority, grant, reservation, relay))
+    });
+    let admitted = tokio::time::timeout_at(deadline, admitted).await;
+    let (permit, (authority, grant, _reservation, (relay_path, relay_stream_id))) = match admitted {
         Ok(Ok(admitted)) => admitted,
         failed => {
             match failed {
@@ -3125,14 +3130,23 @@ async fn handle_browser_carrier_exit_stream(
                 "code":"browser_exit_permission_denied", "error":"Runtime Exit grant is unavailable or does not authorize this stream"})).await;
         }
     };
-    write_json_line(send, &serde_json::json!({"ok": true})).await?;
-    let result = tokio::select! {
-        result = bridge_browser_carrier_stream_to_relay(send, recv, buffered, relay_path,
-            data["stream_id"].as_str().unwrap().to_string(), relay_stream_id.clone(),
-            data["target"].as_str().unwrap().to_string()) => result,
-        result = authority.until_revoked(&grant) => result,
+    // Keep every exit after reservation on the exact close path, even if
+    // authority changes during the provider call or the acknowledgement fails.
+    let splice = async |send: &mut iroh::endpoint::SendStream| {
+        anyhow::ensure!(
+            tokio::time::timeout_at(deadline, authority.read()).await?? == grant,
+            "Exit authority changed during admission"
+        );
+        permit.check()?;
+        write_json_line(send, &serde_json::json!({"ok": true})).await?;
+        tokio::select! {
+            result = bridge_browser_carrier_stream_to_relay(send, recv, buffered,
+                (&permit, relay_path), data["stream_id"].as_str().unwrap().to_string(),
+                relay_stream_id.clone(), data["target"].as_str().unwrap().to_string()) => result,
+            result = authority.until_revoked(&grant) => result,
+        }
     };
-    // The local relay owns its network connection; dropping the bridge closes it.
+    let result = permit.run_incoming(send, splice).await;
     // Provider accounting receives an exact close even when authority has changed.
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -3147,6 +3161,7 @@ async fn handle_browser_carrier_exit_stream(
 }
 
 async fn browser_carrier_exit_relay_path(
+    data_dir: &std::path::Path,
     registry: &ProviderRegistry,
     data: &serde_json::Value,
     grant: &BrowserExitGrant,
@@ -3166,9 +3181,10 @@ async fn browser_carrier_exit_relay_path(
         .get("carrier_service")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    if carrier_service != "elastos://exit/open_stream" {
-        anyhow::bail!("browser_exit_stream carrier_service must be elastos://exit/open_stream");
-    }
+    anyhow::ensure!(
+        crate::config_file::browser_exit_binding(data_dir)?.accepts(carrier_service),
+        "browser_exit_stream carrier_service is not bound on this Home"
+    );
     let target = data
         .get("target")
         .and_then(|value| value.as_str())
@@ -3280,7 +3296,7 @@ async fn bridge_browser_carrier_stream_to_relay(
     send: &mut iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
     buffered: Vec<u8>,
-    relay_path: PathBuf,
+    (permit, relay_path): (&BrowserExitPermit, PathBuf),
     stream_id: String,
     relay_id: String,
     target: String,
@@ -3295,12 +3311,7 @@ async fn bridge_browser_carrier_stream_to_relay(
     )
     .await??;
     let trusted = browser_carrier_relay_header(&line, &stream_id, &relay_id, &target)?;
-    let mut relay_stream = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        UnixStream::connect(&relay_path),
-    )
-    .await??;
-    relay_stream.write_all(&trusted).await?;
+    let mut relay_stream = permit.connect(&relay_path, &trusted).await?;
     let (relay_read, mut relay_write) = relay_stream.split();
     let activity = RelayActivity::new();
     let mut reader = activity.reader(reader);
@@ -3324,7 +3335,7 @@ async fn bridge_browser_carrier_stream_to_relay(
     _send: &mut iroh::endpoint::SendStream,
     _recv: iroh::endpoint::RecvStream,
     _buffered: Vec<u8>,
-    _relay_path: PathBuf,
+    _relay: (&BrowserExitPermit, PathBuf),
     _stream_id: String,
     _relay_id: String,
     _target: String,
@@ -14112,15 +14123,12 @@ pub(crate) mod tests {
             }
         });
         for (name, accepted) in [("good-fixture", true), ("bad-fixture", false)] {
-            let response = tokio::time::timeout(
-                Duration::from_secs(5),
-                supervisor.handle_request(crate::supervisor::SupervisorRequest::DownloadExternal {
+            let response = supervisor
+                .handle_request(crate::supervisor::SupervisorRequest::DownloadExternal {
                     name: name.into(),
                     platform: "*".into(),
-                }),
-            )
-            .await
-            .unwrap();
+                })
+                .await;
             assert_eq!(response.status == "ok", accepted, "{:?}", response.error);
             if accepted {
                 assert_eq!(
@@ -14135,37 +14143,34 @@ pub(crate) mod tests {
             assert_eq!(runtime.bound_sockets(), vec![bind_addr]);
             assert!(std::net::UdpSocket::bind(bind_addr).is_err());
         }
-        let refused = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::setup::refresh_installed_components_for_update(
-                dir.path(),
-                Some(&old_components),
-                &new_components,
-                "*",
-                &records,
-            ),
+        // Setup retries both the ticket and the direct dial on the occupied port.
+        // Let the bounded retries finish so we can check the actual refusal.
+        let refused = crate::setup::refresh_installed_components_for_update(
+            dir.path(),
+            Some(&old_components),
+            &new_components,
+            "*",
+            &records,
         )
         .await
-        .unwrap()
         .unwrap_err();
-        assert!(format!("{refused:#}").contains(&bind_addr.to_string()));
+        assert!(
+            format!("{refused:#}").contains(&bind_addr.to_string()),
+            "expected a bind refusal for {bind_addr}, got {refused:#}"
+        );
         assert_eq!(
             std::fs::read(dir.path().join("bin/good-fixture")).unwrap(),
             b"fixture"
         );
-        let refreshed = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::setup::refresh_installed_components_for_update_in_context(
-                dir.path(),
-                Some(&old_components),
-                &new_components,
-                "*",
-                &records,
-                crate::setup::FirstPartyCarrierContext::Runtime,
-            ),
+        let refreshed = crate::setup::refresh_installed_components_for_update_in_context(
+            dir.path(),
+            Some(&old_components),
+            &new_components,
+            "*",
+            &records,
+            crate::setup::FirstPartyCarrierContext::Runtime,
         )
         .await
-        .unwrap()
         .unwrap();
         assert_eq!(refreshed, vec!["good-fixture"]);
         assert!(dir
@@ -14977,19 +14982,16 @@ pub(crate) mod tests {
     /// Production waits for `endpoint.online()` before snapshotting; tests
     /// only need a direct IP transport address, so wait for exactly that.
     pub(crate) async fn wait_for_direct_endpoint_addr(endpoint: &Endpoint) -> iroh::EndpointAddr {
-        let mut watcher = endpoint.watch_addr();
-        for _ in 0..100 {
-            let addr = watcher.get();
-            if addr
-                .addrs
-                .iter()
-                .any(|transport| matches!(transport, iroh::TransportAddr::Ip(_)))
-            {
-                return addr;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut watcher = endpoint.watch_addr();
+            let mut addr = watcher.get();
+            while addr.ip_addrs().next().is_none() {
+                addr = watcher.updated().await.expect("carrier endpoint closed");
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("carrier test endpoint never published a direct address");
+            addr
+        })
+        .await
+        .expect("carrier test endpoint never published a direct address")
     }
 
     /// A stall that ends when the same part is read again. The fixture holds
@@ -18821,6 +18823,7 @@ pub(crate) mod tests {
         });
         assert!(
             browser_carrier_exit_relay_path(
+                tempfile::tempdir().unwrap().path(),
                 &registry,
                 &request,
                 &browser_exit_test_grant(),
@@ -18833,8 +18836,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_browser_carrier_exit_stream_requires_remote_exit_relay_ipc() {
-        let request = serde_json::json!({
+    async fn numbered_exit_receiver_checks_service_before_relay_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = serde_json::json!({
             "schema": BROWSER_CARRIER_STREAM_SCHEMA,
             "carrier_service": "elastos://exit/open_stream",
             "grant_id": "operator-grant:server-exit:alice",
@@ -18854,7 +18858,23 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        for (config, service, accepted) in crate::config_file::exit_cases() {
+            std::fs::write(dir.path().join("config.toml"), config).unwrap();
+            request["carrier_service"] = serde_json::json!(service);
+            let result = browser_carrier_exit_relay_path(
+                dir.path(),
+                &registry,
+                &request,
+                &browser_exit_test_grant(),
+                &authenticated_test_source_endpoint(),
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{config} {service}: {result:?}");
+        }
+        std::fs::write(dir.path().join("config.toml"), "").unwrap();
+        request["carrier_service"] = serde_json::json!("elastos://exit/open_stream");
         let relay_path = browser_carrier_exit_relay_path(
+            dir.path(),
             &registry,
             &request,
             &browser_exit_test_grant(),
@@ -18873,6 +18893,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let err = browser_carrier_exit_relay_path(
+            dir.path(),
             &registry,
             &request,
             &browser_exit_test_grant(),
@@ -25080,6 +25101,79 @@ pub(crate) mod tests {
                 .contains("Carrier DID must be one canonical Ed25519 did:key"),
             "unexpected malformed DID error: {err}"
         );
+    }
+
+    async fn start_with_web_gateway_origin(origin: &str) -> Result<CarrierNode> {
+        let dir = tempfile::tempdir().unwrap();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[110u8; 32]);
+        let did = crate::crypto::encode_signing_key_did(&signing_key);
+        let gateway_did = crate::crypto::encode_signing_key_did(
+            &ed25519_dalek::SigningKey::from_bytes(&[111u8; 32]),
+        );
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "[[carrier.web_gateway.allowlist]]\norigin = \"{origin}\"\ngateway_did = \"{gateway_did}\"\npeer_dids = []\n"
+            ),
+        )
+        .unwrap();
+        start_carrier_node_with_registry_bound(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            &[],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn web_gateway_offline_start_reaches_local_identity_check() {
+        // An invalid local DID stops this real startup path immediately before bind.
+        let dir = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[112; 32]);
+        let gateway = crate::crypto::encode_signing_key_did(&key);
+        let body = format!(
+            "[[carrier.web_gateway.allowlist]]\norigin = 'https://localhost'\ngateway_did = '{gateway}'\n"
+        );
+        std::fs::write(dir.path().join("config.toml"), &body).unwrap();
+        let error = start_carrier_node(&key, "invalid", dir.path().to_path_buf())
+            .await
+            .err()
+            .expect("local identity check must run before bind");
+        assert_eq!(
+            error.to_string(),
+            "Carrier DID must be one canonical Ed25519 did:key"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_gateway_startup_does_not_require_a_dialable_gateway() {
+        for origin in ["https://localhost", "https://offline.invalid"] {
+            let node = start_with_web_gateway_origin(origin).await.unwrap();
+            shutdown_test_carrier_node(node).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn web_gateway_http_and_loopback_origins_refuse_startup() {
+        for origin in ["http://gateway.example", "https://127.0.0.1:8443"] {
+            match start_with_web_gateway_origin(origin).await {
+                Ok(node) => {
+                    shutdown_test_carrier_node(node).await;
+                    panic!("allow-list origin {origin} must refuse startup with the https:// rule");
+                }
+                Err(error) => {
+                    let text = format!("{error:#}");
+                    assert!(
+                        text.contains("https://"),
+                        "startup error must name the https:// allow-list rule for {origin}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -428,6 +428,7 @@ impl Supervisor {
             },
             SupervisorRequest::LaunchCapsule {
                 name,
+                admitted_cid,
                 guest_payload,
                 interactive,
                 capsule_args,
@@ -439,6 +440,7 @@ impl Supervisor {
                     interactive,
                     capsule_args,
                     principal_id,
+                    admitted_cid.as_deref(),
                 )
                 .await
             {
@@ -647,6 +649,10 @@ impl Supervisor {
             manifest.name == name,
             "launch_name_not_walked: requested '{name}', walked '{}'",
             manifest.name
+        );
+        anyhow::ensure!(
+            !manifest.has_pinned_requirements(),
+            "pinned requirements need signed bundle admission"
         );
         Ok(manifest)
     }
@@ -886,6 +892,7 @@ impl Supervisor {
         interactive: bool,
         capsule_args: Vec<String>,
         principal_id: Option<crate::resource_bridge::BridgePrincipal>,
+        admitted_cid: Option<&str>,
     ) -> Result<(String, u32)> {
         // An agent's own principal reaches no VM: a stored agent launches
         // through the component admission, never here.
@@ -896,12 +903,49 @@ impl Supervisor {
         )?;
         // Built-in Carrier owns this service. No capsule code starts here.
         if name == "peer-provider" && self.provider_registry.is_some() {
+            anyhow::ensure!(
+                admitted_cid.is_none(),
+                "built-in Carrier cannot launch an admitted MicroVM folder"
+            );
             tracing::debug!("peer-provider handled by built-in Carrier");
             return Ok((String::new(), 0));
         }
         let capsule_dir = self.capsules_dir.join(name);
         crate::setup::admit_installed_release_capsule(&self.data_dir, name, &capsule_dir).await?;
         let manifest = Self::read_capsule_manifest(name, &capsule_dir).await?;
+        if let Some(expected) = admitted_cid {
+            use crate::bundle_admission::NamedBundleCid;
+
+            // Use the same folder-or-archive identity as release admission.
+            // The registry download CID can name a different object.
+            let pins = crate::setup::installed_launch_release_pins(&self.data_dir)?
+                .ok_or(crate::bundle_admission::BundleRefusal::Unsigned)?;
+            let row = pins.resolve(name, false)?;
+            let record = pins.record(&row)?;
+            let installed = crate::bundle_admission::folder_or_archive_cid(&capsule_dir, &row)?;
+            let valid = match &installed {
+                NamedBundleCid::Folder(_) => {
+                    expected.parse::<elastos_bundle_identity::LabCid>().is_ok()
+                }
+                NamedBundleCid::Archive(_) => cid::Cid::try_from(expected).is_ok(),
+            };
+            anyhow::ensure!(valid, "bundle_cid_form_invalid: invalid admitted CID");
+            for actual in [record.bundle_cid.as_str(), installed.cid()] {
+                if actual == expected {
+                    continue;
+                }
+                return Err(crate::bundle_admission::BundleRefusal::CidMismatch {
+                    asked: expected.to_owned(),
+                    computed: actual.to_owned(),
+                }
+                .into());
+            }
+            anyhow::ensure!(
+                manifest.execution_type() == elastos_common::CapsuleType::MicroVM
+                    && !manifest.permissions.host_process,
+                "the admitted folder must launch as a MicroVM"
+            );
+        }
         // A manifest that declares an agent runs only through the component
         // admission. A VM launch would put its launcher's principal on the
         // bridge while the manifest's agent stayed unbound.
@@ -1696,6 +1740,7 @@ mod tests {
                 false,
                 Vec::new(),
                 Some(crate::resource_bridge::BridgePrincipal::for_test(agent)),
+                None,
             )
             .await
             .unwrap_err();
@@ -1784,6 +1829,7 @@ mod tests {
                 Some(crate::resource_bridge::BridgePrincipal::for_test(
                     agent.as_str(),
                 )),
+                None,
             )
             .await
             .unwrap_err();
@@ -1814,6 +1860,7 @@ mod tests {
                 Some(crate::resource_bridge::BridgePrincipal::for_test(
                     "person:local:alice",
                 )),
+                None,
             )
             .await
             .unwrap_err();
@@ -1844,6 +1891,7 @@ mod tests {
                 Some(crate::resource_bridge::BridgePrincipal::for_test(
                     "person:local:alice",
                 )),
+                None,
             )
             .await
             .unwrap_err();
@@ -1886,6 +1934,7 @@ mod tests {
                 Some(crate::resource_bridge::BridgePrincipal::for_test(
                     "person:local:alice",
                 )),
+                None,
             )
             .await
             .unwrap_err();
@@ -1952,6 +2001,16 @@ mod tests {
                     bytes.clone(),
                 )
                 .await;
+            // This fixture exercises source-Home Carrier materialization, not release signing.
+            use std::io::Write as _;
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(data.join("config.toml"))
+                    .unwrap(),
+                "dev_mode = true"
+            )
+            .unwrap();
             info.extract_path = Some("chat-room".into());
             info.install_path = Some("capsules/chat-room".into());
             if mismatch {
@@ -2860,9 +2919,7 @@ mod tests {
         );
     }
 
-    /// The supervisor's ordinary manifest loader rejects a CID-pinned requirement.
-    /// The serde text is
-    /// under the context line, so the whole chain is read (`{:#}`).
+    /// A name-only supervisor launch cannot verify a pinned dependency.
     #[tokio::test]
     async fn the_supervisor_manifest_loader_rejects_a_pinned_requirement() {
         use crate::runtime::tests::{write_fixture_capsule, PINNED_MANIFEST};
@@ -2897,7 +2954,7 @@ mod tests {
             .await
             .unwrap_err();
         let chain = format!("{error:#}");
-        let expected = "parsing capsule.json for 'pinned-fixture': unknown field `cid`";
+        let expected = "pinned requirements need signed bundle admission";
         assert!(chain.starts_with(expected), "{chain}");
         assert!(supervisor.running.read().await.is_empty());
     }
@@ -3238,7 +3295,7 @@ mod tests {
                 let mut supervisor = Supervisor::new(data.to_path_buf(), components);
                 supervisor.set_provider_registry(registry.clone());
                 let error = supervisor
-                    .launch_capsule(name, serde_json::json!({}), false, Vec::new(), None)
+                    .launch_capsule(name, serde_json::json!({}), false, Vec::new(), None, None)
                     .await
                     .unwrap_err();
                 assert!(
@@ -3434,7 +3491,7 @@ mod tests {
         refuse(supervisor.resolve_launch_plan(name).await.unwrap_err());
         refuse(
             supervisor
-                .launch_capsule(name, serde_json::json!({}), false, Vec::new(), None)
+                .launch_capsule(name, serde_json::json!({}), false, Vec::new(), None, None)
                 .await
                 .unwrap_err(),
         );
@@ -3447,6 +3504,7 @@ mod tests {
                 interactive: false,
                 capsule_args: Vec::new(),
                 principal_id: None,
+                admitted_cid: None,
             },
         ] {
             let response = supervisor.handle_request(request).await;
@@ -3956,7 +4014,14 @@ mod claim_lifecycle_tests {
             .unwrap_err();
         assert!(error.to_string().contains("tunnel"), "{error}");
         let error = supervisor
-            .launch_capsule("fixture", serde_json::json!({}), false, Vec::new(), None)
+            .launch_capsule(
+                "fixture",
+                serde_json::json!({}),
+                false,
+                Vec::new(),
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("tunnel"), "{error}");

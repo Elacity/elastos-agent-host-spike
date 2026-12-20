@@ -1104,7 +1104,14 @@ pub(crate) fn with_record_fields(
 }
 
 /// Both release fields, derived together from the signed v2 rows.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-vm-joined-launch",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
 pub(crate) fn record_release_fields(
     key: &elastos_runtime::signature::SigningKey,
     records: Vec<serde_json::Value>,
@@ -1121,7 +1128,14 @@ pub(crate) fn record_release_fields(
     serde_json::json!({"capsule_records": legacy, "capsule_records_v2": records})
 }
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-vm-joined-launch",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
 pub(crate) fn signed_record_v1(
     key: &elastos_runtime::signature::SigningKey,
     payload: serde_json::Value,
@@ -1135,7 +1149,14 @@ pub(crate) fn signed_record_v1(
 }
 
 /// A record envelope signed by `key`, as the release signer writes it.
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-vm-joined-launch",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
 pub(crate) fn signed_record_v2(
     key: &elastos_runtime::signature::SigningKey,
     payload: serde_json::Value,

@@ -1201,20 +1201,22 @@ test("saved model_busy lastTurn shows Busy after restore", () => {
 });
 
 test("www refusals point to Web access when only the saved error code remains", () => {
-  for (const [code, reason] of [
-    ["carrier_www_unavailable", "www blocked this request before it was sent."],
-    ["carrier_www_off_during_reply", "www was turned off during this reply."],
-    ["carrier_www_unavailable_during_reply", "www became unavailable during this reply."],
-  ]) {
-    const { ctx, status } = streamControllerFixture();
-    ctx.sessions[0] = recoverStalePersistedTurn({
-      id: "one", title: "Web access", group: "Today",
-      messages: [{ role: "user", text: "Hello", modelText: "Hello" }],
-      lastTurn: { state: "failed", error: code, providerRunId: "run-www", completedAt: 1 },
-    });
-    controller.renderActiveSession();
-    assert.equal(status.textContent, `${reason} Open System > Models > Web access.`);
+  const sentence = "The Home owner turned off web access for this service. It can be turned back on in System > Models > Web access.";
+  assert.equal(controller.CARRIER_WWW_UNAVAILABLE_MESSAGE, sentence);
+  // Refused before sending (403 refusal) and cut off mid-reply (stream marker)
+  // both reach the page as carrier_www_unavailable and show one sentence.
+  for (const message of [undefined, sentence]) {
+    assert.equal(controller.formatStreamError({ code: "carrier_www_unavailable", message }), sentence);
   }
+  const { ctx, status } = streamControllerFixture();
+  ctx.sessions[0] = recoverStalePersistedTurn({
+    id: "one", title: "Web access", group: "Today",
+    messages: [{ role: "user", text: "Hello", modelText: "Hello" }],
+    lastTurn: { state: "failed", error: "carrier_www_unavailable", providerRunId: "run-www", completedAt: 1 },
+  });
+  controller.renderActiveSession();
+  assert.equal(status.textContent, sentence);
+  assert.doesNotMatch(status.textContent, /Model run failed/);
 });
 
 test("a reply cut off by End says so live and after restore", () => {

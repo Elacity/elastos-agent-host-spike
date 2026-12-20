@@ -2,8 +2,60 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {runInNewContext} from 'node:vm';
+import {refreshWalletWindow} from './lib/walletconnect-window-refresh.mjs';
 
 const source = readFileSync(new URL('../capsules/wallet-walletconnect/browser/wallet-walletconnect.js', import.meta.url), 'utf8');
+
+function refreshFrame() {
+  const window = new EventTarget(), document = new EventTarget();
+  const frame = {evaluate: (fn, id) => runInNewContext(`(${fn})(id)`, {
+    window, document, id, CustomEvent, setTimeout, clearTimeout,
+  })};
+  return {window, document, frame};
+}
+
+test('the window harness requests a fresh settlement after both named reads lose to background reads', {timeout: 1000}, async () => {
+  const {window, document, frame} = refreshFrame();
+  const events = [], ids = [];
+  const state = {
+    document, CustomEvent, frameHomeToken: 'fixture', launchExpired: false,
+    walletStateRevision: 0, linkedAccounts: [],
+    async loadWalletState(generation) {
+      if (generation === 1 || generation === 3) await refresh();
+      return generation === state.walletStateRevision;
+    },
+  };
+  const start = source.indexOf('let requestedWalletRefresh');
+  const end = source.indexOf('async function loadWalletState', start);
+  const refresh = runInNewContext(source.slice(start, end) + '\nrefreshWalletState', state);
+  document.addEventListener('elastos-walletconnect-connection-settled', ({detail}) => events.push(detail));
+  window.addEventListener('focus', ({detail}) => {
+    ids.push(detail.requestId);
+    refresh(detail.requestId);
+  });
+  await refreshWalletWindow(frame);
+  assert.equal(ids.length, 2);
+  assert.notEqual(ids[0], ids[1]);
+  assert.deepEqual(events.map(e => [e.requestId, e.generation, e.applied]), [
+    [undefined, 2, true], [undefined, 4, true], [ids[0], 3, false], [ids[1], 5, true],
+  ]);
+});
+
+test('the window harness rejects repeated unapplied reads and a wrong account count', async () => {
+  const {window, document, frame} = refreshFrame();
+  let attempts = 0, applied = false;
+  window.addEventListener('focus', ({detail}) => {
+    attempts++;
+    document.dispatchEvent(new CustomEvent('elastos-walletconnect-connection-settled', {
+      detail: {requestId: detail.requestId, applied, accounts: 1},
+    }));
+  });
+  await assert.rejects(refreshWalletWindow(frame), /expected applied=true/);
+  assert.equal(attempts, 3);
+  applied = true;
+  await assert.rejects(refreshWalletWindow(frame, {applied: true, accounts: 2}), /expected accounts=2/);
+  assert.equal(attempts, 4);
+});
 
 test('a background WalletConnect read cannot consume a named refresh settlement', {timeout: 1000}, async () => {
   const start = source.indexOf('let requestedWalletRefresh');
