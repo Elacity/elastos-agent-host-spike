@@ -175,24 +175,24 @@ pub(super) async fn start_gateway_server_with_shutdown(
     let app = gateway_router_with_api_url(state, gateway_api_url);
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
-    let gateway_local_control = match local_control_registry {
-        Some(registry) => {
-            match crate::api::gateway_local_control::start_gateway_local_control_with_home_url(
-                &data_dir,
-                registry,
-                home_url.clone(),
-            )
-            .await
-            {
-                Ok(control) => Some(control),
-                Err(error) => {
-                    browser_lifecycle_reconciler.cancel();
-                    let _ = browser_lifecycle_reconciler.join().await;
-                    return Err(error);
-                }
+    let gateway_local_control = {
+        let registry = local_control_registry
+            .clone()
+            .unwrap_or_else(|| Arc::new(ProviderRegistry::new()));
+        match crate::api::gateway_local_control::start_gateway_local_control_with_home_url(
+            &data_dir,
+            registry,
+            home_url.clone(),
+        )
+        .await
+        {
+            Ok(control) => Some(control),
+            Err(error) => {
+                browser_lifecycle_reconciler.cancel();
+                let _ = browser_lifecycle_reconciler.join().await;
+                return Err(error);
             }
         }
-        None => None,
     };
     // The agent Runtime starts only when this build has agents and the owner
     // has already allowed them. Allow brings it up later, without a second
@@ -1505,5 +1505,59 @@ mod trusted_gateway_tests {
             after_start == before && after_stop == before,
             "a refused prepare start changed inspect-actions/"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gateway_starts_local_control_when_provider_registry_is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let addr = unused_localhost_address();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        *READY_URL.lock().unwrap() = Some(ready_tx);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let data = temp.path().to_path_buf();
+        let task_data = data.clone();
+        let task_addr = addr.clone();
+        let server = tokio::spawn(async move {
+            start_gateway_server_with_shutdown(
+                &task_addr,
+                None,
+                GatewayCollaborationContext::default(),
+                task_data.join("cache"),
+                task_data,
+                Some(record_ready),
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+        });
+        let home = tokio::time::timeout(Duration::from_secs(20), ready_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let coords = crate::runtime_control::gateway_runtime_coord_path(&data);
+        assert!(
+            coords.is_file(),
+            "GatewayLocalControl did not publish coordinates for {home}"
+        );
+        let client = reqwest::Client::new();
+        let health = client
+            .get(format!(
+                "{}/api/health",
+                crate::runtime_control::read_attachable_runtime_coords(
+                    &data,
+                    crate::runtime_control::AttachableRuntimeKind::Gateway,
+                )
+                .await
+                .expect("gateway local control answers")
+                .api_url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(health.status().is_success());
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(20), server).await;
     }
 }

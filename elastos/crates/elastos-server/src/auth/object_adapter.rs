@@ -65,7 +65,7 @@ pub(super) fn read_protected_principal_root_object_file(
     };
     let opened = store.open_protected()?;
     let data_key = principal_root_data_key_from_protection(data_dir, protection)?;
-    opened.read(&data_key)
+    opened.read(&data_key).map(|plain| plain.to_vec())
 }
 
 /// The most a Library read of this object can return, from its head and tail

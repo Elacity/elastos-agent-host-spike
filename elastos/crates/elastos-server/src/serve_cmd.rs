@@ -523,9 +523,9 @@ pub async fn run_serve(
     };
 
     let attach_secret = {
-        let mut buf = [0u8; 32];
-        getrandom::getrandom(&mut buf).expect("getrandom failed");
-        hex::encode(buf)
+        let mut buf = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *buf).expect("getrandom failed");
+        zeroize::Zeroizing::new(hex::encode(*buf))
     };
     let runtime_kind = std::env::var("ELASTOS_RUNTIME_KIND")
         .ok()
@@ -545,7 +545,7 @@ pub async fn run_serve(
             "http://127.0.0.1:{}",
             addr.rsplit(':').next().unwrap_or("3000")
         ),
-        attach_secret: attach_secret.clone(),
+        attach_secret: attach_secret.to_string(),
         pid: std::process::id(),
         runtime_kind: runtime_kind.clone(),
         binary_sha256,
@@ -555,7 +555,7 @@ pub async fn run_serve(
         process_start: String::new(),
         home_url: String::new(),
     };
-    let coords_path = crate::runtime_control::runtime_coord_path(&data_dir);
+    let coords_path = crate::runtime_control::serve_runtime_coord_path(&data_dir, &runtime_kind);
     if let Err(e) = crate::runtime_control::write_runtime_coords(&coords_path, &coords) {
         eprintln!("[serve] Warning: failed to write runtime coords: {}", e);
     } else if runtime_kind == crate::runtime_control::RUNTIME_KIND_MANAGED_CHAT {
@@ -604,7 +604,7 @@ pub async fn run_serve(
             tls_config: None,
             supervisor: sup,
             ready_tx: None,
-            attach_secret: Some(attach_secret),
+            attach_secret: Some(attach_secret.to_string()),
             host_helpers: infra.host_helpers,
             agents_only: false,
             listener: None,

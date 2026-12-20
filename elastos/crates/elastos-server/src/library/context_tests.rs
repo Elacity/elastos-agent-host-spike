@@ -1705,6 +1705,7 @@ fn object_line_refuses_local_sync_before_loading_keys() {
         !plain_path.exists(),
         "local Sync must not create recovery-archive.key"
     );
+    crate::auth::archive_custody::assert_no_archive_key_files(home.path()).unwrap();
     std::fs::write(&key_path, &before).unwrap();
 }
 
@@ -2218,9 +2219,11 @@ fn object_line_refuses_special_modes_and_non_files() {
     // macOS can clear set-ID bits on chmod. Check those exact inputs
     // directly and exercise the sticky bit through the filesystem.
     for mode in [0o4600, 0o2600, 0o1600] {
-        assert!(!private_archive_key_mode(mode));
+        assert!(!crate::auth_state_files::is_exact_private_file_mode(mode));
     }
-    assert!(private_archive_key_mode(0o100600));
+    assert!(crate::auth_state_files::is_exact_private_file_mode(
+        0o100600
+    ));
     assert!(object_line(home.path(), &req.to_string()).is_ok());
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o1600)).unwrap();
     refused(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS);
@@ -2236,19 +2239,33 @@ fn object_line_refuses_special_modes_and_non_files() {
 
 thread_local! {
     static WIPES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static SECRET_WIPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn reset_secret_wipes() {
+    SECRET_WIPES.set(0);
+}
+
+pub(crate) fn secret_wipe_count() -> usize {
+    SECRET_WIPES.get()
 }
 
 pub(crate) fn observe_wipe(bytes: &[u8]) {
-    assert!(
-        bytes.iter().all(|&b| b == 0),
-        "key material survived erasure"
-    );
+    observe_secret_wipe(bytes);
     let (keys, texts) = WIPES.get();
     WIPES.set(if bytes.len() == 32 {
         (keys + 1, texts)
     } else {
         (keys, texts + 1)
     });
+}
+
+pub(crate) fn observe_secret_wipe(bytes: &[u8]) {
+    assert!(
+        bytes.iter().all(|&b| b == 0),
+        "key material survived erasure"
+    );
+    SECRET_WIPES.set(SECRET_WIPES.get() + 1);
 }
 
 #[test]
@@ -2328,4 +2345,52 @@ fn object_dispatch_skips_even_optional_auth_reads() {
     );
     assert_eq!(AUTH_LOOKUPS.get(), before);
     assert_eq!(raw_reads(), initial + 1);
+}
+
+#[test]
+fn object_line_lists_metadata_when_locked_and_the_envelope_is_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let protection = crate::auth::store_test_principal_root_protection(home.path(), principal);
+    let enc = home
+        .path()
+        .join("ElastOS/System/Auth/recovery-archive.key.enc");
+    crate::HomeKeyVault::lock(home.path());
+    let saved = std::fs::read(&enc).unwrap();
+    std::fs::remove_file(&enc).unwrap();
+    let list = json!({"op":"list","principal_id":principal,"uri":protection.localhost_root});
+    let line = object_line(home.path(), &list.to_string()).expect("locked List stays metadata");
+    let wire: Value = serde_json::from_str(&line.wire).unwrap();
+    assert_eq!(
+        wire["_runtime_object_authority"]["access"]["mode"],
+        "metadata"
+    );
+    drop(line);
+    let stat = json!({"op":"stat","principal_id":principal,"uri":format!("{}/Documents", protection.localhost_root)});
+    let line = object_line(home.path(), &stat.to_string()).expect("locked Stat stays metadata");
+    let wire: Value = serde_json::from_str(&line.wire).unwrap();
+    assert_eq!(
+        wire["_runtime_object_authority"]["access"]["mode"],
+        "metadata"
+    );
+    drop(line);
+
+    std::fs::write(&enc, &saved).unwrap();
+    std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o600)).unwrap();
+    crate::auth::archive_custody::unlock_fixture(home.path());
+    crate::HomeKeyVault::lock(home.path());
+    std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let error = object_line(home.path(), &list.to_string())
+        .err()
+        .expect("unsafe envelope must not list");
+    assert!(
+        error
+            .to_string()
+            .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_UNSAFE_PERMISSIONS)
+            || error
+                .downcast_ref::<crate::home_key_custody::CustodyError>()
+                .is_some(),
+        "{error}"
+    );
 }

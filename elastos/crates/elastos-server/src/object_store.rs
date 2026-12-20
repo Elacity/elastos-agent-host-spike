@@ -325,7 +325,7 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
             expected: Self::expected(authority, uri),
         };
         if let Some(opened) = store.probe_protected(u64::MAX)? {
-            return opened.read(key);
+            return opened.read(key).map(|plain| plain.to_vec());
         }
         // Recheck the complete bounded file before replacing it. A changed
         // or damaged envelope must never become the body of a new envelope.
@@ -349,7 +349,10 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
             expected: Self::expected(authority, uri),
         };
         if let Some(key) = key {
-            return store.open_protected()?.read(key);
+            return store
+                .open_protected()?
+                .read(key)
+                .map(|plain| plain.to_vec());
         }
         let bytes = store.read_plaintext()?;
         match auth::classify_principal_root_object_bytes(&bytes, &store.expected) {
@@ -474,7 +477,7 @@ pub(crate) fn read_protected_principal_root_object_bounded(
     };
     let opened = store.open_protected_bounded(max_envelope_bytes)?;
     let key = auth::principal_root_data_key_from_protection(data_dir, &protection)?;
-    opened.read(&key)
+    opened.read(&key).map(|plain| plain.to_vec())
 }
 
 /// Read an owned agent document under the existing object mutation lock.
@@ -510,7 +513,7 @@ pub(crate) fn read_protected_agent_document(
     let key = auth::principal_root_data_key_from_protection(data_dir, &protection)?;
     let bytes = opened.read(&key)?;
     anyhow::ensure!(bytes.len() <= 64 * 1024, "agent document too large");
-    Ok(bytes)
+    Ok(bytes.to_vec())
 }
 
 /// A checked head keeps the existing open descriptor across key acquisition.
@@ -765,7 +768,10 @@ pub(crate) fn take_protected_read_bytes() -> u64 {
 }
 
 impl ProtectedRead<'_> {
-    pub(crate) fn read(mut self, data_key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn read(
+        mut self,
+        data_key: &[u8; 32],
+    ) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
         let path = self.store.path;
         let bytes = if self.max_bytes == u64::MAX {
             auth::read_principal_root_object_rest(&mut self.file, self.prefix)

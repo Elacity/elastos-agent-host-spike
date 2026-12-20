@@ -456,6 +456,29 @@ pub struct RecoveryKitV1 {
     pub instructions: Vec<String>,
 }
 
+impl Drop for RecoveryKitV1 {
+    fn drop(&mut self) {
+        wipe_secret_string(&mut self.recovery_phrase);
+        wipe_secret_string(&mut self.wrapped_data_key);
+        #[cfg(test)]
+        RECOVERY_KIT_DROPS.with(|count| count.set(count.get() + 1));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECOVERY_KIT_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn wipe_secret_string(value: &mut String) {
+    // SAFETY: we overwrite the UTF-8 bytes in place and then clear the length.
+    // The buffer remains allocated until `String` drops.
+    unsafe {
+        value.as_mut_vec().fill(0);
+    }
+    value.clear();
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DidRecoveryProofV1 {
@@ -1775,5 +1798,33 @@ mod tests {
             serde_json::to_value(binding.kind).unwrap(),
             "agent_admission"
         );
+    }
+
+    #[test]
+    fn recovery_kit_erases_phrase_and_wrapped_key_on_drop() {
+        RECOVERY_KIT_DROPS.with(|count| count.set(0));
+        let kit = RecoveryKitV1 {
+            schema: "kit".into(),
+            kit_id: "id".into(),
+            protector_id: "p".into(),
+            principal_id: "person:local:owner".into(),
+            localhost_root: "localhost://Users/owner".into(),
+            data_key_id: "pdek:00".into(),
+            recovery_phrase: "secret phrase".into(),
+            salt: "salt".into(),
+            nonce: "nonce".into(),
+            wrapped_data_key: "wrapped".into(),
+            encrypted_root_descriptor: "desc".into(),
+            crypto: PrincipalRootCryptoProfileV1::default(),
+            created_at: 1,
+            instructions: Vec::new(),
+        };
+        let mut kit = std::mem::ManuallyDrop::new(kit);
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut kit);
+        }
+        assert_eq!(RECOVERY_KIT_DROPS.with(|count| count.get()), 1);
+        assert!(kit.recovery_phrase.is_empty());
+        assert!(kit.wrapped_data_key.is_empty());
     }
 }

@@ -304,6 +304,7 @@ fn recovery_kit_open_refuses_without_creating_plaintext_key() -> Result<()> {
     assert!(load_or_create_recovery_archive_key(dir).is_err());
     assert!(load_existing_recovery_archive_key(dir).is_err());
     assert!(!plain.exists());
+    super::assert_no_archive_key_files(dir)?;
     Ok(())
 }
 
@@ -398,5 +399,224 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
         .arg("object_helper_refuses_vault_unlock_and_public_raw_key")
         .status()?;
     assert!(status.success());
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn inspect_matches_status_readiness_and_loaders_across_the_custody_matrix() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    assert!(matches!(
+        HomeKeyVault::inspect(dir)?,
+        HomeKeyState::FreshUninitialized
+    ));
+    assert!(load_or_create_recovery_archive_key(dir).is_err());
+    assert!(load_existing_recovery_archive_key(dir).is_err());
+
+    unlock_home(dir)?;
+    assert!(matches!(
+        HomeKeyVault::inspect(dir)?,
+        HomeKeyState::Unlocked(_)
+    ));
+    load_or_create_recovery_archive_key(dir)?;
+    load_existing_recovery_archive_key(dir)?;
+    HomeKeyVault::lock(dir);
+    assert!(matches!(
+        HomeKeyVault::inspect(dir)?,
+        HomeKeyState::LockedWrapped(_)
+    ));
+    assert!(load_or_create_recovery_archive_key(dir).is_err());
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    assert_eq!(
+        crate::api::gateway_local_control::home_security_command(
+            dir.to_owned(),
+            "status".into(),
+            zeroize::Zeroizing::new(Vec::new()),
+            None,
+        ),
+        Ok(false)
+    );
+
+    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o644))?;
+    assert!(HomeKeyVault::inspect(dir).is_err());
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o1600))?;
+    if fs::symlink_metadata(&enc)?.permissions().mode() & 0o7777 == 0o1600 {
+        assert!(HomeKeyVault::inspect(dir).is_err());
+    }
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+    let saved_bytes = fs::read(&enc)?;
+    unlock_home(dir)?;
+    let other = tempfile::tempdir()?;
+    elastos_identity::load_or_create_did(other.path())?;
+    unlock_home(other.path())?;
+    fs::copy(
+        recovery_archive_key_path(other.path())?.with_extension("key.enc"),
+        &enc,
+    )?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+    HomeKeyVault::lock(other.path());
+    assert!(HomeKeyVault::inspect(dir).is_err());
+    fs::write(&enc, &saved_bytes)?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+    HomeKeyVault::lock(dir);
+    let saved = dir.join("saved.enc");
+    fs::rename(&enc, &saved)?;
+    symlink(&saved, &enc)?;
+    assert!(HomeKeyVault::inspect(dir).is_err());
+    fs::remove_file(&enc)?;
+    fs::rename(&saved, &enc)?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+
+    let original = fs::read(&enc)?;
+    fs::write(&enc, b"{")?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+    assert!(HomeKeyVault::inspect(dir).is_err());
+    fs::write(&enc, &original)?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+
+    HomeKeyVault::lock(dir);
+    fs::remove_file(&enc)?;
+    plant_legacy_key(dir)?;
+    assert!(matches!(
+        HomeKeyVault::inspect(dir)?,
+        HomeKeyState::LockedLegacyNeedsWrap
+    ));
+    assert_archive_loaders_refuse(dir)?;
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn repeated_unlock_refuses_a_replaced_envelope_and_keeps_the_cached_key() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let did = elastos_identity::load_or_create_did(dir)?.1;
+    unlock_home(dir)?;
+    let original = load_or_create_recovery_archive_key(dir)?;
+    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    let salt = Envelope::read(&enc, PURPOSE)?.salt;
+    let kek = Zeroizing::new(PHRASE.to_owned()).derive_passphrase_kek(&salt)?;
+    let other = Envelope::wrap((PURPOSE, &did), salt, &kek, &Key::new([3; 32]))?;
+    write_secret_json_atomic(&enc, &other)?;
+    let error = HomeKeyVault::unlock_existing(dir, Zeroizing::new(PHRASE.to_owned()), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("does not match the open Home key"),
+        "{error}"
+    );
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert!(HomeKeyVault::archive_key(dir)? == original);
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn inspect_agrees_with_status_readiness_loaders_and_object_line() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let principal = "person:local:owner";
+    let protection = crate::auth::store_test_principal_root_protection(dir, principal);
+    let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+    let list = serde_json::json!({
+        "op": "list",
+        "principal_id": principal,
+        "uri": protection.localhost_root,
+    });
+
+    let status = |dir: &Path| {
+        crate::api::gateway_local_control::home_security_command(
+            dir.to_owned(),
+            "status".into(),
+            Zeroizing::new(Vec::new()),
+            None,
+        )
+    };
+    let list_reply = |dir: &Path| crate::library::test_object_request(dir, &list);
+
+    HomeKeyVault::lock(dir);
+    let saved_start = fs::read(&enc)?;
+    fs::remove_file(&enc)?;
+    assert!(HomeKeyVault::inspect(dir).is_err());
+    assert!(status(dir).is_err());
+    assert!(crate::gateway_cmd::verify_ready_after_prepare(dir).is_err());
+    assert_archive_loaders_refuse(dir)?;
+    let missing = list_reply(dir);
+    assert_eq!(missing["status"], "ok", "{missing}");
+    fs::write(&enc, &saved_start)?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+
+    unlock_home(dir)?;
+    assert!(matches!(
+        HomeKeyVault::inspect(dir)?,
+        HomeKeyState::Unlocked(_)
+    ));
+    assert_eq!(status(dir), Ok(true));
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    load_or_create_recovery_archive_key(dir)?;
+    load_existing_recovery_archive_key(dir)?;
+    HomeKeyVault::lock(dir);
+    assert!(matches!(
+        HomeKeyVault::inspect(dir)?,
+        HomeKeyState::LockedWrapped(_)
+    ));
+    assert_eq!(status(dir), Ok(false));
+    crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+    assert_archive_loaders_refuse(dir)?;
+    assert_eq!(list_reply(dir)["status"], "ok");
+
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o644))?;
+    assert!(HomeKeyVault::inspect(dir).is_err());
+    assert!(status(dir).is_err());
+    assert!(crate::gateway_cmd::verify_ready_after_prepare(dir).is_err());
+    assert_archive_loaders_refuse(dir)?;
+    assert_eq!(list_reply(dir)["status"], "error");
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+
+    let saved = fs::read(&enc)?;
+    fs::write(&enc, b"{")?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+    assert!(HomeKeyVault::inspect(dir).is_err());
+    assert!(status(dir).is_err());
+    assert!(crate::gateway_cmd::verify_ready_after_prepare(dir).is_err());
+    assert_archive_loaders_refuse(dir)?;
+    assert_eq!(list_reply(dir)["status"], "error");
+    fs::write(&enc, &saved)?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+
+    let moved = dir.join("saved.enc");
+    fs::rename(&enc, &moved)?;
+    symlink(&moved, &enc)?;
+    assert!(HomeKeyVault::inspect(dir).is_err());
+    assert!(status(dir).is_err());
+    assert!(crate::gateway_cmd::verify_ready_after_prepare(dir).is_err());
+    assert_archive_loaders_refuse(dir)?;
+    assert_eq!(list_reply(dir)["status"], "error");
+    fs::remove_file(&enc)?;
+    fs::rename(&moved, &enc)?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+
+    unlock_home(dir)?;
+    let other = tempfile::tempdir()?;
+    elastos_identity::load_or_create_did(other.path())?;
+    unlock_home(other.path())?;
+    fs::copy(
+        recovery_archive_key_path(other.path())?.with_extension("key.enc"),
+        &enc,
+    )?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+    HomeKeyVault::lock(other.path());
+    assert!(HomeKeyVault::inspect(dir).is_err());
+    assert!(status(dir).is_err());
+    assert!(crate::gateway_cmd::verify_ready_after_prepare(dir).is_err());
+    assert!(load_or_create_recovery_archive_key(dir).is_err());
+    fs::write(&enc, &saved)?;
+    fs::set_permissions(&enc, fs::Permissions::from_mode(0o600))?;
+    HomeKeyVault::lock(dir);
     Ok(())
 }

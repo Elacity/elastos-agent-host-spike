@@ -580,6 +580,7 @@ mod off {
             !key_file.with_extension("").exists(),
             "the decision creates no plaintext archive key either"
         );
+        crate::auth::archive_custody::assert_no_archive_key_files(home.dir.path()).unwrap();
         assert_eq!(std::fs::read(agent_file(home.dir.path())).unwrap(), mixed);
     }
 

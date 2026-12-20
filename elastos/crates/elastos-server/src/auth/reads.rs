@@ -21,17 +21,24 @@ pub(super) fn note_lookup(state: bool) {
 
 /// Keep the original decrypted allocation through verification and dispatch.
 /// Moving an inline array could leave unowned copies on the stack.
-pub(crate) struct RootDataKey(zeroize::Zeroizing<Vec<u8>>);
+pub(crate) struct RootDataKey(crate::home_key_custody::SecretKey32);
 
 impl RootDataKey {
-    pub(crate) fn new(bytes: Vec<u8>, error: &'static str) -> anyhow::Result<Self> {
-        let key = Self(zeroize::Zeroizing::new(bytes));
-        anyhow::ensure!(key.0.len() == 32, error);
-        Ok(key)
+    pub(crate) fn new(
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+        error: &'static str,
+    ) -> anyhow::Result<Self> {
+        Ok(Self(crate::home_key_custody::SecretKey32::from_slice(
+            &bytes, error,
+        )?))
+    }
+
+    pub(crate) fn from_secret(key: crate::home_key_custody::SecretKey32) -> Self {
+        Self(key)
     }
 
     pub(crate) fn decode(encoded: &[u8]) -> Result<Self, hex::FromHexError> {
-        let mut key = Self(zeroize::Zeroizing::new(vec![0; 32]));
+        let mut key = Self(crate::home_key_custody::SecretKey32::default());
         hex::decode_to_slice(encoded, key.0.as_mut_slice())?;
         Ok(key)
     }
@@ -40,7 +47,7 @@ impl RootDataKey {
 impl std::ops::Deref for RootDataKey {
     type Target = [u8; 32];
     fn deref(&self) -> &Self::Target {
-        self.0.as_slice().try_into().expect("checked key length")
+        &self.0
     }
 }
 
@@ -53,9 +60,9 @@ impl std::fmt::Debug for RootDataKey {
 impl Drop for RootDataKey {
     fn drop(&mut self) {
         use zeroize::Zeroize;
-        self.0.as_mut_slice().zeroize();
+        self.0.zeroize();
         #[cfg(all(test, unix))]
-        crate::library::context_tests::observe_wipe(&self.0);
+        crate::library::context_tests::observe_wipe(self.0.as_slice());
     }
 }
 
@@ -644,58 +651,31 @@ pub(crate) fn configured_principal_roots_ready(
     })
 }
 
-#[cfg(unix)]
-pub(crate) struct ArchiveKeyState {
-    pub(crate) wrapped_path: Option<PathBuf>,
-    legacy_path: Option<PathBuf>,
-    pub(crate) locked: bool,
-}
-
-#[cfg(unix)]
-pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeyState> {
-    let plain = recovery_archive_key_path(data_dir)?;
-    let path = plain.with_extension("key.enc");
-    let wrapped_path =
-        observe_optional_regular_file_identity(&path, "wrapped recovery key")?.map(|_| path);
-    let legacy_path =
-        observe_optional_regular_file_identity(&plain, "recovery archive key")?.map(|_| plain);
-    Ok(ArchiveKeyState {
-        locked: legacy_path.is_some()
-            || (wrapped_path.is_some() && !crate::HomeKeyVault::is_unlocked(data_dir)),
-        wrapped_path,
-        legacy_path,
-    })
-}
-
 /// Validate the Home key once per snapshot, including Homes with no objects.
 /// Only startup readiness can defer opening a root's recovery archive.
 fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode> {
-    #[cfg(not(unix))]
-    let _ = data_dir;
-    #[cfg(unix)]
-    let key = archive_key_state(data_dir)?;
-    #[cfg(unix)]
-    if key.wrapped_path.is_some() || key.legacy_path.is_some() {
-        if key.locked {
+    use crate::home_key_custody::HomeKeyState;
+    match crate::HomeKeyVault::inspect(data_dir)? {
+        HomeKeyState::FreshUninitialized => Ok(PrincipalRootScanMode::Readiness),
+        HomeKeyState::LockedLegacyNeedsWrap | HomeKeyState::LockedWrapped(_) => {
             anyhow::ensure!(
-                cfg!(feature = "passphrase-unlock"),
+                crate::home_key_custody::passphrase_unlock_compiled(),
                 crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED
             );
+            Ok(PrincipalRootScanMode::LockedReadiness)
         }
-        if let Some(path) = key.wrapped_path {
+        HomeKeyState::Unlocked(_) => {
+            let path = recovery_archive_key_path(data_dir)?.with_extension("key.enc");
             use crate::home_key_custody::WrappedHomeKeyEnvelopeV1;
-
             ensure_regular_auth_parent(data_dir, path.parent().context("missing Auth directory")?)?;
             let envelope = WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive").context(
                 "Home cannot read the wrapped recovery key. Check its format and permissions.",
             )?;
             envelope.validate_structure()?;
-        }
-        if key.locked {
-            return Ok(PrincipalRootScanMode::LockedReadiness);
+            crate::HomeKeyVault::wrapped_archive_key(data_dir, &path)?;
+            Ok(PrincipalRootScanMode::Readiness)
         }
     }
-    Ok(PrincipalRootScanMode::Readiness)
 }
 
 fn readiness_from_snapshot(
@@ -854,33 +834,20 @@ pub(super) fn preflight_declared_principal_root_upgrade_with_state(
 /// Open the archive key that already seals a recovery kit. Never creates one.
 pub(crate) fn load_existing_recovery_archive_key(
     dir: &Path,
-) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
-    #[cfg(unix)]
-    {
-        super::recovery_archive_custody::load_existing_recovery_archive_key(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Err(super::unsupported_on_this_platform())
-    }
+) -> anyhow::Result<crate::home_key_custody::SecretKey32> {
+    super::archive_custody::load_existing_recovery_archive_key(dir)
 }
 
 #[cfg(test)]
 #[test]
 fn recovery_kit_from_archive_loads_archive_key_on_every_target() {
-    let source = include_str!("../auth.rs");
-    let start = source
-        .find("pub(crate) fn recovery_kit_from_archive(")
-        .expect("recovery_kit_from_archive");
-    let body = &source[start..start + 700];
+    let home = tempfile::tempdir().unwrap();
+    let error = load_existing_recovery_archive_key(home.path()).unwrap_err();
     assert!(
-        body.contains("reads::load_existing_recovery_archive_key(data_dir)"),
-        "recovery kit open must call the platform-safe archive-key loader"
-    );
-    assert!(
-        !body.contains("recovery_archive_custody::"),
-        "recovery kit open must not name the Unix-only custody module"
+        error.is::<crate::home_key_custody::HomeLockedError>()
+            || error.to_string().contains("unsupported")
+            || error.to_string().contains("Home key custody"),
+        "{error}"
     );
 }
 
@@ -1090,7 +1057,7 @@ mod locked_startup {
         let home = tempfile::tempdir()?;
         let dir = home.path();
         locked_root(dir)?;
-        let path = archive_key_state(dir)?.wrapped_path.unwrap();
+        let path = recovery_archive_key_path(dir)?.with_extension("key.enc");
         let mut envelope: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         envelope["ciphertext"] = "!".into();
         std::fs::write(path, serde_json::to_vec(&envelope)?)?;
@@ -1187,12 +1154,13 @@ mod locked_startup {
         crate::auth_state_files::open_new_secret_file(&plain)?.write_all(archive.as_ref())?;
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600))?;
         assert!(plain.is_file() && !enc.exists());
-        let state = archive_key_state(dir)?;
         assert!(
-            state.locked,
+            matches!(
+                HomeKeyVault::inspect(dir)?,
+                crate::home_key_custody::HomeKeyState::LockedLegacyNeedsWrap
+            ),
             "a legacy-only archive key must keep Home locked"
         );
-        assert!(state.legacy_path.is_some() && state.wrapped_path.is_none());
         let ready = configured_principal_roots_ready(dir, |_| Ok(vec![declaration]));
         let startup = verify_ready_after_prepare(dir);
         assert!(
@@ -1214,6 +1182,74 @@ mod locked_startup {
         assert_eq!(reply["status"], "error", "{reply}");
         assert_eq!(reply["message"], "home_locked", "{reply}");
         assert!(path.is_file());
+        crate::auth::archive_custody::assert_archive_loaders_refuse(dir)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "passphrase-unlock")]
+    #[test]
+    fn unlocked_readiness_fails_when_the_envelope_is_deleted_or_replaced() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let _ = locked_root(dir)?;
+        HomeKeyVault::unlock_for_test(dir)?;
+        crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+        let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+        let saved = std::fs::read(&enc)?;
+        std::fs::remove_file(&enc)?;
+        assert!(
+            crate::gateway_cmd::verify_ready_after_prepare(dir).is_err(),
+            "deleted envelope passed unlocked readiness"
+        );
+        std::fs::write(&enc, &saved)?;
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o600))?;
+        HomeKeyVault::unlock_for_test(dir)?;
+        let mut replaced = saved.clone();
+        replaced[0] ^= 1;
+        std::fs::write(&enc, &replaced)?;
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o600))?;
+        assert!(
+            crate::gateway_cmd::verify_ready_after_prepare(dir).is_err(),
+            "replaced envelope passed unlocked readiness"
+        );
+        HomeKeyVault::lock(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_and_migration_files_reject_special_and_executable_modes() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let _ = locked_root(dir)?;
+        crate::auth::prepare_principal_root_lifecycle(dir)?;
+        let lock =
+            crate::auth::auth_state_path(dir)?.with_file_name("principal-root-lifecycle.lock");
+        for mode in [0o1600, 0o2600, 0o4600, 0o700] {
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(mode))?;
+            let error = crate::auth::lock_principal_root_lifecycle(dir)
+                .expect_err("lifecycle lock accepted a non-0600 mode");
+            assert!(
+                error.to_string().contains("owner-only"),
+                "{mode:o}: {error}"
+            );
+        }
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600))?;
+        drop(crate::auth::lock_principal_root_lifecycle(dir)?);
+
+        let journal = crate::auth::auth_state_path(dir)?
+            .with_file_name("principal-root-migration-journal.json");
+        std::fs::write(&journal, b"{}")?;
+        for mode in [0o1600, 0o2600, 0o4600, 0o700] {
+            std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(mode))?;
+            let error = configured_principal_roots_ready(dir, |_| Ok(Vec::new()))
+                .expect_err("migration journal accepted a non-0600 mode");
+            assert!(
+                error.to_string().contains("owner-only") || error.to_string().contains("migration"),
+                "{mode:o}: {error}"
+            );
+        }
         Ok(())
     }
 }

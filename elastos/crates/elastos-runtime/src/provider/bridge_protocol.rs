@@ -9,7 +9,7 @@ use super::registry::ProviderError;
 /// The server owns the request line and can wipe it after the pipe write.
 pub struct ObjectLine {
     pub wire: Box<dyn std::ops::Deref<Target = String> + Send>,
-    pub parent_lifecycle: Option<Box<dyn Send>>,
+    pub parent_lifecycle: Box<dyn Send>,
 }
 
 /// Request from runtime to provider capsule

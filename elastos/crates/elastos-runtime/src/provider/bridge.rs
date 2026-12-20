@@ -2986,7 +2986,7 @@ impl ProviderBridge {
                         Err(reply) => return Ok(reply),
                     };
                     io.writer.write_all(line.wire.as_bytes()).await.map_err(BridgeError::Io)?;
-                    line.parent_lifecycle
+                    Some(line.parent_lifecycle)
                 } else {
                     io.writer.write_all(json.as_bytes()).await.map_err(BridgeError::Io)?;
                     None
@@ -3575,7 +3575,7 @@ mod tests {
             .object_admission
             .set(Arc::new(move |_| Ok(ObjectLine {
                 wire: Box::new(once.lock().unwrap().take().unwrap()),
-                parent_lifecycle: None,
+                parent_lifecycle: Box::new(()),
             })))
             .is_ok());
         let serve = async {

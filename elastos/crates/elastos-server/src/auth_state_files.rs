@@ -242,10 +242,21 @@ thread_local! {
     static SECRET_MODE_NARROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Exact owner-only file mode. Special bits (`0o1600`, `0o2600`, `0o4600`) fail.
+#[cfg(unix)]
+pub(crate) fn is_exact_private_file_mode(mode: u32) -> bool {
+    mode & 0o7777 == 0o600
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_exact_private_file_mode(_mode: u32) -> bool {
+    false
+}
+
 #[cfg(unix)]
 fn restrict_open_file_mode(file: &File, mode: u32) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let current = file.metadata()?.permissions().mode() & 0o777;
+    let current = file.metadata()?.permissions().mode() & 0o7777;
     if current == mode {
         return Ok(());
     }
@@ -504,9 +515,46 @@ pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
         anyhow::ensure!(inspect().with_context(remedy)? == 0o600, "{}", remedy());
         tracing::warn!("Runtime restored permissions 0600 on the recovery archive key");
     } else {
-        anyhow::ensure!(mode == 0o600, "{}", remedy());
+        anyhow::ensure!(is_exact_private_file_mode(mode), "{}", remedy());
     }
     Ok(file)
+}
+
+/// Open a private file after descriptor checks. `allow_legacy_0644_repair`
+/// is the one path that may restore a legacy plaintext archive key to 0600.
+#[cfg(unix)]
+pub(crate) fn open_verified_private_file(
+    path: &Path,
+    allow_legacy_0644_repair: bool,
+) -> anyhow::Result<File> {
+    if allow_legacy_0644_repair {
+        return open_secret_key(path);
+    }
+    anyhow::ensure!(
+        !elastos_identity::object_helper_process(),
+        OBJECT_HELPER_RECOVERY_KEY_REFUSAL
+    );
+    let mut options = OpenOptions::new();
+    options.read(true);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to read private file {path:?}"))?;
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let mode = check_secret_key_metadata(&file.metadata()?, uid)?;
+    anyhow::ensure!(
+        is_exact_private_file_mode(mode),
+        "private file must be owner-only with one link"
+    );
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_verified_private_file(
+    _path: &Path,
+    _allow_legacy_0644_repair: bool,
+) -> anyhow::Result<File> {
+    Err(unsupported_on_this_platform())
 }
 
 #[cfg(unix)]
@@ -1063,5 +1111,30 @@ mod tests {
             answer.recv_timeout(std::time::Duration::from_secs(60)),
             Ok(Ok(()))
         );
+    }
+
+    #[test]
+    fn exact_private_file_mode_rejects_special_bits_and_restrict_clears_them() {
+        for mode in [0o4600, 0o2600, 0o1600, 0o640, 0o400, 0o700] {
+            assert!(!super::is_exact_private_file_mode(mode), "{mode:o}");
+        }
+        assert!(super::is_exact_private_file_mode(0o600));
+        assert!(super::is_exact_private_file_mode(0o100600));
+        for start in [0o1600, 0o2600, 0o4600] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("secret");
+            write_mode(&path, b"secret", start);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            set_open_secret_file_permissions(&file).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o7777,
+                0o600,
+                "started {start:o}"
+            );
+        }
     }
 }

@@ -593,11 +593,73 @@ impl ObjectProviderRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ObjectOpRoute {
+    Coordinator,
+    SpacesOnly,
+    Helper,
+}
+
 impl ObjectProviderRequest {
     /// A buy the Marketplace page asks for (`buy`, `buy_offer`): its answers
     /// must never carry this Home's account (D14, R31).
     fn is_marketplace_buy(&self) -> bool {
         matches!(self, Self::Buy { .. } | Self::BuyOffer { .. })
+    }
+
+    fn route(&self) -> ObjectOpRoute {
+        match self {
+            Self::Publish { .. }
+            | Self::PublishProgress { .. }
+            | Self::Unpublish { .. }
+            | Self::Repair { .. }
+            | Self::DiscardProtection { .. }
+            | Self::UnfinishedProtections { .. }
+            | Self::ListRuntimeCustody { .. }
+            | Self::ImportRuntimeCustody { .. }
+            | Self::Buy { .. }
+            | Self::BuyOffer { .. }
+            | Self::DownloadOwnedCopy { .. }
+            | Self::OpenViewer { .. }
+            | Self::ReadViewer { .. }
+            | Self::CloseViewer { .. } => ObjectOpRoute::Coordinator,
+            Self::Sync { .. } => ObjectOpRoute::SpacesOnly,
+            Self::Roots { .. }
+            | Self::List { .. }
+            | Self::Stat { .. }
+            | Self::Read { .. }
+            | Self::Download { .. }
+            | Self::ExtractArchive { .. }
+            | Self::ArchiveEntries { .. }
+            | Self::ArchivePreviewEntry { .. }
+            | Self::ArchiveExtractEntries { .. }
+            | Self::CompressArchive { .. }
+            | Self::Write { .. }
+            | Self::Mkdir { .. }
+            | Self::Rename { .. }
+            | Self::Move { .. }
+            | Self::Copy { .. }
+            | Self::Trash { .. }
+            | Self::Restore { .. }
+            | Self::DeletePermanently { .. }
+            | Self::EmptyTrash { .. }
+            | Self::Status { .. }
+            | Self::Events { .. }
+            | Self::Share { .. }
+            | Self::SharedAccess { .. } => ObjectOpRoute::Helper,
+        }
+    }
+}
+
+struct ObjectLifecycleGuards {
+    local: crate::host_lock::FileLock,
+    parent: Option<crate::host_lock::FileLock>,
+}
+
+impl Drop for ObjectLifecycleGuards {
+    fn drop(&mut self) {
+        let _ = &self.local;
+        let _ = &self.parent;
     }
 }
 
@@ -895,6 +957,9 @@ impl Provider for ObjectProvider {
                 };
                 library_repair_in_context(&data_dir, registry, &context, &uri).await
             }
+            ObjectProviderRequest::PublishProgress { principal_id, uri } => {
+                library_publish_progress(&data_dir, &principal_id, &uri)
+            }
             request @ (ObjectProviderRequest::ListRuntimeCustody { .. }
             | ObjectProviderRequest::ImportRuntimeCustody { .. }
             | ObjectProviderRequest::DiscardProtection { .. }
@@ -920,7 +985,15 @@ impl Provider for ObjectProvider {
                 )
                 .await
             }
-            request => handle_library_request_serialized(data_dir, request).await,
+            request => match request.route() {
+                ObjectOpRoute::Coordinator => Err(anyhow!(
+                    "library content operation requires Runtime content coordinator"
+                )),
+                ObjectOpRoute::SpacesOnly => {
+                    Err(anyhow!("library sync is only supported for Spaces objects"))
+                }
+                ObjectOpRoute::Helper => handle_library_request_serialized(data_dir, request).await,
+            },
         };
 
         Ok(match result {
@@ -948,11 +1021,6 @@ pub fn bind_object_bridge(
         .map_err(|_| BridgeError::Refused("object bridge already bound".into()))
 }
 
-#[cfg(all(unix, test))]
-fn private_archive_key_mode(mode: u32) -> bool {
-    mode & 0o7777 == 0o600
-}
-
 #[cfg(any(unix, test))]
 fn object_line(
     data_dir: &Path,
@@ -963,55 +1031,54 @@ fn object_line(
     let mut request: Value = serde_json::from_str(line)?;
     let op = Op::deserialize(&request)?;
     // Coordinator ops stay in Runtime. Refuse before Auth or key unwrap.
-    if matches!(
-        op,
-        Op::Publish { .. }
-            | Op::PublishProgress { .. }
-            | Op::Unpublish { .. }
-            | Op::Repair { .. }
-            | Op::DiscardProtection { .. }
-            | Op::UnfinishedProtections { .. }
-            | Op::ListRuntimeCustody { .. }
-            | Op::ImportRuntimeCustody { .. }
-            | Op::Buy { .. }
-            | Op::BuyOffer { .. }
-            | Op::DownloadOwnedCopy { .. }
-            | Op::OpenViewer { .. }
-            | Op::ReadViewer { .. }
-            | Op::CloseViewer { .. }
-    ) {
-        anyhow::bail!("library content operation requires Runtime content coordinator");
-    }
-    if matches!(op, Op::Sync { .. }) {
-        anyhow::bail!("library sync is only supported for Spaces objects");
+    match op.route() {
+        ObjectOpRoute::Coordinator => {
+            anyhow::bail!("library content operation requires Runtime content coordinator");
+        }
+        ObjectOpRoute::SpacesOnly => {
+            anyhow::bail!("library sync is only supported for Spaces objects");
+        }
+        ObjectOpRoute::Helper => {}
     }
     let principal = op.principal_id();
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
     let mut key = None;
-    // Bridge I/O -> local lifecycle -> parent lifecycle. Both file locks
-    // are nonblocking (0 ms). Snapshot only after locking. The bridge
-    // keeps the guards through the reply, including lazy migration.
+    // Lock order: local lifecycle, then HomeKeyVault LOCKS, then the Auth
+    // directory flock inside inspect. Lifecycle locks are nonblocking (0 ms).
+    // Snapshot only after locking. The bridge keeps the guards through the
+    // reply, including lazy migration.
     let local = auth::lock_principal_root_lifecycle(data_dir)?;
     let mut parent_lifecycle = None;
     let protection = auth::load_principal_root_protection(data_dir, principal, root)?;
     // A wrapped Home always takes its key from the vault. Locking after
     // this snapshot makes key acquisition return HomeLockedError too.
-    #[cfg(unix)]
-    let archive = protection
-        .as_ref()
-        .map(|_| auth::reads::archive_key_state(data_dir))
-        .transpose()?;
-    #[cfg(unix)]
-    let locked = archive.as_ref().is_some_and(|state| state.locked);
-    #[cfg(not(unix))]
-    let locked = false;
+    let locked = if protection.is_some() {
+        match crate::HomeKeyVault::inspect(data_dir) {
+            Ok(crate::home_key_custody::HomeKeyState::Unlocked(_))
+            | Ok(crate::home_key_custody::HomeKeyState::FreshUninitialized) => false,
+            Ok(
+                crate::home_key_custody::HomeKeyState::LockedWrapped(_)
+                | crate::home_key_custody::HomeKeyState::LockedLegacyNeedsWrap,
+            ) => true,
+            Err(error)
+                if matches!(op, Op::List { .. } | Op::Stat { .. })
+                    && error
+                        .to_string()
+                        .contains(crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING) =>
+            {
+                true
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        false
+    };
     let access = if matches!(op, Op::Roots { .. })
         || locked && matches!(op, Op::List { .. } | Op::Stat { .. })
     {
         json!({"mode":"metadata"})
     } else if let Some(protection) = protection {
-        #[cfg(unix)]
         if locked {
             return Err(crate::home_key_custody::HomeLockedError.into());
         }
@@ -1047,7 +1114,10 @@ fn object_line(
     );
     Ok(elastos_runtime::provider::bridge::ObjectLine {
         wire: Box::new(KeyText(wire)),
-        parent_lifecycle: Some(Box::new((local, parent_lifecycle))),
+        parent_lifecycle: Box::new(ObjectLifecycleGuards {
+            local,
+            parent: parent_lifecycle,
+        }),
     })
 }
 
@@ -1208,27 +1278,14 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, mut raw: Value) -> Va
         Err(err) => return provider_error("invalid_request", &err.to_string()),
     };
 
-    let result = match request {
-        ObjectProviderRequest::Publish { .. }
-        | ObjectProviderRequest::PublishProgress { .. }
-        | ObjectProviderRequest::Unpublish { .. }
-        | ObjectProviderRequest::Repair { .. }
-        | ObjectProviderRequest::DiscardProtection { .. }
-        | ObjectProviderRequest::UnfinishedProtections { .. }
-        | ObjectProviderRequest::ListRuntimeCustody { .. }
-        | ObjectProviderRequest::ImportRuntimeCustody { .. }
-        | ObjectProviderRequest::Buy { .. }
-        | ObjectProviderRequest::BuyOffer { .. }
-        | ObjectProviderRequest::DownloadOwnedCopy { .. }
-        | ObjectProviderRequest::OpenViewer { .. }
-        | ObjectProviderRequest::ReadViewer { .. }
-        | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
+    let result = match request.route() {
+        ObjectOpRoute::Coordinator => Err(anyhow!(
             "library content operation requires Runtime content coordinator"
         )),
-        ObjectProviderRequest::Sync { .. } => {
+        ObjectOpRoute::SpacesOnly => {
             Err(anyhow!("library sync is only supported for Spaces objects"))
         }
-        request => context.and_then(|mut context| {
+        ObjectOpRoute::Helper => context.and_then(|mut context| {
             context.authority.bind(key)?;
             handle_library_request_in_context(data_dir, &context, request)
         }),
@@ -1443,6 +1500,13 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             Ok(data) => provider_ok(data),
             Err(err) => provider_error_from("library_error", &err),
         };
+    }
+
+    if request.route() == ObjectOpRoute::SpacesOnly {
+        return provider_error(
+            "library_error",
+            "library sync is only supported for Spaces objects",
+        );
     }
 
     let result = match request {
@@ -5378,7 +5442,7 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
 
 pub fn object_helper_init_extra(_data_dir: &Path, did: &str) -> anyhow::Result<Value> {
     #[cfg(unix)]
-    crate::auth::recovery_archive_custody::prepare_object_helper_key(_data_dir)?;
+    crate::auth::archive_custody::prepare_object_helper_key(_data_dir)?;
     Ok(json!({ "runtime_did": did }))
 }
 
@@ -10240,7 +10304,11 @@ pub fn reconcile_published_cids(data_dir: &Path) {
 
 fn rebuild_published_cids(data_dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
-    if crate::auth::reads::archive_key_state(data_dir)?.locked {
+    if matches!(
+        crate::HomeKeyVault::inspect(data_dir)?,
+        crate::home_key_custody::HomeKeyState::LockedWrapped(_)
+            | crate::home_key_custody::HomeKeyState::LockedLegacyNeedsWrap
+    ) {
         return Err(crate::home_key_custody::HomeLockedError.into());
     }
     let principals: BTreeSet<String> = crate::auth::list_passkey_principals(data_dir)?
@@ -15992,6 +16060,100 @@ mod r5a_tests {
             .join(protection.localhost_root.trim_start_matches("localhost://"))
             .join("Notes/kept")
             .exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn object_provider_routes_publish_progress_and_sync_the_same_on_every_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let progress = json!({
+            "op": "publish_progress",
+            "principal_id": "person:local:route",
+            "uri": "localhost://Users/route/Documents/a.txt"
+        });
+        let sync = json!({
+            "op": "sync",
+            "principal_id": "person:local:route",
+            "uri": "localhost://Users/route/Documents/a.txt"
+        });
+        let progress_req = ObjectProviderRequest::deserialize(&progress).unwrap();
+        let sync_req = ObjectProviderRequest::deserialize(&sync).unwrap();
+        assert_eq!(progress_req.route(), ObjectOpRoute::Coordinator);
+        assert_eq!(sync_req.route(), ObjectOpRoute::SpacesOnly);
+
+        let line_progress = object_line(temp.path(), &progress.to_string())
+            .err()
+            .expect("object_line refuses PublishProgress");
+        assert!(
+            line_progress
+                .to_string()
+                .contains("Runtime content coordinator"),
+            "{line_progress}"
+        );
+        let line_sync = object_line(temp.path(), &sync.to_string())
+            .err()
+            .expect("object_line refuses Sync");
+        assert!(
+            line_sync
+                .to_string()
+                .contains("library sync is only supported for Spaces objects"),
+            "{line_sync}"
+        );
+
+        let raw_progress = handle_object_provider_raw_request(temp.path(), progress.clone());
+        assert_eq!(raw_progress["status"], "error", "{raw_progress}");
+        assert!(
+            raw_progress["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Runtime content coordinator"),
+            "{raw_progress}"
+        );
+        let raw_sync = handle_object_provider_raw_request(temp.path(), sync.clone());
+        assert_eq!(raw_sync["status"], "error", "{raw_sync}");
+        assert!(
+            raw_sync["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("library sync is only supported for Spaces objects"),
+            "{raw_sync}"
+        );
+
+        let provider = ObjectProvider::new(temp.path().to_path_buf(), Arc::downgrade(&registry));
+        let send_sync = provider.send_raw(&sync).await.unwrap();
+        assert_eq!(send_sync["status"], "error", "{send_sync}");
+        assert!(
+            send_sync["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("library sync is only supported for Spaces objects"),
+            "{send_sync}"
+        );
+        let send_progress = provider.send_raw(&progress).await.unwrap();
+        assert_ne!(
+            send_progress["message"].as_str().unwrap_or(""),
+            "library content operation requires Runtime content coordinator",
+            "send_raw must not drop PublishProgress onto the helper path: {send_progress}"
+        );
+
+        let runtime_sync =
+            handle_object_provider_runtime_request(temp.path(), registry.clone(), &sync).await;
+        assert_eq!(runtime_sync["status"], "error", "{runtime_sync}");
+        assert!(
+            runtime_sync["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("library sync is only supported for Spaces objects"),
+            "{runtime_sync}"
+        );
+        let runtime_progress =
+            handle_object_provider_runtime_request(temp.path(), registry, &progress).await;
+        assert_ne!(
+            runtime_progress["message"].as_str().unwrap_or(""),
+            "library content operation requires Runtime content coordinator",
+            "runtime request must keep PublishProgress on the coordinator: {runtime_progress}"
+        );
     }
 }
 

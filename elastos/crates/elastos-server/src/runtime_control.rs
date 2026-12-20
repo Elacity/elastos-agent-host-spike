@@ -47,6 +47,23 @@ pub const RUNTIME_KIND_GATEWAY: &str = "gateway";
 pub const RUNTIME_KIND_MANAGED_IDENTITY: &str = "managed-identity";
 pub const RUNTIME_KIND_MANAGED_CHAT: &str = "managed-chat";
 pub const RUNTIME_KIND_MANAGED_HOME: &str = "managed-home";
+
+pub fn serve_is_subordinate_runtime() -> bool {
+    std::env::var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
+        .ok()
+        .as_deref()
+        == Some("1")
+        || std::env::var("ELASTOS_RUNTIME_KIND")
+            .ok()
+            .is_some_and(|kind| {
+                matches!(
+                    kind.as_str(),
+                    RUNTIME_KIND_MANAGED_IDENTITY
+                        | RUNTIME_KIND_MANAGED_CHAT
+                        | RUNTIME_KIND_MANAGED_HOME
+                )
+            })
+}
 pub const OPERATOR_RUNTIME_REQUIRED_MESSAGE: &str =
     "This command requires a running runtime.\n\n  elastos serve\n\nThen run this command again.";
 pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TERMINAL";
@@ -533,8 +550,15 @@ pub enum AttachableRuntimeKind {
 impl AttachableRuntimeKind {
     pub(crate) fn coord_path(self, data_dir: &Path) -> PathBuf {
         match self {
-            Self::Operator => runtime_coord_path(data_dir),
+            Self::Operator => data_dir.join("runtime-coords.json"),
             Self::Gateway => gateway_runtime_coord_path(data_dir),
+        }
+    }
+
+    fn expected_kind(self) -> &'static str {
+        match self {
+            Self::Operator => RUNTIME_KIND_OPERATOR,
+            Self::Gateway => RUNTIME_KIND_GATEWAY,
         }
     }
 
@@ -590,14 +614,37 @@ pub(crate) fn pid_is_alive(pid: u32) -> bool {
 
 #[cfg(any(unix, test))]
 fn managed_runtime_coord_path(data_dir: &Path, runtime_kind: &str) -> PathBuf {
-    if runtime_kind == RUNTIME_KIND_MANAGED_HOME {
-        return home_runtime_coord_path(data_dir);
+    match runtime_kind {
+        RUNTIME_KIND_MANAGED_HOME => home_runtime_coord_path(data_dir),
+        RUNTIME_KIND_MANAGED_CHAT => chat_runtime_coord_path(data_dir),
+        RUNTIME_KIND_MANAGED_IDENTITY => identity_runtime_coord_path(data_dir),
+        _ => data_dir.join("runtime-coords.json"),
     }
-    runtime_coord_path(data_dir)
 }
 
 pub fn home_runtime_coord_path(data_dir: &Path) -> PathBuf {
     data_dir.join("home-runtime-coords.json")
+}
+
+pub fn chat_runtime_coord_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("chat-runtime-coords.json")
+}
+
+pub fn identity_runtime_coord_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("identity-runtime-coords.json")
+}
+
+pub fn serve_runtime_coord_path(data_dir: &Path, runtime_kind: &str) -> PathBuf {
+    if let Some(path) = std::env::var_os("ELASTOS_RUNTIME_COORDS_FILE") {
+        return PathBuf::from(path);
+    }
+    match runtime_kind {
+        RUNTIME_KIND_MANAGED_HOME => home_runtime_coord_path(data_dir),
+        RUNTIME_KIND_MANAGED_CHAT => chat_runtime_coord_path(data_dir),
+        RUNTIME_KIND_MANAGED_IDENTITY => identity_runtime_coord_path(data_dir),
+        RUNTIME_KIND_GATEWAY => gateway_runtime_coord_path(data_dir),
+        _ => data_dir.join("runtime-coords.json"),
+    }
 }
 
 #[cfg(any(unix, test))]
@@ -734,15 +781,7 @@ pub fn write_runtime_coords(path: &Path, coords: &RuntimeCoords) -> anyhow::Resu
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let data = serde_json::to_vec_pretty(coords)?;
-    std::fs::write(path, &data)?;
-    // Restrict to owner-only (contains attach secret).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    write_private_runtime_coords_atomically(path, coords)
 }
 
 #[cfg(windows)]
@@ -855,7 +894,10 @@ pub(crate) fn read_private_runtime_coord_bytes(path: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-        if metadata.mode() & 0o777 != 0o600 || metadata.uid() != unsafe { libc::geteuid() } {
+        if !crate::auth_state_files::is_exact_private_file_mode(metadata.mode())
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+        {
             return None;
         }
         let mut options = std::fs::OpenOptions::new();
@@ -863,8 +905,9 @@ pub(crate) fn read_private_runtime_coord_bytes(path: &Path) -> Option<Vec<u8>> {
         let file = options.open(path).ok()?;
         let opened_metadata = file.metadata().ok()?;
         if !opened_metadata.is_file()
-            || opened_metadata.mode() & 0o777 != 0o600
+            || !crate::auth_state_files::is_exact_private_file_mode(opened_metadata.mode())
             || opened_metadata.uid() != unsafe { libc::geteuid() }
+            || opened_metadata.nlink() != 1
         {
             return None;
         }
@@ -951,50 +994,128 @@ fn arm_coords_before_remove(path: &Path) -> CoordsRemovePause {
     handed
 }
 
-pub async fn read_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
-    let data = std::fs::read(path).ok()?;
-    let coords: RuntimeCoords = serde_json::from_slice(&data).ok()?;
-    validate_runtime_coords(path, &data, coords).await
+/// One private read of a coordinate file, classified without collapsing
+/// distinct process states into `None`.
+#[derive(Debug)]
+pub enum CoordProbe {
+    Absent,
+    StaleRemoved,
+    OtherKind(String),
+    InvalidCustody(String),
+    Unreachable { pid: u32, reason: String },
+    Ready(RuntimeCoords),
 }
 
-/// Removes the file only when it still holds the bytes this call judged.
-async fn validate_runtime_coords(
-    path: &Path,
-    judged: &[u8],
-    coords: RuntimeCoords,
-) -> Option<RuntimeCoords> {
+enum PrivateCoordBytes {
+    Absent,
+    Invalid(String),
+    Bytes(Vec<u8>),
+}
+
+fn read_private_runtime_coord_bytes_classified(path: &Path) -> PrivateCoordBytes {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PrivateCoordBytes::Absent,
+        Err(error) => PrivateCoordBytes::Invalid(error.to_string()),
+        Ok(_) => match read_private_runtime_coord_bytes(path) {
+            Some(data) => PrivateCoordBytes::Bytes(data),
+            None => PrivateCoordBytes::Invalid(
+                "runtime coordinates failed the private-file check".into(),
+            ),
+        },
+    }
+}
+
+pub async fn probe_runtime_coords(path: &Path, expected_kind: Option<&str>) -> CoordProbe {
+    let data = match read_private_runtime_coord_bytes_classified(path) {
+        PrivateCoordBytes::Absent => return CoordProbe::Absent,
+        PrivateCoordBytes::Invalid(reason) => return CoordProbe::InvalidCustody(reason),
+        PrivateCoordBytes::Bytes(data) => data,
+    };
+    let coords: RuntimeCoords = match serde_json::from_slice(&data) {
+        Ok(coords) => coords,
+        Err(error) => return CoordProbe::InvalidCustody(error.to_string()),
+    };
     if !pid_is_alive(coords.pid) {
         #[cfg(test)]
         pause_before_coords_remove(path).await;
-        if std::fs::read(path).ok().as_deref() == Some(judged) {
+        if read_private_runtime_coord_bytes(path).as_deref() == Some(data.as_slice()) {
             let _ = std::fs::remove_file(path);
         }
-        return None;
+        return CoordProbe::StaleRemoved;
     }
-    // A blank attach secret never proves a runtime (upstream 2.0.2). Unlike a
-    // failed health or attach read it is not transient, so the file goes, and
-    // still only while it holds the bytes this call judged.
     if coords.attach_secret.is_empty() {
-        if std::fs::read(path).ok().as_deref() == Some(judged) {
+        if read_private_runtime_coord_bytes(path).as_deref() == Some(data.as_slice()) {
             let _ = std::fs::remove_file(path);
         }
-        return None;
+        return CoordProbe::InvalidCustody(
+            "runtime coordinates have an empty attach secret".into(),
+        );
     }
-    let api_base = LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
-    let client = crate::tls_provider::reqwest_client_builder()
+    if let Some(expected) = expected_kind {
+        if coords.runtime_kind != expected {
+            return CoordProbe::OtherKind(coords.runtime_kind);
+        }
+    }
+    let api_base = match LoopbackHttpBaseUrl::parse(&coords.api_url) {
+        Ok(base) => base,
+        Err(error) => {
+            return CoordProbe::Unreachable {
+                pid: coords.pid,
+                reason: error.to_string(),
+            };
+        }
+    };
+    let client = match crate::tls_provider::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
-        .ok()?;
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return CoordProbe::Unreachable {
+                pid: coords.pid,
+                reason: error.to_string(),
+            };
+        }
+    };
+    let health_url = match api_base.join("/api/health") {
+        Ok(url) => url,
+        Err(error) => {
+            return CoordProbe::Unreachable {
+                pid: coords.pid,
+                reason: error.to_string(),
+            };
+        }
+    };
     let healthy = client
-        .get(api_base.join("/api/health").ok()?)
+        .get(health_url)
         .send()
         .await
         .ok()
         .is_some_and(|response| response.status().is_success());
-    if !healthy || !attach_secret_matches(&client, &api_base, &coords.attach_secret).await {
-        return None;
+    if !healthy {
+        return CoordProbe::Unreachable {
+            pid: coords.pid,
+            reason: "health check failed".into(),
+        };
     }
-    Some(coords)
+    if !attach_secret_matches(&client, &api_base, &coords.attach_secret).await {
+        return CoordProbe::Unreachable {
+            pid: coords.pid,
+            reason: "attach secret was refused".into(),
+        };
+    }
+    CoordProbe::Ready(coords)
+}
+
+pub async fn read_runtime_coords(path: &Path) -> Option<RuntimeCoords> {
+    match probe_runtime_coords(path, None).await {
+        CoordProbe::Ready(coords) => Some(coords),
+        CoordProbe::Absent
+        | CoordProbe::StaleRemoved
+        | CoordProbe::OtherKind(_)
+        | CoordProbe::InvalidCustody(_)
+        | CoordProbe::Unreachable { .. } => None,
+    }
 }
 
 async fn attach_secret_matches(
@@ -1087,16 +1208,20 @@ pub async fn read_attachable_runtime_coords(
     data_dir: &Path,
     runtime_kind: AttachableRuntimeKind,
 ) -> Option<RuntimeCoords> {
-    let path = runtime_kind.coord_path(data_dir);
-    let coords = match runtime_kind {
-        AttachableRuntimeKind::Operator => read_runtime_coords(&path).await?,
-        AttachableRuntimeKind::Gateway => {
-            let data = read_private_runtime_coord_bytes(&path)?;
-            let coords = serde_json::from_slice(&data).ok()?;
-            validate_runtime_coords(&path, &data, coords).await?
-        }
-    };
-    runtime_kind.matches(&coords).then_some(coords)
+    match probe_runtime_coords(
+        &runtime_kind.coord_path(data_dir),
+        Some(runtime_kind.expected_kind()),
+    )
+    .await
+    {
+        CoordProbe::Ready(coords) if runtime_kind.matches(&coords) => Some(coords),
+        CoordProbe::Ready(_)
+        | CoordProbe::Absent
+        | CoordProbe::StaleRemoved
+        | CoordProbe::OtherKind(_)
+        | CoordProbe::InvalidCustody(_)
+        | CoordProbe::Unreachable { .. } => None,
+    }
 }
 
 /// Every running process that may hold this Home's open key. A process that
@@ -1107,26 +1232,17 @@ pub async fn running_home_key_holders(data_dir: &Path) -> anyhow::Result<Vec<Run
         (AttachableRuntimeKind::Gateway, "gateway"),
         (AttachableRuntimeKind::Operator, "operator"),
     ] {
-        if let Some(coords) = read_attachable_runtime_coords(data_dir, kind).await {
-            holders.push(coords);
-        } else if coord_file_may_name_live_process(&kind.coord_path(data_dir)) {
-            anyhow::bail!(
-                "Home's {name} process is running but did not answer. Try again, or restart Home."
-            );
+        match probe_runtime_coords(&kind.coord_path(data_dir), Some(kind.expected_kind())).await {
+            CoordProbe::Absent | CoordProbe::StaleRemoved | CoordProbe::OtherKind(_) => {}
+            CoordProbe::Ready(coords) => holders.push(coords),
+            CoordProbe::InvalidCustody(_) | CoordProbe::Unreachable { .. } => {
+                anyhow::bail!(
+                    "Home's {name} process is running but did not answer. Try again, or restart Home."
+                );
+            }
         }
     }
     Ok(holders)
-}
-
-/// Discovery removes the file of a stopped process. A file it leaves, or one
-/// it cannot read, may still belong to a running process.
-fn coord_file_may_name_live_process(path: &Path) -> bool {
-    match std::fs::read(path) {
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-        Ok(data) => serde_json::from_slice::<RuntimeCoords>(&data)
-            .ok()
-            .is_none_or(|coords| pid_is_alive(coords.pid)),
-    }
 }
 
 /// Tokens returned by the attach endpoint.
@@ -1990,6 +2106,15 @@ mod tests {
     use super::*;
     use axum::{routing::get, Json, Router};
 
+    fn write_coord_fixture(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     // A Runtime on a Jetson is ready after 49-79 s; every managed start waits
     // RUNTIME_READY_TIMEOUT for it, and stops waiting once that budget is spent.
     #[tokio::test(start_paused = true)]
@@ -2196,9 +2321,9 @@ mod tests {
     async fn managed_runtime_ready_requires_runtime_health() {
         let temp_dir = tempfile::tempdir().unwrap();
         let coords_path = temp_dir.path().join("runtime-coords.json");
-        std::fs::write(
+        write_coord_fixture(
             &coords_path,
-            serde_json::to_vec_pretty(&serde_json::json!({
+            &serde_json::to_vec_pretty(&serde_json::json!({
                 "api_url": "http://127.0.0.1:9",
                 "attach_secret": "secret",
                 "pid": 1,
@@ -2207,8 +2332,7 @@ mod tests {
                 "policy_sha256": "",
             }))
             .unwrap(),
-        )
-        .unwrap();
+        );
 
         let ready = managed_runtime_ready(&coords_path, env!("ELASTOS_VERSION")).await;
         assert!(ready.is_none());
@@ -2220,17 +2344,15 @@ mod tests {
     async fn a_pid_that_names_no_process_is_not_a_live_owner() {
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join("bad-url.json");
-        std::fs::write(
+        write_coord_fixture(
             &bad,
             br#"{"api_url":"http://192.0.2.1:9","attach_secret":"dummy-fixture","pid":0}"#,
-        )
-        .unwrap();
+        );
         let good = dir.path().join("good-url.json");
-        std::fs::write(
+        write_coord_fixture(
             &good,
             br#"{"api_url":"http://127.0.0.1:9","attach_secret":"dummy-fixture","pid":0}"#,
-        )
-        .unwrap();
+        );
         assert!(read_runtime_coords(&bad).await.is_none());
         assert!(read_runtime_coords(&good).await.is_none());
         assert!(
@@ -2252,14 +2374,14 @@ mod tests {
         let judged = br#"{"api_url":"http://127.0.0.1:9","attach_secret":"judged","pid":0}"#;
         let replacement =
             br#"{"api_url":"http://127.0.0.1:9","attach_secret":"live-owner","pid":1}"#;
-        std::fs::write(&path, judged).unwrap();
+        write_coord_fixture(&path, judged);
         let pause = super::arm_coords_before_remove(&path);
         let path_for_read = path.clone();
         let task = tokio::spawn(async move { read_runtime_coords(&path_for_read).await });
         tokio::time::timeout(std::time::Duration::from_secs(2), pause.entered.notified())
             .await
             .expect("coords validation did not pause before remove");
-        std::fs::write(&path, replacement).unwrap();
+        write_coord_fixture(&path, replacement);
         pause.release.notify_one();
         let read = tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
@@ -2303,9 +2425,9 @@ mod tests {
 
         let temp_dir = tempfile::tempdir().unwrap();
         let coords_path = temp_dir.path().join("runtime-coords.json");
-        std::fs::write(
+        write_coord_fixture(
             &coords_path,
-            serde_json::to_vec_pretty(&serde_json::json!({
+            &serde_json::to_vec_pretty(&serde_json::json!({
                 "api_url": format!("http://{}", addr),
                 "attach_secret": "secret",
                 "pid": 1,
@@ -2314,8 +2436,7 @@ mod tests {
                 "policy_sha256": "",
             }))
             .unwrap(),
-        )
-        .unwrap();
+        );
 
         let mut ready = None;
         for _ in 0..20 {
@@ -2342,17 +2463,16 @@ mod tests {
         });
         let temp_dir = tempfile::tempdir().unwrap();
         let coords_path = temp_dir.path().join("runtime-coords.json");
-        std::fs::write(
+        write_coord_fixture(
             &coords_path,
-            serde_json::to_vec_pretty(&serde_json::json!({
+            &serde_json::to_vec_pretty(&serde_json::json!({
                 "api_url": format!("http://{addr}"),
                 "attach_secret": "",
                 "pid": std::process::id(),
                 "runtime_kind": RUNTIME_KIND_OPERATOR,
             }))
             .unwrap(),
-        )
-        .unwrap();
+        );
 
         let coords = read_runtime_coords(&coords_path).await;
         server.abort();
@@ -2431,7 +2551,7 @@ mod tests {
         );
         assert_eq!(
             managed_runtime_coord_path(tmp.path(), RUNTIME_KIND_MANAGED_CHAT),
-            override_path
+            tmp.path().join("chat-runtime-coords.json")
         );
     }
 
@@ -3562,5 +3682,231 @@ mod tests {
             deleted.is_empty() && owner_held && later == "started",
             "a live owner's coordinates were deleted on read ({deleted:?}); owner lock held={owner_held}; later start over the leftover file: {later}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_runtime_coords_distinguishes_six_states_in_one_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = gateway_runtime_coord_path(dir.path());
+        assert!(matches!(
+            probe_runtime_coords(&path, Some(RUNTIME_KIND_GATEWAY)).await,
+            CoordProbe::Absent
+        ));
+
+        let mut stale = live_gateway_coords("http://127.0.0.1:9", "secret");
+        stale.pid = u32::MAX;
+        write_runtime_coords(&path, &stale).unwrap();
+        assert!(matches!(
+            probe_runtime_coords(&path, Some(RUNTIME_KIND_GATEWAY)).await,
+            CoordProbe::StaleRemoved
+        ));
+
+        let (up, up_server) =
+            status_server(axum::http::StatusCode::OK, axum::http::StatusCode::OK).await;
+        let mut other = live_gateway_coords(&up, "secret");
+        other.runtime_kind = RUNTIME_KIND_MANAGED_CHAT.to_string();
+        write_runtime_coords(&path, &other).unwrap();
+        assert!(matches!(
+            probe_runtime_coords(&path, Some(RUNTIME_KIND_GATEWAY)).await,
+            CoordProbe::OtherKind(_)
+        ));
+
+        write_runtime_coords(&path, &live_gateway_coords(&up, "secret")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            probe_runtime_coords(&path, Some(RUNTIME_KIND_GATEWAY)).await,
+            CoordProbe::InvalidCustody(_)
+        ));
+
+        let (down, down_server) = status_server(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::http::StatusCode::OK,
+        )
+        .await;
+        write_runtime_coords(&path, &live_gateway_coords(&down, "secret")).unwrap();
+        assert!(matches!(
+            probe_runtime_coords(&path, Some(RUNTIME_KIND_GATEWAY)).await,
+            CoordProbe::Unreachable { .. }
+        ));
+
+        write_runtime_coords(&path, &live_gateway_coords(&up, "secret")).unwrap();
+        assert!(matches!(
+            probe_runtime_coords(&path, Some(RUNTIME_KIND_GATEWAY)).await,
+            CoordProbe::Ready(_)
+        ));
+        up_server.abort();
+        down_server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_managed_chat_and_identity_do_not_block_home_key_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let (up, server) =
+            status_server(axum::http::StatusCode::OK, axum::http::StatusCode::OK).await;
+        let mut chat = live_gateway_coords(&up, "secret");
+        chat.runtime_kind = RUNTIME_KIND_MANAGED_CHAT.to_string();
+        write_runtime_coords(&chat_runtime_coord_path(dir.path()), &chat).unwrap();
+        let mut identity = live_gateway_coords(&up, "secret");
+        identity.runtime_kind = RUNTIME_KIND_MANAGED_IDENTITY.to_string();
+        write_runtime_coords(&identity_runtime_coord_path(dir.path()), &identity).unwrap();
+        let mut home = live_gateway_coords(&up, "secret");
+        home.runtime_kind = RUNTIME_KIND_MANAGED_HOME.to_string();
+        write_runtime_coords(&home_runtime_coord_path(dir.path()), &home).unwrap();
+        assert!(
+            running_home_key_holders(dir.path())
+                .await
+                .unwrap()
+                .is_empty(),
+            "subordinate runtimes are not Home key holders"
+        );
+        write_runtime_coords(
+            &gateway_runtime_coord_path(dir.path()),
+            &live_gateway_coords(&up, "secret"),
+        )
+        .unwrap();
+        assert_eq!(running_home_key_holders(dir.path()).await.unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsafe_coord_files_are_invalid_custody_for_gateway_and_operator() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (up, server) =
+            status_server(axum::http::StatusCode::OK, axum::http::StatusCode::OK).await;
+        for (path, kind) in [
+            (gateway_runtime_coord_path(dir.path()), RUNTIME_KIND_GATEWAY),
+            (
+                AttachableRuntimeKind::Operator.coord_path(dir.path()),
+                RUNTIME_KIND_OPERATOR,
+            ),
+        ] {
+            let mut coords = live_gateway_coords(&up, "secret");
+            coords.runtime_kind = kind.to_string();
+            write_runtime_coords(&path, &coords).unwrap();
+            let saved = dir.path().join(format!("{kind}.saved"));
+            std::fs::rename(&path, &saved).unwrap();
+            symlink(&saved, &path).unwrap();
+            assert!(matches!(
+                probe_runtime_coords(&path, Some(kind)).await,
+                CoordProbe::InvalidCustody(_)
+            ));
+            std::fs::remove_file(&path).unwrap();
+            std::fs::rename(&saved, &path).unwrap();
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                probe_runtime_coords(&path, Some(kind)).await,
+                CoordProbe::InvalidCustody(_)
+            ));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o1600)).unwrap();
+            if std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+                == 0o1600
+            {
+                assert!(matches!(
+                    probe_runtime_coords(&path, Some(kind)).await,
+                    CoordProbe::InvalidCustody(_)
+                ));
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let hard = dir.path().join(format!("{kind}.hard"));
+            std::fs::hard_link(&path, &hard).unwrap();
+            assert!(matches!(
+                probe_runtime_coords(&path, Some(kind)).await,
+                CoordProbe::InvalidCustody(_)
+            ));
+            std::fs::remove_file(&hard).unwrap();
+
+            let mut huge = std::fs::read(&path).unwrap();
+            huge.resize(64 * 1024 + 1, b' ');
+            std::fs::write(&path, &huge).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(matches!(
+                probe_runtime_coords(&path, Some(kind)).await,
+                CoordProbe::InvalidCustody(_)
+            ));
+        }
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_runtime_coords_is_atomic_private_and_refuses_a_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime-coords.json");
+        let coords = live_gateway_coords("http://127.0.0.1:9", "secret");
+        write_runtime_coords(&path, &coords).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+        let victim = dir.path().join("victim.json");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&victim, &path).unwrap();
+        assert!(write_runtime_coords(&path, &coords).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn holders_ignore_coords_env_pointing_at_managed_home() {
+        let _guard = COORDS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (up, server) =
+                status_server(axum::http::StatusCode::OK, axum::http::StatusCode::OK).await;
+            let mut home = live_gateway_coords(&up, "secret");
+            home.runtime_kind = RUNTIME_KIND_MANAGED_HOME.to_string();
+            write_runtime_coords(&home_runtime_coord_path(dir.path()), &home).unwrap();
+            let _env = ScopedCoordsEnv::set(home_runtime_coord_path(dir.path()));
+            assert!(running_home_key_holders(dir.path())
+                .await
+                .unwrap()
+                .is_empty());
+            let mut operator = live_gateway_coords(&up, "secret");
+            operator.runtime_kind = RUNTIME_KIND_OPERATOR.to_string();
+            write_runtime_coords(
+                &AttachableRuntimeKind::Operator.coord_path(dir.path()),
+                &operator,
+            )
+            .unwrap();
+            assert_eq!(running_home_key_holders(dir.path()).await.unwrap().len(), 1);
+            server.abort();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subordinate_runtime_kinds_are_not_host_owners() {
+        for kind in [
+            RUNTIME_KIND_MANAGED_CHAT,
+            RUNTIME_KIND_MANAGED_IDENTITY,
+            RUNTIME_KIND_MANAGED_HOME,
+        ] {
+            let _kind = EnvRestore::set("ELASTOS_RUNTIME_KIND", kind);
+            assert!(serve_is_subordinate_runtime(), "{kind}");
+        }
+        let _allow = EnvRestore::set("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+        assert!(serve_is_subordinate_runtime());
     }
 }

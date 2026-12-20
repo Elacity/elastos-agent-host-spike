@@ -1028,14 +1028,17 @@ fn owner_protection(home: &Home) -> PrincipalRootProtectionV1 {
 
 /// The wrap key `auth` derives for `agent` under the stored person `owner`.
 fn wrap_key(home: &Home, owner: &PrincipalRecord, agent: &PrincipalRootProtectionV1) -> [u8; 32] {
-    *crate::auth::owner_root_wrap_key(
+    let key = crate::auth::owner_root_wrap_key(
         home.path(),
         &owner.principal_id,
         &owner.localhost_root,
         agent,
     )
     .unwrap()
-    .expect("the owner has storage protection")
+    .expect("the owner has storage protection");
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&key[..]);
+    bytes
 }
 
 /// A second person whose storage protection holds the same data key as the
@@ -1058,11 +1061,11 @@ fn person_with_the_owners_data_key(home: &Home, principal_id: &str) -> Principal
     )
     .unwrap();
     kit.wrapped_data_key =
-        crate::auth::encrypt_aes256_gcm_bytes(&wrapping, &nonce, &data_key[..]).unwrap();
+        crate::auth::encrypt_aes256_gcm_bytes(&wrapping[..], &nonce, &data_key[..]).unwrap();
     let descriptor = json!({
         "schema": "elastos.principal.root-descriptor/v1",
-        "principal_id": kit.principal_id,
-        "localhost_root": kit.localhost_root,
+        "principal_id": kit.principal_id.clone(),
+        "localhost_root": kit.localhost_root.clone(),
         "data_key_id": kit.data_key_id,
         "created_at": kit.created_at,
     });
@@ -1093,11 +1096,12 @@ fn unwrap_data_key(
     wrap_key: &[u8; 32],
     envelope: &PrincipalRootProtectorEnvelopeV1,
 ) -> anyhow::Result<Vec<u8>> {
-    crate::auth::decrypt_aes256_gcm_bytes(
+    Ok(crate::auth::decrypt_aes256_gcm_bytes(
         wrap_key,
         &crate::auth::b64_url_decode(&envelope.nonce)?,
         &crate::auth::b64_url_decode(&envelope.wrapped_data_key)?,
-    )
+    )?
+    .to_vec())
 }
 
 /// Agent storage protection is the wrap key on the agent's data key.
