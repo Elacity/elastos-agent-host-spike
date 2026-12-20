@@ -15,7 +15,7 @@ function input(root, path, kind = "source", missing) {
     const stat = statSync(file, { bigint: true });
     if (!stat.isFile()) refuse(unreadable);
     if (kind === "proof") return local.split(sep).join("/");
-    if (stat.size > limit) refuse(oversized);
+    if (stat.size > BigInt(limit)) refuse(oversized);
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     const opened = fs.fstatSync(fd, { bigint: true }), changed = `Check ${label} again. The file changed during the check.`;
     if (opened.dev !== stat.dev || opened.ino !== stat.ino || realpathSync(file) !== file) refuse(changed);
@@ -30,9 +30,8 @@ function input(root, path, kind = "source", missing) {
 function defaultAgents(source) {
   const invalid = "Check the Cargo feature defaults.", features = new Map(), sections = source.replace(/#.*$/gm, "").split(/^\s*\[features\]\s*$/m);
   if (sections.length !== 2) refuse(invalid);
-  const rest = sections[1].split(/^\s*\[/m)[0].replace(/^[ \t]*([\w-]+)[ \t]*=[ \t]*\[([^\]]*)\][ \t]*$/gm, (_, key, list) => {
-    const names = list.split(",").map(name => name.trim());
-    if (!names.at(-1)) names.pop();
+  const rest = sections[1].split(/^\s*\[/m)[0].replace(/^[ \t]*([\w-]+)[ \t]*=[ \t]*\[([^\]]*)\][ \t]*\r?$/gm, (_, key, list) => {
+    const names = list.split(",").map(name => name.trim()); if (!names.at(-1)) names.pop();
     if (features.has(key) || !names.every(name => /^(["'])[\w.+:/?-]+\1$/.test(name))) refuse(invalid);
     features.set(key, names.map(name => name.slice(1, -1))); return "";
   });
@@ -44,9 +43,10 @@ function defaultAgents(source) {
 const key = name => name.toLowerCase().replace(/[-_ ]/g, "");
 function catalog(source) {
   try {
-    const { external, capsules, profiles: { home: { components: home } } } = JSON.parse(source);
-    const names = new Set(["custody-provider", "services", ...Object.keys(external ?? {}), ...Object.keys(capsules ?? {}), ...home]);
-    if (!Array.isArray(home) || ![...names].every(n => typeof n === "string" && /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/i.test(n))) throw new Error();
+    const { external = {}, capsules = {}, profiles: { home: { components: home } } } = JSON.parse(source);
+    if (!Array.isArray(home) || [external, capsules].some(m => !m || typeof m !== "object" || Array.isArray(m))) throw new Error();
+    const names = new Set(["custody-provider", "services", ...Object.keys(external), ...Object.keys(capsules), ...home]);
+    if (![...names].every(n => typeof n === "string" && /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/i.test(n))) throw new Error();
     const pattern = [...names].sort((a, b) => b.length - a.length).map(n => n.toLowerCase().replace(/[-_]/g, " ?")).join("|");
     return { pattern: `\\b(?:(?:prototype *)?agent|${pattern})s?\\b`, installed: new Set(home.map(key)) };
   } catch { refuse("Check the Home component list."); }
@@ -78,7 +78,7 @@ const findings = [[178, /\btrusted *display/], [209, /\bhosted *(operator|protec
 function denied(before, after) {
   if (/\b(?:no|omits|excludes|no default on) $/.test(before)) return true;
   const predicate = after.replace(/^(?:components? )?(?:is|are|stays?) /, "");
-  const verb = /^.*\b(?:installs?|includes?|ships?|enables?|default (?:enabled|on|shipped|installed|included))\b(.*)$/.exec(before);
+  const verb = /^.*(?<!\bnot )\b(?:installs?|installed|includes?|included|ships?|shipped|enables?|enabled|default on)\b(.*)$/.exec(before);
   if (verb && (predicate === after || /^ #?$/.test(verb[1]))) return false;
   return /^not (?:installed|enabled|on)(?: by default)?(?: in (?:home|v3 0))?$/.test(predicate) ||
     /^(?:not in default home|hidden from default home|off (?:by|the) default|with only(?: hidden from default home(?: with an installed proof harness)?)?|optional|available on request)$/.test(predicate);

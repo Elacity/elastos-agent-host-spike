@@ -11,8 +11,7 @@ const shipped = "shipped-v3.0", partial = "partial-v3.0-continued-v3.1", planned
 const agents = "Line 3 claims agents that the default build omits.", hidden = "Line 3 claims a component outside the default Home profile.";
 const missing = "Line 3 needs an existing file inside the repository.", invalid = "Check the matrix table and status values.";
 const oversized = "Each input file must fit in 256 KiB.", limit = 256 * 1024, open = id => `Line 3 claims protection still open under #${id}.`;
-const gaps = [[178, "Trusted-display approval"], [209, "Hosted operator protection", "hostedOperatorProtection"],
-  [210, "Locked Home OS user protection", "Locked-Home OS-user protection"]];
+const gaps = [[178, "Trusted-display approval"], [209, "Hosted operator protection", "hostedOperatorProtection"], [210, "Locked Home OS user protection", "Locked-Home OS-user protection"]];
 const header = "| ID | Area | Status | Shipped in v3.0 (proved) | Follows in v3.1 (not in v3.0) | Proof paths & commands |\n| --- | --- | --- | --- | --- | --- |\n";
 const row = (claim, status = shipped, area = "Install", proof = "`docs/check.md`") => `${header}| TIL-01 | ${area} | ${status} | ${claim} | ${follows} | ${proof} |\n`;
 const options = { cwd: repo, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 65536 }; // One leaf for 5 s within 60 s.
@@ -40,9 +39,10 @@ const fixture = (name, run) => test(name, async t => {
     const { ok, errors } = checkTruthMatrix({ root }); assert.deepEqual([ok, errors], [!error, error ? [error] : []], text.slice(-180));
   }
   const check = (claims, error, status, area) => [claims].flat().forEach(c => verify(row(c, status, area), error));
+  const both = (claims, error, area) => { for (const status of [partial, shipped]) check(claims, error, status, area); };
   const source = (file, data, error, claim = "Ready") => { put(file, data); check(claim, error); };
   const proof = (text, error, status) => verify(row("Ready", status, undefined, text), error);
-  symlinkSync(join(repo, checker), path("alias.mjs")); run({ t, root, path, put, source, check, verify, proof });
+  symlinkSync(join(repo, checker), path("alias.mjs")); run({ t, root, path, put, source, check, both, verify, proof });
 });
 fixture("strict checks pending rows in the selected matrix", ({ root, path, put }) => {
   const pending = put("extra.md", row("Under review", "pending-v3.0-check")), args = ["--root", root, "--matrix", "extra.md"];
@@ -92,9 +92,10 @@ fixture("proof flags check extensionless names", ({ proof, put }) => {
   for (const flag of ["--check", "--mode fast"]) proof("`docs/check.md " + flag + " LICENSE`", missing);
   put("LICENSE", "ok"); proof("`docs/check.md --check LICENSE`");
 });
-fixture("malformed or oversized inputs refuse without printing their contents", ({ verify, source }) => {
+fixture("malformed or oversized inputs refuse without printing their contents", ({ verify, source, t }) => {
   for (const bad of ["", header, row("Ready", "typo"), row("a|b")]) verify(bad, invalid);
-  verify(row("Ready").padEnd(limit)); verify(row("Ready").padEnd(limit + 1), oversized);
+  verify(row("Ready").padEnd(limit)); verify(row("Ready").padEnd(limit + 1), oversized, () => t.mock.method(fs, "openSync"));
+  assert.equal(fs.openSync.mock.callCount(), 0);
   source("SECURITY.md", "", "SECURITY.md needs a statement of current limits."); source("SECURITY.md", Buffer.from([255]), "Check that SECURITY.md is readable UTF-8.");
 });
 for (const change of ["replacement", "redirection", "growth", "truncation"]) fixture("matrix read detects " + change, ({ t, path, verify }) => {
@@ -112,7 +113,7 @@ fixture("Cargo defaults control agent claims", ({ check, source }) => {
   for (const name of ["AGENTS", "Agent", "prototypeAgents", "PrOtOtYpE-AgEnTs"]) check(name + " on by default", agents);
   check("Ready", agents, shipped, "Agents under shared authority"); check("No default-on agent product path", agents, shipped, "Agents");
   check(["defaultEnabledAgents", "Default-enabled agents"], agents, partial); check("Agents available on request", null, partial);
-  source(cargo, "[features]\ndefault = [\n  'prototype-agents',\n]\n", null, "Agents enabled by default");
+  for (const eol of ["\n", "\r\n"]) source(cargo, ["[features]", "default = [", "  'prototype-agents',", "]", ""].join(eol), null, "Agents enabled by default");
   for (const bad of ["", "[features]\ndefault = [broken]", "[features]\ndefault = []\ndefault = []"]) source(cargo, bad, "Check the Cargo feature defaults.");
 });
 fixture("Cargo follows local feature edges once, including cycles", ({ source }) => {
@@ -132,6 +133,8 @@ fixture("Home profile controls default component claims", ({ check, source }) =>
   source(manifest, '{"profiles":{"home":{"components":["services"]}},"extra":{"title":"A: 😀"}}', null, "Home installs services by default");
   source(manifest, '{"external":{"custody":{}},"profiles":{"home":{"components":["custody-provider"]}}}', null, "Home installs custody-provider by default");
   check("Home installs custody by default", hidden);
+  for (const field of ["external", "capsules"]) for (const value of ["services", ["extras"], null, 1, false])
+    source(manifest, JSON.stringify({ [field]: value, profiles: { home: { components: ["wallet"] } } }), "Check the Home component list.");
   for (const bad of ["{", "{}", '{"profiles":{"home":{"components":[1]}}}']) source(manifest, bad, "Check the Home component list.");
 });
 fixture("open findings apply to shipped claims and clear with the source", ({ check, source }) => {
@@ -158,31 +161,28 @@ fixture("partial shipped claims count without default", ({ check }) => {
   check(["Ships with Home", "Installed in Home", "Enabled by default with Home", "installedByDefaultInHome"], hidden, partial, "Services");
 });
 fixture("negative predicates accept release qualifiers", ({ check }) => check("Services are not installed by default in v3.0", null, partial));
-fixture("qualifiers cannot hide a default claim", ({ check }) => {
-  for (const status of [partial, shipped]) {
-    check(["Default Home ships with services (optional)", "Default Home includes wallet, services (optional)", "Home includes services (is optional)",
-      "Default Home enables #custodyProviders (available on request)", "Home installs Wallet and NODES (optional)"], hidden, status);
-    check(["Default Home ships with agents (available on request)", "Home includes Wallet, PrOtOtYpE-AgEnTs? (optional)"], agents, status);
-    check(["Default Home includes Wallet, services stay optional", "Home ships with Wallet and agents are available on request"], null, status);
-    check(["Default-shipped services (optional)", "defaultInstalledServices? (optional)", "DEFAULT-INCLUDED NODES (optional)"], hidden, status);
-    check(["Default Home includes services, not in v3.1", "Optional services ship by default", "Services installed by default (not in v3.1)",
-      "Services ship by default not in the experimental profile", "Default Home includes services (not installed in v3.1)",
-      "Default Home includes services, hidden from guests", "Services (hidden from guests) ship by default", "Default-shipped #services (optional)",
-      "Services not installed in v3.1 ship by default in v3.0", "No extra setup and services installed by default",
-      "Default Home includes wallet, services", "Wallet is hidden from default Home but services ship by default"], hidden, status);
-    check(["Default-installed agents (optional)", "Default-enabled agents (not in v3.1)", "Default-enabled agents (not enabled in v3.1)"], agents, status);
-  }
+fixture("qualifiers cannot hide a default claim", ({ check, both }) => {
+  both(["Included in default Home: Wallet, services", "Installed by default: services", "Shipped in Home: services", "installedByDefault: NODES",
+    "Default Home ships with services", "Default Home includes wallet, services", "Home installs Wallet and NODES", "Default-shipped services",
+    "defaultInstalledServices?", "DEFAULT-INCLUDED NODES", "Default-shipped #services"].map(c => c + " (optional)"), hidden);
+  both(["Home includes services (is optional)", "Default Home enables #custodyProviders (available on request)", "iNcLuDeD in Home: #custodyProviders? (optional)"], hidden);
+  both(["Enabled by default: agents (available on request)", "Default Home ships with agents (available on request)", "Home includes Wallet, PrOtOtYpE-AgEnTs? (optional)",
+    "Default-installed agents (optional)", "Default-enabled agents (not in v3.1)", "Default-enabled agents (not enabled in v3.1)"], agents);
+  both(["Not installed by default: services (optional)", "Wallet is included in Home, services stay optional", "Enabled by default: Wallet (optional)",
+    "Default Home includes Wallet, services stay optional", "Home ships with Wallet and agents are available on request"]);
+  both(["Default Home includes services, not in v3.1", "Optional services ship by default", "Services installed by default (not in v3.1)",
+    "Services ship by default not in the experimental profile", "Default Home includes services (not installed in v3.1)", "Default Home includes services, hidden from guests",
+    "Services (hidden from guests) ship by default", "Services not installed in v3.1 ship by default in v3.0", "No extra setup and services installed by default",
+    "Default Home includes wallet, services", "Wallet is hidden from default Home but services ship by default"], hidden);
   check(["Default Home excludes services", "Home omits services by default", "Agents are off by default", "Services are hidden from default Home",
     "Services are not installed by default", "Agents are not enabled by default"]);
   check("Services stay optional; wallet ships by default", null, partial, "Services and Wallet");
   check("Installed by default", hidden, partial, "Services"); check("Enabled by default (not in v3.1)", agents, partial, "Agents");
   check(["Wallet is enabled by default", "Default-enabled Wallet", "Default-shipped Wallet", "Included Wallet", "Wallet shipped by default"], null, partial, "Agents and Wallet");
 });
-fixture("component names distinguish Home installs from ordinary custody and node usage", ({ check }) => {
-  for (const status of [partial, shipped]) {
-    check("Default key custody on a local node", null, status, "Passkey sign-in, locked-Home custody and Recovery Kit");
-    check(["Default creator name and local node", "Home uses a local node by default; key custody by default"], null, status);
-  }
+fixture("component names distinguish Home installs from ordinary custody and node usage", ({ check, both }) => {
+  both("Default key custody on a local node", null, "Passkey sign-in, locked-Home custody and Recovery Kit");
+  both(["Default creator name and local node", "Home uses a local node by default; key custody by default"]);
   for (const name of ["custody", "node", "creator"]) check("Home installs " + name + " by default", hidden, partial);
   check("Ready", hidden, shipped, "Custody capsule"); check("Default Home includes Wallet and custody", hidden, partial);
 });
