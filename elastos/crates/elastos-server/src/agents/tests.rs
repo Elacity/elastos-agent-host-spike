@@ -2292,6 +2292,72 @@ fn admitted_agent_actor_did_matches_and_signs() {
     assert_eq!(signer_did, agent_did);
 }
 
+/// The key file is written by the one principal-root envelope writer. Every
+/// envelope field except the random nonce and the ciphertext matches what
+/// `encrypt_principal_root_object_bytes` writes for the same object, the
+/// bytes keep that writer's layout, and each envelope opens with the same
+/// expectation. A second envelope writer that drifts in a field, the layout
+/// or the AAD fails here.
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn agent_signing_key_file_uses_the_shared_principal_root_envelope() {
+    let home = Home::new();
+    turn_on(&home);
+    let created = create_one(&home, "request-shared-envelope");
+    let stored = stored_created(&home, &created.agent_id);
+    let data_key = crate::auth::open_agent_root_data_key(home.path(), &stored.protection).unwrap();
+    let root = stored.record.localhost_root.clone();
+    let uri = crate::agent_signing_key::agent_signing_key_uri(&root);
+    let path = elastos_common::localhost::rooted_localhost_fs_path(home.path(), &uri).unwrap();
+    let on_disk = std::fs::read(&path).unwrap();
+    let expected = crate::auth::PrincipalRootObjectExpectation {
+        principal_id: &created.agent_id,
+        localhost_root: &root,
+        object_uri: &uri,
+        data_key_id: Some(stored.protection.data_key_id.as_str()),
+    };
+    let plaintext =
+        crate::agent_signing_key::open_agent_signing_key_plaintext(&data_key, &expected, &on_disk)
+            .unwrap();
+    let shared = crate::auth::encrypt_principal_root_object_bytes(
+        &created.agent_id,
+        &root,
+        &uri,
+        &stored.protection,
+        &data_key,
+        &plaintext,
+    )
+    .unwrap();
+    let reopened =
+        crate::agent_signing_key::open_agent_signing_key_plaintext(&data_key, &expected, &shared)
+            .unwrap();
+    assert_eq!(reopened, plaintext);
+
+    let disk: Value = serde_json::from_slice(&on_disk).unwrap();
+    let written: Value = serde_json::from_slice(&shared).unwrap();
+    let disk = disk.as_object().unwrap();
+    let written = written.as_object().unwrap();
+    assert_eq!(
+        disk.keys().collect::<Vec<_>>(),
+        written.keys().collect::<Vec<_>>()
+    );
+    for (name, value) in disk {
+        if name == "nonce" || name == "ciphertext" {
+            assert_ne!(value, &written[name], "{name} must be fresh per write");
+        } else {
+            assert_eq!(value, &written[name], "envelope field {name} drifted");
+        }
+    }
+    let layout = |bytes: &[u8]| -> Vec<String> {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| line.split(':').next().unwrap_or("").to_string())
+            .collect()
+    };
+    assert_eq!(layout(&on_disk), layout(&shared), "envelope layout drifted");
+}
+
 /// Plan Unit 1: `signing-key.json` is a standard principal-root envelope, so
 /// the existing protected-object reader opens it with the agent data key.
 /// Library still refuses the same URI, and Runtime can still domain-sign.
@@ -2586,11 +2652,11 @@ fn rewrite_signing_bundle(home: &Home, agent_id: &str, mutate: impl FnOnce(&mut 
     };
     let mut bundle: Value = serde_json::from_slice(&plaintext).unwrap();
     mutate(&mut bundle);
-    let sealed = crate::agent_signing_key::seal_agent_signing_key_bundle(
+    let sealed = crate::auth::encrypt_principal_root_object_bytes(
         agent_id,
         &root,
         &uri,
-        stored.protection.data_key_id.as_str(),
+        &stored.protection,
         &key,
         &serde_json::to_vec(&bundle).unwrap(),
     )
@@ -2795,11 +2861,11 @@ fn sign_agent_envelope_refuses_oversized_signing_key_bundle() {
     let uri = crate::agent_signing_key::agent_signing_key_uri(&root);
     let oversized_plaintext =
         vec![b'p'; crate::agent_signing_key::MAX_AGENT_SIGNING_KEY_BUNDLE_BYTES + 1];
-    let sealed = crate::agent_signing_key::seal_agent_signing_key_bundle(
+    let sealed = crate::auth::encrypt_principal_root_object_bytes(
         &created.agent_id,
         &root,
         &uri,
-        stored.protection.data_key_id.as_str(),
+        &stored.protection,
         &data_key,
         &oversized_plaintext,
     )
@@ -2846,16 +2912,37 @@ fn check_refuses_invalid_duplicate_and_device_agent_did() {
     colliding.agent_did = Some(device_did);
     home.plant(&as_json(&enabled_file(vec![colliding])));
     assert_eq!(home.refusal(), BAD_AGENT_DID);
+    // A person reads these refusals, so they use plain words and no "DID".
+    assert_eq!(
+        REPEATED_AGENT_DID,
+        "Two agents have the same signing identity"
+    );
+    assert_eq!(BAD_AGENT_DID, "An agent's signing identity is not valid");
+    for refusal in [REPEATED_AGENT_DID, BAD_AGENT_DID] {
+        assert!(!refusal.contains("DID"), "{refusal}");
+    }
 
     let good = enabled_file(vec![stored_agent(OWNER_ID, AGENT_A)]);
     let owners = home.owner_file();
     let device_key = home.path().join("identity").join("device.key");
-    set_mode(&device_key, 0o000);
+    // Mode 000 does not stop a privileged reader, so these fixtures make the
+    // key unreadable for every user: malformed bytes, then a directory.
+    let original = std::fs::read(&device_key).unwrap();
+    std::fs::write(&device_key, b"not a 32-byte seed").unwrap();
     assert_eq!(
         check(home.path(), &good, &owners),
         Err(DEVICE_KEY_UNREADABLE)
     );
+    std::fs::remove_file(&device_key).unwrap();
+    std::fs::create_dir(&device_key).unwrap();
+    assert_eq!(
+        check(home.path(), &good, &owners),
+        Err(DEVICE_KEY_UNREADABLE)
+    );
+    std::fs::remove_dir(&device_key).unwrap();
+    std::fs::write(&device_key, &original).unwrap();
     set_mode(&device_key, 0o600);
+    assert_eq!(check(home.path(), &good, &owners), Ok(()));
 }
 
 #[cfg(feature = "prototype-agents")]
@@ -4547,6 +4634,12 @@ fn an_older_build_refuses_a_spent_file_by_name_and_home_still_loads() {
     assert_eq!(frozen_older_agent_parser(&field_less), Err(NOT_OUR_FORM));
     let mut older_shape = serde_json::from_slice::<Value>(&field_less).unwrap();
     older_shape.as_object_mut().unwrap().remove("last_audit");
+    // With only agent_did left, the older build still refuses the file.
+    assert_eq!(
+        frozen_older_agent_parser(&serde_json::to_vec(&older_shape).unwrap()),
+        Err(NOT_OUR_FORM),
+        "agent_did alone is a field the older build does not write"
+    );
     older_shape["agents"][0]
         .as_object_mut()
         .unwrap()
@@ -4592,6 +4685,49 @@ fn an_older_build_refuses_a_spent_file_by_name_and_home_still_loads() {
     assert!(
         parse_strict(&bytes).is_ok(),
         "the newer build reads the file"
+    );
+}
+
+/// A record written before Unit 1 has no `agent_did`. This build still lists
+/// it, shows no signing identity for it, and retires it without adding one.
+#[test]
+fn a_pre_u2_record_without_agent_did_lists_and_retires() {
+    let home = Home::new();
+    turn_on(&home);
+    let agent = create_one(&home, "request-pre-u2");
+    let mut records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
+    records["agents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("agent_did");
+    home.plant(&records);
+
+    let listed = list_in_any_build(home.path(), &home.caller()).unwrap();
+    let view = listed
+        .iter()
+        .find(|view| view.agent_id == agent.agent_id)
+        .expect("the pre-U2 record is listed");
+    assert_eq!(
+        view.agent_did, None,
+        "a pre-U2 record has no signing identity"
+    );
+    assert_eq!(
+        serde_json::to_value(view).unwrap()["agent_did"],
+        Value::Null
+    );
+
+    let retired = retire_in_any_build(home.path(), &home.caller(), &agent.agent_id, 11).unwrap();
+    assert_eq!(retired.agent_id, agent.agent_id);
+    assert_eq!(retired.agent_did, None);
+    let stored = loaded(&home)
+        .agents
+        .into_iter()
+        .find(|stored| stored.record.principal_id == agent.agent_id)
+        .expect("the retired record stays stored");
+    assert!(stored.record.retired_at.is_some(), "the record is retired");
+    assert_eq!(
+        stored.agent_did, None,
+        "retire does not invent a signing identity"
     );
 }
 

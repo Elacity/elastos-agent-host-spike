@@ -131,8 +131,8 @@ const NOT_AN_AGENT: &str = "agent file holds a record that is not an agent";
 const AGENT_IS_ADMIN: &str = "agent record carries a role an agent never has";
 const REPEATED_ID: &str = "agent id is repeated";
 const REPEATED_ROOT: &str = "agent root is repeated";
-const REPEATED_AGENT_DID: &str = "agent signing DID is repeated";
-const BAD_AGENT_DID: &str = "agent signing DID is invalid";
+const REPEATED_AGENT_DID: &str = "Two agents have the same signing identity";
+const BAD_AGENT_DID: &str = "An agent's signing identity is not valid";
 pub(crate) const DEVICE_KEY_UNREADABLE: &str = "device signing key cannot be read";
 const HELD_BY_OWNER_FILE: &str =
     "agent id, root or binding is held by a record in the sign-in file";
@@ -1884,7 +1884,7 @@ fn create_in_any_build(
         &record.principal_id,
         &root,
         &data_key,
-        &protection.data_key_id,
+        &protection,
         now,
     ) {
         Ok(did) => did,

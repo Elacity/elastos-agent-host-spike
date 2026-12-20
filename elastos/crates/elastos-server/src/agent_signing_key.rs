@@ -1,14 +1,13 @@
 use crate::agents::{Refused, StoredAgent};
 #[cfg(unix)]
 use crate::auth::{
-    b64_url, decrypt_principal_root_object_envelope_bytes, encrypt_aes256_gcm_bytes_with_aad,
-    ensure_no_symlink_components, open_principal_root_object_file, principal_root_object_aad,
-    PrincipalRootObjectEnvelopeV1, PrincipalRootObjectExpectation, PRINCIPAL_ROOT_OBJECT_SCHEMA,
+    decrypt_principal_root_object_envelope_bytes, encrypt_principal_root_object_bytes,
+    ensure_no_symlink_components, open_principal_root_object_file, PrincipalRootObjectExpectation,
+    PRINCIPAL_ROOT_OBJECT_SCHEMA,
 };
 use ed25519_dalek::SigningKey;
 use elastos_common::localhost::rooted_localhost_fs_path;
-#[cfg(unix)]
-use elastos_runtime::auth::DEFAULT_PRINCIPAL_ROOT_CIPHER;
+use elastos_runtime::auth::PrincipalRootProtectionV1;
 #[cfg(unix)]
 use rand::RngCore;
 #[cfg(unix)]
@@ -53,43 +52,6 @@ pub(crate) fn agent_signing_key_uri(localhost_root: &str) -> String {
     format!("{localhost_root}/.AppData/ElastOS/Agent/signing-key.json")
 }
 
-/// Seals the bundle as a standard principal-root envelope under the agent
-/// data key, with the same AAD as every other protected object. Recovery
-/// restores the ciphertext with the rest of the agent root, and the existing
-/// protected-object reader opens it.
-/// Test `ordinary_principal_root_reader_opens_an_agent_signing_key` fails if
-/// this envelope stops opening through that reader.
-#[cfg(unix)]
-pub(crate) fn seal_agent_signing_key_bundle(
-    agent_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-    data_key_id: &str,
-    agent_data_key: &[u8; 32],
-    plaintext: &[u8],
-) -> anyhow::Result<Vec<u8>> {
-    let mut nonce = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
-    let mut envelope = PrincipalRootObjectEnvelopeV1 {
-        schema: PRINCIPAL_ROOT_OBJECT_SCHEMA.to_string(),
-        principal_id: agent_id.to_string(),
-        localhost_root: localhost_root.to_string(),
-        data_key_id: data_key_id.to_string(),
-        object_uri: object_uri.to_string(),
-        cipher: DEFAULT_PRINCIPAL_ROOT_CIPHER.to_string(),
-        nonce: b64_url(&nonce),
-        ciphertext: String::new(),
-    };
-    envelope.ciphertext = encrypt_aes256_gcm_bytes_with_aad(
-        agent_data_key,
-        &nonce,
-        plaintext,
-        principal_root_object_aad(&envelope).as_bytes(),
-    )?;
-    nonce.zeroize();
-    serde_json::to_vec_pretty(&envelope).map_err(Into::into)
-}
-
 /// Opens a signing-key envelope through the existing protected-object reader.
 #[cfg(unix)]
 pub(crate) fn open_agent_signing_key_plaintext(
@@ -110,7 +72,7 @@ pub(crate) fn mint_and_store_agent_signing_key(
     agent_id: &str,
     localhost_root: &str,
     agent_data_key: &[u8; 32],
-    data_key_id: &str,
+    protection: &PrincipalRootProtectionV1,
     created_at: u64,
 ) -> anyhow::Result<String> {
     #[cfg(not(unix))]
@@ -120,7 +82,7 @@ pub(crate) fn mint_and_store_agent_signing_key(
             agent_id,
             localhost_root,
             agent_data_key,
-            data_key_id,
+            protection,
             created_at,
         );
         Err(Refused(PLATFORM_REFUSED.to_string()).into())
@@ -136,7 +98,7 @@ pub(crate) fn mint_and_store_agent_signing_key(
             .as_deref()
             == Some(agent_did.as_str())
         {
-            anyhow::bail!("agent signing DID collided with the Home device DID");
+            anyhow::bail!("The new agent's signing identity matched this Home's own identity");
         }
         let mut bundle = AgentSigningKeyBundleV1 {
             schema: AGENT_SIGNING_KEY_BUNDLE_SCHEMA.to_string(),
@@ -152,11 +114,16 @@ pub(crate) fn mint_and_store_agent_signing_key(
         }
         let object_uri = agent_signing_key_uri(localhost_root);
         let path = agent_signing_key_path(data_dir, localhost_root)?;
-        let encrypted = seal_agent_signing_key_bundle(
+        // The one principal-root envelope writer seals the bundle, so the
+        // key file and every other protected object share one format.
+        // Recovery restores it with the agent root, and the existing reader
+        // opens it. Test `agent_signing_key_file_uses_the_shared_principal_root_envelope`
+        // fails if the key file's envelope drifts from that writer's.
+        let encrypted = encrypt_principal_root_object_bytes(
             agent_id,
             localhost_root,
             &object_uri,
-            data_key_id,
+            protection,
             agent_data_key,
             plaintext.as_slice(),
         )?;
