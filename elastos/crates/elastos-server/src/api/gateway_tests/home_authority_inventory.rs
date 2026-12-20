@@ -48,6 +48,7 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_internal_shell_launch_grant_principal", (true, "")),
         ("require_internal_shell_agent_launch_grant", (true, "")),
         ("require_internal_shell_projection_context", (true, "")),
+        ("require_internal_shell_resident_principal", (true, "")),
         ("require_launch_bound_token", (true, "")),
         ("require_home_token", (true, "")),
         ("require_home_token_context", (true, "")),
@@ -94,6 +95,10 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
             (false, "Mint-side grant binding ownership check"),
         ),
         (
+            "require_resident_owner",
+            (false, "Human Home owner principal check only"),
+        ),
+        (
             "require_exact_home_browser_origin",
             (false, "Same-origin check only"),
         ),
@@ -116,6 +121,7 @@ fn wrapper_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_home_active_shell_update_token_context", (true, "")),
         ("require_home_shell_state_token_context", (true, "")),
         ("require_home_wallet_connector_authority", (true, "")),
+        ("require_paired_wallet_authority", (true, "")),
         ("require_passkey_add_launch", (true, "")),
         ("require_library_object_viewer_context", (true, "")),
         ("require_viewer_library_launch_context", (true, "")),
@@ -422,10 +428,10 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_SYSTEM,
-            "home_v2_frame_press",
+            "forward_frame_input",
             "require_home_token_context",
             1,
-            "home-own: Home sends the verified principal's press through its managed Runtime attach shell",
+            "home-own: Home sends the verified principal's frame input through its managed Runtime attach shell",
         ),
         row(
             HOME_SYSTEM,
@@ -505,6 +511,13 @@ fn rows() -> Vec<AuthorityRow> {
             "app-grant:launch-bound page token; Home actor only when the kept page resolves to home",
         ),
         row(
+            ROUTES,
+            "resident_launch",
+            "require_internal_shell_resident_principal",
+            1,
+            "runtime-admin:human Home owner only on POST /api/launch/resident; 60-second home-shell launch grant bound to elastos://bundle/<cid>",
+        ),
+        row(
             VIEWER,
             "require_viewer_library_launch_context",
             "require_home_viewer_launch_token_context",
@@ -538,6 +551,13 @@ fn rows() -> Vec<AuthorityRow> {
             "require_gateway_launch_for",
             1,
             "home-own:front door admission before route checks",
+        ),
+        row(
+            FRONTDOOR,
+            "home_resident_owner_context",
+            "require_home_page_or_cli_launch_context",
+            1,
+            "runtime-admin:human Home owner only on POST /api/apps/home/launch/resident; Home-page provenance via home_admin_context or exported owner CLI grant via require_resident_owner",
         ),
         row(
             EXTERNAL,
@@ -597,14 +617,14 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_CONNECTOR,
-            "require_home_wallet_connector_authority",
+            "require_paired_wallet_authority",
             "require_home_runtime_wallet_authority",
             1,
             "delegates:wallet via Home connector authority",
         ),
         row(
             HOME_CONNECTOR,
-            "require_home_wallet_connector_authority",
+            "require_paired_wallet_authority",
             "require_carried_home_launch_token",
             1,
             "delegates:wallet via connector launch binding; list not resolved: counted",
@@ -678,6 +698,8 @@ fn rows() -> Vec<AuthorityRow> {
             "home-own:catalog read"),
         row(CATALOG, "capsule_interfaces", "require_capsule_catalog_token", 1,
             "home-own:interface read"),
+        row(HOME_CONNECTOR, "home_tx_review", "require_paired_wallet_authority", 1, "delegates:wallet review"),
+        row(HOME_CONNECTOR, "require_home_wallet_connector_authority", "require_paired_wallet_authority", 1, "delegates:wallet connector"),
         row(HOME_CONNECTOR, "home_wallet_connector_evm_link_challenge", "require_home_wallet_connector_authority", 1,
             "delegates:wallet via connector authority"),
         row(HOME_CONNECTOR, "home_wallet_connector_evm_link_verify", "require_home_wallet_connector_authority", 1,

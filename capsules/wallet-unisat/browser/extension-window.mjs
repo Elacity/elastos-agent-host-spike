@@ -176,6 +176,8 @@ export function startExtensionWindow(kind, homeClipboard) {
       const app = selected.actor === 'browser' && selected.site ? selected.site : selected.app === 'Requesting app' ? 'the app' : selected.app;
       feedbackText(root.querySelector('.connection-status'), refusal.cause === 'account' ? [wallet[0].toUpperCase()+wallet.slice(1), ` was using a different ${refusal.cause}. This request needed ${refusal.cause} `, {value:needed}, '.'] : ['Home could not confirm that ', wallet, ' was on ', {value:needed}, '.']);
       feedbackText(root.querySelector('.connection-notice'), kind === 'metamask' ? [`This request can no longer be sent. In ${wallet}, switch to `, {value:needed}, '. Then go back to ', {value:app}, ' and start a new request.'] : [`This request can no longer be sent. Select ${refusal.cause} `, {value:needed}, ` in ${wallet}. Then go back to `, {value:app}, ' and start a new request.']);
+    } else if (stage === 'home-wallet-required' && selected?.transaction) {
+      feedbackText(root.querySelector('.connection-status'), ['Review and confirm in Wallet first']);
     } else if (stage === 'network-changed' && preflightFailure === stage && networkEvent !== 'testnet') {
       root.querySelector('.connection-status')?.replaceChildren();
     } else if (['request-wallet-error', 'transaction-wallet-error'].includes(stage)) {
@@ -290,6 +292,9 @@ export function startExtensionWindow(kind, homeClipboard) {
       revision += 1; operation = null;
       // Earlier Home replies use the retired relation term; current copy is connected.
       const message = error.message.replace(/\blinked (Bitcoin )?account\b/g,'connected $1account');
+      if (kind === 'metamask' && action.kind === 'approve' && selected?.transaction && /^(?:request failed: [45][0-9]{2} .* )?Confirm in Home first$/.test(message)) {
+        fixedOutcome = false; stage = preflightFailure = 'home-wallet-required'; draw(); return;
+      }
       if (message === 'Home cannot confirm access to the account this request needs in your wallet.') {
         operationWallet = null; linkObserved = false; chosenWalletChoiceId = null;
         preflightFailure = 'request-unsendable'; stage = preflightFailure; draw(); return;
@@ -389,6 +394,16 @@ export function startExtensionWindow(kind, homeClipboard) {
     const data = event.data;
     if (event.source !== window.top || event.origin !== homeOrigin || data?.type !== 'home:wallet-connector-event'
       || !hasExactKeys(data, ['type', 'connectorId', 'event', 'value']) || data.connectorId !== CONNECTOR_ID) return;
+    if (kind === 'metamask' && data.event === 'select-request') {
+      if (disposed || operation || uncertain) return;
+      fixedOutcome = false; refusal = null;
+      return void refresh().then(() => {
+        const next = reduceSummary(requests.find(r => r.request_id === data.value), {connector: CONNECTOR_ID});
+        if (!next?.transaction || disposed || operation || uncertain) return;
+        revision += 1; clearActionWallet(); picked = true; preflightFailure = null;
+        selected = next; stage = chooseStage(); draw();
+      });
+    }
     // Home chooses the owner for each action. Earlier-wallet observations cannot
     // prevent selection for a different account. The last action still guards
     // another request for that same account. UniSat keeps its own discovery rule.

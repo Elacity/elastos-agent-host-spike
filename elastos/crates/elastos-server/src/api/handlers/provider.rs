@@ -57,6 +57,9 @@ pub async fn provider_proxy(
     // The Runtime owns IPFS and reaches the provider through its own registry
     // calls. A session body must not select host paths for that provider. The
     // registry lowercases schemes, so this gate ignores case too.
+    if elastos_common::localhost::is_numbered_exit_scheme(&scheme) {
+        return Err((StatusCode::FORBIDDEN, "Runtime owns Exit access".into()));
+    }
     if scheme.eq_ignore_ascii_case("ipfs") {
         return Err((
             StatusCode::FORBIDDEN,
@@ -476,7 +479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_proxy_http_refuses_object_before_body_parse_for_all_sessions() {
+    async fn session_proxy_refuses_object_and_numbered_exit_before_body_parse() {
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(CapturingSchemeProvider::new("object"));
         registry
@@ -492,6 +495,18 @@ mod tests {
                     registry: registry.clone(),
                     capability_manager: None,
                 });
+            for scheme in ["exit:01-02", "EXIT%3A01-02"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::post(format!("/api/provider/{scheme}/open_stream"))
+                            .body(Body::from("{invalid"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
             for op in ["read", "write", "list", "delete"] {
                 let response = app
                     .clone()

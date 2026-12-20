@@ -1235,7 +1235,7 @@ pub(super) fn read_hosted_secret(
     Ok(Some(secret.to_string()))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn read_hosted_egress_grants(data_dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     let path = model_provider_root_dir(data_dir).join("egress-grants.json");
     let metadata = match fs::symlink_metadata(&path) {
@@ -1255,7 +1255,7 @@ pub(super) fn read_hosted_egress_grants(data_dir: &Path) -> anyhow::Result<Optio
         .map(Some)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn write_hosted_egress_grants(data_dir: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     anyhow::ensure!(
         bytes.len() <= 1024 * 1024,
@@ -1320,7 +1320,7 @@ fn hosted_egress_history_dir(data_dir: &Path) -> PathBuf {
     model_provider_root_dir(data_dir).join("egress-decision-history")
 }
 
-#[cfg(all(unix, any(test, target_os = "macos")))]
+#[cfg(all(unix, any(test, target_os = "macos", target_os = "linux")))]
 pub(super) fn archive_hosted_egress_decision(
     data_dir: &Path,
     file_name: &str,
@@ -1438,7 +1438,7 @@ pub(super) fn recent_hosted_egress_history(
     Ok(records)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn read_hosted_job_bindings(data_dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     let path = model_provider_root_dir(data_dir).join("egress-job-bindings.json");
     let metadata = match fs::symlink_metadata(&path) {
@@ -1458,7 +1458,7 @@ pub(super) fn read_hosted_job_bindings(data_dir: &Path) -> anyhow::Result<Option
         .map(Some)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn write_hosted_job_bindings(data_dir: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     anyhow::ensure!(
         bytes.len() <= 4 * 1024 * 1024,

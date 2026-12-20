@@ -46,10 +46,12 @@ pub struct Staged {
 /// The name a publisher signs: the CID of the bundle in `folder`, from the
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
+pub(crate) fn staged_bundle(folder: &Path) -> Result<CheckedBundle, BundleRefusal> {
+    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)
+}
+
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
-    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET)
-        .map(|bundle| bundle.cid().to_string())
-        .map_err(walk_refusal)
+    staged_bundle(folder).map(|bundle| bundle.cid().to_string())
 }
 
 /// A legacy Component folder selects a staged bundle by its walked CID.
@@ -61,8 +63,122 @@ pub async fn run_staged_folder(
     folder: &Path,
     args: Vec<String>,
 ) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
-    let cid = bundle_cid(folder)?;
+    run_staged_folder_expected(runtime, data_dir, folder, args, None).await
+}
+
+pub async fn run_staged_folder_expected(
+    runtime: &Runtime,
+    data_dir: &Path,
+    folder: &Path,
+    args: Vec<String>,
+    expected_cid: Option<&LabCid>,
+) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
+    let cid = match expected_cid {
+        Some(asked) => bundle_named_by_asked(folder, asked)?.to_string(),
+        None => bundle_cid(folder)?,
+    };
     runtime.run_by_bundle(data_dir, &cid, args, None).await
+}
+
+/// A CID lookup has room for one extra `_elastos_object.json`. The signed payload
+/// is still judged against `budget`.
+pub(crate) const fn folder_walk_budget(budget: Budget, by_cid: bool) -> Budget {
+    if !by_cid {
+        return budget;
+    }
+    Budget {
+        max_entries: budget.max_entries.saturating_add(1),
+        max_total_bytes: budget
+            .max_total_bytes
+            .saturating_add(crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES),
+        max_depth: budget.max_depth,
+        max_path_bytes: budget.max_path_bytes,
+    }
+}
+
+const NAMING_BUNDLE_WALK_BUDGET: Budget = folder_walk_budget(STAGING_BUNDLE_WALK_BUDGET, true);
+
+/// The CID a start may use for `folder` when the caller asked for `asked`.
+///
+/// Publication prints the directory CID of the signed files plus a generated
+/// `_elastos_object.json`. The signature and the staged slot name the signed
+/// files alone. The folder is read once and not changed.
+pub(crate) fn bundle_named_by_asked(
+    folder: &Path,
+    asked: &LabCid,
+) -> Result<LabCid, BundleRefusal> {
+    let mut report = WalkReport::default();
+    let bundle = checked_bundle_within_reported(folder, NAMING_BUNDLE_WALK_BUDGET, &mut report)
+        .map_err(walk_refusal)?;
+    identity_for_asked(&bundle, &mut report, asked, STAGING_BUNDLE_WALK_BUDGET)
+}
+
+/// Charge the closure for exactly the files named by the returned CID.
+pub(crate) fn identity_for_asked(
+    bundle: &CheckedBundle,
+    report: &mut WalkReport,
+    asked: &LabCid,
+    limit: Budget,
+) -> Result<LabCid, BundleRefusal> {
+    let transport = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+    let transport_bytes = bundle.entry(transport);
+    let small = transport_bytes
+        .is_none_or(|bytes| bytes.len() as u64 <= crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES);
+    let omit = transport_bytes.is_some() && small;
+    let payload_entries = report.entries.saturating_sub(usize::from(omit));
+    let payload_bytes = report.bytes.saturating_sub(match transport_bytes {
+        Some(bytes) if omit => bytes.len() as u64,
+        _ => 0,
+    });
+    let full_fits = report.entries <= limit.max_entries && report.bytes <= limit.max_total_bytes;
+    let payload_fits =
+        payload_entries <= limit.max_entries && payload_bytes <= limit.max_total_bytes;
+    if !full_fits && !payload_fits {
+        return Err(walk_over(report.entries, limit));
+    }
+    let full = bundle.cid();
+    let payload = if omit {
+        bundle
+            .cid_replacing(transport, None)
+            .map_err(walk_refusal)?
+    } else {
+        full
+    };
+    // A real publication also matches the full folder CID. Prefer the
+    // signed payload, and reuse its counts for the remaining closure.
+    let staging = STAGING_BUNDLE_WALK_BUDGET;
+    if payload_fits
+        && (payload == *asked
+            || (small
+                && payload_entries <= staging.max_entries
+                && payload_bytes <= staging.max_total_bytes
+                && crate::content::publication_cid(bundle).ok() == Some(*asked)))
+    {
+        report.entries = payload_entries;
+        report.bytes = payload_bytes;
+        return Ok(payload);
+    }
+    if full_fits && full == *asked {
+        return Ok(full);
+    }
+    if !full_fits {
+        return Err(walk_over(report.entries, limit));
+    }
+    Err(BundleRefusal::CidMismatch {
+        asked: asked.to_string(),
+        computed: full.to_string(),
+    })
+}
+
+fn walk_over(entries: usize, limit: Budget) -> BundleRefusal {
+    walk_refusal(elastos_bundle_identity::Refusal::OverBudget {
+        limit: if entries > limit.max_entries {
+            "entries"
+        } else {
+            "total bytes"
+        },
+        path: ".".into(),
+    })
 }
 
 /// Stage the bundle in `folder`, signed by the file at `signature`, into the
@@ -137,7 +253,15 @@ async fn stage_bundle_observed(
     Ok(files_written)
     };
     let files_written = if let Some(provider) = provider {
-        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &provider.surface, Some(&provider.manifest.name), persist)
+        crate::provider_install::stage_provider(
+            data_dir,
+            &cid.to_string(),
+            &accepted.signer_did,
+            &provider.surface,
+            Some(&provider.manifest.name),
+            provider.kind,
+            persist,
+        )
     } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
         Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
     })?;
@@ -460,6 +584,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stage_carrier_library_for_review_and_refuse_stdio_claims() {
+        use sha2::{Digest, Sha256};
+
+        let publisher = key(215);
+        let signer = did(&publisher.verifying_key());
+        let home = Home::trusting(&[&publisher], false).await;
+        let source = home.dir.path().join("library");
+        fs::create_dir(&source).unwrap();
+        let bytes = b"test library";
+        fs::write(source.join("module"), bytes).unwrap();
+        let mut record = serde_json::json!({
+            "creator_did": signer, "dependencies": [],
+            "module_sha256": hex::encode(Sha256::digest(bytes)),
+            "name": "example", "schema": "elastos.module.v1"
+        });
+        record["signature"] =
+            sign_by_hand(&publisher, "elastos.module.v1", &record.to_string()).into();
+        fs::write(source.join("record.json"), record.to_string()).unwrap();
+        let offer = |abi: &str, claim: &str| {
+            let manifest = serde_json::json!({
+                "schema": "elastos.capsule/v1", "name": "example", "version": "0.1.0",
+                "role": "provider", "type": "native-provider", "execution": "native-provider",
+                "runtime_abi": abi, "entrypoint": "module", "provides": claim,
+                "authority": {"reason": "Serve the example", "capabilities": [
+                    {"resource": "elastos://carrier/*", "actions": ["read"], "operations": ["get"]}
+                ], "audit_events": ["example.read"]}
+            });
+            fs::write(source.join("capsule.json"), manifest.to_string()).unwrap();
+            let cid = bundle_cid(&source).unwrap();
+            let sig = home.write("offered.sig.json", &signed(&cid, &publisher));
+            (cid, sig)
+        };
+
+        let (cid, sig) = offer("elastos.carrier-library/v1", "elastos://carrier");
+        let result = stage_bundle(&home.runtime, &home.data(), &source, &sig).await;
+        assert!(result.is_ok(), "{result:?}");
+        let staged = result.unwrap();
+        assert!(staged.files_written);
+        assert_eq!(staged.cid, cid);
+        assert_eq!(staged.signer_did, signer);
+        assert_eq!(files_of(&home.store().join(&cid)), files_of(&source));
+        let pending = crate::provider_install::pending(&home.data()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].bundle_cid, cid);
+        assert_eq!(pending[0].publisher_did, signer);
+        assert_eq!(pending[0].scheme, "carrier");
+        assert_eq!(pending[0].operations, ["get"]);
+
+        let stored = home.store_names();
+        for claim in ["elastos://carrier", "elastos://carrier/*"] {
+            let (_, sig) = offer("elastos.provider-stdio/v1", claim);
+            let refusal = home.stage(&source, &sig).await.unwrap_err();
+            assert_eq!(
+                refusal.to_string(),
+                "bundle_not_a_component: elastos://carrier requires runtime_abi \
+                 elastos.carrier-library/v1, not elastos.provider-stdio/v1",
+                "{claim}: {refusal}"
+            );
+            assert_eq!(home.store_names(), stored);
+            assert_eq!(
+                crate::provider_install::pending(&home.data()).unwrap(),
+                pending
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn refused_provider_manifest_leaves_home_and_lifecycle_lock_uncreated() {
         let publisher = key(1);
         let home = Home::trusting(&[&publisher], false).await;
@@ -528,6 +719,34 @@ mod tests {
         assert_eq!(
             fs::read(home.store().join(format!("{CID_A}.sig.json"))).unwrap(),
             offered
+        );
+    }
+
+    #[test]
+    fn an_unpublishable_bundle_still_matches_only_its_full_or_payload_cid() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        copy_of(&fixture("web-app"), folder);
+        // A backslash is valid in a Unix filename but not in a publication path.
+        fs::write(folder.join(r"a\b"), b"data").unwrap();
+        let payload = staged_bundle(folder).unwrap().cid();
+        let transport = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+        fs::write(folder.join(transport), b"{}").unwrap();
+        let bundle = staged_bundle(folder).unwrap();
+        let full = bundle.cid();
+        assert_ne!(full, payload);
+        assert!(matches!(
+            crate::content::publication_cid(&bundle),
+            Err(BundleRefusal::ManifestInvalid(_))
+        ));
+        assert_eq!(bundle_named_by_asked(folder, &full), Ok(full));
+        assert_eq!(bundle_named_by_asked(folder, &payload), Ok(payload));
+        assert_eq!(
+            bundle_named_by_asked(folder, &CID_A.parse().unwrap()),
+            Err(BundleRefusal::CidMismatch {
+                asked: CID_A.into(),
+                computed: full.to_string(),
+            })
         );
     }
 
@@ -972,9 +1191,12 @@ mod tests {
         // uses the closure walk for its signed root below.
         // Update comparison makes one counted walk site for the stored old
         // and new authority surfaces.
-        assert_eq!(walks, 9, "the walks the server makes");
+        // The CLI share regression fixture also computes the CID to sign.
+        // That bounded walk is test setup, not a second walk at launch.
+        // Publication naming walks once, with room for the transport file.
+        assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all nineteen calls: the bundle verifiers,
+        // The same budget binds all twenty-one calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
@@ -983,7 +1205,9 @@ mod tests {
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 19, "the closure walks the server makes");
+        // Trusted standalone admission adds its root walk. The preview snapshot
+        // checks its copied bytes with the same bounded walk.
+        assert_eq!(closure_walks, 21, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

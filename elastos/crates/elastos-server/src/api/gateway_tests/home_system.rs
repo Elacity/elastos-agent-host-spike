@@ -106,6 +106,62 @@ async fn gateway_home_frame_press_requires_home_authority_and_a_managed_runtime(
     }
 }
 
+#[tokio::test]
+async fn gateway_home_frame_submit_requires_home_authority_and_a_managed_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    for (token, expected) in [
+        ("invalid", StatusCode::FORBIDDEN),
+        (owner.home_token.as_str(), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri("/api/apps/home/frame/submit")
+                    .header("x-elastos-home-token", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"app":"notes","revision":1,"action":"save","text":"hello"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn gateway_home_frame_change_requires_home_authority_and_a_managed_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    for (token, expected) in [
+        ("invalid", StatusCode::FORBIDDEN),
+        (owner.home_token.as_str(), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri("/api/apps/home/frame/change")
+                    .header("x-elastos-home-token", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"app":"notes","revision":1,"action":"save","value":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
 async fn frame_press_guest() -> (
     Arc<elastos_compute::providers::ComponentProvider>,
     elastos_compute::CapsuleHandle,
@@ -126,13 +182,16 @@ async fn frame_press_guest() -> (
 }
 
 #[tokio::test]
-async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_action() {
-    use elastos_compute::{providers::bus2_ui::Block, ComputeProvider};
+async fn gateway_home_resident_inputs_deliver_only_the_current_owners_enabled_actions() {
+    use elastos_compute::{
+        providers::bus2_ui::{Block, Choice},
+        ComputeProvider,
+    };
     use elastos_runtime::session::{SessionRegistry, SessionType};
 
     let dir = tempfile::tempdir().unwrap();
     let (provider, handle) = frame_press_guest().await;
-    let mut events = provider.testing_observe_presses(&handle.id).await;
+    let mut events = provider.testing_observe_inputs(&handle.id).await;
     provider
         .testing_hold_grant(&handle.id, "expiring", "localhost://photo", "read")
         .await;
@@ -149,11 +208,47 @@ async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_ac
                 grant: None,
                 disabled: false,
             },
+            Block::Composer {
+                action: "send".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+            },
+            Block::Composer {
+                action: "send-expired".into(),
+                spans: Vec::new(),
+                grant: Some("expiring".into()),
+                disabled: false,
+            },
             Block::Button {
                 action: "expire".into(),
                 spans: Vec::new(),
                 grant: Some("expiring".into()),
                 disabled: false,
+            },
+            Block::Choice {
+                action: "alerts".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+                state: Choice::Toggle(true),
+            },
+            Block::Choice {
+                action: "mode".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+                state: Choice::Select {
+                    options: vec!["quiet".into(), "loud".into()],
+                    selected: "quiet".into(),
+                },
+            },
+            Block::Choice {
+                action: "choice-expired".into(),
+                spans: Vec::new(),
+                grant: Some("expiring".into()),
+                disabled: false,
+                state: Choice::Toggle(false),
             },
         ],
     );
@@ -264,10 +359,241 @@ async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_ac
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), events.recv())
             .await
-            .unwrap()
-            .as_deref(),
-        Some("save")
+            .unwrap(),
+        Some(("save".into(), None))
     );
+    let text = "é".repeat(500); // exactly 1000 UTF-8 bytes
+    let oversized = format!("{text}!");
+    let payload = |revision, action: &str, value: &str| {
+        json!({"app":handle.id.as_str(),"revision":revision,"action":action,"text":value})
+            .to_string()
+            .into_bytes()
+    };
+    let mut invalid = payload(revision, "send", "x");
+    let offset = invalid.iter().rposition(|byte| *byte == b'x').unwrap();
+    invalid[offset] = 0xff;
+    for (token, body, status, why) in [
+        (
+            "unknown",
+            payload(revision, "send", &text),
+            StatusCode::UNAUTHORIZED,
+            "no session",
+        ),
+        (
+            guest.token.as_str(),
+            payload(revision, "send", &text),
+            StatusCode::FORBIDDEN,
+            "guest session",
+        ),
+        (
+            owner.token.as_str(),
+            invalid,
+            StatusCode::BAD_REQUEST,
+            "invalid UTF-8",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "send", &oversized),
+            StatusCode::CONFLICT,
+            "text exceeds 1000 UTF-8 bytes",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "save", &text),
+            StatusCode::CONFLICT,
+            "the frame does not declare this action",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision + 1, "send", &text),
+            StatusCode::CONFLICT,
+            "the frame revision is stale",
+        ),
+        (
+            other.token.as_str(),
+            payload(revision, "send", &text),
+            StatusCode::CONFLICT,
+            "the frame belongs to another principal",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "send-expired", &text),
+            StatusCode::CONFLICT,
+            "the composer grant has expired",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "send", &text),
+            StatusCode::OK,
+            r#"{"submitted":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "send", "another value"),
+            StatusCode::CONFLICT,
+            "the composer already submitted",
+        ),
+    ] {
+        let answer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/residents/frame/submit")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), status, "{why}");
+        let answer = axum::body::to_bytes(answer.into_body(), 256).await.unwrap();
+        assert_eq!(answer.as_ref(), why.as_bytes());
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap(),
+        Some(("send".into(), Some(json!(text))))
+    );
+    for (token, revision, action, value, status, why) in [
+        (
+            "unknown",
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::UNAUTHORIZED,
+            "no session",
+        ),
+        (
+            guest.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::FORBIDDEN,
+            "guest session",
+        ),
+        (
+            other.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame belongs to another principal",
+        ),
+        (
+            owner.token.as_str(),
+            revision + 1,
+            "alerts",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame revision is stale",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "save",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame does not declare this action",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "missing",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame does not declare this action",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "alerts",
+            json!("false"),
+            StatusCode::CONFLICT,
+            "a toggle value must be a boolean",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "mode",
+            json!("unknown"),
+            StatusCode::CONFLICT,
+            "the select does not declare this option",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "choice-expired",
+            json!(true),
+            StatusCode::CONFLICT,
+            "the choice grant has expired",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::OK,
+            r#"{"changed":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "mode",
+            json!("loud"),
+            StatusCode::OK,
+            r#"{"changed":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the choice already changed",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "mode",
+            json!("loud"),
+            StatusCode::CONFLICT,
+            "the choice already changed",
+        ),
+    ] {
+        let answer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/residents/frame/change")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "app": handle.id.as_str(), "revision": revision,
+                            "action": action, "value": value,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), status, "{action}: {why}");
+        let answer = axum::body::to_bytes(answer.into_body(), 256).await.unwrap();
+        assert_eq!(answer.as_ref(), why.as_bytes());
+    }
+    for (action, value) in [("alerts", json!(false)), ("mode", json!("loud"))] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .unwrap(),
+            Some((action.into(), Some(value))),
+        );
+    }
     ComputeProvider::stop(provider.as_ref(), &handle)
         .await
         .unwrap();
@@ -276,7 +602,7 @@ async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_ac
             .await
             .unwrap(),
         None,
-        "only the accepted press reached the guest stream"
+        "only the accepted press and typed submit reached the guest stream"
     );
 }
 
@@ -306,7 +632,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
     provider
         .testing_hold_grant(&handle.id, "grant-expiring", "localhost://photo", "read")
         .await;
-    let mut events = provider.testing_observe_presses(&handle.id).await;
+    let mut events = provider.testing_observe_inputs(&handle.id).await;
     ComputeProvider::start(provider.as_ref(), &handle)
         .await
         .unwrap();
@@ -330,6 +656,12 @@ async fn home_frame_comes_from_the_managed_runtime() {
                 grant: Some("grant-expiring".into()),
                 disabled: false,
             },
+            elastos_compute::providers::bus2_ui::Block::Composer {
+                action: "send".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+            },
         ],
     );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
@@ -340,7 +672,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
     ));
     let secret = "frame-attach";
     let (api_url, runtime_task, frame_shells, _frame_audit, _sessions) =
-        spawn_frame_runtime(runtime, secret).await;
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
 
@@ -377,9 +709,8 @@ async fn home_frame_comes_from_the_managed_runtime() {
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), events.recv())
             .await
-            .unwrap()
-            .as_deref(),
-        Some("save")
+            .unwrap(),
+        Some(("save".into(), None))
     );
     provider
         .testing_expire_grant(&handle.id, "grant-expiring")
@@ -419,6 +750,27 @@ async fn home_frame_comes_from_the_managed_runtime() {
         let body = axum::body::to_bytes(answer.into_body(), 256).await.unwrap();
         assert_eq!(body.as_ref(), why.as_bytes());
     }
+    assert_eq!(owner_frame["nodes"][4]["kind"], "composer");
+    let submit = test_browser_request("localhost:61180", "http://localhost:61180")
+        .method("POST")
+        .uri("/api/apps/home/frame/submit")
+        .header("x-elastos-home-token", &owner.home_token)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "app": app_id, "revision": revision, "action": "send", "text": "draft ✓" })
+                .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(submit).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap(),
+        Some(("send".into(), Some("draft ✓".into())))
+    );
     fn no_grant(value: &serde_json::Value) {
         match value {
             serde_json::Value::Array(items) => {
@@ -615,7 +967,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
             .await
             .expect("the guest stream closed"),
         None,
-        "only one press reached the guest stream"
+        "only one press and one text submit reached the guest stream"
     );
     let (_, stopped) = frame_body(&app, &owner.home_token, &app_query).await;
     assert_eq!(
@@ -744,7 +1096,8 @@ async fn home_press_requires_home_authority_and_preserves_press_refusals() {
         current,
     } = press_fixture(dir.path(), &owner.principal_id).await;
     let secret = "press-fixture-attach";
-    let (api_url, runtime_task, shells, _, sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, runtime_task, shells, _, sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     // A body principal names the owner even for another person's token.
@@ -897,7 +1250,7 @@ async fn home_frame_route_returns_the_press_revision() {
     } = press_fixture(dir.path(), &owner.principal_id).await;
     assert!(current > old && current > 0);
     let secret = "frame-revision-attach";
-    let (api_url, runtime_task, _, _, _) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, runtime_task, _, _, _) = spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
 
@@ -1451,7 +1804,7 @@ async fn guest_reads_and_presses_their_own_documents_frame() {
     register_documents_resident(&runtime, &owner_handle.id.0, &owner.principal_id).await;
     register_documents_resident(&runtime, &guest_handle.id.0, &guest.principal_id).await;
     let secret = "guest-documents-frame";
-    let (api_url, runtime_task, _, _, _) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, runtime_task, _, _, _) = spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
 
@@ -1465,6 +1818,18 @@ async fn guest_reads_and_presses_their_own_documents_frame() {
         !guest_body.contains("owner note"),
         "the guest does not see the owner's document, got {guest_body}"
     );
+    let request = test_browser_request("localhost:61180", "http://localhost:61180");
+    let name = home_session_cookie_name(request.headers_ref().unwrap()).unwrap();
+    let request = request
+        .uri("/api/apps/home/frame?app=documents")
+        .header(COOKIE, format!("{name}={}", owner.home_token))
+        .body(Body::empty())
+        .unwrap();
+    let reply = app.clone().oneshot(request).await.unwrap();
+    let body = reply.into_body();
+    let bytes = axum::body::to_bytes(body, 65536).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("owner note"));
+    gateway_home_system::drop_frame_shells_for(&owner.principal_id).await;
     let (owner_status, owner_body) = frame_body(&app, &owner.home_token, "app=documents").await;
     assert_eq!(owner_status, StatusCode::OK, "{owner_body}");
     assert!(owner_body.contains("owner note"), "{owner_body}");
@@ -1799,6 +2164,7 @@ fn write_frame_coords_at(dir: &std::path::Path, api_url: &str, secret: &str, pid
 
 #[cfg(unix)]
 async fn spawn_frame_runtime(
+    data_dir: &std::path::Path,
     runtime: Arc<crate::runtime::Runtime>,
     secret: &str,
 ) -> (
@@ -1819,6 +2185,7 @@ async fn spawn_frame_runtime(
             post(crate::api::handlers::attach::attach),
         )
         .with_state(crate::api::handlers::attach::AttachState {
+            data_dir: Some(data_dir.into()),
             session_registry: sessions.clone(),
             secret: secret.to_string(),
             shells: shells.clone(),
@@ -1887,7 +2254,8 @@ async fn a_frame_poll_that_gets_401_attaches_once_more() {
         None,
     ));
     let secret = "frame-attach-401";
-    let (api_url, task, shells, audit, sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, audit, sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let (status, body) = frame_body(&app, &owner.home_token, "app=app-frame").await;
@@ -1910,7 +2278,14 @@ async fn a_frame_poll_that_gets_401_attaches_once_more() {
 async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Parallel sign-out tests evict the default principal from the process-wide
+    // frame cache even when their Home data lives in a different directory.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "thousand-frame-polls",
+    );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
         Arc::new(storage.await.unwrap()),
@@ -1918,7 +2293,8 @@ async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
         None,
     ));
     let secret = "frame-attach-poll";
-    let (api_url, task, shells, audit, _sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, audit, _sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let (first_status, second_status) = tokio::join!(
@@ -1976,7 +2352,7 @@ async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
         None,
     ));
     let (next_url, next_task, next_shells, next_audit, _next_sessions) =
-        spawn_frame_runtime(restarted, "frame-attach-next").await;
+        spawn_frame_runtime(dir.path(), restarted, "frame-attach-next").await;
     write_frame_coords(dir.path(), &next_url, "frame-attach-next");
     for _ in 0..2 {
         let (status, body) = frame_body(&app, &owner.home_token, "app=app-frame").await;
@@ -2003,7 +2379,7 @@ async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
         None,
     ));
     let (evict_url, evict_task, evict_shells, _, _) =
-        spawn_frame_runtime(third, "frame-attach-evict").await;
+        spawn_frame_runtime(dir.path(), third, "frame-attach-evict").await;
     evict_shells.note_frame("not-a-session", "person");
     let missed = reqwest::Client::new()
         .get(format!("{evict_url}/api/residents/frame?app=a&principal=p"))
@@ -2194,23 +2570,26 @@ async fn an_evicted_frame_shell_gets_401_and_the_poll_attaches_once() {
         None,
     ));
     let secret = "frame-attach-evict-shell";
-    let (api_url, task, shells, audit, _sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, audit, _sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let (status, body) = frame_body(&app, &owner.home_token, "app=kept").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let old = shells.frame_tokens()[0].clone();
     let client = reqwest::Client::new();
-    for n in 0..crate::api::handlers::attach::FRAME_SHELL_CAP {
+    for _ in 0..crate::api::handlers::attach::FRAME_SHELL_CAP {
         client
             .post(format!("{api_url}/api/auth/attach"))
             .json(&json!({
                 "secret": secret,
                 "scope": "shell",
-                "principal": format!("person:local:other-{n}"),
+                "home_token": owner.home_token,
             }))
             .send()
             .await
+            .unwrap()
+            .error_for_status()
             .unwrap();
     }
     let refused = client
@@ -2276,7 +2655,8 @@ async fn thirty_three_principals_each_get_their_frame_again() {
         Some(provider.clone()),
     ));
     let secret = "frame-thirty-three";
-    let (api_url, task, shells, audit, sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, audit, sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let query = format!("app={app_id}");
@@ -2386,7 +2766,8 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
         Some(provider.clone()),
     ));
     let secret = "frame-ordinary-attach";
-    let (api_url, task, shells, _audit, _sessions) = spawn_frame_runtime(runtime, secret).await;
+    let (api_url, task, shells, _audit, _sessions) =
+        spawn_frame_runtime(dir.path(), runtime, secret).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
     let query = format!("app={app_id}");
@@ -2437,16 +2818,18 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
     assert_eq!(first_ordinary, last_ordinary);
     assert_eq!(first_ordinary.0, StatusCode::FORBIDDEN);
     assert_eq!(first_ordinary.1, "shell has no frame principal");
-    for n in 0..9 {
+    for _ in 0..9 {
         client
             .post(format!("{api_url}/api/auth/attach"))
             .json(&json!({
                 "secret": secret,
                 "scope": "shell",
-                "principal": format!("person:local:frame-{n}"),
+                "home_token": owner.home_token,
             }))
             .send()
             .await
+            .unwrap()
+            .error_for_status()
             .unwrap();
     }
     let after_frames = ordinary_answer(&client, &api_url, &ordinary[0]).await;
@@ -3161,6 +3544,7 @@ pub(super) fn write_home_principal_object_json_for_authority(
 #[tokio::test]
 async fn test_home_entry_serves_browser_surface() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
     let app = gateway_router(test_state(dir.path()));
     std::fs::write(
         dir.path()
@@ -3322,12 +3706,14 @@ async fn test_home_entry_redirects_preserve_bookmarks_and_capsule_roots() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_home_entry_preserves_capsule_bytes_and_security_headers() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.toml"),
-        r#"gateway_allowed_hosts = ["localhost:8090", "elastos.elacitylabs.com"]"#,
+        r#"dev_mode = true
+gateway_allowed_hosts = ["localhost:8090", "elastos.elacitylabs.com"]"#,
     )
     .unwrap();
     let app = gateway_router(test_state(dir.path()));
@@ -3421,9 +3807,11 @@ async fn test_home_entry_preserves_capsule_bytes_and_security_headers() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_home_entry_rejects_path_traversal() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
     let app = gateway_router(test_state(dir.path()));
     for uri in [
         "/home/%2e%2e/manifest.json",
@@ -4764,6 +5152,352 @@ async fn test_home_summary_reports_identity_and_launch_targets() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn browser_exit_off_signals_all_copies_before_cleanup() {
+    use crate::carrier::BrowserExitPermit;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixStream;
+    use tokio::time::{timeout_at, Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    let admin = passkey_authority_with_name(root.path(), Some("owner"));
+    let mut state = test_state(root.path());
+    state.browser_internet = granted_browser_internet(root.path());
+    let app = gateway_router(state);
+    let inbox = app_token_for_authority(root.path(), INBOX_CAPSULE_ID, &admin);
+    std::fs::create_dir_all(root.path().join("config")).unwrap();
+    std::fs::write(root.path().join("config/exit-provider.json"), "{}").unwrap();
+    let token = app_token_for_authority(root.path(), SERVICES_CAPSULE_ID, &admin);
+    select_local_browser_exit(&app, &token, true).await;
+    let guest = passkey_authority_with_name_role(
+        root.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let guest_token = app_token_for_authority(root.path(), SERVICES_CAPSULE_ID, &guest);
+    select_local_browser_exit(&app, &guest_token, false).await;
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("browser-exit-enabled.json"), b"true").unwrap();
+    let independent = BrowserExitPermit::admit(other.path()).unwrap();
+    let mut pages = Vec::new();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    for request in [b"local", b"guest"] {
+        let (mut client, mut input) = UnixStream::pair().unwrap();
+        let (mut output, mut site) = UnixStream::pair().unwrap();
+        let permit = BrowserExitPermit::admit(root.path()).unwrap();
+        let cleanup = release.clone();
+        let worker = tokio::spawn(async move {
+            let result = permit
+                .until_off(async move {
+                    tokio::io::copy_bidirectional(&mut input, &mut output).await?;
+                    Ok(())
+                })
+                .await;
+            assert_eq!(result.unwrap_err().to_string(), "Browser Exit is off");
+            cleanup.acquire().await.unwrap().forget();
+            assert!(permit.check().is_err());
+        });
+        client.write_all(request).await.unwrap();
+        let mut body = [0; 5];
+        site.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, request);
+        site.write_all(b"hello").await.unwrap();
+        client.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"hello");
+        pages.push((client, site, worker));
+    }
+    // Unsharing changes the contact offer, leaving the local copy and new
+    // local admissions usable. Only the Inbox action stops the Home.
+    select_local_browser_exit(&app, &token, false).await;
+    let (client, site, _) = &mut pages[0];
+    client.write_all(b"still open").await.unwrap();
+    let mut reply = [0; 10];
+    site.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"still open");
+    BrowserExitPermit::admit(root.path()).unwrap();
+    select_local_browser_exit(&app, &token, true).await;
+    let start = Instant::now();
+    let observe = async {
+        timeout_at(start + Duration::from_millis(1500), async {
+            for (client, site, _) in &mut pages {
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(site.read(&mut [0]).await.unwrap(), 0);
+            }
+        })
+        .await
+        .expect("Off must close every socket before accounting");
+        eprintln!("Both socket pairs closed in {:?}", start.elapsed());
+        assert!(BrowserExitPermit::admit(root.path()).is_err());
+        independent.check().unwrap();
+        release.add_permits(2);
+    };
+    tokio::join!(
+        gateway_browser_route_tests::internet_stop(&app, root.path(), &inbox),
+        observe
+    );
+    for (_, _, worker) in pages {
+        worker.await.unwrap();
+    }
+    eprintln!("Off cleanup complete in {:?}", start.elapsed());
+    assert!(BrowserExitPermit::admit(root.path()).is_err());
+    select_local_browser_exit(&app, &guest_token, true).await;
+    assert!(BrowserExitPermit::admit(root.path()).is_err());
+    select_local_browser_exit(&app, &token, false).await;
+    select_local_browser_exit(&app, &token, true).await;
+    assert!(BrowserExitPermit::admit(root.path()).is_err());
+    let browser = app_token_for_authority(root.path(), BROWSER_CAPSULE_ID, &admin);
+    let allow = app_token_for_authority(root.path(), INBOX_CAPSULE_ID, &admin);
+    gateway_browser_route_tests::internet_allow(&app, root.path(), &browser, &allow).await;
+    BrowserExitPermit::admit(root.path()).unwrap();
+}
+
+#[cfg(unix)]
+pub(super) async fn select_local_browser_exit(app: &Router, token: &str, selected: bool) {
+    let (status, body) = services_contact_post(
+        app,
+        token,
+        "/api/apps/services/offers",
+        json!({"offer_id":"local:provider:browser-exit","section":"mine","selected":selected}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_inbox_uses_latest_sharing_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let admin = passkey_authority_with_name(data, Some("owner"));
+    let guest = passkey_authority_with_name_role(
+        data,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let app = gateway_router(test_state(data));
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &admin);
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+    for (account, at, latest) in [(&guest, 20, 20), (&admin, 10, 20), (&admin, 30, 30)] {
+        let token = app_token_for_authority(data, SERVICES_CAPSULE_ID, account);
+        select_local_browser_exit(&app, &token, true).await;
+        let mut saved = services_contact_saved_state(data, account, "services-state.json");
+        saved["updated_at"] = json!(at);
+        write_home_principal_object_json_for_authority(data, account, "services-state.json", saved);
+        let (_, summary) =
+            home_test_get_json(&app, "/api/apps/inbox/summary", &inbox, "null").await;
+        let card = summary["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["action_ref"]["action_id"] == "browser-internet-turn-off:shared")
+            .expect("the owner sees sharing by any active account");
+        assert_eq!(card["created_at"], latest);
+    }
+}
+
+#[cfg(unix)]
+fn services_state_path(
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+) -> std::path::PathBuf {
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let uri = format!("{root}/.AppData/ElastOS/Home/services-state.json");
+    elastos_common::localhost::rooted_localhost_fs_path(data_dir, &uri).unwrap()
+}
+
+#[cfg(unix)]
+fn deny_services_state_read(data_dir: &std::path::Path, authority: &TestPasskeyAuthority) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = services_state_path(data_dir, authority);
+    assert!(path.is_file(), "missing {}", path.display());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+#[cfg(unix)]
+fn browser_exit_off_card(summary: &serde_json::Value) -> serde_json::Value {
+    summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["action_ref"]["action_id"] == "browser-internet-turn-off:shared")
+        .cloned()
+        .expect("the owner still has Turn off Browser Exit")
+}
+
+/// One unreadable account must not hide sharing that another account recorded.
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_inbox_keeps_off_when_another_services_state_is_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let admin = passkey_authority_with_name(data, Some("owner"));
+    let guest = passkey_authority_with_name_role(
+        data,
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let app = gateway_router(test_state(data));
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &admin);
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+    for (account, at) in [(&guest, 40u64), (&admin, 15u64)] {
+        let token = app_token_for_authority(data, SERVICES_CAPSULE_ID, account);
+        select_local_browser_exit(&app, &token, true).await;
+        let mut saved = services_contact_saved_state(data, account, "services-state.json");
+        saved["updated_at"] = json!(at);
+        write_home_principal_object_json_for_authority(data, account, "services-state.json", saved);
+    }
+    deny_services_state_read(data, &guest);
+    let (status, summary) =
+        home_test_get_json(&app, "/api/apps/inbox/summary", &inbox, "null").await;
+    assert_eq!(status, StatusCode::OK);
+    let card = browser_exit_off_card(&summary);
+    assert_eq!(
+        card["created_at"], 15,
+        "the readable account still sets the card"
+    );
+    assert_eq!(card["title"], "Shared Browser Exit");
+}
+
+/// A scan that cannot prove sharing is off keeps the Off control on screen.
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_inbox_keeps_off_when_shared_settings_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let admin = passkey_authority_with_name(data, Some("owner"));
+    let app = gateway_router(test_state(data));
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &admin);
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+    let token = app_token_for_authority(data, SERVICES_CAPSULE_ID, &admin);
+    select_local_browser_exit(&app, &token, true).await;
+    deny_services_state_read(data, &admin);
+    let (status, summary) =
+        home_test_get_json(&app, "/api/apps/inbox/summary", &inbox, "null").await;
+    assert_eq!(status, StatusCode::OK);
+    let card = browser_exit_off_card(&summary);
+    assert_eq!(card["title"], "Shared Browser Exit");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_action_change_refreshes_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let owner = passkey_authority(data);
+    let app = gateway_router(test_state(data));
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/exit-provider.json"), "{}").unwrap();
+    std::fs::write(
+        data.join("browser-internet.json"),
+        json!({
+            "status": "requested",
+            "request_id": "req",
+            "expires_at": now_ts() + 1800,
+            "at": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut cursor = String::new();
+    assert!(home_inbox_changed(&app, &owner.home_token, &mut cursor).await);
+    let services = app_token_for_authority(data, SERVICES_CAPSULE_ID, &owner);
+    select_local_browser_exit(&app, &services, true).await;
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    let (_, summary) = home_test_get_json(&app, "/api/apps/inbox/summary", &inbox, "null").await;
+    let entry = summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "browser-internet:permission")
+        .unwrap();
+    assert_eq!(entry["kind"], "browser_internet_request");
+    assert_eq!(
+        entry["action_ref"]["action_id"],
+        "browser-internet-allow:req"
+    );
+    assert_eq!(
+        entry["secondary_action_ref"]["action_id"],
+        "browser-internet-turn-off:shared"
+    );
+    assert!(
+        home_inbox_changed(&app, &owner.home_token, &mut cursor).await,
+        "Inbox refreshes when only the action id changes"
+    );
+    assert!(!home_inbox_changed(&app, &owner.home_token, &mut cursor).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_unsharing_keeps_local_browser_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = passkey_authority_with_name(dir.path(), Some("alice"));
+    let app = gateway_router(browser_engine_attached_test_state(dir.path()).await);
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(dir.path().join("config/exit-provider.json"), "{}").unwrap();
+    let token = app_token_for_authority(dir.path(), SERVICES_CAPSULE_ID, &admin);
+    select_local_browser_exit(&app, &token, true).await;
+    let existing = crate::carrier::BrowserExitPermit::admit(dir.path()).unwrap();
+    select_local_browser_exit(&app, &token, false).await;
+    existing.check().unwrap();
+    drop(existing);
+    let browser = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &admin);
+    let (status, body) = services_contact_post(
+        &app,
+        &browser,
+        "/api/apps/browser/open",
+        json!({"url":"https://example.com", "display_mode":"webrtc_remote_display",
+            "guarantee_level":"mechanism_microvm"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let opened: Value = serde_json::from_str(&body).unwrap();
+    let page = opened["engine_page"]["page_id"].as_str().unwrap();
+    let (status, body) = services_contact_post(
+        &app,
+        &browser,
+        &format!("/api/apps/browser/pages/{page}/close"),
+        json!({
+            "schema":"elastos.browser.close-request/v2",
+            "cleanup_id":opened["runtime_cleanup"]["id"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_off_refuses_local_open_before_provider_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = passkey_authority_with_name(dir.path(), Some("alice"));
+    let inbox = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &admin);
+    // The mock returns exit_policy_blocked if a new open reaches the provider.
+    let browser = gateway_router(browser_engine_policy_blocked_test_state(dir.path()).await);
+    gateway_browser_route_tests::internet_stop(&browser, dir.path(), &inbox).await;
+    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &admin);
+    let (status, body) = services_contact_post(
+        &browser,
+        &browser_token,
+        "/api/apps/browser/open",
+        json!({"url":"https://example.com", "display_mode":"webrtc_remote_display",
+            "guarantee_level":"mechanism_microvm"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["code"], "browser_exit_off", "{body}");
+    let ui = gateway_browser_route_tests::browser_open_response_consumers(status, body.as_bytes());
+    assert_eq!(ui["message"], response["message"]);
+    assert_eq!(
+        response["message"],
+        "Browser Exit is off. Open Inbox and turn it back on, or finish turning it off."
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn test_services_summary_requires_services_token_and_reports_browser_exit() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
@@ -5355,6 +6089,11 @@ async fn services_contact_fixture(
     .await
     .unwrap();
     let mut state = test_state(data_dir);
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data_dir,
+        &[INBOX_CAPSULE_ID, SERVICES_CAPSULE_ID, PEOPLE_CAPSULE_ID],
+    );
     state.collaboration_discovery_service = Some(service.clone());
     let exit_provider = ServicesExitProvider::default();
     registry
@@ -5994,11 +6733,27 @@ async fn test_services_exit_activation_waits_for_provider_ack() {
     assert_eq!(*alice.exit_provider.applied.lock().await, prior_config);
 }
 
+#[cfg(unix)]
+#[path = "../../../../../tools/browser-local-exit/src/forward.rs"]
+mod exit_helper;
+
+#[cfg(unix)]
+#[derive(Default)]
+struct HeldExitClose {
+    opening: tokio::sync::Notify,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    completed: tokio::sync::Notify,
+}
+
+#[cfg(unix)]
 struct ServicesCarrierRelayProvider {
+    hold: Option<Arc<HeldExitClose>>,
     path: std::path::PathBuf,
     calls: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
+#[cfg(unix)]
 #[async_trait::async_trait]
 impl elastos_runtime::provider::Provider for ServicesCarrierRelayProvider {
     async fn handle(
@@ -6020,8 +6775,17 @@ impl elastos_runtime::provider::Provider for ServicesCarrierRelayProvider {
         &self,
         request: &Value,
     ) -> Result<Value, elastos_runtime::provider::ProviderError> {
+        if request["stream_nonce"] == "consumer:stream:pending" {
+            self.hold.as_ref().unwrap().opening.notify_one();
+            return std::future::pending().await;
+        }
         self.calls.lock().unwrap().push(request.clone());
         if request["op"] == "close_stream" {
+            if let Some(hold) = &self.hold {
+                hold.started.notify_one();
+                hold.release.notified().await;
+                hold.completed.notify_one();
+            }
             return Ok(json!({"status":"ok"}));
         }
         assert_eq!(request["op"], "open_stream");
@@ -6044,6 +6808,7 @@ async fn an_admin_with_two_passkeys_serves_a_shared_exit_grant() {
     let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
     let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    let _consent = granted_browser_internet(right.path());
     accept_services_contact_pair(&alice, &bob);
     let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
     let request_id = action.strip_prefix("service-approve-request:").unwrap();
@@ -6081,8 +6846,130 @@ async fn an_admin_with_two_passkeys_serves_a_shared_exit_grant() {
 }
 
 #[cfg(unix)]
+fn bind_test_exit(left: &std::path::Path, right: &std::path::Path) {
+    for home in [left, right] {
+        crate::config_file::update(home, |table| {
+            table.insert("browser_exit_number".into(), "01-02".into());
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approved_contact_grant_serves_a_home_without_a_switch_record_until_off() {
+    shared_exit_without_local_grant(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_off_after_refusing_local_access_stops_an_approved_contact() {
+    shared_exit_without_local_grant(true).await;
+}
+
+#[cfg(unix)]
+async fn shared_exit_without_local_grant(refused: bool) {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let (trusted_key, _) = generate_keypair();
+    let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
+    let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
+    let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    // Refusing a local permission request does not turn off contact sharing.
+    assert!(!right.path().join("browser-internet.json").exists());
+    if refused {
+        let token = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
+        let (status, pending) = home_test_post_json(
+            &bob.app,
+            "/api/apps/browser/internet",
+            &token,
+            "null",
+            json!({"action":"request"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pending}");
+        let id = pending["request"]["request_id"].as_str().unwrap();
+        let (status, body) = services_contact_post(
+            &bob.app,
+            &token,
+            "/api/apps/inbox/actions",
+            json!({"action_id":format!("browser-internet-deny:{id}")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert!(!right.path().join("browser-exit-enabled.json").exists());
+    accept_services_contact_pair(&alice, &bob);
+    let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
+    let request_id = action.strip_prefix("service-approve-request:").unwrap();
+    let grant_id = format!(
+        "services-remote-exit-grant-{}",
+        hex::encode(&Sha256::digest(request_id.as_bytes())[..8])
+    );
+    let source = alice.peer_id.parse::<iroh::PublicKey>().unwrap();
+    let request = json!({"grant_id":grant_id,"principal_id":alice.authority.principal_id,
+        "stream_id":"consumer:stream:1","target":"tls://example.com:443"});
+    let token = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
+    let (status, body) = services_contact_post(
+        &bob.app,
+        &token,
+        "/api/apps/inbox/actions",
+        json!({"action_id":action}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let grant = crate::api::gateway::authorize_home_service_exit(
+        right.path(),
+        &network,
+        &source,
+        &request,
+        now_ts(),
+    )
+    .unwrap();
+    assert_eq!(grant.grant_id, grant_id);
+    let (status, body) = services_contact_post(
+        &bob.app,
+        &token,
+        "/api/apps/browser/internet",
+        json!({"action":"revoke"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        std::fs::read(right.path().join("browser-exit-enabled.json")).unwrap(),
+        b"false"
+    );
+    assert!(crate::api::gateway::authorize_home_service_exit(
+        right.path(),
+        &network,
+        &source,
+        &request,
+        now_ts(),
+    )
+    .is_err());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_services_carrier_exit_admission_requires_current_issued_contact_grant() {
+    shared_exit_journey(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_off_closes_both_helper_pages_before_accounting() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        shared_exit_journey(true),
+    )
+    .await
+    .expect("shared Exit journey timed out");
+}
+
+#[cfg(unix)]
+async fn shared_exit_journey(turn_off: bool) {
     use crate::api::gateway::gateway_browser::{
         browser_attach_runtime_stream_path, close_browser_runtime_stream_listener,
     };
@@ -6094,7 +6981,10 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
     let (trusted_key, _) = generate_keypair();
     let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
+    // Seed components.json before Bob's contact fixture signs it for Inbox launch.
+    let mut state = test_state(right.path());
     let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    state.browser_internet = granted_browser_internet(right.path());
     accept_services_contact_pair(&alice, &bob);
     let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
     let request_id = action.strip_prefix("service-approve-request:").unwrap();
@@ -6127,6 +7017,8 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Keep the peer/browser-exit grant issued before either Home chose a number.
+    bind_test_exit(left.path(), right.path());
     let grant = authorize(&request, &source).unwrap();
     assert_eq!(grant.provider_principal_id, bob.authority.principal_id);
     assert_eq!(grant.requester_principal_id, alice.authority.principal_id);
@@ -6152,6 +7044,7 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
     .is_err());
     // Actual Carrier TLS identity + saved provider grant + local relay byte path.
     let relay_path = right.path().join("exit-test.sock");
+    let hold = Arc::new(HeldExitClose::default());
     let listener = tokio::net::UnixListener::bind(&relay_path).unwrap();
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
@@ -6159,7 +7052,8 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
         .register_sub_provider(
             "exit",
             Arc::new(ServicesCarrierRelayProvider {
-                path: relay_path,
+                hold: turn_off.then(|| hold.clone()),
+                path: relay_path.clone(),
                 calls: calls.clone(),
             }),
         )
@@ -6253,6 +7147,187 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
         .unwrap();
     assert!(!wrong_path.exists());
     anonymous.shutdown().await.unwrap();
+    if turn_off {
+        use tokio::net::{TcpListener, UnixStream};
+        use tokio::time::{timeout, timeout_at, Duration, Instant};
+
+        // Keep the helper accepting through the post-Off attempts. Substitute
+        // a loopback site for the validated public target only in this fixture.
+        let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = public.local_addr().unwrap();
+        let (opened, mut opens) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, mut stopping) = tokio::sync::oneshot::channel();
+        let helper = tokio::spawn(async move {
+            let mut workers = tokio::task::JoinSet::new();
+            loop {
+                let (mut ipc, _) = tokio::select! {
+                    biased;
+                    socket = listener.accept() => socket.unwrap(),
+                    _ = &mut stopping => break,
+                };
+                let mut line = String::new();
+                tokio::io::BufReader::new(&mut ipc)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                opened
+                    .send(serde_json::from_str::<Value>(&line).unwrap())
+                    .unwrap();
+                workers.spawn_blocking(move || {
+                    let ipc = ipc.into_std().unwrap();
+                    ipc.set_nonblocking(false).unwrap();
+                    let dial = exit_helper::dial(&address, Duration::from_secs(1)).unwrap();
+                    exit_helper::forward_pair(ipc, dial, 4096).unwrap();
+                });
+            }
+            while let Some(result) = workers.join_next().await {
+                result.unwrap();
+            }
+        });
+        let local_receipt = json!({"schema":"elastos.exit.stream-session/v1",
+            "byte_transport":"adapter_ipc","stream_id":"local:page",
+            "relay_ipc":{"schema":"elastos.exit.relay-ipc/v1","kind":"unix_socket",
+                "path":relay_path,"stream_id":"local:page"}});
+        let mut pages = Vec::new();
+        for (root, session, incoming) in [
+            (right.path(), local_receipt.clone(), false),
+            (left.path(), receipt, true),
+        ] {
+            let session = browser_attach_runtime_stream_path(
+                root,
+                session,
+                Some(&endpoint),
+                gateway_browser_internet::transport_fixture(),
+            )
+            .await
+            .unwrap();
+            let path = session["adapter_ipc"]["runtime_stream_path"]
+                .as_str()
+                .unwrap();
+            let mut client = UnixStream::connect(path).await.unwrap();
+            let mut line = serde_json::to_vec(&json!({"schema":"elastos.exit.relay-open/v1",
+                "stream_id":session["stream_id"],"target":wire.target}))
+            .unwrap();
+            line.push(b'\n');
+            client.write_all(&line).await.unwrap();
+            let open = opens.recv().await.unwrap();
+            assert_eq!(open["target"], wire.target);
+            assert_eq!(open["public_only"] == true, incoming);
+            assert_eq!(
+                open["stream_id"],
+                if incoming {
+                    "provider:stream:1"
+                } else {
+                    "local:page"
+                }
+            );
+            let (mut site, _) = public.accept().await.unwrap();
+            let get = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+            client.write_all(get).await.unwrap();
+            let mut request = vec![0; get.len()];
+            site.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, get);
+            let page = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage";
+            site.write_all(page).await.unwrap();
+            let mut reply = vec![0; page.len()];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, page);
+            pages.push((client, site));
+        }
+        let home = gateway_router(state);
+        let inbox = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
+        // A third page is still waiting for the provider to accept its open.
+        let mut pending = wire.clone();
+        pending.stream_id = "consumer:stream:pending".into();
+        let opening = crate::carrier::open_browser_carrier_stream_on_endpoint(&endpoint, &pending);
+        tokio::pin!(opening);
+        tokio::select! {
+            _ = &mut opening => panic!("the open should still be pending"),
+            () = hold.opening.notified() => {}
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1500);
+        let off = gateway_browser_route_tests::internet_stop(&home, right.path(), &inbox);
+        let observe = async {
+            timeout_at(deadline, async {
+                for (client, site) in &mut pages {
+                    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                    assert_eq!(site.read(&mut [0]).await.unwrap(), 0);
+                }
+            })
+            .await
+            .expect("both pages and both destinations must close while accounting waits");
+            eprintln!("Exit sockets closed in {:?}", start.elapsed());
+            assert!(timeout_at(deadline, opening)
+                .await
+                .expect("Off must cancel admission")
+                .is_err());
+            timeout_at(deadline, hold.started.notified()).await.unwrap();
+            hold.release.notify_one();
+            timeout(Duration::from_secs(2), hold.completed.notified())
+                .await
+                .unwrap();
+        };
+        tokio::join!(off, observe);
+        assert!(authorize(&request, &source).is_err());
+        let mut fresh = wire.clone();
+        fresh.stream_id = "consumer:stream:after".into();
+        let Err(error) =
+            crate::carrier::open_browser_carrier_stream_on_endpoint(&endpoint, &fresh).await
+        else {
+            panic!("Off admitted a new contact page");
+        };
+        assert_eq!(error.to_string(), "Runtime Exit did not admit the stream");
+        assert!(browser_attach_runtime_stream_path(
+            right.path(),
+            local_receipt,
+            None,
+            gateway_browser_internet::transport_fixture()
+        )
+        .await
+        .is_err());
+        assert!(timeout(Duration::from_millis(100), public.accept())
+            .await
+            .is_err());
+        stop.send(()).unwrap();
+        helper.await.unwrap();
+        assert!(
+            opens.recv().await.is_none(),
+            "unexpected helper open after Off"
+        );
+        assert!(timeout(Duration::from_millis(100), public.accept())
+            .await
+            .is_err());
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["op"], "open_stream");
+            assert_eq!(calls[1]["op"], "close_stream");
+            assert_eq!(calls[1]["stream_id"], "provider:stream:1");
+            assert_eq!(calls[1]["principal_id"], bob.authority.principal_id);
+        }
+        drop(pages);
+        let local_path = crate::api::gateway::gateway_browser::browser_runtime_stream_socket_path(
+            right.path(),
+            "local:page",
+        )
+        .unwrap();
+        assert!(!local_path.exists(), "Off left the local listener active");
+        close_browser_runtime_stream_listener(left.path(), &wire.stream_id)
+            .await
+            .unwrap();
+        close_browser_runtime_stream_listener(right.path(), "local:page")
+            .await
+            .unwrap();
+        remote.shutdown().await.unwrap();
+        local.shutdown().await.unwrap();
+        eprintln!("Exit cleanup complete in {:?}", start.elapsed());
+        let browser = app_token_for_authority(right.path(), BROWSER_CAPSULE_ID, &bob.authority);
+        let allow = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
+        gateway_browser_route_tests::internet_allow(&home, right.path(), &browser, &allow).await;
+        assert_eq!(authorize(&request, &source).unwrap(), grant);
+        return;
+    }
     let relay_task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = tokio::io::BufReader::new(socket);
@@ -6269,6 +7344,8 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
         socket.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
     });
+    let mut receipt = receipt;
+    receipt["carrier"]["carrier_service"] = json!("elastos://exit:01-02/open_stream");
     let attached = browser_attach_runtime_stream_path(
         left.path(),
         receipt,
@@ -6390,6 +7467,7 @@ async fn ticketless_exit_stream_dials_the_peer_and_refuses_a_wrong_key() {
     let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
     let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    let _consent = granted_browser_internet(right.path());
     accept_services_contact_pair(&alice, &bob);
     let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
     let request_id = action.strip_prefix("service-approve-request:").unwrap();
@@ -6414,6 +7492,7 @@ async fn ticketless_exit_stream_dials_the_peer_and_refuses_a_wrong_key() {
         .register_sub_provider(
             "exit",
             Arc::new(ServicesCarrierRelayProvider {
+                hold: None,
                 path: relay_path,
                 calls: calls.clone(),
             }),
@@ -7125,6 +8204,7 @@ async fn service_decision_gossip_recv_does_not_reveal_a_socket_address() {
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
     let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network).await;
     accept_services_contact_pair(&alice, &bob);
+    bind_test_exit(left.path(), right.path());
     let ticket = services_direct_route_ticket(&bob.peer_id);
     assert!(
         ticket_has_socket_address(&ticket),
@@ -7204,6 +8284,11 @@ async fn service_decision_gossip_recv_does_not_reveal_a_socket_address() {
         .iter()
         .find(|payload| payload.get("remote_engine_grant").is_some())
         .expect("engine decision");
+    let service = "elastos://exit:01-02/open_stream";
+    assert_eq!(
+        exit_decision["remote_exit_grant"]["carrier_service"],
+        service
+    );
     assert_eq!(exit_decision["remote_exit_grant"]["peer_did"], bob.peer_id);
     assert!(exit_decision["remote_exit_grant"]
         .get("connect_ticket")
@@ -7256,6 +8341,15 @@ async fn service_decision_gossip_recv_does_not_reveal_a_socket_address() {
         .unwrap()
         .iter()
         .any(|exit| exit.get("connect_ticket").is_none() && exit["peer_did"] == bob.peer_id));
+    assert_eq!(
+        exit_config["remote_carrier_exits"][0]["carrier_service"],
+        service
+    );
+    assert!(exit_config.get("browser_exit_number").is_none());
+    let applied = alice.exit_provider.applied.lock().await;
+    assert_eq!(applied["browser_exit_number"], "01-02");
+    assert_eq!(applied["exit_config"], exit_config);
+    drop(applied);
     let saved = services_contact_saved_state(left.path(), &alice.authority, "services-state.json");
     let engine_grant =
         &saved["remote_offer_requests"][services_engine_offer(&bob)]["remote_engine_grant"];
@@ -9852,9 +10946,10 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
     let marker = dir
         .path()
         .join("collaboration-community-membership-v1.json");
-    let local_context = local_home_launch_token_context(dir.path()).unwrap();
+    // An active System grant with wallet sign-in reaches the admin passkey check.
+    let wallet = ai_provider_wallet_grant(dir.path(), &authority);
     let mut denied_tokens = vec![
-        sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context),
+        issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &wallet).unwrap(),
         projection_launch_token_for_authority_context(dir.path(), PEOPLE_CAPSULE_ID, &authority),
     ];
     for index in 0..3 {
@@ -9866,7 +10961,7 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
         );
         denied_tokens.push(guest.system_token);
     }
-    for token in denied_tokens {
+    for (index, token) in denied_tokens.into_iter().enumerate() {
         let response = app
             .clone()
             .oneshot(
@@ -9881,6 +10976,12 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        if index == 0 {
+            let body = axum::body::to_bytes(response.into_body(), 256)
+                .await
+                .unwrap();
+            assert_eq!(body, "admin passkey required");
+        }
         assert!(port.community_membership().joined());
         assert!(!marker.exists());
     }
@@ -11420,6 +12521,7 @@ async fn test_home_launch_validates_shell_targets() {
 async fn test_window_policy_survives_discovery_catalog_and_home_launch() {
     for policy in ["single", "multiple", "hybrid"] {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
         for (name, role) in [("window-app", "app"), ("window-viewer", "viewer")] {
             write_test_browser_capsule(dir.path(), name, role, "Window policy fixture", None);
             let path = dir.path().join("capsules").join(name).join("capsule.json");
@@ -11593,7 +12695,11 @@ async fn test_home_active_shell_without_developer_mode_resets_terminal_to_deskto
 #[tokio::test]
 async fn test_home_active_shell_uses_catalog_shell_candidates() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), "developer_mode = true\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "developer_mode = true\ndev_mode = true\n",
+    )
+    .unwrap();
     write_test_browser_capsule(
         dir.path(),
         "home-cli",
@@ -12118,7 +13224,11 @@ async fn test_home_active_shell_uses_catalog_shell_candidates() {
 #[tokio::test]
 async fn test_home_shell_switch_preserves_runtime_facts_and_recovers_after_launch_failure() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), "developer_mode = true\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "developer_mode = true\ndev_mode = true\n",
+    )
+    .unwrap();
     let state = test_state(dir.path());
     std::fs::remove_file(dir.path().join("capsules/home-cli").join("home-cli.wasm")).unwrap();
     let app = gateway_router(state);
@@ -16827,6 +17937,9 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
         "wrong-app",
     ] {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let device =
+            (kind == "local").then(|| local_home_launch_token_context(dir.path()).unwrap());
         let app = gateway_router(test_state(dir.path()));
         let authority = passkey_authority(dir.path());
         let token = match kind {
@@ -16838,7 +17951,7 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
             "local" => continue,
             #[cfg(unix)]
             "local" => {
-                let local_context = local_home_launch_token_context(dir.path()).unwrap();
+                let local_context = device.unwrap();
                 sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context)
             }
             "guest" => {
@@ -19214,6 +20327,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             post(crate::api::handlers::attach::attach),
         )
         .with_state(crate::api::handlers::attach::AttachState {
+            data_dir: Some(child_data_dir.clone()),
             session_registry: sessions,
             secret: "document-fixture".into(),
             shells: Default::default(),
@@ -19924,8 +21038,16 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
     let runtime = Router::new()
         .route(
             "/api/auth/attach",
-            post(|| async { Json(json!({ "token": "shell-token" })) }),
+            post(crate::api::handlers::attach::attach),
         )
+        .with_state(crate::api::handlers::attach::AttachState {
+            data_dir: Some(child.clone()),
+            session_registry: Arc::new(elastos_runtime::session::SessionRegistry::new(Arc::new(
+                elastos_runtime::primitives::audit::AuditLog::new(),
+            ))),
+            secret: "child-frame-secret".into(),
+            shells: Default::default(),
+        })
         .route(
             "/api/residents/frame",
             get(|| async { Json(json!({ "revision": 1, "nodes": [] })) }),

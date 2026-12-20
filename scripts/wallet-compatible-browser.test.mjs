@@ -17,7 +17,7 @@ if (!vm.SourceTextModule) {
   });
 }
 
-async function hostWithProviders(announcements) {
+async function hostWithProviders(announcements, fetchJson = async () => { throw new Error('network'); }) {
   const calls = [];
   const providers = new Map();
   for (const [index, spec] of announcements.entries()) {
@@ -36,11 +36,10 @@ async function hostWithProviders(announcements) {
   const context = vm.createContext({
     window, Event, Set, Map, WeakSet, Number, Object, TextEncoder, crypto, setTimeout, clearTimeout,
   });
-  context.fetchJson = async () => { throw new Error('network'); };
   const module = new vm.SourceTextModule(source, { context });
   await module.link(async () => {
     const dependency = new vm.SyntheticModule(['fetchJson'], function () {
-      this.setExport('fetchJson', context.fetchJson);
+      this.setExport('fetchJson', fetchJson);
     }, { context });
     return dependency;
   });
@@ -207,12 +206,15 @@ test('wallet names with markup characters are rejected at the view boundary', ()
   assert.equal(view.title, 'MetaMask');
   assert.doesNotMatch(viewText(view.notice), /MetaMask or Brave/);
 });
-async function send(h, action={kind:'link'}, context) {
-  const messages=[];
-  context ||= {kind:'app-frame',targetId:'wallet-metamask',homeToken:'token',source:{postMessage(data){messages.push(data);}},clipboardState:{retired:false,generation:'g1'},walletEffectState:{inFlight:false,requestIds:new Set()}};
+function dispatch(h, action, context) {
   h.module.namespace.handleHomeWalletConnectorEffect({source:context.source},context,{
     type:'home:wallet-connector-effect',schema:'elastos.home.wallet-connector-effect/v1',requestId:'req:'+crypto.randomUUID(),connectorId:context.targetId,connectorToken:context.homeToken,action,
   });
+}
+async function send(h, action={kind:'link'}, context) {
+  const messages=[];
+  context ||= {kind:'app-frame',targetId:'wallet-metamask',homeToken:'token',source:{postMessage(data){messages.push(data);}},clipboardState:{retired:false,generation:'g1'},walletEffectState:{inFlight:false,requestIds:new Set()}};
+  dispatch(h, action, context);
   await new Promise(resolve=>setTimeout(resolve,5));
   return {reply:messages.at(-1),context};
 }
@@ -240,12 +242,39 @@ if(vm.SourceTextModule) test('choice handles are one-use and bound to frame life
   const fresh=await send(h);specs.length=0;
   await send(h,{kind:'link',walletChoiceId:fresh.reply.walletChoices[0].id},fresh.context);assert.equal(h.calls.length,0);
 });
-if(vm.SourceTextModule) test('approval probes at most eight wallets in parallel and stops after a bounded wait',async()=>{
-  let started=0;
-  const specs=Array.from({length:10},(_,i)=>({rdns:'io.wallet'+i,uuid:'w'+i,name:'Wallet '+i,provider:{request(){started++;return new Promise(()=>{});}}}));
-  const h=await hostWithProviders(specs),messages=[];
-  const context={kind:'app-frame',targetId:'wallet-metamask',homeToken:'token',source:{postMessage(d){messages.push(d);}},clipboardState:{retired:false,generation:'g'},walletEffectState:{inFlight:false,requestIds:new Set()}};
-  await send(h,{kind:'approve',approvalRequestId:'pending',linkedAddress:'0x'+'1'.repeat(40)},context);
-  assert.equal(started,8);await new Promise(resolve=>setTimeout(resolve,1100));
-  assert.equal(messages.length,1);assert.match(messages[0].error,/cannot confirm access/);
+if (vm.SourceTextModule) test('approval probes at most eight wallets in parallel and stops after a bounded wait', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const messages = [], requests = [];
+  const specs = Array.from({ length: 10 }, (_, i) => ({
+    rdns: 'io.wallet' + i, uuid: 'w' + i, name: 'Wallet ' + i,
+    reply: () => new Promise(() => {}),
+  }));
+  const check = 'POST /api/apps/home/wallet-connector/approvals/pending/check';
+  const h = await hostWithProviders(specs, async (url, init) => {
+    const request = `${init.method} ${url}`;
+    requests.push(request);
+    if (request !== check) throw new Error('Unexpected approval request');
+    return { intent: 'browser_personal_sign' };
+  });
+  const context = {
+    kind: 'app-frame', targetId: 'wallet-metamask', homeToken: 'token',
+    source: { postMessage(data) { messages.push(data); } },
+    clipboardState: { retired: false, generation: 'g' },
+    walletEffectState: { inFlight: false, requestIds: new Set() },
+  };
+  dispatch(h, { kind: 'approve', approvalRequestId: 'pending', linkedAddress: '0x' + '1'.repeat(40) }, context);
+  // Drain the intent check and the parallel probes before advancing Home's clock.
+  await new Promise(setImmediate);
+  assert.equal(h.calls.length, 8);
+  assert.equal(new Set(h.calls.map(p => p.rdns)).size, 8);
+  assert.ok(h.calls.every(p => p.call.method === 'eth_accounts'));
+  t.mock.timers.tick(999);
+  await new Promise(setImmediate);
+  assert.equal(messages.length, 0);
+  t.mock.timers.tick(1);
+  await new Promise(setImmediate);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].error, /cannot confirm access/);
+  assert.equal(h.calls.length, 8);
+  assert.deepEqual(requests, [check]);
 });

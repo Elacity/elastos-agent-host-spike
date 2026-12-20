@@ -24,6 +24,10 @@ const MAX_UPDATE_CARD_RULES_PER_RIGHT: usize = 4;
 const MAX_UPDATE_CARD_RULE_CHARS: usize = 160;
 const MAX_UPDATE_CARD_RIGHT_ID_CHARS: usize = 64;
 const WATCHER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LIVE_START_ATTEMPTS: u32 = 4;
+const LIVE_START_TRACKED: usize = 128;
+const LIVE_START_BACKOFF_FLOOR: std::time::Duration = std::time::Duration::from_secs(2);
+const LIVE_START_BACKOFF_CEILING: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(unix)]
 const APPROVAL_FIELD_RESERVE_BYTES: usize = 512;
 pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -336,7 +340,15 @@ pub(crate) fn pending_cards(data: &Path) -> anyhow::Result<Vec<PendingCard>> {
 }
 
 #[rustfmt::skip]
-pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, name: Option<&str>, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+pub(crate) fn stage_provider<T>(
+    data: &Path,
+    cid: &str,
+    publisher: &str,
+    surface: &BundleAuthoritySurface,
+    name: Option<&str>,
+    kind: crate::bundle_admission::BundleKind,
+    persist: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let request = install_request_from_surface(cid, publisher, surface)?;
     let scheme = request.scheme.clone();
     with_store(data, true, |store| {
@@ -345,13 +357,27 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
             anyhow::ensure!(scheme_conflict(store, &request).is_none(), "provider_scheme_held");
             return Ok((persist()?, false));
         }
-        let prior = name.and_then(|name| {
-            store.grants.iter().find_map(|(old_cid, grant)| {
-                if grant.request.publisher_did != publisher { return None; }
-                let bundle = stored_provider(data, &grant.request.bundle_cid)?;
-                (bundle.manifest.name == name).then(|| (old_cid.clone(), grant.clone(), bundle.surface))
+        // A Carrier library is not a stdio child. Slice 8 owns library load,
+        // so a later library is a new install, not a replacement. Recording
+        // `replacements` would leave that cutover unsettled: reconcile skips
+        // the library, the next same-name library cannot stage, and
+        // `watch_updates` keeps polling the successor.
+        let prior = if kind == crate::bundle_admission::BundleKind::CarrierLibrary {
+            None
+        } else {
+            name.and_then(|name| {
+                store.grants.iter().find_map(|(old_cid, grant)| {
+                    if grant.request.publisher_did != publisher {
+                        return None;
+                    }
+                    let bundle = stored_provider(data, &grant.request.bundle_cid)?;
+                    if bundle.manifest.name != name || bundle.kind != kind {
+                        return None;
+                    }
+                    Some((old_cid.clone(), grant.clone(), bundle.surface))
+                })
             })
-        });
+        };
         if let Some((old, mut grant, previous_surface)) = prior {
             verify_signed_grant(data, &old, &grant)
                 .context("provider_install_approval_invalid")?;
@@ -406,7 +432,15 @@ pub(crate) fn record_staged_provider(
     publisher: &str,
     surface: &BundleAuthoritySurface,
 ) -> anyhow::Result<()> {
-    stage_provider(data, cid, publisher, surface, None, || Ok(()))
+    stage_provider(
+        data,
+        cid,
+        publisher,
+        surface,
+        None,
+        crate::bundle_admission::BundleKind::Provider,
+        || Ok(()),
+    )
 }
 #[cfg(test)]
 #[rustfmt::skip]
@@ -620,19 +654,37 @@ mod tests {
         store.pending.insert("new".into(), request());
         store.replacements.insert("new".into(), "old".into());
         assert_eq!(
-            approved_start_candidates(&store, false),
+            approved_start_candidates(&store),
             ["old"],
             "Home restart must select the approved predecessor while Inbox waits"
         );
-        assert!(approved_start_candidates(&store, true).is_empty());
         store.pending.remove("new");
         store.grants.insert("new".into(), grant);
-        assert_eq!(approved_start_candidates(&store, false), ["new"]);
-        assert_eq!(approved_start_candidates(&store, true), ["new"]);
+        assert_eq!(approved_start_candidates(&store), ["new"]);
         store.grants.remove("new");
         store.replacements.remove("new");
-        assert_eq!(approved_start_candidates(&store, false), ["old"]);
-        assert!(approved_start_candidates(&store, true).is_empty());
+        assert_eq!(approved_start_candidates(&store), ["old"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_start_attempts_stop_until_the_approval_changes() {
+        let mut attempts = StartAttempts::new();
+        attempts.record("example", 7);
+        assert_eq!(attempts.decision("example", 7), LiveStart::Wait);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert_eq!(attempts.decision("example", 7), LiveStart::Ready);
+        attempts.record("example", 7);
+        attempts.record("example", 7);
+        attempts.record("example", 7);
+        assert_eq!(attempts.decision("example", 7), LiveStart::Stop);
+        assert_eq!(attempts.decision("example", 8), LiveStart::Ready);
+        assert_eq!(attempts.decision("other", 7), LiveStart::Ready);
+        let mut live = BTreeMap::new();
+        live.insert("example".into(), 8);
+        attempts.retain_live(&live);
+        assert_eq!(attempts.decision("example", 7), LiveStart::Ready);
+        attempts.record("example", 8);
+        assert_eq!(attempts.decision("example", 8), LiveStart::Wait);
     }
     #[test]
     fn superseded_predecessor_stays_visible_until_its_successor_is_granted() {
@@ -754,6 +806,7 @@ mod tests {
             "did:key:publisher",
             &surface(),
             None,
+            crate::bundle_admission::BundleKind::Provider,
             || -> anyhow::Result<()> {
                 panic!("an unapprovable provider reached bundle persistence")
             },
@@ -1152,6 +1205,7 @@ mod tests {
             "did:key:contender",
             &surface(),
             None,
+            crate::bundle_admission::BundleKind::Provider,
             || -> anyhow::Result<()> { panic!("refused second claim reached persist") },
         )
         .unwrap_err();
@@ -1903,6 +1957,34 @@ pub fn stored_bundle_is_provider(data_dir: &Path, cid: &str) -> bool {
     value.get("role").and_then(|role| role.as_str()) == Some("provider")
 }
 
+/// `runtime_abi` from `capsule.json` only. This is not a bundle walk.
+/// A missing or unreadable manifest is not a library provider.
+/// The read uses the same byte cap as capsule admission, so a valid
+/// library manifest is not missed when it is larger than 64 KiB.
+pub(crate) fn stored_bundle_is_carrier_library(data_dir: &Path, cid: &str) -> bool {
+    use std::io::Read;
+    let Ok(cid) = cid.parse::<elastos_bundle_identity::LabCid>() else {
+        return false;
+    };
+    let path = crate::bundle_admission::bundle_slot(data_dir, &cid)
+        .join(elastos_bundle_identity::MANIFEST_FILE);
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let cap = elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES;
+    if file.metadata().map(|meta| meta.len() > cap).unwrap_or(true) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.take(cap).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value.get("runtime_abi").and_then(|abi| abi.as_str()) == Some("elastos.carrier-library/v1")
+}
+
 /// Start a stored bundle. Non-providers take the existing one-walk path.
 /// Providers take the host lock first, then the approved confined start.
 pub async fn begin_stored_bundle(
@@ -1928,18 +2010,223 @@ pub async fn begin_stored_bundle(
         _lock: lock,
     }))
 }
+/// Whether one approved grant may be started on this pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveStart {
+    Ready,
+    Wait,
+    Stop,
+}
+
+struct StartAttempt {
+    failures: u32,
+    next_at: tokio::time::Instant,
+    terminal: bool,
+    /// Set while this watcher believes the grant's process is in the running map.
+    /// Cleared when that process is gone, which counts as one failed live start.
+    running: bool,
+}
+
+/// Failed live starts, keyed by the approved bundle and the approval time.
+/// A start that returns and then leaves the running map counts too, so a
+/// provider that exits after init backs off instead of respawning every tick.
+/// Removing the grant, or approving it again with a new time, starts over.
+/// The map stays in the watcher.
+struct StartAttempts {
+    by_grant: BTreeMap<(String, u64), StartAttempt>,
+}
+
+impl StartAttempts {
+    fn new() -> Self {
+        Self {
+            by_grant: BTreeMap::new(),
+        }
+    }
+
+    fn retain_live(&mut self, live: &BTreeMap<String, u64>) {
+        self.by_grant
+            .retain(|(cid, granted_at), _| live.get(cid).copied() == Some(*granted_at));
+    }
+
+    fn decision(&self, cid: &str, granted_at: u64) -> LiveStart {
+        match self
+            .by_grant
+            .iter()
+            .find_map(|((key_cid, key_at), attempt)| {
+                (key_cid == cid && *key_at == granted_at).then_some(attempt)
+            }) {
+            Some(attempt) if attempt.terminal => LiveStart::Stop,
+            Some(attempt) if tokio::time::Instant::now() < attempt.next_at => LiveStart::Wait,
+            _ => LiveStart::Ready,
+        }
+    }
+
+    fn make_room(&mut self, cid: &str, granted_at: u64) {
+        let present = self
+            .by_grant
+            .keys()
+            .any(|(key_cid, key_at)| key_cid == cid && *key_at == granted_at);
+        if present || self.by_grant.len() < LIVE_START_TRACKED {
+            return;
+        }
+        // Cap is keyed lexicographically. Eviction is unreachable while
+        // LIVE_START_TRACKED equals MAX_GRANTS and retain_live runs each pass.
+        if let Some(first) = self.by_grant.keys().next().cloned() {
+            self.by_grant.remove(&first);
+        }
+    }
+
+    fn record(&mut self, cid: &str, granted_at: u64) {
+        self.make_room(cid, granted_at);
+        let attempt = self
+            .by_grant
+            .entry((cid.to_string(), granted_at))
+            .or_insert(StartAttempt {
+                failures: 0,
+                next_at: tokio::time::Instant::now(),
+                terminal: false,
+                running: false,
+            });
+        if attempt.terminal {
+            return;
+        }
+        attempt.failures = attempt.failures.saturating_add(1);
+        if attempt.failures >= LIVE_START_ATTEMPTS {
+            attempt.terminal = true;
+            attempt.running = false;
+            tracing::warn!(
+                %cid,
+                granted_at,
+                "Approved provider stays stopped until Home restarts or the provider is uninstalled and approved again"
+            );
+            return;
+        }
+        let shift = attempt.failures.saturating_sub(1).min(4);
+        let delay = LIVE_START_BACKOFF_FLOOR
+            .saturating_mul(1_u32 << shift)
+            .min(LIVE_START_BACKOFF_CEILING);
+        attempt.next_at = tokio::time::Instant::now() + delay;
+    }
+
+    /// Remember a launch that is in the running map. A later pass that finds
+    /// it gone counts that launch through `count_exit`.
+    fn note_running(&mut self, cid: &str, granted_at: u64) {
+        self.make_room(cid, granted_at);
+        let attempt = self
+            .by_grant
+            .entry((cid.to_string(), granted_at))
+            .or_insert(StartAttempt {
+                failures: 0,
+                next_at: tokio::time::Instant::now(),
+                terminal: false,
+                running: false,
+            });
+        if !attempt.terminal {
+            attempt.running = true;
+        }
+    }
+
+    fn take_exit(&mut self, cid: &str, granted_at: u64) -> bool {
+        let Some(attempt) = self
+            .by_grant
+            .iter_mut()
+            .find_map(|((key_cid, key_at), attempt)| {
+                (key_cid == cid && *key_at == granted_at).then_some(attempt)
+            })
+        else {
+            return false;
+        };
+        if !attempt.running {
+            return false;
+        }
+        attempt.running = false;
+        true
+    }
+
+    /// Count a launch that has left the running map, then say whether another
+    /// start is allowed. The bool is true only when this pass counted that exit.
+    fn count_exit(&mut self, cid: &str, granted_at: u64) -> (LiveStart, bool) {
+        let counted = self.take_exit(cid, granted_at);
+        if counted {
+            self.record(cid, granted_at);
+        }
+        (self.decision(cid, granted_at), counted)
+    }
+}
+
+#[cfg(all(test, unix))]
+static LIVE_WATCH_STARTS: std::sync::Mutex<BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(all(test, unix))]
+fn note_live_watch_start(data_dir: &Path) {
+    let mut starts = LIVE_WATCH_STARTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let count = starts.entry(data_dir.to_path_buf()).or_insert(0);
+    *count = count.saturating_add(1);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn live_watch_starts(data_dir: &Path) -> u64 {
+    LIVE_WATCH_STARTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(data_dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+static LIVE_WATCH_EXITS: std::sync::Mutex<BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(all(test, unix))]
+fn note_live_watch_exit(data_dir: &Path) {
+    let mut exits = LIVE_WATCH_EXITS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let count = exits.entry(data_dir.to_path_buf()).or_insert(0);
+    *count = count.saturating_add(1);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn live_watch_exits(data_dir: &Path) -> u64 {
+    LIVE_WATCH_EXITS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(data_dir)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn record_counted_exit(data_dir: &Path, counted_exit: bool) {
+    #[cfg(all(test, unix))]
+    if counted_exit {
+        note_live_watch_exit(data_dir);
+    }
+    #[cfg(not(all(test, unix)))]
+    {
+        let _ = (data_dir, counted_exit);
+    }
+}
+
+struct ReconcileScope<'a> {
+    stop: Option<&'a tokio::sync::watch::Receiver<bool>>,
+    attempts: Option<&'a mut StartAttempts>,
+}
+
 // A pending Inbox card leaves the predecessor eligible at Home startup.
 // Only an approved successor takes its place in the launch queue.
-fn approved_start_candidates(store: &Store, updates_only: bool) -> Vec<String> {
+fn approved_start_candidates(store: &Store) -> Vec<String> {
     store
         .grants
         .keys()
         .filter(|cid| {
-            (!updates_only || store.replacements.contains_key(*cid))
-                && !store
-                    .replacements
-                    .iter()
-                    .any(|(new, old)| old == *cid && store.grants.contains_key(new))
+            !store
+                .replacements
+                .iter()
+                .any(|(new, old)| old == *cid && store.grants.contains_key(new))
         })
         .cloned()
         .collect()
@@ -1948,16 +2235,24 @@ fn approved_start_candidates(store: &Store, updates_only: bool) -> Vec<String> {
 /// A subordinate runtime cannot take that lock, so it starts none.
 #[rustfmt::skip]
 pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path) {
-    reconcile_providers(runtime, registry, data_dir, false, None).await;
+    reconcile_providers(
+        runtime,
+        registry,
+        data_dir,
+        ReconcileScope {
+            stop: None,
+            attempts: None,
+        },
+    )
+    .await;
 }
 async fn reconcile_providers(
     runtime: &Runtime,
     registry: &Arc<ProviderRegistry>,
     data_dir: &Path,
-    updates_only: bool,
-    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    mut scope: ReconcileScope<'_>,
 ) -> bool {
-    if stop.is_some_and(|stop| *stop.borrow()) {
+    if scope.stop.is_some_and(|stop| *stop.borrow()) {
         return true;
     }
     if !crate::host_lock::process_holds_host_lock(data_dir) {
@@ -1970,30 +2265,112 @@ async fn reconcile_providers(
     }
     let mut healthy = true;
     match with_store(data_dir, false, |store| {
-        Ok((approved_start_candidates(store, updates_only), false))
+        let granted_at = store
+            .grants
+            .iter()
+            .map(|(cid, grant)| (cid.clone(), grant.granted_at))
+            .collect::<BTreeMap<_, _>>();
+        Ok(((approved_start_candidates(store), granted_at), false))
     }) {
-        Ok(candidates) => {
+        Ok((candidates, granted_at)) => {
+            if let Some(attempts) = scope.attempts.as_mut() {
+                attempts.retain_live(&granted_at);
+            }
             for cid in candidates {
-                if stop.is_some_and(|stop| *stop.borrow()) {
+                if scope.stop.is_some_and(|stop| *stop.borrow()) {
                     break;
                 }
-                let old = match with_store(data_dir, false, |s| {
-                    Ok((s.replacements.get(&cid).cloned(), false))
+                let (old, approved_at) = match with_store(data_dir, false, |store| {
+                    Ok((
+                        (
+                            store.replacements.get(&cid).cloned(),
+                            store.grants.get(&cid).map(|grant| grant.granted_at),
+                        ),
+                        false,
+                    ))
                 }) {
-                    Ok(old) => old,
+                    Ok(pair) => pair,
                     Err(error) => {
                         healthy = false;
                         tracing::warn!(%error, "Provider update store refused");
                         continue;
                     }
                 };
+                // A library provider is not a stdio child. Starting it fails
+                // closed, and that failure drops an approved update grant.
+                // Slice 8 owns library load, so a leftover replacement is
+                // settled here without dropping either approved grant.
+                if stored_bundle_is_carrier_library(data_dir, &cid)
+                    || old.as_ref().is_some_and(|predecessor| {
+                        stored_bundle_is_carrier_library(data_dir, predecessor)
+                    })
+                {
+                    if old.is_some() {
+                        if let Err(error) = with_store(data_dir, false, |s| {
+                            s.replacements.remove(&cid);
+                            s.update_cards.remove(&cid);
+                            Ok(((), true))
+                        }) {
+                            healthy = false;
+                            tracing::warn!(
+                                %error,
+                                "Library replacement record could not be settled"
+                            );
+                        }
+                    }
+                    continue;
+                }
                 let started = runtime
                     .running_bundle_providers
                     .lock()
                     .await
                     .values()
                     .any(|entry| entry.cid == cid);
-                if !started {
+                if let (true, true, Some(attempts), Some(approved_at)) =
+                    (started, old.is_none(), scope.attempts.as_mut(), approved_at)
+                {
+                    // The process is up. Remember the launch so a later exit
+                    // counts, and leave a running provider alone.
+                    attempts.note_running(&cid, approved_at);
+                } else if !started {
+                    if let Some(approved_at) = approved_at {
+                        let decision = scope
+                            .attempts
+                            .as_ref()
+                            .map(|attempts| attempts.decision(&cid, approved_at))
+                            .unwrap_or(LiveStart::Ready);
+                        match decision {
+                            LiveStart::Stop => continue,
+                            LiveStart::Wait => {
+                                healthy = false;
+                                continue;
+                            }
+                            LiveStart::Ready => {}
+                        }
+                        // A launch that returned and then left the running map
+                        // is one failed live start. This is what stops a
+                        // provider that answers init and then exits.
+                        if old.is_none() {
+                            let (decision, counted_exit) = scope
+                                .attempts
+                                .as_mut()
+                                .map(|attempts| attempts.count_exit(&cid, approved_at))
+                                .unwrap_or((LiveStart::Ready, false));
+                            record_counted_exit(data_dir, counted_exit);
+                            match decision {
+                                LiveStart::Stop => continue,
+                                LiveStart::Wait => {
+                                    healthy = false;
+                                    continue;
+                                }
+                                LiveStart::Ready => {}
+                            }
+                        }
+                    }
+                    #[cfg(all(test, unix))]
+                    if scope.attempts.is_some() {
+                        note_live_watch_start(data_dir);
+                    }
                     if let Err(error) =
                         start_approved_provider_bundle(runtime, registry, data_dir, &cid).await
                     {
@@ -2004,6 +2381,11 @@ async fn reconcile_providers(
                         let running = runtime.running_bundle_providers.lock().await;
                         if running.values().any(|entry| entry.cid == cid) {
                             continue;
+                        }
+                        if let (true, Some(attempts), Some(approved_at)) =
+                            (old.is_none(), scope.attempts.as_mut(), approved_at)
+                        {
+                            attempts.record(&cid, approved_at);
                         }
                         // A refused successor is terminal. Retain the original grant
                         // unchanged and release the slot for a later fixed bundle.
@@ -2039,6 +2421,11 @@ async fn reconcile_providers(
                             }
                         }
                         continue;
+                    }
+                    if let (true, Some(attempts), Some(approved_at)) =
+                        (old.is_none(), scope.attempts.as_mut(), approved_at)
+                    {
+                        attempts.note_running(&cid, approved_at);
                     }
                 }
                 if let Some(old) = old {
@@ -2122,6 +2509,7 @@ pub fn watch_updates(
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
         let mut delay = std::time::Duration::from_millis(250);
+        let mut attempts = StartAttempts::new();
         loop {
             if *stop_rx.borrow() {
                 break;
@@ -2137,8 +2525,18 @@ pub fn watch_updates(
             let (Some(runtime), Some(registry)) = (runtime.upgrade(), registry.upgrade()) else {
                 break;
             };
-            let healthy =
-                reconcile_providers(&runtime, &registry, &data, true, Some(&stop_rx)).await;
+            // Same candidate set as Home startup: a brand-new grant starts on
+            // this pass. Replacement rollback is unchanged.
+            let healthy = reconcile_providers(
+                &runtime,
+                &registry,
+                &data,
+                ReconcileScope {
+                    stop: Some(&stop_rx),
+                    attempts: Some(&mut attempts),
+                },
+            )
+            .await;
             delay = if healthy {
                 std::time::Duration::from_millis(250)
             } else {

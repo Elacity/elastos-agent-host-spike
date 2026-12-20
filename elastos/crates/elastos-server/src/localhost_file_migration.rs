@@ -138,6 +138,7 @@ thread_local! {
     static PROGRESS_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LEGACY_PREPARE_KEY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static RESERVE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -227,6 +228,11 @@ pub(crate) fn take_localhost_migration_bytes_read() -> u64 {
 #[cfg(all(unix, test))]
 pub(crate) fn take_localhost_migration_opens() -> u64 {
     OPENS.with(|slot| slot.replace(0))
+}
+
+#[cfg(all(unix, test))]
+pub(crate) fn take_legacy_prepare_key_reads() -> u64 {
+    LEGACY_PREPARE_KEY_READS.with(|slot| slot.replace(0))
 }
 
 #[cfg(all(unix, test))]
@@ -366,7 +372,13 @@ fn kill_checkpoint(point: &str) {
         return;
     }
     if let Ok(root) = std::env::var("ELASTOS_LOCALHOST_MIGRATION_CHILD_ROOT") {
-        let _ = std::fs::write(Path::new(&root).join("kill-probe"), point);
+        use std::io::Write;
+
+        // The parent sends SIGKILL as soon as the probe appears.
+        let mut probe = tempfile::NamedTempFile::new_in(&root).unwrap();
+        probe.write_all(point.as_bytes()).unwrap();
+        probe.as_file().sync_all().unwrap();
+        probe.persist(Path::new(&root).join("kill-probe")).unwrap();
     }
     loop {
         std::thread::sleep(std::time::Duration::from_secs(30));
@@ -710,8 +722,6 @@ fn replace_file_fsync_rename(
             return Err(err);
         }
     };
-    #[cfg(test)]
-    kill_checkpoint("temp-created");
     if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
         discard_temp(&dir, &tmp);
         return Err(err);
@@ -732,6 +742,8 @@ fn replace_file_fsync_rename(
         discard_temp(&dir, &tmp);
         return Err(err);
     }
+    #[cfg(test)]
+    kill_checkpoint("temp-created");
     drop(file);
     run_before_rename(path);
     // The check and rename are not one operation. After this check returns
@@ -1558,7 +1570,7 @@ fn migrate_localhost_tree(
 }
 
 #[cfg(unix)]
-enum MarkerPlan {
+pub(crate) enum MarkerPlan {
     Write,
     Keep,
     Mismatch,
@@ -1799,7 +1811,7 @@ impl Drop for ClearHeld {
 fn migrate_localhost_files_to_file_key(
     data_dir: &Path,
     device_key: &[u8; 32],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
     let _clear_held = ClearHeld;
     let identity = data_dir.join("identity");
@@ -1816,7 +1828,7 @@ fn migrate_localhost_files_to_file_key(
     let plan = plan_for_this_home(data_dir, &marker, &file_key)?;
     sweep_identity_temps(&identity)?;
     if matches!(plan, MarkerPlan::Keep) {
-        return Ok(());
+        return Ok(plan);
     }
     // The lock is held. Recheck after pass 1, before any rewrite, and again
     // immediately before the marker. An update that starts in those gaps
@@ -1896,7 +1908,7 @@ fn migrate_localhost_files_to_file_key(
         run_before_marker();
         write_localhost_marker(&marker, &localhost_marker_record(&file_key))?;
     }
-    Ok(())
+    Ok(plan)
 }
 
 /// Localhost-provider init config.
@@ -1971,6 +1983,51 @@ fn refused(data_dir: &Path, fresh: String) -> LocalhostBringup {
     LocalhostBringup::Refuse(kept.unwrap_or(fresh))
 }
 
+/// Runtime already verified the installed identity. Run only the migration,
+/// without building a provider configuration or exporting the file key.
+#[cfg(all(test, unix))]
+pub(crate) fn prepare_managed_localhost_files(
+    data_dir: &Path,
+    device_key: &[u8; 32],
+) -> anyhow::Result<Option<MarkerPlan>> {
+    set_migration_root(data_dir);
+    let result = encrypted_roots_absent(data_dir).and_then(|absent| {
+        if absent {
+            return migrate_localhost_files_to_file_key(data_dir, device_key).map(Some);
+        }
+
+        // Agent recovery can create ElastOS between the two prepares. Confirm
+        // a completed marker under the lock, leaving any walk to bringup.
+        let identity = data_dir.join("identity");
+        identity_is_directory_or_absent(&identity)?;
+        let marker = identity.join(LOCALHOST_MIGRATION_MARKER);
+        let file_key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
+        let check = || plan_for_this_home(data_dir, &marker, &file_key);
+        if !matches!(check()?, MarkerPlan::Keep) {
+            return Ok(None);
+        }
+        let _lock = acquire_migration_lock(data_dir)?;
+        let plan = check()?;
+        Ok(matches!(plan, MarkerPlan::Keep).then_some(plan))
+    });
+    match result {
+        Ok(None) => Ok(None),
+        Ok(Some(plan)) => {
+            elastos_server::local_apps::set_local_apps_refusal(data_dir, None);
+            Ok(Some(plan))
+        }
+        Err(err) => {
+            let sentence = err.to_string();
+            let pending = sentence == LOCALHOST_FILES_PENDING_UPDATE;
+            refused(data_dir, sentence);
+            if pending {
+                return Ok(None);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Decide a mismatched marker before startup creates the five roots.
 ///
 /// When any of AppCapsules, ElastOS, Local, Users, or UsersAI is already
@@ -1987,6 +2044,8 @@ pub(crate) fn prepare_localhost_files(data_dir: &Path) -> anyhow::Result<()> {
             if !encrypted_roots_absent(data_dir)? {
                 return Ok(());
             }
+            #[cfg(test)]
+            LEGACY_PREPARE_KEY_READS.with(|slot| slot.set(slot.get() + 1));
             let device_key = elastos_identity::load_or_create_device_key(data_dir).map_err(|_| anyhow::anyhow!("identity/device.key cannot be read. Make it readable, or restore it with the identity/credentials.json it belongs to, then restart."))?;
             if let LocalhostBringup::Refuse(sentence) = localhost_bringup(data_dir, &device_key) {
                 return Err(anyhow::anyhow!(sentence));

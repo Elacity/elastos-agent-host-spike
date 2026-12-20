@@ -42,6 +42,87 @@ const EVM_RPC_RATE_LIMIT_MAX_RETRY_AFTER_SECS: u64 = 2;
 /// How long an origin that stayed rate-limited is asked last.
 pub(super) const RATE_LIMITED_ORIGIN_COOLDOWN_SECS: u64 = 60;
 
+/// The longest a retry wait may block. A `Retry-After` above two seconds is
+/// already replaced by the backoff. A longer block here would be a hang.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(2);
+
+/// Wait before a chain RPC retry.
+///
+/// On Linux this is a relative `FUTEX_WAIT`. `std::thread::sleep` calls
+/// `clock_nanosleep`, which this fence does not admit. `Condvar::wait_timeout_while`
+/// waits on an absolute deadline; a deadline that does not fit becomes a wait
+/// with no timeout, and that wait does not return. The relative call always
+/// passes a timeout, and it gives up after a few restarts.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn wait_for_retry(delay: Duration) {
+    const FUTEX_WAIT: i32 = 0;
+    const FUTEX_PRIVATE_FLAG: i32 = 128;
+    const EINTR: i32 = 4;
+    const RETRY_WAIT_ATTEMPTS: u32 = 8;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_FUTEX: isize = 202;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_FUTEX: isize = 98;
+
+    let delay = delay.min(MAX_RETRY_WAIT);
+    let mut word: u32 = 0;
+    let ts = FutexTimespec {
+        tv_sec: i64::try_from(delay.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: i64::from(delay.subsec_nanos()),
+    };
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        // `word` and `ts` stay live for this call. The operation is relative
+        // FUTEX_WAIT plus FUTEX_PRIVATE_FLAG, which the chain filter allows.
+        // The timeout pointer is never null.
+        let rc = unsafe {
+            syscall(
+                SYS_FUTEX,
+                &raw mut word,
+                (FUTEX_WAIT | FUTEX_PRIVATE_FLAG) as isize,
+                0isize,
+                &raw const ts,
+                0isize,
+                0isize,
+            )
+        };
+        let interrupted = rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(EINTR);
+        if !interrupted || attempts >= RETRY_WAIT_ATTEMPTS {
+            return;
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[repr(C)]
+struct FutexTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+unsafe extern "C" {
+    fn syscall(number: isize, ...) -> isize;
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub(super) fn wait_for_retry(delay: Duration) {
+    std::thread::sleep(delay.min(MAX_RETRY_WAIT));
+}
+
 /// The wait before retry `retry` (0-based): the source's own `Retry-After`
 /// when it asks for at most two seconds, else the bounded backoff.
 fn rate_limit_wait(retry_after_secs: Option<u64>, retry: usize) -> Duration {

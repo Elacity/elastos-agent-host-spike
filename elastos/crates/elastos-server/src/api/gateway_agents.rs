@@ -202,7 +202,7 @@ pub(in crate::api) async fn confirm_stopping_rows(
                 .iter()
                 .all(|runtime| !runtime.plan_effect_inflight(session))
     })?;
-    retry_failed_stops(data_dir).await;
+    retry_failed_stops(data_dir).await?;
     Ok(())
 }
 
@@ -210,8 +210,8 @@ pub(in crate::api) async fn confirm_stopping_rows(
 /// A later `ok` or `stopping` row, or a later started run, means that agent is
 /// no longer owed a retry. An admin-lost stop runs only while the owner is
 /// still not an admin.
-async fn retry_failed_stops(data_dir: &std::path::Path) {
-    for stop in crate::agent_record_audit::latest_failed_agent_stops(data_dir) {
+async fn retry_failed_stops(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    for stop in crate::agent_record_audit::latest_failed_agent_stops(data_dir)? {
         let admin_lost = matches!(
             stop.reason["cause"].as_str(),
             Some("owner demoted" | "passkey revoked")
@@ -274,6 +274,7 @@ async fn retry_failed_stops(data_dir: &std::path::Path) {
             tracing::warn!("retry of agent '{agent_id}' did not stop: {error:#}");
         }
     }
+    Ok(())
 }
 
 fn record_caller_denial(

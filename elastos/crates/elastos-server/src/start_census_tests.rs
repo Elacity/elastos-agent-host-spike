@@ -117,7 +117,7 @@ fn places() -> Vec<Place> {
             "run_signer",
             label_of("provider", &load),
             1,
-            "folder start: trusted key, dev mode, or installed release",
+            "folder CID, publisher and closure; source Home exception",
         ),
         place(
             "elastos-server/src/runtime.rs",
@@ -132,6 +132,13 @@ fn places() -> Vec<Place> {
             label_of("component", &sealed),
             1,
             "start by CID: verified bundle CID; signature checked separately",
+        ),
+        place(
+            "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            label_of("component", &admitted),
+            1,
+            "resident start by CID: verified v2 bundle CID and closure",
         ),
         place(
             "elastos-server/src/runtime.rs",
@@ -338,14 +345,14 @@ fn places() -> Vec<Place> {
             "load_serve_microvm",
             label_of("provider", &load),
             1,
-            "entrypoint file checked before MicroVM load; P2-2 authority pending",
+            "entrypoint, folder CID, publisher and closure before MicroVM load",
         ),
         place(
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             label_of("vm_provider", &start),
             1,
-            P2_2,
+            "start follows admitted MicroVM load",
         ),
         place(
             "elastos-server/src/serve_cmd.rs",
@@ -629,12 +636,16 @@ fn every_capsule_load_spawn_and_registration_is_listed_with_its_gate() {
 #[test]
 fn census_preload_checks_run_before_their_loads() {
     let sources = production_sources();
-    let required_orders = [(
-        "elastos-server/src/serve_cmd.rs",
-        "load_serve_microvm",
-        "check_entrypoint_file(",
-        "provider.load",
-    )];
+    // The loader uses the shared admission result to compare the CID and
+    // manifest before provider.load. admit_folder only returns manifest bytes.
+    let required_orders = ["check_entrypoint_file(", ".admit_folder_with_signer("].map(|check| {
+        (
+            "elastos-server/src/serve_cmd.rs",
+            "load_serve_microvm",
+            check,
+            "provider.load",
+        )
+    });
 
     for (file, function, check, load) in required_orders {
         let code = code_only(sources.get(file).expect("listed load source exists"));
@@ -919,6 +930,8 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let mut queue = vec![
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
+        // Count the staged Runtime composition even before the installer can select it.
+        crates.join("elastos-server/src/server_infra/managed.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
         crates.join("elastos-vz/src/lib.rs"),
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),

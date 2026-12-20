@@ -55,6 +55,7 @@ const WORKER_PARENT_TAG: u32 = 12;
 const OWNER_DEATH_TAG: u32 = 13;
 const NETNS_TAG: u32 = 14;
 const ID_MAP_TAG: u32 = 15;
+const HARDEN_TAG: u32 = 16;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -432,10 +433,14 @@ thread_local! {
 
 pub(super) fn with_launch_fd<T>(fd: i32, body: impl FnOnce() -> T) -> T {
     LAUNCH_FD.with(|slot| {
-        let previous = slot.replace(fd);
-        let result = body();
-        slot.set(previous);
-        result
+        struct ResetLaunchFd(i32);
+        impl Drop for ResetLaunchFd {
+            fn drop(&mut self) {
+                LAUNCH_FD.with(|slot| slot.set(self.0));
+            }
+        }
+        let _reset = ResetLaunchFd(slot.replace(fd));
+        body()
     })
 }
 
@@ -701,22 +706,30 @@ fn launch(
                 Err((tag, errno)) => write_record_and_exit(pipe[1], &error_record(tag, errno)),
             }
         }
-        if prepared.worker {
+        if prepared.harden_process {
             let core = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
             if unsafe { libc::chdir(c"/".as_ptr()) } != 0
                 || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
-                || unsafe {
-                    libc::prctl(
-                        libc::PR_SET_PDEATHSIG,
-                        libc::SIGKILL as libc::c_ulong,
-                        0 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                        0 as libc::c_ulong,
-                    )
-                } != 0
+            {
+                write_record_and_exit(
+                    pipe[1],
+                    &error_record(HARDEN_TAG, unsafe { *libc::__errno_location() }),
+                );
+            }
+        }
+        if prepared.worker {
+            if unsafe {
+                libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            } != 0
             {
                 write_record_and_exit(
                     pipe[1],
@@ -1139,6 +1152,9 @@ fn decode_with_sysctl(
     if tag == DUP2_TAG {
         return format!("provider start is refused: dup2 failed with errno {errno}");
     }
+    if tag == HARDEN_TAG {
+        return format!("child start refused: process hardening failed with errno {errno}");
+    }
     if tag == WORKER_TAG {
         return format!("worker start is refused: launch isolation failed with errno {errno}");
     }
@@ -1186,6 +1202,17 @@ fn decode_with_sysctl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_fd_restores_on_unwind() {
+        with_launch_fd(42, || {
+            let result = std::panic::catch_unwind(|| with_launch_fd(99, || panic!("injected")));
+            assert!(result.is_err());
+            assert_eq!(LAUNCH_FD.with(|slot| slot.get()), 42);
+        });
+        assert_eq!(LAUNCH_FD.with(|slot| slot.get()), -1);
+    }
+
     fn start(
         provider: RuntimeProviderId,
         admitted: &AdmittedRights,
@@ -1481,6 +1508,13 @@ mod tests {
 
     #[test]
     fn worker_setup_failure_names_isolation_and_parent_loss() {
+        assert_eq!(
+            decode(&error_record(HARDEN_TAG, libc::EPERM), None),
+            format!(
+                "child start refused: process hardening failed with errno {}",
+                libc::EPERM
+            )
+        );
         assert_eq!(
             decode(&error_record(WORKER_TAG, libc::EPERM), None),
             format!(
