@@ -101,22 +101,71 @@ async fn yield_until_cleanup_obligation_count(state: &GatewayState, expected: us
     );
 }
 
-// Keep this paused clock under the test's explicit control while other test
-// runtimes hold the shared Browser registry lock. An idle runtime would otherwise
-// advance lifecycle deadlines during those unrelated lock waits. The real-time
-// bound only catches a hung test. Full-suite runs can wait on that lock for long
-// stretches: two of these tests exceeded 30 seconds in gate runs and passed elsewhere.
+// Tokio inhibits automatic time advances while a blocking task is active.
+// Park one task on a channel instead of polling while another test holds the
+// registry lock. The product deadline is 30s of manually advanced Tokio time.
+// The outer 600s real guard allows registry waits longer than two minutes.
+const MANUAL_TEST_CLOCK_HANG_GUARD: Duration = Duration::from_secs(600);
+
 async fn with_manual_test_clock(test: impl std::future::Future<Output = ()>) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    tokio::select! {
+    with_manual_test_clock_guarded(MANUAL_TEST_CLOCK_HANG_GUARD, test).await;
+}
+
+async fn with_manual_test_clock_guarded(
+    hang_guard: Duration,
+    test: impl std::future::Future<Output = ()>,
+) {
+    // Dropping the only sender also releases the task on panic or cancellation.
+    let (done, receiver) = std::sync::mpsc::sync_channel::<()>(0);
+    let mut guard = tokio::task::spawn_blocking(move || receiver.recv_timeout(hang_guard));
+    let result = tokio::select! {
         biased;
-        () = test => {}
-        () = async {
-            while std::time::Instant::now() < deadline {
-                tokio::task::yield_now().await;
-            }
-        } => panic!("manual-clock Browser test exceeded its 120-second real-time bound"),
+        result = &mut guard => result,
+        () = test => {
+            drop(done);
+            guard.await
+        }
+    };
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = result.expect("join hang guard") {
+        panic!("manual-clock Browser test exceeded its {hang_guard:?} hang guard");
     }
+}
+
+// Pin the real bound independently. The 125-second stall is entirely virtual.
+#[tokio::test(start_paused = true)]
+async fn manual_clock_reconciliation_wait_survives_a_stall_past_two_minutes() {
+    assert_eq!(MANUAL_TEST_CLOCK_HANG_GUARD, Duration::from_secs(600));
+    let start = tokio::time::Instant::now();
+    with_manual_test_clock(async {
+        tokio::time::advance(Duration::from_secs(125)).await;
+    })
+    .await;
+    assert_eq!(start.elapsed(), Duration::from_secs(125));
+}
+
+// Use a running clock here so the outer 30s deadline can cancel a broken
+// guard. Only the injected 20ms real deadline may produce the expected panic.
+#[tokio::test]
+#[should_panic(expected = "manual-clock Browser test exceeded its 20ms hang guard")]
+async fn manual_clock_hang_guard_panics_when_the_test_does_not_finish() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        with_manual_test_clock_guarded(Duration::from_millis(20), std::future::pending()),
+    )
+    .await
+    .expect("the guard did not signal a stuck test");
+}
+
+// An idle runtime would advance directly to the 30s product deadline.
+// It must stay paused until the injected 20ms real guard fires.
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "manual-clock Browser test exceeded its 20ms hang guard")]
+async fn manual_clock_keeps_an_idle_product_timer_paused() {
+    with_manual_test_clock_guarded(
+        Duration::from_millis(20),
+        tokio::time::sleep(BROWSER_LAUNCH_RECONCILIATION_CALL_TIMEOUT),
+    )
+    .await;
 }
 
 async fn settle_sweep_without_virtual_time_autoadvance(
@@ -964,12 +1013,7 @@ async fn current_unserviceable_remote_engine_grant_retains_reconciliation() {
         .expect("current remote Engine grant record");
         let reconciler = start_controlled_browser_lifecycle_reconciler(state.clone())
             .expect("controlled Runtime reconciler");
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            reconciler.wait_for_completed_sweeps(1),
-        )
-        .await
-        .expect("remote rejection must settle a bounded sweep");
+        reconciler.wait_for_completed_sweeps(1).await;
         assert_eq!(
             browser_launch_reconciliation_obligation_count(&state.data_dir).await,
             1
@@ -985,10 +1029,7 @@ async fn current_unserviceable_remote_engine_grant_retains_reconciliation() {
         .expect_err("remote cleanup must remain pending until terminal evidence");
         assert_eq!(blocked.0, StatusCode::SERVICE_UNAVAILABLE);
         reconciler.cancel();
-        tokio::time::timeout(Duration::from_secs(5), reconciler.join())
-            .await
-            .expect("bounded Runtime shutdown")
-            .expect("Runtime shutdown");
+        reconciler.join().await.expect("Runtime shutdown");
     })
     .await;
 }
