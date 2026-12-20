@@ -312,6 +312,15 @@ fn rows() -> Vec<Row> {
             "P2-2",
             1,
         ),
+        row(
+            "elastos-server/src/api/viewer_gateway.rs",
+            "admit_bound_content_capsule",
+            "browser capsule admission",
+            "viewer content storage",
+            "CID+DID+closure",
+            "P2-2",
+            1,
+        ),
         // `elastos build-capsule` runs cargo from PATH without byte admission.
         row(
             "elastos-server/src/build_cmd.rs",
@@ -2107,7 +2116,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 32, "a closure row was added or dropped");
+    assert_eq!(closure, 33, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2115,7 +2124,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        32,
+        33,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2173,10 +2182,11 @@ fn closure_and_stage_rows_bind_to_their_checks() {
 fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
-    // The CLI adds 13 binds and the browser adds 3 to the original 43.
+    // The CLI adds 13 binds, the browser adds 3, and viewer storage adds 1
+    // to the original 43.
     assert_eq!(
         binds.len(),
-        59,
+        60,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
@@ -2541,4 +2551,65 @@ fn vm_host_tools_refuse_debugfs_validator_fixed_path_plant() {
         &format!("{original} let path = Path::new(\"/sbin/debugfs\");"),
     );
     assert!(std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err());
+}
+
+/// Path of one crate file, relative to the `elastos/crates` directory.
+fn mit_core_path(file: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(file)
+}
+
+/// Production text of one crate file, with test items, comments and strings
+/// removed. A missing file is empty so the token check can run first. The
+/// parent has no access gate file and fails on the gateway imports. The test
+/// asserts every listed path exists only after that token check.
+fn mit_core_production(file: &str) -> String {
+    let path = mit_core_path(file);
+    if !path.is_file() {
+        return String::new();
+    }
+    let raw = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {file}: {err}"));
+    source::code_only(&source::without_test_items(&raw))
+}
+
+/// MIT core files name no product rights adapter. The capsule prefix is built
+/// from parts so this census file does not carry the brand it forbids.
+#[test]
+fn mit_core_names_no_product_rights_adapter() {
+    let capsule_prefix = ["ELA", "CITY_"].concat();
+    let forbidden = [
+        capsule_prefix.as_str(),
+        "AuthorityGateway",
+        "elastos_protected_content",
+    ];
+    let files = [
+        "elastos-server/src/runtime.rs",
+        "elastos-server/src/bundle_admission.rs",
+        "elastos-server/src/component.rs",
+        "elastos-server/src/access_gate.rs",
+        "elastos-server/src/api/gateway_provider_proxy.rs",
+        "elastos-compute/src/providers/component.rs",
+        "elastos-common/src/manifest.rs",
+        "elastos-common/src/access_proof.rs",
+    ];
+    let mut hits = Vec::new();
+    for file in files {
+        let text = mit_core_production(file);
+        for token in forbidden {
+            if text.contains(token) {
+                hits.push(format!("{file} contains {token}"));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "MIT core production code names a product rights adapter: {hits:?}"
+    );
+    for file in files {
+        assert!(
+            mit_core_path(file).is_file(),
+            "{file} is part of the MIT core list"
+        );
+    }
 }

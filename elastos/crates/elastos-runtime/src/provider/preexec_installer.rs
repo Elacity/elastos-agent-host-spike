@@ -90,6 +90,9 @@ struct PathAttr {
 
 pub(super) struct Prepared {
     pub(super) worker: bool,
+    /// Engine, model-provider, and worker: chdir("/") and RLIMIT_CORE = 0
+    /// before the filter installs. Other helpers keep the inherited cwd.
+    pub(super) harden_process: bool,
     plan: landlock_plan::Plan,
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
@@ -195,6 +198,10 @@ fn assemble(
         plan,
         seccomp_program::program(provider, admitted, host_audit_arch()),
         matches!(provider, RuntimeProviderId::Worker),
+        matches!(
+            provider,
+            RuntimeProviderId::Worker | RuntimeProviderId::Model
+        ),
     )
 }
 
@@ -202,6 +209,7 @@ fn assemble_filter(
     plan: landlock_plan::Plan,
     filter: Vec<[u32; 4]>,
     worker: bool,
+    harden_process: bool,
 ) -> Result<Prepared, String> {
     // Refuse a NUL path before fork. The child never reads these strings.
     let _paths = plan
@@ -221,6 +229,7 @@ fn assemble_filter(
         filters,
         fds,
         worker,
+        harden_process,
         helper_netns: false,
         isolate_netns: None,
     })
@@ -249,6 +258,7 @@ pub(super) fn prepare_engine(
         plan,
         seccomp_program::engine_program(&admitted, host_audit_arch()),
         false,
+        true,
     )?;
     // Abstract Unix sockets belong to a network namespace, and neither Landlock
     // nor the bind rule reaches them. Only the engine may bind and listen.
@@ -265,6 +275,9 @@ pub(super) fn prepare_helper(
     let mut prepared = assemble_filter(
         landlock,
         seccomp_program::helper_program(helper.network, host_audit_arch()),
+        false,
+        // Helpers keep the inherited cwd and core limit; only the engine,
+        // model provider, and worker are hardened.
         false,
     )?;
     if helper.network == super::super::helper_plan::NetworkPolicy::None {

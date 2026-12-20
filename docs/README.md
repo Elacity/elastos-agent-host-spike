@@ -98,6 +98,8 @@ Each top-level ledger has one job:
 
 ## Operations and verification
 
+- [v3 Truth-in-Labeling Matrix](V3_TRUTH_IN_LABELING.md): v3.0 vs v3.1 capability
+  boundaries with proof paths
 - [Source integration and release acceptance](RUNTIME_REPO_USER_STORY_CHECKLIST.md): source,
   installed-product, and release decision checklist
 - [Home journey audit](audits/README.md): privacy-reviewed workbook with

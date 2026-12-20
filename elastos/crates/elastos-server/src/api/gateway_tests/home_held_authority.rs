@@ -705,6 +705,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
+        "verify_frame_principal",
+        "require_carried_home_launch_token",
+        1,
+        mark("home-own", "carried Home token", "Home frame", "Runtime derives the frame principal from the verified Home token"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_token.rs",
         "verify_home_launch_token_value",
         "HomeLaunchTokenContext::resolved",
         1,
@@ -1433,10 +1440,10 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/provider_install.rs",
-        "verify_saved_approval",
+        "verify_signed_grant",
         "load_existing_did",
         1,
-        mark("home-own", "provider install approval", "Home", "Home checks the saved approval against this device key"),
+        mark("home-own", "provider install approval", "Home", "Home checks the saved approval against this device key, including the bundle CID and the granting principal"),
     ),
     row(
         "elastos-server/src/provider_host.rs",
@@ -1554,6 +1561,13 @@ fn rows() -> Vec<HeldRow> {
         "load_existing_device_key",
         1,
         mark("runtime-own", "device key", "Home", "Runtime verifies the installed identity before Home starts and returns only its public DID."),
+    ),
+    row(
+        "elastos-server/src/server_infra/managed/localhost.rs",
+        "prepare_localhost",
+        "load_existing_device_key",
+        1,
+        mark("runtime-own", "device key", "Home", "Runtime rechecks the admitted identity for each guarded localhost preparation."),
     ),
     row(
         "elastos-server/src/server_infra.rs",

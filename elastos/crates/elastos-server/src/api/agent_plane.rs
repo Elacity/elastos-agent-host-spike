@@ -1017,6 +1017,7 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
                     post(crate::api::handlers::attach::attach),
                 )
                 .with_state(crate::api::handlers::attach::AttachState {
+                    data_dir,
                     session_registry,
                     secret,
                     shells: crate::api::handlers::attach::AttachShells::default(),
