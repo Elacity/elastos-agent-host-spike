@@ -6,7 +6,9 @@
 //! and do not keep a second framing loop.
 
 use std::future::Future;
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, Read};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;

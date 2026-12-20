@@ -417,12 +417,25 @@ mod tests {
     use crate::messaging::MessageChannel;
     use crate::primitives::audit::AuditLog;
     use crate::primitives::metrics::MetricsManager;
+    #[cfg(unix)]
     use elastos_common::bounded_line::NonBlockingFd;
     use elastos_common::{CapsuleManifest, CapsuleStatus, CapsuleType};
     use elastos_compute::{CapsuleHandle, CapsuleInfo as ComputeCapsuleInfo, ComputeProvider};
     use std::future::Future;
     use std::io::{BufReader, Cursor};
     use std::path::Path;
+
+    #[cfg(unix)]
+    fn pipe_reader(read: std::io::PipeReader) -> NonBlockingFd<std::io::PipeReader> {
+        NonBlockingFd::new(read).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn pipe_reader(
+        read: std::io::PipeReader,
+    ) -> elastos_common::bounded_line::NonBlockingPipe<std::io::PipeReader> {
+        elastos_common::bounded_line::NonBlockingPipe::new(read)
+    }
 
     // Mock compute provider
     struct MockComputeProvider;
@@ -922,6 +935,7 @@ mod tests {
         assert!(matches!(split_reply.response, RuntimeResponse::Pong));
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn frame_limit_times_out_sync_partial_frame() {
         use std::io::Write;
@@ -937,10 +951,7 @@ mod tests {
         let mut output = Vec::new();
         let start = std::time::Instant::now();
         bridge
-            .process_lines(
-                BufReader::new(NonBlockingFd::new(read).unwrap()),
-                &mut output,
-            )
+            .process_lines(BufReader::new(pipe_reader(read)), &mut output)
             .await;
         let elapsed = start.elapsed();
         let _ = done_tx.send(());
@@ -963,6 +974,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn frame_limit_sync_timeout_releases_reader() {
         use std::io::Write;
@@ -997,7 +1009,7 @@ mod tests {
         write.write_all(b"{").unwrap();
         let dropped = Arc::new(AtomicBool::new(false));
         let tracked = Tracked {
-            inner: NonBlockingFd::new(read).unwrap(),
+            inner: pipe_reader(read),
             dropped: dropped.clone(),
         };
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1140,10 +1152,7 @@ mod tests {
         let mut output = Vec::new();
         bridge
             .process_lines(
-                BufReader::with_capacity(
-                    1,
-                    BufReader::with_capacity(8192, NonBlockingFd::new(read).unwrap()),
-                ),
+                BufReader::with_capacity(1, BufReader::with_capacity(8192, pipe_reader(read))),
                 &mut output,
             )
             .await;
@@ -1234,6 +1243,7 @@ mod tests {
 
     /// Frame 1 starts at T0 and refills at T1 with its newline plus Frame 2's
     /// start. Frame 2 finishes after T0+T and before T1+T and must be accepted.
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn frame_limit_sync_refill_provenance() {
         use std::io::Write;
@@ -1254,10 +1264,7 @@ mod tests {
         });
         let mut output = Vec::new();
         bridge
-            .process_lines(
-                BufReader::new(NonBlockingFd::new(read).unwrap()),
-                &mut output,
-            )
+            .process_lines(BufReader::new(pipe_reader(read)), &mut output)
             .await;
         feed.join().unwrap();
         let replies: Vec<ResponseEnvelope> = output
@@ -1275,6 +1282,7 @@ mod tests {
         assert!(matches!(replies[2].response, RuntimeResponse::Pong));
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn frame_limit_sync_buffered_next_frame_keeps_deadline() {
         use std::io::Write;
@@ -1295,10 +1303,7 @@ mod tests {
         };
         let start = std::time::Instant::now();
         bridge
-            .process_lines(
-                BufReader::new(NonBlockingFd::new(read).unwrap()),
-                &mut output,
-            )
+            .process_lines(BufReader::new(pipe_reader(read)), &mut output)
             .await;
         let elapsed = start.elapsed();
         let _ = done_tx.send(());
@@ -1489,6 +1494,7 @@ mod tests {
         assert!(matches!(replies[1].response, RuntimeResponse::Pong));
     }
 
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn frame_limit_idle_peer_waits_without_deadline() {
         use std::io::Write;
@@ -1504,10 +1510,7 @@ mod tests {
         });
         let mut output = Vec::new();
         bridge
-            .process_lines(
-                BufReader::new(NonBlockingFd::new(read).unwrap()),
-                &mut output,
-            )
+            .process_lines(BufReader::new(pipe_reader(read)), &mut output)
             .await;
         feed.join().unwrap();
         let reply: ResponseEnvelope = serde_json::from_slice(&output).unwrap();

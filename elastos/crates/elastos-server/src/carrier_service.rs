@@ -8,13 +8,17 @@
 //! semantics, not host process or transport details.
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use crate::setup::verified_executable::VerifiedExecutable;
 #[cfg(unix)]
 use elastos_common::bounded_line::NonBlockingFd;
+#[cfg(unix)]
 use elastos_common::bounded_line::{
     CapMode, FrameOutcome, FramePolicy, FrameRead, IdlePolicy, OversizePolicy, SyncFrameReader,
 };
@@ -24,14 +28,18 @@ use elastos_runtime::provider::{
 };
 
 /// Wire line cap, including the trailing newline.
+#[cfg(unix)]
 const MAX_CARRIER_SERVICE_LINE_BYTES: usize = 1_048_576;
 
+#[cfg(unix)]
 const CARRIER_SERVICE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Stdin writes share the reply timeout so a child that stops reading cannot
 /// hold the session lock.
+#[cfg(unix)]
 const CARRIER_SERVICE_WRITE_TIMEOUT: Duration = CARRIER_SERVICE_READ_TIMEOUT;
 
+#[cfg(unix)]
 const POLICY: FramePolicy = FramePolicy {
     max_bytes: MAX_CARRIER_SERVICE_LINE_BYTES,
     cap_mode: CapMode::WireIncludingNewline,
@@ -40,10 +48,12 @@ const POLICY: FramePolicy = FramePolicy {
     oversize_policy: OversizePolicy::FailImmediately,
 };
 
+#[cfg(unix)]
 fn timed_out() -> ProviderError {
     ProviderError::Provider("timed out waiting for carrier service response".into())
 }
 
+#[cfg(unix)]
 fn map_frame(outcome: FrameOutcome) -> Result<Vec<u8>, ProviderError> {
     match outcome {
         FrameOutcome::Frame(bytes) => Ok(bytes),
@@ -61,6 +71,7 @@ fn map_frame(outcome: FrameOutcome) -> Result<Vec<u8>, ProviderError> {
     }
 }
 
+#[cfg(unix)]
 fn read_carrier_line<R: FrameRead>(
     reader: &mut SyncFrameReader<R>,
     exchange_deadline: Instant,
@@ -334,12 +345,13 @@ impl CarrierServiceBridge {
         ))
     }
 
+    #[cfg(unix)]
     fn abandon(&self, guard: &mut Option<ChildSessionSlot>) {
         *guard = None;
     }
 
+    #[cfg(unix)]
     fn kill_and_wait(child: &mut Child) {
-        #[cfg(unix)]
         if let Some(pid) = libc::pid_t::try_from(child.id())
             .ok()
             .filter(|&pid| pid > 0)
