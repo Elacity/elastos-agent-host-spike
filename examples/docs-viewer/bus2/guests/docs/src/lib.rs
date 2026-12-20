@@ -348,6 +348,9 @@ impl Room {
             UiBlock::Button(_)
             | UiBlock::Composer(_)
             | UiBlock::Choice(_)
+            | UiBlock::Table(_)
+            | UiBlock::Card(_)
+            | UiBlock::StatusBadge(_)
             | UiBlock::Tabs(_)
             | UiBlock::ModalConfirm(_) => {
                 self.cut = true;
@@ -415,7 +418,11 @@ fn as_nested(block: UiBlock) -> Nested {
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
         UiBlock::Choice(v) => Nested::Choice(v),
-        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+        UiBlock::Table(_)
+        | UiBlock::Card(_)
+        | UiBlock::StatusBadge(_)
+        | UiBlock::Tabs(_)
+        | UiBlock::ModalConfirm(_) => {
             unreachable!("Docs uses static nested blocks")
         }
         UiBlock::Rule => Nested::Rule,
@@ -621,6 +628,31 @@ mod tests {
     use super::*;
     use UiBlock::{Paragraph, Rule};
 
+    #[test]
+    fn document_prefix_stops_at_app_display_blocks() {
+        use elastos::bus::ui::{Card, StatusBadge, Table};
+        for block in [
+            UiBlock::Table(Table {
+                headers: vec!["File".into()],
+                rows: vec![],
+            }),
+            UiBlock::Card(Card {
+                title: "Note".into(),
+                body: "Text".into(),
+            }),
+            UiBlock::StatusBadge(StatusBadge {
+                label: "Save".into(),
+                state: "Ready".into(),
+            }),
+        ] {
+            let kept = fit(vec![(UiBlock::Rule, 0), (block, 0), (UiBlock::Rule, 0)]);
+            assert!(
+                matches!(kept.as_slice(), [UiBlock::Rule, UiBlock::Paragraph(spans)]
+                if matches!(spans.as_slice(), [UiSpan::Plain(s)] if s == TRUNCATION_NOTICE))
+            );
+        }
+    }
+
     fn block_spans(block: &UiBlock) -> usize {
         match block {
             UiBlock::Heading((_, s)) | Paragraph(s) => s.len(),
@@ -675,7 +707,11 @@ mod tests {
                 let control = &choice.control;
                 control.action.len() + control.label.iter().map(span_len).sum::<usize>()
             }
-            UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => unreachable!("Docs uses static blocks"),
+            UiBlock::Table(_)
+            | UiBlock::Card(_)
+            | UiBlock::StatusBadge(_)
+            | UiBlock::Tabs(_)
+            | UiBlock::ModalConfirm(_) => unreachable!("Docs uses static blocks"),
             Rule => 0,
         }
     }
@@ -773,7 +809,11 @@ mod tests {
                         UiBlock::Choice(choice) => {
                             text(&Paragraph(choice.control.label.clone()), out)
                         }
-                        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+                        UiBlock::Table(_)
+                        | UiBlock::Card(_)
+                        | UiBlock::StatusBadge(_)
+                        | UiBlock::Tabs(_)
+                        | UiBlock::ModalConfirm(_) => {
                             unreachable!("Docs uses static blocks")
                         }
                         Rule => {}

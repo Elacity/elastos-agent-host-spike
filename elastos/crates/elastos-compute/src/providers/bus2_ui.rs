@@ -25,6 +25,7 @@ pub use elastos_frame_rules::{
     is_image, MAX_ACTION_BYTES, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_BUTTONS, MAX_DEPTH,
     MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_QUOTE_PARAGRAPHS, MAX_SPANS, MAX_TEXT_BYTES,
 };
+use elastos_frame_rules::{MAX_COLUMNS, MAX_OPTIONS, MAX_ROWS};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Span {
@@ -48,8 +49,6 @@ pub enum Choice {
         selected: String,
     },
 }
-
-const MAX_OPTIONS: usize = 16;
 
 fn valid_options(options: impl Iterator<Item = impl AsRef<str>>, selected: &str) -> bool {
     let mut seen = HashSet::new();
@@ -113,6 +112,18 @@ pub enum Block {
     List {
         ordered: bool,
         items: Vec<Item>,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Card {
+        title: String,
+        body: String,
+    },
+    StatusBadge {
+        label: String,
+        state: String,
     },
     Rule,
     Button {
@@ -471,6 +482,20 @@ fn check_action(
     Ok(())
 }
 
+fn table_size(columns: usize, rows: usize) -> Result<(), PresentError> {
+    if !(1..=MAX_COLUMNS).contains(&columns) {
+        return Err(PresentError::Invalid(format!(
+            "a table has 1 to {MAX_COLUMNS} columns"
+        )));
+    }
+    if rows > MAX_ROWS {
+        return Err(PresentError::Invalid(format!(
+            "a table has at most {MAX_ROWS} rows"
+        )));
+    }
+    Ok(())
+}
+
 fn check_block(
     block: Block,
     depth: usize,
@@ -545,6 +570,57 @@ fn check_block(
                 ordered,
                 items: out,
             })
+        }
+        Block::Table {
+            ref headers,
+            ref rows,
+        } => {
+            if depth != 1 {
+                return Err(PresentError::Invalid(
+                    "a table belongs at the top level".into(),
+                ));
+            }
+            table_size(headers.len(), rows.len())?;
+            if rows.iter().any(|row| row.len() != headers.len()) {
+                return Err(PresentError::Invalid(
+                    "a table row has one cell per column".into(),
+                ));
+            }
+            for cell in headers.iter().chain(rows.iter().flatten()) {
+                count_text(cell, counts)?;
+            }
+            Ok(block)
+        }
+        Block::Card {
+            ref title,
+            ref body,
+        } => {
+            if depth != 1 {
+                return Err(PresentError::Invalid(
+                    "a card belongs at the top level".into(),
+                ));
+            }
+            count_text(title, counts)?;
+            count_text(body, counts)?;
+            Ok(block)
+        }
+        Block::StatusBadge {
+            ref label,
+            ref state,
+        } => {
+            if depth != 1 {
+                return Err(PresentError::Invalid(
+                    "a status badge belongs at the top level".into(),
+                ));
+            }
+            if label.is_empty() || state.is_empty() {
+                return Err(PresentError::Invalid(
+                    "a status badge names a label and a state".into(),
+                ));
+            }
+            count_text(label, counts)?;
+            count_text(state, counts)?;
+            Ok(block)
         }
         Block::Rule => Ok(Block::Rule),
         Block::Button {
@@ -976,6 +1052,11 @@ fn encode_block(block: &Block) -> Value {
             "ordered": ordered,
             "items": items.iter().map(encode_item).collect::<Vec<_>>(),
         }),
+        Block::Table { headers, rows } => json!({"kind":"table","headers":headers,"rows":rows}),
+        Block::Card { title, body } => json!({"kind":"card","title":title,"body":body}),
+        Block::StatusBadge { label, state } => {
+            json!({"kind":"status_badge","label":label,"state":state})
+        }
         Block::Rule => json!({ "kind": "rule" }),
         Block::Choice {
             action,
@@ -1241,6 +1322,37 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
             }
             Some(json!({ "kind": "tabs", "tabs": clean }))
         }
+        "table" if depth == 1 && object.len() == 3 => {
+            let headers = object.get("headers")?.as_array()?;
+            let rows = object.get("rows")?.as_array()?;
+            table_size(headers.len(), rows.len()).ok()?;
+            for cells in std::iter::once(Some(headers)).chain(rows.iter().map(Value::as_array)) {
+                let cells = cells?;
+                if cells.len() != headers.len() {
+                    return None;
+                }
+                for cell in cells {
+                    if !take_text(cell.as_str()?, caps) {
+                        return None;
+                    }
+                }
+            }
+            Some(value.clone())
+        }
+        "card" if depth == 1 && object.len() == 3 => {
+            let title = object.get("title")?.as_str()?;
+            let body = object.get("body")?.as_str()?;
+            (take_text(title, caps) && take_text(body, caps)).then(|| value.clone())
+        }
+        "status_badge" if depth == 1 && object.len() == 3 => {
+            let label = object.get("label")?.as_str()?;
+            let state = object.get("state")?.as_str()?;
+            (!label.is_empty()
+                && !state.is_empty()
+                && take_text(label, caps)
+                && take_text(state, caps))
+            .then(|| value.clone())
+        }
         "rule" if object.len() == 1 => Some(json!({ "kind": "rule" })),
         "image" if object.len() == 4 => {
             if !object.get("empty")?.is_boolean() {
@@ -1321,6 +1433,134 @@ fn clean_item(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn accept_frame_admits_bounded_table_card_and_status_badge_and_refuses_violations() {
+        let accept = |nodes: Value| {
+            let wire = serde_json::to_vec(&json!({"revision":7,"nodes":nodes})).unwrap();
+            accept_frame(&wire, MAX_ANSWER_BYTES)
+        };
+        let table = json!({"kind":"table","headers":vec!["A";8],"rows":vec![vec!["v";8];32]});
+        let card = json!({"kind":"card","title":"My file: 📄","body":"line\n\t2"});
+        let badge = json!({"kind":"status_badge","label":"Run","state":"Ready"});
+        for block in [table, card, badge] {
+            let accepted = accept(json!([block]));
+            assert!(accepted.is_some(), "bounded {}", block["kind"]);
+            assert_eq!(
+                accepted.unwrap().nodes.as_slice(),
+                std::slice::from_ref(&block)
+            );
+            let nested = json!({"kind":"list","ordered":false,"items":[{"blocks":[block]}]});
+            assert_eq!(accept(json!([nested])), None);
+            let mut extra = block;
+            extra["grant"] = json!("unexpected");
+            assert_eq!(accept(json!([extra])), None);
+        }
+        for block in [
+            json!({"kind":"table","headers":[],"rows":[]}),
+            json!({"kind":"table","headers":vec!["a";9],"rows":[]}),
+            json!({"kind":"table","headers":["a"],"rows":vec![["b"];33]}),
+            json!({"kind":"table","headers":["a"],"rows":[[]]}),
+            json!({"kind":"table","headers":["a"],"rows":[["a","b"]]}),
+            json!({"kind":"table","headers":["\r"],"rows":[]}),
+            json!({"kind":"table","headers":["a"],"rows":[["\0"]]}),
+            json!({"kind":"table","headers":["a"],"rows":[[1]]}),
+            json!({"kind":"table","headers":[1],"rows":[]}),
+            json!({"kind":"table","headers":["a"],"rows":[false]}),
+            json!({"kind":"card","title":"\r","body":"x"}),
+            json!({"kind":"card","title":"x","body":"\r"}),
+            json!({"kind":"card","title":"x","body":{}}),
+            json!({"kind":"status_badge","label":"\r","state":"x"}),
+            json!({"kind":"status_badge","label":"x","state":"\r"}),
+            json!({"kind":"status_badge","label":"","state":"x"}),
+            json!({"kind":"status_badge","label":"x","state":""}),
+            json!({"kind":"status_badge","label":"x","state":false}),
+        ] {
+            assert_eq!(accept(json!([block])), None, "{block}");
+        }
+    }
+
+    #[test]
+    fn display_limits_match_on_presentation_and_wire() {
+        let book = GrantBook::default();
+        let refuse = |nodes: Vec<Block>, why: &str| {
+            let wire = encode_frame(&Frame {
+                revision: 1,
+                nodes: nodes.clone(),
+            });
+            assert_eq!(accept_frame(&wire, MAX_ANSWER_BYTES), None, "{why}");
+            let err = present_blocks(nodes, &book, 0).unwrap_err();
+            assert!(
+                matches!(&err, PresentError::Invalid(msg) if msg == why),
+                "{err:?}"
+            );
+        };
+        let table = |headers, rows| Block::Table { headers, rows };
+        let card = |title: &str, body: &str| Block::Card {
+            title: title.into(),
+            body: body.into(),
+        };
+        let badge = |label: &str, state: &str| Block::StatusBadge {
+            label: label.into(),
+            state: state.into(),
+        };
+        let row = vec!["h".to_owned(); 8];
+        let full = table(row.clone(), vec![row; 32]);
+        let mut nodes = vec![full.clone(), card(&"é".repeat(500), "b"), badge("l", "s")];
+        // 264 one-byte cells, 1001 card bytes and two badge bytes.
+        nodes.extend(vec![Block::text("x".repeat(1000)); 15]);
+        nodes.push(Block::text("x".repeat(117)));
+        let frame = present_blocks(nodes.clone(), &book, 0).unwrap();
+        assert!(accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).is_some());
+        nodes.push(Block::text("x"));
+        refuse(nodes, "size cap 16384");
+        for width in [0, 9] {
+            refuse(
+                vec![table(vec!["h".into(); width], vec![])],
+                "a table has 1 to 8 columns",
+            );
+        }
+        let one = |cell: &str| vec![cell.to_owned()];
+        refuse(
+            vec![table(one("h"), vec![one("v"); 33])],
+            "a table has at most 32 rows",
+        );
+        refuse(
+            vec![table(one("h"), vec![vec![]])],
+            "a table row has one cell per column",
+        );
+        for block in [badge("", "s"), badge("l", "")] {
+            refuse(vec![block], "a status badge names a label and a state");
+        }
+        for (block, why) in [
+            (full, "a table belongs at the top level"),
+            (card("t", "b"), "a card belongs at the top level"),
+            (badge("l", "s"), "a status badge belongs at the top level"),
+        ] {
+            refuse(
+                vec![Block::List {
+                    ordered: false,
+                    items: vec![Item::Blocks(vec![block])],
+                }],
+                why,
+            );
+        }
+        for (bad, why) in [
+            ("\r", elastos_frame_rules::CONTROL),
+            (&"x".repeat(1001), "a text has at most 1000 bytes"),
+        ] {
+            for block in [
+                table(one(bad), vec![]),
+                table(one("h"), vec![one(bad)]),
+                card(bad, "b"),
+                card("t", bad),
+                badge(bad, "s"),
+                badge("l", bad),
+            ] {
+                refuse(vec![block], why);
+            }
+        }
+    }
+
     fn accepted_nodes(bytes: &[u8], max: usize) -> Vec<Value> {
         accept_frame(bytes, max)
             .map(|frame| frame.nodes)
@@ -1358,6 +1598,24 @@ mod tests {
             options: options.iter().map(|id| id.to_string()).collect(),
             selected: selected.into(),
         };
+        for count in [16, 17] {
+            let nodes = vec![control(Choice::Select {
+                options: (0..count).map(|i| i.to_string()).collect(),
+                selected: "0".into(),
+            })];
+            let wire = encode_frame(&Frame {
+                revision: 1,
+                nodes: nodes.clone(),
+            });
+            assert_eq!(accept_frame(&wire, MAX_ANSWER_BYTES).is_some(), count == 16);
+            let result = present_blocks(nodes, &book, 0);
+            if count == 16 {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(PresentError::Invalid(reason))
+                    if reason == "a select needs 1 to 16 unique option ids and a declared selection"));
+            }
+        }
         for invalid in [
             select(&[], "quiet"),
             select(&["quiet", "quiet"], "quiet"),
