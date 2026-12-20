@@ -121,34 +121,45 @@ async fn post_running_home_security(
         .build()?;
     let mut report = None;
     let mut contacted = 0usize;
+    let mut failure = None;
     for coords in &holders {
         match post_one_home_security(&client, coords, action, passphrase.clone()).await {
             Ok(open) => {
                 contacted += 1;
-                anyhow::ensure!(
-                    (action != "unlock" && action != "wrap-keys") || open,
-                    "Home stayed locked."
-                );
-                anyhow::ensure!(action != "lock" || !open, "Home stayed unlocked.");
-                if report
-                    .replace(open)
-                    .is_some_and(|previous| previous != open)
-                {
-                    anyhow::bail!(
-                        "Home archive key state is mixed. One process is locked and another is unlocked. Run `elastos security lock` or `elastos security unlock`."
+                let checked = (|| {
+                    anyhow::ensure!(
+                        (action != "unlock" && action != "wrap-keys") || open,
+                        "Home stayed locked."
                     );
+                    anyhow::ensure!(action != "lock" || !open, "Home stayed unlocked.");
+                    if report
+                        .replace(open)
+                        .is_some_and(|previous| previous != open)
+                    {
+                        anyhow::bail!(
+                            "Home archive key state is mixed. One process is locked and another is unlocked. Run `elastos security lock` or `elastos security unlock`."
+                        );
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = checked {
+                    failure = Some(error);
+                    break;
                 }
             }
             Err(error) => {
-                if action == "unlock" || action == "wrap-keys" {
-                    for coords in holders.iter().take(contacted) {
-                        let _ = post_one_home_security(&client, coords, "lock", Default::default())
-                            .await;
-                    }
-                }
-                return Err(error);
+                failure = Some(error);
+                break;
             }
         }
+    }
+    if let Some(error) = failure {
+        if action == "unlock" || action == "wrap-keys" {
+            for coords in holders.iter().take(contacted) {
+                let _ = post_one_home_security(&client, coords, "lock", Default::default()).await;
+            }
+        }
+        return Err(error);
     }
     report.ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))
 }
@@ -196,12 +207,23 @@ fn read_home_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
     if terminal {
         eprintln!();
     }
+    home_passphrase_from_stdin_line(&line)
+}
+
+#[cfg(unix)]
+fn home_passphrase_from_stdin_line(line: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
     anyhow::ensure!(line.len() <= 4096, "Home passphrase is too long");
-    anyhow::ensure!(
-        line.trim().chars().count() >= 12,
-        "use at least 12 characters"
-    );
-    Ok(line)
+    // Keep the vault's exact passphrase bytes. Drop only the terminal
+    // line ending that a CLI or pipe may append.
+    let mut raw = line;
+    if let Some(stripped) = raw.strip_suffix('\n') {
+        raw = stripped;
+    }
+    if let Some(stripped) = raw.strip_suffix('\r') {
+        raw = stripped;
+    }
+    anyhow::ensure!(raw.chars().count() >= 12, "use at least 12 characters");
+    Ok(zeroize::Zeroizing::new(raw.to_owned()))
 }
 
 #[cfg(unix)]
@@ -282,5 +304,135 @@ mod tests {
         write_runtime_coords(&gateway, &unreachable).unwrap();
         let error = lock().await.unwrap_err().to_string();
         assert!(error.contains("gateway process is running but did not answer"));
+    }
+
+    #[test]
+    fn cli_counts_passphrase_characters_without_trimming_spaces() {
+        let spaced = " twelve char";
+        assert_eq!(spaced.chars().count(), 12);
+        assert_eq!(spaced.trim().chars().count(), 11);
+        let parsed = home_passphrase_from_stdin_line(&format!("{spaced}\n")).unwrap();
+        assert_eq!(&*parsed, spaced);
+        let trailing = "twelve chars ";
+        let parsed = home_passphrase_from_stdin_line(&format!("{trailing}\r\n")).unwrap();
+        assert_eq!(&*parsed, trailing);
+        assert_eq!(
+            home_passphrase_from_stdin_line("eleven char\n")
+                .unwrap_err()
+                .to_string(),
+            "use at least 12 characters"
+        );
+        assert_eq!(
+            &*home_passphrase_from_stdin_line("twelve chars\n").unwrap(),
+            "twelve chars"
+        );
+        let long = "a".repeat(4097);
+        assert_eq!(
+            home_passphrase_from_stdin_line(&long)
+                .unwrap_err()
+                .to_string(),
+            "Home passphrase is too long"
+        );
+    }
+
+    async fn holder_actions(
+        unlock_open: bool,
+    ) -> (
+        RuntimeCoords,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let token = || async { Json(serde_json::json!({ "token": "shell" })) };
+        let unlock_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lock_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unlock_seen = unlock_hits.clone();
+        let lock_seen = lock_hits.clone();
+        let app = Router::new()
+            .route(
+                "/api/health",
+                routing::get(move || async move { StatusCode::OK }),
+            )
+            .route("/api/auth/attach", routing::post(token))
+            .route(
+                "/api/security/:action",
+                routing::post(
+                    move |axum::extract::Path(action): axum::extract::Path<String>| {
+                        let unlock_seen = unlock_seen.clone();
+                        let lock_seen = lock_seen.clone();
+                        async move {
+                            if action == "lock" {
+                                lock_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Json(false)
+                            } else {
+                                unlock_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Json(unlock_open)
+                            }
+                        }
+                    },
+                ),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let coords = serde_json::json!({ "api_url": api_url, "attach_secret": "secret",
+            "pid": std::process::id(), "runtime_kind": "gateway" });
+        (
+            serde_json::from_value(coords).unwrap(),
+            unlock_hits,
+            lock_hits,
+        )
+    }
+
+    /// A later holder that stays locked must not leave the first holder open.
+    #[tokio::test]
+    async fn unlock_rolls_back_when_a_later_holder_stays_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = dir.path().join("gateway-runtime-coords.json");
+        let (gateway_coords, gateway_unlocks, gateway_locks) = holder_actions(true).await;
+        write_runtime_coords(&gateway, &gateway_coords).unwrap();
+        let (mut operator, operator_unlocks, _) = holder_actions(false).await;
+        operator.runtime_kind = "operator".into();
+        write_runtime_coords(&dir.path().join("runtime-coords.json"), &operator).unwrap();
+        let error = post_running_home_security(
+            dir.path(),
+            "unlock",
+            zeroize::Zeroizing::new("twelve chars".into()),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "Home stayed locked.");
+        assert_eq!(gateway_unlocks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            operator_unlocks.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            gateway_locks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first holder stayed unlocked"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = dir.path().join("gateway-runtime-coords.json");
+        let (gateway_coords, _, gateway_locks) = holder_actions(true).await;
+        write_runtime_coords(&gateway, &gateway_coords).unwrap();
+        let (mut operator, _, _) = holder_actions(false).await;
+        operator.runtime_kind = "operator".into();
+        write_runtime_coords(&dir.path().join("runtime-coords.json"), &operator).unwrap();
+        let error = post_running_home_security(
+            dir.path(),
+            "wrap-keys",
+            zeroize::Zeroizing::new("twelve chars".into()),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "Home stayed locked.");
+        assert_eq!(
+            gateway_locks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "wrap-keys left the first holder unlocked"
+        );
     }
 }

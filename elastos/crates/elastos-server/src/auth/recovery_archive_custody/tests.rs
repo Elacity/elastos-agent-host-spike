@@ -82,6 +82,37 @@ fn check_missing_envelope(migrated: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn locked_unlock_refuses_missing_envelope_when_recovery_archives_exist() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    unlock_home(dir)?;
+    let original = HomeKeyVault::archive_key(dir)?;
+    let protection = store_test_principal_root_protection(dir, "person:local:owner");
+    let archive = protection.protectors[0].archive.clone().unwrap();
+    let kit = recovery_kit_from_archive(dir, &archive)?;
+    let plain = recovery_archive_key_path(dir)?;
+    let enc = plain.with_extension("key.enc");
+    let saved = fs::read(&enc)?;
+    HomeKeyVault::lock(dir);
+    fs::remove_file(&enc)?;
+
+    let error = unlock_home(dir).unwrap_err().to_string();
+    assert_eq!(error, "the wrapped recovery archive key is missing");
+    assert!(!enc.try_exists()?);
+    assert!(!plain.try_exists()?);
+    assert!(!HomeKeyVault::is_unlocked(dir));
+
+    write_secret_bytes_atomic(&enc, &saved)?;
+    unlock_home(dir)?;
+    assert!(HomeKeyVault::archive_key(dir)? == original);
+    assert_eq!(recovery_kit_from_archive(dir, &archive)?.kit_id, kit.kit_id);
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
 #[test]
 fn secret_key_owner_must_match_for_both_files() -> Result<()> {
     let home = tempfile::tempdir()?;

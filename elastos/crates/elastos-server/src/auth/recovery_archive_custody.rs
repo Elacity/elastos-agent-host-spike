@@ -13,6 +13,17 @@ const PURPOSE: &str = "recovery-archive";
 #[cfg(test)]
 mod tests;
 
+fn refuse_replacement_archive_key(dir: &Path) -> Result<()> {
+    let Some(state) = load_auth_state_unverified(dir)? else {
+        return Ok(());
+    };
+    ensure!(
+        state.principal_root_protections.is_empty(),
+        "the wrapped recovery archive key is missing"
+    );
+    Ok(())
+}
+
 fn key_for_first_unlock(path: &Path) -> Result<Key> {
     let mut key = Key::default();
     if observe_optional_regular_file_identity(path, PURPOSE)?.is_some() {
@@ -98,6 +109,9 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
             !HomeKeyVault::is_unlocked(dir),
             "the wrapped recovery archive key is missing"
         );
+        if observe_optional_regular_file_identity(&path, PURPOSE)?.is_none() {
+            refuse_replacement_archive_key(dir)?;
+        }
         let salt = rand::random();
         let kek = backend.derive_passphrase_kek(&salt)?;
         let key = key_for_first_unlock(&path)?;
