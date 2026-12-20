@@ -1778,6 +1778,7 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
         "viewer",
         "model_content",
         "signature",
+        "wit_interfaces",
     ];
     let source = include_str!("../../elastos-common/src/manifest.rs").replace("\r\n", "\n");
     let start = source.find("pub struct CapsuleManifest {").unwrap();

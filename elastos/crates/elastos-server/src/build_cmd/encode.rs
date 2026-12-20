@@ -171,24 +171,12 @@ mod tests {
 
     #[test]
     fn validate_bus_v2_accepts_only_the_versioned_access_interface() {
-        use wasm_encoder::{ComponentBuilder, ComponentExportKind, ComponentTypeRef, InstanceType};
-
-        let component = |name: &str| {
-            let mut builder = ComponentBuilder::default();
-            let ty = builder.type_instance(None, &InstanceType::new());
-            let instance = builder.import(name, ComponentTypeRef::Instance(ty));
-            builder.export(
-                REQUIRED_V2_EXPORT,
-                ComponentExportKind::Instance,
-                instance,
-                None,
-            );
-            builder.finish()
-        };
-        validate_bus_v2(&component("elastos:access/proof@0.1.0")).unwrap();
+        validate_bus_v2(&component_importing("elastos:access/proof@0.1.0")).unwrap();
         for name in ["elastos:access/proofs@0.1.0", "elastos:access/proof@0.1.1"] {
             assert_eq!(
-                validate_bus_v2(&component(name)).unwrap_err().to_string(),
+                validate_bus_v2(&component_importing(name))
+                    .unwrap_err()
+                    .to_string(),
                 format!("emitted component imports {name:?}, which is not a Bus v2 host interface")
             );
         }
