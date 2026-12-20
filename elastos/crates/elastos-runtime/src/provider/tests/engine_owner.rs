@@ -1501,6 +1501,7 @@ fn s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s() {
         .to_string_lossy()
         .starts_with("engine-bind-"));
     process.2 = Some(bind.to_path_buf());
+    assert_ipc_live(bind);
     process.0.kill().unwrap();
     process.0.wait().unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -1512,8 +1513,8 @@ fn s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s() {
         Some(generation.1),
         "Runtime death fence at 5 s"
     );
-    // The outer fixture owns IPC cleanup after Runtime's death. Process::drop
-    // removes the short bind directory only after the payload generation is gone.
+    super::super::recover_verified_copies(root.path()).unwrap();
+    assert!(!bind.exists(), "Runtime death left a bind directory");
 }
 
 #[tokio::test]
@@ -1558,6 +1559,120 @@ async fn s3_c_payloads_refuse_processes_keep_threads_and_reap_on_stop_and_kill()
         owner.release(Some("slot-a")).await.unwrap();
         absent(generation, &socket, Duration::from_secs(5)).await;
     }
+}
+
+pub(in crate::provider) fn assert_ipc_live(dir: &std::path::Path) {
+    let marker = dir.join(".copy-live.lock");
+    assert!(marker.is_file(), "missing IPC liveness lock");
+    for (path, mode) in [(dir, 0o700), (marker.as_path(), 0o600)] {
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert!(!meta.is_symlink());
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(meta.mode() & 0o7777, mode);
+    }
+    let probe = fs::File::open(marker).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+pub(in crate::provider) fn assert_ipc_owner((dir, lock): (tempfile::TempDir, fs::File)) {
+    let path = dir.path().to_owned();
+    let fd = lock.as_raw_fd();
+    assert!(fd >= 3);
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+    assert_ipc_live(&path);
+    let duplicate = super::super::checked_executable::create_ipc_liveness_lock(&path);
+    assert_eq!(
+        duplicate.unwrap_err(),
+        format!(
+            "IPC lock cannot be created: {}",
+            std::io::Error::from_raw_os_error(libc::EEXIST)
+        )
+    );
+    assert_ipc_recovery(tempfile::tempdir().unwrap().path());
+    assert_ipc_live(&path);
+    drop(dir);
+    assert!(!path.exists());
+    drop(lock);
+}
+
+#[test]
+fn engine_ipc_owner_survives_startup() {
+    assert_ipc_owner(engine_bind_dir().unwrap());
+}
+
+fn assert_ipc_recovery(home: &std::path::Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let make_dir = |prefix: &str, root: PathBuf| {
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)
+            .unwrap();
+        fs::write(dir.path().join("0.sock"), b"keep").unwrap();
+        let lock = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o000)
+            .open(dir.path().join(".copy-live.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        lock.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        (dir, lock)
+    };
+    let (bind, bind_lock) = make_dir("engine-bind-", "/tmp".into());
+    let (broker, broker_lock) = make_dir("em-", std::env::temp_dir());
+    let (sibling, held) = make_dir("engine-bind-", "/tmp".into());
+    // A concurrent fork in another test may hold a copy until exec.
+    let unlock = |lock: fs::File| {
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    };
+    unlock(bind_lock);
+    unlock(broker_lock);
+    super::super::recover_verified_copies(home).unwrap();
+    assert!(!bind.path().exists(), "orphan engine directory survived");
+    assert!(!broker.path().exists(), "orphan broker directory survived");
+    assert_eq!(fs::read(sibling.path().join("0.sock")).unwrap(), b"keep");
+    assert_ipc_live(sibling.path());
+    unlock(held);
+    super::super::recover_verified_copies(home).unwrap();
+    assert!(!sibling.path().exists());
+}
+
+#[tokio::test]
+async fn orphaned_engine_bind_and_broker_ipc_dirs_recover_while_live_dirs_stay() {
+    // Check cold startup first, then repeat alongside a live generation.
+    let home = tempfile::tempdir().unwrap();
+    assert_ipc_recovery(home.path());
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let (socket, _) = owner.ensure("slot-a").await.unwrap();
+    let live = socket.parent().unwrap();
+    assert_ipc_live(live);
+
+    assert_ipc_recovery(std::path::Path::new(&fixture.config.base_path));
+    assert_ipc_live(live);
+    let answer = broker_request(
+        socket.to_str().unwrap(),
+        b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert!(
+        answer.starts_with("HTTP/1.1 200") && answer.contains("\"data\""),
+        "{answer}"
+    );
+    owner.release(None).await.unwrap();
+    assert!(!live.exists());
 }
 
 #[tokio::test]
@@ -1619,6 +1734,8 @@ async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
         let mut running = Running {
             offer: owner.assigned("slot-a").await.unwrap(),
             child: child::Child::with_test_reaper(process, generation),
+            _bind_lock: super::super::checked_executable::create_ipc_liveness_lock(bind.path())
+                .unwrap(),
             _bind: bind,
             socket,
             ready: true,
@@ -2391,6 +2508,8 @@ async fn r19_stop_keeps_lost_reaper_failure_on_retry() {
         offer: owner.assigned("slot-a").await.unwrap(),
         child: child::Child::with_test_reaper(process, (0, 0)),
         socket: bind.path().join("engine.sock"),
+        _bind_lock: super::super::checked_executable::create_ipc_liveness_lock(bind.path())
+            .unwrap(),
         _bind: bind,
         ready: true,
         closing: false,
@@ -2891,6 +3010,8 @@ async fn r30_closing_checks_back_off_and_release_stays_responsive_after_reaper_l
             (pid, local_model_broker::process_birth(pid).unwrap()),
         ),
         socket: bind.path().join("engine.sock"),
+        _bind_lock: super::super::checked_executable::create_ipc_liveness_lock(bind.path())
+            .unwrap(),
         _bind: bind,
         ready: true,
         closing: true,
