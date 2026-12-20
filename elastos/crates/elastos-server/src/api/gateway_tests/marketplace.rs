@@ -949,6 +949,102 @@ mod component_bridge {
         );
     }
 
+    /// Leading empty and `.` segments normalize to `catalog`/`marketplace` in
+    /// `ResourceId::matches`, so the bridge must classify and refuse them
+    /// before manifest matching, principal checks, and pending approval on
+    /// Bus v2, Bus v1, and the remote bridge.
+    #[tokio::test]
+    async fn component_bridge_refuses_dot_and_empty_segment_catalog_capabilities() {
+        let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = dir.path().join("home");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        let ctx = bridge(&data_dir, "person:marketplace-buyer");
+        let mut no_principal = ctx.clone();
+        no_principal.principal_id = None;
+
+        for (resource, action) in [
+            ("elastos:///catalog/list", "read"),
+            ("elastos://./catalog/list", "read"),
+            ("elastos://./catalog/*", "read"),
+            ("elastos:////./catalog/interfaces", "read"),
+            ("elastos:///marketplace/buy", "write"),
+            ("elastos://./marketplace/buy", "write"),
+            ("elastos://./marketplace/*", "write"),
+        ] {
+            let line = json!({"id": 7, "request": {
+                "type": "request_capability",
+                "resource": resource,
+                "action": action,
+                "reason": "normalization probe",
+            }})
+            .to_string();
+
+            let v2_refused = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                handle_v2_component_resource_request(&line, ctx.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("v2 {resource} must refuse before approval wait"))
+            .unwrap()["response"]
+                .take();
+            assert_eq!(
+                v2_refused["code"], "invalid_resource_invoke",
+                "v2 {resource} {action}: {v2_refused}"
+            );
+
+            let v2_no_principal = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                handle_v2_component_resource_request(&line, no_principal.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("v2 no-principal {resource} must refuse before wait"))
+            .unwrap()["response"]
+                .take();
+            assert_eq!(
+                v2_no_principal["code"], "invalid_resource_invoke",
+                "v2 no-principal {resource} {action}: {v2_no_principal}"
+            );
+
+            let v1_refused = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                handle_component_resource_request(&line, ctx.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("v1 {resource} must refuse before approval wait"))
+            .unwrap()["response"]
+                .take();
+            assert_eq!(
+                v1_refused["code"], "invalid_resource_invoke",
+                "v1 {resource} {action}: {v1_refused}"
+            );
+
+            let mut remote_refused = crate::resource_bridge::handle_remote_request_with_audit_dir(
+                &line,
+                "http://127.0.0.1:9",
+                "client-token",
+                "marketplace",
+                &ctx.manifest_capabilities,
+                Some("person:marketplace-buyer"),
+                Some(data_dir.as_path()),
+            )
+            .await
+            .unwrap();
+            let remote_refused = remote_refused["response"].take();
+            assert_eq!(
+                remote_refused["code"], "invalid_resource_invoke",
+                "remote {resource} {action}: {remote_refused}"
+            );
+        }
+        assert!(
+            ctx.pending_store.list_pending().await.is_empty(),
+            "non-canonical catalog/marketplace capability asks must never enqueue pending grants"
+        );
+        assert!(
+            no_principal.pending_store.list_pending().await.is_empty(),
+            "non-canonical asks without principal must never enqueue pending grants"
+        );
+    }
+
     /// End-to-end live guest proof through `Runtime::set_provider_registry`:
     /// - A live Bus v2 guest (`v2-json-invoke.wat`) requests `elastos://catalog/list`
     ///   and invokes `list` against the real server-side catalog dispatch.

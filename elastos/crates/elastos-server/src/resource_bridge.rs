@@ -20,7 +20,7 @@ use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKe
 use crate::provider_resource::{
     build_capability_resource, ensure_catalog_or_marketplace_capability,
     ensure_generic_wallet_capability, is_catalog_or_marketplace_resource, is_wallet_resource,
-    provider_operation_action, WALLET_STATUS_RESOURCE,
+    provider_operation_action, CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE, WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
 use elastos_common::localhost::{
@@ -2752,7 +2752,7 @@ fn resource_invoke_dispatch(
         if principal_id.is_none_or(|id| id.trim().is_empty()) || data_dir.is_none() {
             return Err(ResourceInvokeError::new(
                 "principal_context_required",
-                "Open this app from your Home to use catalog and marketplace.",
+                CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE,
             ));
         }
     }
@@ -3340,7 +3340,7 @@ async fn catalog_or_marketplace_response(
     let Some(data_dir) = bridge_ctx.data_dir.as_deref() else {
         return resource_error_response(
             "principal_context_required",
-            "Open this app from your Home to use catalog and marketplace.",
+            CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE,
         );
     };
     let Some(principal_id) = bridge_ctx
@@ -3350,7 +3350,7 @@ async fn catalog_or_marketplace_response(
     else {
         return resource_error_response(
             "principal_context_required",
-            "Open this app from your Home to use catalog and marketplace.",
+            CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE,
         );
     };
     let registry = Some(bridge_ctx.provider_registry.as_ref());
@@ -4690,7 +4690,7 @@ async fn handle_request_for_bus(
                         "id": id,
                         "response": resource_error_response(
                             "principal_context_required",
-                            "Open this app from your Home to use catalog and marketplace.",
+                            CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE,
                         ),
                     }));
                 }
@@ -5157,7 +5157,7 @@ pub async fn handle_remote_request_with_audit_dir(
             } else if matches!(dispatch.scheme.as_str(), "catalog" | "marketplace") {
                 Some(resource_error_response(
                     "principal_context_required",
-                    "Open this app from your Home to use catalog and marketplace.",
+                    CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE,
                 ))
             } else {
                 None
@@ -5313,7 +5313,7 @@ pub async fn handle_remote_request_with_audit_dir(
                     "id": id,
                     "response": resource_error_response(
                         "principal_context_required",
-                        "Open this app from your Home to use catalog and marketplace.",
+                        CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE,
                     ),
                 }));
             }

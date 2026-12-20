@@ -14,6 +14,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
+/// Refusal shown when catalog or marketplace is requested outside a Home
+/// launch principal (HTTP session routes, remote bridge, or unbound Bus v2).
+pub const CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE: &str =
+    "Open this app from your Home to use catalog and marketplace.";
 
 /// Build the capability resource string for a provider request.
 ///
@@ -833,11 +837,20 @@ pub fn ensure_generic_wallet_capability(resource: &str, action: Action) -> Resul
     )
 }
 
+/// Classifies `elastos://` resources whose first normalized segment (skipping
+/// empty and `.` segments, matching `ResourceId::matches`) is `catalog` or
+/// `marketplace` (ASCII case-insensitive).
 pub fn is_catalog_or_marketplace_resource(resource: &str) -> bool {
-    resource
+    let Some(rest) = resource
         .get(..10)
         .filter(|prefix| prefix.eq_ignore_ascii_case("elastos://"))
-        .and_then(|_| resource[10..].split(['/', '?', '#']).next())
+        .map(|_| &resource[10..])
+    else {
+        return false;
+    };
+    rest.split('/')
+        .find(|segment| !segment.is_empty() && *segment != ".")
+        .and_then(|segment| segment.split(['?', '#']).next())
         .is_some_and(|scheme| {
             scheme.eq_ignore_ascii_case("catalog") || scheme.eq_ignore_ascii_case("marketplace")
         })
@@ -2590,6 +2603,98 @@ mod tests {
             assert!(
                 !err.contains("elastos://"),
                 "refusal should not expose capability URIs: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_and_marketplace_classifier_normalizes_empty_and_dot_segments() {
+        use elastos_runtime::capability::ResourceId;
+
+        for (resource, action, wildcard) in [
+            (
+                "elastos:///catalog/list",
+                Action::Read,
+                Some("elastos://catalog/*"),
+            ),
+            (
+                "elastos://./catalog/list",
+                Action::Read,
+                Some("elastos://catalog/*"),
+            ),
+            (
+                "elastos://././catalog/interfaces",
+                Action::Read,
+                Some("elastos://catalog/*"),
+            ),
+            (
+                "elastos:////./catalog/*",
+                Action::Read,
+                Some("elastos://catalog/*"),
+            ),
+            ("elastos:///Catalog/list", Action::Read, None),
+            ("ELASTOS://./catalog/list", Action::Read, None),
+            ("elastos://./catalog?x=1", Action::Read, None),
+            ("elastos:///catalog#frag", Action::Read, None),
+            (
+                "elastos:///marketplace/buy",
+                Action::Write,
+                Some("elastos://marketplace/*"),
+            ),
+            (
+                "elastos://./marketplace/buy",
+                Action::Write,
+                Some("elastos://marketplace/*"),
+            ),
+            (
+                "elastos://./marketplace/*",
+                Action::Write,
+                Some("elastos://marketplace/*"),
+            ),
+            ("elastos:////./Marketplace/buy", Action::Write, None),
+            (
+                "elastos://./marketplace/content_use",
+                Action::Write,
+                Some("elastos://marketplace/*"),
+            ),
+            ("elastos://./marketplace?x=1", Action::Write, None),
+            ("elastos:///marketplace#frag", Action::Write, None),
+        ] {
+            if let Some(pattern) = wildcard {
+                assert!(
+                    ResourceId::new(resource).matches(&ResourceId::new(pattern)),
+                    "{resource} normalizes to match {pattern}"
+                );
+            }
+            assert!(
+                is_catalog_or_marketplace_resource(resource),
+                "{resource} must classify as catalog/marketplace"
+            );
+            let Err(err) = ensure_catalog_or_marketplace_capability(resource, action) else {
+                panic!("{resource} {action} must fail closed");
+            };
+            assert!(
+                !err.contains("elastos://"),
+                "refusal should not expose capability URIs: {err}"
+            );
+        }
+
+        // Ordinary valid resources outside catalog/marketplace pass unchanged.
+        for other in [
+            "elastos://content/catalog/list",
+            "elastos://./content/fetch",
+            "elastos://object/marketplace/buy",
+            "localhost://Users/self/Documents/catalog/my file: 1.txt",
+            "elastos://model/offers",
+            "elastos://./",
+        ] {
+            assert!(
+                !is_catalog_or_marketplace_resource(other),
+                "{other} must not classify as catalog/marketplace"
+            );
+            assert!(
+                ensure_catalog_or_marketplace_capability(other, Action::Read).is_ok(),
+                "{other} must pass unchanged"
             );
         }
     }

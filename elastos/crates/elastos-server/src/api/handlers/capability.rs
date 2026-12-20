@@ -21,6 +21,7 @@ use elastos_runtime::session::{Session, SessionId};
 
 use crate::provider_resource::{
     ensure_catalog_or_marketplace_capability, ensure_generic_wallet_capability,
+    is_catalog_or_marketplace_resource, CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE,
 };
 use crate::resource_bridge::reject_localhost_user_area_root;
 
@@ -178,6 +179,19 @@ pub async fn request_capability(
             request_id: None,
             token: None,
             reason: Some(reason),
+        }));
+    }
+    // Catalog and marketplace are Bus v2 capabilities bound to a Home launch
+    // principal. The HTTP session endpoint carries no launch principal, so
+    // refuse before pending approval, matching `provider_proxy` and the remote
+    // bridge. `request_capability_refuses_mapped_catalog_and_marketplace_without_principal`
+    // fails if this check is deleted.
+    if is_catalog_or_marketplace_resource(&input.resource) {
+        return Ok(Json(RequestCapabilityOutput {
+            status: "denied".to_string(),
+            request_id: None,
+            token: None,
+            reason: Some(CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE.to_string()),
         }));
     }
 
@@ -3116,11 +3130,17 @@ mod tests {
             ("elastos://catalog/*", "read"),
             ("elastos://Catalog/list", "read"),
             ("elastos://catalog/list?x=1", "read"),
+            ("elastos:///catalog/list", "read"),
+            ("elastos://./catalog/list", "read"),
+            ("elastos://./catalog/*", "read"),
             ("elastos://marketplace/content_use", "write"),
             ("elastos://marketplace/listing", "read"),
             ("elastos://marketplace/channels", "read"),
             ("elastos://marketplace/buy", "read"),
             ("elastos://marketplace/*", "write"),
+            ("elastos:///marketplace/buy", "write"),
+            ("elastos://./marketplace/buy", "write"),
+            ("elastos://./marketplace/*", "write"),
         ] {
             let Json(output) = request_capability(
                 State(state.clone()),
@@ -3158,10 +3178,10 @@ mod tests {
             "unmapped catalog/marketplace names must not enqueue pending requests"
         );
 
+        // Ordinary non-catalog/marketplace resources still reach pending approval.
         for (resource, action) in [
-            ("elastos://catalog/list", "read"),
-            ("elastos://catalog/interfaces", "read"),
-            ("elastos://marketplace/buy", "write"),
+            ("localhost://MyWebSite/my file: 1.txt", "read"),
+            ("elastos://content/fetch", "read"),
         ] {
             let Json(output) = request_capability(
                 State(state.clone()),
@@ -3173,10 +3193,82 @@ mod tests {
                 }),
             )
             .await
-            .expect("mapped resource creates a pending request");
+            .expect("ordinary resource creates a pending request");
             assert_eq!(output.status, "pending", "{resource} {action}");
             assert!(output.request_id.is_some(), "{resource} {action}");
         }
-        assert_eq!(state.pending_store.list_pending().await.len(), 3);
+        assert_eq!(state.pending_store.list_pending().await.len(), 2);
+    }
+
+    /// The HTTP capability endpoint has no Home launch principal, so even the
+    /// three mapped Bus v2 resources must be denied before approval for both
+    /// capsule and shell sessions. Deleting the HTTP principal guard lets all
+    /// three reach pending approval and fails this test.
+    #[tokio::test]
+    async fn request_capability_refuses_mapped_catalog_and_marketplace_without_principal() {
+        let audit = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let store = std::sync::Arc::new(CapabilityStore::new());
+        let metrics =
+            std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new());
+        let capability_manager = std::sync::Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            metrics,
+        ));
+        let state = CapabilityState {
+            pending_store: std::sync::Arc::new(PendingRequestStore::new(audit.clone())),
+            capability_manager,
+            capability_store: store,
+            policy_evaluator: std::sync::Arc::new(PolicyEvaluator::new(
+                Box::new(elastos_runtime::capability::evaluator::ShellPassthroughVerifier),
+                audit,
+            )),
+            host_state: None,
+            v2_guests: None,
+        };
+
+        for caller in [
+            Session::new_capsule("marketplace".into()),
+            Session::new_shell("shell".into()),
+        ] {
+            for (resource, action) in [
+                ("elastos://catalog/list", "read"),
+                ("elastos://catalog/interfaces", "read"),
+                ("elastos://marketplace/buy", "write"),
+            ] {
+                let Json(output) = request_capability(
+                    State(state.clone()),
+                    Extension(caller.clone()),
+                    Json(RequestCapabilityInput {
+                        resource: resource.into(),
+                        action: action.into(),
+                        reason: "test".into(),
+                    }),
+                )
+                .await
+                .expect("principal refusal returns structured denied output");
+                assert_eq!(output.status, "denied", "{resource} {action}");
+                assert!(output.request_id.is_none(), "{resource} {action}");
+                assert!(output.token.is_none(), "{resource} {action}");
+                assert_eq!(
+                    output.reason.as_deref(),
+                    Some(crate::provider_resource::CATALOG_MARKETPLACE_PRINCIPAL_MESSAGE),
+                    "{resource} {action}: {:?}",
+                    output.reason
+                );
+                assert!(
+                    output
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| !reason.contains("elastos://")),
+                    "{resource} {action}: {:?}",
+                    output.reason
+                );
+            }
+        }
+        assert!(
+            state.pending_store.list_pending().await.is_empty(),
+            "HTTP catalog/marketplace requests must not enqueue pending grants"
+        );
     }
 }
