@@ -1376,15 +1376,39 @@ pub(super) async fn ensure_home_target_package(
     use anyhow::Context as _;
 
     if !required && !crate::setup::capsule_component_has_release_identity(data_dir, target) {
-        return crate::setup::verify_installed_launch_closure(data_dir, target)
+        crate::setup::verify_installed_launch_closure(data_dir, target)
             .await
-            .map_err(crate::setup::capsule_admission_error);
+            .map_err(crate::setup::capsule_admission_error)?;
+    } else {
+        crate::setup::ensure_capsule_component_for_home_launch(data_dir, target)
+            .await
+            .context("Home target package materialization failed")?;
     }
 
-    crate::setup::ensure_capsule_component_for_home_launch(data_dir, target)
+    // A source Home has no release records. Explicit pins still require
+    // a verified store dependency before Home can issue a launch token.
+    if crate::setup::source_home_dev_mode(data_dir) {
+        let data = data_dir.to_owned();
+        let name = target.to_owned();
+        blocking_capsule_inventory(move || {
+            let Some(dir) = resolve_capsule_dir(&data, &name) else {
+                return Ok(());
+            };
+            if crate::api::capsule_inventory::load_capsule_manifest(&dir, &name)
+                .is_some_and(|manifest| manifest.has_pinned_requirements())
+                && crate::setup::installed_release_source(&data)?.is_none()
+            {
+                #[cfg(unix)]
+                crate::setup::verify_acquired_capsule_closure(&data, &dir)?;
+                #[cfg(not(unix))]
+                anyhow::bail!("pinned requirements need signed bundle admission");
+            }
+            Ok(())
+        })
         .await
-        .map(|_| ())
-        .context("Home target package materialization failed")
+        .map_err(crate::setup::capsule_admission_error)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSummary {
@@ -2924,11 +2948,7 @@ mod tests {
         );
     }
 
-    /// Home's launch of an installed capsule whose manifest pins a
-    /// requirement: Home's reader finds no manifest, so there is no Runtime
-    /// launch and nothing is started or written for one. (There is no
-    /// control here: the same capsule without the pin would start a real
-    /// Runtime from this test.)
+    /// Home can read the pin, but the signed store lacks the viewer.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_pinned_manifest_gets_no_runtime_launch_from_home() {
@@ -2955,20 +2975,20 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        // The cause, and not only the outcome: Home's reader finds no
-        // manifest in the installed folder.
         let installed = data_dir.join("capsules/pinned-fixture");
-        assert!(installed.join("capsule.json").is_file());
-        assert!(
+        let manifest =
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
-                .is_none()
-        );
-        let outcome = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None)
+                .unwrap();
+        assert!(manifest.has_pinned_requirements());
+        let refusal = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None)
             .await
-            .unwrap();
-        let outcome = outcome.expect("a named launch refusal");
-        assert_eq!(outcome.status, "failed");
-        assert_eq!(outcome.detail.as_deref(), Some("launch_name_not_walked"));
+            .expect_err("Home must check the pinned dependency before starting Runtime");
+        assert!(refusal.is::<crate::setup::CapsuleAdmissionRefused>());
+        let reason = format!("{refusal:#}");
+        assert!(
+            reason.contains("bundle_missing") && reason.contains("viewer"),
+            "{reason}"
+        );
         assert!(!crate::runtime_control::home_runtime_coord_path(data_dir).exists());
         assert!(!data_dir.join("managed-runtimes").exists());
     }

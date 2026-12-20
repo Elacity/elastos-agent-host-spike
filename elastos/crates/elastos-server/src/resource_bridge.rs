@@ -3026,8 +3026,14 @@ async fn authorize_and_dispatch_resource_invoke(
             resource_error_response("capability_denied", "Capability validation failed"),
         );
     }
-    dispatch.use_spent = dispatch.operation == "read";
-    let response = if dispatch.use_spent && dispatch.request["use_grant"].as_bool() == Some(true) {
+    // Stamp every spent capability invoke, including write/execute/object, so
+    // the Bus v2 host closes one-use grants after the bridge spends them.
+    dispatch.use_spent = true;
+    // `use_grant` is the read-only present after spend. Non-read ops still run
+    // Agents refusal and the admitted effect even when the body carries it.
+    let response = if dispatch.operation == "read"
+        && dispatch.request["use_grant"].as_bool() == Some(true)
+    {
         let ok = serde_json::json!({"type": "resource_result", "result": {"status": "ok"}});
         finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "ok", ok)
     } else {
@@ -8145,6 +8151,145 @@ pub(crate) mod tests {
             .expect("spent check");
         assert_eq!(denied["response"]["code"], "capability_denied", "{denied}");
         assert_eq!(capability_use_successes(&ctx, &token.id().to_string()), 1);
+    }
+
+    /// A spent write grant stamps `use_spent` the same way a spent read does,
+    /// so the Bus v2 host can close the grant for every spent invoke.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_read_component_invoke_marks_use_spent() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:use-spent-write";
+        let protection =
+            crate::auth::store_test_principal_root_protection(temp.path(), principal_id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal_id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        crate::auth::store_test_human_principal(temp.path(), principal_id);
+
+        let object_uri = format!(
+            "{}/.AppData/LocalHost/Chat/use-spent.json",
+            protection.localhost_root
+        );
+        ctx.manifest_capabilities = any_action(vec![object_uri.clone()]);
+        let write_token = bridge_token(&ctx, &object_uri, Action::Write);
+        let write_line = serde_json::json!({
+            "id": 31,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-spent.json",
+                "operation": "write",
+                "token": write_token,
+                "body": {
+                    "content": b"spent-write".to_vec(),
+                    "append": false
+                }
+            }
+        })
+        .to_string();
+        let written = handle_request(&write_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(written["response"]["type"], "resource_result", "{written}");
+        assert_eq!(written["response"]["result"]["status"], "ok", "{written}");
+        assert_eq!(
+            written["response"]["use_spent"], true,
+            "a granted write must stamp use_spent after spend: {written}"
+        );
+    }
+
+    /// `use_grant` is the read-only present after spend. A write or delete that
+    /// carries it must still hit the Agents refusal and the admitted effect,
+    /// not settle as a silent ok.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_read_use_grant_still_runs_agents_refusal_and_effect() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal_id = "person:local:use-grant-write";
+        let protection =
+            crate::auth::store_test_principal_root_protection(temp.path(), principal_id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(principal_id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        crate::auth::store_test_human_principal(temp.path(), principal_id);
+
+        let chat_uri = format!(
+            "{}/.AppData/LocalHost/Chat/use-grant-write.json",
+            protection.localhost_root
+        );
+        let agent_uri = format!(
+            "{}/.AppData/Agents/demo-agent/tasks/task-1/journal",
+            protection.localhost_root
+        );
+        ctx.manifest_capabilities = any_action(vec![
+            format!("{}/.AppData/LocalHost/Chat/*", protection.localhost_root),
+            format!("{}/.AppData/Agents/*", protection.localhost_root),
+        ]);
+
+        let write_token = bridge_token(&ctx, &chat_uri, Action::Write);
+        let write_line = serde_json::json!({
+            "id": 41,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-grant-write.json",
+                "operation": "write",
+                "token": write_token,
+                "body": {
+                    "content": b"use-grant-must-write".to_vec(),
+                    "append": false,
+                    "use_grant": true
+                }
+            }
+        })
+        .to_string();
+        let written = handle_request(&write_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(written["response"]["type"], "resource_result", "{written}");
+        assert_eq!(written["response"]["result"]["status"], "ok", "{written}");
+        assert_eq!(written["response"]["use_spent"], true, "{written}");
+        let read_token = bridge_token(&ctx, &chat_uri, Action::Read);
+        let read_line = serde_json::json!({
+            "id": 42,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/LocalHost/Chat/use-grant-write.json",
+                "operation": "read",
+                "token": read_token,
+                "body": {}
+            }
+        })
+        .to_string();
+        let read = handle_request(&read_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        let content: Vec<u8> =
+            serde_json::from_value(read["response"]["result"]["data"]["content"].clone())
+                .expect("written bytes");
+        assert_eq!(
+            content, b"use-grant-must-write",
+            "write+use_grant must still run dispatch_admitted_effect: {read}"
+        );
+
+        let delete_token = bridge_token(&ctx, &agent_uri, Action::Delete);
+        let delete_line = serde_json::json!({
+            "id": 43,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "localhost://Users/self/.AppData/Agents/demo-agent/tasks/task-1/journal",
+                "operation": "delete",
+                "token": delete_token,
+                "body": { "use_grant": true }
+            }
+        })
+        .to_string();
+        let deleted = handle_request(&delete_line, &Some(ctx.clone()))
+            .await
+            .expect("the bridge answers");
+        assert_eq!(
+            deleted["response"]["code"], "operation_not_allowed",
+            "delete+use_grant under Agents must still run agents_area_dispatch_refusal: {deleted}"
+        );
     }
 
     /// A plan grant whose dispatch was dropped is refused for the present
@@ -13915,12 +14060,147 @@ pub(crate) mod tests {
         }
     }
 
+    /// The hosted rows pass the 120 s budget. Reverting the call site to
+    /// the old 20 s deadline fails this test. Needles are built here so
+    /// this file does not match itself.
+    #[test]
+    fn hosted_agent_rows_keep_the_120s_row_budget() {
+        let rows = include_str!("resource_bridge/tests/hosted_agent_rows.rs");
+        let seam = include_str!("api/model_provider_egress_tests/hosted_forward.rs");
+        hosted_row_budget_pin(rows, seam).unwrap_or_else(|reason| panic!("{reason}"));
+
+        let call = ["with_hosted_", "broker_timeout("].concat();
+        let budget = ["HOSTED_ROW_", "TIMEOUT"].concat();
+        let old = ["from_secs(", "20)"].concat();
+        let secs = ["from_secs(", "120)"].concat();
+        let finish = ["broker.", "finish_spawn()"].concat();
+        let timeout = ["tokio::time::", "timeout(budget"].concat();
+        let cleanup = ["bridge.", "shutdown()"].concat();
+        assert!(
+            rows.contains(&call),
+            "search word {call} did not fire on the rows file"
+        );
+        assert!(
+            rows.contains(&budget),
+            "search word {budget} did not fire on the rows file"
+        );
+        assert!(
+            !rows.contains(&old),
+            "the rows file still names the old 20 s deadline"
+        );
+        assert!(
+            seam.contains(&secs),
+            "search word {secs} did not fire on the seam file"
+        );
+        assert!(
+            seam.contains(&finish),
+            "search word {finish} did not fire on the seam file"
+        );
+        assert!(
+            seam.contains(&timeout),
+            "search word {timeout} did not fire on the seam file"
+        );
+        assert!(
+            seam.contains(&cleanup),
+            "search word {cleanup} did not fire on the seam file"
+        );
+
+        let without_call = rows.replace(&call, "with_other_timeout(");
+        assert!(
+            hosted_row_budget_pin(&without_call, seam).is_err(),
+            "removing the broker timeout call did not fail the pin"
+        );
+        let reverted = rows.replace(&budget, &format!("std::time::Duration::{old}"));
+        assert!(
+            hosted_row_budget_pin(&reverted, seam).is_err(),
+            "reverting the row budget to 20 s did not fail the pin"
+        );
+        let injected = format!("{rows}\n            std::time::Duration::{old},\n");
+        assert!(
+            hosted_row_budget_pin(&injected, seam).is_err(),
+            "injecting from_secs(20) did not fail the pin"
+        );
+        let short = seam.replace(&secs, &old);
+        assert!(
+            hosted_row_budget_pin(rows, &short).is_err(),
+            "reverting the seam constant to 20 s did not fail the pin"
+        );
+        let held = seam.replace(&finish, "()");
+        assert!(
+            hosted_row_budget_pin(rows, &held).is_err(),
+            "removing finish_spawn did not fail the pin"
+        );
+        let swapped = seam.replacen(
+            &format!("{finish};\n    if let Some(bridge)"),
+            "if let Some(bridge)",
+            1,
+        );
+        assert!(
+            hosted_row_budget_pin(rows, &swapped).is_err(),
+            "holding the spawn slot across cleanup did not fail the pin"
+        );
+    }
+
     /// True when this file declares the hosted rows module. The needle is
     /// built here so this test's own text is not that declaration.
     fn declares_hosted_rows_module(source: &str) -> bool {
         let name = format!("{}{}", "hosted_agent_", "rows");
         let line = format!("mod {name};");
         source.lines().any(|item| item.trim() == line)
+    }
+
+    /// True when the hosted rows pass `HOSTED_ROW_TIMEOUT`, the seam keeps
+    /// the 120 s constant, the fixture releases the spawn slot, and the
+    /// seam drops that slot before cleanup.
+    fn hosted_row_budget_pin(rows: &str, seam: &str) -> Result<(), String> {
+        let call = ["with_hosted_", "broker_timeout("].concat();
+        let budget = ["HOSTED_ROW_", "TIMEOUT"].concat();
+        let old = ["from_secs(", "20)"].concat();
+        let secs = ["from_secs(", "120)"].concat();
+        let finish = ["broker.", "finish_spawn()"].concat();
+        let timeout = ["tokio::time::", "timeout(budget"].concat();
+        let cleanup = ["bridge.", "shutdown()"].concat();
+        let at = rows
+            .find(&call)
+            .ok_or_else(|| format!("the rows file does not call {call}"))?;
+        let after = rows[at + call.len()..].trim_start();
+        if !after.starts_with(&budget) {
+            return Err(format!(
+                "the hosted row budget is not {budget}: {}",
+                after.lines().next().unwrap_or("")
+            ));
+        }
+        if rows.contains(&old) {
+            return Err("the rows file still names the old 20 s deadline".to_string());
+        }
+        let declared = ["HOSTED_ROW_", "TIMEOUT: Duration = Duration::"].concat();
+        if !seam.contains(&format!("{declared}{secs}")) {
+            return Err(format!("the seam constant is not {secs}"));
+        }
+        let fixture = seam
+            .find("async fn forward_hosted_text_for_test")
+            .ok_or_else(|| "the seam file has no hosted fixture".to_string())?;
+        let fixture_body = &seam[fixture..];
+        let fixture_end = fixture_body
+            .find("\n#[tokio::test]")
+            .unwrap_or(fixture_body.len());
+        if !fixture_body[..fixture_end].contains(&finish) {
+            return Err("the hosted fixture does not release the spawn slot".to_string());
+        }
+        let timed = seam
+            .find(&timeout)
+            .ok_or_else(|| format!("the seam does not call {timeout}"))?;
+        let after_timeout = &seam[timed..];
+        let released = after_timeout
+            .find(&finish)
+            .ok_or_else(|| "the seam does not release the spawn slot after the row".to_string())?;
+        let cleaned = after_timeout
+            .find(&cleanup)
+            .ok_or_else(|| "the seam does not shut the provider down after the row".to_string())?;
+        if released > cleaned {
+            return Err("the seam holds the spawn slot across provider cleanup".to_string());
+        }
+        Ok(())
     }
 
     /// A stored-record refusal uses its own code. The lock-order sentence
@@ -14148,7 +14428,8 @@ fn after() {
         // front door (`require_home_launch_token_binding`).
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
-            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 7)]),
+            // Runtime also checks the carried frame credential.
+            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 8)]),
             "agent-principal refusal callers"
         );
         // Blast radius of the one helper: the direct callers and the front
