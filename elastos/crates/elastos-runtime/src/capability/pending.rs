@@ -1050,12 +1050,22 @@ mod tests {
 
         // Next request from same session should be denied
         let rejected = store
-            .create_request(
+            .create_request_with_context(
                 session.clone(),
+                Some("did:key:z6MkPerson".into()),
                 ResourceId::new("localhost://Users/self/Documents/overflow"),
                 Action::Read,
+                String::new(),
             )
             .await;
+        assert_eq!(
+            rejected.principal_did.as_deref(),
+            Some("did:key:z6MkPerson")
+        );
+        assert!(
+            matches!(&rejected.status, RequestStatus::Denied { reason, .. } if reason == "Too many pending requests for this session")
+        );
+        assert!(store.get_request(rejected.id.as_str()).await.is_none());
         assert!(rejected.is_denied());
         assert_eq!(settler(&rejected), Some(Settler::Runtime));
 
@@ -1088,12 +1098,22 @@ mod tests {
 
         // Next request should be denied (capacity reached)
         let rejected = store
-            .create_request(
+            .create_request_with_context(
                 SessionId::from_string("session-overflow"),
+                Some("did:key:z6MkPerson".into()),
                 ResourceId::new("localhost://Users/self/Documents/test"),
                 Action::Read,
+                String::new(),
             )
             .await;
+        assert_eq!(
+            rejected.principal_did.as_deref(),
+            Some("did:key:z6MkPerson")
+        );
+        assert!(
+            matches!(&rejected.status, RequestStatus::Denied { reason, .. } if reason == "Too many pending requests")
+        );
+        assert!(store.get_request(rejected.id.as_str()).await.is_none());
         assert!(rejected.is_denied());
         assert_eq!(settler(&rejected), Some(Settler::Runtime));
     }

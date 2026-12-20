@@ -488,10 +488,8 @@ impl CapabilityManager {
         requested_resource: &ResourceId,
         resource_classification: Option<u8>,
     ) -> Result<(), ValidationError> {
-        // 1. Version. 1 is an unbound token on the original wire. 2 signs
-        // principal_did. A version-1 token that carries a principal fails
-        // the signature check below, because that signature does not cover it.
-        if !token.version_is_live() {
+        // 1. Stored version 1 grants can be revoked but cannot authorize use.
+        if token.version != CapabilityToken::CURRENT_VERSION {
             self.audit_validation_failure(token, caller_capsule_id, "invalid_version");
             return Err(ValidationError::InvalidVersion {
                 expected: CapabilityToken::CURRENT_VERSION,
@@ -696,7 +694,7 @@ impl CapabilityManager {
         Ok(token)
     }
 
-    /// Whether a token this Runtime issued could still validate: its epoch is
+    /// Whether a token this Runtime issued could still validate: its version and epoch are
     /// current, it is not revoked by id, it has uses left and it has not
     /// expired. Read-only: no use is counted and nothing is audited. The
     /// caller-, action- and resource-bound checks of `validate` are not here.
@@ -705,7 +703,8 @@ impl CapabilityManager {
         let max_uses = token.constraints.max_uses.unwrap_or(u32::MAX);
         let spent = self.store.has_exceeded_uses(&token.id, max_uses).await;
         let expired = token.expiry.is_some_and(|expiry| expiry.is_expired());
-        self.store.is_epoch_valid(token.constraints.epoch)
+        token.version == CapabilityToken::CURRENT_VERSION
+            && self.store.is_epoch_valid(token.constraints.epoch)
             && !self.store.is_token_revoked(&token.id).await
             && !spent
             && !expired
@@ -713,11 +712,10 @@ impl CapabilityManager {
 
     /// Whether `token` could still validate, read-only, for `caller_capsule_id`:
     /// every check `validate` makes that a read can make for the token's own
-    /// action and resource, plus the caller. Steps 1-3 (version, signature,
-    /// issuer), 4 (caller), 9 (future-dated) and 11 (classification, refused
-    /// for any ceiling because no classification is supplied) are compared
-    /// here; steps 7, 8, 10 and the read-only form of step 12's use check are
-    /// `can_still_validate`. Steps 5 and 6 (action and resource) are made
+    /// action and resource, plus the caller. The principal check also verifies
+    /// the signature, issuer, caller, issue time and classification ceiling.
+    /// `can_still_validate` checks the version, epoch, revocation, expiry and
+    /// remaining uses. Steps 5 and 6 (action and resource) are made
     /// against the token's own values and so always pass: a path may mint a
     /// token that names a narrower action or resource than its record. The
     /// Browser operator does exactly that, filing its record for
@@ -732,10 +730,8 @@ impl CapabilityManager {
         token: &CapabilityToken,
         caller_capsule_id: &str,
     ) -> bool {
-        token.principal_did.is_none()
-            && self
-                .can_still_validate_for_principal(token, caller_capsule_id, None)
-                .await
+        self.can_still_validate_for_principal(token, caller_capsule_id, None)
+            .await
     }
 
     /// Read-only form of `validate_for_principal`. `None` matches only an unbound token.
@@ -746,7 +742,6 @@ impl CapabilityManager {
         expected_principal_did: Option<&str>,
     ) -> bool {
         token.principal_did.as_deref() == expected_principal_did
-            && token.version_is_live()
             && token.verify_signature(&self.verifying_key)
             && token.issuer == self.public_key_bytes()
             && token.capsule == caller_capsule_id
@@ -1927,75 +1922,113 @@ mod tests {
 
     #[tokio::test]
     async fn forged_principal_did_in_a_signed_token_fails_signature() {
-        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-
         let manager = create_test_manager();
         let resource = ResourceId::new("localhost://Users/self/Documents/test.txt");
-        let unbound = manager.grant(
+        let token = manager.grant(
             "test-capsule",
             resource.clone(),
             Action::Read,
             TokenConstraints::default(),
             None,
         );
-        let unbound_encoded = unbound.to_base64().expect("unbound token encodes");
-        let unbound_bytes = BASE64
-            .decode(&unbound_encoded)
-            .expect("unbound token is base64");
-        assert_eq!(
-            unbound_bytes.first().copied(),
-            Some(1),
-            "an unbound token is stored as version 1"
-        );
-        let restored =
-            CapabilityToken::from_base64(&unbound_encoded).expect("version 1 bytes decode");
-        assert_eq!(restored.version(), 1);
-        assert_eq!(restored.principal_did(), None);
-        manager
-            .validate(&restored, "test-capsule", Action::Read, &resource, None)
-            .await
-            .expect("a stored unbound token still validates");
-
-        let person = "did:key:z6MkPersonBound";
-        let bound = manager.grant_for_principal_did(
-            "test-capsule",
-            Some(person.to_string()),
-            resource.clone(),
-            Action::Read,
-            TokenConstraints::default(),
-            None,
-        );
-        let encoded = bound.to_base64().expect("bound token encodes");
-        let round_trip = CapabilityToken::from_base64(&encoded).expect("version 2 bytes decode");
-        assert_eq!(round_trip.version(), 2);
-        assert_eq!(round_trip.principal_did(), Some(person));
-        manager
-            .validate_for_principal(
-                &round_trip,
-                "test-capsule",
-                Some(person),
-                Action::Read,
-                &resource,
-                None,
-            )
-            .await
-            .expect("a stored bound token still validates");
-
-        let mut bytes = BASE64.decode(&encoded).expect("bound token is base64");
-        let did = person.as_bytes();
-        let pos = bytes
-            .windows(did.len())
-            .position(|window| window == did)
-            .expect("principal is on the bincode wire");
-        bytes[pos] ^= 0x01;
-        let tampered = CapabilityToken::from_base64(&BASE64.encode(&bytes))
-            .expect("a same-length principal still decodes");
-        assert_ne!(tampered.principal_did(), Some(person));
+        let mut value = serde_json::to_value(&token).unwrap();
+        value["principal_did"] = "did:key:z6MkForged".into();
+        let tampered = serde_json::from_value(value).unwrap();
         let result = manager
             .validate(&tampered, "test-capsule", Action::Read, &resource, None)
             .await;
         assert_eq!(result, Err(ValidationError::InvalidSignature));
         assert_eq!(CapabilityToken::CURRENT_VERSION, 2);
+    }
+
+    #[tokio::test]
+    async fn changing_a_bound_principal_on_the_wire_invalidates_the_signature() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+        let manager = create_test_manager();
+        let person = "did:key:z6MkPersonBound";
+        let resource = ResourceId::new(format!("localhost://Users/self/{person}"));
+        let token = manager.grant_for_principal_did(
+            person,
+            Some(person.into()),
+            resource.clone(),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        );
+        let encoded = token.to_base64().unwrap();
+        let stored = CapabilityToken::from_base64(&encoded).unwrap();
+        assert_eq!(stored.version(), 2);
+        assert_eq!(stored.principal_did(), Some(person));
+        manager
+            .validate_for_principal(&stored, person, Some(person), Action::Read, &resource, None)
+            .await
+            .unwrap();
+
+        // The last field is the principal, even when other fields contain the same text.
+        let mut bytes = BASE64.decode(encoded).unwrap();
+        assert!(bytes.ends_with(person.as_bytes()));
+        *bytes.last_mut().unwrap() = b'X';
+        let tampered = CapabilityToken::from_base64(&BASE64.encode(bytes)).unwrap();
+        assert_eq!(tampered.principal_did(), Some("did:key:z6MkPersonBounX"));
+        assert_eq!(
+            manager
+                .validate(&tampered, person, Action::Read, &resource, None)
+                .await,
+            Err(ValidationError::InvalidSignature)
+        );
+    }
+
+    fn one_use() -> TokenConstraints {
+        TokenConstraints {
+            max_uses: Some(1),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unbound_grant_requires_version_two_and_no_principal() {
+        let manager = create_test_manager();
+        let resource = ResourceId::new("localhost://Users/self/Shared folder: 📁");
+        let token = manager.grant(
+            "test-capsule",
+            resource.clone(),
+            Action::Read,
+            one_use(),
+            None,
+        );
+        let encoded = token.to_base64().unwrap();
+        let stored = CapabilityToken::from_base64(&encoded).unwrap();
+        assert_eq!(stored.version(), 2);
+        assert_eq!(stored.principal_did(), None);
+        let person = "did:key:z6MkPerson";
+        assert_eq!(
+            manager
+                .validate_for_principal(
+                    &stored,
+                    "test-capsule",
+                    Some(person),
+                    Action::Read,
+                    &resource,
+                    None
+                )
+                .await,
+            Err(ValidationError::WrongPrincipalDid {
+                expected: Some(person.into()),
+                got: None
+            })
+        );
+        assert!(
+            !manager
+                .can_still_validate_for_principal(&stored, "test-capsule", Some(person))
+                .await
+        );
+        assert_eq!(manager.store.get_use_count(stored.id()).await, 0);
+        manager
+            .validate(&stored, "test-capsule", Action::Read, &resource, None)
+            .await
+            .unwrap();
+        assert_eq!(manager.store.get_use_count(stored.id()).await, 1);
     }
 
     #[tokio::test]
@@ -2009,10 +2042,7 @@ mod tests {
             Some(person.to_string()),
             resource.clone(),
             Action::Read,
-            TokenConstraints {
-                max_uses: Some(1),
-                ..Default::default()
-            },
+            one_use(),
             None,
         );
         assert_eq!(token.principal_did(), Some(person));
@@ -2085,101 +2115,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_persisted_version_one_token_stays_valid_and_an_unsigned_principal_is_refused() {
+    async fn a_version_one_token_is_refused() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
         let manager = create_test_manager();
+        let caller = "test-capsule";
         let resource = ResourceId::new("localhost://Users/self/Documents/test.txt");
-        let token = manager.grant(
-            "test-capsule",
-            resource.clone(),
-            Action::Read,
-            TokenConstraints {
-                max_uses: Some(1),
-                ..Default::default()
-            },
-            None,
+        let mut token = manager.grant(caller, resource.clone(), Action::Read, one_use(), None);
+        token.version = 1;
+        token.sign(&manager.signing_key);
+        // The original bincode layout has no principal field.
+        let encoded = BASE64.encode(
+            bincode::serialize(&(
+                token.version,
+                token.id,
+                &token.capsule,
+                token.issuer,
+                &token.resource,
+                token.action,
+                &token.constraints,
+                token.issued_at,
+                token.expiry,
+                BASE64.encode(token.signature),
+            ))
+            .unwrap(),
         );
-        let encoded = token.to_base64().expect("version 1 encodes");
-        let persisted = CapabilityToken::from_base64(&encoded).expect("version 1 decodes");
-        assert_eq!(persisted.version(), 1);
-        assert_eq!(persisted.principal_did(), None);
-
-        let as_other = manager
-            .validate_for_principal(
-                &persisted,
-                "test-capsule",
-                Some("did:key:z6MkOther"),
-                Action::Read,
-                &resource,
-                None,
-            )
-            .await;
+        let stored = CapabilityToken::from_base64(&encoded).unwrap();
+        assert_eq!(stored.version(), 1);
+        assert_eq!(stored.id(), token.id());
+        assert!(stored.verify_signature(&manager.verifying_key));
+        assert_eq!(stored.principal_did(), None);
+        let other = Some("did:key:z6MkOther");
+        let expected = ValidationError::InvalidVersion {
+            expected: 2,
+            got: 1,
+        };
         assert_eq!(
-            as_other,
-            Err(ValidationError::WrongPrincipalDid {
-                expected: Some("did:key:z6MkOther".to_string()),
-                got: None,
-            })
+            manager
+                .validate(&stored, caller, Action::Read, &resource, None)
+                .await,
+            Err(expected.clone())
         );
-        assert_eq!(manager.store.get_use_count(persisted.id()).await, 0);
-
-        let mut unsigned = persisted.clone();
-        unsigned.principal_did = Some("did:key:z6MkForged".to_string());
-        let forged = manager
-            .validate_for_principal(
-                &unsigned,
-                "test-capsule",
-                Some("did:key:z6MkForged"),
-                Action::Read,
-                &resource,
-                None,
-            )
-            .await;
-        assert_eq!(forged, Err(ValidationError::InvalidSignature));
-        assert_eq!(manager.store.get_use_count(persisted.id()).await, 0);
-        assert!(
-            !manager
-                .can_still_validate_for_principal(
-                    &unsigned,
-                    "test-capsule",
-                    Some("did:key:z6MkForged"),
-                )
+        assert!(manager
+            .audit_log()
+            .recent_events(1)
+            .iter()
+            .any(|event| matches!(
+                event, crate::primitives::audit::AuditEvent::SecurityWarning { details, .. }
+                    if details.contains("invalid_version")
+            )));
+        assert_eq!(
+            manager
+                .validate_recurring(&stored, caller, Action::Read, &resource, None, false)
+                .await,
+            Err(expected.clone())
+        );
+        assert_eq!(
+            manager
+                .validate_for_principal(&stored, caller, other, Action::Read, &resource, None)
+                .await,
+            Err(expected.clone())
+        );
+        assert_eq!(
+            manager
+                .delegate(&stored, caller, "child", resource.clone(), None)
                 .await
+                .unwrap_err(),
+            expected
         );
+        assert!(!manager.can_still_validate(&stored).await);
+        assert!(!manager.can_still_validate_for_caller(&stored, caller).await);
+        assert_eq!(manager.store.get_use_count(stored.id()).await, 0);
 
-        manager
-            .validate(&persisted, "test-capsule", Action::Read, &resource, None)
-            .await
-            .expect("the owner of a stored version 1 token may spend it");
-        assert_eq!(manager.store.get_use_count(persisted.id()).await, 1);
-
-        let mut other_version = manager.grant(
-            "test-capsule",
-            resource.clone(),
-            Action::Read,
-            TokenConstraints {
-                max_uses: Some(1),
-                ..Default::default()
-            },
-            None,
-        );
-        other_version.version = 0;
-        other_version.sign(&manager.signing_key);
-        let refused = manager
-            .validate(
-                &other_version,
-                "test-capsule",
-                Action::Read,
-                &resource,
-                None,
-            )
-            .await;
         assert_eq!(
-            refused,
+            stored.to_bytes().unwrap_err(),
+            "token serialization failed: expected version 2, got 1"
+        );
+        token.principal_did = Some("did:key:z6MkForged".into());
+        assert!(!token.verify_signature(&manager.verifying_key));
+        token.principal_did = None;
+        token.version = 0;
+        token.sign(&manager.signing_key);
+        assert_eq!(
+            manager
+                .validate(&token, caller, Action::Read, &resource, None)
+                .await,
             Err(ValidationError::InvalidVersion {
-                expected: CapabilityToken::CURRENT_VERSION,
-                got: 0,
+                expected: 2,
+                got: 0
             })
         );
-        assert_eq!(manager.store.get_use_count(other_version.id()).await, 0);
+        assert_eq!(manager.store.get_use_count(token.id()).await, 0);
+        manager
+            .revoke(*stored.id(), "retire old grant")
+            .await
+            .unwrap();
+        assert!(manager.store.is_token_revoked(token.id()).await);
     }
 }

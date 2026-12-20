@@ -190,18 +190,15 @@ impl TokenConstraints {
 
 /// Capability token - cryptographic proof of permission
 ///
-/// NOTE: This structure is signed. An unbound token is stored as version 1,
-/// with no `principal_did` on the wire, so a Home that already saved a grant
-/// can still read it and an older Runtime can still read a grant this Runtime
-/// writes for no principal. A bound token is version 2, which an older
-/// Runtime cannot read.
+/// Version 2 appends the principal after the original bincode fields. On Undo,
+/// an older Runtime can still read the ID for revocation and refuses version 2.
 ///
 /// Fields are `pub(crate)` — only the runtime can construct and mutate tokens.
 /// External consumers use the read-only accessor methods.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityToken {
     // === VERSIONING (future-proofing) ===
-    /// 1 is an unbound token on the original wire. 2 signs `principal_did`.
+    /// Only version 2 grants access. Version 1 is readable for cleanup.
     pub(crate) version: u8,
 
     // === CORE IDENTITY ===
@@ -210,11 +207,6 @@ pub struct CapabilityToken {
 
     /// Who can use this token (capsule ID)
     pub(crate) capsule: String,
-
-    /// Principal this grant binds. Absent on the version-1 wire. Version 2
-    /// always writes it, including `None`, so later fields stay aligned.
-    #[serde(default)]
-    pub(crate) principal_did: Option<String>,
 
     /// Ed25519 pubkey of issuer (for multi-key future)
     pub(crate) issuer: [u8; 32],
@@ -237,9 +229,13 @@ pub struct CapabilityToken {
     pub(crate) expiry: Option<SecureTimestamp>,
 
     // === SIGNATURE ===
-    /// Ed25519 signature over all above fields
+    /// Ed25519 signature over the signed fields, including the principal.
     #[serde(with = "signature_serde")]
     pub(crate) signature: [u8; 64],
+
+    /// Bincode needs the Option tag even for an unbound version 2 grant.
+    #[serde(default)]
+    pub(crate) principal_did: Option<String>,
 }
 
 mod signature_serde {
@@ -265,11 +261,8 @@ mod signature_serde {
     }
 }
 
-/// Version-1 bincode layout, from before `principal_did`.
-///
-/// Field order is the stored token an installed Home already has. `to_bytes`
-/// emits this for an unbound token. `from_bytes` reads it when byte 0 is 1.
-#[derive(Serialize, Deserialize)]
+/// Read stored grants for revocation without upgrading their authority.
+#[derive(Deserialize)]
 struct VersionOneToken {
     version: u8,
     id: TokenId,
@@ -285,23 +278,6 @@ struct VersionOneToken {
 }
 
 impl VersionOneToken {
-    fn from_unbound(token: &CapabilityToken) -> Self {
-        debug_assert_eq!(token.version, CapabilityToken::UNBOUND_VERSION);
-        debug_assert!(token.principal_did.is_none());
-        Self {
-            version: token.version,
-            id: token.id,
-            capsule: token.capsule.clone(),
-            issuer: token.issuer,
-            resource: token.resource.clone(),
-            action: token.action,
-            constraints: token.constraints.clone(),
-            issued_at: token.issued_at,
-            expiry: token.expiry,
-            signature: token.signature,
-        }
-    }
-
     fn into_token(self) -> CapabilityToken {
         CapabilityToken {
             version: self.version,
@@ -332,9 +308,6 @@ pub struct CapabilityTokenParts {
 }
 
 impl CapabilityToken {
-    /// Unbound tokens stay on this version so stored grants keep their bytes.
-    pub const UNBOUND_VERSION: u8 = 1;
-
     /// Current token format version. 2 covers `principal_did` in the signature.
     pub const CURRENT_VERSION: u8 = 2;
 
@@ -361,13 +334,8 @@ impl CapabilityToken {
     }
 
     pub fn new_for_principal(parts: CapabilityTokenParts) -> Self {
-        let version = if parts.principal_did.is_none() {
-            Self::UNBOUND_VERSION
-        } else {
-            Self::CURRENT_VERSION
-        };
         Self {
-            version,
+            version: Self::CURRENT_VERSION,
             id: TokenId::new(),
             capsule: parts.capsule,
             principal_did: parts.principal_did,
@@ -385,12 +353,6 @@ impl CapabilityToken {
 
     pub fn version(&self) -> u8 {
         self.version
-    }
-
-    /// Version 1 is an unbound token on the original wire. Version 2 signs
-    /// `principal_did`. Any other version is not live.
-    pub(crate) fn version_is_live(&self) -> bool {
-        self.version == Self::UNBOUND_VERSION || self.version == Self::CURRENT_VERSION
     }
 
     pub fn id(&self) -> &TokenId {
@@ -445,7 +407,7 @@ impl CapabilityToken {
         // Version 1 has no principal in the signature, matching tokens already
         // stored on a Home. Version 2 mixes it in. None is [0]. Some is [1],
         // an 8-byte little-endian length, then the bytes.
-        if self.version != Self::UNBOUND_VERSION {
+        if self.version != 1 {
             match &self.principal_did {
                 None => hasher.update([0u8]),
                 Some(did) => {
@@ -512,7 +474,7 @@ impl CapabilityToken {
     pub fn verify_signature(&self, public_key: &VerifyingKey) -> bool {
         // A version-1 signature does not cover `principal_did`. A principal
         // on that token is unsigned.
-        if self.version == Self::UNBOUND_VERSION && self.principal_did.is_some() {
+        if self.version == 1 && self.principal_did.is_some() {
             return false;
         }
         let message = self.signable_bytes();
@@ -520,52 +482,34 @@ impl CapabilityToken {
         public_key.verify(&message, &signature).is_ok()
     }
 
-    /// Serialize to bytes for storage.
-    ///
-    /// Byte 0 is the version. Version 1 is the original layout, with no
-    /// `principal_did`. Version 2 is this struct, including `principal_did`.
+    /// Write only current grants. A decoded legacy grant keeps its version.
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
-        let encoded = if self.version == Self::UNBOUND_VERSION {
-            if self.principal_did.is_some() {
-                return Err(
-                    "token serialization failed: a version 1 token cannot carry a principal"
-                        .to_string(),
-                );
-            }
-            bincode::serialize(&VersionOneToken::from_unbound(self))
-        } else {
-            bincode::serialize(self)
-        };
-        encoded.map_err(|e| format!("token serialization failed: {}", e))
+        if self.version != Self::CURRENT_VERSION {
+            return Err(format!(
+                "token serialization failed: expected version {}, got {}",
+                Self::CURRENT_VERSION,
+                self.version
+            ));
+        }
+        bincode::serialize(self).map_err(|e| format!("token serialization failed: {e}"))
     }
 
-    /// Deserialize from bytes. Byte 0 selects the version-1 or version-2 layout.
+    /// Decode the original layout so cleanup can revoke the stored ID and
+    /// validation can report InvalidVersion before checking the signature.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let version = match bytes.first() {
-            Some(version) => *version,
+        match bytes.first() {
+            Some(1) => {
+                bincode::deserialize::<VersionOneToken>(bytes).map(VersionOneToken::into_token)
+            }
+            Some(&Self::CURRENT_VERSION) => bincode::deserialize(bytes),
+            Some(other) => {
+                return Err(format!(
+                    "failed to deserialize token: unsupported version {other}"
+                ))
+            }
             None => return Err("failed to deserialize token: empty".to_string()),
-        };
-        match version {
-            Self::UNBOUND_VERSION => {
-                let wire = bincode::deserialize::<VersionOneToken>(bytes)
-                    .map_err(|e| format!("failed to deserialize token: {}", e))?;
-                if wire.version != Self::UNBOUND_VERSION {
-                    return Err("failed to deserialize token: version mismatch".to_string());
-                }
-                Ok(wire.into_token())
-            }
-            Self::CURRENT_VERSION => {
-                let token = bincode::deserialize::<Self>(bytes)
-                    .map_err(|e| format!("failed to deserialize token: {}", e))?;
-                if token.version != Self::CURRENT_VERSION {
-                    return Err("failed to deserialize token: version mismatch".to_string());
-                }
-                Ok(token)
-            }
-            other => Err(format!(
-                "failed to deserialize token: unsupported version {other}"
-            )),
         }
+        .map_err(|e| format!("failed to deserialize token: {e}"))
     }
 
     /// Serialize to base64 for JSON transport
@@ -665,114 +609,60 @@ mod tests {
     #[test]
     fn test_token_creation() {
         let token = create_test_token();
-        assert_eq!(token.version, 1);
+        assert_eq!(token.version, CapabilityToken::CURRENT_VERSION);
         assert_eq!(token.principal_did, None);
         assert_eq!(token.capsule, "test-capsule");
         assert_eq!(token.action, Action::Read);
     }
 
     #[test]
-    fn an_unbound_token_uses_the_version_one_wire_and_a_bound_token_uses_version_two() {
-        let signing_key = SigningKey::generate(&mut rand10::rng());
-        let verifying_key = signing_key.verifying_key();
-        let capsule = "test-capsule".to_string();
-        let mut unbound = CapabilityToken::new(
-            capsule.clone(),
-            verifying_key.to_bytes(),
-            ResourceId::new("localhost://Users/self/Documents/test/file.txt"),
-            Action::Read,
-            TokenConstraints::default(),
-            SecureTimestamp::now(),
-            None,
-        );
-        unbound.id = TokenId::from_bytes([9u8; 16]);
-        unbound.sign(&signing_key);
-        let unbound_bytes = unbound.to_bytes().unwrap();
-        let issuer_at = 1 + 16 + 8 + capsule.len();
-        assert_eq!(unbound_bytes[0], 1);
-        assert_eq!(
-            &unbound_bytes[issuer_at..issuer_at + 32],
-            unbound.issuer.as_slice(),
-            "version 1 has no principal field before the issuer"
-        );
-        let stored = StoredVersionOneToken {
-            version: unbound.version,
-            id: unbound.id,
-            capsule: unbound.capsule.clone(),
-            issuer: unbound.issuer,
-            resource: unbound.resource.clone(),
-            action: unbound.action,
-            constraints: unbound.constraints.clone(),
-            issued_at: unbound.issued_at,
-            expiry: unbound.expiry,
-            signature: unbound.signature,
-        };
-        let stored_bytes = bincode::serialize(&stored).unwrap();
-        assert_eq!(unbound_bytes, stored_bytes);
-        assert_eq!(
-            unbound.signable_bytes(),
-            version_one_signature_input(&unbound)
-        );
-        let decoded = CapabilityToken::from_base64(&unbound.to_base64().unwrap()).unwrap();
-        assert_eq!(decoded.version, 1);
-        assert_eq!(decoded.principal_did, None);
-        assert!(decoded.verify_signature(&verifying_key));
-        let from_stored = CapabilityToken::from_bytes(&stored_bytes).unwrap();
-        assert!(from_stored.verify_signature(&verifying_key));
-        assert!(CapabilityToken::from_bytes(&[]).is_err());
-        assert!(CapabilityToken::from_bytes(&[9]).is_err());
+    fn version_two_preserves_the_legacy_cleanup_prefix() {
+        let mut token = create_test_token();
+        let key = SigningKey::generate(&mut rand10::rng());
+        token.issuer = key.verifying_key().to_bytes();
+        token.sign(&key);
+        let bytes = token.to_bytes().unwrap();
+        assert_eq!(bytes[0], 2);
+        let prefix: StoredVersionOneToken = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(prefix.id, token.id);
+        assert_eq!(prefix.version, 2);
+        let old_len = bincode::serialize(&prefix).unwrap().len();
+        assert_eq!(&bytes[old_len..], &[0]);
+        assert!(CapabilityToken::from_bytes(&bytes[..old_len]).is_err());
+        let restored = CapabilityToken::from_base64(&token.to_base64().unwrap()).unwrap();
+        assert_eq!(restored.principal_did(), None);
+        assert!(restored.verify_signature(&key.verifying_key()));
+        assert_ne!(token.signable_bytes(), version_one_signature_input(&token));
 
         let person = "did:key:z6MkBoundWire";
-        let mut bound = CapabilityToken::new_for_principal(CapabilityTokenParts {
-            capsule,
-            principal_did: Some(person.to_string()),
-            issuer: verifying_key.to_bytes(),
-            resource: ResourceId::new("localhost://Users/self/Documents/test/file.txt"),
-            action: Action::Read,
-            constraints: TokenConstraints::default(),
-            issued_at: unbound.issued_at,
-            expiry: None,
-        });
-        bound.id = TokenId::from_bytes([8u8; 16]);
-        bound.sign(&signing_key);
-        let bound_bytes = bound.to_bytes().unwrap();
-        assert_eq!(bound_bytes[0], 2);
-        assert_eq!(bound_bytes[issuer_at], 1, "version 2 writes the principal");
-        let principal_len = (person.len() as u64).to_le_bytes();
+        token.principal_did = Some(person.into());
+        token.sign(&key);
+        let bound = token.to_bytes().unwrap();
+        let prefix: StoredVersionOneToken = bincode::deserialize(&bound).unwrap();
+        assert_eq!((prefix.version, prefix.id), (2, token.id));
+        assert_eq!(bound[old_len], 1);
         assert_eq!(
-            &bound_bytes[issuer_at + 1..issuer_at + 1 + principal_len.len()],
-            &principal_len
+            &bound[old_len + 1..old_len + 9],
+            &(person.len() as u64).to_le_bytes()
         );
-        assert_eq!(
-            &bound_bytes[issuer_at + 1 + principal_len.len()
-                ..issuer_at + 1 + principal_len.len() + person.len()],
-            person.as_bytes()
-        );
-        let restored = CapabilityToken::from_base64(&bound.to_base64().unwrap()).unwrap();
-        assert_eq!(restored.principal_did.as_deref(), Some(person));
-        assert_eq!(restored.version, 2);
-        assert!(restored.verify_signature(&verifying_key));
-        assert_ne!(
-            bound.signable_bytes(),
-            version_one_signature_input(&bound),
-            "a bound token's signature covers principal_did"
-        );
+        assert_eq!(&bound[old_len + 9..], person.as_bytes());
+        assert_ne!(token.signable_bytes(), version_one_signature_input(&token));
 
-        let mut version_two_none = unbound.clone();
-        version_two_none.version = CapabilityToken::CURRENT_VERSION;
-        let mut empty = version_two_none.clone();
+        let mut empty = restored.clone();
         empty.principal_did = Some(String::new());
-        let mut letter_a = version_two_none.clone();
-        letter_a.principal_did = Some("a".to_string());
-        let mut letter_b = version_two_none.clone();
-        letter_b.principal_did = Some("b".to_string());
-        assert_ne!(
-            version_one_signature_input(&unbound),
-            version_two_none.signable_bytes()
+        assert_ne!(restored.signable_bytes(), empty.signable_bytes());
+        assert_ne!(empty.signable_bytes(), token.signable_bytes());
+        assert_eq!(
+            CapabilityToken::from_bytes(&[]).unwrap_err(),
+            "failed to deserialize token: empty"
         );
-        assert_ne!(version_two_none.signable_bytes(), empty.signable_bytes());
-        assert_ne!(empty.signable_bytes(), letter_a.signable_bytes());
-        assert_ne!(letter_a.signable_bytes(), letter_b.signable_bytes());
+        assert_eq!(
+            CapabilityToken::from_bytes(&[9]).unwrap_err(),
+            "failed to deserialize token: unsupported version 9"
+        );
+        token.version = 1;
+        token.principal_did = None;
+        assert_eq!(token.signable_bytes(), version_one_signature_input(&token));
     }
 
     #[test]
