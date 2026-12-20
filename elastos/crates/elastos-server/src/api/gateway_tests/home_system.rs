@@ -11962,7 +11962,7 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm"
     ));
-    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", Some(wasm));
     install_bus_v2_component(data, "bus-viewer", "viewer", Some(wasm));
     write_test_viewer_capsule(data, "sample-note", "bus-viewer", "note.md", "Sample note");
     write_test_viewer_capsule(data, "doc-note", "documents", "note.md", "Doc note");
@@ -12141,6 +12141,42 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
                     let raw = reqs.last().unwrap()["launch_grant"].as_str().unwrap();
                     let grant = verify_grant(data, raw, &["bus-viewer"]).unwrap();
                     assert_eq!(grant.launch_context.selected_resource, "sample-note");
+                }
+                if shell == HOME_GUI_SHELL_ID && target == HOME_GUI_SHELL_ID {
+                    let shell_req = fake.launch_requests.lock().await.last().unwrap().clone();
+                    let raw = shell_req["launch_grant"].as_str().unwrap();
+                    let grant = verify_grant(data, raw, &[HOME_GUI_SHELL_ID]).unwrap();
+                    assert_eq!(grant.launch_context.selected_resource, HOME_GUI_SHELL_ID);
+                    assert_eq!(grant.launch_context.executable_actor, HOME_GUI_SHELL_ID);
+                    let shell_dir = data.join("capsules").join(HOME_GUI_SHELL_ID);
+                    let single_shell = issue_home_projection_launch_token_with_context(
+                        data,
+                        HOME_GUI_SHELL_ID,
+                        HOME_GUI_SHELL_ID,
+                        &grant.context,
+                    )
+                    .unwrap();
+                    let single_shell = json!({"path": shell_dir, "launch_grant": single_shell});
+                    for (runtime, rt_dir, req) in [
+                        (rt.clone(), child.path(), shell_req),
+                        (real_bus_runtime(data).await, data, single_shell),
+                    ] {
+                        let started = real_runtime_launch(&runtime, rt_dir, req)
+                            .await
+                            .expect("real Runtime starts the Bus v2 shell component");
+                        assert_eq!(started["name"], HOME_GUI_SHELL_ID);
+                        assert_eq!(started["status"], "starting");
+                        let id = started["id"].as_str().unwrap();
+                        let guests = runtime.component_guests().expect("component provider");
+                        assert_eq!(
+                            guests
+                                .launch_document(&elastos_common::CapsuleId(id.to_string()))
+                                .await,
+                            None,
+                            "shell launch must not receive a bound content document ({rt_dir:?})"
+                        );
+                        runtime.stop_capsule_with_reason(id, "user").await.unwrap();
+                    }
                 }
             }
             let launched_before = fake.launch_requests.lock().await.len();
@@ -12451,6 +12487,182 @@ async fn missing_signed_viewer_installs_and_refreshes_discovery_on_launch_and_op
     assert_eq!(launched_grant().await, (2, "sample-note".to_string()));
     assert!(data.join("capsules/bus-viewer/capsule.json").is_file());
     assert!(home_launch_target(data, "sample-note").is_some());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_signed_legacy_viewer_is_not_recovered_on_launch_or_open() {
+    use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
+    use crate::setup::release_closure_tests::transport;
+
+    let mut fixture = crate::installed_release::tests::Fixture::new();
+    let data = fixture.data.clone();
+    let data = data.as_path();
+    let state = test_state_without_source_mode(data);
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
+    install_bus_v2_component(data, HOME_CLI_SHELL_ID, "shell", None);
+    write_test_browser_capsule(
+        data,
+        "legacy-viewer",
+        "viewer",
+        "Legacy web viewer",
+        Some("<!doctype html><title>Legacy Viewer</title>"),
+    );
+    let viewer_manifest_path = data.join("capsules/legacy-viewer/capsule.json");
+    let mut viewer_manifest: Value =
+        serde_json::from_slice(&std::fs::read(&viewer_manifest_path).unwrap()).unwrap();
+    viewer_manifest["type"] = json!("web-projection");
+    viewer_manifest["runtime_abi"] = json!("elastos.runtime-projection/v1");
+    viewer_manifest["bus_contract"] = json!("elastos.runtime-projection/v1");
+    viewer_manifest["execution"] = json!("web-projection");
+    viewer_manifest["projections"] = json!(["web"]);
+    std::fs::write(
+        &viewer_manifest_path,
+        serde_json::to_vec_pretty(&viewer_manifest).unwrap(),
+    )
+    .unwrap();
+    write_test_viewer_capsule(
+        data,
+        "legacy-note",
+        "legacy-viewer",
+        "note.md",
+        "Legacy note",
+    );
+    install_shell_open_interfaces(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data,
+        &[
+            HOME_GUI_SHELL_ID,
+            HOME_CLI_SHELL_ID,
+            "legacy-viewer",
+            "legacy-note",
+        ],
+    );
+    fixture.bind_components_with_records(true);
+    let served = signed_capsule_transport_files(data);
+    std::fs::remove_dir_all(data.join("capsules/legacy-viewer")).unwrap();
+    assert!(home_launch_target(data, "legacy-note").is_none());
+    assert!(crate::setup::capsule_component_has_release_identity(
+        data,
+        "legacy-viewer"
+    ));
+
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(data, bus, "legacy-viewer-no-recovery").await;
+    let app = gateway_router(state);
+    let owner = passkey_authority(data);
+    let token = granted_home_app_token(data);
+    let origin = "http://localhost:61180";
+
+    // Two consecutive launches both refuse without installing the legacy viewer.
+    for attempt in 0..2 {
+        let before = sigs(data);
+        let (st, body) = transport::FILES
+            .scope(
+                served.clone(),
+                home_test_post_json(
+                    &app,
+                    "/api/apps/home/launch",
+                    &token,
+                    origin,
+                    json!({"target": "legacy-note"}),
+                ),
+            )
+            .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "attempt {attempt}: {body}");
+        assert_eq!(sigs(data), before, "attempt {attempt} signed a token");
+        assert!(
+            !data.join("capsules/legacy-viewer").exists(),
+            "attempt {attempt} installed legacy-viewer on disk"
+        );
+        assert!(home_launch_target(data, "legacy-note").is_none());
+    }
+
+    for (shell, iface) in [
+        (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
+        (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
+    ] {
+        let shell_token = shell_capsule_open_token(data, &owner, shell);
+        let before = sigs(data);
+        let (st, opened) = transport::FILES
+            .scope(
+                served.clone(),
+                invoke_shell_open_with_token(&app, &shell_token, shell, iface, "legacy-note"),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{shell} {opened}");
+        assert_eq!(opened["code"], "target_not_launchable", "{shell} {opened}");
+        assert_eq!(sigs(data), before, "{shell} signed a token");
+        assert!(
+            !data.join("capsules/legacy-viewer").exists(),
+            "{shell} installed legacy-viewer on disk"
+        );
+        assert!(home_launch_target(data, "legacy-note").is_none());
+    }
+    assert!(runtime.launch_requests.lock().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_documents_manifest_is_refused_by_home_discovery_and_viewer_handlers() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let state = test_state(data);
+    let doc_dir = data.join("capsules/documents");
+    let _ = std::fs::remove_dir_all(&doc_dir);
+    write_test_browser_capsule(
+        data,
+        "documents",
+        "viewer",
+        "Legacy Documents viewer",
+        Some("<!doctype html><title>Legacy Documents</title>"),
+    );
+    write_test_viewer_capsule(data, "doc-note", "documents", "note.md", "Doc note");
+
+    assert!(!home_targets(data)
+        .iter()
+        .any(|t| t.target == "documents" || t.target == "doc-note"));
+    assert!(!home_launch_targets(data)
+        .iter()
+        .any(|t| t.target == "documents" || t.target == "doc-note"));
+    let catalog = capsule_catalog_summary(data);
+    for name in ["documents", "doc-note"] {
+        let row = catalog
+            .capsules
+            .iter()
+            .find(|capsule| capsule.name == name)
+            .unwrap();
+        assert!(!row.launchable, "{name} must not be launchable");
+        assert!(row.route.is_none(), "{name} must not advertise a web route");
+    }
+
+    let app = gateway_router(state);
+    let token = granted_home_app_token(data);
+    let origin = "http://localhost:61180";
+    for uri in [
+        "/apps/documents/",
+        "/api/viewers/documents/library",
+        "/api/viewers/documents/content/doc-note",
+    ] {
+        let req = test_browser_request("localhost:61180", origin)
+            .uri(uri)
+            .header("x-elastos-home-token", &token)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+    for target in ["documents", "doc-note"] {
+        let (st, body) = home_test_post_json(
+            &app,
+            "/api/apps/home/launch",
+            &token,
+            origin,
+            json!({"target": target}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{target} {body}");
+    }
 }
 
 #[cfg(unix)]

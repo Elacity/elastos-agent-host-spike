@@ -1855,9 +1855,38 @@ pub(crate) fn capsule_admission_error(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
+#[derive(Debug)]
+struct ViewerRecoveryRequiresBusV2;
+
+impl std::fmt::Display for ViewerRecoveryRequiresBusV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("viewer recovery requires a Bus v2 component viewer")
+    }
+}
+
+impl std::error::Error for ViewerRecoveryRequiresBusV2 {}
+
 pub(crate) async fn ensure_capsule_component_for_home_launch(
     data_dir: &Path,
     name: &str,
+) -> anyhow::Result<CapsuleComponentEnsure> {
+    ensure_capsule_component_for_home_launch_with_contract(data_dir, name, false).await
+}
+
+/// Recover a missing signed viewer only when its unpacked manifest declares a
+/// Bus v2 component viewer contract. Already-installed viewers still run their
+/// signed launch-closure check.
+pub(crate) async fn ensure_bus_v2_viewer_for_home_launch(
+    data_dir: &Path,
+    name: &str,
+) -> anyhow::Result<CapsuleComponentEnsure> {
+    ensure_capsule_component_for_home_launch_with_contract(data_dir, name, true).await
+}
+
+async fn ensure_capsule_component_for_home_launch_with_contract(
+    data_dir: &Path,
+    name: &str,
+    require_bus_v2_viewer: bool,
 ) -> anyhow::Result<CapsuleComponentEnsure> {
     let name = name.trim();
     if name.is_empty() {
@@ -1952,7 +1981,25 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     let row = admitted_row(data_dir, admitted.as_ref(), &manifest, name, platform_info)
         .map_err(capsule_admission_error)?;
     let dest = data_dir.join(install_path);
-    download_component(data_dir, &row, &dest, FirstPartyCarrierContext::Runtime).await?;
+    match download_component_with_contract(
+        data_dir,
+        &row,
+        &dest,
+        FirstPartyCarrierContext::Runtime,
+        require_bus_v2_viewer,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(err) if err.is::<ViewerRecoveryRequiresBusV2>() => {
+            return Ok(CapsuleComponentEnsure {
+                name: name.to_string(),
+                status: "skipped".to_string(),
+                detail: Some(ViewerRecoveryRequiresBusV2.to_string()),
+            });
+        }
+        Err(err) => return Err(err),
+    }
     write_cache_metadata(&manifest, Some(platform_info), &platform, name, &dest)?;
     record_install_cid(data_dir, &dest, &dest);
     // A first install is admitted only when the folder matches the signed
@@ -6061,6 +6108,18 @@ pub(crate) async fn install_first_party_component_via_carrier(
     dest: &Path,
     context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
+    install_first_party_component_via_carrier_with_contract(data_dir, row, dest, context, false)
+        .await
+}
+
+#[cfg(unix)]
+async fn install_first_party_component_via_carrier_with_contract(
+    data_dir: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    dest: &Path,
+    context: FirstPartyCarrierContext,
+    require_bus_v2_viewer: bool,
+) -> anyhow::Result<()> {
     let (name, platform_info) = (row.name(), row.info());
     require_component_not_model(name, dest)?;
     let release_path = required_release_path(name, platform_info)?;
@@ -6083,11 +6142,23 @@ pub(crate) async fn install_first_party_component_via_carrier(
 
     let is_model = dest.extension().map(|e| e == "gguf").unwrap_or(false);
     let is_tarball = is_release_tarball(release_path, platform_info);
+    if require_bus_v2_viewer && !is_tarball {
+        return Err(ViewerRecoveryRequiresBusV2.into());
+    }
 
     require_component_space(dest, &bytes, is_tarball)?;
     if is_tarball {
         let fetch = carrier_fetch_by_cid(data_dir, row.pins.clone(), context);
-        extract_release_tarball(data_dir, data_dir, &bytes, dest, row, Some(&fetch)).await?;
+        extract_release_tarball_with_contract(
+            data_dir,
+            data_dir,
+            &bytes,
+            dest,
+            row,
+            Some(&fetch),
+            require_bus_v2_viewer,
+        )
+        .await?;
     } else {
         atomic_write_file(dest, &bytes)?;
     }
@@ -6139,6 +6210,17 @@ pub(crate) async fn install_first_party_component_via_carrier(
     Err(windows_unsupported("component installation custody"))
 }
 
+#[cfg(windows)]
+async fn install_first_party_component_via_carrier_with_contract(
+    data_dir: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    dest: &Path,
+    context: FirstPartyCarrierContext,
+    _require_bus_v2_viewer: bool,
+) -> anyhow::Result<()> {
+    install_first_party_component_via_carrier(data_dir, row, dest, context).await
+}
+
 #[cfg(not(any(unix, windows)))]
 pub(crate) async fn install_first_party_component_via_carrier(
     _data_dir: &Path,
@@ -6149,11 +6231,32 @@ pub(crate) async fn install_first_party_component_via_carrier(
     anyhow::bail!("component installation custody is unsupported on this operating system")
 }
 
+#[cfg(not(any(unix, windows)))]
+async fn install_first_party_component_via_carrier_with_contract(
+    data_dir: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    dest: &Path,
+    context: FirstPartyCarrierContext,
+    _require_bus_v2_viewer: bool,
+) -> anyhow::Result<()> {
+    install_first_party_component_via_carrier(data_dir, row, dest, context).await
+}
+
 async fn download_component(
     data_dir: &Path,
     row: &crate::capsule_record::AdmittedRow,
     dest: &Path,
     carrier_context: FirstPartyCarrierContext,
+) -> anyhow::Result<()> {
+    download_component_with_contract(data_dir, row, dest, carrier_context, false).await
+}
+
+async fn download_component_with_contract(
+    data_dir: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    dest: &Path,
+    carrier_context: FirstPartyCarrierContext,
+    require_bus_v2_viewer: bool,
 ) -> anyhow::Result<()> {
     let (name, platform_info) = (row.name(), row.info());
     require_component_not_model(name, dest)?;
@@ -6180,22 +6283,30 @@ async fn download_component(
             elastos_url
         );
     }
-    install_first_party_component_via_carrier(data_dir, row, dest, carrier_context)
-        .await
-        .map_err(|err| {
-            // An invalid-image refusal keeps its typed error so the gateway's
-            // Engine gate reports ArtifactInvalid; only a fetch-phase failure
-            // is reported as a Carrier fetch failure.
-            if err.downcast_ref::<BrowserVmImageInvalid>().is_some() {
-                return err;
-            }
-            anyhow::anyhow!(
-                "Trusted source Carrier fetch failed for {} ({}): {}",
-                name,
-                elastos_url,
-                err
-            )
-        })?;
+    install_first_party_component_via_carrier_with_contract(
+        data_dir,
+        row,
+        dest,
+        carrier_context,
+        require_bus_v2_viewer,
+    )
+    .await
+    .map_err(|err| {
+        // An invalid-image refusal keeps its typed error so the gateway's
+        // Engine gate reports ArtifactInvalid; viewer contract skips stay
+        // typed so recovery leaves non-Bus-v2 packages uninstalled.
+        if err.downcast_ref::<BrowserVmImageInvalid>().is_some()
+            || err.downcast_ref::<ViewerRecoveryRequiresBusV2>().is_some()
+        {
+            return err;
+        }
+        anyhow::anyhow!(
+            "Trusted source Carrier fetch failed for {} ({}): {}",
+            name,
+            elastos_url,
+            err
+        )
+    })?;
     ensure_bundle_executable_link(data_dir, name, platform_info)?;
     if !progress::reporting() {
         println!("  Installed: {}", dest.display());
@@ -7490,6 +7601,19 @@ async fn extract_release_tarball(
     row: &crate::capsule_record::AdmittedRow,
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
+    extract_release_tarball_with_contract(data_dir, store, data, dest, row, fetch, false).await
+}
+
+#[cfg(unix)]
+async fn extract_release_tarball_with_contract(
+    data_dir: &Path,
+    store: &Path,
+    data: &[u8],
+    dest: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    fetch: Option<&crate::update::FetchFn>,
+    require_bus_v2_viewer: bool,
+) -> anyhow::Result<()> {
     // Source Homes fetch admitted artifacts by release path; a CID selects
     // transport identity, not the byte budget for a size-and-digest checked
     // archive. Keep the same hard cap as the Carrier whole-content fetch.
@@ -7510,6 +7634,22 @@ async fn extract_release_tarball(
         judge_host_destination(data_dir, dest, row, pins)?;
     }
     let (_temp, extracted) = crate::release_closure::unpack(data, row)?;
+    if require_bus_v2_viewer {
+        let is_bus_v2 = extracted.is_dir()
+            && elastos_common::capsule_manifest_file::read(&extracted.join("capsule.json"))
+                .ok()
+                .and_then(|bytes| crate::bundle_admission::ordinary_manifest(&bytes).ok())
+                .is_some_and(|manifest| {
+                    manifest.validate().is_ok()
+                        && manifest.name == row.name()
+                        && crate::api::browser_capsules::is_bus_v2_content_viewer_manifest(
+                            &manifest,
+                        )
+                });
+        if !is_bus_v2 {
+            return Err(ViewerRecoveryRequiresBusV2.into());
+        }
+    }
     // Inputs without a declared size and checksum keep the file-byte walk.
     let legacy =
         row.info().size.is_none() || row.info().checksum.as_deref().is_none_or(str::is_empty);

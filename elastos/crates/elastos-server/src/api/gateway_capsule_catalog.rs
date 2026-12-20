@@ -791,20 +791,30 @@ async fn dispatch_capsule_launch_affordance(
     }
 
     let mut catalog = capsule_catalog_summary_async(&state.data_dir).await;
+    let map_admit_error = |err: anyhow::Error| {
+        let (status, code) = if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+            (StatusCode::FORBIDDEN, "capsule_admission_refused")
+        } else {
+            (StatusCode::BAD_GATEWAY, "runtime_launch_failed")
+        };
+        (status, code, format!("{err:#}"))
+    };
     let admit_package = |package: &str| {
         let data = state.data_dir.clone();
         let package = package.to_string();
         async move {
             ensure_home_target_package(&data, &package, false)
                 .await
-                .map_err(|err| {
-                    let (status, code) = if err.is::<crate::setup::CapsuleAdmissionRefused>() {
-                        (StatusCode::FORBIDDEN, "capsule_admission_refused")
-                    } else {
-                        (StatusCode::BAD_GATEWAY, "runtime_launch_failed")
-                    };
-                    (status, code, format!("{err:#}"))
-                })
+                .map_err(map_admit_error)
+        }
+    };
+    let admit_bus_v2_viewer = |viewer: &str| {
+        let data = state.data_dir.clone();
+        let viewer = viewer.to_string();
+        async move {
+            ensure_home_bus_v2_viewer_package(&data, &viewer, false)
+                .await
+                .map_err(map_admit_error)
         }
     };
     let find_target = |catalog: &CapsuleCatalogResponse| {
@@ -827,12 +837,11 @@ async fn dispatch_capsule_launch_affordance(
         if catalog.capsules[target_index].installed
             && (catalog.capsules[target_index].role.is_shell_launchable() || bound_content)
         {
-            let packages: Vec<String> =
-                std::iter::once(catalog.capsules[target_index].name.clone())
-                    .chain(catalog.capsules[target_index].viewer.clone())
-                    .collect();
-            for package in &packages {
-                admit_package(package).await?;
+            let name = catalog.capsules[target_index].name.clone();
+            let viewer = catalog.capsules[target_index].viewer.clone();
+            admit_package(&name).await?;
+            if let Some(viewer) = viewer.as_deref() {
+                admit_bus_v2_viewer(viewer).await?;
             }
             catalog = capsule_catalog_summary_async(&state.data_dir).await;
             target_index = find_target(&catalog)?;

@@ -706,6 +706,18 @@ pub(crate) fn resolve_viewer_bound_capsule(
     viewer_bound_capsule(data_dir, &candidate, manifest, viewer, &viewer_manifest)
 }
 
+/// True when `manifest` is a Bus v2 component viewer that opens bound content
+/// capsules. Documents opens authorized library URIs instead.
+pub(crate) fn is_bus_v2_content_viewer_manifest(manifest: &CapsuleManifest) -> bool {
+    manifest.role == CapsuleRole::Viewer
+        && manifest.name != "documents"
+        && manifest.is_component_capsule()
+        && is_typed_frame_contract(
+            manifest.runtime_abi.as_ref(),
+            manifest.bus_contract.as_deref(),
+        )
+}
+
 /// True when `name` is an installed Bus v2 component viewer that opens bound
 /// content capsules. Documents stays on library URIs.
 pub(crate) fn is_component_content_viewer(data_dir: &Path, name: &str) -> bool {
@@ -715,9 +727,8 @@ pub(crate) fn is_component_content_viewer(data_dir: &Path, name: &str) -> bool {
     let Some(dir) = installed_active_capsule_dir(data_dir, name) else {
         return false;
     };
-    load_capsule_manifest(&dir, name).is_some_and(|manifest| {
-        manifest.role == CapsuleRole::Viewer && manifest.is_component_capsule()
-    })
+    load_capsule_manifest(&dir, name)
+        .is_some_and(|manifest| is_bus_v2_content_viewer_manifest(&manifest))
 }
 
 /// The bound content capsule a component viewer launch may receive, if the
@@ -838,11 +849,7 @@ fn launchable_viewer_manifest(data_dir: &Path, viewer: &str) -> Option<CapsuleMa
     }
     if manifest.is_component_capsule() {
         // Documents opens authorized library URIs, not bound content capsules.
-        let ready = viewer != "documents"
-            && is_typed_frame_contract(
-                manifest.runtime_abi.as_ref(),
-                manifest.bus_contract.as_deref(),
-            )
+        let ready = is_bus_v2_content_viewer_manifest(&manifest)
             && dir.join(&manifest.entrypoint).is_file()
             && crate::setup::verify_installed_launch_closure_sync(data_dir, viewer).is_ok();
         return ready.then_some(manifest);
@@ -860,6 +867,9 @@ fn is_launchable_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
 }
 
 fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsule> {
+    if REMOVED_WEB_PROJECTIONS.contains(&expected_name) {
+        return None;
+    }
     let manifest = load_capsule_manifest(dir, expected_name)?;
 
     if manifest.capsule_type == CapsuleType::Data
@@ -992,6 +1002,100 @@ mod tests {
                 Some("icons/icon-64.png"),
             );
             assert_eq!(linked.await.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn removed_web_projection_legacy_viewer_is_excluded_from_discovery_and_handlers() {
+        for (capsule_type, entrypoint, rel_file) in [
+            ("wasm", "browser/index.html", "browser/index.html"),
+            ("web-projection", "browser/index.html", "browser/index.html"),
+            ("data", "index.html", "index.html"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path();
+            activate_test_capsule(data, "documents");
+            let doc_dir = data.join("capsules/documents");
+            let file_path = doc_dir.join(rel_file);
+            fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+            fs::write(&file_path, "<!doctype html><title>Legacy Docs</title>").unwrap();
+            fs::write(
+                doc_dir.join("capsule.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "schema": "elastos.capsule/v1",
+                    "name": "documents",
+                    "version": "0.1.0",
+                    "description": "Legacy Documents viewer",
+                    "author": "elastos",
+                    "role": "viewer",
+                    "type": capsule_type,
+                    "entrypoint": entrypoint
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            activate_test_capsule(data, "doc-note");
+            let note_dir = data.join("capsules/doc-note");
+            fs::create_dir_all(&note_dir).unwrap();
+            fs::write(note_dir.join("note.md"), "# Note").unwrap();
+            fs::write(
+                note_dir.join("capsule.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "schema": "elastos.capsule/v1",
+                    "name": "doc-note",
+                    "version": "0.1.0",
+                    "description": "Doc note",
+                    "author": "elastos",
+                    "role": "content",
+                    "type": "data",
+                    "viewer": "documents",
+                    "entrypoint": "note.md"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            assert!(
+                load_browser_capsule(&doc_dir, "documents").is_none(),
+                "legacy {capsule_type} documents must not load as browser capsule"
+            );
+            assert!(
+                resolve_browser_capsule(data, "documents").is_err(),
+                "legacy {capsule_type} documents must not resolve as browser capsule"
+            );
+            assert!(
+                !list_launchable_browser_capsules(data)
+                    .iter()
+                    .any(|capsule| capsule.name == "documents"),
+                "legacy {capsule_type} documents must not appear in launchable discovery"
+            );
+            assert!(
+                launchable_viewer_manifest(data, "documents").is_none(),
+                "legacy {capsule_type} documents must not qualify for viewer discovery"
+            );
+            assert!(
+                !is_launchable_viewer_capsule(data, "documents"),
+                "legacy {capsule_type} documents must not qualify for viewer HTTP handlers"
+            );
+            assert!(
+                !is_viewer_capsule(data, "documents"),
+                "legacy {capsule_type} documents must not pass is_viewer_capsule"
+            );
+            assert!(
+                list_viewer_bound_capsules(data, "documents").is_empty(),
+                "legacy {capsule_type} documents must not list bound content"
+            );
+            assert!(
+                !list_all_viewer_bound_capsules(data)
+                    .iter()
+                    .any(|capsule| capsule.name == "doc-note"),
+                "legacy {capsule_type} documents bound content must stay hidden"
+            );
+            assert!(
+                resolve_viewer_bound_capsule(data, "doc-note", "documents").is_none(),
+                "legacy {capsule_type} documents bound content must not resolve"
+            );
         }
     }
 

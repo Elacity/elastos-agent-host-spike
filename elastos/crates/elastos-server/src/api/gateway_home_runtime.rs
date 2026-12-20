@@ -155,7 +155,8 @@ pub(super) async fn home_launch(
     }
 
     // Check a signed viewer before minting the launch token, including when a
-    // content capsule's viewer failed discovery admission.
+    // content capsule's viewer failed discovery admission. Only Bus v2
+    // component viewers are recovered when missing.
     let viewer = match target_summary.as_ref() {
         Some(summary) => summary.viewer.clone(),
         None => {
@@ -166,10 +167,10 @@ pub(super) async fn home_launch(
     if let Some(viewer) = viewer {
         let required =
             crate::setup::capsule_component_has_release_identity(&state.data_dir, &viewer);
-        ensure_home_target_package(&state.data_dir, &viewer, required)
-            .await
-            .map_err(home_target_package_error)?;
         if target_summary.is_none() {
+            ensure_home_bus_v2_viewer_package(&state.data_dir, &viewer, required)
+                .await
+                .map_err(home_target_package_error)?;
             let data = state.data_dir.clone();
             let target = target.to_string();
             let platform = platform.to_string();
@@ -177,6 +178,10 @@ pub(super) async fn home_launch(
                 home_launch_target_for_platform(&data, &target, &platform)
             })
             .await;
+        } else {
+            ensure_home_target_package(&state.data_dir, &viewer, required)
+                .await
+                .map_err(home_target_package_error)?;
         }
     }
     let Some(target_summary) = target_summary else {
@@ -1455,6 +1460,25 @@ pub(super) async fn ensure_home_target_package(
     }
 
     crate::setup::ensure_capsule_component_for_home_launch(data_dir, target)
+        .await
+        .map(|_| ())
+        .context("Home target package materialization failed")
+}
+
+pub(super) async fn ensure_home_bus_v2_viewer_package(
+    data_dir: &FsPath,
+    viewer: &str,
+    required: bool,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    if !required && !crate::setup::capsule_component_has_release_identity(data_dir, viewer) {
+        return crate::setup::verify_installed_launch_closure(data_dir, viewer)
+            .await
+            .map_err(crate::setup::capsule_admission_error);
+    }
+
+    crate::setup::ensure_bus_v2_viewer_for_home_launch(data_dir, viewer)
         .await
         .map(|_| ())
         .context("Home target package materialization failed")
