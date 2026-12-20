@@ -1081,11 +1081,10 @@ mod tests {
         archive.into_inner().unwrap().finish().unwrap()
     }
 
-    /// The shell's launch-by-CID handler fetches first and parses second. For
-    /// a fetched bundle whose manifest pins a requirement, the parse step's
-    /// error comes back as `internal_error`, naming the key, and the handler
-    /// does not go on to launch. The same bundle without the pin gets past
-    /// that step (the control).
+    /// The shell's launch-by-CID handler fetches first. A fetched bundle whose
+    /// manifest pins a requirement comes back as `internal_error` naming that
+    /// refusal, and the handler does not launch it. The same bundle without
+    /// the pin gets past that step (the control).
     #[tokio::test]
     async fn launch_by_cid_stops_at_the_manifest_parse_for_a_pinned_requirement() {
         let pinned = r#"{"schema":"elastos.capsule/v1","name":"pinned-fixture","version":"0.1.0","role":"app","type":"wasm","entrypoint":"app.wasm","requires":[{"name":"viewer","kind":"capsule","cid":"bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"}]}"#;
@@ -1110,10 +1109,10 @@ mod tests {
         match &responses[0] {
             RuntimeResponse::Error { code, message } => {
                 assert_eq!(code, "internal_error");
-                let expected = "Invalid fetched capsule manifest: unknown field `cid`";
-                assert!(message.starts_with(expected), "{message}");
+                let expected = "pinned requirements need signed bundle admission";
+                assert!(message.contains(expected), "{message}");
             }
-            other => panic!("a pinned manifest got past the parse step: {other:?}"),
+            other => panic!("a pinned manifest got past the admission refusal: {other:?}"),
         }
         assert!(
             !matches!(&responses[1], RuntimeResponse::Error { .. }),

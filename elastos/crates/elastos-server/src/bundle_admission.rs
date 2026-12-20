@@ -1177,7 +1177,7 @@ pub(crate) fn admit_staged_provider(
         return Ok(None);
     }
     let admitted = admit_bundle_manifest(bundle)?;
-    if admitted.kind != BundleKind::Provider {
+    if !admitted.kind.is_installable_provider() {
         return Err(misplaced(admitted.kind, Some(BundleKind::Provider)));
     }
     Ok(Some(admitted))
@@ -1212,9 +1212,6 @@ fn provides_is_carrier(provides: &str) -> bool {
 
 fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
     let bytes = bundle.entry(MANIFEST_FILE)?;
-    // `ordinary_manifest` is the reader `admit_bundle_manifest` uses. The
-    // plain `CapsuleManifest` parse refuses `requires[].cid`, so a pinned
-    // bundle would look like it had no manifest.
     ordinary_manifest(bytes).ok()
 }
 
@@ -1790,6 +1787,9 @@ pub const PROVIDER_BUNDLE_MANIFEST_KEYS: [&str; 2] = ["provides", "authority"];
 pub enum BundleKind {
     /// An admitted native provider, held inert until installation is supported.
     Provider,
+    /// A signed in-process connection library (`elastos.carrier-library/v1`).
+    /// Staged for owner review; never started as a stdio child or capsule.
+    CarrierLibrary,
     /// An app component of the one contract: the only kind that runs.
     Program,
     /// Passive content: bytes that are described. It pins its viewer.
@@ -1798,10 +1798,18 @@ pub enum BundleKind {
     Page,
 }
 
+impl BundleKind {
+    /// Provider and connection-library bundles share the install/stage path.
+    pub(crate) fn is_installable_provider(self) -> bool {
+        matches!(self, Self::Provider | Self::CarrierLibrary)
+    }
+}
+
 /// How a refusal names a kind.
 pub fn kind_word(kind: BundleKind) -> &'static str {
     match kind {
         BundleKind::Provider => "a provider",
+        BundleKind::CarrierLibrary => "a library provider",
         BundleKind::Program => "a program",
         BundleKind::Content => "content",
         BundleKind::Page => "a page",
@@ -1853,15 +1861,16 @@ pub struct AdmittedBundle {
 }
 
 pub fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Error> {
-    if let Err(error) = PinnedManifest::parse(bytes) {
+    let pinned = PinnedManifest::parse(bytes).map_err(|error| {
         let text = match error {
             PinnedManifestError::Unparsed(text) | PinnedManifestError::Invalid(text) => text,
             PinnedManifestError::Pin { code, requirement } => format!("{code}: {requirement}"),
         };
-        return Err(serde_json::Error::custom(text));
-    }
-    if let Ok(manifest) = serde_json::from_slice(bytes) {
-        return Ok(manifest);
+        serde_json::Error::custom(text)
+    })?;
+    // Admission carries the checked pins separately from the execution manifest.
+    if pinned.pins().is_empty() {
+        return serde_json::from_slice(bytes);
     }
     let mut unpinned: serde_json::Value = serde_json::from_slice(bytes)?;
     let requires = unpinned
@@ -1915,17 +1924,16 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         })?
         .pins()
         .to_vec();
-    // The manifest that can start is read here, from the same bytes, by the
-    // ordinary type, which refuses a pin: so the pins, which that reader
-    // has checked and `pins` now holds, are taken off first. Without a pin
-    // the bytes are read as they are. `ordinary_manifest` is that read: it
-    // refuses a bad pin before it strips one, and a manifest with no pin is
-    // parsed as written.
     let manifest = ordinary_manifest(bytes).map_err(|error| invalid(error.to_string()))?;
-    let native_provider = manifest.role == CapsuleRole::Provider
+    let carrier_library = manifest.role == CapsuleRole::Provider
+        && manifest.capsule_type == CapsuleType::NativeProvider
+        && manifest.execution == Some(CapsuleExecution::NativeProvider)
+        && manifest.runtime_abi == Some(CapsuleRuntimeAbi::CarrierLibraryV1);
+    let stdio_provider = manifest.role == CapsuleRole::Provider
         && manifest.capsule_type == CapsuleType::NativeProvider
         && manifest.execution == Some(CapsuleExecution::NativeProvider)
         && manifest.runtime_abi == Some(CapsuleRuntimeAbi::ProviderStdioV1);
+    let native_provider = carrier_library || stdio_provider;
     if is_provider && !native_provider {
         return Err(BundleRefusal::NotAComponent(
             "provider shape is not native-provider".into(),
@@ -1963,12 +1971,24 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     let kind = if native_provider {
         let provides = manifest.provides.as_deref().unwrap_or_default();
         provides_names_a_scoped_resource(provides).map_err(invalid)?;
+        // A stdio child must not squat on the home-connection claim. Only a
+        // signed `elastos.carrier-library/v1` library may provide it.
+        if stdio_provider && provides_is_carrier(provides) {
+            return Err(BundleRefusal::NotAComponent(
+                "elastos://carrier requires runtime_abi elastos.carrier-library/v1, not elastos.provider-stdio/v1"
+                    .into(),
+            ));
+        }
         for ask in &manifest.asks {
             if ask_reaches_a_runtime_resource(&ask.resource) {
                 return Err(invalid(ask_refusal(&ask.resource)));
             }
         }
-        BundleKind::Provider
+        if carrier_library {
+            BundleKind::CarrierLibrary
+        } else {
+            BundleKind::Provider
+        }
     } else if manifest.role == CapsuleRole::Content {
         let mut active = manifest.active_fields().into_iter();
         if let Some(field) = active.find(|field| *field != "requires") {
@@ -2021,20 +2041,17 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         BundleKind::Content | BundleKind::Page => walked
             .map(|it| (it.path.clone(), it.content.clone()))
             .collect(),
-        BundleKind::Program | BundleKind::Provider => BTreeMap::new(),
+        BundleKind::Program | BundleKind::Provider | BundleKind::CarrierLibrary => BTreeMap::new(),
     };
+    let installable = kind.is_installable_provider();
     let surface = BundleAuthoritySurface {
         needs: manifest.asks.clone(),
-        provides: (kind == BundleKind::Provider)
-            .then(|| manifest.provides.clone())
-            .flatten(),
-        authority: (kind == BundleKind::Provider)
-            .then(|| manifest.authority.clone())
-            .flatten(),
+        provides: installable.then(|| manifest.provides.clone()).flatten(),
+        authority: installable.then(|| manifest.authority.clone()).flatten(),
     };
     Ok(AdmittedBundle {
         surface,
-        component: if kind == BundleKind::Provider {
+        component: if installable {
             Vec::new()
         } else {
             component.to_vec()
@@ -2302,7 +2319,11 @@ pub(crate) mod tests {
             manifest["role"] = "provider".into();
             manifest["type"] = "native-provider".into();
             manifest["execution"] = "native-provider".into();
-            manifest["runtime_abi"] = "elastos.provider-stdio/v1".into();
+            manifest["runtime_abi"] = match claim {
+                "elastos://carrier" | "elastos://carrier/*" => "elastos.carrier-library/v1",
+                _ => "elastos.provider-stdio/v1",
+            }
+            .into();
             manifest["provides"] = claim.into();
             manifest["authority"] = serde_json::json!({
                 "reason": "Serve demo files", "audit_events": ["demo.read"],
@@ -2610,8 +2631,6 @@ pub(crate) mod tests {
     }
 
     /// The archive guard sees a Carrier whose manifest pins a dependency.
-    /// The plain `CapsuleManifest` parse refuses that pin, so this assert
-    /// fails when `manifest_bytes_are_carrier` uses it.
     #[cfg(unix)]
     #[test]
     fn a_pinned_carrier_manifest_is_still_a_carrier() {
@@ -2644,10 +2663,8 @@ pub(crate) mod tests {
             "cid": CID_A
         }]);
         let pinned = serde_json::to_vec(&manifest).unwrap();
-        assert!(
-            serde_json::from_slice::<CapsuleManifest>(&pinned).is_err(),
-            "the plain parse refuses a pin"
-        );
+        let metadata: CapsuleManifest = serde_json::from_slice(&pinned).unwrap();
+        assert_eq!(metadata.requires[0].cid.as_deref(), Some(CID_A));
         assert!(
             manifest_bytes_are_carrier(&pinned),
             "a pin must not hide a Carrier from the archive record guard"

@@ -57,6 +57,49 @@ mod tests {
     }
 
     #[test]
+    fn run_init_wasm_prints_bus_v1_removal_date_and_bus2_does_not() {
+        const CHILD: &str = "ELASTOS_INIT_REMOVAL_NOTICE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let kind = std::env::var("ELASTOS_INIT_REMOVAL_NOTICE_KIND").unwrap();
+            elastos_common::with_utc_ymd_override("2027-03-30", || {
+                run_init("sample".into(), kind).unwrap();
+            });
+            return;
+        }
+        let notice = elastos_common::bus_v1_deprecation_notice();
+        let date = elastos_common::BUS_V1_REMOVAL_DATE;
+        let test = concat!(
+            "init_cmd::tests::",
+            "run_init_wasm_prints_bus_v1_removal_date_and_bus2_does_not"
+        );
+        for kind in ["wasm", "bus2"] {
+            let temp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .env("ELASTOS_INIT_REMOVAL_NOTICE_KIND", kind)
+                .env("RUSTUP_AUTO_INSTALL", "0")
+                .current_dir(temp.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{kind}\n{stdout}\n{stderr}");
+            if kind == "wasm" {
+                assert!(stdout.lines().any(|line| line == notice), "{stdout}");
+                assert!(stdout.contains(date), "{stdout}");
+            } else {
+                assert!(stdout.lines().all(|line| line != notice), "{stdout}");
+                assert!(
+                    !stdout.contains(date),
+                    "bus2 scaffold printed {date}: {stdout}"
+                );
+            }
+            assert!(temp.path().join("sample/capsule.json").is_file());
+        }
+    }
+
+    #[test]
     fn init_bus2_dispatches_to_name_validation_before_writing() {
         for kind in ["bus2", "wasm"] {
             let error = run_init("../escape".into(), kind.into()).unwrap_err();

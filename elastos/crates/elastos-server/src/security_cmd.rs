@@ -37,6 +37,308 @@ pub fn run_tls(tls_cmd: TlsCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Subcommand)]
+pub enum SecurityCommand {
+    /// Show the running Home's key status
+    Status,
+    /// Unlock Home with a passphrase
+    Unlock,
+    /// Lock Home
+    Lock,
+    /// Wrap the recovery key and retain the object provider's copy
+    WrapKeys,
+}
+
+#[cfg(not(unix))]
+pub async fn run_security(_: SecurityCommand) -> anyhow::Result<()> {
+    anyhow::bail!("Home key custody is unavailable on this platform")
+}
+
+#[cfg(unix)]
+pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
+    use elastos_server::{
+        api::{gateway, home_lock_gateway::HomeLockStatus},
+        local_http::LoopbackHttpBaseUrl,
+        runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind},
+    };
+    let dir = elastos_server::sources::default_data_dir();
+    let coords = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Gateway)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))?;
+    let base =
+        LoopbackHttpBaseUrl::parse(coords.home_url.strip_suffix("/home/").unwrap_or_default())?;
+    let client = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let action = match cmd {
+        SecurityCommand::Status => "lock-status",
+        SecurityCommand::Lock => "lock",
+        SecurityCommand::Unlock => "unlock",
+        SecurityCommand::WrapKeys => "wrap-keys",
+    };
+    let url = base.join(&format!("/api/auth/home/{action}"))?;
+    let request = if matches!(cmd, SecurityCommand::Status) {
+        client
+            .get(url.clone())
+            .header("origin", url.origin().ascii_serialization())
+    } else {
+        // Use the same fresh passkey approval as home --cli-launch-token.
+        let token = gateway::request_security_grant(base.as_str()).await?;
+        let request = client.post(url).header("x-elastos-home-token", token);
+        if matches!(cmd, SecurityCommand::Lock) {
+            request
+        } else {
+            #[derive(serde::Serialize)]
+            struct Input<'a> {
+                passphrase: &'a str,
+            }
+            let phrase = read_passphrase().await?;
+            request.json(&Input {
+                passphrase: &phrase,
+            })
+        }
+    };
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        return Err(security_refusal(action, response).await);
+    }
+    let status: HomeLockStatus = response.json().await?;
+    println!("{}", serde_json::to_string(&status)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn security_refusal(action: &str, mut response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let mut bytes = Vec::new();
+    let reason = loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= 1024 - bytes.len() => bytes.extend_from_slice(&chunk),
+            Ok(None) => {
+                break std::str::from_utf8(&bytes)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|text| {
+                        elastos_server::api::home_lock_gateway::is_displayable_home_lock_error(text)
+                    })
+            }
+            _ => break None,
+        }
+    };
+    let reason = reason.unwrap_or("Check security status and the approval in Home.");
+    anyhow::anyhow!("Home declined {action} ({status}). {reason}")
+}
+
+#[cfg(all(unix, test))]
+#[tokio::test]
+async fn security_refusal_preserves_bounded_gateway_guidance() {
+    for (status, text) in [
+        (
+            422,
+            "Run elastos security wrap-keys to wrap this Home's recovery key.",
+        ),
+        (
+            429,
+            "Too many Home unlock attempts. Try again in 60 seconds.",
+        ),
+        (
+            503,
+            "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)",
+        ),
+    ] {
+        let response = axum::http::Response::builder()
+            .status(status)
+            .body(text)
+            .unwrap();
+        let message = security_refusal("unlock", response.into())
+            .await
+            .to_string();
+        assert!(message.contains(text), "{message}");
+    }
+    for body in [
+        vec![b'x'; 1025],
+        vec![0xff, b'x'],
+        br#"{"passphrase":"private"}"#.to_vec(),
+        b"\x1b[2Jprivate".to_vec(),
+    ] {
+        let response = axum::http::Response::builder()
+            .status(503)
+            .body(body)
+            .unwrap();
+        let message = security_refusal("unlock", response.into())
+            .await
+            .to_string();
+        assert!(message.ends_with("Check security status and the approval in Home."));
+    }
+}
+
+#[cfg(all(unix, test))]
+#[tokio::test]
+async fn partial_terminal_passphrase_remains_interruptible() {
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::time::{Duration, Instant};
+
+    if let Ok(mode) = std::env::var("HOME_PASSPHRASE_PTY_CHILD") {
+        let result = read_passphrase().await;
+        if mode == "complete" {
+            assert!(matches!(result, Ok(line) if *line == "partial input\n"));
+        } else {
+            assert!(
+                matches!(result, Err(err) if err.to_string() == "Home passphrase entry cancelled")
+            );
+        }
+        return;
+    }
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes two fresh descriptors. Each File takes ownership once.
+    let (mut master, slave) = unsafe {
+        let null = std::ptr::null_mut();
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                null,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let settings = || unsafe {
+        // SAFETY: the slave remains open and tcgetattr succeeded before reading.
+        let mut attrs = std::mem::MaybeUninit::uninit();
+        assert_eq!(libc::tcgetattr(slave.as_raw_fd(), attrs.as_mut_ptr()), 0);
+        (
+            attrs.assume_init().c_lflag,
+            libc::fcntl(slave.as_raw_fd(), libc::F_GETFL),
+        )
+    };
+    let initial = settings();
+    assert_ne!(initial.0 & libc::ECHO, 0);
+    for mode in ["interrupt", "terminate", "complete"] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "security_cmd::partial_terminal_passphrase_remains_interruptible",
+                "--nocapture",
+            ])
+            .env("HOME_PASSPHRASE_PTY_CHILD", mode)
+            .stdin(slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while settings().0 & libc::ECHO != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Ctrl-D makes a partial canonical line readable without a newline.
+        master.write_all(b"partial\x04").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        use nix::{
+            sys::signal::{kill, Signal},
+            unistd::Pid,
+        };
+        let pid = Pid::from_raw(child.id() as i32);
+        match mode {
+            "interrupt" => kill(pid, Signal::SIGINT).unwrap(),
+            "terminate" => kill(pid, Signal::SIGTERM).unwrap(),
+            _ => master.write_all(b" input\n").unwrap(),
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("partial passphrase timed out during {mode}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(child.wait().unwrap().success());
+        assert_eq!(settings(), initial);
+    }
+}
+
+#[cfg(unix)]
+async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use std::io::{BufRead, IsTerminal, Read, Write};
+    struct TerminalSettings(libc::termios, OFlag);
+    impl Drop for TerminalSettings {
+        fn drop(&mut self) {
+            let _ = fcntl(std::io::stdin(), FcntlArg::F_SETFL(self.1));
+            // SAFETY: restore the settings read from the same open terminal.
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0);
+            }
+            eprintln!();
+        }
+    }
+    // At most 128 UTF-8 scalars, CRLF, and one byte to detect overflow.
+    const LIMIT: usize = 515;
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(LIMIT));
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let flags = OFlag::from_bits_retain(fcntl(&stdin, FcntlArg::F_GETFL)?);
+        // SAFETY: tcgetattr initializes the structure on success.
+        let mut saved = std::mem::MaybeUninit::uninit();
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, saved.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let saved = unsafe { saved.assume_init() };
+        let mut hidden = saved;
+        hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let _guard = TerminalSettings(saved, flags);
+        fcntl(&stdin, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        let terminal = tokio::io::unix::AsyncFd::new(stdin)?;
+        eprint!("Home passphrase: ");
+        std::io::stderr().flush()?;
+        // Ctrl-D can deliver part of a line. Keep both signals live until
+        // newline or EOF, and decode only after joining any split UTF-8.
+        let mut bytes = zeroize::Zeroizing::new([0u8; LIMIT]);
+        let mut used = 0;
+        while used < LIMIT {
+            let count = tokio::select! {
+                biased;
+                _ = interrupt.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+                _ = terminate.recv() => anyhow::bail!("Home passphrase entry cancelled"),
+                result = terminal.async_io(tokio::io::Interest::READABLE, |fd| {
+                    nix::unistd::read(fd, &mut bytes[used..]).map_err(std::io::Error::from)
+                }) => match result {
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                },
+            };
+            if count == 0 {
+                break;
+            }
+            if let Some(end) = bytes[used..used + count].iter().position(|b| *b == b'\n') {
+                used += end + 1;
+                break;
+            }
+            used += count;
+        }
+        line.push_str(std::str::from_utf8(&bytes[..used])?);
+    } else {
+        stdin.lock().take(LIMIT as u64).read_line(&mut line)?;
+    }
+    anyhow::ensure!(
+        line.len() < LIMIT && (12..=128).contains(&line.trim().chars().count()),
+        "Use 12 to 128 characters"
+    );
+    Ok(line)
+}
+
 pub fn run_emergency(cmd: EmergencyCommand) -> anyhow::Result<()> {
     match cmd {
         EmergencyCommand::Rotate { reason } => {

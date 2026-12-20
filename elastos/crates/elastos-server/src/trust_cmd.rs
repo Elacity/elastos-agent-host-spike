@@ -81,6 +81,9 @@ pub fn run_sign(path: PathBuf, key: PathBuf) -> anyhow::Result<()> {
     manifest
         .validate()
         .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
+    if manifest.has_pinned_requirements() {
+        anyhow::bail!("pinned requirements need signed bundle admission; use sign-bundle");
+    }
 
     let entrypoint_path = path.join(&manifest.entrypoint);
     let content = std::fs::read(&entrypoint_path)?;
@@ -205,6 +208,9 @@ fn run_verify_capsule(path: PathBuf, public_key: PathBuf) -> anyhow::Result<()> 
     manifest
         .validate()
         .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
+    if manifest.has_pinned_requirements() {
+        anyhow::bail!("pinned requirements need signed bundle admission; use sign-bundle");
+    }
 
     if manifest.signature.is_none() {
         println!("Capsule is NOT signed");
@@ -300,5 +306,38 @@ fn load_signing_key_or_default(key: Option<PathBuf>) -> anyhow::Result<SigningKe
             Ok(SigningKey::from_bytes(&arr))
         }
         None => Ok(elastos_server::shares::load_or_create_share_key()?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_sign, run_verify_capsule};
+    use elastos_runtime::signature::generate_keypair;
+
+    #[test]
+    fn sign_and_verify_refuse_a_pinned_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let capsule = dir.path().join("pinned");
+        std::fs::create_dir(&capsule).unwrap();
+        let manifest = r#"{"schema":"elastos.capsule/v1","name":"pinned-fixture","version":"0.1.0","role":"app","type":"wasm","entrypoint":"app.wasm","requires":[{"name":"viewer","kind":"capsule","cid":"bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"}]}"#;
+        std::fs::write(capsule.join("capsule.json"), manifest).unwrap();
+        std::fs::write(capsule.join("app.wasm"), b"wasm").unwrap();
+        let (signing, verifying) = generate_keypair();
+        let private = dir.path().join("private.key");
+        let public = dir.path().join("public.key");
+        std::fs::write(&private, hex::encode(signing.to_bytes())).unwrap();
+        std::fs::write(&public, hex::encode(verifying.as_bytes())).unwrap();
+
+        let error = run_sign(capsule.clone(), private).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("sign-bundle"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(capsule.join("capsule.json")).unwrap(),
+            manifest
+        );
+
+        let error = run_verify_capsule(capsule, public).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("sign-bundle"), "{text}");
     }
 }

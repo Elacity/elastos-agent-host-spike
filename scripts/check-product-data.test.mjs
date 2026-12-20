@@ -130,7 +130,9 @@ for (const [name, mutate, message] of [
 }
 
 test("publish parser reads declared values and ignores comments", () => {
-  assert.deepEqual(parsePublishData(shellPublish.replace("DEFAULT_CAPSULES=(", "DEFAULT_CAPSULES=( # comment-capsule"), rustPublish.replace('    "shell",', '    "shell", // "comment-capsule"')), publish);
+  const commented = rustPublish.replace('    "localhost-provider",', '$& // "comment-capsule"');
+  assert.notEqual(commented, rustPublish, "inject a Rust comment into the Home list");
+  assert.deepEqual(parsePublishData(shellPublish.replace("DEFAULT_CAPSULES=(", "DEFAULT_CAPSULES=( # comment-capsule"), commented), publish);
   assert.deepEqual(parsePublishData(shellPublish.replace("\n    home-gui\n", '\n    "home-gui"\n'), rustPublish), publish);
   assert.throws(() => parsePublishData(shellPublish.replace("DEFAULT_CAPSULES=(", "DEFAULT_CAPSULES=(\n    home"), rustPublish), /duplicate entries/);
   assert.throws(() => parsePublishData(shellPublish.replace("DEFAULT_CAPSULES=(", "DEFAULT_CAPSULES=(\n    $(untrusted)"), rustPublish), /invalid publish capsule data/);
