@@ -133,33 +133,35 @@ impl SessionGrantView {
             .iter()
             .chain(&self.wallet_sessions)
     }
-
-    #[cfg(unix)]
-    fn live_human_session(&self, stored: &StoredAuthSession, now: u64) -> bool {
-        stored.revoked_at.is_none()
-            && stored.grant.expires_at > now
-            && quarantine_reason(self.verified.state(), &stored.grant.principal_id).is_none()
-            && self.verified.state().principals.iter().any(|principal| {
-                principal.principal_id == stored.grant.principal_id
-                    && principal.kind == PrincipalKind::Human
-            })
-    }
-
-    #[cfg(unix)]
-    fn human_sessions_remain(&self, now: u64) -> bool {
-        self.sessions()
-            .any(|stored| self.live_human_session(stored, now))
-    }
 }
 
-/// True when either sign-in store still holds a live human session.
-/// A read that cannot prove one remains does not keep the wallet open.
+/// Only a current Home owner can keep custody open. Wallet sign-in has
+/// already checked its method against this same verified Auth snapshot.
 #[cfg(unix)]
-pub(crate) fn human_sessions_remain(data_dir: &Path) -> bool {
+pub(crate) fn owner_session_remains(data_dir: &Path) -> bool {
     let Ok(view) = SessionGrantView::read(data_dir) else {
         return false;
     };
-    view.human_sessions_remain(now_ts())
+    let now = now_ts();
+    let state = view.verified.state();
+    let live = |stored: &StoredAuthSession, wallet: bool| {
+        let grant = &stored.grant;
+        stored.revoked_at.is_none()
+            && grant.expires_at > now
+            && grant.apps.iter().any(|app| app == "home")
+            && quarantine_reason(state, &grant.principal_id).is_none()
+            && state.principals.iter().any(|person| {
+                person.principal_id == grant.principal_id
+                    && (wallet || person.proof_binding_id == grant.proof_binding_id)
+                    && person.kind == PrincipalKind::Human
+                    && person.retired_at.is_none()
+                    && is_admin(person)
+                    && active_passkey(person)
+            })
+    };
+    now != 0
+        && (state.sessions.iter().any(|s| live(s, false))
+            || view.wallet_sessions.iter().any(|s| live(s, true)))
 }
 
 pub fn load_active_session_grant(

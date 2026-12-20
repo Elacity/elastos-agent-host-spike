@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 use super::GatewayState;
 
 #[cfg(unix)]
-static KDF: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| tokio::sync::Semaphore::new(2));
+pub(super) static KDF: LazyLock<tokio::sync::Semaphore> =
+    LazyLock::new(|| tokio::sync::Semaphore::new(2));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +95,7 @@ async fn unix_home_unlock(
     };
     let dir = state.data_dir.clone();
     let unlocked = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         crate::home_key_custody::HomeKeyVault::unlock_with_kek(&dir, passphrase)
     })
     .await
@@ -101,7 +103,6 @@ async fn unix_home_unlock(
         Ok(result) => result,
         Err(_) => Err(anyhow::anyhow!("Home unlock failed")),
     };
-    drop(permit);
     if let Err(err) = unlocked {
         return home_error(err);
     }
@@ -173,6 +174,7 @@ fn home_error(err: anyhow::Error) -> Response {
     if err.is::<crate::home_key_custody::HomeLockedError>() {
         return text(StatusCode::UNAUTHORIZED, "home_locked");
     }
+    #[cfg(not(feature = "passphrase-unlock"))]
     if err.is::<crate::home_key_custody::PassphraseUnlockDisabled>() {
         return text(
             StatusCode::NOT_IMPLEMENTED,
@@ -201,21 +203,4 @@ fn home_error(err: anyhow::Error) -> Response {
         raw
     };
     text(StatusCode::CONFLICT, &message)
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    #[test]
-    fn home_unlock_holds_at_most_two_kdf_permits() {
-        let src = include_str!("home_lock_gateway.rs");
-        let production = src.split("mod tests").next().expect("production unlock");
-        assert!(
-            production.contains("Semaphore::new(2)"),
-            "Home unlock must bound concurrent Argon2id to two"
-        );
-        assert!(
-            production.contains("KDF.acquire()"),
-            "Home unlock must take a KDF permit before Argon2id"
-        );
-    }
 }

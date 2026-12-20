@@ -1240,7 +1240,7 @@ pub async fn revoke_session(
                 }),
             );
             super::gateway::drop_frame_shells_for(&target.principal_id).await;
-            let locked = lock_wallet_when_no_human_remains(&state).await;
+            let locked = lock_wallet_when_no_owner_remains(&state).await;
             let retired = super::gateway::retire_inactive_walletconnect_attempts(&state).await;
             if let Err(err) = locked.and(retired) {
                 return auth_error_response(err);
@@ -1260,7 +1260,7 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
     let mut http_response = match sign_out_session_inner(&state, &headers) {
         Ok((response, principal)) => {
             super::gateway::drop_frame_shells_for(&principal).await;
-            let locked = lock_wallet_when_no_human_remains(&state).await;
+            let locked = lock_wallet_when_no_owner_remains(&state).await;
             let retired = super::gateway::retire_inactive_walletconnect_attempts(&state).await;
             match locked.and(retired) {
                 Ok(()) => Json(response).into_response(),
@@ -1275,13 +1275,13 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
     http_response
 }
 
-pub(in crate::api) async fn lock_wallet_when_no_human_remains(
+pub(in crate::api) async fn lock_wallet_when_no_owner_remains(
     state: &GatewayState,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
-    if !crate::wallet_key_custody::human_sessions_remain(
-        &super::gateway::home_launch_auth_data_dir(&state.data_dir),
-    ) {
+    if !crate::auth::reads::owner_session_remains(&super::gateway::home_launch_auth_data_dir(
+        &state.data_dir,
+    )) {
         crate::lock_home_wallet(&state.data_dir, state.provider_registry.as_deref()).await?;
     }
     // The non-Unix body has no provider lock to await. Yield so this function
@@ -1738,7 +1738,7 @@ async fn passkey_revoke_scoped_inner(
     super::gateway::drop_frame_shells_for(&revoked.principal_id).await;
     // A failed wallet lock still leaves the vault locked. Agent stop, credential
     // removal, WalletConnect retirement and the audit row still run after it.
-    let locked = lock_wallet_when_no_human_remains(state).await;
+    let locked = lock_wallet_when_no_owner_remains(state).await;
     // The agent stop, credential removal and audit row below still run when
     // retiring WalletConnect attempts fails; its error is reported after them.
     let retired = super::gateway::retire_inactive_walletconnect_attempts(state).await;

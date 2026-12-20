@@ -1485,6 +1485,8 @@ mod stab_s5_buy_offer_no_wallet_account;
 mod wallet;
 #[cfg(all(unix, feature = "passphrase-unlock"))]
 mod wallet_key_custody;
+#[cfg(all(unix, feature = "passphrase-unlock"))]
+mod wallet_migration;
 mod wallet_signin;
 
 #[path = "../gateway_home_update/tests.rs"]

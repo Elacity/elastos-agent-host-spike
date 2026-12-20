@@ -86,7 +86,7 @@ pub(crate) async fn open_home_wallet(
         }
     };
     if let Some(registry) = registry {
-        if let Err(err) = push_unlocked_key(registry, &key).await {
+        if let Err(err) = push_unlocked_key(dir, registry, &key).await {
             let _ = stop_provider(dir, Some(registry)).await;
             HomeKeyVault::lock(dir);
             return Err(err);
@@ -99,51 +99,87 @@ pub(crate) fn recovery_archive_envelope_missing(dir: &Path) -> Result<bool> {
     Ok(!present(&archive_envelope_path(dir)?)?)
 }
 
-/// Another live human session keeps the wallet open. A read that cannot
-/// prove one remains does not keep it open.
-pub(crate) fn human_sessions_remain(dir: &Path) -> bool {
-    crate::auth::reads::human_sessions_remain(dir)
+pub(crate) fn load_or_create_wallet_storage_key(dir: &Path) -> Result<Key> {
+    wallet_key_for_archive(dir, None)
 }
 
-pub(crate) fn load_or_create_wallet_storage_key(dir: &Path) -> Result<Key> {
+/// Before replacing the archive envelope, pass the proposed envelope and
+/// KEK while the old vault is open. The old wallet stays usable until the
+/// replacement archive opens. Its first unlock completes the rename.
+pub(crate) fn wallet_key_for_archive(
+    dir: &Path,
+    replacement: Option<(&WrappedHomeKeyEnvelopeV1, &Key)>,
+) -> Result<Key> {
+    // Order: optional Home operation gate, migration mutex, Wallet directory.
+    // Never wait on another process or hold the directory across provider I/O.
     let _guard = home_mutex(&MIGRATIONS, dir)
         .lock()
         .map_err(|_| anyhow!("Home key vault lock poisoned"))?;
     let (hex_path, enc_path) = wallet_paths(dir)?;
+    let directory = open_auth_directory(enc_path.parent().expect("wallet directory"))?;
+    directory.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => {
+            anyhow!("Another process is updating the wallet key. Try again.")
+        }
+        std::fs::TryLockError::Error(err) => err.into(),
+    })?;
     let did = elastos_identity::load_existing_did(dir)?.1;
     let kek = HomeKeyVault::passphrase_kek(dir)?;
-    let legacy = open_legacy(&hex_path)?;
-    let wrapped = present_wallet_key(&enc_path)?
-        .then(|| WrappedHomeKeyEnvelopeV1::read(&enc_path, PURPOSE))
-        .transpose()?;
-    match (legacy, wrapped) {
-        (Some(mut open), Some(envelope)) => {
-            let opened = envelope.open(&did, &kek)?;
-            if let LegacyMaterial::Key(plain) = open.material {
-                ensure!(bool::from(plain.ct_eq(&*opened)), "{MISMATCH}");
-            }
-            finish_wipe(&mut open.held)?;
-            heal_salt(&enc_path, dir, &did, &kek, &opened, envelope.salt)?;
-            Ok(opened)
-        }
-        (Some(mut open), None) => match open.material {
-            LegacyMaterial::Key(plain) => {
-                let key = store_key(&enc_path, dir, &did, &kek, &plain)?;
-                finish_wipe(&mut open.held)?;
-                Ok(key)
-            }
-            LegacyMaterial::InterruptedWipe => anyhow::bail!("{LEGACY_KEY}"),
-        },
-        (None, Some(envelope)) => {
-            let opened = envelope.open(&did, &kek)?;
-            heal_salt(&enc_path, dir, &did, &kek, &opened, envelope.salt)?;
-            Ok(opened)
-        }
-        (None, None) => {
-            refuse_fresh_key_when_store_exists(dir)?;
-            store_key(&enc_path, dir, &did, &kek, &fresh_key())
-        }
+    let archive = WrappedHomeKeyEnvelopeV1::read(&archive_envelope_path(dir)?, ARCHIVE_PURPOSE)?;
+    let current = archive.open(&did, &kek)?;
+    if let Some((next, next_kek)) = replacement {
+        ensure!(
+            bool::from(current.ct_eq(&*next.open(&did, next_kek)?)),
+            "The replacement archive uses a different key."
+        );
     }
+    let pending = enc_path.with_extension("next.enc");
+    let mut legacy = open_legacy(&hex_path)?;
+    let key = if present_wallet_key(&enc_path)? {
+        let envelope = WrappedHomeKeyEnvelopeV1::read(&enc_path, PURPOSE)?;
+        let (opened, promote) = match envelope.open(&did, &kek) {
+            Ok(key) => (key, false),
+            Err(_) if present_wallet_key(&pending)? => {
+                let next = WrappedHomeKeyEnvelopeV1::read(&pending, PURPOSE)?;
+                let key = next.open(&did, &kek)?;
+                ensure!(
+                    next.salt == archive.salt && envelope.same_key(&next),
+                    "{MISMATCH}"
+                );
+                (key, true)
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(LegacyMaterial::Key(plain)) = legacy.as_ref().map(|open| &open.material) {
+            ensure!(bool::from(plain.ct_eq(&*opened)), "{MISMATCH}");
+        }
+        if promote {
+            std::fs::rename(&pending, &enc_path)?;
+            directory.sync_all()?;
+        } else if envelope.salt != archive.salt {
+            store_key(&enc_path, archive.salt, &did, &kek, &opened)?;
+        }
+        opened
+    } else {
+        ensure!(!present_wallet_key(&pending)?, "{STORE_NEEDS_KEY}");
+        match legacy.as_ref().map(|open| &open.material) {
+            Some(LegacyMaterial::Key(plain)) => {
+                store_key(&enc_path, archive.salt, &did, &kek, plain)?
+            }
+            Some(LegacyMaterial::InterruptedWipe) => anyhow::bail!("{LEGACY_KEY}"),
+            None => {
+                refuse_fresh_key_when_store_exists(dir)?;
+                store_key(&enc_path, archive.salt, &did, &kek, &fresh_key())?
+            }
+        }
+    };
+    if let Some(open) = &mut legacy {
+        finish_wipe(&mut open.held)?;
+    }
+    if let Some((next, next_kek)) = replacement {
+        store_key(&pending, next.salt, &did, next_kek, &key)?;
+    }
+    Ok(key)
 }
 
 #[derive(Deserialize)]
@@ -222,6 +258,7 @@ fn archive_envelope_path(dir: &Path) -> Result<PathBuf> {
     )
 }
 
+#[cfg(all(test, feature = "passphrase-unlock"))]
 fn archive_salt(dir: &Path) -> Result<[u8; 16]> {
     Ok(WrappedHomeKeyEnvelopeV1::read(&archive_envelope_path(dir)?, ARCHIVE_PURPOSE)?.salt)
 }
@@ -359,28 +396,14 @@ fn fresh_key() -> Key {
     Zeroizing::new(raw)
 }
 
-fn store_key(path: &Path, dir: &Path, did: &str, kek: &Key, key: &Key) -> Result<Key> {
+fn store_key(path: &Path, salt: [u8; 16], did: &str, kek: &Key, key: &Key) -> Result<Key> {
     write_secret_json_atomic(
         path,
-        &WrappedHomeKeyEnvelopeV1::wrap((PURPOSE, did), archive_salt(dir)?, kek, key)?,
+        &WrappedHomeKeyEnvelopeV1::wrap((PURPOSE, did), salt, kek, key)?,
     )?;
     let verified = WrappedHomeKeyEnvelopeV1::read(path, PURPOSE)?.open(did, kek)?;
     ensure!(bool::from(key.ct_eq(&*verified)), "{MISMATCH}");
     Ok(verified)
-}
-
-fn heal_salt(
-    path: &Path,
-    dir: &Path,
-    did: &str,
-    kek: &Key,
-    key: &Key,
-    salt: [u8; 16],
-) -> Result<()> {
-    if salt == archive_salt(dir)? {
-        return Ok(());
-    }
-    store_key(path, dir, did, kek, key).map(|_| ())
 }
 
 fn finish_wipe(held: &mut HeldLegacy) -> Result<()> {
@@ -448,15 +471,15 @@ fn unlock_request(key: &Key) -> WipingJson {
     request
 }
 
-async fn push_unlocked_key(registry: &ProviderRegistry, key: &Key) -> Result<()> {
+async fn push_unlocked_key(dir: &Path, registry: &ProviderRegistry, key: &Key) -> Result<()> {
     let request = unlock_request(key);
-    send_registry(registry, &request).await
+    send_registry(dir, registry, &request).await
 }
 
-async fn send_registry(registry: &ProviderRegistry, request: &Value) -> Result<()> {
+async fn send_registry(dir: &Path, registry: &ProviderRegistry, request: &Value) -> Result<()> {
     match tokio::time::timeout(ACK_TIMEOUT, registry.send_raw("wallet", request)).await {
         Ok(Ok(response)) => accepted(&response),
-        Ok(Err(ProviderError::NoProvider(_))) => Ok(()),
+        Ok(Err(ProviderError::NoProvider(_))) => send_remembered(dir, request).await,
         Ok(Err(_)) => anyhow::bail!("wallet provider refused the request"),
         Err(_) => anyhow::bail!("wallet provider did not acknowledge the request"),
     }
@@ -494,7 +517,7 @@ async fn stop_provider(dir: &Path, registry: Option<&ProviderRegistry>) -> Resul
     let held = remembered_bridge(dir);
     let request = json!({"op": "lock"});
     let sent = match registry {
-        Some(registry) => send_registry(registry, &request).await,
+        Some(registry) => send_registry(dir, registry, &request).await,
         None => send_remembered(dir, &request).await,
     };
     if sent.is_ok() {
@@ -574,6 +597,112 @@ mod tests {
         let zeros = vec![0u8; len];
         file.write_all(&zeros).unwrap();
         path
+    }
+
+    #[test]
+    fn wallet_migration_refuses_a_busy_directory_before_writing_or_wiping() {
+        let (_home, dir) = unlocked_home();
+        let (plain, enc) = wallet_paths(&dir).unwrap();
+        let other = open_auth_directory(enc.parent().unwrap()).unwrap();
+        other.try_lock().unwrap();
+        for legacy in [false, true] {
+            if legacy {
+                write_hex(&dir, &"11".repeat(32));
+            }
+            let result = load_or_create_wallet_storage_key(&dir);
+            assert_eq!(
+                result.err().map(|e| e.to_string()).as_deref(),
+                Some("Another process is updating the wallet key. Try again.")
+            );
+            assert!(!enc.exists());
+        }
+        assert!(std::fs::read_to_string(&plain).unwrap() == "11".repeat(32));
+        drop(other);
+        let migrated = load_or_create_wallet_storage_key(&dir).unwrap();
+        assert!(bool::from(migrated.ct_eq(&[0x11; 32])));
+        assert!(!plain.exists());
+    }
+
+    #[test]
+    fn wallet_reopens_after_archive_kek_rotation_and_restart() {
+        let (_home, dir) = unlocked_home();
+        let original = load_or_create_wallet_storage_key(&dir).unwrap();
+        let (_, enc) = wallet_paths(&dir).unwrap();
+        let did = elastos_identity::load_existing_did(&dir).unwrap().1;
+        let archive = HomeKeyVault::archive_key(&dir).unwrap();
+        let next = Zeroizing::new("a different Home passphrase".to_owned());
+        let salt = [17; 16];
+        let kek = next.clone().derive_passphrase_kek(&salt).unwrap();
+        let replacement =
+            WrappedHomeKeyEnvelopeV1::wrap((ARCHIVE_PURPOSE, &did), salt, &kek, &archive).unwrap();
+        let before = std::fs::read(&enc).unwrap();
+        wallet_key_for_archive(&dir, Some((&replacement, &kek))).unwrap();
+        assert!(std::fs::read(&enc).unwrap() == before);
+        assert!(bool::from(
+            original.ct_eq(&*load_or_create_wallet_storage_key(&dir).unwrap())
+        ));
+        write_secret_json_atomic(&archive_envelope_path(&dir).unwrap(), &replacement).unwrap();
+        HomeKeyVault::lock(&dir);
+        HomeKeyVault::unlock_with_kek(&dir, next).unwrap();
+        let reopened = load_or_create_wallet_storage_key(&dir).unwrap();
+        assert!(bool::from(original.ct_eq(&*reopened)));
+        assert!(!enc.with_extension("next.enc").exists());
+        assert!(bool::from(
+            original.ct_eq(
+                &*WrappedHomeKeyEnvelopeV1::read(&enc, PURPOSE)
+                    .unwrap()
+                    .open(&did, &kek)
+                    .unwrap()
+            )
+        ));
+    }
+
+    #[test]
+    fn wallet_rewrap_refuses_an_unrelated_archive_before_staging() {
+        let (_home, dir) = unlocked_home();
+        let did = elastos_identity::load_existing_did(&dir).unwrap().1;
+        let (_, enc) = wallet_paths(&dir).unwrap();
+        let kek = fresh_key();
+        let other =
+            WrappedHomeKeyEnvelopeV1::wrap((ARCHIVE_PURPOSE, &did), [42; 16], &kek, &fresh_key())
+                .unwrap();
+        let refused = wallet_key_for_archive(&dir, Some((&other, &kek)));
+        assert_eq!(
+            refused.err().unwrap().to_string(),
+            "The replacement archive uses a different key."
+        );
+        assert!(!enc.exists());
+        assert!(!enc.with_extension("next.enc").exists());
+    }
+
+    #[test]
+    fn wallet_rotation_refuses_a_different_staged_key_or_salt() {
+        let (_home, dir) = unlocked_home();
+        let key = load_or_create_wallet_storage_key(&dir).unwrap();
+        let did = elastos_identity::load_existing_did(&dir).unwrap().1;
+        let (_, enc) = wallet_paths(&dir).unwrap();
+        let pending = enc.with_extension("next.enc");
+        let before = std::fs::read(&enc).unwrap();
+        let next = Zeroizing::new("replacement passphrase".to_owned());
+        let salt = [15; 16];
+        let kek = next.clone().derive_passphrase_kek(&salt).unwrap();
+        let archive = HomeKeyVault::archive_key(&dir).unwrap();
+        let replacement =
+            WrappedHomeKeyEnvelopeV1::wrap((ARCHIVE_PURPOSE, &did), salt, &kek, &archive).unwrap();
+        write_secret_json_atomic(&archive_envelope_path(&dir).unwrap(), &replacement).unwrap();
+        HomeKeyVault::lock(&dir);
+        HomeKeyVault::unlock_with_kek(&dir, next).unwrap();
+        for (candidate, candidate_salt) in [(fresh_key(), salt), (key, [16; 16])] {
+            store_key(&pending, candidate_salt, &did, &kek, &candidate).unwrap();
+            let err = load_or_create_wallet_storage_key(&dir).err().unwrap();
+            assert_eq!(err.to_string(), MISMATCH);
+            assert!(std::fs::read(&enc).unwrap() == before);
+            assert!(pending.exists());
+        }
+        std::fs::remove_file(&enc).unwrap();
+        let err = load_or_create_wallet_storage_key(&dir).err().unwrap();
+        assert_eq!(err.to_string(), STORE_NEEDS_KEY);
+        assert!(!enc.exists());
     }
 
     #[test]

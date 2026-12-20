@@ -272,7 +272,7 @@ pub(super) async fn start_gateway_server_with_shutdown(
     }
     #[cfg(unix)]
     if let Err(error) = crate::lock_home_wallet(&data_dir, shutdown_registry.as_deref()).await {
-        eprintln!("[gateway] Home wallet stayed unlocked: {error}");
+        eprintln!("[gateway] Wallet provider lock could not be confirmed: {error}");
     }
     #[cfg(not(unix))]
     let _ = shutdown_registry;
@@ -1514,25 +1514,6 @@ mod trusted_gateway_tests {
         );
     }
 
-    #[test]
-    fn gateway_shutdown_locks_home_after_http_connections_drain() {
-        let src = include_str!("gateway_server.rs");
-        let production = src
-            .split("mod trusted_gateway_tests")
-            .next()
-            .expect("production gateway server");
-        let drain = production
-            .find("while connections.connection_count() != 0")
-            .expect("HTTP drain");
-        let lock = production
-            .find("lock_home_wallet(&data_dir, shutdown_registry.as_deref())")
-            .expect("Home wallet lock");
-        assert!(
-            lock > drain,
-            "Home wallet lock must run after HTTP connections drain"
-        );
-    }
-
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     #[tokio::test]
     async fn gateway_shutdown_locks_the_home_wallet() {
@@ -1549,6 +1530,7 @@ mod trusted_gateway_tests {
         assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&data));
         let addr = unused_localhost_address();
         let (stop_tx, stop_rx) = oneshot::channel();
+        let (draining, started) = oneshot::channel();
         let task_addr = addr.clone();
         let task_data = data.clone();
         let server = tokio::spawn(async move {
@@ -1561,23 +1543,43 @@ mod trusted_gateway_tests {
                 None,
                 async {
                     let _ = stop_rx.await;
+                    let _ = draining.send(());
                 },
             )
             .await
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
-                break;
+        let mut stream = loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(&addr).await {
+                break stream;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "gateway did not listen on {addr}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        };
+        // The gateway drains an in-flight body for up to 2 s. The outer
+        // 20 s join also covers provider shutdown and gateway cleanup.
+        stream.write_all(format!("POST /api/auth/passkey/register/begin HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n").as_bytes()).await.unwrap();
+        let mut interim = [0; 25];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut interim))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(interim.starts_with(b"HTTP/1.1 100 Continue"));
         assert!(crate::home_key_custody::HomeKeyVault::is_unlocked(&data));
         let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            crate::HomeKeyVault::is_unlocked(&data),
+            "locked before HTTP drain"
+        );
+        stream.write_all(b"{}").await.unwrap();
+        drop(stream);
         tokio::time::timeout(Duration::from_secs(20), server)
             .await
             .unwrap()

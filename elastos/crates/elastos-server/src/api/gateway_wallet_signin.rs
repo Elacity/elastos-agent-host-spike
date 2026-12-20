@@ -161,7 +161,7 @@ pub(super) async fn method_complete(
             super::drop_frame_shells_for(&a.principal_id).await;
         }
         let locked = if result["status"] == "removed" {
-            super::super::auth_gateway::lock_wallet_when_no_human_remains(&state).await
+            super::super::auth_gateway::lock_wallet_when_no_owner_remains(&state).await
         } else {
             Ok(())
         };
@@ -298,7 +298,7 @@ pub(super) async fn cancel(
         if let Some(principal) = revoked {
             super::drop_frame_shells_for(&principal).await;
         }
-        let locked = super::super::auth_gateway::lock_wallet_when_no_human_remains(&state).await;
+        let locked = super::super::auth_gateway::lock_wallet_when_no_owner_remains(&state).await;
         let retired = gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await;
         locked?;
         retired?;

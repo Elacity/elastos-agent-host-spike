@@ -26,9 +26,12 @@ pub fn probe_platform_kek() -> PlatformKekAvailability {
 pub(crate) const PASSPHRASE_UNLOCK_DISABLED: &str =
     "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)";
 
+#[cfg(not(feature = "passphrase-unlock"))]
 #[derive(Debug)]
 pub(crate) struct PassphraseUnlockDisabled;
+#[cfg(not(feature = "passphrase-unlock"))]
 impl std::error::Error for PassphraseUnlockDisabled {}
+#[cfg(not(feature = "passphrase-unlock"))]
 impl std::fmt::Display for PassphraseUnlockDisabled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(PASSPHRASE_UNLOCK_DISABLED)
@@ -101,6 +104,10 @@ impl WrappedHomeKeyEnvelopeV1 {
             return Err(UnsupportedHomePassphraseSettings.into());
         }
         Ok(e)
+    }
+
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        self.key_fingerprint == other.key_fingerprint
     }
 
     fn aad(&self, did: &str) -> Result<Vec<u8>> {
@@ -265,6 +272,7 @@ impl HomeKeyVault {
             .contains_key(&home_key(dir))
     }
 
+    #[cfg(unix)]
     pub(crate) fn passphrase_kek(dir: &Path) -> Result<Key> {
         let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
         let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
