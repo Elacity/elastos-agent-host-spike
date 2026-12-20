@@ -182,13 +182,18 @@ impl<const WEB: bool> ContractCarrier<WEB> {
         let (sender_key, sender_did) = elastos_identity::derive_did(&seed);
         seed[31] ^= 0xff;
         let (receiver_key, receiver_did) = elastos_identity::derive_did(&seed);
-        if let Some((port, _)) = &gateway {
+        if let Some((port, ca)) = &gateway {
+            std::fs::write(sender_dir.path().join("gateway-test-ca.pem"), ca).unwrap();
+            std::fs::write(receiver_dir.path().join("config.toml"), format!(
+                "[[carrier.web_gateway.allowlist]]\norigin='https://localhost:{port}'\ngateway_did='{}'\npeer_dids=['{sender_did}']",
+                unknown_did()
+            )).unwrap();
             std::fs::write(sender_dir.path().join("config.toml"), format!(
                 "[[carrier.web_gateway.allowlist]]\norigin='https://localhost:{port}'\ngateway_did='{}'\npeer_dids=['{receiver_did}']",
                 unknown_did()
             )).unwrap();
         }
-        let mut sender_node = start_isolated_carrier_node_with_registry(
+        let sender_node = start_isolated_carrier_node_with_registry(
             &sender_key,
             &sender_did,
             sender_dir.path().to_path_buf(),
@@ -222,10 +227,7 @@ impl<const WEB: bool> ContractCarrier<WEB> {
             .iter()
             .any(|item| matches!(item, iroh::TransportAddr::Ip(_))));
         let gateway_port = gateway.as_ref().map(|(port, _)| *port);
-        if WEB {
-            let client = Arc::get_mut(sender_node.web_gateway.as_mut().unwrap()).unwrap();
-            client.ca = Some(gateway.unwrap().1);
-        } else {
+        if !WEB {
             sender_node.memory_lookup.add_endpoint_info(address.clone());
         }
         let receiver_address = address
@@ -1361,5 +1363,87 @@ async fn web_gateway_peer_did_without_direct_route() -> anyhow::Result<()> {
         _ = server => panic!("listener stopped"),
     }
     carrier.stop().await;
+    Ok(())
+}
+
+// Keep this row self-contained so it also builds on Unit 7. The peer uses
+// the public signing primitives independently of the gateway implementation.
+#[cfg(unix)]
+#[tokio::test]
+async fn web_gateway_unit_seven_signed_peer_reply() -> anyhow::Result<()> {
+    use crate::crypto::{domain_separated_sign, verify_signed_json_envelope_against_dids};
+    use axum::{body::Bytes, routing, Router};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let dir = tempfile::tempdir()?;
+    let tls =
+        elastos_tls::load_or_create_tls_config(dir.path(), crate::tls_provider::process_provider())
+            .await?;
+    std::fs::copy(
+        dir.path().join("ca.pem"),
+        dir.path().join("gateway-test-ca.pem"),
+    )?;
+    let (key, sender) = elastos_identity::derive_did(&[31; 32]);
+    let (signer, peer) = elastos_identity::derive_did(&[32; 32]);
+    std::fs::write(dir.path().join("config.toml"), format!(
+        "[[carrier.web_gateway.allowlist]]\norigin='https://localhost:{port}'\ngateway_did='{}'\npeer_dids=['{peer}']", unknown_did()
+    ))?;
+    let contract = CurrentCarrier::new().await;
+    let registry = &contract.sender_registry;
+    // Replace the contract sender with an isolated node whose address book is empty.
+    let node = start_isolated_carrier_node_with_registry(
+        &key,
+        &sender,
+        dir.path().into(),
+        Some(Arc::downgrade(registry)),
+    )
+    .await?;
+    registry
+        .set_carrier_invoker(Arc::new(
+            CarrierProviderInvoker::with_carrier_node_and_registry(&node, Arc::downgrade(registry)),
+        ))
+        .await;
+    let target = peer.clone();
+    let app = Router::new().route(
+        "/",
+        routing::post(move |bytes: Bytes| async move {
+            let (mut request, _) = verify_signed_json_envelope_against_dids(
+                &bytes,
+                "elastos.carrier.web-gateway.request/v1",
+                std::slice::from_ref(&sender),
+            )
+            .unwrap();
+            let payload = &mut request["payload"];
+            assert_eq!(payload["target_did"], target);
+            assert_eq!(payload["sender_did"], sender);
+            payload["sender_did"] = json!(target);
+            payload["target_did"] = json!(sender);
+            let result = br#"{"ok":true,"result":{"data":{"body":"b2s="}}}"#;
+            payload["body"] = json!(base64::engine::general_purpose::STANDARD.encode(result));
+            let (signature, signer_did) = domain_separated_sign(
+                &signer,
+                "elastos.carrier.web-gateway.response/v1",
+                &serde_json::to_vec(payload).unwrap(),
+            );
+            axum::Json(json!({"payload":payload,"signature":signature,"signer_did":signer_did}))
+        }),
+    );
+    let server = axum_server::from_tcp_rustls(listener, tls)?.serve(app.into_make_service());
+    let result = tokio::select! {
+        result = contract.request_reply(&peer, b"ok") => result,
+        _ = server => panic!("test gateway stopped"),
+    };
+    node.shutdown().await;
+    if let Ok(reply) = &result {
+        assert_no_topology(&reply.answer, &contract);
+        assert!(!reply.answer.to_string().contains("localhost"));
+        assert!(!reply.answer.to_string().contains(&port.to_string()));
+    }
+    contract.stop().await;
+    assert_eq!(
+        result.expect("expected a signed reply over HTTPS").bytes,
+        b"ok"
+    );
     Ok(())
 }

@@ -2381,6 +2381,8 @@ async fn start_carrier_node_with_network(
             .parse::<std::net::SocketAddr>()
             .context("default Carrier bind address must parse")?,
     );
+    // Finish all fallible HTTPS setup before starting any relay or peer actor.
+    let prepared = web_gateway::Listener::prepare(&data_dir, web_binding).await?;
     let relay_server = relay::configured_server(&data_dir).await?;
     let endpoint = match bind_carrier_endpoint_with_pin(
         secret_key,
@@ -2491,9 +2493,11 @@ async fn start_carrier_node_with_network(
         peers: gossip_state.lock().await.peers.clone(),
         request_serial: Arc::new(Mutex::new(())),
     });
-    let web_receiver = web_gateway::Receiver(file_handler.clone());
-    let web_listener =
-        web_gateway::Listener::start(&data_dir, web_binding, web_receiver.clone()).await?;
+    let web_receiver = web_gateway::Receiver {
+        handler: file_handler.clone(),
+        gateway: web_gateway.clone(),
+    };
+    let web_listener = prepared.map(|listener| listener.start(web_receiver.clone()));
     let router = Router::builder(endpoint.clone())
         .accept(CARRIER_ALPN, file_handler)
         .accept(OPERATOR_ALPN, operator_handler)
@@ -11585,8 +11589,11 @@ pub(crate) mod tests {
         message
     }
 
-    pub(crate) async fn shutdown_test_carrier_node(node: CarrierNode) {
+    pub(crate) async fn shutdown_test_carrier_node(mut node: CarrierNode) {
         let (tasks, gossip) = node.gossip_state.lock().await.close();
+        if let Some(listener) = node.web_listener.take() {
+            listener.stop().await;
+        }
         for task in tasks {
             task.abort();
             let _ = task.await;

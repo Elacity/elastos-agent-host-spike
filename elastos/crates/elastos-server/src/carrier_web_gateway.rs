@@ -3,6 +3,7 @@ use super::*;
 use crate::crypto::{self, encode_signing_key_did};
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
+use peer_wire::reply_wait;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use web_gateway_policy::{build_pinned_gateway_client, AllowlistEntry};
@@ -12,44 +13,12 @@ const RESPONSE: &str = "elastos.carrier.web-gateway.response/v1";
 const TTL: u64 = 60;
 const SKEW: u64 = 30;
 
-fn reply_wait(service: &str) -> Duration {
-    if service == "model" {
-        CARRIER_PROVIDER_REPLY_WAIT
-    } else {
-        carrier_provider_response_timeout()
-    }
-}
-
 fn reply_bound(service: &str, op: &str, request: &Value, transfer: &str) -> (bool, usize) {
-    if transfer == "json"
-        && service == crate::collaboration_history::HISTORY_PROVIDER
-        && op == "read"
-    {
-        return (
-            false,
-            crate::collaboration_history::MAX_HISTORY_CARRIER_REPLY_BYTES,
-        );
-    }
-    if transfer == "json"
-        && service == crate::collaboration_transport::SHARED_PROVIDER
-        && op == "deliver"
-    {
-        return (
-            false,
-            crate::collaboration_transport::MAX_SHARED_CARRIER_REPLY_BYTES,
-        );
-    }
-    if request["bounded_read"] == true {
-        return (false, CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES as usize);
-    }
-    if service == "content" && op == "fetch" {
-        let max = request["whole_max_bytes"].as_u64().unwrap_or(u64::MAX);
-        return (
-            true,
-            whole_content_reply_bound(max).min(CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES) as usize,
-        );
-    }
-    (false, CARRIER_PROVIDER_REPLY_MAX_BYTES as usize)
+    let (whole, limit) = peer_wire::reply_bound(service, op, request, transfer == "json");
+    (
+        whole,
+        limit.unwrap_or(CARRIER_PROVIDER_REPLY_MAX_BYTES) as usize,
+    )
 }
 
 fn reply_wire(limit: usize) -> usize {
@@ -162,14 +131,20 @@ impl Payload {
         Ok(p)
     }
 
-    async fn answer(
+    async fn answer(&self, response: reqwest::Response, bound: (bool, usize)) -> Result<Value> {
+        self.answer_with_budget(response, bound, &CARRIER_REPLY_BUDGET)
+            .await
+    }
+
+    async fn answer_with_budget(
         &self,
         mut response: reqwest::Response,
         (whole, limit): (bool, usize),
+        budget_source: &tokio::sync::Semaphore,
     ) -> Result<Value> {
         anyhow::ensure!(response.status() == StatusCode::OK, "Request refused");
         // Whole files hold the shared content slots. Other replies pay for each received byte.
-        let mut budget = CARRIER_REPLY_BUDGET.try_acquire_many(0)?;
+        let mut budget = budget_source.try_acquire_many(0)?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             anyhow::ensure!(
@@ -177,7 +152,11 @@ impl Payload {
                 "Reply too large"
             );
             if !whole {
-                budget.merge(CARRIER_REPLY_BUDGET.try_acquire_many(chunk.len() as u32)?);
+                budget.merge(
+                    budget_source
+                        .try_acquire_many(chunk.len() as u32)
+                        .context("Reply memory limit reached")?,
+                );
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -196,7 +175,7 @@ pub(crate) struct WebGatewayClient {
     key: SigningKey,
     pub(super) routes: HashMap<String, Arc<AllowlistEntry>>,
     #[cfg(test)]
-    pub(crate) ca: Option<String>,
+    ca: Option<String>,
 }
 
 impl WebGatewayClient {
@@ -214,7 +193,7 @@ impl WebGatewayClient {
             key: key.clone(),
             routes,
             #[cfg(test)]
-            ca: None,
+            ca: std::fs::read_to_string(dir.join("gateway-test-ca.pem")).ok(),
         };
         Ok((!gateway.routes.is_empty()).then(|| Arc::new(gateway)))
     }
@@ -310,15 +289,34 @@ impl Recent {
         Ok(())
     }
 
+    fn lock_error(error: std::io::Error) -> anyhow::Error {
+        let cause = if error.kind() == std::io::ErrorKind::WouldBlock {
+            "History busy"
+        } else {
+            "Cannot lock message history"
+        };
+        anyhow::Error::new(error).context(cause)
+    }
+
     // Hold only the history lock, on a blocking worker. A stable lock file
     // serializes the read and atomic replacement even across receiver restarts.
     fn persist(dir: &Path, p: &Payload) -> Result<()> {
-        let lock = std::fs::File::options()
+        let mut options = std::fs::File::options();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let lock = options
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join(".gateway-history.lock"))?;
-        let _lock = crate::host_lock::FileLock::try_exclusive(lock).context("History busy")?;
+            .open(dir.join(".gateway-history.lock"))
+            .context("Cannot open message history lock")?;
+        // The state guard is released first. Wait up to 2 s for the last
+        // writer, then recheck expiry under the lock before saving the nonce.
+        let _lock = crate::host_lock::FileLock::exclusive_within(lock, Duration::from_secs(2))
+            .map_err(Self::lock_error)?;
         let path = dir.join("gateway-history.json");
         let mut recent = match std::fs::File::open(&path) {
             Ok(file) => {
@@ -337,13 +335,25 @@ impl Recent {
 }
 
 #[derive(Clone)]
-pub struct Receiver(pub(super) FileHandler);
+pub struct Receiver {
+    pub(super) handler: FileHandler,
+    pub(super) gateway: Option<Arc<WebGatewayClient>>,
+}
 
 impl Receiver {
-    /// The caller supplies the expected device from its authenticated peer binding.
+    fn check_sender(gateway: Option<&WebGatewayClient>, sender: &str) -> Result<()> {
+        anyhow::ensure!(
+            gateway.is_some_and(|web| web.routes.contains_key(sender)),
+            "Sender is not approved"
+        );
+        Ok(())
+    }
+
+    /// Check the expected sender against this Home's routes before opening the message.
     pub async fn receive(&self, sender: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         use peer_receive::CarrierPeerRequestHooks as _;
-        let h = &self.0;
+        let h = &self.handler;
+        Self::check_sender(self.gateway.as_deref(), sender)?;
         let (key, inbox) = {
             let state = h.gossip_state.lock().await;
             anyhow::ensure!(!state.closed, "Device unavailable");
@@ -358,6 +368,8 @@ impl Receiver {
         transport.did_messages = Some(inbox);
         let dir = h.data_dir.clone();
         p.body.clear();
+        // Claim before dispatch. A provider error may follow an effect, so
+        // retrying the same signed request would risk a second delivery.
         let p = tokio::task::spawn_blocking(move || {
             Recent::persist(&dir, &p)?;
             Ok::<_, anyhow::Error>(p)
@@ -375,6 +387,18 @@ impl Receiver {
 pub(super) struct Listener {
     handle: axum_server::Handle<std::net::SocketAddr>,
     task: tokio::task::JoinHandle<()>,
+}
+
+pub(super) struct Prepared {
+    server: axum_server::Server<std::net::SocketAddr, axum_server::tls_rustls::RustlsAcceptor>,
+    client: Arc<WebGatewayClient>,
+}
+
+// An isolated test can keep its ephemeral port reserved from configuration
+// through startup. Only the task starting that node can use its socket.
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    static TEST_SOCKET: std::net::TcpListener;
 }
 
 impl Drop for Listener {
@@ -411,30 +435,47 @@ impl Listener {
         Ok(Some((port, client)))
     }
 
-    pub(super) async fn start(
+    pub(super) async fn prepare(
         dir: &Path,
         binding: Option<(u16, Arc<WebGatewayClient>)>,
-        receiver: Receiver,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Prepared>> {
         let Some((port, client)) = binding else {
             return Ok(None);
         };
-        let socket = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+        let bind = || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port));
+        #[cfg(all(test, unix))]
+        let bind = || {
+            TEST_SOCKET
+                .try_with(|socket| {
+                    assert_eq!(socket.local_addr()?.port(), port);
+                    socket.try_clone()
+                })
+                .unwrap_or_else(|_| bind())
+        };
+        let socket = bind().context("Cannot bind delivery port")?;
         socket.set_nonblocking(true)?;
         let tls =
             elastos_tls::load_or_create_tls_config(dir, crate::tls_provider::process_provider())
-                .await?;
-        let app = gateway_router(client, move |sender, bytes| async move {
+                .await
+                .context("Cannot prepare delivery certificate")?;
+        let server = axum_server::from_tcp_rustls(socket, tls)?;
+        Ok(Some(Prepared { server, client }))
+    }
+}
+
+impl Prepared {
+    pub(super) fn start(self, receiver: Receiver) -> Listener {
+        let app = gateway_router(self.client, move |sender, bytes| async move {
             receiver.receive(&sender, &bytes).await
         });
         let handle = axum_server::Handle::new();
-        let server = axum_server::from_tcp_rustls(socket, tls)?.handle(handle.clone());
+        let server = self.server.handle(handle.clone());
         let task = tokio::spawn(async move {
             if server.serve(app.into_make_service()).await.is_err() {
                 warn!("Device delivery stopped");
             }
         });
-        Ok(Some(Self { handle, task }))
+        Listener { handle, task }
     }
 }
 
@@ -459,11 +500,9 @@ where
                     .map_err(|_| Status::REQUEST_TIMEOUT)?
                     .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
             let signer: Signer = serde_json::from_slice(&bytes).map_err(|_| Status::BAD_REQUEST)?;
-            let (peer, _) = client
-                .routes
-                .get_key_value(&signer.signer_did)
-                .ok_or(Status::FORBIDDEN)?;
-            receive(peer.clone(), bytes)
+            Receiver::check_sender(Some(&client), &signer.signer_did)
+                .map_err(|_| Status::FORBIDDEN)?;
+            receive(signer.signer_did, bytes)
                 .await
                 .map_err(|_| Status::FORBIDDEN)
         }),
@@ -648,13 +687,16 @@ async fn web_gateway_long_reply() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[tokio::test]
 async fn web_gateway_restarts_and_stops() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (key, did) = elastos_identity::derive_did(&[15; 32]);
     let (peer, sender) = elastos_identity::derive_did(&[16; 32]);
     let registry = Arc::new(ProviderRegistry::new());
+    std::fs::write(dir.path().join("config.toml"), format!(
+        "[[carrier.web_gateway.allowlist]]\norigin='https://localhost'\ngateway_did='{did}'\npeer_dids=['{sender}']"
+    ))?;
     let start = || {
         start_isolated_carrier_node_with_registry(
             &key,
@@ -690,26 +732,29 @@ async fn web_gateway_restarts_and_stops() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[tokio::test]
 async fn web_gateway_runtime_https() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (key, did) = elastos_identity::derive_did(&[20; 32]);
     let (peer, sender) = elastos_identity::derive_did(&[21; 32]);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = socket.local_addr()?.port();
     std::fs::write(dir.path().join("config.toml"), format!(
         "[carrier]\nweb_gateway_port={port}\n[[carrier.web_gateway.allowlist]]\norigin='https://localhost:{port}'\ngateway_did='{did}'\npeer_dids=['{sender}']"
     ))?;
     let registry = Arc::new(ProviderRegistry::new());
-    let node = start_isolated_carrier_node_with_registry(
-        &key,
-        &did,
-        dir.path().into(),
-        Some(Arc::downgrade(&registry)),
-    )
-    .await?;
+    let node = TEST_SOCKET
+        .scope(
+            socket,
+            start_isolated_carrier_node_with_registry(
+                &key,
+                &did,
+                dir.path().into(),
+                Some(Arc::downgrade(&registry)),
+            ),
+        )
+        .await?;
     let ca = std::fs::read_to_string(dir.path().join("ca.pem")).expect("runtime TLS receiver");
     let client = build_pinned_gateway_client(
         &node.web_gateway.as_ref().unwrap().routes[&sender],
@@ -718,7 +763,7 @@ async fn web_gateway_runtime_https() -> Result<()> {
     .await?;
     let post = |bytes| {
         client
-            .post(format!("https://localhost:{port}"))
+            .post(format!("https://127.0.0.1:{port}"))
             .body(bytes)
             .send()
     };
@@ -749,6 +794,19 @@ async fn web_gateway_runtime_https() -> Result<()> {
             .len(),
         1
     );
+    let mut second = p.clone();
+    second.nonce[0] = 2;
+    let mut third = p.clone();
+    third.nonce[0] = 3;
+    let (left, right) = tokio::join!(
+        post(second.sign(&peer, REQUEST)?),
+        post(third.sign(&peer, REQUEST)?)
+    );
+    let bound = (false, CARRIER_PROVIDER_REPLY_MAX_BYTES as usize);
+    second.answer(left?, bound).await?;
+    third.answer(right?, bound).await?;
+    let inbox = node.gossip_state.lock().await.did_messages.clone();
+    assert_eq!(inbox.lock().unwrap().len(), 3);
     node.shutdown().await;
     assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -756,7 +814,7 @@ async fn web_gateway_runtime_https() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[test]
 fn web_gateway_history_reopens() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -818,6 +876,32 @@ async fn web_gateway_http_admission() -> Result<()> {
         "[[carrier.web_gateway.allowlist]]\norigin='https://example.org'\ngateway_did='{local}'\npeer_dids=['{sender}']"
     ))?;
     let client = WebGatewayClient::load(dir.path(), &key)?.unwrap();
+    Receiver::check_sender(Some(&client), &sender)?;
+    for candidate in [
+        sender.to_uppercase(),
+        sender.replacen("did", "Did", 1),
+        format!("{sender}?"),
+        format!("{sender}#"),
+        String::new(),
+        ".".into(),
+        "..".into(),
+        "::1".into(),
+        "peerDids".into(),
+        "peers".into(),
+    ] {
+        assert_eq!(
+            Receiver::check_sender(Some(&client), &candidate)
+                .unwrap_err()
+                .to_string(),
+            "Sender is not approved"
+        );
+    }
+    assert_eq!(
+        Receiver::check_sender(None, &sender)
+            .unwrap_err()
+            .to_string(),
+        "Sender is not approved"
+    );
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let ready = gate.clone();
     let app = gateway_router(client, move |sender, bytes| async move {
@@ -863,7 +947,7 @@ async fn web_gateway_http_admission() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[tokio::test]
 async fn web_gateway_provider_delivery() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -938,5 +1022,153 @@ async fn web_gateway_provider_delivery() -> Result<()> {
         .err()
         .unwrap();
     assert_eq!(error.to_string(), "Request too large");
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn web_gateway_concurrent_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let lock = std::fs::File::create(dir.path().join(".gateway-history.lock"))?;
+    lock.lock()?;
+    let (peer, sender) = elastos_identity::derive_did(&[25; 32]);
+    let (_, local) = elastos_identity::derive_did(&[26; 32]);
+    let ready = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut calls = tokio::task::JoinSet::new();
+    for id in [1, 2] {
+        let mut p = delivery(&sender, &local);
+        p.nonce[0] = id;
+        let (verified, _) = Payload::open(&p.sign(&peer, REQUEST)?, &sender, &local)?;
+        let path = dir.path().to_owned();
+        let entered = ready.clone();
+        calls.spawn_blocking(move || {
+            entered.add_permits(1);
+            Recent::persist(&path, &verified)
+        });
+    }
+    // Both workers enter while the previous writer still owns the lock.
+    // Release after 100 ms, inside their 2 s deadline and the 5 s test wait.
+    let _both = tokio::time::timeout(Duration::from_secs(5), ready.acquire_many(2)).await??;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    lock.unlock()?;
+    for _ in 0..2 {
+        calls.join_next().await.unwrap()??;
+    }
+    let history: Recent =
+        serde_json::from_slice(&std::fs::read(dir.path().join("gateway-history.json"))?)?;
+    assert_eq!(history.0.len(), 2);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn web_gateway_private_history_lock() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".gateway-history.lock");
+    let p = delivery("sender", "target");
+    let failure = Recent::lock_error(std::io::ErrorKind::PermissionDenied.into());
+    assert_eq!(failure.to_string(), "Cannot lock message history");
+    let target = dir.path().join("other");
+    std::fs::write(&target, "keep")?;
+    symlink(&target, &path)?;
+    let denied = Recent::persist(dir.path(), &p).unwrap_err();
+    assert_eq!(denied.to_string(), "Cannot open message history lock");
+    assert_eq!(std::fs::read(&target)?, b"keep");
+    assert!(!dir.path().join("gateway-history.json").exists());
+    std::fs::remove_file(&path)?;
+    Recent::persist(dir.path(), &p)?;
+    assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn web_gateway_admits_only_mapped_senders() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (key, did) = elastos_identity::derive_did(&[33; 32]);
+    let (peer, sender) = elastos_identity::derive_did(&[34; 32]);
+    let (_, other) = elastos_identity::derive_did(&[35; 32]);
+    let registry = Arc::new(ProviderRegistry::new());
+    let signed = delivery(&sender, &did).sign(&peer, REQUEST)?;
+    for configured in [false, true] {
+        if configured {
+            std::fs::write(dir.path().join("config.toml"), format!(
+                "[[carrier.web_gateway.allowlist]]\norigin='https://localhost'\ngateway_did='{did}'\npeer_dids=['{other}']"
+            ))?;
+        }
+        let node = start_isolated_carrier_node_with_registry(
+            &key,
+            &did,
+            dir.path().into(),
+            Some(Arc::downgrade(&registry)),
+        )
+        .await?;
+        let result = node.web_receiver.receive(&sender, &signed).await;
+        let inbox = node.gossip_state.lock().await.did_messages.clone();
+        node.shutdown().await;
+        assert_eq!(result.unwrap_err().to_string(), "Sender is not approved");
+        assert!(inbox.lock().unwrap().is_empty());
+        assert!(!dir.path().join(".gateway-history.lock").exists());
+        assert!(!dir.path().join("gateway-history.json").exists());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn web_gateway_prepares_before_relay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (key, did) = elastos_identity::derive_did(&[36; 32]);
+    let (_, sender) = elastos_identity::derive_did(&[37; 32]);
+    // An invalid relay role is a sentinel. Reaching it first violates startup order.
+    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = socket.local_addr()?.port();
+    std::fs::write(dir.path().join("config.toml"), format!(
+        "carrier_relay_bind_addr='127.0.0.1:0'\n[carrier]\nweb_gateway_port={port}\n[[carrier.web_gateway.allowlist]]\norigin='https://localhost'\ngateway_did='{did}'\npeer_dids=['{sender}']"
+    ))?;
+    let start = || start_isolated_carrier_node_with_registry(&key, &did, dir.path().into(), None);
+    let occupied = start().await.err().unwrap();
+    assert_eq!(occupied.to_string(), "Cannot bind delivery port");
+    assert_eq!(
+        occupied.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    assert!(!dir.path().join("ca.pem").exists());
+    std::fs::create_dir(dir.path().join("ca.pem"))?;
+    std::fs::write(dir.path().join("ca.key"), b"")?;
+    let result = TEST_SOCKET.scope(socket, start()).await;
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "Cannot prepare delivery certificate"
+    );
+    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn web_gateway_reply_budget() -> Result<()> {
+    let (key, local) = elastos_identity::derive_did(&[38; 32]);
+    let (_, sender) = elastos_identity::derive_did(&[39; 32]);
+    let p = delivery(&sender, &local);
+    let answer = json!({"ok":true,"result":"Name: 🔑"});
+    let signed = p.clone().reply(&key, &json!({}), &answer)?;
+    let response = || reqwest::Response::from(axum::http::Response::new(signed.clone()));
+    let limit = signed.len();
+    let budget = tokio::sync::Semaphore::new(limit - 1);
+    let bound = (false, limit);
+    let error = p
+        .answer_with_budget(response(), bound, &budget)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Reply memory limit reached");
+    assert_eq!(budget.available_permits(), limit - 1);
+    budget.add_permits(1);
+    assert_eq!(
+        p.answer_with_budget(response(), bound, &budget).await?,
+        answer["result"]
+    );
+    assert_eq!(budget.available_permits(), limit);
     Ok(())
 }

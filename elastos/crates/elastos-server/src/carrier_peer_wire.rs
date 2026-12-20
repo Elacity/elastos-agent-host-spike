@@ -43,11 +43,7 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     // A peer that accepts the stream and never answers fails its candidate
     // instead of stalling the fan-out. Model runs keep the hosted model
     // stream ceiling.
-    let reply_wait = if invocation.target == "model" {
-        CARRIER_PROVIDER_REPLY_WAIT
-    } else {
-        carrier_provider_response_timeout()
-    };
+    let reply_wait = reply_wait(&invocation.target);
     // A read that ran out of time is typed, so the fan-out can report
     // "timed out" apart from a transport failure.
     let timed_out = |error: anyhow::Error| {
@@ -75,16 +71,39 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     Ok(result)
 }
 
+pub(super) fn reply_wait(service: &str) -> Duration {
+    if service == "model" {
+        CARRIER_PROVIDER_REPLY_WAIT
+    } else {
+        carrier_provider_response_timeout()
+    }
+}
+
 /// Whether one invocation is a whole-object content reply, which must hold the
 /// shared content reply slots, and the bound its reply is read under.
 fn provider_reply_bound(
     invocation: &ProviderInvocation,
     request: &serde_json::Value,
 ) -> (bool, Option<u64>) {
+    reply_bound(
+        &invocation.target,
+        &invocation.op,
+        request,
+        invocation.transfer == ProviderTransfer::Json,
+    )
+}
+
+// An inbound signed request carries the same fields without a local invocation.
+pub(super) fn reply_bound(
+    service: &str,
+    op: &str,
+    request: &serde_json::Value,
+    json_transfer: bool,
+) -> (bool, Option<u64>) {
     let bounded = request.get("bounded_read") == Some(&serde_json::Value::Bool(true));
     // A whole-object content reply arrives as one line, bounded by the
     // shared whole-content limit; only two run at once and one per peer.
-    let whole_content = !bounded && invocation.target == "content" && invocation.op == "fetch";
+    let whole_content = !bounded && service == "content" && op == "fetch";
     // A caller that asked for less than the shared limit reads at most that.
     let whole_reply_bound = request
         .get("whole_max_bytes")
@@ -92,14 +111,14 @@ fn provider_reply_bound(
         .map_or(CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES, |max_bytes| {
             whole_content_reply_bound(max_bytes).min(CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES)
         });
-    let reply_bound = if invocation.target == crate::collaboration_history::HISTORY_PROVIDER
-        && invocation.op == "read"
-        && invocation.transfer == ProviderTransfer::Json
+    let reply_bound = if service == crate::collaboration_history::HISTORY_PROVIDER
+        && op == "read"
+        && json_transfer
     {
         Some(crate::collaboration_history::MAX_HISTORY_CARRIER_REPLY_BYTES as u64)
-    } else if invocation.target == crate::collaboration_transport::SHARED_PROVIDER
-        && invocation.op == "deliver"
-        && invocation.transfer == ProviderTransfer::Json
+    } else if service == crate::collaboration_transport::SHARED_PROVIDER
+        && op == "deliver"
+        && json_transfer
     {
         Some(crate::collaboration_transport::MAX_SHARED_CARRIER_REPLY_BYTES as u64)
     } else if bounded {
