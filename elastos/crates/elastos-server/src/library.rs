@@ -1484,9 +1484,18 @@ fn handle_library_request_in_context(
         } => {
             let root = context.root().to_string();
             let uri = uri.unwrap_or_else(|| root.clone());
-            // Keep the cause in the message so a refused list says why.
-            let target = library_target_from_root(data_dir, &root, &uri)
-                .map_err(|err| anyhow!("Library list at {uri}: {err:#}"))?;
+            // Only signing-key custody refusals surface their reason on the
+            // list message; every other list refusal keeps the existing
+            // wrapper and leaves its cause chain in the Runtime log.
+            // Test `library_list_keeps_existing_wrapper_for_non_custody_refusals`
+            // fails if non-custody errors are flattened into the message.
+            let target = library_target_from_root(data_dir, &root, &uri).map_err(|err| {
+                if let Some(custody) = err.downcast_ref::<AgentSigningCustodyRefusal>() {
+                    anyhow!("Library list at {uri}: {custody}")
+                } else {
+                    err.context(format!("Library list at {uri}"))
+                }
+            })?;
             if !target.path.exists() {
                 return Ok(json!({ "uri": target.uri, "objects": [] }));
             }
@@ -5098,6 +5107,21 @@ fn refuse_linked_library_object_in_context(
     })
 }
 
+/// Typed refusal for any Library URI inside an agent's signing-key custody
+/// folder. `List` inspects this type so only signing-key custody refusals
+/// surface their reason on the list message, while every other `List` refusal
+/// keeps its existing wrapper and logs the cause chain privately.
+#[derive(Debug)]
+struct AgentSigningCustodyRefusal;
+
+impl std::fmt::Display for AgentSigningCustodyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Library cannot use an agent's signing key")
+    }
+}
+
+impl std::error::Error for AgentSigningCustodyRefusal {}
+
 fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> {
     let uri = uri.trim().trim_end_matches('/').to_string();
     if !uri.starts_with("localhost://") {
@@ -5124,7 +5148,7 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
         bail!("Agent journals under .AppData/Agents/ are not Library objects");
     }
     if crate::provider_resource::in_agent_signing_custody(&uri) {
-        bail!("Library cannot use an agent's signing key");
+        return Err(AgentSigningCustodyRefusal.into());
     }
     Ok(uri)
 }
@@ -15858,6 +15882,38 @@ mod r5a_tests {
             b"ordinary note"
         );
         assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+    }
+
+    /// Only signing-key custody refusals append their reason to the Library
+    /// list message. Other list refusals keep the existing wrapper and leave
+    /// their cause chain in the Runtime log.
+    #[cfg(unix)]
+    #[test]
+    fn library_list_keeps_existing_wrapper_for_non_custody_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::auth::r4_fixture::store(dir.path(), crate::auth::PrincipalKind::Human);
+        let principal = crate::auth::r4_fixture::ID;
+        let root = crate::auth::r4_fixture::HUMAN_ROOT;
+
+        for uri in [
+            "localhost://Users/other/Documents".to_string(),
+            format!("{root}/../escape"),
+            format!("{root}/.AppData/Agents/journal"),
+            "https://example.com/file".to_string(),
+        ] {
+            let reply = super::handle_object_provider_raw_request(
+                dir.path(),
+                &serde_json::json!({
+                    "op": "list",
+                    "principal_id": principal,
+                    "uri": uri,
+                }),
+            );
+            assert_eq!(reply["status"], "error", "{uri}: {reply}");
+            let message = reply["message"].as_str().unwrap_or("");
+            let expected = format!("Library list at {uri}");
+            assert_eq!(message, expected.as_str(), "{uri}: {reply}");
+        }
     }
 
     #[cfg(unix)]

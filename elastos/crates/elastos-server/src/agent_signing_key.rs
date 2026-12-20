@@ -116,8 +116,9 @@ pub(crate) fn mint_and_store_agent_signing_key(
         let path = agent_signing_key_path(data_dir, localhost_root)?;
         // The one principal-root envelope writer seals the bundle, so the
         // key file and every other protected object share one format.
-        // Recovery restores it with the agent root, and the existing reader
-        // opens it. Test `agent_signing_key_file_uses_the_shared_principal_root_envelope`
+        // That envelope is compatible with future agent recovery, and the
+        // existing protected-object reader opens it. Test
+        // `agent_signing_key_file_uses_the_shared_principal_root_envelope`
         // fails if the key file's envelope drifts from that writer's.
         let encrypted = encrypt_principal_root_object_bytes(
             agent_id,
@@ -136,17 +137,23 @@ pub(crate) fn mint_and_store_agent_signing_key(
 /// The Home data directory may stay group- or world-readable. A normal Home
 /// creates it with the process umask. The signing key lives strictly below
 /// that directory, and only those components are created and narrowed to
-/// owner-only.
+/// owner-only. Every directory in the chain from `data_dir` through the key's
+/// immediate parent is synced before `atomic_write` commits the key file, so
+/// the complete path survives a crash before `agent-records.json` is written.
+/// Test `create_syncs_signing_key_directory_chain_before_committing_record`
+/// fails if any directory in that chain is skipped or if a sync failure still
+/// commits the agent record.
 #[cfg(unix)]
 fn ensure_agent_signing_key_parent(data_dir: &Path, path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let data_meta = std::fs::symlink_metadata(data_dir)
         .map_err(|_| anyhow::anyhow!("agent signing key data directory cannot be inspected"))?;
     if data_meta.file_type().is_symlink() || !data_meta.is_dir() {
         anyhow::bail!("agent signing key data directory must be a real directory");
     }
-    if data_meta.uid() != unsafe { libc::geteuid() } {
+    let euid = unsafe { libc::geteuid() };
+    if data_meta.uid() != euid {
         anyhow::bail!("agent signing key data directory must be owned by this Runtime");
     }
     let parent = path
@@ -174,6 +181,20 @@ fn ensure_agent_signing_key_parent(data_dir: &Path, path: &Path) -> anyhow::Resu
         }
     }
     crate::auth::create_owner_only_dir_all(data_dir, parent)?;
+
+    let mut dirs_to_sync = Vec::new();
+    let data_dir_handle = open_signing_key_dir(
+        data_dir,
+        "agent signing key data directory must be a real directory",
+    )?;
+    let data_opened = data_dir_handle
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("agent signing key data directory cannot be inspected"))?;
+    if data_opened.uid() != euid {
+        anyhow::bail!("agent signing key data directory must be owned by this Runtime");
+    }
+    dirs_to_sync.push((data_dir.to_path_buf(), data_dir_handle));
+
     current = data_dir.to_path_buf();
     for component in relative.components() {
         current.push(component.as_os_str());
@@ -182,22 +203,79 @@ fn ensure_agent_signing_key_parent(data_dir: &Path, path: &Path) -> anyhow::Resu
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             anyhow::bail!("agent signing key directory must be a real directory");
         }
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-        let directory = options
-            .open(&current)
-            .map_err(|_| anyhow::anyhow!("agent signing key directory must be a real directory"))?;
+        let directory = open_signing_key_dir(
+            &current,
+            "agent signing key directory must be a real directory",
+        )?;
         let opened = directory
             .metadata()
             .map_err(|_| anyhow::anyhow!("agent signing key directory cannot be inspected"))?;
-        if opened.uid() != unsafe { libc::geteuid() } || opened.permissions().mode() & 0o077 != 0 {
+        if opened.uid() != euid || opened.permissions().mode() & 0o077 != 0 {
             anyhow::bail!("agent signing key directory must be owner-only");
         }
+        dirs_to_sync.push((current.clone(), directory));
     }
     ensure_no_symlink_components(data_dir, path)?;
+    for (dir_path, directory) in dirs_to_sync.into_iter().rev() {
+        sync_signing_key_directory(&directory, &dir_path)?;
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn open_signing_key_dir(path: &Path, not_dir: &'static str) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| anyhow::anyhow!("{not_dir}"))
+}
+
+#[cfg(unix)]
+fn sync_signing_key_directory(directory: &std::fs::File, path: &Path) -> anyhow::Result<()> {
+    directory
+        .sync_all()
+        .map_err(|_| anyhow::anyhow!("agent signing key directory could not be synced"))?;
+    #[cfg(test)]
+    SIGNING_KEY_DIR_SYNC_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(path)
+        } else {
+            Ok(())
+        }
+    })?;
+    #[cfg(not(test))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+type SigningKeyDirSyncHook = Box<dyn FnMut(&Path) -> anyhow::Result<()>>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static SIGNING_KEY_DIR_SYNC_HOOK: std::cell::RefCell<Option<SigningKeyDirSyncHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) struct SigningKeyDirSyncHookGuard;
+
+#[cfg(all(test, unix))]
+impl Drop for SigningKeyDirSyncHookGuard {
+    fn drop(&mut self) {
+        SIGNING_KEY_DIR_SYNC_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn install_signing_key_dir_sync_hook(
+    hook: impl FnMut(&Path) -> anyhow::Result<()> + 'static,
+) -> SigningKeyDirSyncHookGuard {
+    SIGNING_KEY_DIR_SYNC_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    SigningKeyDirSyncHookGuard
 }
 
 pub(crate) fn remove_agent_signing_key_file(data_dir: &Path, localhost_root: &str) {

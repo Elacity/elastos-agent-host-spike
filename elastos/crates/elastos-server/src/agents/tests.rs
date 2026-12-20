@@ -2408,9 +2408,10 @@ fn ordinary_principal_root_reader_opens_an_agent_signing_key() {
     sign_unit(&home, &created.agent_id).unwrap();
 }
 
-/// Writing the sealed bytes back, as a restore of the agent root does, leaves
-/// a file the existing protected-object reader opens with the agent data key.
-/// On the parent this fails because that reader cannot open the restored file.
+/// Writing the sealed bytes back, as a future restore of the agent root
+/// would, leaves a file the existing protected-object reader opens with the
+/// agent data key. On the parent this fails because that reader cannot open
+/// the restored file.
 #[cfg(all(unix, feature = "prototype-agents"))]
 #[test]
 fn restored_signing_key_ciphertext_opens_with_the_ordinary_reader() {
@@ -2557,6 +2558,60 @@ fn create_stores_the_signing_key_when_the_data_dir_is_world_readable() {
     let text = String::from_utf8_lossy(&bytes);
     assert!(text.contains("elastos.principal-root.object/v1"));
     assert!(!text.contains("signing_seed_hex"));
+}
+
+#[test]
+fn create_syncs_signing_key_directory_chain_before_committing_record() {
+    let home = Home::new();
+    turn_on(&home);
+    let data_dir = home.path().to_path_buf();
+    let synced = std::sync::Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let synced_in_hook = synced.clone();
+    let record_path = home.agent_file();
+    let guard = crate::agent_signing_key::install_signing_key_dir_sync_hook(move |dir| {
+        // Every directory in the signing-key chain must be synced before
+        // `agent-records.json` commits the new agent.
+        let bytes = std::fs::read(&record_path).unwrap();
+        let file = parse_strict(&bytes).unwrap();
+        assert!(
+            file.agents.is_empty(),
+            "agent record was already committed before syncing {}",
+            dir.display()
+        );
+        synced_in_hook.lock().unwrap().push(dir.to_path_buf());
+        Ok(())
+    });
+
+    let created = create_one(&home, "request-sync-chain");
+    drop(guard);
+
+    let key_path = signing_key_file(&home, &created.agent_id);
+    let mut expected = Vec::new();
+    let mut cursor = key_path.parent().unwrap().to_path_buf();
+    loop {
+        expected.push(cursor.clone());
+        if cursor == data_dir {
+            break;
+        }
+        cursor = cursor.parent().unwrap().to_path_buf();
+    }
+    assert_eq!(expected.len(), 6, "{expected:?}");
+    assert_eq!(*synced.lock().unwrap(), expected);
+
+    // If syncing an ancestor directory fails, create refuses and does not
+    // commit the second agent record.
+    let reason = "injected ancestor directory sync failure";
+    let fail_dir = data_dir.join("UsersAI");
+    let _fail_guard = crate::agent_signing_key::install_signing_key_dir_sync_hook(move |dir| {
+        if dir == fail_dir {
+            anyhow::bail!("{reason}");
+        }
+        Ok(())
+    });
+    let err = create_as(&home, &home.caller(), "request-sync-fail").unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains(reason), "{message}");
+    assert_eq!(loaded(&home).agents.len(), 1);
 }
 
 #[test]
