@@ -343,12 +343,22 @@ fn validate_imports(
                     let import = import.map_err(|err| {
                         format!("failed to parse component core import section: {err}")
                     })?;
-                    let builtins: &[(&str, &str)] = if contract == ELASTOS_BUS_V2_CONTRACT {
+                    // Keep proof operations out of the module-wide Bus allowlist.
+                    let builtins = if paid_v2 && import.module == ELASTOS_ACCESS_IMPORT {
+                        ACCESS_CORE_BUILTINS
+                    } else if contract == ELASTOS_BUS_V2_CONTRACT {
                         ALLOWED_V2_CORE_BUILTINS
                     } else {
                         &[]
                     };
-                    validate_core_import(import.module, import.name, allowed, builtins, paid_v2)?;
+                    validate_core_import(import.module, import.name, allowed, builtins).map_err(
+                        |err| match err.strip_suffix("use elastos:bus component imports only") {
+                            Some(reason) if paid_v2 => format!(
+                                "{reason}use elastos:bus component imports or the async proof check"
+                            ),
+                            _ => err,
+                        },
+                    )?;
                 }
             }
             Payload::CustomSection(section) if section.name() == MODULE_RECORD_SECTION => {
@@ -375,7 +385,6 @@ fn validate_core_import(
     name: &str,
     allowed: &[&str],
     builtins: &[(&str, &str)],
-    paid_v2: bool,
 ) -> std::result::Result<(), String> {
     let lower = format!("{module}::{name}").to_ascii_lowercase();
     if FORBIDDEN_AUTHORITY_MARKERS
@@ -387,8 +396,9 @@ fn validate_core_import(
         ));
     }
 
-    if builtins.contains(&(module, name))
-        || paid_v2 && ACCESS_CORE_BUILTINS.contains(&(module, name))
+    if builtins
+        .iter()
+        .any(|(builtin_module, builtin_name)| *builtin_module == module && *builtin_name == name)
     {
         return Ok(());
     }
@@ -399,13 +409,8 @@ fn validate_core_import(
         return Ok(());
     }
 
-    let guidance = if paid_v2 {
-        "use elastos:bus component imports or the async proof check"
-    } else {
-        "use elastos:bus component imports only"
-    };
     Err(format!(
-        "component core module import \"{module}::{name}\" is not allowed; {guidance}"
+        "component core module import \"{module}::{name}\" is not allowed; use elastos:bus component imports only"
     ))
 }
 
@@ -1751,6 +1756,23 @@ mod tests {
                 refusal
             );
         });
+    }
+
+    #[test]
+    fn access_proof_keeps_bus_v2_builtins_and_forbidden_import_checks() {
+        let paid = paid_v2_manifest();
+        let module = "elastos:access/proof@0.1.0";
+        let guest = v2_generated_shape(36, &[(module, "[async-lower]check")]);
+        assert_eq!(
+            validate_component_imports_for_manifest(&guest, &paid),
+            Ok(())
+        );
+
+        let forbidden = v2_generated_shape(36, &[(module, "fd_read")]);
+        assert_eq!(
+            validate_component_imports_for_manifest(&forbidden, &paid).unwrap_err(),
+            "component core module import \"elastos:access/proof@0.1.0::fd_read\" is forbidden"
+        );
     }
 
     #[test]
