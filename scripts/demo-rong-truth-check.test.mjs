@@ -19,22 +19,22 @@ const row = (claim, status = shipped, area = "Install", proof = "`docs/check.md`
   `${header}| TIL-01 | ${area} | ${status} | ${claim} | Agents and services by default (#178, #209, #210) | ${proof} |\n`;
 // One leaf at a time, 5 s within the 60 s test budget. Neither probe starts workers.
 const options = { cwd: repo, encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 65536 };
-function cli(...args) {
+const digest = data => createHash("sha256").update(data).digest("hex");
+function cli(status, ...args) {
   const result = spawnSync(process.execPath, [checker, "--json", ...args], options), report = JSON.parse(result.stdout);
-  assert.deepEqual([result.error, result.stderr, result.status], [undefined, "", report.ok ? 0 : 1]);
+  assert.deepEqual([result.error, result.stderr, result.status, report.ok], [undefined, "", status, status === 0]);
   return report;
 }
 test("real matrix passes and binds the exact bytes", () => {
   assert.equal(existsSync(join(repo, checker)), true, checker);
-  const digest = createHash("sha256").update(readFileSync(join(repo, matrix))).digest("hex");
-  assert.deepEqual(cli(), { ok: true, matrix_sha256: digest, errors: [] });
+  assert.deepEqual(cli(0), { ok: true, matrix_sha256: digest(readFileSync(join(repo, matrix))), errors: [] });
 });
 const fixture = (name, run) => test(name, async t => {
   assert.equal(existsSync(join(repo, checker)), true, checker);
   const { checkTruthMatrix } = await import("./demo-rong-truth-check.mjs");
   const root = mkdtempSync(join(tmpdir(), "truth-")), path = file => join(root, file);
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  function put(file, data) { mkdirSync(dirname(path(file)), { recursive: true }); writeFileSync(path(file), data); }
+  function put(file, data) { mkdirSync(dirname(path(file)), { recursive: true }); writeFileSync(path(file), data); return data; }
   put(cargo, '[features]\ndefault = ["home"] # "prototype-agents"\nprototype-agents = []\n');
   put(manifest, JSON.stringify({ external: { services: {}, "custody-provider": {}, "test-tool": {}, custody: {}, creator: {}, node: {} },
     capsules: { extras: {} }, profiles: { home: { components: ["wallet"] } } }));
@@ -52,11 +52,11 @@ const fixture = (name, run) => test(name, async t => {
   run({ root, path, put, source, check, verify, proof });
 });
 fixture("strict checks pending rows in the selected matrix", ({ root, path, put }) => {
-  put("extra.md", row("Under review", "pending-v3.0-check"));
-  const args = ["--root", root, "--matrix", "extra.md"];
-  assert.deepEqual([cli(...args).ok, cli(...args, "--strict").errors], [true, ["Line 3 needs a final status."]]);
+  const pending = put("extra.md", row("Under review", "pending-v3.0-check")), args = ["--root", root, "--matrix", "extra.md"];
+  assert.deepEqual(cli(0, ...args), { ok: true, matrix_sha256: digest(pending), errors: [] });
+  assert.deepEqual(cli(1, ...args, "--strict"), { ok: false, matrix_sha256: digest(pending), errors: ["Line 3 needs a final status."] });
   for (const [error, ...argv] of [["Check the command options.", "--matrix"], ["Check the repository root.", "--root", path("gone")],
-    ["Check that the matrix is readable UTF-8.", "--root", root]]) assert.deepEqual(cli(...argv).errors, [error]);
+    ["Check that the matrix is readable UTF-8.", "--root", root]]) assert.deepEqual(cli(1, ...argv), { ok: false, matrix_sha256: null, errors: [error] });
   const alias = spawnSync(process.execPath, [path("alias.mjs"), ...args, "--strict"], options);
   assert.deepEqual([alias.status, alias.stderr.trim()], [1, "Line 3 needs a final status."]);
 });
@@ -72,16 +72,14 @@ for (const file of [cargo, manifest, "SECURITY.md"]) fixture(file + " stays in t
 });
 fixture("matrix selection stays in the checkout and planned rows need proof text", ({ root, path, proof }) => {
   symlinkSync(join(repo, matrix), path("outside.md"));
-  for (const file of ["outside.md", join(repo, matrix)]) assert.deepEqual(cli("--root", root, "--matrix", file),
+  for (const file of ["outside.md", join(repo, matrix)]) assert.deepEqual(cli(1, "--root", root, "--matrix", file),
     { ok: false, matrix_sha256: null, errors: ["Select a matrix inside the repository."] });
   proof("", invalid, planned); proof("Pending review", null, planned);
-  symlinkSync(matrix, path("inside.md"));
-  assert.equal(cli("--root", root, "--matrix", "inside.md").ok, true);
+  symlinkSync(matrix, path("inside.md")); assert.equal(cli(0, "--root", root, "--matrix", "inside.md").ok, true);
 });
 fixture("proof paths stay inside the checkout and every citation counts", ({ path, proof }) => {
   symlinkSync("check.md", path("docs/link.md")); symlinkSync(join(repo, matrix), path("docs/out.md"));
-  proof("`docs/Plan A: 😀.md`; `docs/link.md`; `node scripts/run.mjs --check`", null, partial);
-  proof("`node scripts/run.mjs --check`");
+  proof("`docs/Plan A: 😀.md`; `docs/link.md`; `node scripts/run.mjs --check`", null, partial); proof("`node scripts/run.mjs --check`");
   for (const file of ["docs/missing.md", "docs/out.md", "docs", "docs/./check.md", "docs//check.md", "docs/../docs/check.md", "/docs/check.md",
     "docs/check.md?", "docs/check.md#x", "[::1]/x", "node scripts/run.mjs docs/gone.md", "scripts/run.mjs --file=docs/gone.md",
     "scripts/gone.sh --check", "MISSING.md", ""]) proof("`docs/check.md`; `" + file + "`", missing, planned);
@@ -94,6 +92,9 @@ fixture("proof commands verify root files after flags", ({ proof }) => {
     "--file=docs/../docs/check.md", "--file=docs//check.md"]) proof("`node scripts/run.mjs " + arg + "`", missing);
   proof("`node scripts/run.mjs --matrix INPUT.md --file=components.json --mode fast`");
   proof('`node scripts/run.mjs --matrix "docs/Plan A: 😀.md" --commit abcdef0 --digest ' + "a".repeat(64) + "`");
+  for (const flag of ["--mode", "--commit", "--digest"]) for (const tail of ["", "=", "= INPUT.md", " --check", ' ""', "=''", ' " "'])
+    proof("`node scripts/run.mjs " + flag + tail + "`", "Line 3 needs a value for " + flag + ".");
+  proof("`node scripts/run.mjs --mode=fast --commit=abcdef0 --digest=sha256:" + "a".repeat(64) + "`");
 });
 fixture("proof flags check extensionless names", ({ proof, put }) => {
   for (const flag of ["--check", "--mode fast"]) proof("`docs/check.md " + flag + " LICENSE`", missing);
@@ -122,8 +123,7 @@ fixture("Cargo follows local feature edges once, including cycles", ({ source })
 fixture("Home profile controls default component claims", ({ check, source }) => {
   const names = ["SERVICES", "custodyProvider", "CuStOdY-Provider", "test-tool", "extras"];
   check(names.map(n => n + " is installed by default in Home"), hidden, partial); check(names.map(n => "Default Home includes " + n), hidden);
-  check("Installed by default", hidden, shipped, "Services");
-  check(["Services ship with Home", "Services installed by default, not in v3.1"], hidden);
+  check("Installed by default", hidden, shipped, "Services"); check(["Services ship with Home", "Services installed by default, not in v3.1"], hidden);
   check(["Wallet stays optional; servicesInstalledByDefault", "Services are optional but custody-providers ship by default",
     "Services installed by default and custody stays optional"], hidden, partial);
   check("Wallet installed by default; services stay optional"); check("Services are not installed by default", null, partial);
@@ -146,8 +146,10 @@ fixture("shipped areas and optional protections still count", ({ check }) => {
   }
 });
 fixture("partial predicates with modifiers inherit the area", ({ check }) => {
-  check("Installed by default in Home", hidden, partial, "Services"); check("Enabled by default in v3.0", agents, partial, "Agents");
-  for (const [id, name] of gaps) check(["Default-enabled for Home", "Enabled by default in Home"], open(id), partial, name);
+  const claims = ["Default-shipped in v3.0", "Shipped by default", "Included in Home", "defaultIncluded", "SHIPPED", "sHiPpEd with Home", "Default-shipped (optional)"];
+  check([...claims, "Installed by default in Home"], hidden, partial, "Services");
+  for (const area of ["Agents", "Agents under shared authority"]) check([...claims, "Enabled by default in v3.0"], agents, partial, area);
+  for (const [id, name] of gaps) check([...claims, "Default-enabled for Home", "Enabled by default in Home"], open(id), partial, name);
 });
 fixture("partial shipped claims count without default", ({ check }) => {
   check(["Services ship with Home", "Custody is installed", "Home includes Creator"], hidden, partial);
@@ -157,18 +159,19 @@ fixture("partial shipped claims count without default", ({ check }) => {
 fixture("negative predicates accept release qualifiers", ({ check }) => check("Services are not installed by default in v3.0", null, partial));
 fixture("qualifiers cannot hide a default claim", ({ check }) => {
   for (const status of [partial, shipped]) {
+    check(["Default-shipped services (optional)", "defaultInstalledServices? (optional)", "DEFAULT-INCLUDED NODES (optional)"], hidden, status);
     check(["Default Home includes services, not in v3.1", "Optional services ship by default", "Services installed by default (not in v3.1)",
       "Services ship by default not in the experimental profile", "Default Home includes services (not installed in v3.1)",
-      "Default Home includes services, hidden from guests", "Services (hidden from guests) ship by default",
+      "Default Home includes services, hidden from guests", "Services (hidden from guests) ship by default", "Default-shipped #services (optional)",
       "Services not installed in v3.1 ship by default in v3.0", "No extra setup and services installed by default",
       "Default Home includes wallet, services", "Wallet is hidden from default Home but services ship by default"], hidden, status);
-    check(["Default-enabled agents (not in v3.1)", "Default-enabled agents (not enabled in v3.1)"], agents, status);
+    check(["Default-installed agents (optional)", "Default-enabled agents (not in v3.1)", "Default-enabled agents (not enabled in v3.1)"], agents, status);
   }
   check(["Default Home excludes services", "Home omits services by default", "Agents are off by default", "Services are hidden from default Home",
     "Services are not installed by default", "Agents are not enabled by default"]);
   check("Services stay optional; wallet ships by default", null, partial, "Services and Wallet");
   check("Installed by default", hidden, partial, "Services"); check("Enabled by default (not in v3.1)", agents, partial, "Agents");
-  check(["Wallet is enabled by default", "Default-enabled Wallet"], null, partial, "Agents and Wallet");
+  check(["Wallet is enabled by default", "Default-enabled Wallet", "Default-shipped Wallet", "Included Wallet", "Wallet shipped by default"], null, partial, "Agents and Wallet");
 });
 fixture("component names distinguish Home installs from ordinary custody and node usage", ({ check }) => {
   for (const status of [partial, shipped]) {

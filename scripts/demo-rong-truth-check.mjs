@@ -3,15 +3,12 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-
-const here = realpathSync(fileURLToPath(import.meta.url));
-const limit = 256 * 1024;
+const here = realpathSync(fileURLToPath(import.meta.url)), limit = 256 * 1024, oversized = "Each input file must fit in 256 KiB.";
 class Refusal extends Error {}
 function refuse(message) { throw new Refusal(message); }
 // Resolve every citation and input before use. Only the matrix needs the original bytes.
 function input(root, path, kind = "source", missing) {
-  const label = kind === "matrix" ? "the matrix" : basename(path);
-  const unreadable = missing ?? `Check that ${label} is readable UTF-8.`;
+  const label = kind === "matrix" ? "the matrix" : basename(path), unreadable = missing ?? `Check that ${label} is readable UTF-8.`;
   try {
     const file = realpathSync(resolve(root, path)), local = relative(root, file);
     if (isAbsolute(local) || local === ".." || local.startsWith(".." + sep))
@@ -19,7 +16,6 @@ function input(root, path, kind = "source", missing) {
     const stat = statSync(file);
     if (!stat.isFile()) refuse(unreadable);
     if (kind === "proof") return local.split(sep).join("/");
-    const oversized = "Each input file must fit in 256 KiB.";
     if (stat.size > limit) refuse(oversized);
     const data = readFileSync(file);
     if (data.length > limit) refuse(oversized);
@@ -52,23 +48,25 @@ function catalog(source) {
     return { pattern: `\\b(?:(?:prototype *)?agent|${pattern})s?\\b`, installed: new Set(home.map(key)) };
   } catch { refuse("Check the Home component list."); }
 }
-function proofArguments(span) {
+function proofArguments(span, line) {
   const [head, ...flags] = span.replace(/^(?:node|bash|sh|python3?|perl)\s+/, "").split(/\s+(?=-)/);
   const paths = head.split(/\s+(?=[^\s/]+\/)/);
   for (const flag of flags) {
     const [option, ...args] = flag.replace(/^(-+[\w-]+)=/, "$1 ").match(/"[^"]*"|'[^']*'|\S+/g);
     if (/^--(matrix|file)$/.test(option) && !args.length) paths.push("");
-    if (/^--(mode|commit|digest)$/.test(option) && /^(?:sha256:)?[\w-]+$/.test(args[0])) args.shift();
+    if (/^--(mode|commit|digest)$/.test(option)) {
+      if (!args.length || /^--\w+=\s/.test(flag) || /^(["'])\s*\1$/.test(args[0])) refuse(`${line} needs a value for ${option}.`);
+      if (/^(?:sha256:)?[\w-]+$/.test(args[0])) args.shift();
+    }
     for (const arg of args) paths.push(arg);
   }
   return paths.map(path => path.replace(/^(["'])(.*)\1$/, "$2"));
 }
 function proofs(root, proof, required, line) {
-  const spans = proof.split("`");
+  const spans = proof.split("`"), missing = `${line} needs an existing file inside the repository.`;
   if (spans.length % 2 === 0) refuse(`${line} has an incomplete proof citation.`);
   let found = false;
-  const missing = `${line} needs an existing file inside the repository.`;
-  for (const span of spans.filter((s, i) => i % 2 && s.trim() !== "default")) for (const path of proofArguments(span.trim())) {
+  for (const span of spans.filter((s, i) => i % 2 && s.trim() !== "default")) for (const path of proofArguments(span.trim(), line)) {
     if (/[?#\\]/.test(path) || path.split("/").some(part => !part || part === "." || part === "..")) refuse(missing);
     const file = input(root, path, "proof", missing);
     found ||= /^(scripts|docs|tests)\/|\.md$|(?:^|[./_-])tests?\./i.test(file);
@@ -80,7 +78,7 @@ const findings = [[178, /\btrusted *display/], [209, /\bhosted *(operator|protec
 // Only an explicit denial of this subject qualifies it. Never cancel a positive claim with a later date.
 function denied(before, after) {
   if (/\b(?:no|omits|excludes|no default on) $/.test(before)) return true;
-  if (/\b(?:installs?|includes?|ships?|enables?|default enabled|default on) $/.test(before)) return false;
+  if (/\b(?:installs?|includes?|ships?|enables?|default (?:enabled|on|shipped|installed|included)) #?$/.test(before)) return false;
   const predicate = after.replace(/^(?:components? )?(?:is|are|stays?) /, "");
   return /^not (?:installed|enabled|on)(?: by default)?(?: in (?:home|v3 0))?$/.test(predicate) ||
     /^(?:not in default home|hidden from default home|off (?:by|the) default|with only(?: hidden from default home(?: with an installed proof harness)?)?|optional|available on request)$/.test(predicate);
@@ -106,7 +104,7 @@ function claims(text, area, proved, facts, line) {
 }
 const words = text => text.toLowerCase().replace(/[^a-z0-9#]+/g, " ").trim();
 const forms = raw => [words(raw), words(raw.replace(/([a-z])([A-Z])/g, "$1 $2"))];
-const implied = /^(?:(?:installed|enabled|on|ships?) by default\b|(?:default )?(?:enabled|installed|on|ships?)(?:$| (?:in|on|with|for|not)\b))/;
+const implied = /^(?:default )?(?:enabled|installed|included|on|ships?|shipped)(?:$| optional$| (?:by default|in|on|with|for|not)\b)/;
 function checkRows(source, root, strict, facts) {
   const rows = source.split(/\r?\n/).map((s, i) => [`Line ${i + 1}`, ...s.split("|").map(c => c.trim())]).filter(r => r.length > 2);
   const invalid = "Check the matrix table and status values.";
@@ -133,8 +131,7 @@ export function checkTruthMatrix({ root = resolve(dirname(here), ".."), matrix =
     root = realpathSync(root);
     const { text, data } = input(root, matrix, "matrix");
     matrix_sha256 = createHash("sha256").update(data).digest("hex");
-    const agents = defaultAgents(input(root, "elastos/crates/elastos-server/Cargo.toml"));
-    const security = input(root, "SECURITY.md");
+    const agents = defaultAgents(input(root, "elastos/crates/elastos-server/Cargo.toml")), security = input(root, "SECURITY.md");
     if (!security.trim()) refuse("SECURITY.md needs a statement of current limits.");
     const open = findings.filter(([id]) => new RegExp(`(?:#|issues/)${id}\\b`).test(security));
     checkRows(text, root, strict, { agents, ...catalog(input(root, "components.json")), open });
