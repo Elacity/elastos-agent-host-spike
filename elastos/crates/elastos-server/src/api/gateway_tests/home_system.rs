@@ -12093,6 +12093,32 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
                 "{bad} {refused:?}"
             );
         }
+        // The Runtime's own check, with no grant check in front of it: the
+        // bound content starts, and every other selection is refused.
+        let direct = |selection: &str| {
+            let selection = Some(selection.to_string());
+            rt.start_local_with_signer(&viewer_dir, Vec::new(), None, None, selection)
+        };
+        let (handle, _) = direct("sample-note").await.expect("bound content starts");
+        rt.stop_capsule_with_reason(&handle.id.0, "user")
+            .await
+            .unwrap();
+        for bad in [
+            "Sample-Note",
+            "sample-notes",
+            "gba-ucity",
+            "bus-viewer",
+            "..",
+        ] {
+            let Err(refused) = direct(bad).await else {
+                panic!("{bad} launched without the grant check");
+            };
+            let refused = refused.to_string();
+            assert!(
+                refused.contains("bound_content_launch_mismatch"),
+                "{bad} {refused}"
+            );
+        }
 
         // capsule.open from both shells withholds the page token on components.
         let shells = [

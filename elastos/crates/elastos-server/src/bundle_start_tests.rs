@@ -4980,9 +4980,13 @@ async fn a_page_whose_entrypoint_is_not_plain_is_refused_by_name_and_nothing_kep
 
 /// APP-4 unit 4. A page named in the web-projection removal list is refused
 /// at open, before anything is kept, so `/launch/:id/page/*path` never serves
-/// it: the same rule the `/apps/` routes apply.
+/// it: the same rule the `/apps/` routes apply. The removal answers first: a
+/// removed page that would also fail another page check (a non-plain
+/// entrypoint, a viewer that pins two bundles) still gets the removal, and the
+/// Runtime API answers 404 `web_projection_removed`.
 #[tokio::test]
 async fn a_removed_web_projection_page_is_refused_before_it_is_kept() {
+    use crate::page_launch::OpenRefusal;
     let publisher = key(105);
     let home = Home::trusting(&[&publisher]).await;
     let core = home
@@ -4998,11 +5002,89 @@ async fn a_removed_web_projection_page_is_refused_before_it_is_kept() {
     assert!(
         matches!(
             &refused,
-            Err(crate::page_launch::OpenRefusal::WebProjectionRemoved(page)) if page == "documents"
+            Err(OpenRefusal::WebProjectionRemoved(page)) if page == "documents"
         ),
         "{refused:?}"
     );
     assert_eq!(home.runtime.kept_launch_count(), 0);
+
+    // Each removed page below also fails one other page check on its own.
+    let other = home
+        .staged("other", &manifest("other"), &quiet_component(), &publisher)
+        .await;
+    // A file name that contains a backslash exists only on Unix.
+    #[cfg(unix)]
+    let backslash = {
+        let mut page = page_manifest("documents", &[("core", &core)]);
+        page["entrypoint"] = "browser\\a.html".into();
+        page
+    };
+    let cases = [
+        (
+            "two-cores",
+            page_manifest("documents", &[("core", &core), ("other", &other)]),
+            None::<&str>,
+        ),
+        #[cfg(unix)]
+        ("backslash", backslash, Some("browser\\a.html")),
+    ];
+    let mut cids = Vec::new();
+    for (label, page, entrypoint) in cases {
+        let folder = home.bundle(&format!("documents-{label}"), &page.to_string(), b"a page");
+        if let Some(entrypoint) = entrypoint {
+            let file = folder.join(entrypoint);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"a page").unwrap();
+        }
+        let page = home.stage(&folder, &publisher).await;
+        let name = format!("pictures-{label}");
+        let content = content_manifest(&name, &[("documents", &page)]).to_string();
+        let cid = home.staged(&name, &content, b"a picture", &publisher).await;
+        let refused = home.runtime.open_for_page(&home.data(), &cid, PERSON).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(OpenRefusal::WebProjectionRemoved(page)) if page == "documents"
+            ),
+            "{label}: {refused:?}"
+        );
+        assert_eq!(home.runtime.kept_launch_count(), 0, "{label}");
+        cids.push(cid);
+    }
+
+    #[cfg(unix)]
+    {
+        use crate::api::routes::kept_launch_test_tokens as tokens;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let data = home.data();
+        let app = axum::Router::new()
+            .route(
+                "/api/launch/open",
+                axum::routing::post(crate::api::routes::open_launch),
+            )
+            .layer(axum::Extension(Some(data.clone())))
+            .layer(axum::Extension(home.runtime.clone()));
+        cids.push(cid);
+        for cid in cids {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/launch/open")
+                .header("content-type", "application/json")
+                .header("x-elastos-home-token", tokens::shell(&data))
+                .body(Body::from(serde_json::json!({"cid": cid}).to_string()))
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            let status = answer.status();
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{cid}");
+            assert_eq!(body.as_ref(), b"web_projection_removed: documents", "{cid}");
+        }
+        assert_eq!(home.runtime.kept_launch_count(), 0);
+    }
 }
 
 /// D2a-page. A content open keeps the page its content pins, as the walk read

@@ -159,6 +159,9 @@ pub enum BundleRefusal {
     RecordMissing,
     /// `record.json` is not an `elastos.module.v1` record.
     RecordUnparsed(String),
+    /// A content pins a page whose name is on the web-projection removal
+    /// list. Refused once the page is known, before its program is admitted.
+    WebProjectionRemoved(String),
     /// A pin sits deeper than [`CLOSURE_MAX_DEPTH`].
     ClosureTooDeep,
     /// A pin reaches one bundle more than [`CLOSURE_MAX_MEMBERS`].
@@ -207,6 +210,7 @@ impl BundleRefusal {
             BundleRefusal::RecordUnparsed(_) => "bundle_record_unparsed",
             BundleRefusal::ClosureTooDeep => "bundle_closure_too_deep",
             BundleRefusal::ClosureTooMany => "bundle_closure_too_many",
+            BundleRefusal::WebProjectionRemoved(_) => "web_projection_removed",
             BundleRefusal::Requirement { refusal, .. } => refusal.code(),
         }
     }
@@ -288,6 +292,7 @@ impl fmt::Display for BundleRefusal {
                 write!(f, "{code}: a Carrier bundle has no record.json")
             }
             BundleRefusal::RecordUnparsed(why) => write!(f, "{code}: {why}"),
+            BundleRefusal::WebProjectionRemoved(page) => write!(f, "{code}: {page}"),
             BundleRefusal::ClosureTooDeep => {
                 write!(f, "{code}: a pin sits below depth {CLOSURE_MAX_DEPTH}")
             }

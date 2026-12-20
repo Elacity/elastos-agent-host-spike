@@ -202,6 +202,15 @@ pub(crate) fn take_place(table: &PageLaunches, principal: &str) -> Result<Place,
     })
 }
 
+/// The removed page a start refused, under however many requirements.
+fn removed_page(refusal: &BundleRefusal) -> Option<String> {
+    match refusal {
+        BundleRefusal::WebProjectionRemoved(page) => Some(page.clone()),
+        BundleRefusal::Requirement { refusal, .. } => removed_page(refusal),
+        _ => None,
+    }
+}
+
 fn held_by(kept: &HashMap<String, Kept>, principal: &str) -> usize {
     kept.values()
         .filter(|one| one.principal == principal)
@@ -252,17 +261,21 @@ impl Runtime {
         let started = self
             .start_by_bundle(data_dir, cid, Vec::new(), person, budget, |_| {})
             .await
-            .map_err(OpenRefusal::Start)?;
+            .map_err(|refusal| match removed_page(&refusal) {
+                Some(page) => OpenRefusal::WebProjectionRemoved(page),
+                None => OpenRefusal::Start(refusal),
+            })?;
         let (Some(launch), Some(page), Some(content_name)) =
             (started.launch, started.page, started.content_name)
         else {
             return Err(OpenRefusal::NotContent);
         };
-        if !plain_content_path(&page.entrypoint) {
-            return Err(OpenRefusal::PageEntrypointNotPlain);
-        }
+        // The removal list answers first: no other check of the page may.
         if crate::api::browser_capsules::REMOVED_WEB_PROJECTIONS.contains(&page.name.as_str()) {
             return Err(OpenRefusal::WebProjectionRemoved(page.name));
+        }
+        if !plain_content_path(&page.entrypoint) {
+            return Err(OpenRefusal::PageEntrypointNotPlain);
         }
         let mut kept = kept_ones(&self.page_launches);
         // The place this open took is filled and its time starts now. It is

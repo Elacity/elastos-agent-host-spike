@@ -227,7 +227,10 @@ async fn serve_browser_capsule_asset(
     requested_path: Option<&str>,
     raw_query: Option<&str>,
 ) -> Response {
-    if REMOVED_WEB_PROJECTIONS.contains(&app)
+    // A removed projection answers before any other check. Only an exact
+    // declared icon path passes, and that same path is the one read below.
+    let removed = REMOVED_WEB_PROJECTIONS.contains(&app);
+    if removed
         && requested_path
             .is_none_or(|path| resolve_declared_asset_capsule(data_dir, app, path).is_err())
     {
@@ -241,15 +244,23 @@ async fn serve_browser_capsule_asset(
         return StatusCode::NOT_FOUND.into_response();
     };
     let data_dir = admission.data_dir();
-    let capsule = match resolve_browser_capsule(data_dir, app) {
-        Ok(capsule) => capsule,
-        Err(_) if requested_path.is_some() => {
-            match resolve_declared_asset_capsule(data_dir, app, requested_path.unwrap()) {
-                Ok(capsule) => capsule,
-                Err(status) => return (status, "Browser capsule not found").into_response(),
-            }
+    let capsule = if removed {
+        // Never the legacy browser document: the declared icon or the removal.
+        match resolve_declared_asset_capsule(data_dir, app, requested_path.unwrap_or("")) {
+            Ok(capsule) => capsule,
+            Err(_) => return removed_web_projection_response(app),
         }
-        Err(status) => return (status, "Browser capsule not found").into_response(),
+    } else {
+        match resolve_browser_capsule(data_dir, app) {
+            Ok(capsule) => capsule,
+            Err(_) if requested_path.is_some() => {
+                match resolve_declared_asset_capsule(data_dir, app, requested_path.unwrap()) {
+                    Ok(capsule) => capsule,
+                    Err(status) => return (status, "Browser capsule not found").into_response(),
+                }
+            }
+            Err(status) => return (status, "Browser capsule not found").into_response(),
+        }
     };
 
     let relative_path = requested_path.unwrap_or(&capsule.entrypoint);
@@ -735,10 +746,10 @@ fn resolve_declared_asset_capsule(
 ) -> Result<BrowserCapsule, StatusCode> {
     let candidate = installed_active_capsule_dir(data_dir, app).ok_or(StatusCode::NOT_FOUND)?;
     let manifest = load_capsule_manifest(&candidate, app).ok_or(StatusCode::NOT_FOUND)?;
-    let requested_relative = requested_path.trim();
+    // Exact match only: the caller reads this same path, untrimmed.
     if !declared_content_icon_paths(&manifest)
         .into_iter()
-        .any(|relative| relative == requested_relative)
+        .any(|relative| relative == requested_path)
     {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -933,6 +944,8 @@ mod tests {
                 assert_eq!(b.as_ref(), format!("doc-icon-{size}").as_bytes());
             }
             fs::write(cap.join("icons/extra.png"), b"undeclared").unwrap();
+            // A padded twin on disk: a trimmed match would serve these bytes.
+            fs::write(cap.join("icons/icon-64.png "), b"padded").unwrap();
             for path in [
                 None,
                 Some("index.html"),
@@ -946,12 +959,29 @@ mod tests {
                 Some(""),
                 Some("."),
                 Some(".."),
+                // Only the exact declared path passes; nothing is trimmed,
+                // decoded, case-folded or normalised on the way to the file.
+                Some(" icons/icon-64.png"),
+                Some("icons/icon-64.png "),
+                Some("\ticons/icon-64.png"),
+                Some("icons/icon-64.png\n"),
+                Some("%20icons/icon-64.png"),
+                Some("icons/icon-64.png%20"),
+                Some("icons/icon-64.png/"),
+                Some("icons/ICON-64.png"),
+                Some("Icons/icon-64.png"),
+                Some("icons//icon-64.png"),
+                Some("./icons/icon-64.png"),
             ] {
                 let res = serve_browser_capsule_path(dir.path(), &hdrs, "documents", path).await;
                 let (st, _, b) = body(res).await;
                 assert_eq!(st, StatusCode::NOT_FOUND, "{path:?}");
                 assert_eq!(b.as_ref(), b"web_projection_removed: documents", "{path:?}");
             }
+            let exact = Some("icons/icon-64.png");
+            let res = serve_browser_capsule_path(dir.path(), &hdrs, "documents", exact).await;
+            let (st, _, b) = body(res).await;
+            assert_eq!((st, b.as_ref()), (StatusCode::OK, b"doc-icon-64".as_ref()));
             let icon64 = cap.join("icons/icon-64.png");
             fs::remove_file(&icon64).unwrap();
             std::os::unix::fs::symlink("../capsule.json", &icon64).unwrap();
