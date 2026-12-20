@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Start the release musl localhost, object, and chain helpers under the real
-# path-allow fence. Run this after scripts/check-release-musl.sh on the same
-# target. The step fails when a helper cannot be started.
+# Start the release musl localhost, object, chain, and custody helpers under
+# the real path-allow fence. Run this after scripts/check-release-musl.sh on
+# the same target. The step fails when a helper cannot be started.
 #
 # cargo waits forever for a target-directory lock, and rustc has no deadline.
 # Bound every cargo. A stall prints which command and which deadline, then
@@ -661,8 +661,9 @@ SECONDS=0
 localhost="$(build_one "$root/elastos" localhost-provider localhost-provider)" || exit $?
 object="$(build_one "$root/capsules/object-provider" object-provider object-provider)" || exit $?
 chain="$(build_one "$root/capsules/chain-provider" chain-provider chain-provider)" || exit $?
+custody="$(build_one "$root/capsules/custody-provider" custody-provider custody-provider)" || exit $?
 
-for binary in "$localhost" "$object" "$chain"; do
+for binary in "$localhost" "$object" "$chain" "$custody"; do
   if [ ! -f "$binary" ]; then
     echo "musl helper fence: missing $binary" >&2
     exit 1
@@ -677,6 +678,7 @@ status=0
   cd "$root/elastos"
   export ELASTOS_MUSL_HELPER_FENCE=1 ELASTOS_MUSL_LOCALHOST="$localhost"
   export ELASTOS_MUSL_OBJECT="$object" ELASTOS_MUSL_CHAIN="$chain"
+  export ELASTOS_MUSL_CUSTODY="$custody"
   # Cargo builds the host test here. The runner bounds only the test process,
   # including synchronous launch and reap calls a Tokio timer cannot interrupt.
   host="$(rustc -vV | awk '/^host: / {print $2}' | tr '[:lower:]-' '[:upper:]_')"

@@ -451,11 +451,8 @@ async fn protected_provider_startup_rejects_status_mismatches_and_reaps_child() 
             fs::create_dir_all(&case_root).unwrap();
             let data_dir = case_root.join("data");
             provider.prepare_private_config(&data_dir);
-            let (binary, pid_file, request_log) = write_mock_protected_startup_provider(
-                &case_root,
-                provider.name(),
-                &status.to_string(),
-            );
+            let (binary, pid_file, request_log) =
+                protected_startup_stand_in(provider, &case_root, &data_dir, &status.to_string());
             let registry = Arc::new(ProviderRegistry::new());
             settle_registry_on_test_release(&_heavy, &registry, &temp, &[provider.target()]);
 
@@ -502,7 +499,7 @@ async fn protected_provider_startup_rejects_invalid_status_and_reaps_child() {
             let data_dir = case_root.join("data");
             provider.prepare_private_config(&data_dir);
             let (binary, pid_file, request_log) =
-                write_mock_protected_startup_provider(&case_root, provider.name(), status);
+                protected_startup_stand_in(provider, &case_root, &data_dir, status);
             let registry = Arc::new(ProviderRegistry::new());
             settle_registry_on_test_release(&_heavy, &registry, &temp, &[provider.target()]);
 
@@ -538,9 +535,10 @@ async fn protected_provider_duplicate_unregister_and_restart_settle_exact_proces
         let temp = Arc::new(tempfile::tempdir().unwrap());
         let data_dir = temp.path().join("data");
         provider.prepare_private_config(&data_dir);
-        let (binary, pid_file, request_log) = write_mock_protected_startup_provider(
+        let (binary, pid_file, request_log) = protected_startup_stand_in(
+            provider,
             temp.path(),
-            provider.name(),
+            &data_dir,
             &provider.status().to_string(),
         );
         let registry = Arc::new(ProviderRegistry::new());

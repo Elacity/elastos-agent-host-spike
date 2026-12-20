@@ -13,8 +13,9 @@ const NUMBERS: &str = concat!(
     "ftruncate:77:46 futex:202:98 getdents64:217:61 geteuid:107:175 getrandom:318:278 linkat:265:37 ",
     "lseek:8:62 mkdir:83:- mkdirat:258:34 mmap:9:222 mprotect:10:226 munmap:11:215 ",
     // `set_tid_address` is musl 1.2.5 `__init_tp` on both arches. It stores this
-    // thread's clear_child_tid and returns the thread id. Localhost, object, and
-    // chain list it. Model also needs it for release musl startup; Did and Wallet keep their goldens.
+    // thread's clear_child_tid and returns the thread id. Localhost, object,
+    // chain, and custody list it. Model also needs it for release musl startup.
+    // Did and wallet keep their goldens.
     "set_tid_address:218:96 ",
     "newfstatat:262:79 openat:257:56 openat2:437:437 poll:7:- ppoll:271:73 pread64:17:67 ",
     "prlimit64:302:261 pwrite64:18:68 read:0:63 readlinkat:267:78 readv:19:65 rename:82:- ",
@@ -89,10 +90,15 @@ pub(super) fn program(
         let nr = number(name, arch).expect("listed syscall needs an architecture number");
         code.extend([jump(0x15, nr, 0, 1), stmt(6, ALLOW)]);
     }
-    // These providers allow `openat`; x86_64 musl uses `open` for the same calls.
+    // Localhost, object, chain, custody, and model allow `openat`. x86_64
+    // musl issues `open` for the same calls. Did and wallet do not get this row.
     if matches!(
         provider,
-        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain | RuntimeProviderId::Model
+        RuntimeProviderId::Localhost
+            | RuntimeProviderId::Object
+            | RuntimeProviderId::Chain
+            | RuntimeProviderId::Custody
+            | RuntimeProviderId::Model
     ) {
         code.extend(musl_open_rule(arch));
     }
@@ -548,7 +554,12 @@ mod tests {
         let engine = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
         for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
             let engine = engine_program(&engine, arch);
-            let provider = program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch);
+            let provider = program(
+                RuntimeProviderId::Model,
+                &admit_committed(RuntimeProviderId::Model)
+                    .expect("committed capsule authority"),
+                arch,
+            );
             for name in ["bind", "listen", "accept", "accept4", "setpgid", "waitid", "getpgrp", "dup2", "pipe2"] {
                 if let Some(nr) = number(name, arch) { assert_eq!(interpret(&provider, nr, [0;6], audit), DENY, "provider {name}"); }
             }
@@ -570,7 +581,13 @@ mod tests {
         let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap();
         let admitted = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
         for (arch, audit, fork, vfork) in [(AuditArch::X86_64, 0xc000_003e, Some(57), Some(58)), (AuditArch::Aarch64, 0xc000_00b7, None, None)] {
-            for code in [engine_program(&admitted, arch), program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch)] {
+            let model = program(
+                RuntimeProviderId::Model,
+                &admit_committed(RuntimeProviderId::Model)
+                    .expect("committed capsule authority"),
+                arch,
+            );
+            for code in [engine_program(&admitted, arch), model] {
                 for nr in [fork, vfork].into_iter().flatten() { assert_eq!(interpret(&code, nr, [0;6], audit), DENY); }
                 for flags in [0, 17, 0x4111, 0x1000_0011, 0x1000_4011] {
                     assert_eq!(interpret(&code, number("clone", arch).unwrap(), [flags,0,0,0,0,0], audit), DENY);
@@ -627,7 +644,12 @@ mod tests {
     #[test]
     fn r9_model_musl_startup_and_file_calls_are_admitted() {
         for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
-            let code = program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch);
+            let code = program(
+                RuntimeProviderId::Model,
+                &admit_committed(RuntimeProviderId::Model)
+                    .expect("committed capsule authority"),
+                arch,
+            );
             for name in ["set_tid_address", "openat", "newfstatat", "open", "stat", "lstat"] {
                 if let Some(nr) = number(name, arch) {
                     assert_eq!(interpret(&code, nr, [0;6], audit), ALLOW, "{arch:?} {name}");
@@ -652,10 +674,20 @@ mod tests {
     fn all_provider_programs_equal_committed_instruction_numbers() {
         macro_rules! check {
             ($file:literal, $arch:ident, $provider:ident) => {
-                assert_eq!(program(RuntimeProviderId::$provider,
-                    &admit_committed(RuntimeProviderId::$provider), AuditArch::$arch),
-                    golden(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-                        "/../../../capsules/wallet-provider/tests/", $file))), $file);
+                assert_eq!(
+                    program(
+                        RuntimeProviderId::$provider,
+                        &admit_committed(RuntimeProviderId::$provider)
+                            .expect("committed capsule authority"),
+                        AuditArch::$arch,
+                    ),
+                    golden(include_str!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../../capsules/wallet-provider/tests/",
+                        $file
+                    ))),
+                    $file
+                );
             };
         }
         check!("did-seccomp-x86_64.golden", X86_64, Did);
@@ -714,7 +746,11 @@ mod tests {
         ];
         for arch in [AuditArch::X86_64, AuditArch::Aarch64] {
             let audit = match arch { AuditArch::X86_64 => 0xc000_003e, AuditArch::Aarch64 => 0xc000_00b7 };
-            let prog = program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch);
+            let prog = program(
+                RuntimeProviderId::Model,
+                &admit_committed(RuntimeProviderId::Model).expect("committed capsule authority"),
+                arch,
+            );
             for (label, name, args, allow) in cases {
                 let nr = number(name, arch).expect(name);
                 let got = interpret(&prog, nr, args, audit);
@@ -746,7 +782,11 @@ mod tests {
                 }
             }
             for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model, RuntimeProviderId::Localhost, RuntimeProviderId::Object, RuntimeProviderId::Chain] {
-                let other = program(provider, &admit_committed(provider), arch);
+                let other = program(
+                    provider,
+                    &admit_committed(provider).expect("committed capsule authority"),
+                    arch,
+                );
                 assert_eq!(interpret(&other, number("sigaltstack", arch).unwrap(), [0, 0x10000, 0, 0, 0, 0], audit), DENY);
             }
             let nonblocking = [0, 4, 0x800, 0, 0, 0];
@@ -1017,6 +1057,29 @@ mod tests {
         }
     }
 
+    /// Custody provisioning cleans up a failed stage inside this filter: `unlink`
+    /// and `unlinkat` pass. The calls round 11 needed stay denied: `getpid` (a pid
+    /// in the stage name), `fcntl` `F_GETFL` (the `fdopendir` of a directory
+    /// walk), and x86_64 `rmdir`. The custody crate pins that its source uses none.
+    #[test]
+    fn custody_stage_cleanup_passes_and_the_calls_it_avoids_stay_denied() {
+        let provider = RuntimeProviderId::Custody;
+        let admitted = super::super::rights::admit_runtime_grant(provider);
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e_u32), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let prog = program(provider, &admitted, arch);
+            let call = |name: &str, args: [u64; 6]| interpret(&prog, number(name, arch).expect(name), args, audit);
+            for name in ["unlinkat", "openat", "mkdirat", "getdents64", "flock", "geteuid", "getrandom"] {
+                assert_eq!(call(name, [0; 6]), super::ALLOW, "{arch:?} custody {name}");
+            }
+            assert_eq!(call("getpid", [0; 6]), super::DENY, "{arch:?} custody getpid");
+            assert_eq!(call("fcntl", [3, 3, 0, 0, 0, 0]), super::DENY, "{arch:?} custody F_GETFL");
+            if matches!(arch, AuditArch::X86_64) {
+                assert_eq!(call("unlink", [0; 6]), super::ALLOW, "x86_64 custody unlink");
+                assert_eq!(call("rmdir", [0; 6]), super::DENY, "x86_64 custody rmdir");
+            }
+        }
+    }
+
     /// The pin's model golden, minus the post-pin rename pair, is the unconditional
     /// baseline. Measured probe names are dropped the same way. The argument tail
     /// is the interpreter row above, not this pin.
@@ -1246,10 +1309,10 @@ mod tests {
         }
     }
 
-    /// x86_64 musl `open` for the four helpers. `O_PATH` and `__O_TMPFILE`
-    /// stay denied. `O_CREAT` stays allowed because Landlock checks it.
-    /// aarch64 has no `open`. Did does not get the row. `stat` and `lstat`
-    /// are the older metadata calls and are not on Did.
+    /// x86_64 musl `open` for localhost, object, chain, custody, and model.
+    /// `O_PATH` and `__O_TMPFILE` stay denied. `O_CREAT` stays allowed because
+    /// Landlock checks it. aarch64 has no `open`. Did does not get the row.
+    /// `stat` and `lstat` are the older metadata calls and are not on Did.
     #[test]
     fn musl_open_stat_and_lstat_are_only_the_four_helpers() {
         const O_CLOEXEC: u64 = 0x80000;
@@ -1273,6 +1336,7 @@ mod tests {
             RuntimeProviderId::Localhost,
             RuntimeProviderId::Object,
             RuntimeProviderId::Chain,
+            RuntimeProviderId::Custody,
             RuntimeProviderId::Model,
         ] {
             let admitted = super::super::rights::admit_runtime_grant(provider);
@@ -1312,8 +1376,8 @@ mod tests {
     }
 
     /// `set_tid_address` records this thread's id. `munmap` returns this
-    /// process's mappings. Localhost, Object, Chain and Model need both
-    /// on both architectures. DID and Wallet retain their smaller grants.
+    /// process's mappings. Localhost, object, chain, custody, and model need
+    /// both on both architectures. Did and wallet retain their smaller grants.
     #[test]
     fn helper_set_tid_address_and_munmap_follow_the_four_helper_grants() {
         for arch in [AuditArch::X86_64, AuditArch::Aarch64] {
@@ -1331,6 +1395,7 @@ mod tests {
                 RuntimeProviderId::Localhost,
                 RuntimeProviderId::Object,
                 RuntimeProviderId::Chain,
+                RuntimeProviderId::Custody,
                 RuntimeProviderId::Model,
             ] {
                 let admitted = super::super::rights::admit_runtime_grant(provider);

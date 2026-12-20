@@ -7,6 +7,11 @@ use std::fs;
 
 use crate::start_census_tests as source;
 
+#[test]
+fn custody_test_loaders_use_the_product_fence() {
+    source::custody::assert_fenced();
+}
+
 struct Row {
     file: &'static str,
     function: &'static str,
@@ -179,6 +184,27 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_path_allow_with",
+            "confined start",
+            "confined provider or key-free worker",
+            "admitted rights+bound executable+OS confinement",
+            "P2-8",
+            1,
+        ),
+        // test-hooks exposes the same path-allow launch for custody process
+        // tests. The census reads that helper because it is not cfg(test).
+        row(
+            "elastos-runtime/src/provider/bridge.rs",
+            "start_path_allow",
+            "confined start",
+            "confined provider or key-free worker",
+            "admitted rights+bound executable+OS confinement",
+            "P2-8",
+            1,
+        ),
+        // Custody provisioning passes provision argv through start_path_allow_args.
+        row(
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_custody_provision",
             "confined start",
             "confined provider or key-free worker",
             "admitted rights+bound executable+OS confinement",
@@ -507,21 +533,15 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/protected_content_config.rs",
             "provision_custody_node_with_installed_provider",
-            "command",
+            "ProviderBridge::spawn",
             "host process",
             "checksum",
-            "P2-8",
+            "P2-4",
             1,
         ),
-        row(
-            "elastos-server/src/protected_content_config.rs",
-            "provision_custody_node_with_installed_provider",
-            "spawn()",
-            "host process",
-            "checksum",
-            "P2-8",
-            1,
-        ),
+        // Unix calls spawn_path_allow. Windows calls ProviderBridge::spawn.
+        // The scanner labels both ProviderBridge::spawn, because
+        // spawn_path_allow starts with that prefix.
         // Upstream 2.0.2 split the custody, protect and decrypt starts into
         // protected_content_runtime/custody.rs; the custody spawn is now
         // spawn_custody_provider, which both custody registrations call.
@@ -531,8 +551,8 @@ fn rows() -> Vec<Row> {
             "ProviderBridge::spawn",
             "native provider",
             "checksum",
-            "P2-8",
-            1,
+            "P2-4",
+            2,
         ),
         row(
             "elastos-server/src/protected_content_runtime/custody.rs",
@@ -1301,6 +1321,9 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
         for (label, needle) in [
             ("command", "Command::new("),
             ("confined start", "super::os_entry::start_path_allow("),
+            // Provisioning starts with extra argv, so it calls
+            // start_path_allow_args rather than start_path_allow.
+            ("confined start", "super::os_entry::start_path_allow_args("),
             ("content import", "prepare_capsule_from_content_provider("),
             (
                 "content import",
@@ -1354,7 +1377,7 @@ fn every_executable_loader_has_an_authority_row() {
     for row in rows() {
         assert!(matches!(
             row.check_id,
-            "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4"
+            "P2-2" | "P2-4" | "P2-8" | "B3 S10" | "P2-10 S4"
         ));
         assert!(matches!(
             row.checks,
@@ -1518,18 +1541,33 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio)",
         ),
         (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_custody_provision",
+            "super::os_entry::admit_path_allow(\"custody-provider\", &authority)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_custody_provision",
+            "super::os_entry::prepare_executable(binary_path)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_custody_provision",
+            "super::os_entry::start_path_allow_args(",
+        ),
+        (
             "elastos-runtime/src/provider/os_entry.rs",
             "prepare_executable",
             "executable.verify_at_spawn_blocking().await",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
-            "start_path_allow",
+            "start_path_allow_args",
             "let verified = prepared;",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
-            "start_path_allow",
+            "start_path_allow_args",
             "failure_record::with_launch_fd(verified.fd(), ||",
         ),
         (
@@ -1539,8 +1577,8 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
-            "start_path_allow",
-            "launch_macos_path_allow(&confinement, &plan, prepared, data_dir, stdio, matches!(provider, RuntimeProviderId::Worker),)",
+            "start_path_allow_args",
+            "launch_macos_path_allow(&confinement, &plan, prepared, data_dir, stdio, args, matches!(provider, RuntimeProviderId::Worker),)",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",

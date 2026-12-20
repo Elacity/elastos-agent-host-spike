@@ -16,6 +16,14 @@ const MODE: &str = "@@MODE@@";
 const STDERR_REPORT: &str = "@@STDERR_REPORT@@";
 
 fn main() {
+    if MODE == "hang" {
+        // Stay alive through Init and Shutdown so the bridge's timeout is what
+        // kills this process. The looping grandchild was forked before exec.
+        let mut rest = [0u8; 1];
+        loop {
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut rest);
+        }
+    }
     if !STDERR_REPORT.is_empty() {
         use std::os::fd::FromRawFd;
         let mut stderr = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });

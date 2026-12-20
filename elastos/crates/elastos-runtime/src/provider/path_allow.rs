@@ -4,7 +4,7 @@
 //! `identity/device.key`. Each helper gets its own child directories instead.
 //! Each of those directories must already exist, be owned by the current user,
 //! and must not be a symlink. `spawn_path_allow` starts localhost, object,
-//! and chain. Chain's resolver files are read-only and are not a storage
+//! chain, and custody. Chain's resolver files are read-only and are not a storage
 //! root. The single-root `spawn_confined` does not start these helpers.
 
 use super::rights::AdmittedRights;
@@ -74,6 +74,9 @@ fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str)> 
             .collect(),
         RuntimeProviderId::Object => OBJECT_ROOTS.to_vec(),
         RuntimeProviderId::Chain => CHAIN_ROOTS.iter().map(|name| (*name, *name)).collect(),
+        RuntimeProviderId::Custody => {
+            vec![("Custody", super::CUSTODY_FENCE_ROOT_RELATIVE)]
+        }
         RuntimeProviderId::Did
         | RuntimeProviderId::BundleProvider
         | RuntimeProviderId::Wallet
@@ -150,7 +153,7 @@ fn require_real_root(
     data_dir: &Path,
     name: &str,
     path: &Path,
-    nested: bool,
+    custody: bool,
 ) -> Result<(u64, u64, std::os::fd::OwnedFd), String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|_| format!("provider start is refused: {name} is missing. Create a directory named {name} that you own in the data directory, then start Home again."))?;
@@ -163,6 +166,10 @@ fn require_real_root(
     if metadata.uid() != current_user() {
         return Err(format!("provider start is refused: {name} is not owned by the current user. Give {name} to this user, or replace it with a directory this user owns, then start Home again."));
     }
+    let mode = metadata.mode() & 0o7777;
+    if custody && mode != 0o700 {
+        return Err(format!("provider start is refused: {name} has mode {mode:04o}. Set it to 0700, then start Home again."));
+    }
     let resolved = std::fs::canonicalize(path)
         .map_err(|_| format!("provider start is refused: {name} could not be resolved"))?;
     let data_resolved = std::fs::canonicalize(data_dir).map_err(|_| {
@@ -173,7 +180,7 @@ fn require_real_root(
             "provider start is refused: {name} reaches identity/device.key"
         ));
     }
-    let inside = if nested {
+    let inside = if name.contains('/') {
         resolved.starts_with(&data_resolved) && resolved != data_resolved
     } else {
         resolved.parent() == Some(data_resolved.as_path())
@@ -222,13 +229,19 @@ fn resolve_roots(
         return Err("provider start is refused: the path allow-list has no file roots".to_string());
     }
     let mut resolved: Vec<super::landlock_plan::AllowRoot> = Vec::with_capacity(specs.len());
+    let custody = matches!(provider, RuntimeProviderId::Custody);
     for (param, relative) in specs {
-        if relative.contains('/') {
-            ensure_nested_directory(data_dir, relative)?;
+        if let Some((parent, _)) = relative.rsplit_once('/') {
+            if custody {
+                // Provisioning owns directory setup. Check the parent without
+                // creating it, changing its mode or granting its other children.
+                require_real_root(data_dir, parent, &data_dir.join(parent), custody)?;
+            } else {
+                ensure_nested_directory(data_dir, relative)?;
+            }
         }
         let path = data_dir.join(relative);
-        let (dev, ino, held) =
-            require_real_root(data_dir, relative, &path, relative.contains('/'))?;
+        let (dev, ino, held) = require_real_root(data_dir, relative, &path, custody)?;
         resolved.push(super::landlock_plan::AllowRoot {
             name: param,
             path,
@@ -307,6 +320,21 @@ pub(super) fn render_with_plan(
     } else {
         metadata_literals(data_dir)?
     };
+    // Custody lstats `protected-content` on the way to its fence root.
+    // That directory is not the root. A metadata literal lets the walk see
+    // it and does not grant its other children. The fence root is
+    // `custody-provider`, so inactive state and pool roots under it are
+    // inside the one grant. `identity/device.key` stays outside.
+    if storage && matches!(provider, RuntimeProviderId::Custody) {
+        let mut relative = super::CUSTODY_STATE_ROOT_RELATIVE;
+        while let Some((parent, _)) = relative.rsplit_once('/') {
+            let path = data_dir.join(parent);
+            if !metadata.iter().any(|seen| seen == &path) {
+                metadata.push(path);
+            }
+            relative = parent;
+        }
+    }
     if matches!(provider, RuntimeProviderId::Object) && storage {
         // The auth-state walk stats `ElastOS` on the way to `ElastOS/System/Auth`.
         // That directory is not a root. A metadata literal lets the walk reject
@@ -494,7 +522,8 @@ mod tests {
             super::super::rights_table::RuntimeProviderId::Did,
             &super::super::rights::admit_committed(
                 super::super::rights_table::RuntimeProviderId::Did,
-            ),
+            )
+            .expect("committed capsule authority"),
             &super::super::landlock_plan::Bindings {
                 storage_root: "/provider/Did".into(),
                 provider_executable: "/bin/Did".into(),
@@ -776,7 +805,8 @@ mod tests {
             super::super::rights_table::RuntimeProviderId::Wallet,
             &super::super::rights::admit_committed(
                 super::super::rights_table::RuntimeProviderId::Wallet,
-            ),
+            )
+            .expect("committed capsule authority"),
         );
         assert_eq!(
             wallet, WALLET_PROFILE,
@@ -1215,5 +1245,140 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("start Home again"), "{error}");
+    }
+
+    #[test]
+    fn custody_refuses_wrong_modes_without_changing_them() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("Home : 🔑");
+        let fence = crate::provider::CUSTODY_FENCE_ROOT_RELATIVE;
+        std::fs::create_dir_all(data.join(fence)).unwrap();
+        let set = |name: &str, mode| {
+            std::fs::set_permissions(data.join(name), std::fs::Permissions::from_mode(mode))
+                .unwrap()
+        };
+        for name in ["protected-content", fence] {
+            set(name, 0o700);
+        }
+        for name in ["protected-content", fence] {
+            for mode in [0o755, 0o775, 0o777, 0o701, 0o500, 0o000, 0o1700] {
+                set(name, mode);
+                let result = render("custody-provider", &data, Path::new(EXE), 5);
+                assert_eq!(
+                    std::fs::metadata(data.join(name)).unwrap().mode() & 0o7777,
+                    mode,
+                    "{name}"
+                );
+                assert_eq!(
+                    result.unwrap_err(),
+                    format!("provider start is refused: {name} has mode {mode:04o}. Set it to 0700, then start Home again.")
+                );
+            }
+            set(name, 0o700);
+        }
+        let alias = home.path().join("installed");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+        render("custody-provider", &alias, Path::new(EXE), 5).unwrap();
+        assert!(!data
+            .join(crate::provider::CUSTODY_STATE_ROOT_RELATIVE)
+            .exists());
+    }
+
+    #[test]
+    fn custody_requires_existing_real_directories() {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let target = data.join("other");
+        let private = |path: &Path| std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        private(&target);
+        for name in [
+            "protected-content",
+            crate::provider::CUSTODY_FENCE_ROOT_RELATIVE,
+        ] {
+            let path = data.join(name);
+            let refusal = || render("custody-provider", data, Path::new(EXE), 5).unwrap_err();
+            assert_eq!(refusal(), format!("provider start is refused: {name} is missing. Create a directory named {name} that you own in the data directory, then start Home again."));
+            assert!(!path.exists());
+            symlink(&target, &path).unwrap();
+            assert_eq!(
+                refusal(),
+                format!("provider start is refused: {name} is a symlink")
+            );
+            assert_eq!(std::fs::read_link(&path).unwrap(), target);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"unchanged").unwrap();
+            assert_eq!(refusal(), format!("provider start is refused: {name} is not a directory. Replace it with a directory you own, then start Home again."));
+            assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+            std::fs::remove_file(&path).unwrap();
+            private(&path);
+        }
+    }
+
+    #[test]
+    fn custody_profile_has_one_root_no_network() {
+        use std::os::unix::fs::PermissionsExt;
+        let held = tempfile::tempdir().unwrap();
+        let data_dir = std::fs::canonicalize(held.path()).unwrap();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = data_dir.join(crate::provider::CUSTODY_STATE_ROOT_RELATIVE);
+        std::fs::create_dir_all(&state).unwrap();
+        for path in [
+            data_dir.join("protected-content"),
+            data_dir.join("protected-content/custody-provider"),
+            state,
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let confinement = render("custody-provider", &data_dir, Path::new(EXE), 5)
+            .unwrap_or_else(|err| panic!("custody profile: {err}"));
+        let roots = confinement
+            .seatbelt
+            .lines()
+            .filter(|line| line.contains("(subpath (param \"Custody\"))"))
+            .count();
+        assert_eq!(roots, 1, "{}", confinement.seatbelt);
+        assert!(
+            !confinement.seatbelt.contains("network-outbound"),
+            "{}",
+            confinement.seatbelt
+        );
+        assert!(
+            !confinement.seatbelt.contains("STORAGE_ROOT"),
+            "{}",
+            confinement.seatbelt
+        );
+        assert!(confinement
+            .metadata
+            .iter()
+            .any(|path| path == &data_dir.join("protected-content")));
+        assert!(confinement
+            .metadata
+            .iter()
+            .any(|path| path == &data_dir.join("protected-content/custody-provider")));
+        let provider = crate::provider::rights_table::RuntimeProviderId::Custody;
+        let admitted = crate::provider::rights::admit_runtime_grant(provider);
+        for arch in [
+            crate::provider::seccomp_list::AuditArch::X86_64,
+            crate::provider::seccomp_list::AuditArch::Aarch64,
+        ] {
+            let names =
+                crate::provider::seccomp_list::linux_seccomp_list(provider, &admitted, arch);
+            assert!(names.contains(&"flock"), "{arch:?} {names:?}");
+            assert!(names.contains(&"geteuid"), "{arch:?} {names:?}");
+            assert!(!names.contains(&"socket"), "{arch:?} {names:?}");
+            assert!(!names.contains(&"connect"), "{arch:?} {names:?}");
+            match arch {
+                crate::provider::seccomp_list::AuditArch::X86_64 => {
+                    assert!(names.contains(&"rename"), "{names:?}");
+                    assert!(!names.contains(&"renameat"), "{names:?}");
+                }
+                crate::provider::seccomp_list::AuditArch::Aarch64 => {
+                    assert!(names.contains(&"renameat"), "{names:?}");
+                    assert!(!names.contains(&"rename"), "{names:?}");
+                }
+            }
+        }
     }
 }
