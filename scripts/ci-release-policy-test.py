@@ -55,8 +55,10 @@ SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "sourc
 # Jobs that share the nightly-managed Swatinem compile-cache namespace (the action's
 # own platform suffix keeps the ARM entry separate); macOS keeps a lockfile-hashed key.
 JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux", "update-hop-linux-arm64"}
-# Jobs that carry only the journey release profile (the per-arch musl release checks).
+# The per-arch musl release checks use the journey release profile.
 MUSL_CHECK_JOBS = {"musl-check-linux", "musl-check-linux-arm64"}
+ARM_FENCE = "musl-check-linux-arm64"
+COMPILE_CACHE_JOBS = UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS | {ARM_FENCE}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
 FULL_PROOF_JOBS = {
     "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
@@ -993,8 +995,7 @@ def validate_journey_builds(source, release_source):
             if evaluate(field(profile, "if"), context) != expected:
                 raise AssertionError(f"journey profile changes shipped build: {job} {event} {ref}")
         if job in MUSL_CHECK_JOBS:
-            # The musl check carries only the journey release profile; the build
-            # directory, cache and freshness rules stay source-home specific.
+            # The journey build directories and freshness rules are source-home specific.
             continue
         # Runner paths are available in steps, not in job-level env expressions.
         environment = re.search(r"(?ms)^    env:\n(.*?)(?=^    \S|\Z)", block)
@@ -1428,17 +1429,49 @@ class ReleasePolicyTests(unittest.TestCase):
                         for command in builds[1:]:
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
 
+    def test_arm64_musl_compile_cache(self):
+        # Start from the same pinned actions as test-elastos. Only compiler
+        # objects and registry inputs can return, never a built helper or test.
+        linux = steps("test-elastos")
+        setup, = [step for step in linux if step.startswith("name: configure Rust compile cache\n")]
+        setup += "        with:\n          sccache-cache-size: 4G\n"
+        registry, = [step for step in linux if step.startswith("uses: Swatinem/rust-cache@")]
+        registry = registry.replace("-elastos-test-bd-", "-musl-fence-bd-")
+        self.assertEqual(field(registry, "prefix-key"), "${{ runner.os }}-musl-fence-bd" + RUST_CACHE_KEY)
+
+        def check(block):
+            actual = steps(ARM_FENCE, {ARM_FENCE: block})
+            self.assertEqual([step for step in actual if CACHE_RE.search(step)], [setup, registry])
+            self.assertTrue(actual[1].startswith("uses: dtolnay/rust-toolchain@"))
+            self.assertEqual(actual[2:4], [setup, registry])
+            self.assertEqual(field(block.split("    steps:", 1)[0], "CARGO_INCREMENTAL"), "'0'")
+
+        block = JOBS[ARM_FENCE]
+        check(block)
+        # Drop each setting in turn, including each of the two event guards.
+        for step in (setup, registry):
+            for line in step.splitlines(keepends=True):
+                with self.subTest(line=line.strip()), self.assertRaises(AssertionError):
+                    check(block.replace(step, step.replace(line, "", 1), 1))
+        with self.assertRaises(AssertionError):
+            check(block.replace("CARGO_INCREMENTAL: '0'", "CARGO_INCREMENTAL: '1'"))
+
     def test_musl_fence_preserves_failed_host_compile(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
-            release = fixture / "probe/release"
+            target = "aarch64-unknown-linux-musl"
+            release = fixture / target / "release"
             release.mkdir(parents=True)
+            # Even with all three files present, a failed rebuild must stop the fence.
             for name in ("localhost-provider", "object-provider", "chain-provider"):
                 (release / name).touch()
             # A successful start would mask the failed compile if the fence continued.
             for tool, body in {
-                "rustc": "echo 'host: x86_64-unknown-linux-gnu'",
-                "cargo": '[ "$1" = build ] && exit 0\nexit "$COMPILE_STATUS"',
+                "rustc": "echo 'host: aarch64-unknown-linux-gnu'",
+                "cargo": 'if [ "$1" = build ]; then\n'
+                         '  [ "$*" = "build --locked --release --target aarch64-unknown-linux-musl '
+                         '-p chain-provider --bin chain-provider" ] && exit "$CHAIN_STATUS"\n'
+                         '  exit 0\nfi\nexit "$COMPILE_STATUS"',
                 "timeout": 'touch "$CARGO_TARGET_DIR/started"\necho "musl helper fence: started"',
             }.items():
                 shim = fixture / tool
@@ -1446,15 +1479,16 @@ class ReleasePolicyTests(unittest.TestCase):
                 shim.chmod(0o755)
             # The fence maps a command timeout (124) to its deadline status (123).
             # Its 15s budget plus 15s TERM grace and 6s reap fit inside 40s.
-            for status, expected in ((41, 41), (124, 123), (0, 0)):
-                with self.subTest(compile_status=status):
+            for chain, status, expected in ((42, 0, 42), (0, 41, 41), (0, 124, 123), (0, 0, 0)):
+                with self.subTest(chain_status=chain, compile_status=status):
                     result = subprocess.run(
-                        ["/bin/bash", "scripts/musl-helper-fence.sh", "probe"], cwd=REPO,
+                        ["/bin/bash", "scripts/musl-helper-fence.sh", target], cwd=REPO,
                         env={**os.environ, "PATH": f"{fixture}:{os.environ['PATH']}",
+                             "CHAIN_STATUS": str(chain),
                              "CARGO_TARGET_DIR": directory, "COMPILE_STATUS": str(status),
                              "MUSL_FENCE_LIMIT": "15s"}, capture_output=True, text=True, timeout=40)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                    self.assertEqual((fixture / "started").exists(), status == 0)
+                    self.assertEqual((fixture / "started").exists(), chain == status == 0)
 
     def test_musl_fence_reports_the_start_limit_apart_from_the_budget(self):
         # GNU timeout exits 124 (or 137 after --kill-after) when the 600s start limit fires.
@@ -1491,8 +1525,7 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
         # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
-        # compile, the rustc test-elastos caps. Its fence is test-elastos's, step for step,
-        # less the move of a compile cache daemon this job does not run.
+        # compile, the rustc test-elastos caps. Only x86 omits the daemon move.
         def named(job, name):
             found = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
             self.assertEqual(len(found), 1, (job, name))
@@ -1527,13 +1560,11 @@ class ReleasePolicyTests(unittest.TestCase):
                           "start musl helpers under the fence", report, remove])
         # The arm64 runner is the same 16 GB size. Runs 50360387360 and
         # 50289033448 sat in this fence step until GitHub killed it at 45 minutes.
-        self.assertEqual(named("musl-check-linux-arm64", cap), named("musl-check-linux", cap))
+        self.assertEqual(named(ARM_FENCE, cap), elastos_cap)
         self.assertEqual(named("musl-check-linux-arm64", report), named("musl-check-linux", report))
-        # The jobs-level comment before `required` stays on this job's last step.
-        arm_remove = named("musl-check-linux-arm64", remove).split("\n  #", 1)[0]
-        if not arm_remove.endswith("\n"):
-            arm_remove += "\n"
-        self.assertEqual(arm_remove, named("musl-check-linux", remove))
+        self.assertEqual(named(ARM_FENCE, remove), named("musl-check-linux", remove))
+        stats = "Rust compile cache statistics"
+        self.assertEqual(named(ARM_FENCE, stats), named("test-elastos", stats))
         self.assertEqual(named("musl-check-linux-arm64", "check native musl release crates"),
                          "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
                          + join + "          bash scripts/check-release-musl.sh aarch64-unknown-linux-musl\n")
@@ -1549,7 +1580,8 @@ class ReleasePolicyTests(unittest.TestCase):
                      if step.startswith("name: ")]
         self.assertEqual(arm_order[arm_order.index("install the musl toolchain"):],
                          ["install the musl toolchain", cap, "check native musl release crates",
-                          "start musl helpers under the fence", report, remove])
+                          "start musl helpers under the fence", report, remove, stats,
+                          CREDENTIAL_CHECK.removeprefix("name: ").strip()])
         script = (WORKFLOW.parents[2] / "scripts/musl-helper-fence.sh").read_text()
         self.assertIn("cargo test --locked -p elastos-server --lib -- --exact --nocapture "
                       "confine_helper_tests::musl_release_helpers_start_under_the_fence", script)
@@ -1813,7 +1845,7 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertTrue(job_runs("cancel-on-failure", same_repo))
 
     def test_sccache_is_scoped_to_test_jobs(self):
-        expected = UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS
+        expected = COMPILE_CACHE_JOBS
         self.assertEqual({job for job in JOBS if any(f"uses: {LOCAL_CACHE_ACTION}" in step
                                                    for step in steps(job))}, expected)
         for job in UNIT_CACHE_JOBS:
@@ -2108,13 +2140,13 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertEqual(packages, host_packages(job, release_jobs, release_row))
 
     def test_sccache_jobs_keep_registry_caches_without_target_artifacts(self):
-        for job in ("source-gate", "lint", "test-elastos", "test-capsules"):
+        for job in ("source-gate", "lint", "test-elastos", "test-capsules", ARM_FENCE):
             for step in steps(job):
                 if "Swatinem/rust-cache@" in step:
                     self.assertEqual(field(step, "cache-targets"), "false", job)
                     self.assertEqual(field(step, "cache-bin"), "false", job)
                 self.assertNotRegex(step, r"uses: actions/cache(?:/restore|/save)?@", job)
-        for job in UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS:
+        for job in COMPILE_CACHE_JOBS:
             job_steps = steps(job)
             setup, = [index for index, step in enumerate(job_steps) if f"uses: {LOCAL_CACHE_ACTION}" in step]
             registry, = [index for index, step in enumerate(job_steps) if "Swatinem/rust-cache@" in step]
@@ -2447,7 +2479,8 @@ class ReleasePolicyTests(unittest.TestCase):
         validate_cache_guards(SOURCE)
         caches = [(job, step) for job in JOBS for step in steps(job)
                   if CACHE_RE.search(step)]
-        self.assertEqual(sum(job != "update-hop-linux-arm64" for job, _ in caches), 37)
+        self.assertEqual(sum(job not in ("update-hop-linux-arm64", ARM_FENCE) for job, _ in caches), 37)
+        self.assertEqual(sum(job == ARM_FENCE for job, _ in caches), 2)
         self.assertEqual(sum(job == "update-hop-linux-arm64" for job, _ in caches), 4)
         for event, ref, ref_type, override, cached in CASES:
             with self.subTest(event=event, ref=ref, override=override):
@@ -2696,7 +2729,7 @@ class ReleasePolicyTests(unittest.TestCase):
         expected_jobs = SOURCE_HOME_CACHE_JOBS
         self.assertEqual({job for job in JOBS if any(f"uses: {LOCAL_CACHE_ACTION}" in step
                                                    for step in steps(job))},
-                         UNIT_CACHE_JOBS | expected_jobs)
+                         COMPILE_CACHE_JOBS)
         for job in expected_jobs:
             environment = JOBS[job].split("    steps:", 1)[0]
             # The shared action owns every sccache setting.
