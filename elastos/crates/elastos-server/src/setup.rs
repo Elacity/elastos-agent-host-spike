@@ -7278,11 +7278,9 @@ fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
 }
 
 /// Admit the folder shared by the page, scripts and declared asset routes.
-/// A request waits while signed-archive repair is writing folders and no
-/// restart-archive gate already covers that write, then reads the repaired
-/// folder. After the journal clears, repair holds the cutover write lock, so
-/// this read waits for that rewrite. While the controller still holds the
-/// update journal, the request is admitted immediately so Home can become ready.
+/// With no private archives after journal clearance, wait for repair first.
+/// During readiness, Home can serve the private copies. Keep the same read
+/// lock through the asset read even if publication finishes during admission.
 /// Cache only stable, successful admissions. A shard lock coalesces concurrent
 /// requests for one app without putting filesystem work on the async executor.
 /// A hit checks metadata and content digests without repeating signed admission.
@@ -7302,7 +7300,7 @@ pub(crate) async fn admit_browser_capsule_folder(
     {
         use std::sync::Arc;
         let data = tokio::fs::canonicalize(data_dir).await?;
-        let cutover = match crate::release_closure::RestartArchives::cutover_gate(&data) {
+        let cutover = match crate::update_controller::signed_archive_cutover_gate(&data) {
             Some(gate) => Some(gate.read_owned().await),
             None => None,
         };
@@ -13888,6 +13886,7 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn installed_source_engine_is_reused_during_model_repair_without_a_release_path() {
         let root = tempfile::tempdir().unwrap();
@@ -13926,6 +13925,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn missing_source_engine_refuses_immediately_without_a_release_path() {
         use std::os::unix::fs::PermissionsExt as _;

@@ -62,7 +62,8 @@ impl RestartArchives {
         );
         use std::io::Write as _;
         let mut copies = RestartCopies::new();
-        let cutover = std::sync::Arc::new(tokio::sync::RwLock::new(()));
+        let cutover =
+            crate::update_controller::signed_archive_cutover_gate(&data).unwrap_or_default();
         for entry in std::fs::read_dir(capsules)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {

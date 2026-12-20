@@ -1110,6 +1110,9 @@ struct CutoverBoot {
     /// leaves this empty and is treated as a repair that is already writing.
     #[cfg(unix)]
     binary: Option<PathBuf>,
+    // A reader can still be queued when publication removes the last copy.
+    #[cfg(unix)]
+    cutover: Arc<tokio::sync::RwLock<()>>,
     native_refused: bool,
 }
 
@@ -1182,15 +1185,26 @@ pub(crate) fn signed_archive_repair_pending(data: &Path) -> bool {
         .is_some_and(|boot| boot.data == data)
 }
 
-/// Admission waits while this Home's repair boot is set, that boot has no
-/// update journal, and no restart-archive gate covers the write.
+/// Preparation, admission and repair share the boot's gate even after the
+/// last private archive is published. Other Homes use their own archive gate.
+/// Release the state mutex before looking up archives or awaiting the gate.
+#[cfg(unix)]
+pub(crate) fn signed_archive_cutover_gate(data: &Path) -> Option<Arc<tokio::sync::RwLock<()>>> {
+    let gate = home_restart()
+        .boot
+        .as_ref()
+        .filter(|boot| boot.data == data)
+        .map(|boot| Arc::clone(&boot.cutover));
+    gate.or_else(|| crate::release_closure::RestartArchives::cutover_gate(data))
+}
+
+/// Admission waits for repair when the journal has cleared and there are
+/// no private archives to serve.
 ///
 /// A scheduled repair stores its runtime. While that runtime's journal remains,
 /// repair is polling and Home must answer GET /home/. After the journal clears,
-/// repair takes the cutover write lock before it rewrites `capsules/`, so
-/// admission takes that read lock instead of this wait. The gate is read once,
-/// when the wait starts. A wait that has started still runs until the repair
-/// boot clears.
+/// repair takes the cutover write lock before it rewrites `capsules/`.
+/// A request that skips this wait still takes the matching read lock.
 #[cfg(unix)]
 pub(crate) fn signed_archive_repair_blocks_browser_admission(data: &Path) -> bool {
     let Ok(data) = fs::canonicalize(data) else {
@@ -1230,6 +1244,7 @@ pub(crate) fn begin_signed_archive_repair_for_test(data: &Path) {
     home_restart().boot = Some(CutoverBoot {
         data,
         binary: None,
+        cutover: Arc::default(),
         native_refused: false,
     });
 }
@@ -1324,7 +1339,7 @@ pub(crate) async fn repair_signed_archives_after_cutover(
     #[cfg(unix)]
     let _cutover_write = {
         let canonical = fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
-        match crate::release_closure::RestartArchives::cutover_gate(&canonical) {
+        match signed_archive_cutover_gate(&canonical) {
             Some(gate) => Some(gate.write_owned().await),
             None => None,
         }
@@ -1343,6 +1358,8 @@ fn schedule_signed_archive_repair_after_cutover(
         data: data.clone(),
         #[cfg(unix)]
         binary: Some(binary.clone()),
+        #[cfg(unix)]
+        cutover: Arc::default(),
         native_refused: false,
     });
     tokio::spawn(async move {

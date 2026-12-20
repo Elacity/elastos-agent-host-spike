@@ -10442,6 +10442,7 @@ async fn check_cutover_restart(case: Cutover) {
         home_restart().boot = Some(CutoverBoot {
             data: data.clone(),
             binary: None,
+            cutover: Arc::default(),
             native_refused: false,
         });
         let Err(error) = crate::binaries::AdmittedProvider::admit_path(
@@ -10862,6 +10863,86 @@ async fn browser_admission_does_not_wait_on_repair_when_the_cutover_gate_is_held
     );
     end_signed_archive_repair_for_test(&data);
     drop(archives);
+}
+
+#[tokio::test]
+async fn published_archives_keep_the_browser_gate_until_repair_finishes() {
+    use crate::release_closure::{archive_path, restart_copy, RestartArchives};
+    use crate::setup::release_closure_tests::{install_browser_admission_fixture, transport};
+
+    let (home, row) = install_browser_admission_fixture("home", home_capsule_archive());
+    let data = fs::canonicalize(&home.data).unwrap();
+    let path = archive_path(&data, &row).unwrap();
+    let (cid, bytes) = take_home_archive(&data);
+    begin_signed_archive_repair_for_test(&data);
+    let _archives = transport::FILES
+        .scope(
+            std::collections::HashMap::from([(cid, bytes)]),
+            RestartArchives::prepare(&data),
+        )
+        .await
+        .unwrap();
+    let gate = RestartArchives::cutover_gate(&data).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    assert!(signed_archive_cutover_gate(&other.path().canonicalize().unwrap()).is_none());
+    assert!(restart_copy(&path).is_some());
+    RestartArchives::publish_for_runtime(&data).await.unwrap();
+    assert!(restart_copy(&path).is_none());
+    assert!(path.is_file());
+
+    // A fresh request can also reach admission when the 45 s repair wait
+    // expires. Advance virtual time and check its guard through the read.
+    tokio::time::pause();
+    let asset = crate::setup::admit_browser_capsule_folder(&data, "home")
+        .await
+        .unwrap();
+    tokio::time::resume();
+    assert!(
+        gate.try_write().is_err(),
+        "admission dropped the boot gate after publication"
+    );
+    assert_eq!(
+        asset
+            .read_asset(data.join("capsules/home/index.html"))
+            .await
+            .unwrap(),
+        b"<!doctype html><p>Home</p>"
+    );
+
+    // A reader that looked up the gate before publication can wake after
+    // the last private copy disappears. Repair must queue on that same gate.
+    let reader = gate.read().await;
+    let source = installed_source(&data).unwrap();
+    let repair =
+        repair_signed_archives_after_cutover(&data, Path::new(&source.install_path), &source);
+    tokio::pin!(repair);
+    assert!(
+        futures_lite::future::poll_once(&mut repair).await.is_none(),
+        "repair bypassed the browser reader after publication"
+    );
+    assert!(
+        gate.try_read().is_err(),
+        "repair did not queue on the original gate"
+    );
+    assert!(signed_archive_repair_pending(&data));
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(5), repair)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!signed_archive_repair_pending(&data));
+    assert!(signed_archive_cutover_gate(&data).is_none());
+    assert!(RestartArchives::cutover_gate(&data).is_none());
+    let admitted = crate::setup::admit_browser_capsule_folder(&data, "home")
+        .await
+        .unwrap();
+    assert_eq!(
+        admitted
+            .read_asset(data.join("capsules/home/index.html"))
+            .await
+            .unwrap(),
+        b"<!doctype html><p>Home</p>"
+    );
 }
 
 /// Repair writes `capsules/` while RestartArchives still owns the cutover gate.
