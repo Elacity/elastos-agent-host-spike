@@ -1679,10 +1679,7 @@ if [[ ! -f "$budget_helper" || -L "$budget_helper" ]]; then
     echo "[setup-source-home] standard app bundle budget helper is missing: $budget_helper" >&2
     exit 1
 fi
-echo "[setup-source-home] measure built standard app bundles"
-for capsule in "${APP_CAPSULES[@]}"; do
-    python3 -I "$budget_helper" "${ROOT}/capsules/${capsule}" "${ROOT}"
-done
+echo "[setup-source-home] standard app bundle budget helper is present"
 
 prepare_media_provider_prerequisite
 
@@ -1703,6 +1700,8 @@ stamp_source_home_components_manifest
 
 echo "[setup-source-home] install app capsules and manifest entrypoints"
 install_app_capsules
+echo "[setup-source-home] measure installed standard app bundles"
+python3 -I "$budget_helper" --installed-capsules-dir "${DATA_DIR}/capsules" "${ROOT}"
 if [[ -n "${ELASTOS_WALLETCONNECT_PROJECT_FILE:-}" ]]; then
     node "${ROOT}/scripts/stage-walletconnect-release.mjs" "${DATA_DIR}/capsules/wallet-walletconnect"
 fi

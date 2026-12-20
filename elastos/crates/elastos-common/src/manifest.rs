@@ -611,9 +611,10 @@ impl CapsuleManifest {
                 self.entrypoint
             ));
         }
+        crate::bundle_budget::validate_component_paths(self)?;
 
         if let Some(icon) = &self.icon {
-            let icon = icon.trim();
+            let icon = crate::bundle_budget::ascii_trim(icon);
             if icon.is_empty() {
                 return Err("icon must not be empty when declared".to_string());
             }

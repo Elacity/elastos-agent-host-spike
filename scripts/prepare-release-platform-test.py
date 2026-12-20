@@ -240,7 +240,8 @@ class PrepareWorkerTest(unittest.TestCase):
                 external[name]["capsule_metadata"] = {
                     "install_path": "capsules/shell", "platforms": {"*": self.stale_descriptor("metadata")}}
                 (capsule / "capsule.json").write_text(json.dumps(
-                    {"name": name, "role": "provider", "type": "microvm",
+                    {"schema": "elastos.capsule/v1", "version": "0.1.0",
+                     "name": name, "role": "provider", "type": "microvm",
                      "entrypoint": "rootfs.ext4", "icon": "icons"}))
                 (capsule / "icons").mkdir()
                 for size in (32, 64, 128, 256):
@@ -250,8 +251,10 @@ class PrepareWorkerTest(unittest.TestCase):
             (capsule / "browser").mkdir(parents=True)
             (capsule / "browser/index.html").write_text(f"tracked-{name}")
             (capsule / "capsule.json").write_text(json.dumps({
-                "name": name, "type": "wasm", "runtime_abi": "elastos.runtime-projection/v1",
-                "execution": "web-projection",
+                "schema": "elastos.capsule/v1", "version": "0.1.0",
+                "name": name, "role": "app", "type": "wasm",
+                "runtime_abi": "elastos.runtime-projection/v1",
+                "execution": "web-projection", "projections": ["web"],
                 "entrypoint": "browser/index.html"}))
             external[name] = {"install_path": f"capsules/{name}",
                               "platforms": {"*": self.stale_descriptor(name)}}
@@ -270,8 +273,12 @@ class PrepareWorkerTest(unittest.TestCase):
         (documents / "capsule.json").write_bytes((SOURCE / "capsules/documents/capsule.json").read_bytes())
         (documents / "icons").mkdir()
         for size in (32, 64, 128, 256):
-            (documents / "icons" / f"icon-{size}.png").write_bytes(b"fixture icon")
-        for name in ("elastos/perf-budgets.json", "elastos/wit-bus-v2/elastos-bus-v2.wit"):
+            shutil.copyfile(
+                SOURCE / "capsules/documents/icons" / f"icon-{size}.png",
+                documents / "icons" / f"icon-{size}.png",
+            )
+        for name in ("elastos/perf-budgets.json", "elastos/wit/elastos-bus-v1.wit",
+                     "elastos/wit-bus-v2/elastos-bus-v2.wit"):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / name).write_bytes((SOURCE / name).read_bytes())
         (scripts / "build-component-capsule.sh").write_text(

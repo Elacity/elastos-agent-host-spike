@@ -2,6 +2,7 @@
 
 // Validate shipped data. Runtime and UI behaviour belongs in executable tests.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -10,9 +11,8 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readFileSync,
+  readSync,
   readdirSync,
-  realpathSync,
   statSync,
 } from "node:fs";
 import { dirname, isAbsolute, resolve, sep, win32 } from "node:path";
@@ -354,19 +354,22 @@ export function validateComponents(components, manifests) {
 export const walletViewAssets = ['wallet-connection-loading.mjs', 'wallet-connection-view.mjs', 'wallet-connection-screens.mjs', 'wallet-connection-view.css', 'connection-wallet.png', 'connection-walletconnect.png', 'connection-metamask.png', 'connection-unisat.png'];
 export function validateWalletViewAssets(repoRoot) {
   for (const asset of walletViewAssets) {
-    const source = readFileSync(resolve(repoRoot, 'capsules/_shared', asset));
+    const source = readRegularFileSync(resolve(repoRoot, 'capsules/_shared', asset), `capsules/_shared/${asset}`, { maxBytes: 64 * 1024 * 1024 });
     for (const name of ['wallet-metamask', 'wallet-unisat', 'wallet-walletconnect', 'home']) {
       if (name === 'home' && ['wallet-connection-view.css','wallet-connection-loading.mjs'].includes(asset)) continue;
       const path = resolve(repoRoot, 'capsules', name, 'browser', asset);
       assert(existsSync(path), `shared wallet view asset missing: ${name}/${asset}`);
-      assert(realpathSync(path).startsWith(realpathSync(resolve(repoRoot, 'capsules', name)) + sep), `shared wallet view asset stays in its capsule: ${name}/${asset}`);
-      assert(source.equals(readFileSync(path)), `shared wallet view asset drift: ${name}/${asset}`);
+      assertConfinedPath(resolve(repoRoot, 'capsules', name), path, `shared wallet view asset stays in its capsule: ${name}/${asset}`);
+      assert(source.equals(readRegularFileSync(path, `${name}/${asset}`, { maxBytes: 64 * 1024 * 1024 })), `shared wallet view asset drift: ${name}/${asset}`);
     }
   }
 }
 
 export function validateProductWording(repoRoot = root) {
-  const terms = readFileSync(resolve(repoRoot, "scripts/rejected-terms.txt"), "utf8")
+  const terms = decodeUtf8Strict(
+    readRegularFileSync(resolve(repoRoot, "scripts/rejected-terms.txt"), "scripts/rejected-terms.txt", { maxBytes: 1024 * 1024 }),
+    "scripts/rejected-terms.txt",
+  )
     .split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
   const patterns = terms.map(term => [term, new RegExp(`\\b${term.split(/\s+/).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+")}\\b`, "i")]);
   const files = ["elastos/CHANGELOG.md", "scripts/walletconnect/adapter.mjs"];
@@ -382,9 +385,9 @@ export function validateProductWording(repoRoot = root) {
   walk("capsules", false);
   const findings = [];
   for (const path of files.sort()) {
-    const bytes = readFileSync(resolve(repoRoot, path));
+    const bytes = readRegularFileSync(resolve(repoRoot, path), path, { maxBytes: 64 * 1024 * 1024 });
     if (bytes.includes(0)) continue;
-    const source = bytes.toString("utf8");
+    const source = decodeUtf8Strict(bytes, path);
     for (const [term, pattern] of patterns) {
       const match = pattern.exec(source);
       if (match) findings.push(`${path}:${source.slice(0, match.index).split("\n").length}: rejected term "${term}"`);
@@ -404,7 +407,7 @@ export function validateConnectionDisclosures(repoRoot = root) {
       const path = `${directory}/${entry.name}`;
       if (entry.isDirectory()) walk(path);
       else if (entry.isFile() && /\.(?:html|[cm]?js|tsx?)$/.test(entry.name)) {
-        const source = readFileSync(resolve(repoRoot,path),'utf8');
+        const source = decodeUtf8Strict(readRegularFileSync(resolve(repoRoot, path), path, { maxBytes: 64 * 1024 * 1024 }), path);
         for (const pattern of patterns) {
           const match = pattern.exec(source);
           if (match) findings.push(`${path}:${source.slice(0,match.index).split('\n').length}: connection text stays visible`);
@@ -541,7 +544,7 @@ function parseJsonStrict(source, label, { integersOnly = false } = {}) {
 // must not block the gate and a device must not stream into it. The path is
 // inspected first, then opened non-blocking and checked again on the handle.
 // noFollow refuses a symlink at the leaf (as the Python and Rust gates do).
-export function readRegularFileSync(path, label, { noFollow = true } = {}) {
+export function readRegularFileSync(path, label, { noFollow = true, maxBytes = 64 * 1024 * 1024 } = {}) {
   let stat;
   try {
     stat = noFollow ? lstatSync(path) : statSync(path);
@@ -550,6 +553,7 @@ export function readRegularFileSync(path, label, { noFollow = true } = {}) {
   }
   assert(!stat.isSymbolicLink(), `${label}: must not be a symlink`);
   assert(stat.isFile(), `${label}: must be a regular file`);
+  assert(stat.size <= maxBytes, `${label}: exceeds ${maxBytes} bytes`);
   const flags = fsConstants.O_RDONLY
     | (fsConstants.O_NONBLOCK ?? 0)
     | (noFollow ? (fsConstants.O_NOFOLLOW ?? 0) : 0);
@@ -560,8 +564,13 @@ export function readRegularFileSync(path, label, { noFollow = true } = {}) {
     assert.fail(`${label}: cannot read ${error.message}`);
   }
   try {
-    assert(fstatSync(fd).isFile(), `${label}: must be a regular file`);
-    return readFileSync(fd);
+    const opened = fstatSync(fd);
+    assert(opened.isFile(), `${label}: must be a regular file`);
+    assert(opened.size <= maxBytes, `${label}: exceeds ${maxBytes} bytes`);
+    const bytes = Buffer.alloc(Math.min(opened.size + 1, maxBytes + 1));
+    const got = readSync(fd, bytes, 0, bytes.length, 0);
+    assert(got <= maxBytes, `${label}: exceeds ${maxBytes} bytes`);
+    return bytes.subarray(0, got);
   } finally {
     closeSync(fd);
   }
@@ -580,19 +589,29 @@ export function decodeUtf8Strict(bytes, label) {
   }
 }
 
+const REQUIRED_BUDGET_KEYS = [
+  "capsule_cold_start_ms",
+  "confined_worker_rss_overhead_mib",
+  "standard_app_bundle_mib",
+  "home_idle_ram_mib",
+];
+
 function loadStandardAppBundleBudget(repoRoot) {
   const path = "elastos/perf-budgets.json";
   const source = decodeUtf8Strict(
-    readRegularFileSync(resolve(repoRoot, path), `${path}: perf-budgets.json`),
+    readRegularFileSync(resolve(repoRoot, path), `${path}: perf-budgets.json`, { maxBytes: 1024 * 1024 }),
     `${path}: perf-budgets.json`,
   );
   const budgets = parseJsonStrict(source, path, { integersOnly: true });
   assert(object(budgets), `${path}: perf-budgets.json must be a JSON object`);
+  for (const key of REQUIRED_BUDGET_KEYS) {
+    const value = budgets[key];
+    assert(
+      Number.isSafeInteger(value) && value > 0,
+      `${path}: ${key} must be a positive safe integer`,
+    );
+  }
   const mib = budgets.standard_app_bundle_mib;
-  assert(
-    Number.isSafeInteger(mib) && mib > 0,
-    `${path}: standard_app_bundle_mib must be a positive safe integer`,
-  );
   const bytes = mib * BYTES_PER_MIB;
   assert(
     Number.isSafeInteger(bytes),
@@ -617,7 +636,7 @@ function verifyComponentWitHash(repoRoot, manifest, label) {
   }
   const witRel = BUS_WIT_FILES[manifest.bus_contract];
   assert(witRel, `${label}: component bus_contract`);
-  const witBytes = readRegularFileSync(resolve(repoRoot, witRel), `${label}: ${witRel}`);
+  const witBytes = readRegularFileSync(resolve(repoRoot, witRel), `${label}: ${witRel}`, { maxBytes: 1024 * 1024 });
   const expected = createHash("sha256").update(witBytes).digest("hex");
   assert.equal(
     manifest.wit_world_sha256,
@@ -634,25 +653,48 @@ function isBusV2StandardAppBundle(manifest) {
     && manifest.bus_contract === "elastos:bus@2.0.0";
 }
 
-// Match Python str.strip() and Rust str::trim(): Unicode whitespace, not U+FEFF.
-// JavaScript String.prototype.trim() also strips U+FEFF, which would measure a
-// different directory from the other two gates.
+// Closed ASCII grammar shared with Python and Rust: trim only space, tab, LF, CR.
 function trimStandardBundlePath(raw) {
-  let start = 0;
-  let end = raw.length;
-  const isTrim = (index) => {
-    const ch = raw[index];
-    return ch !== "\uFEFF" && ch.trim() === "";
-  };
-  while (start < end && isTrim(start)) start += 1;
-  while (end > start && isTrim(end - 1)) end -= 1;
-  return raw.slice(start, end);
+  return raw.replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
+}
+
+function forbiddenBundlePathChar(raw) {
+  for (const ch of raw) {
+    const code = ch.codePointAt(0);
+    if (
+      code <= 0x1f
+      || code === 0x7f
+      || ch === "\\"
+      || ch === ":"
+      || ch === "\0"
+      || ch === "\u0085"
+      || ch === "\u00a0"
+      || ch === "\u2028"
+      || ch === "\u2029"
+      || ch === "\ufeff"
+    ) {
+      return ch;
+    }
+  }
+  return null;
 }
 
 function relativePathParts(raw, field, label, { trim = false } = {}) {
   assert(typeof raw === "string", `${label}: standard app bundle ${field} must be a string path`);
+  const forbidden = forbiddenBundlePathChar(raw);
+  assert(forbidden !== "\0", `${label}: standard app bundle ${field} contains a NUL byte`);
+  assert(forbidden !== "\\", `${label}: standard app bundle ${field} must not contain a backslash`);
+  assert(forbidden !== ":", `${label}: standard app bundle ${field} must not contain ':'`);
+  assert(
+    forbidden === null,
+    `${label}: standard app bundle ${field} must not contain whitespace, control, or non-ASCII path characters`,
+  );
+  assert(
+    trim || trimStandardBundlePath(raw) === raw,
+    `${label}: standard app bundle ${field} must not contain surrounding whitespace`,
+  );
   const value = trim ? trimStandardBundlePath(raw) : raw;
-  assert(trimStandardBundlePath(value).length > 0, `${label}: standard app bundle ${field} must not be empty`);
+  assert(value.length > 0, `${label}: standard app bundle ${field} must not be empty`);
   assert(
     !isAbsolute(value) && !win32.isAbsolute(value) && !/^[a-z]:/i.test(value) && !value.includes("\0"),
     `${label}: standard app bundle ${field} must be a relative path`,
@@ -691,7 +733,10 @@ function inspectStandardAppBundleFile(
   field,
   { allowMissingLeaf = false, trim = false } = {},
 ) {
-  const capsuleRoot = realpathSync(resolve(repoRoot, capsuleDir));
+  const capsuleRoot = resolve(repoRoot, capsuleDir);
+  const capsuleStat = lstatSync(capsuleRoot);
+  assert(!capsuleStat.isSymbolicLink(), `${capsuleDir}: capsule directory must not be a symlink`);
+  assert(capsuleStat.isDirectory(), `${capsuleDir}: capsule directory must be a directory`);
   const parts = relativePathParts(relative, field, capsuleDir, { trim });
   let cursor = capsuleRoot;
   let leafStat = null;
@@ -717,10 +762,34 @@ function inspectStandardAppBundleFile(
     }
   }
   assert(
-    realpathSync(cursor).startsWith(capsuleRoot + sep),
+    resolve(cursor).startsWith(capsuleRoot + sep),
     `${capsuleDir}: standard app bundle file ${relative} must stay in its capsule`,
   );
   return leafStat;
+}
+
+// Walk from a caller-chosen confine root and refuse every symlink inside the
+// tree. A repository-root alias stays accepted because resolve() keeps the
+// alias path and lstat follows only parent aliases, not the leaf.
+function assertConfinedPath(confineRoot, target, message) {
+  const root = resolve(confineRoot);
+  const dest = resolve(target);
+  assert(dest === root || dest.startsWith(root + sep), message);
+  const relative = dest === root
+    ? []
+    : dest.slice(root.length + (root.endsWith(sep) ? 0 : 1)).split(sep);
+  let cursor = root;
+  for (const part of relative) {
+    if (!part || part === ".") continue;
+    cursor = resolve(cursor, part);
+    let stat;
+    try {
+      stat = lstatSync(cursor);
+    } catch (error) {
+      assert.fail(`${message}: ${error.message}`);
+    }
+    assert(!stat.isSymbolicLink(), message);
+  }
 }
 
 function inspectCapsuleManifest(repoRoot, relativePath) {
@@ -741,46 +810,88 @@ function inspectCapsuleManifest(repoRoot, relativePath) {
   return true;
 }
 
-function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat) {
-  let total = inspectStandardAppBundleFile(repoRoot, capsuleDir, "capsule.json", "manifest").size;
+function standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat, manifestBytes) {
+  // Account from the parsed capsule.json buffer, then read the entrypoint and
+  // each declared icon once. PNG validation later reuses these exact buffers.
+  // Guarded by: product data accounts the standard app bundle from one snapshot
+  let total = manifestBytes.length;
   if (entryStat !== null) {
-    total += entryStat.size;
+    const entryParts = relativePathParts(manifest.entrypoint, "entrypoint", capsuleDir);
+    total += readRegularFileSync(
+      resolve(repoRoot, capsuleDir, ...entryParts),
+      `${capsuleDir}/capsule.json: ${manifest.entrypoint}`,
+      { noFollow: true, maxBytes: 64 * 1024 * 1024 },
+    ).length;
   }
   let iconRoot = null;
+  let iconBuffers = null;
   if (manifest.icon !== undefined) {
     const iconParts = relativePathParts(manifest.icon, "icon", capsuleDir, { trim: true });
     const iconDir = iconParts.join("/");
+    iconRoot = resolve(repoRoot, capsuleDir, ...iconParts);
+    iconBuffers = {};
     for (const size of [32, 64, 128, 256]) {
-      total += inspectStandardAppBundleFile(
+      inspectStandardAppBundleFile(
         repoRoot,
         capsuleDir,
         `${iconDir}/icon-${size}.png`,
         "icon",
-      ).size;
+      );
+      iconBuffers[size] = readRegularFileSync(
+        resolve(iconRoot, `icon-${size}.png`),
+        `${capsuleDir}/capsule.json: ${size}px icon`,
+        { noFollow: true, maxBytes: 64 * 1024 * 1024 },
+      );
+      total += iconBuffers[size].length;
     }
-    iconRoot = resolve(realpathSync(resolve(repoRoot, capsuleDir)), ...iconParts);
   }
-  return { total, iconRoot };
+  return { total, iconRoot, iconBuffers };
+}
+
+function pythonBin() {
+  for (const candidate of ["python3", "python", "py"]) {
+    const probe = spawnSync(candidate, ["-c", "print(1)"], { encoding: "utf8", timeout: 5000 });
+    if (probe.status === 0) return candidate;
+  }
+  assert.fail("python is required for the standard app bundle gate");
+}
+
+function runPythonBudget(repoRoot, requireBuiltComponents) {
+  const helper = fileURLToPath(new URL("./standard_app_bundle_budget.py", import.meta.url));
+  const args = ["-I", helper, "--repo-root", repoRoot];
+  if (requireBuiltComponents) args.push("--require-built-components");
+  const result = spawnSync(pythonBin(), args, { encoding: "utf8", timeout: 60000 });
+  assert.equal(result.status, 0, result.stderr || result.stdout || "standard app bundle budget helper failed");
+  return result.stdout;
 }
 
 export function checkProductData(repoRoot = root, { requireBuiltComponents = false } = {}) {
   validateConnectionDisclosures(repoRoot);
   validateProductWording(repoRoot);
-  const json = (path) => parseJsonStrict(decodeUtf8Strict(readFileSync(resolve(repoRoot, path)), path), path);
+  for (const witRel of Object.values(BUS_WIT_FILES)) {
+    readRegularFileSync(resolve(repoRoot, witRel), witRel, { maxBytes: 1024 * 1024 });
+  }
+  const json = (path) => parseJsonStrict(
+    decodeUtf8Strict(readRegularFileSync(resolve(repoRoot, path), path, { maxBytes: 64 * 1024 * 1024 }), path),
+    path,
+  );
   const budget = loadStandardAppBundleBudget(repoRoot);
   const manifests = {};
   const manifestPaths = [];
   const unbuiltStandardApps = [];
   const standardApps = [];
   for (const base of ["capsules", "elastos/capsules"]) {
-    for (const name of readdirSync(resolve(repoRoot, base)).sort()) {
+    for (const entry of readdirSync(resolve(repoRoot, base), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink()) {
+        assert.fail(`${base}/${entry.name}: capsule directory must not be a symlink`);
+      }
+      if (!entry.isDirectory()) continue;
+      const name = entry.name;
       const path = `${base}/${name}/capsule.json`;
       if (!inspectCapsuleManifest(repoRoot, path)) continue;
+      const manifestBytes = readRegularFileSync(resolve(repoRoot, path), `${path}: capsule.json`, { maxBytes: 64 * 1024 * 1024 });
       const manifest = parseJsonStrict(
-        decodeUtf8Strict(
-          readRegularFileSync(resolve(repoRoot, path), `${path}: capsule.json`),
-          `${path}: capsule.json`,
-        ),
+        decodeUtf8Strict(manifestBytes, `${path}: capsule.json`),
         path,
       );
       validateCapsule(manifest, path);
@@ -790,6 +901,7 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
       manifestPaths.push(path);
       if (manifest.execution === "web-projection") assert(existsSync(resolve(repoRoot, dirname(path), manifest.entrypoint)), `${path}: missing entrypoint`);
       let verifiedIconRoot = null;
+      let iconBuffers = null;
       if (isBusV2StandardAppBundle(manifest)) {
         standardApps.push(manifest.name);
         const capsuleDir = dirname(path);
@@ -807,8 +919,16 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
           { allowMissingLeaf: !requireBuiltComponents },
         );
         if (entryStat === null) unbuiltStandardApps.push(manifest.name);
-        const { total, iconRoot } = standardAppBundleBytes(repoRoot, capsuleDir, manifest, entryStat);
-        verifiedIconRoot = iconRoot;
+        const measured = standardAppBundleBytes(
+          repoRoot,
+          capsuleDir,
+          manifest,
+          entryStat,
+          manifestBytes,
+        );
+        verifiedIconRoot = measured.iconRoot;
+        iconBuffers = measured.iconBuffers;
+        const total = measured.total;
         assert(
           Number.isSafeInteger(total),
           `${path}: standard app bundle size overflows byte accounting`,
@@ -819,16 +939,25 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
         );
       }
       if (manifest.icon !== undefined) {
-        present(manifest.icon, `${path}: icon path`);
-        const capsuleRoot = realpathSync(resolve(repoRoot, dirname(path)));
-        const iconRoot = verifiedIconRoot ?? resolve(capsuleRoot, manifest.icon);
+        assert(typeof manifest.icon === "string", `${path}: icon path must be a string`);
+        relativePathParts(manifest.icon, "icon", path, { trim: true });
+        const capsuleRoot = resolve(repoRoot, dirname(path));
+        const iconName = typeof manifest.icon === "string"
+          ? manifest.icon.replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "")
+          : manifest.icon;
+        const iconRoot = verifiedIconRoot ?? resolve(capsuleRoot, iconName);
         assert(iconRoot.startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
+        if (existsSync(iconRoot)) {
+          assertConfinedPath(capsuleRoot, iconRoot, `${path}: icon stays in its capsule`);
+        }
         for (const size of [32, 64, 128, 256]) {
           const icon = resolve(iconRoot, `icon-${size}.png`);
           assert(existsSync(icon), `${path}: missing ${size}px icon`);
-          assert(realpathSync(icon).startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
-          // Icons may be in-capsule links; the target must still be a regular file.
-          const bytes = readRegularFileSync(icon, `${path}: ${size}px icon`, { noFollow: false });
+          assert(resolve(icon).startsWith(capsuleRoot + sep), `${path}: icon stays in its capsule`);
+          assertConfinedPath(capsuleRoot, icon, `${path}: icon stays in its capsule`);
+          // Reuse the budget-check icon buffers for standard apps so PNG
+          // validation reads the same bytes that passed the size gate.
+          const bytes = iconBuffers?.[size] ?? readRegularFileSync(icon, `${path}: ${size}px icon`, { noFollow: true, maxBytes: 64 * 1024 * 1024 });
           same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `${path}: ${size}px PNG signature`);
           same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `${path}: ${size}px icon dimensions`);
         }
@@ -852,8 +981,8 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
   const components = json("components.json");
   validateComponents(components, manifests);
   validatePublishData(components, manifests, parsePublishData(
-    readFileSync(resolve(repoRoot, "scripts/publish-release.sh"), "utf8"),
-    readFileSync(resolve(repoRoot, "elastos/crates/elastos-server/src/publish.rs"), "utf8"),
+    decodeUtf8Strict(readRegularFileSync(resolve(repoRoot, "scripts/publish-release.sh"), "scripts/publish-release.sh", { maxBytes: 64 * 1024 * 1024 }), "scripts/publish-release.sh"),
+    decodeUtf8Strict(readRegularFileSync(resolve(repoRoot, "elastos/crates/elastos-server/src/publish.rs"), "elastos/crates/elastos-server/src/publish.rs", { maxBytes: 64 * 1024 * 1024 }), "elastos/crates/elastos-server/src/publish.rs"),
   ));
   const pwa = json("capsules/home/browser/manifest.webmanifest");
   same(pwa.display, "standalone", "Home PWA display");
@@ -862,11 +991,12 @@ export function checkProductData(repoRoot = root, { requireBuiltComponents = fal
     assert(icon, `Home PWA ${size}px icon`);
     const path = resolve(repoRoot, "capsules/home/browser", icon.src);
     assert(path.startsWith(resolve(repoRoot, "capsules/home/browser") + sep), "Home PWA icon stays in its capsule");
-    assert(realpathSync(path).startsWith(realpathSync(resolve(repoRoot, "capsules/home/browser")) + sep), "Home PWA icon stays in its capsule");
-    const bytes = readFileSync(path);
+    assertConfinedPath(resolve(repoRoot, "capsules/home/browser"), path, "Home PWA icon stays in its capsule");
+    const bytes = readRegularFileSync(path, `Home PWA ${size}px icon`, { maxBytes: 64 * 1024 * 1024 });
     same(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `Home PWA ${size}px PNG signature`);
     same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [size, size], `Home PWA ${size}px dimensions`);
   }
+  runPythonBudget(repoRoot, requireBuiltComponents);
   return {
     capsules: manifestPaths.length,
     profiles: Object.keys(components.profiles).length,

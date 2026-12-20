@@ -135,9 +135,11 @@ class NativeSourceHomeTest(unittest.TestCase):
             capsule = self.repo / 'capsules' / name
             write(capsule / 'browser/index.html', 'fixture ' + name)
             write(capsule / 'capsule.json', json.dumps({
+                'schema': 'elastos.capsule/v1', 'version': '0.1.0',
                 'name': name, 'role': 'app', 'type': 'web-projection',
                 'runtime_abi': 'elastos.runtime-projection/v1',
-                'execution': 'web-projection', 'entrypoint': 'browser/index.html'}))
+                'execution': 'web-projection', 'projections': ['web'],
+                'entrypoint': 'browser/index.html'}))
             external[name] = {'install_path': 'capsules/' + name,
                               'platforms': {PLATFORM: {'strategy': 'source-build'}}}
         for manifest in ('elastos/Cargo.toml', 'elastos/capsules/shell/Cargo.toml',

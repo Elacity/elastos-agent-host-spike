@@ -386,7 +386,7 @@ budget_helper="$SOURCE_ROOT/scripts/standard_app_bundle_budget.py"
 if [[ ! -f "$budget_helper" || -L "$budget_helper" ]]; then
     die "Standard app bundle budget helper is missing: $budget_helper"
 fi
-python3 -I "$budget_helper" --release-root "$STAGING" "$SOURCE_ROOT"
+python3 -I "$budget_helper" --release-root "$STAGING" "$SOURCE_ROOT" --platform "$SETUP_PLATFORM"
 
 if [[ "$SETUP_PLATFORM" == linux-* ]]; then
     [[ -f "$STAGING/artifacts/llama-server-$SETUP_PLATFORM.tar.gz" ]] \

@@ -4,7 +4,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use elastos_common::{
-    CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, ELASTOS_BUS_V2_CONTRACT,
+    bundle_limit_for_manifest, check_bundle_path, is_standard_app_bundle,
+    reject_duplicate_json_keys, CapsuleExecution, CapsuleManifest, CapsuleRuntimeAbi,
+    ELASTOS_BUS_V2_CONTRACT,
 };
 use sha2::{Digest, Sha256};
 
@@ -15,198 +17,25 @@ const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit
 const PERF_BUDGETS_JSON: &str = include_str!("../../../perf-budgets.json");
 const TARGET: &str = "wasm32-unknown-unknown";
 
-/// Bytes and MiB label for a standard Bus v2 app/viewer bundle
-/// (`capsule.json` + entrypoint + declared icons), from the PERF-1 table.
-fn standard_app_bundle_limit() -> anyhow::Result<(u64, u64)> {
-    parse_standard_app_bundle_limit(PERF_BUDGETS_JSON)
-}
-
+#[cfg(test)]
 fn parse_standard_app_bundle_limit(json: &str) -> anyhow::Result<(u64, u64)> {
-    let mib = parse_standard_app_bundle_mib(json)?;
-    let bytes = mib
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| anyhow::anyhow!("standard_app_bundle_mib overflows a byte budget"))?;
-    let walk_limit = elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes;
-    anyhow::ensure!(
-        bytes <= walk_limit,
-        "standard_app_bundle_mib ({mib} MiB) exceeds bundle walk byte budget ({walk_limit} bytes)"
-    );
-    Ok((bytes, mib))
+    parse_standard_app_bundle_limit_inner(json)
 }
 
-const BAD_BUDGET_MSG: &str =
-    "perf-budgets.json must declare standard_app_bundle_mib as a positive whole number";
-
-struct StrictJsonValue;
-
-impl<'de> serde::Deserialize<'de> for StrictJsonValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StrictVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
-            type Value = StrictJsonValue;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a valid JSON value without duplicate keys")
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(StrictJsonValue)
-            }
-
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(StrictJsonValue)
-            }
-
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(StrictJsonValue)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Err(E::custom("perf-budgets.json numbers must be integers"))
-            }
-
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(StrictJsonValue)
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(StrictJsonValue)
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<StrictJsonValue>()?.is_some() {}
-                Ok(StrictJsonValue)
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut seen = std::collections::BTreeSet::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if seen.contains(&key) {
-                        let msg = format!("perf-budgets.json has duplicate JSON key \"{key}\"");
-                        return Err(serde::de::Error::custom(msg));
-                    }
-                    seen.insert(key);
-                    map.next_value::<StrictJsonValue>()?;
-                }
-                Ok(StrictJsonValue)
-            }
-        }
-
-        deserializer.deserialize_any(StrictVisitor)
-    }
+#[cfg(test)]
+fn parse_standard_app_bundle_limit_inner(json: &str) -> anyhow::Result<(u64, u64)> {
+    elastos_common::parse_standard_app_bundle_limit(json).map_err(anyhow::Error::msg)
 }
 
-struct PerfBudgets(u64);
-
-impl<'de> serde::Deserialize<'de> for PerfBudgets {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct PerfBudgetsVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for PerfBudgetsVisitor {
-            type Value = PerfBudgets;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("perf-budgets.json must be a JSON object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut seen = std::collections::BTreeSet::new();
-                let mut standard_app_bundle_mib = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if seen.contains(&key) {
-                        let msg = format!("perf-budgets.json has duplicate JSON key \"{key}\"");
-                        return Err(serde::de::Error::custom(msg));
-                    }
-                    let is_bundle_mib = key == "standard_app_bundle_mib";
-                    seen.insert(key);
-                    if is_bundle_mib {
-                        let value: serde_json::Value = map.next_value()?;
-                        let Some(mib) = value.as_u64() else {
-                            return Err(serde::de::Error::custom(BAD_BUDGET_MSG));
-                        };
-                        standard_app_bundle_mib = Some(mib);
-                    } else {
-                        map.next_value::<StrictJsonValue>()?;
-                    }
-                }
-                let Some(standard_app_bundle_mib) = standard_app_bundle_mib else {
-                    return Err(serde::de::Error::custom(BAD_BUDGET_MSG));
-                };
-                Ok(PerfBudgets(standard_app_bundle_mib))
-            }
-        }
-
-        deserializer.deserialize_map(PerfBudgetsVisitor)
-    }
-}
-
+#[cfg(test)]
 fn parse_standard_app_bundle_mib(json: &str) -> anyhow::Result<u64> {
-    let budgets: PerfBudgets = serde_json::from_str(json).map_err(|err| {
-        if err.is_syntax() || err.is_eof() || err.is_io() {
-            anyhow::anyhow!("perf-budgets.json is not valid JSON: {err}")
-        } else {
-            anyhow::anyhow!("{err}")
-        }
-    })?;
-    anyhow::ensure!(
-        budgets.0 > 0,
-        "perf-budgets.json standard_app_bundle_mib must be positive"
-    );
-    Ok(budgets.0)
+    elastos_common::parse_standard_app_bundle_mib(json).map_err(anyhow::Error::msg)
 }
 
-fn is_standard_app_bundle_role(role: &CapsuleRole) -> bool {
-    matches!(role, CapsuleRole::App | CapsuleRole::Viewer)
-}
-
-/// The declared-path rule the Node and Python budget gates share, so all three
-/// measure the same file. `Path::components` would treat `\` as a separator on
-/// Windows and a literal on Unix, and would collapse `a//b`; this refuses both,
-/// plus a drive or stream `:`, before any path is opened.
 fn check_standard_bundle_path(raw: &str, field: &str, trim: bool) -> anyhow::Result<()> {
-    let value = if trim { raw.trim() } else { raw };
-    anyhow::ensure!(
-        !value.trim().is_empty(),
-        "standard app bundle {field} must not be empty"
-    );
-    anyhow::ensure!(
-        !value.contains('\0'),
-        "standard app bundle {field} contains a NUL byte"
-    );
-    let mut chars = value.chars();
-    let drive = matches!((chars.next(), chars.next()), (Some(c), Some(':')) if c.is_alphabetic());
-    anyhow::ensure!(
-        !value.starts_with('/') && !value.starts_with('\\') && !drive,
-        "standard app bundle {field} must be a relative path"
-    );
-    anyhow::ensure!(
-        !value.contains('\\'),
-        "standard app bundle {field} must not contain a backslash"
-    );
-    anyhow::ensure!(
-        !value.contains(':'),
-        "standard app bundle {field} must not contain ':'"
-    );
-    let mut parts: Vec<&str> = value.split('/').collect();
-    if parts.len() > 1 && parts.last() == Some(&"") {
-        parts.pop();
-    }
-    parts.retain(|part| *part != ".");
-    anyhow::ensure!(
-        !parts.is_empty() && parts.iter().all(|part| !part.is_empty() && *part != ".."),
-        "standard app bundle {field} must not contain empty, '.' or '..' segments"
-    );
-    Ok(())
+    check_bundle_path(raw, field, trim)
+        .map(|_| ())
+        .map_err(anyhow::Error::msg)
 }
 
 struct BundleBudget {
@@ -216,14 +45,9 @@ struct BundleBudget {
 }
 
 impl BundleBudget {
-    fn for_role(role: &CapsuleRole) -> anyhow::Result<Self> {
-        let walk_limit = elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes;
-        let (limit, mib) = if is_standard_app_bundle_role(role) {
-            let (max_bytes, mib) = standard_app_bundle_limit()?;
-            (max_bytes, Some(mib))
-        } else {
-            (walk_limit, None)
-        };
+    fn for_manifest(manifest: &CapsuleManifest) -> anyhow::Result<Self> {
+        let (limit, mib) =
+            bundle_limit_for_manifest(manifest, PERF_BUDGETS_JSON).map_err(anyhow::Error::msg)?;
         Ok(Self {
             limit,
             mib,
@@ -263,9 +87,11 @@ fn open_bundle_icons(
     let Some(icon) = &manifest.icon else {
         return Ok(Vec::new());
     };
+    check_standard_bundle_path(icon, "icon", true)?;
     let mut icons = Vec::with_capacity(4);
     for size in [32, 64, 128, 256] {
-        let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
+        let path = Path::new(elastos_common::bundle_budget::ascii_trim(icon))
+            .join(format!("icon-{size}.png"));
         let file = bundle_file(dir, &path, false)
             .with_context(|| format!("cannot open icon {}", path.display()))?;
         let meta = file.metadata()?;
@@ -275,16 +101,59 @@ fn open_bundle_icons(
     Ok(icons)
 }
 
+fn snapshot_bundle_icons(
+    dir: &Path,
+    manifest: &CapsuleManifest,
+) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut snapshots = Vec::new();
+    for (path, mut file, len) in open_bundle_icons(dir, manifest)? {
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        file.take(len + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 == len,
+            "icon {} changed during the build",
+            path.display()
+        );
+        snapshots.push((path, bytes));
+    }
+    Ok(snapshots)
+}
+
+fn ensure_bundle_icons_unchanged(
+    dir: &Path,
+    snapshots: &[(PathBuf, Vec<u8>)],
+) -> anyhow::Result<()> {
+    use std::io::Read;
+
+    for (path, expected) in snapshots {
+        let current = bundle_file(dir, path, false)?;
+        let mut current_bytes = Vec::new();
+        current
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut current_bytes)?;
+        anyhow::ensure!(
+            current_bytes == *expected,
+            "icon {} changed during the build",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn check_standard_app_bundle_budget(
     dir: &Path,
     manifest: &CapsuleManifest,
     manifest_bytes: &[u8],
     component_bytes: &[u8],
 ) -> anyhow::Result<()> {
-    if !is_standard_app_bundle_role(&manifest.role) {
+    if !is_standard_app_bundle(manifest) {
         return Ok(());
     }
-    let mut budget = BundleBudget::for_role(&manifest.role)?;
+    let mut budget = BundleBudget::for_manifest(manifest)?;
     budget.add(manifest_bytes.len() as u64)?;
     budget.add(component_bytes.len() as u64)?;
     for (_, _, len) in open_bundle_icons(dir, manifest)? {
@@ -304,6 +173,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let (manifest, manifest_bytes) = checked_entry(&dir)?;
     let entry = Path::new(&manifest.entrypoint);
     contained_output(&dir, entry)?;
+    let icon_snapshots = snapshot_bundle_icons(&dir, &manifest)?;
     let component = build_component(&dir)?;
     // The in-place bundle ships the capsule.json left on disk. Cargo can run
     // build scripts that rewrite it, so refuse any drift: the bytes measured
@@ -314,8 +184,26 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
         "capsule.json changed during the build; refusing to write {}",
         manifest.entrypoint
     );
-    check_standard_app_bundle_budget(&dir, &manifest, &shipped, &component)?;
+    ensure_bundle_icons_unchanged(&dir, &icon_snapshots)?;
+    // Account from the snapshot buffers taken before Cargo, not a second
+    // icon reopen. Guarded by build_capsule_refuses_an_icon_changed_during_build.
+    if is_standard_app_bundle(&manifest) {
+        let mut budget = BundleBudget::for_manifest(&manifest)?;
+        budget.add(shipped.len() as u64)?;
+        budget.add(component.len() as u64)?;
+        for (_, bytes) in &icon_snapshots {
+            budget.add(bytes.len() as u64)?;
+        }
+        budget.check()?;
+    }
     let out = write_component(&dir, entry, &component)?;
+    let shipped_after = elastos_common::capsule_manifest_file::read(&dir.join("capsule.json"))?;
+    anyhow::ensure!(
+        shipped_after == manifest_bytes,
+        "capsule.json changed during the build; refusing to write {}",
+        manifest.entrypoint
+    );
+    ensure_bundle_icons_unchanged(&dir, &icon_snapshots)?;
     println!(
         "{}  {}",
         hex::encode(Sha256::digest(&component)),
@@ -392,8 +280,7 @@ fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
         .join(TARGET)
         .join("release")
         .join(format!("{cdylib}.wasm"));
-    let core = std::fs::read(&core_path)
-        .map_err(|_| anyhow::anyhow!("missing built core module {}", core_path.display()))?;
+    let core = read_built_core(&core_path)?;
     let component = encode::componentize_core(&core, Some(ELASTOS_BUS_V2_CONTRACT))?;
     scan_forbidden_host_paths(&component, &remaps.forbidden_paths)?;
     Ok(component)
@@ -549,7 +436,11 @@ fn assemble_clean_bundle(
     use std::io::{Read, Write};
 
     checked_bundle_path(dir, out_dir)?;
-    let mut budget = BundleBudget::for_role(&manifest.role)?;
+    check_standard_bundle_path(&manifest.entrypoint, "entrypoint", false)?;
+    if let Some(icon) = &manifest.icon {
+        check_standard_bundle_path(icon, "icon", true)?;
+    }
+    let mut budget = BundleBudget::for_manifest(manifest)?;
     budget.add(manifest_bytes.len() as u64)?;
     budget.add(component_bytes.len() as u64)?;
     let icons = open_bundle_icons(dir, manifest)?;
@@ -619,6 +510,7 @@ fn wit_not_file() -> std::io::Error {
 
 fn checked_entry(dir: &Path) -> anyhow::Result<(CapsuleManifest, Vec<u8>)> {
     let bytes = elastos_common::capsule_manifest_file::read(&dir.join("capsule.json"))?;
+    reject_duplicate_json_keys(&bytes, "capsule.json").map_err(anyhow::Error::msg)?;
     let manifest: CapsuleManifest = serde_json::from_slice(&bytes)?;
     if manifest.runtime_abi != Some(CapsuleRuntimeAbi::ElastosComponentV1) {
         anyhow::bail!("manifest runtime_abi must be elastos.component/v1");
@@ -642,13 +534,51 @@ fn checked_entry(dir: &Path) -> anyhow::Result<(CapsuleManifest, Vec<u8>)> {
         );
     }
     manifest.validate().map_err(anyhow::Error::msg)?;
-    if is_standard_app_bundle_role(&manifest.role) {
-        check_standard_bundle_path(&manifest.entrypoint, "entrypoint", false)?;
-        if let Some(icon) = &manifest.icon {
-            check_standard_bundle_path(icon, "icon", true)?;
-        }
+    check_standard_bundle_path(&manifest.entrypoint, "entrypoint", false)?;
+    if let Some(icon) = &manifest.icon {
+        check_standard_bundle_path(icon, "icon", true)?;
     }
     Ok((manifest, bytes))
+}
+
+fn read_built_core(path: &Path) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+
+    const MAX_CORE_BYTES: u64 = elastos_common::BUNDLE_WALK_MAX_TOTAL_BYTES;
+    let path_metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| anyhow::anyhow!("missing built core module {}", path.display()))?;
+    anyhow::ensure!(
+        path_metadata.file_type().is_file(),
+        "built core module {} is not a regular file",
+        path.display()
+    );
+    anyhow::ensure!(
+        path_metadata.len() <= MAX_CORE_BYTES,
+        "built core module {} exceeds {MAX_CORE_BYTES} bytes",
+        path.display()
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "built core module {} is not a regular file",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_CORE_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_CORE_BYTES,
+        "built core module {} exceeds {MAX_CORE_BYTES} bytes",
+        path.display()
+    );
+    Ok(bytes)
 }
 
 /// The entrypoint resolved under `dir`. A symlink on that path can point
@@ -797,10 +727,67 @@ fn write_component(dir: &Path, entry: &Path, bytes: &[u8]) -> anyhow::Result<Pat
     contained_output(dir, entry)?;
     create_missing_parents(dir, entry, "entrypoint")?;
     let out = contained_output(dir, entry)?;
-    write_without_following(&out, bytes)?;
+    write_without_following_at(dir, entry, bytes)?;
     Ok(out)
 }
 
+fn write_without_following_at(dir: &Path, entry: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{open, openat, renameat, OFlag};
+        use nix::sys::stat::Mode;
+        use std::io::Write;
+
+        let mut parts = entry_parts(entry)?;
+        let leaf = parts.pop().expect("entry_parts requires a file name");
+        let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+        let directory = flags | OFlag::O_DIRECTORY | OFlag::O_RDONLY;
+        let mut parent = open(dir, directory, Mode::empty())?;
+        for part in &parts {
+            parent = openat(&parent, part.as_os_str(), directory, Mode::empty())?;
+        }
+        let tmp_name = format!(
+            ".capsule-entrypoint-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp = openat(
+            &parent,
+            tmp_name.as_str(),
+            flags | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )?;
+        {
+            let mut file = std::fs::File::from(tmp);
+            file.write_all(bytes)?;
+        }
+        if let Ok(existing) = openat(
+            &parent,
+            leaf.as_os_str(),
+            flags | OFlag::O_RDONLY,
+            Mode::empty(),
+        ) {
+            let meta = std::fs::File::from(existing).metadata()?;
+            anyhow::ensure!(
+                meta.is_file(),
+                "entrypoint {} must stay within the capsule directory",
+                entry.display()
+            );
+        }
+        renameat(&parent, tmp_name.as_str(), &parent, leaf.as_os_str())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let out = contained_output(dir, entry)?;
+        write_without_following(&out, bytes)
+    }
+}
+
+#[cfg(not(unix))]
 fn write_without_following(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if is_symlink(path)? {
         anyhow::bail!(
@@ -843,6 +830,7 @@ fn is_symlink(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+#[cfg(not(unix))]
 fn entry_temp_path(parent: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TICK: AtomicU64 = AtomicU64::new(0);
@@ -853,30 +841,21 @@ fn entry_temp_path(parent: &Path) -> PathBuf {
     ))
 }
 
+#[cfg(not(unix))]
 fn open_created(path: &Path) -> std::io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
+#[cfg(not(unix))]
 struct RemoveFile<'a> {
     path: &'a Path,
     keep: bool,
 }
 
+#[cfg(not(unix))]
 impl Drop for RemoveFile<'_> {
     fn drop(&mut self) {
         if !self.keep {
@@ -1810,7 +1789,35 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
     }
 
     #[test]
-    #[cfg(unix)]
+    fn assemble_clean_bundle_and_for_manifest_reject_bad_paths_and_limit_only_bus_v2_apps() {
+        let _guard = build_lock();
+        let (_dir, project) = generated();
+        let project = project.canonicalize().unwrap();
+        let manifest_bytes = std::fs::read(project.join("capsule.json")).unwrap();
+        let mut manifest: elastos_common::CapsuleManifest =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        assert!(elastos_common::is_standard_app_bundle(&manifest));
+        let budget = super::BundleBudget::for_manifest(&manifest).unwrap();
+        assert_eq!(budget.limit, 2 * 1024 * 1024);
+        manifest.role = elastos_common::CapsuleRole::Shell;
+        let shell = super::BundleBudget::for_manifest(&manifest).unwrap();
+        assert_eq!(shell.limit, elastos_common::BUNDLE_WALK_MAX_TOTAL_BYTES);
+        manifest.role = elastos_common::CapsuleRole::App;
+        manifest.entrypoint = "hello:stream.component.wasm".into();
+        let out = project.with_file_name("out-bad-path");
+        let err = super::assemble_clean_bundle(&project, &manifest, &manifest_bytes, b"ok", &out)
+            .expect_err("colon entrypoint must be refused")
+            .to_string();
+        assert!(err.contains(':') || err.contains("entrypoint"), "{err}");
+        manifest.entrypoint = "hello.component.wasm".into();
+        manifest.icon = Some("\u{feff}icons".into());
+        let err = super::assemble_clean_bundle(&project, &manifest, &manifest_bytes, b"ok", &out)
+            .expect_err("U+FEFF icon must be refused")
+            .to_string();
+        assert!(err.contains("whitespace") || err.contains("icon"), "{err}");
+    }
+
+    #[test]
     fn assemble_clean_bundle_refuses_standard_app_over_2_mib() {
         let _guard = build_lock();
         let (_dir, project) = generated();
@@ -1833,7 +1840,6 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
     }
 
     #[test]
-    #[cfg(unix)]
     fn assemble_clean_bundle_refuses_viewer_over_2_mib() {
         let _guard = build_lock();
         let (_dir, project) = generated();
@@ -1860,7 +1866,6 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
     }
 
     #[test]
-    #[cfg(unix)]
     fn assemble_clean_bundle_refuses_cumulative_standard_app_over_2_mib() {
         use std::io::Write;
 
@@ -1920,7 +1925,6 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
     }
 
     #[test]
-    #[cfg(unix)]
     fn assemble_clean_bundle_accepts_exact_2_mib_standard_app() {
         let _guard = build_lock();
         let (_dir, project) = generated();
@@ -1939,7 +1943,6 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
     }
 
     #[test]
-    #[cfg(unix)]
     fn assemble_clean_bundle_keeps_64_mib_walk_budget_for_non_standard_roles() {
         use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
 
@@ -2069,7 +2072,10 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             err.contains("must declare standard_app_bundle_mib"),
             "boolean budget must fail closed: {err}"
         );
-        let overflowing = format!(r#"{{"standard_app_bundle_mib":{}}}"#, u64::MAX);
+        let overflowing = format!(
+            r#"{{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":{},"home_idle_ram_mib":250}}"#,
+            u64::MAX
+        );
         let err = super::parse_standard_app_bundle_limit(&overflowing)
             .unwrap_err()
             .to_string();
@@ -2077,15 +2083,20 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             err.contains("overflows"),
             "overflowing budget must fail closed: {err}"
         );
-        let err = super::parse_standard_app_bundle_limit(r#"{"standard_app_bundle_mib":65}"#)
-            .unwrap_err()
-            .to_string();
+        let err = super::parse_standard_app_bundle_limit(
+            r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":65,"home_idle_ram_mib":250}"#,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("exceeds bundle walk byte budget"),
             "budget above walk cap must fail closed: {err}"
         );
         assert_eq!(
-            super::parse_standard_app_bundle_limit(r#"{"standard_app_bundle_mib":64}"#).unwrap(),
+            super::parse_standard_app_bundle_limit(
+                r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":64,"home_idle_ram_mib":250}"#,
+            )
+            .unwrap(),
             (64 * 1024 * 1024, 64)
         );
         assert_eq!(
@@ -2120,7 +2131,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2e0,"home_idle_ram_mib":250}"#,
             r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2,"home_idle_ram_mib":NaN}"#,
             r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2,"home_idle_ram_mib":Infinity}"#,
-            r#"{"home_idle_ram_mib":2.5,"standard_app_bundle_mib":2}"#,
+            r#"{"capsule_cold_start_ms":500,"confined_worker_rss_overhead_mib":24,"standard_app_bundle_mib":2,"home_idle_ram_mib":2.5}"#,
         ] {
             let err = super::parse_standard_app_bundle_mib(payload)
                 .unwrap_err()
@@ -2475,6 +2486,10 @@ def plant_during_build(capsule):
     plant = settings["kind"]
     if plant == "manifest":
         (capsule / "capsule.json").write_bytes(b"{}")
+        return
+    if plant == "icon":
+        icon = capsule / "icons" / "icon-32.png"
+        icon.write_bytes(icon.read_bytes() + b"drift")
         return
     entry = settings.get("entry", "")
     entry_path = Path(entry)
@@ -2919,6 +2934,46 @@ fail("unexpected cargo command " + command)
     /// entrypoint is written. (The bundle path ships the bytes it read before
     /// the build; `capsule_build_assembles_clean_bundle_and_prints_stage_bundle_cid`
     /// covers that.)
+    #[test]
+    #[cfg(unix)]
+    fn build_capsule_refuses_an_icon_changed_during_build() {
+        const CHILD: &str = "ELASTOS_BUILD_CAPSULE_PLANT_ICON_CHILD";
+        with_set_home(
+            CHILD,
+            concat!(
+                "build_cmd::tests::",
+                "build_capsule_refuses_an_icon_changed_during_build"
+            ),
+            || {
+                with_fake_cargo_files(&bus_v2_core(), |project, fake| {
+                    let path = project.join("capsule.json");
+                    let mut manifest: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    manifest["icon"] = "icons".into();
+                    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+                    let icons = project.join("icons");
+                    std::fs::create_dir_all(&icons).unwrap();
+                    for size in [32, 64, 128, 256] {
+                        std::fs::write(icons.join(format!("icon-{size}.png")), [size as u8])
+                            .unwrap();
+                    }
+                    std::fs::write(project.join("hello.component.wasm"), b"keep").unwrap();
+                    std::fs::write(fake.join("plant"), r#"{"kind":"icon"}"#).unwrap();
+                    let err = run(project.to_path_buf()).unwrap_err().to_string();
+                    assert!(
+                        err.contains("icon") && err.contains("changed during the build"),
+                        "{err}"
+                    );
+                    assert_eq!(
+                        std::fs::read(project.join("hello.component.wasm")).unwrap(),
+                        b"keep",
+                        "entrypoint was written despite icon drift"
+                    );
+                });
+            },
+        );
+    }
+
     #[test]
     #[cfg(unix)]
     fn build_capsule_refuses_a_manifest_changed_during_build() {

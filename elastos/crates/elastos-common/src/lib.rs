@@ -14,6 +14,7 @@ pub mod browser_vm_seed {
         _unsupported: (),
     }
 }
+pub mod bundle_budget;
 pub mod capsule_manifest_file;
 pub mod chat_protocol;
 mod cid_form;
@@ -44,6 +45,11 @@ mod types;
 pub mod worker_load;
 
 pub use access_proof::{AccessProof, AccessProofError};
+pub use bundle_budget::{
+    bundle_limit_for_manifest, check_bundle_path, is_standard_app_bundle,
+    parse_standard_app_bundle_limit, parse_standard_app_bundle_mib, reject_duplicate_json_keys,
+    validate_component_paths, BUNDLE_WALK_MAX_TOTAL_BYTES,
+};
 pub use cid_form::cid_form;
 pub use did_shape::{parse_did_shape, DidShape, DidShapeError, MAX_DID_LEN};
 pub use error::{ElastosError, Result};

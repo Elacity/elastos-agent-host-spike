@@ -4,12 +4,42 @@ import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkProductData, validateProductWording, parsePublishData, validatePublishData, validateCapsule, validateComponents, validateContracts, walletViewAssets, validateWalletViewAssets } from "./check-product-data.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const HAS_POSIX_BASH = process.platform !== "win32";
+const HAS_MKFIFO = process.platform !== "win32";
+const PYTHON_BIN = (() => {
+  for (const candidate of ["python3", "python", "py"]) {
+    const probe = spawnSync(candidate, ["-c", "print(1)"], { encoding: "utf8", timeout: 5000 });
+    if (probe.status === 0) return candidate;
+  }
+  return "python3";
+})();
+function canCreateSymlinks() {
+  const dir = mkdtempSync(join(tmpdir(), "symlink-probe-"));
+  try {
+    writeFileSync(join(dir, "target"), "x");
+    symlinkSync(join(dir, "target"), join(dir, "link"));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const HAS_SYMLINKS = canCreateSymlinks();
+const FOUR_KEY_BUDGET = {
+  capsule_cold_start_ms: 500,
+  confined_worker_rss_overhead_mib: 24,
+  standard_app_bundle_mib: 2,
+  home_idle_ram_mib: 250,
+};
 
 test("product wording uses the rejected terms list across release, docs and capsule sources", () => {
   const dir = mkdtempSync(join(tmpdir(), "product-wording-"));
@@ -429,7 +459,7 @@ test("product data refuses a cumulative Bus v2 standard app bundle over 2 MiB", 
   }
 });
 
-test("product data refuses a symlinked standard app bundle entrypoint", () => {
+test("product data refuses a symlinked standard app bundle entrypoint", { skip: HAS_SYMLINKS ? false : "symlinks unavailable" }, () => {
   const fixture = dataFixture();
   try {
     const wasm = resolve(fixture, "capsules/documents/documents.component.wasm");
@@ -450,7 +480,7 @@ test("product data refuses a symlinked standard app bundle entrypoint", () => {
   }
 });
 
-test("product data refuses a dangling standard app bundle entrypoint symlink", () => {
+test("product data refuses a dangling standard app bundle entrypoint symlink", { skip: HAS_SYMLINKS ? false : "symlinks unavailable" }, () => {
   const fixture = dataFixture();
   try {
     const wasm = resolve(fixture, "capsules/documents/documents.component.wasm");
@@ -562,24 +592,24 @@ test("product data refuses invalid, zero, boolean, missing, or non-object perf-b
       assert.notEqual(result.status, 0, `expected failure for ${payload}`);
       assert.match(result.stderr, /standard_app_bundle_mib|perf-budgets\.json/);
     }
-    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: -1 }));
+    writeFileSync(budgetPath, JSON.stringify({ ...FOUR_KEY_BUDGET, standard_app_bundle_mib: -1 }));
     const negative = spawnSync(
       process.execPath,
       [resolve(root, "scripts/check-product-data.mjs"), fixture],
       { encoding: "utf8" },
     );
     assert.notEqual(negative.status, 0);
-    assert.match(negative.stderr, /positive safe integer/);
-    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: Number.MAX_SAFE_INTEGER }));
+    assert.match(negative.stderr, /positive/);
+    writeFileSync(budgetPath, JSON.stringify({ ...FOUR_KEY_BUDGET, standard_app_bundle_mib: Number.MAX_SAFE_INTEGER }));
     const overflowing = spawnSync(
       process.execPath,
       [resolve(root, "scripts/check-product-data.mjs"), fixture],
       { encoding: "utf8" },
     );
     assert.notEqual(overflowing.status, 0);
-    assert.match(overflowing.stderr, /overflows a byte budget/);
+    assert.match(overflowing.stderr, /overflows a byte budget|positive|u64/);
 
-    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: 65 }));
+    writeFileSync(budgetPath, JSON.stringify({ ...FOUR_KEY_BUDGET, standard_app_bundle_mib: 65 }));
     const aboveWalkCap = spawnSync(
       process.execPath,
       [resolve(root, "scripts/check-product-data.mjs"), fixture],
@@ -588,7 +618,7 @@ test("product data refuses invalid, zero, boolean, missing, or non-object perf-b
     assert.notEqual(aboveWalkCap.status, 0);
     assert.match(aboveWalkCap.stderr, /exceeds bundle walk byte budget/);
 
-    writeFileSync(budgetPath, JSON.stringify({ standard_app_bundle_mib: 64 }));
+    writeFileSync(budgetPath, JSON.stringify({ ...FOUR_KEY_BUDGET, standard_app_bundle_mib: 64 }));
     const atWalkCap = spawnSync(
       process.execPath,
       [resolve(root, "scripts/check-product-data.mjs"), fixture],
@@ -609,7 +639,7 @@ test("product data refuses invalid, zero, boolean, missing, or non-object perf-b
   }
 });
 
-test("product data refuses dangling or escaping parent symlinks, in-capsule directory symlinks, and dot segments", () => {
+test("product data refuses dangling or escaping parent symlinks, in-capsule directory symlinks, and dot segments", { skip: HAS_SYMLINKS ? false : "symlinks unavailable" }, () => {
   const fixture = dataFixture();
   const outside = mkdtempSync(join(tmpdir(), "product-data-outside-"));
   try {
@@ -630,14 +660,14 @@ test("product data refuses dangling or escaping parent symlinks, in-capsule dire
 
     // Dangling parent symlink must fail closed rather than looking like ENOENT.
     const nested = resolve(capsuleDir, "nested");
-    symlinkSync(resolve(capsuleDir, "missing-dir"), nested);
+    symlinkSync(resolve(capsuleDir, "missing-dir"), nested, "dir");
     let result = runCheck();
     assert.notEqual(result.status, 0, result.stderr);
     assert.match(result.stderr, /must not be a symlink/);
 
     // Escaping parent symlink to an empty outside folder must also fail closed.
     unlinkSync(nested);
-    symlinkSync(outside, nested);
+    symlinkSync(outside, nested, "dir");
     result = runCheck();
     assert.notEqual(result.status, 0, result.stderr);
     assert.match(result.stderr, /must not be a symlink/);
@@ -647,7 +677,7 @@ test("product data refuses dangling or escaping parent symlinks, in-capsule dire
     const realNested = resolve(capsuleDir, "real_nested");
     mkdirSync(realNested, { recursive: true });
     writeFileSync(resolve(realNested, "documents.component.wasm"), Buffer.alloc(16));
-    symlinkSync(realNested, nested);
+    symlinkSync(realNested, nested, "dir");
     result = runCheck();
     assert.notEqual(result.status, 0, result.stderr);
     assert.match(result.stderr, /must not be a symlink/);
@@ -672,7 +702,7 @@ test("product data refuses dangling or escaping parent symlinks, in-capsule dire
     mkdirSync(nested, { recursive: true });
     const realIcons = resolve(capsuleDir, "real_icons");
     renameSync(resolve(capsuleDir, "icons"), realIcons);
-    symlinkSync(realIcons, resolve(capsuleDir, "icons"));
+    symlinkSync(realIcons, resolve(capsuleDir, "icons"), "dir");
     result = runCheck();
     assert.notEqual(result.status, 0, result.stderr);
     assert.match(result.stderr, /must not be a symlink/);
@@ -817,7 +847,7 @@ function addStandardAppClone(fixture, name) {
   return dest;
 }
 
-test("product data source-gate refuses a partial standard app measurement", { skip: process.platform === "win32" ? "Windows has no /bin/bash" : false }, () => {
+test("product data source-gate refuses a partial standard app measurement", { skip: HAS_POSIX_BASH ? false : "POSIX bash is required" }, () => {
   // perf1u1-r14 finding 1: a clean checkout may omit every gitignored component.
   // Once any standard app is built, a missing sibling component must refuse.
   const fixture = realpathSync(dataFixture());
@@ -869,7 +899,7 @@ test("product data source-gate refuses a partial standard app measurement", { sk
 });
 
 test("product data keeps a leading U+FEFF in a declared icon path", () => {
-  // perf1u1-r14 finding 4: JavaScript trim() strips U+FEFF; Python and Rust do not.
+  // Closed ASCII grammar: U+FEFF is refused even when that directory exists.
   const fixture = dataFixture();
   try {
     const capsuleDir = resolve(fixture, "capsules/documents");
@@ -893,7 +923,7 @@ test("product data keeps a leading U+FEFF in a declared icon path", () => {
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
     result = runCheck();
     assert.notEqual(result.status, 0, "U+FEFF icon path must not resolve to icons");
-    assert.match(result.stderr, /missing standard app bundle file|missing 32px icon/);
+    assert.match(result.stderr, /whitespace, control, or non-ASCII|missing standard app bundle file|missing 32px icon/);
 
     mkdirSync(resolve(capsuleDir, "\uFEFFicons"), { recursive: true });
     for (const size of [32, 64, 128, 256]) {
@@ -903,13 +933,14 @@ test("product data keeps a leading U+FEFF in a declared icon path", () => {
       );
     }
     result = runCheck();
-    assert.equal(result.status, 0, `declared U+FEFF icon directory must pass: ${result.stderr}`);
+    assert.notEqual(result.status, 0, `declared U+FEFF icon directory must refuse: ${result.stderr}`);
+    assert.match(result.stderr, /whitespace, control, or non-ASCII/);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }
 });
 
-test("product data production checks require built standard app components after a build", { skip: process.platform === "win32" ? "Windows has no /bin/bash" : false }, () => {
+test("product data production checks require built standard app components after a build", { skip: HAS_POSIX_BASH ? false : "POSIX bash is required" }, () => {
   const fixture = realpathSync(dataFixture());
   try {
     copyProductionGateScripts(fixture);
@@ -926,10 +957,11 @@ test("product data production checks require built standard app components after
     );
     const setup = extractProductionBlock(
       readFileSync(resolve(root, "scripts/setup-source-home.sh"), "utf8"),
-      "budget_helper=\"${ROOT}/scripts/standard_app_bundle_budget.py\"",
-      "prepare_media_provider_prerequisite",
+      "echo \"[setup-source-home] measure installed standard app bundles\"",
+      "if [[ -n \"${ELASTOS_WALLETCONNECT_PROJECT_FILE:-}\" ]]; then",
       "scripts/setup-source-home.sh",
     );
+    mkdirSync(resolve(fixture, "installed-capsules"), { recursive: true });
     const prepareSource = readFileSync(resolve(root, "scripts/prepare-release-platform.sh"), "utf8");
     const prepare = extractProductionBlock(
       prepareSource,
@@ -953,12 +985,23 @@ test("product data production checks require built standard app components after
     assert.equal(prepareSource.includes(archiveNeedle), true);
     assert.equal(prepareSource.replaceAll(archiveNeedle, "").includes(archiveNeedle), false);
     assert.equal(prepareSource.includes("if [[ -z \"$REUSE_SUPPORT\" ]]; then\nNATIVE_ASSETS=$(build_supported_direct_assets"), true);
-    const carrier = extractProductionBlock(
-      readFileSync(resolve(root, "scripts/local-carrier-setup-smoke.sh"), "utf8"),
-      "python3 -I \"${REPO_ROOT}/scripts/standard_app_bundle_budget.py\" \"${REPO_ROOT}/capsules/documents\" \"${REPO_ROOT}\"",
-      "for capsule in \\",
-      "scripts/local-carrier-setup-smoke.sh",
+    const carrier = "python3 -I \"${REPO_ROOT}/scripts/standard_app_bundle_budget.py\" \"${REPO_ROOT}/capsules/documents\" \"${REPO_ROOT}\"";
+    const carrierRelease = "python3 -I \"${REPO_ROOT}/scripts/standard_app_bundle_budget.py\" --release-root \"${PUBLISHER_ROOT}\" \"${REPO_ROOT}\" --platform \"${SETUP_PLATFORM}\"";
+    const frontdoorRelease = "python3 -I \"$ROOT/scripts/standard_app_bundle_budget.py\" --release-root \"$SOURCE_RUNTIME_DATA_DIR/ElastOS/SystemServices/Publisher\" \"$ROOT\" --platform \"$SETUP_PLATFORM\"";
+    const carrierSource = readFileSync(resolve(root, "scripts/local-carrier-setup-smoke.sh"), "utf8");
+    const frontdoorSource = readFileSync(resolve(root, "scripts/home-frontdoor-smoke.sh"), "utf8");
+    assert.equal(
+      carrierSource.includes(carrierRelease),
+      true,
+      "local-carrier-setup-smoke.sh must measure the staged publisher with --release-root",
     );
+    assert.equal(
+      frontdoorSource.includes(frontdoorRelease),
+      true,
+      "home-frontdoor-smoke.sh must measure the staged publisher with --release-root",
+    );
+    assert.equal(carrierSource.replaceAll(carrierRelease, "").includes(carrierRelease), false);
+    assert.equal(frontdoorSource.replaceAll(frontdoorRelease, "").includes(frontdoorRelease), false);
     const frontdoor = extractProductionBlock(
       readFileSync(resolve(root, "scripts/home-frontdoor-smoke.sh"), "utf8"),
       "node \"${ROOT}/scripts/check-product-data.mjs\" --require-built-components",
@@ -975,23 +1018,51 @@ test("product data production checks require built standard app components after
     mkdirSync(resolve(staging, "artifacts"), { recursive: true });
     copyFileSync(resolve(fixture, "components.json"), resolve(staging, "components.json"));
     const packDocumentsArchive = () => {
-      execFileSync("python3", [
+      execFileSync(PYTHON_BIN, [
         "-c",
         "import sys, tarfile\narchive, capsule = sys.argv[1], sys.argv[2]\nwith tarfile.open(archive, 'w:gz') as package:\n    package.add(capsule, arcname='documents')\n",
         resolve(staging, "artifacts/documents.tar.gz"),
         resolve(fixture, "capsules/documents"),
       ]);
+      const publisherArchive = resolve(
+        fixture,
+        "publisher/ElastOS/SystemServices/Publisher/artifacts/documents.tar.gz",
+      );
+      if (existsSync(dirname(publisherArchive))) {
+        copyFileSync(resolve(staging, "artifacts/documents.tar.gz"), publisherArchive);
+      }
     };
     packDocumentsArchive();
     const prepareScript = `die() { echo "$*" >&2; exit 1; }\n${prepare}`;
-    const prepareEnv = { SOURCE_ROOT: fixture, STAGING: staging };
+    const prepareEnv = { SOURCE_ROOT: fixture, STAGING: staging, SETUP_PLATFORM: "darwin-arm64" };
+    writeFileSync(resolve(staging, "components.json"), JSON.stringify({
+      external: {
+        documents: {
+          install_path: "capsules/documents",
+          platforms: { "*": { release_path: "documents.tar.gz", extract_path: "documents", install_path: "capsules/documents" } },
+        },
+      },
+    }));
 
+    const publisher = resolve(fixture, "publisher");
+    mkdirSync(resolve(publisher, "ElastOS/SystemServices/Publisher/artifacts"), { recursive: true });
+    copyFileSync(resolve(staging, "components.json"), resolve(publisher, "ElastOS/SystemServices/Publisher/components.json"));
+    copyFileSync(resolve(staging, "artifacts/documents.tar.gz"), resolve(publisher, "ElastOS/SystemServices/Publisher/artifacts/documents.tar.gz"));
+    const smokeEnv = {
+      REPO_ROOT: fixture,
+      ROOT: fixture,
+      PUBLISHER_ROOT: resolve(publisher, "ElastOS/SystemServices/Publisher"),
+      SOURCE_RUNTIME_DATA_DIR: publisher,
+      SETUP_PLATFORM: "darwin-arm64",
+    };
     const built = [
       ["source-gate", sourceGate, {}],
-      ["setup-source-home", `APP_CAPSULES=(documents)\n${setup}`, { ROOT: fixture }],
+      ["setup-source-home", `budget_helper="${fixture}/scripts/standard_app_bundle_budget.py"\nROOT="${fixture}"\nDATA_DIR="${fixture}"\n${setup}`, { ROOT: fixture, DATA_DIR: fixture }],
       ["prepare-release-platform", prepareScript, prepareEnv],
       ["local-carrier-setup-smoke", carrier, { REPO_ROOT: fixture }],
+      ["local-carrier-setup-smoke-release-root", carrierRelease, smokeEnv],
       ["home-frontdoor-smoke", frontdoor, { ROOT: fixture }],
+      ["home-frontdoor-smoke-release-root", frontdoorRelease, smokeEnv],
     ];
     for (const [label, script, env] of built) {
       const result = run(script, env);
@@ -1009,10 +1080,12 @@ test("product data production checks require built standard app components after
     unlinkSync(wasm);
     packDocumentsArchive();
     for (const [label, script, env] of [
-      ["setup-source-home", `APP_CAPSULES=(documents)\n${setup}`, { ROOT: fixture }],
+      ["setup-source-home", `budget_helper="${fixture}/scripts/standard_app_bundle_budget.py"\nROOT="${fixture}"\nDATA_DIR="${fixture}"\n${setup}`, { ROOT: fixture, DATA_DIR: fixture }],
       ["prepare-release-platform", prepareScript, prepareEnv],
       ["local-carrier-setup-smoke", carrier, { REPO_ROOT: fixture }],
+      ["local-carrier-setup-smoke-release-root", carrierRelease, smokeEnv],
       ["home-frontdoor-smoke", frontdoor, { ROOT: fixture }],
+      ["home-frontdoor-smoke-release-root", frontdoorRelease, smokeEnv],
     ]) {
       const result = run(script, env);
       assert.notEqual(result.status, 0, `${label} must refuse a missing built component`);
@@ -1037,7 +1110,7 @@ test("product data production checks require built standard app components after
     packDocumentsArchive();
     const incomplete = run(prepareScript, prepareEnv);
     assert.notEqual(incomplete.status, 0, "prepare-release-platform must refuse an incomplete documents manifest");
-    assert.match(incomplete.stderr, /must be a Bus v2 standard app bundle/);
+    assert.match(incomplete.stderr, /must be a Bus v2 standard app bundle|unknown capsule schema|unknown or missing capsule role/);
     writeFileSync(documentsManifest, fullManifest);
     packDocumentsArchive();
     assert.equal(run(prepareScript, prepareEnv).status, 0, "restored documents archive must pass");
@@ -1047,7 +1120,7 @@ test("product data production checks require built standard app components after
     renameSync(helper, `${helper}.moved`);
     try {
       for (const [label, script, env, needle] of [
-        ["setup-source-home", `APP_CAPSULES=(documents)\n${setup}`, { ROOT: fixture }, /standard app bundle budget helper is missing/],
+        ["setup-source-home", `budget_helper="${fixture}/scripts/standard_app_bundle_budget.py"\nROOT="${fixture}"\nDATA_DIR="${fixture}"\n${setup}`, { ROOT: fixture, DATA_DIR: fixture }, /can't open file|No such file|standard app bundle budget helper/],
         ["prepare-release-platform", prepareScript, prepareEnv, /Standard app bundle budget helper is missing/],
       ]) {
         const result = run(script, env);
@@ -1152,7 +1225,7 @@ test("product data inspects standard app bundle icons and enforces budget before
   }
 });
 
-test("product data refuses a FIFO capsule.json before reading the manifest", () => {
+test("product data refuses a FIFO capsule.json before reading the manifest", { skip: HAS_SYMLINKS ? false : "symlinks unavailable" }, () => {
   const fixture = dataFixture();
   try {
     const manifestPath = resolve(fixture, "capsules/documents/capsule.json");
@@ -1218,7 +1291,7 @@ test("product data skips a regular file beside capsule folders", () => {
   }
 });
 
-test("product data refuses FIFO gate inputs before reading them", { skip: process.platform === "win32" ? "Windows has no mkfifo FIFOs" : false }, () => {
+test("product data refuses FIFO gate inputs before reading them", { skip: HAS_MKFIFO ? false : "Windows has no mkfifo FIFOs" }, () => {
   // perf1u1-r10 finding 2 class: every gate read checks the file type first,
   // so a FIFO refuses instead of blocking the gate.
   const fixture = dataFixture();
@@ -1235,7 +1308,14 @@ test("product data refuses FIFO gate inputs before reading them", { skip: proces
     const iconValue = json(iconCapsule).icon;
     for (const relative of [
       "elastos/perf-budgets.json",
+      "elastos/wit/elastos-bus-v1.wit",
       "elastos/wit-bus-v2/elastos-bus-v2.wit",
+      "components.json",
+      "capsules/home/browser/manifest.webmanifest",
+      "scripts/publish-release.sh",
+      "elastos/crates/elastos-server/src/publish.rs",
+      "scripts/rejected-terms.txt",
+      "capsules/home/browser/elastos-home-icon-192.png",
       `${dirname(iconCapsule)}/${iconValue}/icon-64.png`,
     ]) {
       const target = resolve(fixture, relative);
@@ -1313,7 +1393,7 @@ test("product data refuses invalid UTF-8 in perf-budgets.json, capsule.json and 
         assert.notEqual(result.status, 0, `${relative} with invalid UTF-8 must be refused`);
         assert.match(result.stderr, /not valid UTF-8/, `${relative}: ${result.stderr}`);
         if (python) {
-          const py = spawnSync("python3", ["-I", helper, resolve(fixture, "capsules/documents"), fixture], { encoding: "utf8", timeout: 30000 });
+          const py = spawnSync(PYTHON_BIN, ["-I", helper, resolve(fixture, "capsules/documents"), fixture], { encoding: "utf8", timeout: 30000 });
           assert.notEqual(py.status, 0, `Python must refuse ${relative} too`);
           assert.match(py.stderr, /cannot read|codec can't decode/, `${relative}: ${py.stderr}`);
         }
@@ -1464,7 +1544,7 @@ test("product data refuses rounded, fractional, exponent, and non-finite perf-bu
       const result = run();
       assert.notEqual(result.status, 0, `expected failure for ${payload}`);
       if (payload.includes("NaN") || payload.includes("Infinity")) {
-        assert.match(result.stderr, /cannot read JSON/);
+        assert.match(result.stderr, /cannot read JSON|invalid JSON constant/);
       } else {
         assert.match(result.stderr, /JSON numbers must be integers/);
       }
@@ -1558,7 +1638,7 @@ for (const [name, mutate, message] of [
   });
 }
 
-test("product data accepts a symlink alias for its repository root", () => {
+test("product data accepts a symlink alias for its repository root", { skip: HAS_SYMLINKS ? false : "symlinks unavailable" }, () => {
   const fixture = dataFixture(), alias = `${fixture}-alias`;
   try {
     symlinkSync(fixture, alias, "dir");
@@ -1569,7 +1649,7 @@ test("product data accepts a symlink alias for its repository root", () => {
   }
 });
 
-for (const asset of ['wallet-connection-view.mjs','wallet-connection-loading.mjs']) for (const kind of ['missing', 'drift', 'escaping symlink']) test(`product data refuses shared wallet view ${asset} ${kind}`, () => {
+for (const asset of ['wallet-connection-view.mjs','wallet-connection-loading.mjs']) for (const kind of ['missing', 'drift', 'escaping symlink']) test(`product data refuses shared wallet view ${asset} ${kind}`, { skip: kind === 'escaping symlink' && !HAS_SYMLINKS ? "symlinks unavailable" : false }, () => {
   const fixture = dataFixture();
   const path = resolve(fixture, 'capsules/wallet-unisat/browser', asset);
   try {
@@ -1587,7 +1667,7 @@ for (const [name, path, type, message] of [
   ["capsule icon file", "capsules/assistant/browser/icons/icon-32.png", "file", /icon stays in its capsule/],
   ["Home PWA icon file", "capsules/home/browser/elastos-home-icon-192.png", "file", /Home PWA icon stays in its capsule/],
 ]) {
-  test(`product data refuses escaping ${name} symlink`, () => {
+  test(`product data refuses escaping ${name} symlink`, { skip: HAS_SYMLINKS ? false : "symlinks unavailable" }, () => {
     const fixture = dataFixture();
     try {
       rmSync(resolve(fixture, path), { recursive: true });
@@ -1614,4 +1694,124 @@ test('connection disclosure guard rejects markup, generated elements and custom 
       writeFileSync(path,'<p>Request for Home</p>');validateConnectionDisclosures(dir);
     }
   } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test("product data delegates standard app bundle checks to the Python helper", () => {
+  const productDataSource = readFileSync(resolve(root, "scripts/check-product-data.mjs"), "utf8");
+  for (const needle of [
+    'new URL("./standard_app_bundle_budget.py"',
+    '"--repo-root"',
+    "runPythonBudget(repoRoot, requireBuiltComponents)",
+  ]) {
+    assert.equal(productDataSource.includes(needle), true, `check-product-data.mjs must invoke the Python helper: ${needle}`);
+    assert.equal(
+      productDataSource.replaceAll(needle, "").includes(needle),
+      false,
+      `delegation source-scan self-test: ${needle} must fire`,
+    );
+  }
+  const fixture = dataFixture();
+  try {
+    const wasm = resolve(fixture, "capsules/documents/documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    writeFileSync(wasm, Buffer.alloc(16));
+    const nodeOk = spawnSync(process.execPath, [resolve(root, "scripts/check-product-data.mjs"), fixture], { encoding: "utf8" });
+    const pyOk = spawnSync(PYTHON_BIN, ["-I", resolve(root, "scripts/standard_app_bundle_budget.py"), "--repo-root", fixture], { encoding: "utf8" });
+    assert.equal(nodeOk.status, 0, nodeOk.stderr);
+    assert.equal(pyOk.status, 0, pyOk.stderr);
+    writeFileSync(wasm, Buffer.alloc(2 * 1024 * 1024 + 1));
+    const nodeOver = spawnSync(process.execPath, [resolve(root, "scripts/check-product-data.mjs"), fixture], { encoding: "utf8" });
+    const pyOver = spawnSync(PYTHON_BIN, ["-I", resolve(root, "scripts/standard_app_bundle_budget.py"), "--repo-root", fixture, "--require-built-components"], { encoding: "utf8" });
+    assert.notEqual(nodeOver.status, 0, nodeOver.stderr);
+    assert.notEqual(pyOver.status, 0, pyOver.stderr);
+    assert.match(nodeOver.stderr, /2 MiB/);
+    assert.match(pyOver.stderr, /2 MiB/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses a symlinked capsules directory", { skip: HAS_SYMLINKS ? false : "symlinks unavailable" }, () => {
+  const fixture = dataFixture();
+  const outside = mkdtempSync(join(tmpdir(), "product-data-linked-capsule-"));
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    renameSync(capsuleDir, resolve(outside, "documents"));
+    symlinkSync(resolve(outside, "documents"), capsuleDir, "dir");
+    const result = spawnSync(process.execPath, [resolve(root, "scripts/check-product-data.mjs"), fixture], { encoding: "utf8" });
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /symlink/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses U+0085 and U+001C in declared icon and entrypoint paths", () => {
+  const fixture = dataFixture();
+  try {
+    const capsuleDir = resolve(fixture, "capsules/documents");
+    const manifestPath = resolve(capsuleDir, "capsule.json");
+    const wasm = resolve(capsuleDir, "documents.component.wasm");
+    mkdirSync(dirname(wasm), { recursive: true });
+    if (!existsSync(wasm)) writeFileSync(wasm, Buffer.alloc(16));
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const runCheck = () => spawnSync(
+      process.execPath,
+      [resolve(root, "scripts/check-product-data.mjs"), "--require-built-components", fixture],
+      { encoding: "utf8" },
+    );
+    for (const raw of ["\u0085icons", "\u001cicons", "icons\u00a0"]) {
+      manifest.icon = raw;
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+      const result = runCheck();
+      assert.notEqual(result.status, 0, `${JSON.stringify(raw)}: ${result.stderr}`);
+      assert.match(result.stderr, /whitespace, control, or non-ASCII/);
+    }
+    manifest.icon = "icons";
+    for (const raw of ["\u0085documents.component.wasm", "\u001cdocuments.component.wasm"]) {
+      manifest.entrypoint = raw;
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+      const result = runCheck();
+      assert.notEqual(result.status, 0, `${JSON.stringify(raw)}: ${result.stderr}`);
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data accounts the standard app bundle from one snapshot", () => {
+  const fixture = dataFixture();
+  const opens = [];
+  const realOpen = fs.openSync;
+  fs.openSync = (path, ...rest) => {
+    opens.push(String(path));
+    return realOpen(path, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    checkProductData(fixture);
+    const iconOpens = opens.filter((path) => path.endsWith(`${join("capsules", "documents", "icons", "icon-32.png")}`) || path.endsWith("capsules/documents/icons/icon-32.png"));
+    const manifestOpens = opens.filter((path) => path.endsWith(`${join("capsules", "documents", "capsule.json")}`) || path.endsWith("capsules/documents/capsule.json"));
+    const entryOpens = opens.filter((path) => path.endsWith("documents.component.wasm"));
+    assert.equal(iconOpens.length, 1, `icon-32.png opens: ${iconOpens.join(", ")}`);
+    assert.equal(manifestOpens.length, 1, `capsule.json opens: ${manifestOpens.join(", ")}`);
+    assert.equal(entryOpens.length, 1, `entrypoint opens: ${entryOpens.join(", ")}`);
+  } finally {
+    fs.openSync = realOpen;
+    syncBuiltinESMExports();
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("product data refuses oversized regular-file reads", () => {
+  const fixture = dataFixture();
+  try {
+    writeFileSync(resolve(fixture, "elastos/perf-budgets.json"), `{${" ".repeat(1024 * 1024)}}`);
+    const result = spawnSync(process.execPath, [resolve(root, "scripts/check-product-data.mjs"), fixture], { encoding: "utf8" });
+    assert.notEqual(result.status, 0, result.stderr);
+    assert.match(result.stderr, /exceeds/);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });

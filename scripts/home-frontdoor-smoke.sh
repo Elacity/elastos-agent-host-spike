@@ -170,8 +170,21 @@ MEDIA_TOOLS_ARCHIVE=$(
 export MEDIA_TOOLS_ARCHIVE
 
 rustup target add wasm32-unknown-unknown
-"${ROOT}/scripts/build-component-capsule.sh" "${ROOT}/capsules/documents"
-test ! -e "${ROOT}/capsules/documents/browser/index.html"
+while IFS= read -r capsule; do
+    [[ -n "$capsule" ]] || continue
+    "${ROOT}/scripts/build-component-capsule.sh" "${ROOT}/capsules/${capsule}"
+    test ! -e "${ROOT}/capsules/${capsule}/browser/index.html"
+done <<EOF
+$(python3 -I - "${ROOT}" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts"))
+import standard_app_bundle_budget as budget
+for folder in sorted(budget.source_standard_apps(root).values()):
+    print(folder)
+PY
+)
+EOF
 node "${ROOT}/scripts/check-product-data.mjs" --require-built-components
 
 echo "[home-frontdoor] verify first-party runtime projection entrypoints"
@@ -213,6 +226,7 @@ import json
 import os
 import pathlib
 import shutil
+import sys
 import tarfile
 
 components_src = pathlib.Path(os.environ["COMPONENTS_SRC"])
@@ -301,6 +315,12 @@ def write_capsule_archive(name, capsule_dir):
         browser_dir = capsule_dir / "browser"
         if browser_dir.is_dir():
             tar.add(browser_dir, arcname=f"{name}/browser")
+        icon = capsule_manifest.get("icon")
+        if isinstance(icon, str) and icon.strip(" \t\n\r"):
+            icon_name = icon.strip(" \t\n\r")
+            icon_dir = capsule_dir / icon_name
+            if icon_dir.is_dir():
+                tar.add(icon_dir, arcname=f"{name}/{icon_name}")
         if name == "wallet-walletconnect":
             # Match the release capsule: its pinned SDK lives beside browser/.
             tar.add(capsule_dir / "vendor", arcname=f"{name}/vendor")
@@ -337,6 +357,15 @@ browser_capsules = {
 for name, capsule_dir in browser_capsules.items():
     write_capsule_archive(name, capsule_dir)
 
+# Pack every source Bus v2 standard app, including one not named documents.
+# Guarded by test_smoke_scripts_pack_every_source_standard_app.
+repo_root = pathlib.Path(os.environ["COMPONENTS_SRC"]).parent
+sys.path.insert(0, str(repo_root / "scripts"))
+import standard_app_bundle_budget as budget
+for folder in sorted(budget.source_standard_apps(repo_root).values()):
+    if folder not in browser_capsules:
+        write_capsule_archive(folder, repo_root / "capsules" / folder)
+
 # Keep this fixture aligned with the actual default profile, without a second list.
 for name in manifest["profiles"]["home"]["components"]:
     info = platform_info(name)
@@ -349,6 +378,28 @@ for name in manifest["profiles"]["home"]["components"]:
 components_dest.parent.mkdir(parents=True, exist_ok=True)
 components_dest.write_text(json.dumps(manifest, indent=2) + "\n")
 PY2
+python3 - "$SOURCE_RUNTIME_DATA_DIR/components.json" "$SOURCE_RUNTIME_DATA_DIR/ElastOS/SystemServices/Publisher" <<'PY'
+import json, pathlib, sys
+src, staging = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+inventory = json.loads(src.read_text())
+artifacts = staging / "artifacts"
+def keep_packed(section):
+    kept = {}
+    for name, component in (inventory.get(section) or {}).items():
+        platforms = component.get("platforms") if isinstance(component, dict) else None
+        if not isinstance(platforms, dict):
+            continue
+        info = platforms.get("*") or next((value for value in platforms.values() if isinstance(value, dict)), None)
+        release_path = (info or {}).get("release_path")
+        if isinstance(release_path, str) and (artifacts / release_path).is_file():
+            kept[name] = component
+    return kept
+inventory["external"] = keep_packed("external")
+if "capsules" in inventory:
+    inventory["capsules"] = keep_packed("capsules")
+(staging / "components.json").write_text(json.dumps(inventory, indent=2) + "\n")
+PY
+python3 -I "$ROOT/scripts/standard_app_bundle_budget.py" --release-root "$SOURCE_RUNTIME_DATA_DIR/ElastOS/SystemServices/Publisher" "$ROOT" --platform "$SETUP_PLATFORM"
 
 printf 'dev_mode = true\n' > "$SOURCE_RUNTIME_DATA_DIR/config.toml"
 PUBLISHED_COMPONENTS="${HOME_DIR}/published-components.json"

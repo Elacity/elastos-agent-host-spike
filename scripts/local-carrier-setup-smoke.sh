@@ -170,9 +170,22 @@ MEDIA_TOOLS_ARCHIVE=$(
 )
 export MEDIA_TOOLS_ARCHIVE
 rustup target add wasm32-unknown-unknown
-"${REPO_ROOT}/scripts/build-component-capsule.sh" "${REPO_ROOT}/capsules/documents"
-test ! -e "${REPO_ROOT}/capsules/documents/browser/index.html"
-python3 -I "${REPO_ROOT}/scripts/standard_app_bundle_budget.py" "${REPO_ROOT}/capsules/documents" "${REPO_ROOT}"
+while IFS= read -r capsule; do
+    [[ -n "$capsule" ]] || continue
+    "${REPO_ROOT}/scripts/build-component-capsule.sh" "${REPO_ROOT}/capsules/${capsule}"
+    test ! -e "${REPO_ROOT}/capsules/${capsule}/browser/index.html"
+    python3 -I "${REPO_ROOT}/scripts/standard_app_bundle_budget.py" "${REPO_ROOT}/capsules/${capsule}" "${REPO_ROOT}"
+done <<EOF
+$(python3 -I - "${REPO_ROOT}" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts"))
+import standard_app_bundle_budget as budget
+for folder in sorted(budget.source_standard_apps(root).values()):
+    print(folder)
+PY
+)
+EOF
 
 for capsule in \
     home \
@@ -265,6 +278,7 @@ import json
 import os
 import pathlib
 import shutil
+import sys
 import tarfile
 import subprocess
 import tempfile
@@ -382,6 +396,12 @@ def write_capsule_archive(name, capsule_dir):
         browser_dir = capsule_dir / "browser"
         if browser_dir.is_dir():
             tar.add(browser_dir, arcname=f"{name}/browser")
+        icon = capsule_manifest.get("icon")
+        if isinstance(icon, str) and icon.strip(" \t\n\r"):
+            icon_name = icon.strip(" \t\n\r")
+            icon_dir = capsule_dir / icon_name
+            if icon_dir.is_dir():
+                tar.add(icon_dir, arcname=f"{name}/{icon_name}")
         if name == "wallet-walletconnect":
             # Match the release capsule: its pinned SDK lives beside browser/.
             tar.add(capsule_dir / "vendor", arcname=f"{name}/vendor")
@@ -422,6 +442,14 @@ browser_capsules = {
 for name, capsule_dir in browser_capsules.items():
     write_capsule_archive(name, capsule_dir)
 
+# Pack every source Bus v2 standard app, including one not named documents.
+# Guarded by test_smoke_scripts_pack_every_source_standard_app.
+sys.path.insert(0, str(pathlib.Path(os.environ["REPO_ROOT"]) / "scripts"))
+import standard_app_bundle_budget as budget
+for folder in sorted(budget.source_standard_apps(pathlib.Path(os.environ["REPO_ROOT"])).values()):
+    if folder not in browser_capsules:
+        write_capsule_archive(folder, pathlib.Path(os.environ["REPO_ROOT"]) / "capsules" / folder)
+
 # Keep this fixture aligned with the actual default profile, without a second list.
 for name in manifest["profiles"]["home"]["components"]:
     info = platform_info(name)
@@ -436,6 +464,28 @@ components_dest.write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 
 echo "[local-carrier-setup] staged local artifacts into ${ARTIFACTS_DIR}"
+python3 - "${DATA_DIR}/components.json" "${PUBLISHER_ROOT}" <<'PY'
+import json, pathlib, sys
+src, staging = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+inventory = json.loads(src.read_text())
+artifacts = staging / "artifacts"
+def keep_packed(section):
+    kept = {}
+    for name, component in (inventory.get(section) or {}).items():
+        platforms = component.get("platforms") if isinstance(component, dict) else None
+        if not isinstance(platforms, dict):
+            continue
+        info = platforms.get("*") or next((value for value in platforms.values() if isinstance(value, dict)), None)
+        release_path = (info or {}).get("release_path")
+        if isinstance(release_path, str) and (artifacts / release_path).is_file():
+            kept[name] = component
+    return kept
+inventory["external"] = keep_packed("external")
+if "capsules" in inventory:
+    inventory["capsules"] = keep_packed("capsules")
+(staging / "components.json").write_text(json.dumps(inventory, indent=2) + "\n")
+PY
+python3 -I "${REPO_ROOT}/scripts/standard_app_bundle_budget.py" --release-root "${PUBLISHER_ROOT}" "${REPO_ROOT}" --platform "${SETUP_PLATFORM}"
 
 PUBLISHED_COMPONENTS="${TEST_ROOT}/published-components.json"
 cp "${DATA_DIR}/components.json" "${PUBLISHED_COMPONENTS}"
