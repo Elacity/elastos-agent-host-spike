@@ -1542,6 +1542,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastos-capsule-os"
+version = "2.0.2"
+dependencies = [
+ "elastos-frame-rules",
+]
+
+[[package]]
 name = "elastos-common"
 version = "2.0.2"
 dependencies = [
@@ -1563,6 +1570,7 @@ name = "elastos-component-worker"
 version = "2.0.2"
 dependencies = [
  "elastos-common",
+ "elastos-compute",
  "elastos-runtime",
  "hex",
  "libc",

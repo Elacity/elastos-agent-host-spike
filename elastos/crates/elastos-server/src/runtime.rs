@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
+use crate::access_gate::{AccessDenial, AccessGate, AccessGrant, AccessQuery};
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
@@ -234,6 +235,16 @@ impl RetentionSweeper {
     }
 }
 
+/// A resident that cannot take the selector is replaced. A full queue, and a
+/// principal or manifest refusal, leave the live resident in place.
+fn selector_delivery_can_reopen(err: &ElastosError) -> bool {
+    match err {
+        ElastosError::CapsuleNotFound(_) => true,
+        ElastosError::Compute(reason) if reason == "launch selector unavailable" => true,
+        _ => false,
+    }
+}
+
 fn single_v2_app(manifest: &CapsuleManifest) -> bool {
     manifest.is_component_capsule()
         && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
@@ -443,6 +454,39 @@ pub(crate) enum Signer {
     UnsignedDev,
     /// The existing activation keeps its original launch and audit record.
     Reused(String),
+}
+
+/// Navigation data only. An externally tagged enum admits exactly one key.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LaunchSelector {
+    ConversationId(String),
+    Did(String),
+    NotificationId(String),
+}
+
+impl LaunchSelector {
+    pub(crate) fn valid_for(&self, name: &str) -> bool {
+        match (name, self) {
+            ("chat-room", Self::ConversationId(id)) => {
+                crate::collaboration_protocol::validate_id(id, "conversation_id").is_ok()
+            }
+            ("people", Self::Did(did)) => crate::crypto::decode_did_key(did).is_ok(),
+            ("inbox", Self::NotificationId(id)) => {
+                !id.is_empty()
+                    && id.len() <= 256
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(crate) enum LaunchInput {
+    Document(String),
+    Selector(LaunchSelector),
 }
 
 /// Whether a start waits for the activation to end.
@@ -686,6 +730,9 @@ pub struct Runtime {
     /// Launches kept for their page after the program's start is over, by a
     /// launch id of their own (`page_launch.rs`). The bridge never reads them.
     pub(crate) page_launches: crate::page_launch::PageLaunches,
+    /// The rights check for a capsule whose manifest declares `access`.
+    /// A Runtime with no rights adapter installed refuses every check.
+    access_gate: RwLock<Arc<dyn AccessGate>>,
     /// Test only: which stop-wait bound applies. The key is this token, not
     /// the heap address of `activation_stops`. Zero is the 40s default.
     #[cfg(test)]
@@ -2501,6 +2548,10 @@ struct ComponentBridgeTables {
     plan_book: Arc<StdMutex<PlanBook>>,
 }
 
+fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
+    RwLock::new(Arc::new(crate::access_gate::DenyAllAccessGate))
+}
+
 impl Runtime {
     /// Home's shared grant and frame projection, also used by the Supervisor.
     pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
@@ -2540,6 +2591,7 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            access_gate: closed_access_gate(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2582,11 +2634,35 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            access_gate: closed_access_gate(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             plant_key: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Replace the rights check. The next paid-capsule check uses `gate`.
+    pub async fn set_access_gate(&self, gate: Arc<dyn AccessGate>) {
+        *self.access_gate.write().await = gate;
+    }
+
+    /// Ask the installed rights check whether `principal_id` holds `policy`.
+    /// `session` is the launch session when the caller has one.
+    /// The default check refuses with [`AccessDenial::NotConfigured`].
+    pub async fn check_capsule_access(
+        &self,
+        principal_id: &str,
+        policy: &elastos_common::AccessPolicy,
+        session: Option<&str>,
+    ) -> std::result::Result<AccessGrant, AccessDenial> {
+        let gate = Arc::clone(&*self.access_gate.read().await);
+        let query = AccessQuery {
+            principal_id: principal_id.to_string(),
+            policy: policy.clone(),
+            session: session.map(str::to_string),
+        };
+        gate.check_access(&query).await
     }
 
     /// Runs one bridge future on `handle`, on this thread. A `spawn_blocking`
@@ -3344,7 +3420,7 @@ impl Runtime {
         args: Vec<String>,
         principal_id: Option<crate::resource_bridge::BridgePrincipal>,
         grant_name: Option<&str>,
-        document_uri: Option<String>,
+        input: Option<LaunchInput>,
     ) -> Result<(CapsuleHandle, Signer)> {
         self.run_signer(
             path,
@@ -3352,7 +3428,7 @@ impl Runtime {
             (
                 principal_id,
                 grant_name,
-                document_uri,
+                input,
                 FolderLaunchPolicy::RuntimeDefault,
             ),
             None,
@@ -4631,7 +4707,7 @@ impl Runtime {
         launch: (
             Option<BridgePrincipal>,
             Option<&str>,
-            Option<String>,
+            Option<LaunchInput>,
             FolderLaunchPolicy<'_>,
         ),
         admitted: Option<AdmittedComponentStart>,
@@ -4641,7 +4717,7 @@ impl Runtime {
             impl FnOnce(&CheckedBundle) + Send,
         ),
     ) -> Result<(CapsuleHandle, Signer)> {
-        let (principal_id, grant_name, document_uri, folder_policy) = launch;
+        let (principal_id, grant_name, input, folder_policy) = launch;
         let force_signed = matches!(folder_policy, FolderLaunchPolicy::RequireSigned { .. });
         let expected_cid = match folder_policy {
             FolderLaunchPolicy::RuntimeDefault => None,
@@ -4773,6 +4849,26 @@ impl Runtime {
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
         }
+        let (document_uri, selector) = match input {
+            None => (None, None),
+            Some(LaunchInput::Document(uri)) => (Some(uri), None),
+            Some(LaunchInput::Selector(selector)) => {
+                let principal = principal_id
+                    .as_ref()
+                    .filter(|_| {
+                        manifest.is_component_capsule()
+                            && manifest.agent.is_none()
+                            && manifest.bus_contract.as_deref()
+                                == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+                            && selector.valid_for(&manifest.name)
+                    })
+                    .ok_or_else(|| {
+                        ElastosError::InvalidManifest("invalid launch selector".into())
+                    })?;
+                let message = serde_json::to_vec(&selector).expect("string selector");
+                (None, Some((principal.principal_str(), message)))
+            }
+        };
         if document_uri.is_some()
             && (manifest.name != "documents"
                 || manifest.bus_contract.as_deref()
@@ -5033,8 +5129,28 @@ impl Runtime {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
             _single_turn = turn.lock_owned().await;
             if let Some(info) = self.reuse_single_resident(&manifest.name, launcher).await? {
-                if let Some(handle) = info.handle {
-                    return Ok((handle, Signer::Reused(info.status)));
+                if let Some(handle) = info.handle.clone() {
+                    let open_fresh = if let Some((principal, message)) = selector.as_ref() {
+                        let component = self.component_guests().ok_or_else(|| {
+                            ElastosError::Compute("missing component provider".into())
+                        })?;
+                        match component
+                            .deliver_launch_selector(&handle.id, principal, message.clone())
+                            .await
+                        {
+                            Ok(()) => false,
+                            Err(err) if selector_delivery_can_reopen(&err) => {
+                                self.stop_capsule_with_reason(&info.id, "replaced").await?;
+                                true
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        false
+                    };
+                    if !open_fresh {
+                        return Ok((handle, Signer::Reused(info.status)));
+                    }
                 }
             }
         }
@@ -5070,6 +5186,12 @@ impl Runtime {
             .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
                 component.set_launch_document(&handle.id, uri).await?;
+            } else if let (Some((principal, message)), Some(component)) =
+                (selector, &self.component_provider)
+            {
+                component
+                    .deliver_launch_selector(&handle.id, principal, message)
+                    .await?;
             }
         }
         self.start_loaded(
@@ -5372,6 +5494,12 @@ impl Runtime {
             (BundleKind::Provider, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Provider, None))
             }
+            (BundleKind::CarrierLibrary, _) => {
+                return Err(bundle_admission::misplaced(
+                    BundleKind::CarrierLibrary,
+                    None,
+                ))
+            }
             (BundleKind::Page, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Page, None))
             }
@@ -5387,7 +5515,10 @@ impl Runtime {
                     content.map_err(BundleRefusal::ContentListingTooLong)?,
                 ))
             }
-            BundleKind::Program | BundleKind::Page | BundleKind::Provider => None,
+            BundleKind::Program
+            | BundleKind::Page
+            | BundleKind::Provider
+            | BundleKind::CarrierLibrary => None,
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
         let root_pin = admitted.cid().to_string();
@@ -8818,6 +8949,7 @@ pub(crate) mod tests {
             runtime_abi: None,
             bus_contract: None,
             wit_world_sha256: None,
+            wit_interfaces: Default::default(),
             execution: None,
             projections: Vec::new(),
             entrypoint: "app.wasm".to_string(),
@@ -12467,6 +12599,249 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn launch_selector_requires_a_person_and_matching_v2_app() {
+        let (runtime, dir) = people_runtime().await;
+        let folder = dir.path().join("people");
+        let path = folder.join("capsule.json");
+        let person = || Some(BridgePrincipal::for_test("guest"));
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[1; 32]);
+        let did = || LaunchSelector::Did(crate::crypto::encode_signing_key_did(&key));
+        let refuse = async |principal, selector| {
+            let input = Some(LaunchInput::Selector(selector));
+            let result = runtime
+                .start_local_with_signer(&folder, vec![], principal, Some("people"), input)
+                .await;
+            assert!(
+                matches!(result, Err(ElastosError::InvalidManifest(reason)) if reason == "invalid launch selector")
+            );
+        };
+        refuse(None, did()).await;
+        refuse(person(), LaunchSelector::NotificationId("42".into())).await;
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["agent"] = serde_json::json!({"kind": "agent"});
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        refuse(person(), did()).await;
+        std::fs::write(path, component_manifest_json("people")).unwrap();
+        refuse(person(), did()).await;
+    }
+
+    #[tokio::test]
+    async fn a_reopen_starts_fresh_when_the_resident_cannot_take_a_selector() {
+        let (runtime, dir) = people_runtime().await;
+        let folder = dir.path().join("people");
+        let person = BridgePrincipal::for_test("guest");
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[1; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let selector = || LaunchSelector::Did(did.clone());
+        let (first, _) = runtime
+            .start_local_with_signer(
+                &folder,
+                vec![],
+                Some(person.clone()),
+                Some("people"),
+                Some(LaunchInput::Selector(selector())),
+            )
+            .await
+            .expect("first open");
+        let running = wait_v2_status(&runtime, first.id.as_str(), true).await;
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        assert!(running.ended_at.is_none());
+        let component = runtime.component_guests().expect("component provider");
+        component.testing_close_selector_grants(&first.id).await;
+        let still = runtime
+            .get_capsule(first.id.as_str())
+            .await
+            .expect("the resident stays listed");
+        assert_eq!(still.status, CAPSULE_RUNNING);
+        assert!(
+            still.ended_at.is_none(),
+            "the refusal must happen while the resident is live"
+        );
+        let second = runtime
+            .start_local_with_signer(
+                &folder,
+                vec![],
+                Some(person),
+                Some("people"),
+                Some(LaunchInput::Selector(selector())),
+            )
+            .await;
+        assert!(
+            second.is_ok(),
+            "a resident that cannot take a selector must open a new activation: {second:?}"
+        );
+        let (handle, _) = second.unwrap();
+        assert_ne!(handle.id, first.id);
+        let replaced = runtime
+            .get_capsule(first.id.as_str())
+            .await
+            .expect("the replaced resident stays listed");
+        assert!(
+            replaced.ended_at.is_some(),
+            "reopen must stop the resident that could not take the selector: {replaced:?}"
+        );
+        runtime
+            .stop_capsule_by_id(handle.id.as_str())
+            .await
+            .unwrap();
+        runtime
+            .stop_capsule_by_id(first.id.as_str())
+            .await
+            .expect("the replaced resident is already ended");
+    }
+
+    #[tokio::test]
+    async fn a_full_selector_queue_does_not_replace_a_stalled_resident() {
+        let (runtime, dir) = people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let folder = dir.path().join("people");
+        let person = BridgePrincipal::for_test("guest");
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[3; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let selector = || LaunchSelector::Did(did.clone());
+        let pause = runtime.arm_live_run_await("principal");
+        let opening = {
+            let runtime = Arc::clone(&runtime);
+            let folder = folder.clone();
+            let person = person.clone();
+            tokio::spawn(async move {
+                runtime
+                    .start_local_with_signer(&folder, vec![], Some(person), Some("people"), None)
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), pause.entered.notified())
+            .await
+            .expect("the first open did not reach the principal pause");
+        let component = runtime.component_guests().expect("component provider");
+        let hold = component
+            .testing_hold_loading_publish()
+            .await
+            .expect("the loading resident was not held");
+        pause.release.notify_one();
+        let (first, _) = tokio::time::timeout(std::time::Duration::from_secs(30), opening)
+            .await
+            .expect("the first open did not return")
+            .expect("open task")
+            .expect("first open");
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.0.notified())
+            .await
+            .expect("the resident did not stall before it could read a selector");
+        let stalled = runtime
+            .get_capsule(first.id.as_str())
+            .await
+            .expect("the stalled resident is listed");
+        assert!(stalled.ended_at.is_none(), "{stalled:?}");
+        assert_eq!(stalled.status, CAPSULE_STARTING);
+        for nth in 1..=8 {
+            let (handle, signer) = runtime
+                .start_local_with_signer(
+                    &folder,
+                    vec![],
+                    Some(person.clone()),
+                    Some("people"),
+                    Some(LaunchInput::Selector(selector())),
+                )
+                .await
+                .unwrap_or_else(|err| panic!("selector {nth} was refused: {err}"));
+            assert_eq!(handle.id, first.id, "selector {nth} replaced the resident");
+            assert!(
+                matches!(signer, Signer::Reused(_)),
+                "selector {nth} started a new activation: {signer:?}"
+            );
+        }
+        let ninth = runtime
+            .start_local_with_signer(
+                &folder,
+                vec![],
+                Some(person),
+                Some("people"),
+                Some(LaunchInput::Selector(selector())),
+            )
+            .await;
+        assert!(
+            matches!(ninth, Err(ElastosError::Compute(ref reason)) if reason == "launch selector queue full"),
+            "a full queue replaced or hid the resident: {ninth:?}"
+        );
+        let still = runtime
+            .get_capsule(first.id.as_str())
+            .await
+            .expect("the stalled resident stays listed");
+        assert!(
+            still.ended_at.is_none(),
+            "a full queue ended the resident: {still:?}"
+        );
+        assert_eq!(still.status, CAPSULE_STARTING);
+        let live = runtime.list_capsules().await;
+        assert!(
+            live.iter()
+                .any(|info| info.id == first.id.0 && info.ended_at.is_none()),
+            "a full queue dropped the live resident: {live:?}"
+        );
+        assert!(
+            live.iter().all(|info| info.id == first.id.0),
+            "a full queue started another activation: {live:?}"
+        );
+        hold.1.notify_one();
+        let running = wait_v2_status(&runtime, first.id.as_str(), true).await;
+        assert_eq!(running.id, first.id.0);
+        runtime
+            .stop_capsule_by_id(first.id.as_str())
+            .await
+            .expect("stop the stalled resident");
+    }
+
+    #[tokio::test]
+    async fn a_selector_refusal_does_not_replace_the_resident() {
+        let (runtime, dir) = people_runtime().await;
+        let folder = dir.path().join("people");
+        let person = BridgePrincipal::for_test("guest");
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[4; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let selector = || LaunchSelector::Did(did.clone());
+        let (first, _) = runtime
+            .start_local_with_signer(
+                &folder,
+                vec![],
+                Some(person.clone()),
+                Some("people"),
+                Some(LaunchInput::Selector(selector())),
+            )
+            .await
+            .expect("first open");
+        let running = wait_v2_status(&runtime, first.id.as_str(), true).await;
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        assert!(running.ended_at.is_none());
+        let component = runtime.component_guests().expect("component provider");
+        component.set_bridge_principal(&first.id, None).await;
+        let again = runtime
+            .start_local_with_signer(
+                &folder,
+                vec![],
+                Some(person),
+                Some("people"),
+                Some(LaunchInput::Selector(selector())),
+            )
+            .await;
+        assert!(
+            matches!(again, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            "a principal refusal did not come back as a refusal: {again:?}"
+        );
+        let still = runtime
+            .get_capsule(first.id.as_str())
+            .await
+            .expect("the refused launch leaves the resident listed");
+        assert!(still.ended_at.is_none(), "{still:?}");
+        assert_eq!(still.status, CAPSULE_RUNNING);
+        assert_eq!(still.id, first.id.0);
+        runtime
+            .stop_capsule_by_id(first.id.as_str())
+            .await
+            .expect("stop the resident");
+    }
+
+    #[tokio::test]
     async fn people_guest_without_single_policy_opens_a_new_window() {
         use elastos_common::CapsuleWindowPolicy::{Hybrid, Multiple};
 
@@ -13111,6 +13486,100 @@ pub(crate) mod tests {
         assert!(ended.ended_at.is_some());
         assert_eq!(ended.session_id, handle.id.0);
         assert_v2_home_cleared(&runtime, &component, &handle).await;
+    }
+
+    fn parked_plan_guest() -> Vec<u8> {
+        let resource = "elastos://inspect/submit_agent_plan";
+        let operation = "submit_agent_plan";
+        let len = format!("i32.const {} ;; resource length", resource.len());
+        let mut source = include_str!("../../../tests/fixtures/components/v2-provider-invoke.wat")
+            .replacen("elastos://object/stat", resource, 1)
+            .replacen("i32.const 21 ;; resource length", &len, 1);
+        let anchor = "(data (i32.const 224) \"{\\\"n\\\":1}\")";
+        let planted = format!("{anchor}\n    (data (i32.const 320) \"{operation}\")");
+        source = source
+            .replacen(anchor, &planted, 1)
+            .replacen(
+                "i32.const 72 i32.const 200 i32.store",
+                "i32.const 72 i32.const 320 i32.store",
+                1,
+            )
+            .replacen(
+                "i32.const 76 i32.const 5 i32.store",
+                &format!("i32.const 76 i32.const {} i32.store", operation.len()),
+                1,
+            );
+        wat::parse_str(&source).expect("parked plan guest")
+    }
+
+    /// A stop while a v2 guest is parked in providers.invoke returns the
+    /// closed book as Denied. The Runtime records that end as stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_a_parked_v2_invoke_is_recorded_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let entered = parked.clone();
+        component.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
+            let entered = entered.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(concat!(
+                    r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok"},"#,
+                    r#""audit":"w1","use_spent":true}}"#
+                )
+                .to_string())
+            })
+        }));
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("parked-plan")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        let handle = component
+            .load_admitted(parked_plan_guest(), manifest)
+            .await
+            .unwrap();
+        let resource = "elastos://inspect/submit_agent_plan";
+        component
+            .testing_hold_grant(&handle.id, "grant-token", resource, "submit_agent_plan")
+            .await;
+        let id = handle.id.0.clone();
+        runtime
+            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .await;
+        runtime
+            .register_capsule(RunningCapsuleInfo {
+                id: id.clone(),
+                name: "parked-plan".to_string(),
+                status: CAPSULE_STARTING.to_string(),
+                capsule_type: handle.manifest.capsule_type.clone(),
+                handle: Some(handle.clone()),
+                session_id: id.clone(),
+                principal: Some("person:local:resident".into()),
+                cause: None,
+                ended_at: None,
+            })
+            .await;
+        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        tokio::time::timeout(std::time::Duration::from_secs(2), parked.notified())
+            .await
+            .expect("the parked invoke reaches the bridge");
+        let ended = runtime
+            .stop_capsule_with_reason(handle.id.as_str(), "user")
+            .await
+            .unwrap()
+            .expect("the capsule is registered");
+        assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
+        assert_eq!(ended.cause.as_deref(), Some("stopped: user"), "{ended:?}");
     }
 
     /// A start task that panics, with no stop requested, is the guest's failure.

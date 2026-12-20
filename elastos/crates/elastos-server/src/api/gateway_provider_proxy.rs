@@ -2,7 +2,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
-use elastos_protected_content_contracts::{CanonicalContract, Digest32};
 use sha2::Digest as _;
 
 use super::*;
@@ -20,7 +19,6 @@ const MODEL_TEXT_OUTPUT_SCHEMA: &str = "elastos.model.output.text/v1";
 const MODEL_OBJECT_OUTPUT_SCHEMA: &str = "elastos.model.output.object/v1";
 const MODEL_CONTENT_OUTPUT_SCHEMA: &str = "elastos.model.output.content/v1";
 const MODEL_OUTPUT_URI_MAX_BYTES: usize = 4 * 1024;
-use crate::protected_content_runtime::{ELACITY_PLAYER_CAPSULE_ID, ELACITY_READER_CAPSULE_ID};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,19 +211,6 @@ pub(crate) use self::creator_publish::*;
 pub(crate) use self::custody_buy::*;
 pub(super) use self::library_transfer::*;
 
-// The creator-mint wire, defined once in the contracts crate and used by both
-// sides of it. These aliases keep the names this file already reads by.
-//
-// Declaring these shapes here as well is what let four field mismatches reach
-// a person: `deny_unknown_fields` on one side and a JSON literal on the other,
-// reconciled only by a hand-written mock that the tests answered with instead
-// of the capsule.
-pub(crate) use elastos_protected_content_contracts::{
-    ProtectedContentCreatorMintSourceV1 as ResolvedProtectedContentCreatorMintSource,
-    ProtectedContentCreatorMintV1 as ResolvedProtectedContentCreatorMint,
-    ProtectedContentMintReceiptV1 as ResolvedProtectedContentMintReceipt,
-};
-
 /// One pay token the deployment offers, as the capsule describes it.
 
 #[derive(Clone)]
@@ -239,12 +224,241 @@ pub(in crate::api::gateway) struct RuntimeCustodyCreatorAccount {
     pub(super) connector_id: Option<String>,
 }
 
+fn provider_proxy_json_error(
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+) -> Response {
+    let mut response = Json(serde_json::json!({
+        "status": "error",
+        "code": code,
+        "message": message.into(),
+    }))
+    .into_response();
+    *response.status_mut() = status;
+    response
+}
+
+fn is_builtin_provider_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "documents" | "object" | "chain" | "net" | "inspect" | "model"
+    ) || elastos_runtime::provider::scheme_is_reserved(scheme)
+}
+
+fn parse_provider_proxy_request(
+    body: &Bytes,
+) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
+    let request = if body.is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(value) if value.is_object() => value,
+            Ok(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_provider_request",
+                    "provider request body must be a JSON object".to_string(),
+                ));
+            }
+            Err(err) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_provider_request",
+                    err.to_string(),
+                ));
+            }
+        }
+    };
+    if let Some(field) = provider_proxy_runtime_metadata_field(&request) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "reserved_runtime_metadata",
+            format!("provider request must not predeclare Runtime metadata field {field}"),
+        ));
+    }
+    Ok(request)
+}
+
+fn third_party_allowed_apps(data_dir: &FsPath, scheme: &str, op: Option<&str>) -> Vec<String> {
+    let Some(active) = crate::api::capsule_inventory::active_capsule_names(data_dir) else {
+        return Vec::new();
+    };
+    let root = crate::api::capsule_inventory::installed_capsules_root(data_dir);
+    let prefix = format!("elastos://{scheme}/");
+    active
+        .into_iter()
+        .filter(|name| name != HOME_CAPSULE_ID && capsule_is_offered(data_dir, name))
+        .filter(|name| {
+            crate::api::capsule_inventory::load_capsule_manifest(&root.join(name), name)
+                .is_some_and(|manifest| {
+                    manifest.role == CapsuleRole::App
+                        && manifest.asks.iter().any(|ask| {
+                            ask.resource.strip_prefix(&prefix).is_some_and(|rest| {
+                                !rest.is_empty() && op.is_none_or(|op| rest == op)
+                            })
+                        })
+                })
+        })
+        .collect()
+}
+
+async fn third_party_provider_proxy(
+    state: GatewayState,
+    scheme: String,
+    op: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let scheme = scheme.to_ascii_lowercase();
+    let allowed_apps = third_party_allowed_apps(&state.data_dir, &scheme, None);
+    if allowed_apps.is_empty() {
+        return provider_proxy_json_error(
+            StatusCode::FORBIDDEN,
+            "provider_app_not_declared",
+            format!("no installed app capsule declares an ask for elastos://{scheme}/"),
+        );
+    }
+    let allowed_refs = allowed_apps.iter().map(String::as_str).collect::<Vec<_>>();
+    let required = match require_home_launch_token_binding(&state.data_dir, &headers, &allowed_refs)
+    {
+        Ok(required) => required,
+        Err(err) => {
+            let message = err.to_string();
+            if message == "gateway identity is unavailable" {
+                return provider_proxy_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "gateway_identity_unavailable",
+                    message,
+                );
+            }
+            let code = if message == "home launch token is not authorized for this provider" {
+                "provider_app_not_declared"
+            } else {
+                "home_launch_token_forbidden"
+            };
+            return provider_proxy_json_error(StatusCode::FORBIDDEN, code, message);
+        }
+    };
+    let grant = match crate::provider_install::grant_for_scheme(&state.data_dir, &scheme) {
+        Ok(crate::provider_install::SchemeGrantLookup::Unique(grant)) => grant,
+        Ok(crate::provider_install::SchemeGrantLookup::None) => {
+            return provider_proxy_json_error(
+                StatusCode::FORBIDDEN,
+                "provider_not_granted",
+                format!("provider {scheme} has no active install grant"),
+            );
+        }
+        Ok(crate::provider_install::SchemeGrantLookup::Ambiguous) => {
+            return provider_proxy_json_error(
+                StatusCode::CONFLICT,
+                "provider_grant_ambiguous",
+                format!("provider {scheme} has multiple install grants"),
+            );
+        }
+        Err(err) => {
+            return provider_proxy_json_error(
+                StatusCode::FORBIDDEN,
+                "provider_not_granted",
+                gateway_error_text("provider", &err),
+            );
+        }
+    };
+    if required.context.principal_id() != grant.granted_by_principal_id {
+        return provider_proxy_json_error(
+            StatusCode::FORBIDDEN,
+            "provider_grant_principal_mismatch",
+            "launch token principal does not match the provider install grant owner",
+        );
+    }
+    let operation_apps = third_party_allowed_apps(&state.data_dir, &scheme, Some(&op));
+    let operation_refs = operation_apps
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if matches!(op.as_str(), "init" | "shutdown")
+        || !grant.request.operations.contains(&op)
+        || require_home_launch_token_binding(&state.data_dir, &headers, &operation_refs).is_err()
+    {
+        return provider_proxy_json_error(
+            StatusCode::FORBIDDEN,
+            "provider_operation_not_declared",
+            format!("provider {scheme} does not declare operation {op}"),
+        );
+    }
+    let mut request = match parse_provider_proxy_request(&body) {
+        Ok(request) => request,
+        Err((status, code, message)) => return provider_proxy_json_error(status, code, message),
+    };
+    request["op"] = serde_json::Value::String(op.clone());
+    let Some(registry) = state.provider_registry.as_ref().cloned() else {
+        return provider_proxy_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_not_running",
+            format!("provider {scheme} is not running"),
+        );
+    };
+    let Some((owner, provider)) = registry.get_with_owner(&scheme).await else {
+        return provider_proxy_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_not_running",
+            format!("provider {scheme} is not running"),
+        );
+    };
+    let Some(owner_operations) = grant.owner_operations(&owner) else {
+        return provider_proxy_json_error(
+            StatusCode::FORBIDDEN,
+            "provider_bundle_mismatch",
+            "registered provider does not belong to the approved bundle",
+        );
+    };
+    // Authorise against the grant of the bundle that receives the call: during an
+    // update window the predecessor answers only operations it was itself granted.
+    if !owner_operations.contains(&op) {
+        return provider_proxy_json_error(
+            StatusCode::FORBIDDEN,
+            "provider_operation_not_declared",
+            format!("provider {scheme} does not declare operation {op}"),
+        );
+    }
+    // Dispatch to the checked snapshot, even if the scheme is registered again.
+    match provider.send_raw_fenced(&request, None).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(elastos_runtime::provider::ProviderError::NoProvider(_)) => provider_proxy_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_not_running",
+            format!("provider {scheme} is not running"),
+        ),
+        Err(err) => {
+            use elastos_runtime::provider::{is_bridge_transport_failure, ProviderError};
+
+            // CapsuleProvider carries bridge I/O and JSON faults as text.
+            let bridge_fault = is_bridge_transport_failure(&err)
+                || matches!(&err, ProviderError::Provider(message) if message.starts_with("serialization error: "));
+            let err = match err {
+                ProviderError::Io(err) => anyhow::Error::from(err),
+                err => anyhow::Error::from(err),
+            };
+            let message = if bridge_fault {
+                gateway_private_error_text(&scheme, &err)
+            } else {
+                gateway_error_text(&scheme, &err)
+            };
+            provider_proxy_json_error(StatusCode::BAD_GATEWAY, "provider_error", message)
+        }
+    }
+}
+
 pub(super) async fn gateway_provider_proxy(
     State(state): State<GatewayState>,
     Path((scheme, op)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let inspected = crate::api::handlers::provider::inspect_name(scheme.clone());
+    if !is_builtin_provider_scheme(&inspected) {
+        return third_party_provider_proxy(state, inspected, op, headers, body).await;
+    }
     // Keep the large coordinator future out of this additional tracing frame.
     // Both traced and untraced operations retain their existing dispatch.
     if scheme != "object" || op != "import_runtime_custody" {
@@ -494,7 +708,7 @@ pub(crate) mod test_seams {
 /// for an attempt whose transaction was sent or mined, or that is listed.
 #[cfg(test)]
 fn runtime_custody_creator_mint_blocked(
-    mint_id: Digest32,
+    mint_id: elastos_protected_content_contracts::Digest32,
     existing: &elastos_protected_content_runtime::RuntimeMintCreatorState,
     progress: Option<serde_json::Value>,
     conflict: Option<crate::protected_content_runtime::RuntimeCustodyCreatorMintConflict>,
