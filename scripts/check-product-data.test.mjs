@@ -10,6 +10,10 @@ import { checkProductData, validateProductWording, parsePublishData, validatePub
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
+test("archive-manager joins the locked capsule test loop", () => {
+  assert.ok(readdirSync(join(root, "capsules/archive-manager")).includes("Cargo.lock"));
+});
+
 test("archive-manager depends on the shared frame rules", () => {
   const path = join(root, "capsules/archive-manager/Cargo.toml");
   assert.ok(readdirSync(dirname(path)).includes("Cargo.toml"), "archive-manager needs Cargo.toml");
