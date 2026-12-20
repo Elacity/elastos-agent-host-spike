@@ -133,6 +133,39 @@ pub(super) async fn home_launch(
     };
     let installed_target = state.data_dir.join("capsules").join(target).exists();
     let mut local_frame = false;
+    // Recover or verify the original bound viewer before replacing stale
+    // content. A missing viewer must not let Home restore a signed legacy
+    // viewer binding.
+    if installed_target {
+        let original_viewer = {
+            let (data, name) = (state.data_dir.clone(), target.to_string());
+            blocking_capsule_inventory(move || installed_content_viewer(&data, &name)).await
+        };
+        if let Some(viewer) = original_viewer {
+            let recover_as_bus_v2 = {
+                let data = state.data_dir.clone();
+                let viewer = viewer.clone();
+                blocking_capsule_inventory(move || {
+                    viewer != DOCUMENTS_CAPSULE_ID
+                        && (crate::api::capsule_inventory::installed_active_capsule_dir(
+                            &data, &viewer,
+                        )
+                        .is_none()
+                            || crate::api::browser_capsules::is_component_content_viewer(
+                                &data, &viewer,
+                            ))
+                })
+                .await
+            };
+            if recover_as_bus_v2 {
+                let required =
+                    crate::setup::capsule_component_has_release_identity(&state.data_dir, &viewer);
+                ensure_home_bus_v2_viewer_package(&state.data_dir, &viewer, required)
+                    .await
+                    .map_err(home_target_package_error)?;
+            }
+        }
+    }
     if target_summary.is_none() || installed_target {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
@@ -705,6 +738,19 @@ pub(super) async fn launch_runtime_backed_home_target_for_summary(
                 capsule_id: None,
                 detail: Some(crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string()),
             }));
+        }
+        if viewer != DOCUMENTS_CAPSULE_ID {
+            let required = crate::setup::capsule_component_has_release_identity(data_dir, viewer);
+            if let Err(err) = ensure_home_bus_v2_viewer_package(data_dir, viewer, required).await {
+                if err.is::<crate::setup::CapsuleAdmissionRefused>() {
+                    return Err(err);
+                }
+                return Ok(Some(GatewayRuntimeLaunchOutcome {
+                    status: "failed".to_string(),
+                    capsule_id: None,
+                    detail: Some(format!("{err:#}")),
+                }));
+            }
         }
         for package in [target.target.as_str(), viewer] {
             if let Err(err) = ensure_home_target_package(data_dir, package, false).await {

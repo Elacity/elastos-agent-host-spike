@@ -1920,13 +1920,55 @@ fn installed_home_launch_recovery_contract(
         HomeLaunchRecoveryContract::BusV2Component
     } else if manifest.role == elastos_common::CapsuleRole::Content
         && manifest.viewer.as_deref().is_some_and(|viewer| {
-            crate::api::browser_capsules::is_component_content_viewer(data_dir, viewer)
+            viewer != "documents"
+                && (crate::api::browser_capsules::is_component_content_viewer(data_dir, viewer)
+                    || crate::api::capsule_inventory::installed_active_capsule_dir(
+                        data_dir, viewer,
+                    )
+                    .is_none())
         })
     {
+        // A missing original viewer must keep the Bus v2 bound-content
+        // contract. Otherwise recovery can restore signed content bound to
+        // an installed legacy viewer.
         HomeLaunchRecoveryContract::BusV2BoundContent
     } else {
         HomeLaunchRecoveryContract::Unrestricted
     }
+}
+
+fn installed_bound_content_viewer(dest: &Path, name: &str) -> Option<String> {
+    let bytes = elastos_common::capsule_manifest_file::read(&dest.join("capsule.json")).ok()?;
+    let manifest = crate::bundle_admission::ordinary_manifest(&bytes).ok()?;
+    if manifest.validate().is_err() || manifest.name != name {
+        return None;
+    }
+    (manifest.role == elastos_common::CapsuleRole::Content)
+        .then_some(manifest.viewer)
+        .flatten()
+}
+
+async fn recover_original_viewer_before_stale_content(
+    data_dir: &Path,
+    dest: &Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    let Some(viewer) = installed_bound_content_viewer(dest, name) else {
+        return Ok(());
+    };
+    if viewer.is_empty() || viewer == name || viewer == "documents" {
+        return Ok(());
+    }
+    let viewer_missing =
+        crate::api::capsule_inventory::installed_active_capsule_dir(data_dir, &viewer).is_none();
+    if viewer_missing
+        || crate::api::browser_capsules::is_component_content_viewer(data_dir, &viewer)
+    {
+        // Recover the original viewer before this content package takes the
+        // installation writer, so the two recoveries stay sequential.
+        Box::pin(ensure_bus_v2_viewer_for_home_launch(data_dir, &viewer)).await?;
+    }
+    Ok(())
 }
 
 fn unpacked_manifest_matches_recovery_contract(
@@ -2062,6 +2104,9 @@ async fn ensure_capsule_component_for_home_launch_with_contract(
             detail: None,
         });
     }
+
+    recover_original_viewer_before_stale_content(data_dir, &data_dir.join(install_path), name)
+        .await?;
 
     let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)
         .map_err(capsule_admission_error)?;
@@ -8540,6 +8585,20 @@ pub(crate) mod tests {
             ),
             HomeLaunchRecoveryContract::Unrestricted
         );
+
+        // A missing Bus v2 viewer must not drop the bound-content contract.
+        fs::remove_dir_all(data.join("capsules/bus-viewer")).unwrap();
+        assert_eq!(
+            installed_home_launch_recovery_contract(data, &dest, "shift-note"),
+            HomeLaunchRecoveryContract::BusV2BoundContent
+        );
+        write_bound_content_fixture(&extracted, "shift-note", "legacy-viewer");
+        assert!(!unpacked_manifest_matches_recovery_contract(
+            data,
+            &staged,
+            "shift-note",
+            HomeLaunchRecoveryContract::BusV2BoundContent
+        ));
     }
 
     fn replacement_manifest(targets: &[(&str, &str)]) -> ComponentsManifest {

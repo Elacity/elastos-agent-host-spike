@@ -5,6 +5,9 @@ const HOME_CLI_CAPSULE_ID_FOR_TEST: &str = "home-cli";
 pub(in crate::api) static HOME_GATEWAY_TEST_ENV_LOCK: TokioMutex<()> = TokioMutex::const_new(());
 /// Frame shells are one process slot. These tests take it for the whole test.
 pub(super) static FRAME_SHELL_TEST_LOCK: TokioMutex<()> = TokioMutex::const_new(());
+/// Signed recovery fixtures bind the test binary, so they share one install lock.
+#[cfg(unix)]
+static INSTALLED_RELEASE_RECOVERY_LOCK: TokioMutex<()> = TokioMutex::const_new(());
 
 pub(in crate::api) struct EnvRestore {
     key: &'static str,
@@ -12422,6 +12425,7 @@ fn signed_capsule_transport_files(
 async fn missing_signed_viewer_installs_and_refreshes_discovery_on_launch_and_open() {
     use crate::setup::release_closure_tests::transport;
 
+    let _recovery = INSTALLED_RELEASE_RECOVERY_LOCK.lock().await;
     // The signed release binds this test binary, so the Home admits its
     // Runtime and a launch that does not reach the Runtime fails the test.
     let exe = std::env::current_exe().unwrap();
@@ -12723,6 +12727,7 @@ async fn installed_legacy_viewer_missing_content_is_not_restored_on_capsule_open
     use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
     use crate::setup::release_closure_tests::transport;
 
+    let _recovery = INSTALLED_RELEASE_RECOVERY_LOCK.lock().await;
     let exe = std::env::current_exe().unwrap();
     let mut fixture = crate::installed_release::tests::Fixture::bound_to(&exe);
     let data = fixture.data.clone();
@@ -12961,6 +12966,7 @@ async fn stale_bus_v2_viewer_is_not_replaced_by_signed_legacy_web_viewer() {
     use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
     use crate::setup::release_closure_tests::transport;
 
+    let _recovery = INSTALLED_RELEASE_RECOVERY_LOCK.lock().await;
     let exe = std::env::current_exe().unwrap();
     let mut fixture = crate::installed_release::tests::Fixture::bound_to(&exe);
     let data = fixture.data.clone();
@@ -13186,6 +13192,7 @@ async fn stale_bus_v2_content_recovery_refuses_signed_legacy_viewer_binding() {
     use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
     use crate::setup::release_closure_tests::transport;
 
+    let _recovery = INSTALLED_RELEASE_RECOVERY_LOCK.lock().await;
     let exe = std::env::current_exe().unwrap();
     let mut fixture = crate::installed_release::tests::Fixture::bound_to(&exe);
     let data = fixture.data.clone();
@@ -13332,6 +13339,84 @@ async fn stale_bus_v2_content_recovery_refuses_signed_legacy_viewer_binding() {
     assert!(!content_dir.join("note.md").exists());
     assert_ne!(launched["attach_kind"], "iframe", "{launched}");
 
+    // Both conditions together: the Bus v2 viewer install is missing, and the
+    // signed content still names the installed legacy viewer.
+    std::fs::remove_dir_all(data.join("capsules/bus-viewer")).unwrap();
+    assert!(!data.join("capsules/bus-viewer").exists());
+    assert!(home_launch_target(data, "shift-note").is_none());
+    let catalog = capsule_catalog_summary(data);
+    let row = catalog
+        .capsules
+        .iter()
+        .find(|capsule| capsule.name == "shift-note")
+        .expect("stale Bus v2 bound content remains installed after the viewer is removed");
+    assert!(row.installed);
+    assert!(!row.launchable);
+    assert_eq!(row.viewer.as_deref(), Some("bus-viewer"));
+
+    // Exercise Home launch while the Bus v2 viewer install is still missing.
+    let before = sigs(data);
+    let (st, launched) = transport::FILES
+        .scope(
+            served.clone(),
+            home_test_post_json(
+                &app,
+                "/api/apps/home/launch",
+                &token,
+                origin,
+                json!({"target": "shift-note"}),
+            ),
+        )
+        .await;
+    assert_ne!(st, StatusCode::OK, "{launched}");
+    assert_eq!(sigs(data), before, "home launch signed a token");
+    let live: Value =
+        serde_json::from_slice(&std::fs::read(content_dir.join("capsule.json")).unwrap()).unwrap();
+    assert_eq!(
+        live["viewer"], "bus-viewer",
+        "home launch rebound the content after the Bus v2 viewer went missing"
+    );
+    assert!(!content_dir.join("note.md").exists());
+    assert_ne!(launched["attach_kind"], "iframe", "{launched}");
+    assert_ne!(launched["route"], "/apps/shift-note/", "{launched}");
+    assert!(
+        !data.join("capsules/bus-viewer").exists()
+            || crate::api::browser_capsules::is_component_content_viewer(data, "bus-viewer")
+    );
+
+    for (shell, iface) in [
+        (HOME_GUI_SHELL_ID, "elastos.shell.gui"),
+        (HOME_CLI_SHELL_ID, "elastos.shell.cli"),
+    ] {
+        let shell_token = shell_capsule_open_token(data, &owner, shell);
+        let before = sigs(data);
+        let (st, opened) = transport::FILES
+            .scope(
+                served.clone(),
+                invoke_shell_open_with_token(&app, &shell_token, shell, iface, "shift-note"),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{shell} {opened}");
+        assert_eq!(opened["code"], "target_not_launchable", "{shell} {opened}");
+        assert_eq!(sigs(data), before, "{shell} signed a token");
+        let live: Value =
+            serde_json::from_slice(&std::fs::read(content_dir.join("capsule.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            live["viewer"], "bus-viewer",
+            "{shell} rebound the content after the Bus v2 viewer went missing"
+        );
+        assert!(
+            !content_dir.join("note.md").exists(),
+            "{shell} restored note.md for shift-note after the viewer went missing"
+        );
+        assert_ne!(
+            opened["output"]["attach_kind"], "iframe",
+            "{shell} {opened}"
+        );
+        assert!(home_launch_target(data, "shift-note").is_none());
+    }
+
     // Missing bound content that keeps its Bus v2 viewer still recovers.
     let gui_token = shell_capsule_open_token(data, &owner, HOME_GUI_SHELL_ID);
     let (st, recovered) = transport::FILES
@@ -13351,6 +13436,181 @@ async fn stale_bus_v2_content_recovery_refuses_signed_legacy_viewer_binding() {
     assert_eq!(recovered["output"]["route"], "");
     assert!(bus_content.is_file());
     assert_eq!(runtime.launch_requests.lock().await.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_bus_v2_shell_is_not_replaced_by_signed_legacy_shell() {
+    use super::super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
+    use crate::setup::release_closure_tests::transport;
+
+    let _recovery = INSTALLED_RELEASE_RECOVERY_LOCK.lock().await;
+    let exe = std::env::current_exe().unwrap();
+    let mut fixture = crate::installed_release::tests::Fixture::bound_to(&exe);
+    let data = fixture.data.clone();
+    let data = data.as_path();
+    let state = test_state_without_source_mode(data);
+    install_bus_v2_component(data, HOME_GUI_SHELL_ID, "shell", None);
+    write_test_browser_capsule(
+        data,
+        HOME_CLI_SHELL_ID,
+        "shell",
+        "Signed legacy shell",
+        Some("<!doctype html><title>Signed Legacy Shell</title>"),
+    );
+    let shell_manifest_path = data.join("capsules/home-cli/capsule.json");
+    let mut shell_manifest: Value =
+        serde_json::from_slice(&std::fs::read(&shell_manifest_path).unwrap()).unwrap();
+    shell_manifest["type"] = json!("web-projection");
+    shell_manifest["runtime_abi"] = json!("elastos.runtime-projection/v1");
+    shell_manifest["bus_contract"] = json!("elastos.runtime-projection/v1");
+    shell_manifest["execution"] = json!("web-projection");
+    shell_manifest["projections"] = json!(["web"]);
+    shell_manifest["entrypoint"] = json!("browser/index.html");
+    std::fs::write(
+        &shell_manifest_path,
+        serde_json::to_vec_pretty(&shell_manifest).unwrap(),
+    )
+    .unwrap();
+    install_shell_open_interfaces(data);
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data,
+        &[HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID],
+    );
+    fixture.bind_components_with_records(true);
+    let served = signed_capsule_transport_files(data);
+
+    // Disk now holds a stale Bus v2 shell; the signed archive is still the
+    // legacy web shell of the same name.
+    let shell_dir = data.join("capsules/home-cli");
+    std::fs::create_dir_all(shell_dir.join("browser")).unwrap();
+    std::fs::write(shell_dir.join("browser/index.html"), "<!doctype html>stale").unwrap();
+    let stale_bus_v2 = json!({
+        "schema": "elastos.capsule/v1",
+        "name": HOME_CLI_SHELL_ID,
+        "version": "0.1.0",
+        "author": "elastos",
+        "role": "shell",
+        "type": "wasm",
+        "runtime_abi": "elastos.component/v1",
+        "execution": "component",
+        "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+        "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+        "entrypoint": "home-cli.wasm"
+    });
+    std::fs::write(shell_dir.join("capsule.json"), stale_bus_v2.to_string()).unwrap();
+    std::fs::write(shell_dir.join("home-cli.wasm"), b"\0asm").unwrap();
+    let _ = std::fs::remove_file(shell_dir.join(".elastos-cid"));
+    let _ = std::fs::remove_file(shell_dir.join(".elastos-artifact-sha256"));
+    let stale_manifest: Value =
+        serde_json::from_slice(&std::fs::read(shell_dir.join("capsule.json")).unwrap()).unwrap();
+    assert_eq!(stale_manifest["execution"], "component");
+    assert_eq!(
+        stale_manifest["bus_contract"],
+        elastos_common::ELASTOS_BUS_V2_CONTRACT
+    );
+    assert!(home_launch_target(data, HOME_CLI_SHELL_ID).is_none());
+    let catalog = capsule_catalog_summary(data);
+    let row = catalog
+        .capsules
+        .iter()
+        .find(|capsule| capsule.name == HOME_CLI_SHELL_ID)
+        .expect("stale Bus v2 shell remains installed in the catalog");
+    assert!(row.installed);
+    assert!(!row.launchable);
+    assert_eq!(
+        row.execution.as_ref(),
+        Some(&elastos_common::CapsuleExecution::Component)
+    );
+    assert!(crate::setup::capsule_component_has_release_identity(
+        data,
+        HOME_CLI_SHELL_ID
+    ));
+
+    let gui_wasm = data.join("capsules/home-gui/home-gui.wasm");
+    std::fs::remove_file(&gui_wasm).unwrap();
+    let _ = std::fs::remove_file(data.join("capsules/home-gui/.elastos-cid"));
+    let _ = std::fs::remove_file(data.join("capsules/home-gui/.elastos-artifact-sha256"));
+    assert!(home_launch_target(data, HOME_GUI_SHELL_ID).is_none());
+
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(data, bus, "stale-bus-v2-shell-no-legacy-replace").await;
+    let app = gateway_router(state);
+    let owner = passkey_authority(data);
+    let token = granted_home_app_token(data);
+    let origin = "http://localhost:61180";
+
+    let shell_token = shell_capsule_open_token(data, &owner, HOME_GUI_SHELL_ID);
+    let before = sigs(data);
+    let (st, opened) = transport::FILES
+        .scope(
+            served.clone(),
+            invoke_shell_open_with_token(
+                &app,
+                &shell_token,
+                HOME_GUI_SHELL_ID,
+                "elastos.shell.gui",
+                HOME_CLI_SHELL_ID,
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{opened}");
+    assert_eq!(opened["code"], "target_not_launchable", "{opened}");
+    assert_eq!(sigs(data), before, "capsule.open signed a token");
+    let live: Value =
+        serde_json::from_slice(&std::fs::read(shell_dir.join("capsule.json")).unwrap()).unwrap();
+    assert_eq!(
+        live["execution"], "component",
+        "capsule.open replaced the shell"
+    );
+    assert_ne!(opened["output"]["attach_kind"], "iframe", "{opened}");
+    assert!(home_launch_target(data, HOME_CLI_SHELL_ID).is_none());
+    assert!(shell_dir.join("home-cli.wasm").is_file());
+
+    let before = sigs(data);
+    let (st, launched) = transport::FILES
+        .scope(
+            served.clone(),
+            home_test_post_json(
+                &app,
+                "/api/apps/home/launch",
+                &token,
+                origin,
+                json!({"target": HOME_CLI_SHELL_ID}),
+            ),
+        )
+        .await;
+    assert_ne!(st, StatusCode::OK, "{launched}");
+    assert_eq!(sigs(data), before, "home launch signed a token");
+    let live: Value =
+        serde_json::from_slice(&std::fs::read(shell_dir.join("capsule.json")).unwrap()).unwrap();
+    assert_eq!(
+        live["execution"], "component",
+        "home launch replaced the shell"
+    );
+    assert_ne!(launched["attach_kind"], "iframe", "{launched}");
+    assert!(shell_dir.join("home-cli.wasm").is_file());
+    assert!(runtime.launch_requests.lock().await.is_empty());
+
+    // A stale Bus v2 shell whose signed archive is still Bus v2 recovers.
+    let gui_token = shell_capsule_open_token(data, &owner, HOME_GUI_SHELL_ID);
+    let (st, recovered) = transport::FILES
+        .scope(
+            served,
+            invoke_shell_open_with_token(
+                &app,
+                &gui_token,
+                HOME_GUI_SHELL_ID,
+                "elastos.shell.gui",
+                HOME_GUI_SHELL_ID,
+            ),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["output"]["attach_kind"], "component");
+    assert_eq!(recovered["output"]["route"], "");
+    assert!(gui_wasm.is_file());
+    assert!(!runtime.launch_requests.lock().await.is_empty());
 }
 
 #[cfg(unix)]
