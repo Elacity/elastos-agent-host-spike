@@ -14,10 +14,10 @@ use serde_json::Value;
 
 use crate::provider_resource::{
     agents_area_refusal, build_capability_resource, ensure_generic_wallet_capability,
-    in_agents_area, provider_operation_action,
+    in_agents_area, provider_operation_action, resource_for_grant,
 };
 use crate::resource_bridge::reject_localhost_user_area_path;
-use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
+use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken};
 use elastos_runtime::provider::{ProviderError, ProviderRegistry};
 use elastos_runtime::session::Session;
 
@@ -332,7 +332,7 @@ async fn enforce_capability(
         .and_then(|v| v.to_str().ok());
 
     // Existing app tokens cannot turn Runtime-owned networking into app authority.
-    if (resource.starts_with("elastos://exit/") || resource.starts_with("elastos://net/"))
+    if is_exit_or_net(resource)
         && (!session.is_shell() || headers.contains_key("X-Elastos-Capsule-Id"))
     {
         return Err((
@@ -378,7 +378,12 @@ async fn enforce_capability(
         )
     })?;
 
-    let resource_id = ResourceId::new(resource);
+    let resource_id = resource_for_grant(resource, token.resource()).ok_or_else(|| {
+        (
+            StatusCode::FORBIDDEN,
+            "This capability must name a provider.".to_string(),
+        )
+    })?;
 
     // The token must grant this operation's required right.
     cap_mgr
@@ -393,12 +398,16 @@ async fn enforce_capability(
         .map_err(|e| (StatusCode::FORBIDDEN, format!("Capability denied: {}", e)))
 }
 
+fn is_exit_or_net(resource: &str) -> bool {
+    let uri = elastos_common::localhost::canonicalize_resource_uri(resource);
+    uri.starts_with("localhost://exit/") || uri.starts_with("localhost://net/")
+}
+
 fn shell_write_requires_token(resource: &str, required_action: Action) -> bool {
     required_action == Action::Write
         && (resource.starts_with("elastos://content/")
             || resource.starts_with("elastos://availability/")
-            || resource.starts_with("elastos://exit/")
-            || resource.starts_with("elastos://net/"))
+            || is_exit_or_net(resource))
 }
 
 #[cfg(test)]
@@ -411,7 +420,9 @@ mod tests {
     use axum::routing::post;
     use axum::Extension;
     use axum::Router;
-    use elastos_runtime::capability::{CapabilityManager, CapabilityStore, TokenConstraints};
+    use elastos_runtime::capability::{
+        CapabilityManager, CapabilityStore, ResourceId, TokenConstraints,
+    };
     use elastos_runtime::primitives::{audit::AuditLog, metrics::MetricsManager};
     use elastos_runtime::provider::{
         Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
@@ -1183,6 +1194,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ns1_http_requires_a_scoped_service_grant() {
+        let manager = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            Arc::new(AuditLog::new()),
+            Arc::new(MetricsManager::new()),
+        ));
+        let state = ProviderProxyState {
+            data_dir: Default::default(),
+            registry: Arc::new(ProviderRegistry::new()),
+            capability_manager: Some(manager.clone()),
+        };
+        let session = Session::new(SessionType::Capsule, None);
+        let denied = (
+            StatusCode::FORBIDDEN,
+            "This capability must name a provider.".to_string(),
+        );
+        let caller = session.id.as_str();
+        let uri = "localhost://model/offers";
+        for (grant, expected) in [
+            ("elastos://model/*", Ok(())),
+            ("localhost://model/*", Ok(())),
+            ("localhost://*", Err(denied.clone())),
+            ("elastos://*", Err(denied)),
+        ] {
+            let scope = ResourceId::new(grant);
+            let token = manager.grant(caller, scope, Action::Read, Default::default(), None);
+            let mut headers = HeaderMap::new();
+            let encoded = token.to_base64().unwrap().parse().unwrap();
+            headers.insert("X-Capability-Token", encoded);
+            let result = enforce_capability(&state, &session, &headers, uri, Action::Read).await;
+            assert_eq!(result, expected, "{grant}");
+        }
+    }
+
+    #[test]
+    fn ns1_owner_checks_cover_both_service_spellings() {
+        for prefix in ["localhost", "elastos"] {
+            for op in ["exit/open_stream", "net/http"] {
+                let uri = format!("{prefix}://{op}");
+                assert!(shell_write_requires_token(&uri, Action::Write));
+                assert!(!shell_write_requires_token(&uri, Action::Read));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn review559_network_writes_require_owner_tokens_and_reject_app_tokens() {
         for (scheme, op) in [
             ("exit", "http_fetch"),
@@ -1193,10 +1250,11 @@ mod tests {
         ] {
             let (provider, result) = proxy_as_shell(scheme, op, HeaderMap::new(), "{}").await;
             assert_eq!(
-                result
-                    .expect_err("shell network writes need explicit authority")
-                    .0,
-                StatusCode::FORBIDDEN
+                result.expect_err("shell network writes need explicit authority"),
+                (
+                    StatusCode::FORBIDDEN,
+                    "Missing X-Capability-Token header".to_string()
+                )
             );
             assert!(provider.requests.lock().await.is_empty());
         }
@@ -1272,7 +1330,13 @@ mod tests {
                     "{scheme}/{operation} bridge={bridge:?}"
                 );
                 if !allowed {
-                    assert_eq!(result.unwrap_err().0, StatusCode::FORBIDDEN);
+                    assert_eq!(
+                        result.unwrap_err(),
+                        (
+                            StatusCode::FORBIDDEN,
+                            "Runtime owns Exit and Net access".to_string()
+                        )
+                    );
                 }
                 assert_eq!(provider.requests.lock().await.len(), usize::from(allowed));
             }

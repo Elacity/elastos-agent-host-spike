@@ -1,4 +1,4 @@
-//! Runtime-owned Capsule Inspector provider (`elastos://inspect/*`).
+//! Runtime-owned Capsule Inspector provider (`localhost://inspect/*`).
 //!
 //! This is the live-object mirror: read-only, capability-gated by the existing
 //! provider proxy/resource bridge, and projected through an allow-list so it does
@@ -412,6 +412,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ns1_chain_preview_rejects_unknown_balance_operation() {
+        let preview = planning::plan_scheme("get_balance", "chain", &json!({"network":"esc"}));
+        let cause = "Unsupported chain provider operation: get_balance";
+        assert_eq!(preview, error("invalid_request", cause));
+    }
+
     #[tokio::test]
     async fn plan_can_preview_canonical_provider_resource_contract() {
         let (_tmp, provider) = provider_for_manifest(exit_manifest()).await;
@@ -428,7 +435,7 @@ mod tests {
         assert_eq!(response["data"]["mode"], "provider_resource");
         assert_eq!(
             response["data"]["capabilities"][0]["resource"],
-            "elastos://inspect/capsules"
+            "localhost://inspect/capsules"
         );
         assert_eq!(response["data"]["capabilities"][0]["actions"][0], "read");
         assert_eq!(response["data"]["execution"]["mode"], "preview_only");

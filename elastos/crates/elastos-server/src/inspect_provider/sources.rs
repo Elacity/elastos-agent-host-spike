@@ -99,16 +99,6 @@ impl CatalogInspectSource {
         }
     }
 
-    fn provided_scheme(manifest: &CapsuleManifest) -> Option<String> {
-        manifest
-            .provides
-            .as_ref()?
-            .strip_prefix("elastos://")
-            .and_then(|rest| rest.split('/').next())
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    }
-
     async fn running_schemes(&self) -> HashSet<String> {
         let Some(registry) = self.registry.upgrade() else {
             return HashSet::new();
@@ -153,7 +143,7 @@ impl CatalogInspectSource {
         let path = self.capsules_dir.join(name).join("capsule.json");
         let data = elastos_common::capsule_manifest_file::read(&path).ok()?;
         let manifest: CapsuleManifest = serde_json::from_slice(&data).ok()?;
-        let is_running = Self::provided_scheme(&manifest)
+        let is_running = super::dispatch::provided_scheme(&manifest)
             .map(|scheme| running.contains(&scheme))
             .unwrap_or(false);
         let fallback = if is_running { "running" } else { "installed" };
@@ -161,7 +151,8 @@ impl CatalogInspectSource {
             || manifest
                 .provides
                 .as_deref()
-                .is_some_and(|provides| provides.starts_with("localhost://"))
+                .and_then(elastos_common::localhost::parse_localhost_uri)
+                .is_some()
         {
             match self.registry.upgrade() {
                 Some(_) => localhost_provider_status(&self.data_dir, "localhost", fallback),
@@ -255,6 +246,37 @@ impl InspectSource for AggregateInspectSource {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ns1_catalog_distinguishes_services_from_file_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let catalog =
+            CatalogInspectSource::new(tmp.path().into(), Arc::downgrade(&registry), PathBuf::new());
+        let dir = tmp.path().join("model");
+        std::fs::create_dir(&dir).unwrap();
+        let mut manifest: CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../../../capsules/model-provider/capsule.json"
+        ))
+        .unwrap();
+        let running = HashSet::from(["model".to_string()]);
+        let off = crate::local_apps::LOCAL_APPS_OFF_TO_OTHERS;
+        let _guard = crate::local_apps::lock_local_apps_for_test();
+        crate::local_apps::set_local_apps_refusal_for_test(Some("local files unavailable".into()));
+        for (uri, status) in [
+            ("localhost://model/*", "running"),
+            ("elastos://model/*", "running"),
+            ("localhost://models/*", "installed"),
+            ("elastos://model/invalid", "installed"),
+            ("localhost://Users/*", off),
+        ] {
+            manifest.provides = Some(uri.to_string());
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            std::fs::write(dir.join("capsule.json"), bytes).unwrap();
+            let entry = catalog.read_entry("model", &running, None).await.unwrap();
+            assert_eq!(entry.status, status, "{uri}");
+        }
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn localhost_refusal_is_the_provider_status() {

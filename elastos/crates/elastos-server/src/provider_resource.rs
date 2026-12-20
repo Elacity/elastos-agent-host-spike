@@ -9,13 +9,29 @@
 
 use crate::resource_bridge::{LAUNCH_CONTENT, LAUNCH_CONTENT_PATTERN, LAUNCH_OUTPUT};
 use elastos_common::localhost::{
-    canonical_provider_resource_prefix, canonicalize_resource_uri, rooted_localhost_uri,
+    canonical_provider_resource_prefix, canonicalize_resource_uri, parse_local_service_uri,
+    rooted_localhost_uri,
 };
-use elastos_runtime::capability::Action;
+use elastos_runtime::capability::{Action, ResourceId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const WALLET_STATUS_RESOURCE: &str = "localhost://wallet/meta/status";
+
+/// Keep the requested path and use the spelling of a scoped service grant.
+/// Runtime still checks the complete path, action, caller and signed token.
+/// A scheme-wide grant cannot acquire the new local service namespace.
+pub(crate) fn resource_for_grant(resource: &str, grant: &ResourceId) -> Option<ResourceId> {
+    let canonical = canonicalize_resource_uri(resource);
+    if parse_local_service_uri(&canonical).is_some() {
+        parse_local_service_uri(&canonicalize_resource_uri(grant.as_str()))?;
+        if grant.as_str().starts_with("elastos://") {
+            let target = canonical.strip_prefix("localhost://")?;
+            return Some(ResourceId::new(format!("elastos://{target}")));
+        }
+    }
+    Some(ResourceId::new(canonical.into_owned()))
+}
 
 /// Build the capability resource string for a provider request.
 ///
@@ -35,8 +51,8 @@ pub fn build_capability_resource(
 
     match scheme {
         "localhost" => localhost_resource(op, request),
-        "availability" => simple_elastos_resource("availability", op, &["ensure", "status"]),
-        "block-graph" => simple_elastos_resource(
+        "availability" => simple_resource("availability", op, &["ensure", "status"]),
+        "block-graph" => simple_resource(
             "block-graph",
             op,
             &["export_graph", "import_graph", "status"],
@@ -59,7 +75,6 @@ pub fn build_capability_resource(
                 | "block_number"
                 | "sync_health"
                 | "balance"
-                | "get_balance"
                 | "contract_call"
                 | "estimate_gas"
                 | "transaction_count"
@@ -84,7 +99,7 @@ pub fn build_capability_resource(
         "ipfs" => ipfs_resource(op),
         "model" => model_resource(op, request),
         "object" => object_resource(op),
-        "operator-drive-adapter" => simple_elastos_resource(
+        "operator-drive-adapter" => simple_resource(
             "operator-drive-adapter",
             op,
             &["status", "metadata_index", "read_bytes", "write_bytes"],
@@ -93,7 +108,7 @@ pub fn build_capability_resource(
         // Those operations carry a Carrier socket address. Startup and the
         // operator store keep the crate-private Carrier handlers. The action
         // map below does not classify them as Message.
-        "peer" => simple_elastos_resource(
+        "peer" => simple_resource(
             "peer",
             op,
             &[
@@ -109,7 +124,7 @@ pub fn build_capability_resource(
                 "gossip_recv",
             ],
         ),
-        "tunnel" => simple_elastos_resource("tunnel", op, &["start", "stop", "status", "ping"]),
+        "tunnel" => simple_resource("tunnel", op, &["start", "stop", "status", "ping"]),
         "content" => content_resource(op),
         "inspect" => inspect_resource(op),
         "launch" => launch_resource(op, request),
@@ -565,7 +580,7 @@ fn ensure_supported_operation(provider: &str, op: &str, supported: &[&str]) -> R
     Err(format!("Unsupported {provider} provider operation: {op}"))
 }
 
-fn simple_elastos_resource(provider: &str, op: &str, supported: &[&str]) -> Result<String, String> {
+fn simple_resource(provider: &str, op: &str, supported: &[&str]) -> Result<String, String> {
     ensure_supported_operation(provider, op, supported)?;
     Ok(provider_uri(provider, op))
 }
@@ -671,7 +686,7 @@ fn localhost_resource(op: &str, request: &Value) -> Result<String, String> {
 }
 
 fn did_resource(op: &str) -> Result<String, String> {
-    simple_elastos_resource(
+    simple_resource(
         "did",
         op,
         &[
@@ -688,7 +703,7 @@ fn did_resource(op: &str) -> Result<String, String> {
 }
 
 fn ipfs_resource(op: &str) -> Result<String, String> {
-    simple_elastos_resource(
+    simple_resource(
         "ipfs",
         op,
         &[
@@ -710,7 +725,7 @@ fn ipfs_resource(op: &str) -> Result<String, String> {
 }
 
 fn object_resource(op: &str) -> Result<String, String> {
-    simple_elastos_resource(
+    simple_resource(
         "object",
         op,
         &[
@@ -947,14 +962,20 @@ mod tests {
 
     #[test]
     fn ns1_chain_resources_keep_their_scope() {
-        // A resource spelling alone grants no new operation on the provider.
+        let body = serde_json::json!({"network": "esc"});
+        assert_eq!(
+            provider_operation_action("chain", "balance"),
+            Some(Action::Read)
+        );
+        assert_eq!(
+            build_capability_resource("chain", "balance", &body),
+            Ok("elastos://chain/esc/balance".into())
+        );
         assert_eq!(provider_operation_action("chain", "get_balance"), None);
-        for op in ["balance", "get_balance"] {
-            assert_eq!(
-                build_capability_resource("chain", op, &serde_json::json!({"network": "esc"})),
-                Ok(format!("elastos://chain/esc/{op}"))
-            );
-        }
+        assert_eq!(
+            build_capability_resource("chain", "get_balance", &body),
+            Err("Unsupported chain provider operation: get_balance".into())
+        );
     }
 
     #[test]
@@ -1587,7 +1608,7 @@ mod tests {
     }
 
     /// The Message grant list is the `peer` array passed to
-    /// `simple_elastos_resource` in `build_capability_resource`. Putting
+    /// `simple_resource` in `build_capability_resource`. Putting
     /// `get_ticket` back on that array fails this source assertion.
     #[test]
     fn peer_grant_list_omits_address_operations() {
@@ -1658,7 +1679,7 @@ mod tests {
             .split("\n#[cfg(test)]\nmod tests")
             .next()
             .expect("production source");
-        let marker = "\"peer\" => simple_elastos_resource(";
+        let marker = "\"peer\" => simple_resource(";
         let start = prod.find(marker).expect("peer grant list");
         let rest = &prod[start + marker.len()..];
         let open = rest.find('[').expect("peer grant array");

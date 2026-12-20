@@ -238,6 +238,20 @@ mod tests {
     }
 
     #[test]
+    fn ns1_unknown_chain_step_leaves_inbox_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = json!({"steps":[{"scheme":"chain","operation":"get_balance","request":{"network":"esc"}}]});
+        let err = create_pending_agent_plan_record(dir.path(), &context(), &plan, 7)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "Unsupported chain provider operation: get_balance"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn a15r_record_binds_the_stored_step_to_runtime_identity() {
         let dir = tempfile::tempdir().unwrap();
         let body = json!({ "principal": "person:other", "capsule": "capsule:impostor" });

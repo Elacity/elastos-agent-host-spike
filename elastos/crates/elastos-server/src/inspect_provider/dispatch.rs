@@ -24,7 +24,7 @@ fn approved_execution_policy() -> Value {
     })
 }
 
-fn provided_scheme(manifest: &CapsuleManifest) -> Option<String> {
+pub(super) fn provided_scheme(manifest: &CapsuleManifest) -> Option<String> {
     let uri = canonicalize_resource_uri(manifest.provides.as_deref()?);
     // The Wallet manifest declares its one public operation directly.
     if uri == WALLET_STATUS_RESOURCE {

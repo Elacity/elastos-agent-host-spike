@@ -45,7 +45,7 @@ impl Provider for AgentPlanProvider {
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        vec!["availability", "localhost"]
+        vec!["availability", "localhost", "did"]
     }
 
     fn name(&self) -> &'static str {
@@ -190,6 +190,7 @@ fn submit_with_bounds(
                 } else {
                     vec![
                         "elastos://availability/*",
+                        "elastos://did/get_did",
                         "localhost://UsersAI/*",
                         "localhost://Users/*",
                     ]
@@ -853,7 +854,9 @@ async fn approve_plan_for_row_with_grant(
     if requester == "agent:narrow" {
         crate::resource_bridge::narrow_agent_plan_manifest_for_test(request_id);
     }
-    if admin_grant && created["request"]["scheme"] == "availability" {
+    if admin_grant
+        && (created["request"]["scheme"] == "availability" || created["request"]["scheme"] == "did")
+    {
         grant_admin_for_record(&created).await;
     }
     let card = owner_card(&app, &token, request_id).await;
@@ -981,6 +984,20 @@ async fn a15r_manifest_ceiling_zero_provider_calls() {
     assert_eq!(record["status"], "refused", "{record}");
     assert_eq!(record["result"]["code"], "manifest_capability_denied");
     assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn ns1_approved_local_step_uses_a_scoped_v2_grant_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, calls) = agent_plan_dispatch_state(dir.path()).await;
+    let plan = json!({"steps":[{"scheme":"did","operation":"get_did","request":{}}]});
+    let (_, record) = approve_plan_for_row(dir.path(), state, "agent:local", plan).await;
+    assert_eq!(record["status"], "completed", "{record}");
+    assert_eq!(
+        record["plan"]["capabilities"][0]["resource"],
+        "localhost://did/get_did"
+    );
+    assert_eq!(calls.lock().await.len(), 1);
 }
 
 #[cfg(unix)]

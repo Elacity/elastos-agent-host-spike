@@ -19,12 +19,12 @@ use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
     build_capability_resource, ensure_generic_wallet_capability, is_wallet_resource,
-    provider_operation_action, WALLET_STATUS_RESOURCE,
+    provider_operation_action, resource_for_grant, WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
 use elastos_common::localhost::{
-    is_supported_resource_scheme, is_system_only_backend_resource, rooted_localhost_fs_path,
-    rooted_localhost_uri,
+    canonicalize_resource_uri, is_supported_resource_scheme, is_system_only_backend_resource,
+    parse_local_service_uri, rooted_localhost_fs_path, rooted_localhost_uri, ELASTOS_NETWORK_NAMES,
 };
 use elastos_common::AuthorityBound;
 use elastos_model_contract::{
@@ -213,7 +213,9 @@ fn launch_response(
     operation: &str,
     request: &serde_json::Value,
 ) -> serde_json::Value {
-    let name = request["path"].as_str().unwrap_or_default();
+    let uri = request["path"].as_str().unwrap_or_default();
+    let binding = launch_binding_name(uri);
+    let name = binding.as_ref();
     let Some(launch) = launch else {
         return resource_error_response("not_found", NO_LAUNCH);
     };
@@ -225,7 +227,7 @@ fn launch_response(
             .filter(|path| !path.is_empty());
         return match held.and_then(|path| launch.digest(path)) {
             Some((size, sha256)) => provider_ok_result(serde_json::json!({
-                "path": name, "size": size, "algorithm": "sha256", "sha256": sha256
+                "path": uri, "size": size, "algorithm": "sha256", "sha256": sha256
             })),
             None => resource_error_response("not_found", NO_LAUNCH),
         };
@@ -1462,7 +1464,11 @@ pub(crate) async fn grant_agent_plan_capability_for_test(
         data_dir.as_deref(),
     )
     .unwrap();
-    let resource = ResourceId::new(&dispatch.resource);
+    // Exercise a persisted DID grant with its original signed spelling.
+    let scope = dispatch
+        .resource
+        .replacen("localhost://did/", "elastos://did/", 1);
+    let resource = ResourceId::new(scope);
     let pending = store
         .create_request(
             elastos_runtime::session::SessionId(capsule_id.clone()),
@@ -2316,7 +2322,8 @@ pub(crate) async fn dispatch_agent_plan_step(
                 continue;
             };
             if token.action() == dispatch.required_action
-                && ResourceId::new(&dispatch.resource).matches(token.resource())
+                && resource_for_grant(&dispatch.resource, token.resource())
+                    .is_some_and(|id| id.matches(token.resource()))
                 && ctx
                     .capability_manager
                     .can_still_validate_for_caller(token, &ctx.capsule_id)
@@ -2687,9 +2694,9 @@ fn resource_invoke_dispatch(
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     if scheme == "wallet" {
-        if uri != WALLET_STATUS_RESOURCE || operation != "status" {
+        if canonicalize_resource_uri(&uri) != WALLET_STATUS_RESOURCE || operation != "status" {
             return Err(
-                "generic Wallet dispatch is limited to read-only elastos://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
+                "Only Wallet status is available here. Use the private Runtime Wallet Bus for other operations."
                     .into(),
             );
         }
@@ -2772,7 +2779,6 @@ pub(crate) fn manifest_allows_resource(
     principal_id: Option<&str>,
     data_dir: Option<&Path>,
 ) -> bool {
-    let requested = ResourceId::new(resource);
     manifest_capabilities.iter().any(|bound| {
         let capability = &bound.resource;
         let pattern = if is_unscoped_current_user_alias(capability) {
@@ -2783,7 +2789,9 @@ pub(crate) fn manifest_allows_resource(
         } else {
             capability.clone()
         };
-        requested.matches(&ResourceId::new(pattern)) && bound.allows_action(action)
+        let grant = ResourceId::new(pattern);
+        bound.allows_action(action)
+            && resource_for_grant(resource, &grant).is_some_and(|id| id.matches(&grant))
     })
 }
 
@@ -2981,6 +2989,16 @@ async fn authorize_and_dispatch_resource_invoke(
         Err(response) => return response,
     };
 
+    let Some(resource_id) = resource_for_grant(&dispatch.resource, token.resource()) else {
+        return finish_component_invoke(
+            bridge_ctx,
+            &audit_id,
+            &dispatch,
+            "denied",
+            resource_error_response("capability_denied", "This capability must name a provider."),
+        );
+    };
+
     // Every effect of an approved step passes this one check-and-mark: a
     // protected-root write, a provider call, inspect and submit, a launch
     // read, and a model call. A new branch belongs in `dispatch_admitted_effect`.
@@ -2990,7 +3008,6 @@ async fn authorize_and_dispatch_resource_invoke(
             return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, "denied", refusal);
         }
     };
-    let resource_id = ResourceId::new(&dispatch.resource);
     if dispatch.operation == "read" && dispatch.request["count_use"].as_bool() == Some(false) {
         let ready = token.action() == dispatch.required_action
             && resource_id.matches(token.resource())
@@ -4328,22 +4345,29 @@ fn is_unscoped_current_user_alias(uri_or_resource: &str) -> bool {
 }
 
 fn provider_scheme_for_resource_uri(uri: &str) -> Result<String, String> {
-    if uri.starts_with("localhost://") {
-        if rooted_localhost_uri(uri).is_none() {
-            return Err(format!("Invalid rooted localhost URI: {}", uri));
-        }
-        return Ok("localhost".to_string());
+    if elastos_common::localhost::parse_localhost_uri(uri).is_some() {
+        return Ok("localhost".into());
     }
-
-    let rest = uri
+    // Classify the authority alone. Wallet status still checks the complete URI.
+    let target = uri.split(['?', '#']).next().unwrap_or_default();
+    let canonical = canonicalize_resource_uri(target);
+    if let Some((service, _)) = parse_local_service_uri(&canonical) {
+        return Ok(service.into());
+    }
+    target
         .strip_prefix("elastos://")
-        .ok_or_else(|| "resource URI must use elastos:// or localhost://".to_string())?;
-    let scheme = rest
-        .split(['/', '?', '#'])
-        .next()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "elastos URI missing provider".to_string())?;
-    Ok(scheme.to_string())
+        .and_then(|rest| rest.split('/').next())
+        .filter(|name| ELASTOS_NETWORK_NAMES.contains(name))
+        .map(str::to_owned)
+        .ok_or_else(|| "Choose a local file root or a valid provider name.".into())
+}
+
+/// LaunchContent stores its keys under the original launch prefix.
+fn launch_binding_name(uri: &str) -> std::borrow::Cow<'_, str> {
+    match uri.strip_prefix("localhost://launch/") {
+        Some(path) => format!("{LAUNCH_NAMES}{path}").into(),
+        None => uri.into(),
+    }
 }
 
 /// Exercise a component bridge context without a launch-bound provider.
@@ -4497,10 +4521,11 @@ async fn handle_request_with_launch(
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                if resource.starts_with(LAUNCH_NAMES) {
+                let binding = launch_binding_name(resource);
+                if binding.starts_with(LAUNCH_NAMES) {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.is_some()
-                        && match resource {
+                        && match binding.as_ref() {
                             LAUNCH_CONTENT_PATTERN => action == Read,
                             LAUNCH_OUTPUT_PATTERN => matches!(action, Read | Write),
                             _ => false,
@@ -5038,7 +5063,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
             // Nor is a launch name ever sent on to be put to the shell.
-            if resource.starts_with(LAUNCH_NAMES) {
+            if launch_binding_name(resource).starts_with(LAUNCH_NAMES) {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -6464,6 +6489,7 @@ pub(crate) mod tests {
         let lines = [
             launch_request(LAUNCH_CONTENT_PATTERN, "read"),
             launch_request("elastos://launch/output/playlist.json", "write"),
+            launch_request("localhost://launch/content/*", "read"),
             launch_read(
                 "elastos://launch/content/images/01.png",
                 "any-token",
@@ -8871,6 +8897,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ns1_service_grants_preserve_authority_and_scope() {
+        for (ask, grant, allowed) in [
+            ("localhost://model/offers", "elastos://model/*", true),
+            ("elastos://model/offers", "localhost://model/offers", true),
+            ("localhost://model/offers", "elastos://model/runs/*", false),
+            ("localhost://model/offers", "elastos://models/*", false),
+            ("localhost://model/offers", "elastos://*", false),
+            ("localhost://model/offers", "localhost://*", false),
+            ("localhost://Users/a", "elastos://Users/*", false),
+            ("localhost://chain/esc", "elastos://chain/*", false),
+        ] {
+            let bounds = any_action(vec![grant.into()]);
+            let result = manifest_allows_resource(&bounds, ask, "read", None, None);
+            assert_eq!(result, allowed, "{ask} against {grant}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_launch_alias_reads_only_the_bound_file() {
+        let ctx = launched(&bridge_context(), "core-one", &[("a: b🌍", b"ok")]);
+        for (grant, name) in [("elastos", "localhost"), ("localhost", "elastos")] {
+            let pattern = format!("{grant}://launch/content/*");
+            let uri = format!("{name}://launch/content/a: b🌍");
+            let token = launch_grant(&ctx, &pattern, "read").await.unwrap();
+            let line = launch_read(&uri, &token, serde_json::json!({}));
+            assert_eq!(launch_bytes(&ctx, &line).await.unwrap(), b"ok");
+            let digest = launch_digest(&uri, &token, serde_json::json!({}));
+            assert_eq!(launch_data(&ctx, &digest).await.unwrap()["path"], uri);
+        }
+        assert!(ctx.pending_store.list_pending().await.is_empty());
+    }
+
+    #[test]
+    fn ns1_canonical_plan_steps_route_to_their_provider() {
+        for (name, op) in [
+            ("model", "offers_list"),
+            ("object", "list"),
+            ("inspect", "capsules"),
+            ("wallet", "status"),
+        ] {
+            let uri = build_capability_resource(name, op, &serde_json::json!({})).unwrap();
+            let req = serde_json::json!({"uri":uri, "operation":op});
+            let dispatch = resource_invoke_dispatch(&req, Some("person"), None).unwrap();
+            assert_eq!(dispatch.scheme, name);
+            assert_eq!(dispatch.resource, uri);
+        }
+    }
+
+    #[test]
+    fn ns1_bridge_refuses_invalid_service_targets() {
+        for uri in [
+            "localhost://chain/esc/balance",
+            "localhost://peer",
+            "localhost://",
+            "localhost://.",
+            "localhost://..",
+            "localhost://MODEL",
+            "localhost://myModel",
+            "localhost://[::1]",
+            "localhost://*",
+            "elastos://Users/file",
+            "elastos://*",
+        ] {
+            assert_eq!(
+                provider_scheme_for_resource_uri(uri),
+                Err("Choose a local file root or a valid provider name.".into()),
+                "{uri}"
+            );
+        }
+        for uri in [
+            "localhost://wallet/meta/status?x",
+            "localhost://wallet/meta/status#x",
+            "localhost://wallet/sign",
+            "elastos://wallet/sign",
+        ] {
+            let req = serde_json::json!({"uri":uri, "operation":"status"});
+            let err = resource_invoke_dispatch(&req, None, None).err().unwrap();
+            assert_eq!(err.code, "invalid_resource_invoke");
+            assert_eq!(err.message, "Only Wallet status is available here. Use the private Runtime Wallet Bus for other operations.");
+        }
+    }
+
+    #[test]
     fn resource_invoke_dispatch_bounds_wallet_status_body() {
         let dispatch = resource_invoke_dispatch(
             &serde_json::json!({
@@ -9052,6 +9161,9 @@ pub(crate) mod tests {
             "elastos://object/read",
             "elastos://object?x",
             "elastos://object#x",
+            "localhost://object/read",
+            "localhost://object?x",
+            "localhost://object#x",
         ] {
             let line = serde_json::json!({
                 "id": 46,
@@ -12691,6 +12803,37 @@ pub(crate) mod tests {
             provider.requests().await.is_empty(),
             "manifest-denied component imports must not reach the provider registry"
         );
+    }
+
+    #[tokio::test]
+    async fn ns1_scoped_v2_grant_reads_canonical_wallet_status() {
+        let mut ctx = bridge_context();
+        let v2 = "elastos://wallet/meta/status";
+        ctx.manifest_capabilities = any_action(vec![v2.into()]);
+        let provider = Arc::new(CapturingWalletProvider::default());
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .unwrap();
+        let line = |scope| {
+            serde_json::json!({"id":37, "request":{
+                "type":"resource_invoke", "uri":WALLET_STATUS_RESOURCE, "operation":"status",
+                "token":bridge_token(&ctx, scope, Action::Read)
+            }})
+            .to_string()
+        };
+        let context = Some(ctx.clone());
+        let broad = line("localhost://*");
+        let answer = handle_request(&broad, &context).await.unwrap();
+        assert_eq!(answer["response"]["code"], "capability_denied");
+        assert_eq!(
+            answer["response"]["message"],
+            "This capability must name a provider."
+        );
+        assert!(provider.requests().await.is_empty());
+        let response = handle_request(&line(v2), &context).await.unwrap();
+        assert_eq!(response["response"]["type"], "resource_result");
+        let sent = provider.requests().await;
+        assert_eq!(sent, [serde_json::json!({"op":"status"})]);
     }
 
     #[tokio::test]
