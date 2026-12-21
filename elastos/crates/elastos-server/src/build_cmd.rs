@@ -1696,7 +1696,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                 .unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(bytes)),
-            "4adde8c6d527c46eea38035de58ce95e70f63e8dacd2e8947a7fa013852012ed"
+            "13dacf32292b1b6fc5409cc7ebb30e2fe0615ca2d59cb105f0c80e7a2530402c"
         );
     }
 

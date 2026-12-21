@@ -163,7 +163,7 @@ pub struct BridgeTail {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     model_owner: std::sync::OnceLock<super::engine_owner::EngineOwner>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    _local_ipc_dir: Mutex<Option<tempfile::TempDir>>,
+    _local_ipc_dir: Mutex<Option<(tempfile::TempDir, std::fs::File)>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_provider_pid: Arc<AtomicU32>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -680,6 +680,17 @@ impl AsyncWrite for WorkerChannel {
         self.io.writer = Box::new(tokio::io::sink());
         self.input_closed = true;
         Poll::Ready(result)
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl WorkerChannel {
+    /// Close the worker's stdout pipe and leave stdin open.
+    ///
+    /// The worker's next write on that pipe fails. A split read half does not
+    /// close this pipe while the write half still owns the channel.
+    pub fn close_stdout(&mut self) {
+        self.io.reader = Box::new(tokio::io::empty());
     }
 }
 
@@ -1888,6 +1899,19 @@ impl ProviderBridge {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn broker_ipc_dir() -> Result<(tempfile::TempDir, std::fs::File), BridgeError> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ipc_dir = tempfile::Builder::new()
+            .prefix("em-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(BridgeError::Spawn)?;
+        let ipc_lock = super::checked_executable::create_ipc_liveness_lock(ipc_dir.path())
+            .map_err(|error| BridgeError::Refused(format!("model start refused: {error}")))?;
+        Ok((ipc_dir, ipc_lock))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn spawn_model_checked(
         binary: &CheckedExecutable,
         mut config: ProviderConfig,
@@ -1928,11 +1952,8 @@ impl ProviderBridge {
                 "model start refused: slot capacity".into(),
             ));
         }
-        let ipc_dir = tempfile::Builder::new()
-            .prefix("em-")
-            .tempdir()
-            .map_err(BridgeError::Spawn)?;
-        let ipc_path = std::fs::canonicalize(ipc_dir.path()).map_err(BridgeError::Spawn)?;
+        let ipc_dir = Self::broker_ipc_dir()?;
+        let ipc_path = std::fs::canonicalize(ipc_dir.0.path()).map_err(BridgeError::Spawn)?;
         let owner = super::engine_owner::EngineOwner::new(authority);
         let provider_pid = Arc::new(AtomicU32::new(0));
         let provider_birth = Arc::new(AtomicU64::new(0));
@@ -6984,6 +7005,14 @@ int main(void) {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn broker_ipc_owner_survives_startup() {
+        super::super::engine_owner::tests::assert_ipc_owner(
+            ProviderBridge::broker_ipc_dir().unwrap(),
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn r27_model_start_returns_rejected_offer_socket_to_vacant_pool() {
         let fixture = super::super::engine_owner::tests::Fixture::new();
@@ -7007,8 +7036,14 @@ int main(void) {
             ProviderBridge::spawn_model_checked(&CheckedExecutable::for_test(&binary), config)
                 .await
                 .unwrap();
+        let ipc = Path::new(&sockets["a"]).parent().unwrap();
+        super::super::engine_owner::tests::assert_ipc_live(ipc);
+        super::super::recover_verified_copies(base).unwrap();
+        assert!(Path::new(&sockets["a"]).exists());
+        super::super::engine_owner::tests::assert_ipc_live(ipc);
         bridge.shutdown().await.unwrap();
         drop(listener);
+        assert!(!ipc.exists());
         assert_eq!(sockets.len(), 1);
         assert!(sockets.contains_key("a"));
         assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS - 1);
