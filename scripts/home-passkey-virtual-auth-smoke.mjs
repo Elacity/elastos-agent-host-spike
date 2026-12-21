@@ -4491,25 +4491,26 @@ async function checkSystemUpdate(page, passkey) {
   const reconnected = async (name, version, seconds, accountMessage) => {
     const ready = join(SYSTEM_UPDATE_DIR, `controller-${name}.json`);
     let opened = false, token;
-    // A new navigation renders the controller message. Only a reloaded
-    // System asks the person to reload Home (systemReloadedForUpdate).
+    const verifyHome = async () => {
+      await waitForSignedHome(page, 60_000);
+      const currentToken = await sameAccount(accountMessage);
+      assert(page.url() === signedPage, "Home moved away during the update");
+      return currentToken;
+    };
+    // The shell can restore System before the first sample. A fresh window
+    // shows the controller message. A reload asks the person to reload Home.
     const matches = state => state.current_version === version && (updatedTo(version)(state)
-      || (opened && state.same_window === false && upToDate(version)(state)));
+      || (state.same_window === false && upToDate(version)(state)));
     const sample = async () => {
       if (!existsSync(ready)) return { controller: "pending" };
       if (!opened && !capsuleFrameForTarget(page, "system")) {
-        await waitForSignedHome(page, 60_000);
-        await sameAccount(accountMessage);
         // openDesktopAppWindow would navigate back to Home from another page.
-        assert(page.url() === signedPage, "Home moved away during the update");
+        await verifyHome();
         opened = true;
         await openDesktopAppWindow(page, "system");
       }
       const state = await read();
-      if (matches(state)) {
-        await waitForSignedHome(page, 60_000);
-        token = await sameAccount(accountMessage);
-      }
+      if (matches(state)) token = await verifyHome();
       return state;
     };
     const state = await reach(name, matches, `System did not reconnect, expected ${version}`, seconds, sample);

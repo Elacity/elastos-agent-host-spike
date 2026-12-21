@@ -3584,7 +3584,7 @@ import { createHash } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
 const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
 const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
-let now, approvals, opens, verified, readyAt, dropAt;
+let now, approvals, opens, verified, readyAt, dropAt, stage;
 const missing = () => states[0] === null && approvals === dropAt;
 const performance = {now: () => now};
 Date.now = performance.now;
@@ -3606,7 +3606,9 @@ const waitForSignedHome = async () => {
   if (missing() && corrupt === "locked") throw new Error("Home stayed locked");
 };
 const location = {hash: "#home_token=library"};
-const page = { url: () => missing() && corrupt === "moved" ? "elsewhere" : "home",
+const moved = () => (missing() && corrupt === "moved") || (opens && corrupt === "moved_after_open") ||
+  (approvals === dropAt && (corrupt === "moved_reload" || corrupt === "moved_restored"));
+const page = { url: () => moved() ? "elsewhere" : "home",
   screenshot: async () => {}, reload: async () => {} };
 const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
   ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
@@ -3626,7 +3628,8 @@ const capsuleFrameForTarget = () => missing() ? null : ({locator: selector => ({
 }}),
   evaluate: fn => fn === readSystemUpdateState ? fn() : null});
 const openDesktopAppWindow = async (_, target) => {
-  if (target === "system" && missing()) {
+  if (target === "system" && approvals === dropAt && !files[stage]) {
+    assert(missing(), "opened System while its frame was already present");
     assert(verified && now >= readyAt, "opened System before the controller and account were ready");
     assert.equal(++opens, 1);
     if (corrupt === "slow_open") now = dropAt === 5 ? 150001 : 300001;
@@ -3704,20 +3707,24 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
     if (retry) console.log(JSON.stringify(rows));
   }
 }
-// The desktop lost System at cutover. Approval is single-shot even if the controller is late.
+// System may reload, be restored by the shell, or disappear before the first sample.
 for (const next of [false, true]) {
   dropAt = next ? 5 : 2;
-  const stage = next ? "next-updated.json" : "updated.json";
+  stage = next ? "next-updated.json" : "updated.json";
   const version = next ? "3.0.1" : "3.0.0";
   const timeout = next ? 150000 : 300000;
-  const lost = {
+  const movedError = {message: "Home moved away during the update"};
+  const beforeOpen = {
     changed_owner: /binding match true, principal match false/,
     changed_key: /binding match false, principal match true/,
     signed_out: next ? /Home session did not survive the System update/ : /Home lost the account after cutover/,
     locked: /Home stayed locked/,
-    moved: /Home moved away during the update/,
+    moved: movedError,
+    moved_reload: movedError,
+    moved_restored: movedError,
   };
-  for (corrupt of ["ok", ...Object.keys(lost), "after_open", "late", "slow_open", "absent",
+  const afterOpen = {after_open: /binding match false, principal match true/, moved_after_open: movedError};
+  for (corrupt of ["ok", "restored", ...Object.keys(beforeOpen), ...Object.keys(afterOpen), "late", "slow_open", "absent",
                    "old_runtime", "old_install", "old_window", "bad_status", "still_offered", "hidden"]) {
     [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, corrupt === "late" ? timeout + 1 : 2000];
     [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
@@ -3730,22 +3737,27 @@ for (const next of [false, true]) {
     if (corrupt === "hidden") fresh.shown = false;
     states = journeyStates();
     delete files[stage];
+    delete files[stage + ".tmp"];
     const index = next ? 9 : 3;
-    states.splice(index, corrupt === "ok" ? 1 : states.length, null, fresh);
+    const restored = corrupt === "restored" || corrupt === "moved_restored";
+    if (restored) states[index] = fresh;
+    else if (corrupt !== "moved_reload") states.splice(index, corrupt === "ok" ? 1 : states.length, null, fresh);
     const run = checkSystemUpdate(page, passkey);
-    if (corrupt === "ok") {
+    if (corrupt === "ok" || corrupt === "restored") {
       await assert.doesNotReject(run);
       assert.equal((await run).same_account, true);
       assert.deepEqual(JSON.parse(files[stage]), fresh);
-      assert.deepEqual([opens, approvals, reads], [1, 5, 5]);
+      assert.equal(now, readyAt);
+      assert.deepEqual([opens, approvals, reads], [restored ? 0 : 1, 5, 5]);
     } else {
-      const rejected = lost[corrupt] ?? (corrupt === "after_open" ? /binding match false, principal match true/ : null);
+      const rejected = beforeOpen[corrupt] ?? afterOpen[corrupt];
       const observed = corrupt === "late" ? {controller:"pending"} : corrupt === "absent" ? {frame:false} : fresh;
       await assert.rejects(run, rejected ?? {message:
         `System did not reconnect, expected ${version} within ${timeout / 1000}s, observed ${JSON.stringify(observed)}`});
-      assert.equal(opens, lost[corrupt] || corrupt === "late" ? 0 : 1);
+      assert.equal(opens, beforeOpen[corrupt] || corrupt === "late" ? 0 : 1);
       assert.equal(approvals, next ? 5 : 2);
       assert.equal(next ? rows.next : rows.cutover, undefined);
+      assert.equal(files[stage + ".tmp"], undefined);
       assert.equal(files[stage], undefined);
       if (!rejected) assert.equal(now, corrupt === "slow_open" ? timeout + 1 : timeout);
     }
