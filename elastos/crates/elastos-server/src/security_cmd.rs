@@ -1,4 +1,6 @@
 use clap::Subcommand;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use elastos_runtime::{capability, primitives};
@@ -47,15 +49,120 @@ pub enum SecurityCommand {
     Lock,
     /// Wrap the recovery key and retain the object provider's copy
     WrapKeys,
+    /// Verify a signed security review record against a repository checkout
+    VerifyAudit {
+        /// Signed audit record envelope file
+        file: PathBuf,
+        /// Repository checkout directory to verify against
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        repo: PathBuf,
+        /// Trusted custodian did:key pin (repeat for multiple custodians)
+        #[arg(long = "custodian", value_name = "DID", required = true)]
+        custodians: Vec<String>,
+    },
+}
+
+enum HomeLockCommand {
+    Status,
+    Unlock,
+    Lock,
+    WrapKeys,
+}
+
+pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
+    match cmd {
+        SecurityCommand::Status => run_home_lock_security(HomeLockCommand::Status).await,
+        SecurityCommand::Unlock => run_home_lock_security(HomeLockCommand::Unlock).await,
+        SecurityCommand::Lock => run_home_lock_security(HomeLockCommand::Lock).await,
+        SecurityCommand::WrapKeys => run_home_lock_security(HomeLockCommand::WrapKeys).await,
+        SecurityCommand::VerifyAudit {
+            file,
+            repo,
+            custodians,
+        } => run_verify_audit(&file, &repo, &custodians),
+    }
+}
+
+fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options
+        .open(path)
+        .map_err(|err| anyhow::anyhow!("Cannot open audit envelope '{}': {err}", path.display()))?;
+    let meta = file.metadata().map_err(|err| {
+        anyhow::anyhow!("Cannot inspect audit envelope '{}': {err}", path.display())
+    })?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "Audit envelope '{}' must be a regular file",
+        path.display()
+    );
+    let max_bytes = elastos_server::signature_envelope::MAX_ENVELOPE_BYTES;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| anyhow::anyhow!("Cannot read audit envelope '{}': {err}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() <= max_bytes,
+        "Audit envelope exceeds {max_bytes} bytes"
+    );
+    Ok(bytes)
+}
+
+fn run_verify_audit(file: &Path, repo: &Path, custodians: &[String]) -> anyhow::Result<()> {
+    let repo_meta = std::fs::metadata(repo).map_err(|err| {
+        anyhow::anyhow!(
+            "Cannot open repository directory '{}': {err}",
+            repo.display()
+        )
+    })?;
+    anyhow::ensure!(
+        repo_meta.is_dir(),
+        "Repository path '{}' must be a directory",
+        repo.display()
+    );
+    let bytes = read_envelope_file(file)?;
+    let pins: Vec<&str> = custodians.iter().map(String::as_str).collect();
+    let record = elastos_server::audit_record::verify_signed_audit_record(&bytes, &pins, repo)?;
+    let surfaces = record
+        .surfaces
+        .each_ref()
+        .map(|s| s.name.as_str())
+        .join(", ");
+    let reviewers = record
+        .reviewers
+        .each_ref()
+        .map(|r| r.family.as_str())
+        .join(", ");
+    println!(
+        "Verified: Custodian-signed internal four-family AI security review\n\
+         \x20 Schema:    {}\n\
+         \x20 Custodian: {}\n\
+         \x20 Surfaces:  {} ({surfaces})\n\
+         \x20 Reviewers: {} ({reviewers})\n\
+         \x20 Findings:  {} recorded (all closed or accepted follow-ups)",
+        record.schema,
+        record.human_signoff.custodian_did,
+        record.surfaces.len(),
+        record.reviewers.len(),
+        record.findings.len(),
+    );
+    Ok(())
 }
 
 #[cfg(not(unix))]
-pub async fn run_security(_: SecurityCommand) -> anyhow::Result<()> {
+async fn run_home_lock_security(_: HomeLockCommand) -> anyhow::Result<()> {
     anyhow::bail!("Home key custody is unavailable on this platform")
 }
 
 #[cfg(unix)]
-pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
+async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
     use elastos_server::{
         api::{gateway, home_lock_gateway::HomeLockStatus},
         local_http::LoopbackHttpBaseUrl,
@@ -73,13 +180,13 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let action = match cmd {
-        SecurityCommand::Status => "lock-status",
-        SecurityCommand::Lock => "lock",
-        SecurityCommand::Unlock => "unlock",
-        SecurityCommand::WrapKeys => "wrap-keys",
+        HomeLockCommand::Status => "lock-status",
+        HomeLockCommand::Lock => "lock",
+        HomeLockCommand::Unlock => "unlock",
+        HomeLockCommand::WrapKeys => "wrap-keys",
     };
     let url = base.join(&format!("/api/auth/home/{action}"))?;
-    let request = if matches!(cmd, SecurityCommand::Status) {
+    let request = if matches!(cmd, HomeLockCommand::Status) {
         client
             .get(url.clone())
             .header("origin", url.origin().ascii_serialization())
@@ -87,7 +194,7 @@ pub async fn run_security(cmd: SecurityCommand) -> anyhow::Result<()> {
         // Use the same fresh passkey approval as home --cli-launch-token.
         let token = gateway::request_security_grant(base.as_str()).await?;
         let request = client.post(url).header("x-elastos-home-token", token);
-        if matches!(cmd, SecurityCommand::Lock) {
+        if matches!(cmd, HomeLockCommand::Lock) {
             request
         } else {
             #[derive(serde::Serialize)]
