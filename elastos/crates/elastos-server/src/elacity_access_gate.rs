@@ -291,16 +291,35 @@ pub(crate) mod managed {
         Aes256Gcm::new_from_slice(&*key).ok()
     }
 
+    // Reserve 12 bytes for the nonce and 16 for the authentication tag.
+    const MAX_PLAIN: usize = LIMIT - 12 - 16;
+
+    // Keep the whole buffer under the guard while the writer advances its slice.
+    struct Plaintext<'a>(&'a mut [u8; MAX_PLAIN]);
+
+    impl zeroize::Zeroize for Plaintext<'_> {
+        fn zeroize(&mut self) {
+            self.0.zeroize();
+        }
+    }
+
     fn seal(key: &Aes256Gcm, value: impl Serialize, aad: &[u8]) -> Option<Vec<u8>> {
+        seal_in(key, value, aad, &mut [0; MAX_PLAIN])
+    }
+
+    fn seal_in(
+        key: &Aes256Gcm,
+        value: impl Serialize,
+        aad: &[u8],
+        storage: &mut [u8; MAX_PLAIN],
+    ) -> Option<Vec<u8>> {
+        let mut plain = zeroize::Zeroizing::new(Plaintext(storage));
         let mut nonce = [0; 12];
         getrandom::getrandom(&mut nonce).ok()?;
-        // Reserve 12 bytes for the nonce and 16 for the authentication tag.
-        const MAX_PLAIN: usize = LIMIT - 12 - 16;
-        let mut plain = zeroize::Zeroizing::new([0u8; MAX_PLAIN]);
-        let mut remaining = plain.as_mut_slice();
+        let mut remaining = plain.0.as_mut_slice();
         serde_json::to_writer(&mut remaining, &value).ok()?;
         let len = MAX_PLAIN - remaining.len();
-        let msg = &plain[..len];
+        let msg = &plain.0[..len];
         let ciphertext = key.encrypt((&nonce).into(), Payload { msg, aad }).ok()?;
         Some([nonce.as_slice(), &ciphertext].concat())
     }
@@ -399,7 +418,10 @@ pub(crate) mod managed {
         }
     }
 
-    fn check_request(url: url::Url, request: Vec<u8>) -> Option<reqwest::RequestBuilder> {
+    pub(super) fn check_request(
+        url: url::Url,
+        request: Vec<u8>,
+    ) -> Option<reqwest::RequestBuilder> {
         static CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
             std::sync::LazyLock::new(|| {
                 crate::tls_provider::reqwest_client_builder()
@@ -408,15 +430,17 @@ pub(crate) mod managed {
                     .build()
                     .ok()
             });
-        // Allow one chain RPC read (RIGHTS_READ_BUDGET, 20s) plus 5s for
-        // gateway work. Cap all accounts together at 25s so Home retains
-        // 95s of its 120s startup budget (RUNTIME_READY_TIMEOUT).
+        // Budget 30s each for the chain and wallet lists, two sequential
+        // ownership reads (RIGHTS_READ_BUDGET, 20s each) and 5s overhead.
+        // All 16 wallets share one 105s HTTP deadline. Slow lists or later
+        // reads can still time out as Unavailable. This leaves 15s of the
+        // 120s startup budget (RUNTIME_READY_TIMEOUT) for other work.
         Some(
             CLIENT
                 .as_ref()?
                 .post(url)
                 .body(request)
-                .timeout(Duration::from_secs(25)),
+                .timeout(Duration::from_secs(105)),
         )
     }
 
@@ -425,32 +449,25 @@ pub(crate) mod managed {
     }
 
     #[cfg(test)]
-    fn function_body(start: &str) -> &'static str {
-        let source = include_str!("elacity_access_gate.rs");
-        let (_, rest) = source.split_once(start).unwrap();
-        rest.split_once("\n    }").unwrap().0
+    #[test]
+    fn auditmed_seal_wipes_serialization_storage() {
+        let key = cipher(&hex::encode(rand::random::<[u8; 32]>())).unwrap();
+        let mut storage = [0xa5; MAX_PLAIN];
+        let value = json!(["Ada: wallet 🪙", {"session":"fixture"}]);
+        let packet = seal_in(&key, &value, b"check", &mut storage).unwrap();
+        assert_eq!(open::<Value>(&key, &packet, b"check"), Some(value));
+        assert!(storage.iter().all(|&byte| byte == 0));
     }
 
     #[cfg(test)]
     #[test]
-    fn auditmed_seal_wipes_serialization_storage() {
-        // Reading the stack after drop would be undefined. Check the owner
-        // of the actual writer, including the early serialization error path.
-        let body = function_body("fn seal(");
-        let checks = [
-            "let mut plain = zeroize::Zeroizing::new([0u8; MAX_PLAIN]);",
-            "let mut remaining = plain.as_mut_slice();",
-            "serde_json::to_writer(&mut remaining, &value).ok()?;",
-        ];
-        let protected = |s: &str| {
-            checks
-                .iter()
-                .all(|part| s.lines().any(|line| line.trim() == *part))
-        };
-        assert!(protected(body));
-        for part in checks {
-            assert!(!protected(&body.replace(part, "")));
-        }
+    fn auditmed_seal_wipes_partial_write() {
+        let key = cipher(&hex::encode(rand::random::<[u8; 32]>())).unwrap();
+        let mut storage = [0xa5; MAX_PLAIN];
+        // The closing JSON quote exceeds the packet limit by one byte.
+        let value = "x".repeat(MAX_PLAIN - 1);
+        assert!(seal_in(&key, value, b"check", &mut storage).is_none());
+        assert!(storage.iter().all(|&byte| byte == 0));
     }
 
     #[cfg(test)]
@@ -458,10 +475,10 @@ pub(crate) mod managed {
     async fn auditmed_gateway_leaves_time_for_start() {
         let url = format!("http://[::1]:1234{PATH}").parse().unwrap();
         let request = check_request(url, vec![1]).unwrap().build().unwrap();
-        assert_eq!(request.timeout(), Some(&Duration::from_secs(25)));
+        assert_eq!(request.timeout(), Some(&Duration::from_secs(105)));
         assert!(request.timeout().unwrap() < &control::RUNTIME_READY_TIMEOUT);
         // Stall connection setup without opening a socket. Bound the test
-        // at 26s of virtual time, one second beyond the request deadline.
+        // at 106s of virtual time, one second beyond the request deadline.
         let stalled = tower::ServiceBuilder::new().map_future(|connect| async move {
             std::future::pending::<()>().await;
             connect.await
@@ -472,9 +489,9 @@ pub(crate) mod managed {
             .build()
             .unwrap();
         let start = tokio::time::Instant::now();
-        let result = tokio::time::timeout(Duration::from_secs(26), client.execute(request)).await;
+        let result = tokio::time::timeout(Duration::from_secs(106), client.execute(request)).await;
         assert!(result.unwrap().unwrap_err().is_timeout());
-        assert_eq!(start.elapsed().as_secs(), 25);
+        assert_eq!(start.elapsed().as_secs(), 105);
     }
 
     #[cfg(test)]
@@ -500,12 +517,12 @@ pub(crate) mod managed {
         };
         time::pause();
         let start = time::Instant::now();
-        // The 26s test deadline must outlast the 25s HTTP timeout.
-        assert!(time::timeout(Duration::from_secs(26), send)
+        // The 106s test deadline must outlast the 105s HTTP timeout.
+        assert!(time::timeout(Duration::from_secs(106), send)
             .await
             .unwrap()
             .is_none());
-        assert!(start.elapsed() >= Duration::from_secs(20));
+        assert!(start.elapsed() >= Duration::from_secs(100));
     }
 
     #[async_trait]
@@ -535,6 +552,7 @@ mod tests {
         chains: Value,
         accounts: Value,
         answers: Value,
+        slow: bool,
         calls: AtomicUsize,
         lists: AtomicUsize,
     }
@@ -546,6 +564,7 @@ mod tests {
                 "address":ADDRESS,"proof_type":"managed_evm","proof_binding_id":"proof:managed:1",
                 "revoked_at":null,"label":"Ada: wallet 🪙"}]),
             answers: json!([true]),
+            slow: false,
             calls: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         }
@@ -563,6 +582,14 @@ mod tests {
             unreachable!()
         }
         async fn send_raw(&self, q: &Value) -> Result<Value, ProviderError> {
+            if self.slow {
+                // Use 29s of each list allowance and 19s per ownership read.
+                let seconds = match q["op"].as_str().unwrap() {
+                    "networks" | WALLET_BUS_OPERATION => 29,
+                    _ => 19,
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            }
             let data = match q["op"].as_str().unwrap() {
                 "networks" => json!({"networks":self.chains}),
                 WALLET_BUS_OPERATION => {
@@ -1045,6 +1072,36 @@ mod tests {
             p.accounts[0][field] = value;
             assert_eq!(check(p, BOTH).await, Err(NoVerifiedWallet), "{field}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auditmed_gateway_allows_later_wallet_grant() {
+        use tokio::time::{timeout, Duration, Instant};
+
+        let home = home_with_profile();
+        let did = load_runtime_custody_profile_did(home.path(), PERSON).unwrap();
+        let mut providers = wallets(2);
+        providers.slow = true;
+        providers.answers = json!([false, true]);
+        let pair = Arc::new(providers);
+        let registry = registered_pair(&pair, BOTH).await;
+        let gate = local_gate(registry, home.path().into()).await;
+        let url = "http://[::1]:1234/api/home/check-access".parse().unwrap();
+        let request = managed::check_request(url, vec![])
+            .unwrap()
+            .build()
+            .unwrap();
+        // Run the gateway's local check under the actual child request deadline.
+        let start = Instant::now();
+        let result = timeout(
+            *request.timeout().unwrap(),
+            gate.check_access(&paid_query()),
+        )
+        .await;
+        assert_eq!(result.unwrap(), Ok(expected_grant(did)));
+        assert_eq!(pair.lists.load(Ordering::SeqCst), 1);
+        assert_eq!(pair.calls.load(Ordering::SeqCst), 2);
+        assert!(start.elapsed() >= Duration::from_secs(96));
     }
 
     #[tokio::test]
