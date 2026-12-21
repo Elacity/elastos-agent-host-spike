@@ -290,13 +290,6 @@ fn places() -> Vec<Place> {
             "signed release binary held at start; source Home dev_mode = true",
         ),
         place(
-            "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            "spawn()".to_string(),
-            1,
-            "Browser local Exit helper; outside capsule start",
-        ),
-        place(
             "elastos-server/src/setup.rs",
             "probe_arm64_model_engine",
             "spawn()".to_string(),

@@ -2038,12 +2038,13 @@ impl ProviderBridge {
             super::child::start(super::child::ChildSpec {
                 model: Some(&plan),
                 engine: None,
-                root: plan.root(),
+                root: Some(plan.root()),
                 provider: super::rights_table::RuntimeProviderId::Model,
                 admitted,
                 executable,
                 args: Vec::new(),
                 stdio,
+                helper: None,
             })
         })
         .await

@@ -222,6 +222,7 @@ struct Job {
     executable: CheckedExecutable,
     args: Vec<CString>,
     env: Option<CString>,
+    helper_env: Vec<CString>,
     stdin: OwnedFd,
     stdout: OwnedFd,
     reply: std::sync::mpsc::SyncSender<Result<(libc::pid_t, PreparedExecutable), LaunchError>>,
@@ -243,7 +244,14 @@ pub(super) fn start_generic(
         executable,
         args,
         stdio,
+        helper,
     } = spec;
+    let mut helper_env = Vec::new();
+    if helper.is_none() && checked.is_none() {
+        return Err(LaunchError::BeforeFork(
+            "child start refused: storage root unavailable".into(),
+        ));
+    }
     let mut env = None;
     let (prepared, verified) = match engine {
         Some((authority, inputs, staged, weight_fd)) => {
@@ -293,7 +301,36 @@ pub(super) fn start_generic(
                 .map_err(LaunchError::BeforeFork)?;
                 (prepared, verified)
             }
-            None => prepare(provider, &admitted, checked, &executable, None)?,
+            None => match helper {
+                Some(helper) => {
+                    helper.confirm_pins().map_err(LaunchError::BeforeFork)?;
+                    for (key, value) in &helper.env {
+                        let mut entry = Vec::new();
+                        entry.extend_from_slice(key.as_bytes());
+                        entry.push(b'=');
+                        entry.extend_from_slice(value.as_bytes());
+                        helper_env.push(
+                            CString::new(entry)
+                                .map_err(|error| LaunchError::BeforeFork(error.to_string()))?,
+                        );
+                    }
+                    let verified = executable
+                        .verify_at_spawn()
+                        .map_err(LaunchError::BeforeFork)?;
+                    let prepared = landlock_plan::with_interpreter_fd(verified.fd(), || {
+                        preexec_installer::prepare_helper(&helper, verified.exec_path())
+                    })
+                    .map_err(LaunchError::BeforeFork)?;
+                    (prepared, verified)
+                }
+                None => prepare(
+                    provider,
+                    &admitted,
+                    checked.expect("storage root"),
+                    &executable,
+                    None,
+                )?,
+            },
         },
     };
     let launcher = LAUNCHER
@@ -308,6 +345,7 @@ pub(super) fn start_generic(
         .as_ref()
         .map_err(|error| LaunchError::BeforeFork(error.clone()))?;
     let isolate_netns = prepared.isolate_netns();
+    let helper_netns = prepared.helper_netns;
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     launcher
         .send(Job {
@@ -316,6 +354,7 @@ pub(super) fn start_generic(
             executable,
             args,
             env,
+            helper_env,
             stdin: stdio.stdin,
             stdout: stdio.stdout,
             reply,
@@ -325,21 +364,7 @@ pub(super) fn start_generic(
     let (pid, prepared) = result
         .recv()
         .map_err(|_| LaunchError::BeforeFork("child launcher refused: reply closed".into()))??;
-    let network = match isolate_netns {
-        None => Default::default(),
-        Some(_) => match engine_network(pid) {
-            Some(network) => network,
-            None => {
-                // Runtime confirms a private namespace before accepting the engine.
-                reap_unconfined(pid);
-                return Err(LaunchError::ChildFailed {
-                    pid,
-                    reason: "engine start refused: the private network namespace is unconfirmed"
-                        .into(),
-                });
-            }
-        },
-    };
+    let network = confirm_network(pid, isolate_netns, helper_netns)?;
     Ok(super::super::child::Started {
         launched: super::Launched {
             pid,
@@ -353,10 +378,41 @@ pub(super) fn start_generic(
     })
 }
 
+fn confirm_network(
+    pid: libc::pid_t,
+    isolate_netns: Option<super::super::engine_plan::Netns>,
+    helper_netns: bool,
+) -> Result<super::super::engine_plan::NetworkIsolation, LaunchError> {
+    let network = match isolate_netns {
+        None => Default::default(),
+        Some(_) if helper_netns => engine_network(pid).ok_or_else(|| {
+            reap_unconfined(pid);
+            LaunchError::ChildFailed {
+                pid,
+                reason: "helper start refused: the private network namespace is unconfirmed".into(),
+            }
+        })?,
+        Some(_) => match engine_network(pid) {
+            Some(network) => network,
+            None => {
+                // Runtime confirms a private namespace before accepting the engine.
+                reap_unconfined(pid);
+                return Err(LaunchError::ChildFailed {
+                    pid,
+                    reason: "engine start refused: the private network namespace is unconfirmed"
+                        .into(),
+                });
+            }
+        },
+    };
+    Ok(network)
+}
+
 fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
     for job in jobs {
         job.probe.observe();
         let args: Vec<_> = job.args.iter().map(CString::as_c_str).collect();
+        HELPER_ENV.with(|slot| *slot.borrow_mut() = job.helper_env);
         let result = with_launch_fd(job.verified.fd(), || {
             OWNER_DEATH.with(|armed| armed.set(true));
             let result = launch(
@@ -429,6 +485,8 @@ fn directory_identity(path: &Path) -> Result<(u64, u64, OwnedFd), String> {
 thread_local! {
     static OWNER_DEATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAUNCH_FD: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
+    static HELPER_ENV: std::cell::RefCell<Vec<CString>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(super) fn with_launch_fd<T>(fd: i32, body: impl FnOnce() -> T) -> T {
@@ -564,6 +622,7 @@ fn launch(
     stdio: LaunchStdio,
     environment_entry: Option<&CStr>,
 ) -> Result<libc::pid_t, LaunchError> {
+    let helper_env = HELPER_ENV.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
     prepared
         .confirm_storage_roots()
         .map_err(LaunchError::BeforeFork)?;
@@ -584,13 +643,14 @@ fn launch(
     argv.push(path.as_ptr());
     argv.extend(args.iter().map(|arg| arg.as_ptr()));
     argv.push(std::ptr::null());
-    let mut env_words = [std::ptr::null(), std::ptr::null()];
-    let envp: &[*const libc::c_char] = if let Some(value) = environment_entry {
-        env_words[0] = value.as_ptr();
-        &env_words
-    } else {
-        &env_words[1..]
-    };
+    let mut envp = Vec::with_capacity(helper_env.len() + 2);
+    for word in &helper_env {
+        envp.push(word.as_ptr());
+    }
+    if let Some(value) = environment_entry {
+        envp.push(value.as_ptr());
+    }
+    envp.push(std::ptr::null());
     // A zero-byte pipe only proves that the writer closed. Compare the live
     // child's executable with the requested file before handing out its PID.
     // Self-exec is ambiguous before exec, so fail closed in that case.
@@ -1166,7 +1226,11 @@ fn decode_with_sysctl(
             "provider start is refused: the process group could not be set: errno {errno}"
         );
     }
-    if matches!(tag, NETNS_TAG | ID_MAP_TAG) && matches!(errno, libc::EPERM | libc::EACCES) {
+    let helper = prepared.is_some_and(|plan| plan.helper_netns);
+    if !helper
+        && matches!(tag, NETNS_TAG | ID_MAP_TAG)
+        && matches!(errno, libc::EPERM | libc::EACCES)
+    {
         return if std::fs::read_to_string(sysctl).is_ok_and(|value| value.trim() == "1") {
             super::super::engine_plan::APPARMOR_USERNS_REFUSAL
         } else {
@@ -1174,14 +1238,15 @@ fn decode_with_sysctl(
         }
         .into();
     }
+    let subject = if helper { "helper" } else { "engine" };
     if tag == NETNS_TAG {
         return format!(
-            "engine start refused: the private network namespace could not be created: errno {errno}"
+            "{subject} start refused: the private network namespace could not be created: errno {errno}"
         );
     }
     if tag == ID_MAP_TAG {
         return format!(
-            "engine start refused: the namespace id maps could not be written: errno {errno}"
+            "{subject} start refused: the namespace id maps could not be written: errno {errno}"
         );
     }
     if tag == 3 {
@@ -1253,8 +1318,14 @@ mod tests {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
-        let (prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable, None).unwrap();
+        let (prepared, verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root.unwrap(),
+            &executable,
+            None,
+        )
+        .unwrap();
         let (sender, jobs) = mpsc::channel();
         let (tid_sender, tid_receiver) = mpsc::sync_channel(1);
         let caller_tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
@@ -1274,6 +1345,7 @@ mod tests {
                 executable,
                 args: spec.args,
                 env: None,
+                helper_env: Vec::new(),
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -1318,8 +1390,14 @@ mod tests {
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
         let expected = Sha256::digest(std::fs::read(executable.path()).unwrap());
-        let (prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable, None).unwrap();
+        let (prepared, verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root.unwrap(),
+            &executable,
+            None,
+        )
+        .unwrap();
         std::fs::write(executable.path(), b"planted replacement").unwrap();
         let (sender, jobs) = std::sync::mpsc::channel();
         let launcher = std::thread::spawn(move || launcher_loop(jobs));
@@ -1331,6 +1409,7 @@ mod tests {
                 executable,
                 args: spec.args,
                 env: None,
+                helper_env: Vec::new(),
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -1361,7 +1440,7 @@ mod tests {
     fn generic_swapped_storage_refuses_without_a_pid() {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
-        let canary = spec.root.path.with_file_name("canary");
+        let canary = spec.root.unwrap().path.with_file_name("canary");
         std::fs::create_dir(&canary).unwrap();
         set_pre_fork_storage_swap(Some(canary));
         match start_generic(spec) {
@@ -1384,13 +1463,13 @@ mod tests {
     fn generic_swapped_storage_refuses_before_fork() {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
-        let canary = spec.root.path.with_file_name("canary");
+        let canary = spec.root.unwrap().path.with_file_name("canary");
         std::fs::create_dir(&canary).unwrap();
         std::fs::write(canary.join("kept"), b"kept").unwrap();
         std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let before = std::fs::symlink_metadata(&canary).unwrap();
         set_pre_fork_storage_swap(Some(canary));
-        let root = spec.root.path.to_path_buf();
+        let root = spec.root.unwrap().path.to_path_buf();
         let result = start_generic(spec);
         match result {
             Err(LaunchError::BeforeFork(reason)) => {
@@ -1417,8 +1496,14 @@ mod tests {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
         let executable = spec.executable.require_private_copy();
-        let (mut prepared, verified) =
-            prepare(spec.provider, &spec.admitted, spec.root, &executable, None).unwrap();
+        let (mut prepared, verified) = prepare(
+            spec.provider,
+            &spec.admitted,
+            spec.root.unwrap(),
+            &executable,
+            None,
+        )
+        .unwrap();
         prepared.drop_held_for_test(0);
         let (sender, jobs) = std::sync::mpsc::channel();
         let launcher = std::thread::spawn(move || launcher_loop(jobs));
@@ -1430,6 +1515,7 @@ mod tests {
                 executable,
                 args: spec.args,
                 env: None,
+                helper_env: Vec::new(),
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -2095,6 +2181,72 @@ mod tests {
         }
         assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
         assert_eq!(engine_network(pid), None);
+    }
+
+    #[test]
+    fn helper_namespace_reports_the_failed_step_and_errno() {
+        use super::super::super::helper_plan::{HelperPlan, NetworkPolicy};
+        let temp = tempfile::tempdir().unwrap();
+        let helper = HelperPlan {
+            read_only: vec![],
+            read_write: vec![],
+            sockets: vec![],
+            network: NetworkPolicy::None,
+            env: vec![],
+            tty: false,
+        }
+        .admit(temp.path())
+        .unwrap();
+        let binary = std::env::current_exe().unwrap();
+        let file = std::fs::File::open(&binary).unwrap();
+        let prepared = landlock_plan::with_kernel_abi_for_test(Ok(3), || {
+            landlock_plan::with_interpreter_fd(file.as_raw_fd(), || {
+                preexec_installer::prepare_helper(&helper, &binary)
+            })
+        })
+        .unwrap();
+        assert!(prepared.isolate_netns().is_some());
+        for (tag, cause) in [
+            (
+                NETNS_TAG,
+                "the private network namespace could not be created",
+            ),
+            (ID_MAP_TAG, "the namespace id maps could not be written"),
+        ] {
+            for errno in [libc::EPERM, libc::EACCES, libc::ENOSPC] {
+                assert_eq!(
+                    decode(&error_record(tag, errno), Some(&prepared)),
+                    format!("helper start refused: {cause}: errno {errno}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_helper_namespace_reaps_and_names_the_helper() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        let result = confirm_network(pid, Some(Default::default()), true);
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let Err(LaunchError::ChildFailed {
+            pid: refused,
+            reason,
+        }) = result
+        else {
+            panic!("expected a refused helper")
+        };
+        assert_eq!(refused, pid);
+        assert_eq!(
+            reason,
+            "helper start refused: the private network namespace is unconfirmed"
+        );
     }
 
     #[test]

@@ -97,8 +97,8 @@ pub(super) struct Prepared {
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
     fds: Vec<i32>,
-    /// Engine launches only: the child enters a private network namespace
-    /// before it installs this plan.
+    /// Engines and offline helpers enter a private network namespace before install.
+    pub(super) helper_netns: bool,
     isolate_netns: Option<super::super::engine_plan::Netns>,
 }
 
@@ -230,6 +230,7 @@ fn assemble_filter(
         fds,
         worker,
         harden_process,
+        helper_netns: false,
         isolate_netns: None,
     })
 }
@@ -262,6 +263,27 @@ pub(super) fn prepare_engine(
     // Abstract Unix sockets belong to a network namespace, and neither Landlock
     // nor the bind rule reaches them. Only the engine may bind and listen.
     prepared.isolate_netns = Some(inputs.netns);
+    Ok(prepared)
+}
+
+pub(super) fn prepare_helper(
+    helper: &super::super::helper_plan::AdmittedHelper,
+    executable: &std::path::Path,
+) -> Result<Prepared, String> {
+    let abi = landlock_plan::kernel_abi()?;
+    let landlock = landlock_plan::build_helper(helper, executable, abi)?;
+    let mut prepared = assemble_filter(
+        landlock,
+        seccomp_program::helper_program(helper.network, host_audit_arch()),
+        false,
+        // Helpers keep the inherited cwd and core limit; only the engine,
+        // model provider, and worker are hardened.
+        false,
+    )?;
+    if helper.network == super::super::helper_plan::NetworkPolicy::None {
+        prepared.helper_netns = true;
+        prepared.isolate_netns = Some(super::super::engine_plan::Netns::default());
+    }
     Ok(prepared)
 }
 

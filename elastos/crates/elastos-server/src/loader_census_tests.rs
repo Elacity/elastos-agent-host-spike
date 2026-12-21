@@ -894,27 +894,8 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // The local Exit helpers: spawn_browser_local_exit checks the signed
-        // digest (verify_at_spawn) and builds the command from the prepared
-        // executable (merge 6 keeps main's S6 command shape).
-        row(
-            "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            "command",
-            "host process",
-            "checksum",
-            "P2-8",
-            1,
-        ),
-        row(
-            "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            "spawn()",
-            "host process",
-            "checksum",
-            "P2-8",
-            1,
-        ),
+        // The local Exit helper starts through the confined helper plan.
+        // Its checked executable is named by the route needles below.
         row(
             "elastos-server/src/setup.rs",
             "ensure_browser_vm_image_in_context_for_platform",
@@ -1576,18 +1557,23 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         // digest is checked again at spawn and the child runs those bytes.
         (
             "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            ".verify_at_spawn()",
+            "setup_server_infrastructure_impl",
+            "let executable = checked_native_provider_with_data_dir(&data_dir, &path); match spawn_browser_local_exit(&executable, &local_exit_config, &data_dir)",
         ),
         (
             "elastos-server/src/server_infra.rs",
             "spawn_browser_local_exit",
-            "Command::new(prepared.exec_path())",
+            "confined_browser_local_exit(executable, config, &relay_path)?",
         ),
         (
             "elastos-server/src/server_infra.rs",
-            "spawn_browser_local_exit",
-            "prepared.configure_command(&mut command)",
+            "confined_browser_local_exit",
+            "helper_plan::start(&plan, executable)",
+        ),
+        (
+            "elastos-server/src/server_infra.rs",
+            "confined_browser_local_exit",
+            "ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF",
         ),
         (
             "elastos-runtime/src/provider/checked_executable.rs",

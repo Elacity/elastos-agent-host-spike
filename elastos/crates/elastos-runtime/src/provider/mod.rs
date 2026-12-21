@@ -26,6 +26,11 @@ pub mod dispatch;
 mod engine_owner;
 #[cfg(unix)]
 pub mod engine_plan;
+#[cfg(unix)]
+pub mod helper_plan;
+#[cfg(windows)]
+#[path = "helper_plan_windows.rs"]
+pub mod helper_plan;
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(

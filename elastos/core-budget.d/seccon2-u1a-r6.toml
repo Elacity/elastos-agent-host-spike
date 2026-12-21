@@ -1,0 +1,2 @@
+delta = 15
+reason = "SEC-CON-2 unit 1 checks both identity inodes, keeps caller paths on macOS and permits Linux helper sleep and outbound FIONBIO."

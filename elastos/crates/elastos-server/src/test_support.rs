@@ -78,6 +78,26 @@ pub(crate) fn assert_prepared_spawn(source: &str, function: &str) {
         .expect("production function")
         .1;
     let body = body.split_once("\n}").expect("function end").0;
+    if function == "spawn_browser_local_exit" {
+        assert!(
+            body.contains("confined_browser_local_exit(executable, config, &relay_path)?")
+                && !body.contains(".verify_at_spawn()"),
+            "Runtime must own the checked helper start"
+        );
+        let confined = source
+            .split_once("fn confined_browser_local_exit(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            confined.contains("helper_plan::start(&plan, executable)")
+                && !confined.contains(".verify_at_spawn()"),
+            "Runtime must own helper verification"
+        );
+        return;
+    }
     assert!(
         body.contains("Command::new(prepared.exec_path())"),
         "{function} must start the prepared executable"
@@ -86,6 +106,35 @@ pub(crate) fn assert_prepared_spawn(source: &str, function: &str) {
         body.contains("prepared.configure_command(&mut command)"),
         "{function} must retain the script descriptor on Linux"
     );
+}
+
+#[cfg(test)]
+mod prepared_spawn_scan_tests {
+    use super::assert_prepared_spawn;
+
+    #[test]
+    fn prepared_spawn_scan_requires_each_helper_handoff_and_single_verification() {
+        let source = "fn spawn_browser_local_exit() { confined_browser_local_exit(executable, config, &relay_path)?;\n}\nfn confined_browser_local_exit() { helper_plan::start(&plan, executable);\n}";
+        let check = |text: &str| assert_prepared_spawn(text, "spawn_browser_local_exit");
+        check(source);
+        for needle in [
+            "confined_browser_local_exit(executable",
+            "helper_plan::start(&plan",
+        ] {
+            for replacement in ["missing", "executable.verify_at_spawn(); "] {
+                let replacement = if replacement == "missing" {
+                    replacement.to_owned()
+                } else {
+                    format!("{replacement}{needle}")
+                };
+                let changed = source.replace(needle, &replacement);
+                assert!(
+                    std::panic::catch_unwind(|| check(&changed)).is_err(),
+                    "{changed}"
+                );
+            }
+        }
+    }
 }
 
 /// One admission shared by all fixtures on a current-thread test executor.

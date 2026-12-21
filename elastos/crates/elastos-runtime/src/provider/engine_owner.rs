@@ -562,11 +562,11 @@ fn launch(
     let spec = child::ChildSpec {
         model: None,
         engine: Some((authority, &inputs, &staged, weight.as_fd())),
-        root: os_entry::CheckedDirectory {
+        root: Some(os_entry::CheckedDirectory {
             path: &inputs.bind_dir,
             dev: meta.dev(),
             ino: meta.ino(),
-        },
+        }),
         provider: RuntimeProviderId::Model,
         admitted,
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)?
@@ -578,6 +578,7 @@ fn launch(
             to_child,
             from_child,
         },
+        helper: None,
     };
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("engine ensure refused: launch cancelled".into());

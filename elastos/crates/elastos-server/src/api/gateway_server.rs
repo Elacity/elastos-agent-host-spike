@@ -625,8 +625,8 @@ mod trusted_gateway_tests {
             child: std::process::Command::new("sleep")
                 .arg("60")
                 .spawn()
-                .unwrap(),
-            executable: None,
+                .unwrap()
+                .into(),
         };
         let helper_pid = helper.child.id();
         let child_root = root.clone();
@@ -692,8 +692,8 @@ mod trusted_gateway_tests {
             child: std::process::Command::new("sleep")
                 .arg("60")
                 .spawn()
-                .unwrap(),
-            executable: None,
+                .unwrap()
+                .into(),
         };
         let helper_pid = helper.child.id();
         let server = tokio::spawn(async move {
@@ -738,8 +738,8 @@ mod trusted_gateway_tests {
                 child: std::process::Command::new("sleep")
                     .arg("60")
                     .spawn()
-                    .unwrap(),
-                executable: None,
+                    .unwrap()
+                    .into(),
             };
             let response = reqwest::Client::builder()
                 .no_proxy()

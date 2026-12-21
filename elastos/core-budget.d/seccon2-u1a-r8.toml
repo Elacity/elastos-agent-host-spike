@@ -1,0 +1,2 @@
+delta = 2
+reason = "SEC-CON-2 unit 1 preserves signed release refusals at helper admission and reopens directory grants with the original pin flags."

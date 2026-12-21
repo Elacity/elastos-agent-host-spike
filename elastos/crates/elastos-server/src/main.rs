@@ -80,6 +80,14 @@ use elastos_crosvm::{CrosvmConfig, CrosvmProvider};
 
 const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn watch_reexec_fixture() {
+    if std::env::var_os("ELASTOS_CHILD_WATCH").is_some() {
+        assert!(provider::child::watch_reexec().unwrap());
+    }
+}
+
 #[cfg(unix)]
 fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
     // The installer runs setup with stdin from /dev/null. Output on a terminal

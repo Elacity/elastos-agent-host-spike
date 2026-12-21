@@ -24,11 +24,12 @@ mod catalogue_release_cache;
 #[cfg(windows)]
 #[path = "setup/catalogue_release_cache_windows.rs"]
 mod catalogue_release_cache;
-pub use browser_config::browser_available;
 pub(crate) use browser_config::linux_host_setup_message;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use browser_config::linux_host_setup_message_with_kvm;
 pub(crate) use browser_config::repair_browser_host_components_for_open;
+pub(crate) use browser_config::upgrade_local_exit_paths_for_platform;
+pub use browser_config::{browser_available, runtime_socket_path, upgrade_local_exit_paths};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use catalogue_release_cache::verification_count as catalogue_release_verification_count;
 #[cfg(unix)]

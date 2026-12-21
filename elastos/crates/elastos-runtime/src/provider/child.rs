@@ -18,12 +18,13 @@ pub struct ChildSpec<'a> {
         &'a super::engine_plan::StagedLibraries,
         std::os::fd::BorrowedFd<'a>,
     )>,
-    pub(super) root: CheckedDirectory<'a>,
+    pub(super) root: Option<CheckedDirectory<'a>>,
     pub(super) provider: RuntimeProviderId,
     pub(super) admitted: AdmittedRights,
     pub(super) executable: CheckedExecutable,
     pub(super) args: Vec<std::ffi::CString>,
     pub(super) stdio: ChildStdio,
+    pub(super) helper: Option<super::helper_plan::AdmittedHelper>,
 }
 
 pub(super) struct Started {
@@ -62,8 +63,8 @@ impl Child {
     }
 
     /// The watcher retains its one reap on macOS; Linux signals its owned child.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn request_stop(&self) {
+    #[cfg(unix)]
+    pub fn request_stop(&self) {
         #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
         self.stop_channel
             .lock()
@@ -421,11 +422,11 @@ int main(int argc, char **argv) {
             ChildSpec {
                 model: None,
                 engine: None,
-                root: CheckedDirectory {
+                root: Some(CheckedDirectory {
                     path: &self.root,
                     dev: meta.dev(),
                     ino: meta.ino(),
-                },
+                }),
                 provider: RuntimeProviderId::Did,
                 admitted: super::super::rights::admit_runtime_grant(RuntimeProviderId::Did),
                 executable: CheckedExecutable::pinned(&self.executable, &digest)
@@ -444,6 +445,7 @@ int main(int argc, char **argv) {
                 })
                 .collect(),
                 stdio: stdio(),
+                helper: None,
             }
         }
     }
@@ -655,6 +657,7 @@ int main(int argc, char **argv) {
             spec.executable.path(),
             spec.root,
             spec.stdio,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -736,7 +739,7 @@ int main(int argc, char **argv) {
         let mut spec = fixture.spec();
         spec.provider = RuntimeProviderId::Model;
         spec.admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Model);
-        spec.root = inputs.root();
+        spec.root = Some(inputs.root());
         spec.model = Some(&inputs);
         spec.args.push(CString::new("stay").unwrap());
         let mut child = start(spec).unwrap();
@@ -818,7 +821,7 @@ int main(int argc, char **argv) {
         let mut spec = fixture.spec();
         spec.provider = RuntimeProviderId::Model;
         spec.admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Model);
-        spec.root = inputs.root();
+        spec.root = Some(inputs.root());
         spec.model = Some(&inputs);
         spec.args.push(CString::new("stay").unwrap());
         let mut child = start(spec).unwrap();
@@ -870,7 +873,7 @@ int main(int argc, char **argv) {
         );
         let fixture = Fixture::new();
         let mut spec = fixture.spec();
-        spec.root.ino = spec.root.ino.wrapping_add(1);
+        spec.root.as_mut().unwrap().ino = spec.root.as_ref().unwrap().ino.wrapping_add(1);
         let error = start(spec).err().expect("stale directory refuses");
         assert!(error.contains("checked directory"), "{error}");
     }

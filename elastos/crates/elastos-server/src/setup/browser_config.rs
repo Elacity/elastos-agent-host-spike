@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 #[cfg(unix)]
 const GENERATOR: &str = include_str!("../../../../../scripts/browser-source-home-config.mjs");
 /// Browser and WalletConnect share the short IPC names used by the source-home generator.
-pub(super) fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> PathBuf {
+pub fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     // Match path.resolve in the generator: normalize lexical components, preserving symlinks.
     let mut absolute = PathBuf::new();
@@ -24,10 +24,46 @@ pub(super) fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> Pa
         }
     }
     let scope = hex::encode(Sha256::digest(absolute.to_string_lossy().as_bytes()));
-    PathBuf::from(format!(
-        "/tmp/elastos-browser-{platform}-{}-{role}.sock",
-        &scope[..16]
-    ))
+    let stem = format!("/tmp/elastos-browser-{platform}-{}-{role}", &scope[..16]);
+    if matches!(role, "exit-relay" | "wc-relay") {
+        PathBuf::from(stem).join("relay.sock")
+    } else {
+        PathBuf::from(format!("{stem}.sock"))
+    }
+}
+
+/// Upgrade only the generated flat sockets in memory. Owner routes stay intact.
+pub fn upgrade_local_exit_paths(data: &Path, config: &mut serde_json::Value) {
+    upgrade_local_exit_paths_for_platform(data, &super::detect_platform(), config);
+}
+
+pub(crate) fn upgrade_local_exit_paths_for_platform(
+    data: &Path,
+    platform: &str,
+    config: &mut serde_json::Value,
+) {
+    let upgrade = |value: &mut serde_json::Value, role| {
+        let path = runtime_socket_path(data, platform, role);
+        let old = path.parent().unwrap().with_extension("sock");
+        if value.as_str() == old.to_str() {
+            *value = serde_json::json!(path);
+        }
+    };
+    if let Some(path) = config.get_mut("relay_ipc_path") {
+        upgrade(path, "exit-relay");
+    }
+    if let Some(backends) = config.get_mut("backends").and_then(|v| v.as_array_mut()) {
+        for backend in backends {
+            let role = match backend["id"].as_str() {
+                Some("source-home-browser-exit") => "exit-relay",
+                Some("walletconnect-local-exit") => "wc-relay",
+                _ => continue,
+            };
+            if let Some(path) = backend.pointer_mut("/relay_ipc/path") {
+                upgrade(path, role);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -993,6 +1029,108 @@ mod tests {
         assert!(error.contains("brew install e2fsprogs"));
         assert!(error.contains("config/browser-engine-adapter.json"));
         assert_eq!(fs::read(file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn local_exit_relays_have_separate_short_private_parents() {
+        let data = Path::new("/tmp/Application Support: Home ?#🦊");
+        for platform in ["darwin-arm64", "linux-amd64", "linux-arm64"] {
+            let browser = runtime_socket_path(data, platform, "exit-relay");
+            let wallet = runtime_socket_path(data, platform, "wc-relay");
+            for path in [&browser, &wallet] {
+                assert_eq!(path.parent().unwrap().parent(), Some(Path::new("/tmp")));
+                assert!(path.as_os_str().len() < 104);
+            }
+            assert_ne!(browser.parent(), wallet.parent());
+            for role in ["vm-control", "exit-adapter", "wc-adapter"] {
+                assert_eq!(
+                    runtime_socket_path(data, platform, role).parent(),
+                    Some(Path::new("/tmp"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_exit_upgrade_uses_the_requested_platform() {
+        let data = Path::new("/tmp/Home");
+        for platform in ["darwin-arm64", "linux-arm64"] {
+            let relay = runtime_socket_path(data, platform, "exit-relay");
+            let old = relay.parent().unwrap().with_extension("sock");
+            let mut config = serde_json::json!({"backends":[
+                {"id":"source-home-browser-exit","relay_ipc":{"path":old}}
+            ]});
+            upgrade_local_exit_paths_for_platform(data, platform, &mut config);
+            assert_eq!(
+                config["backends"][0]["relay_ipc"]["path"],
+                serde_json::json!(relay)
+            );
+        }
+    }
+
+    #[test]
+    fn local_exit_upgrade_keeps_owner_routes_and_pairs_legacy_sockets() {
+        let data = Path::new("/tmp/Application Support: Home ?#🦊");
+        let platform = super::super::detect_platform();
+        let relay = runtime_socket_path(data, &platform, "exit-relay");
+        let wallet = runtime_socket_path(data, &platform, "wc-relay");
+        let old = relay.parent().unwrap().with_extension("sock");
+        let custom = "/tmp/Owner:Home/Relay?#.sock";
+        let mut config = serde_json::json!({"relay_ipc_path":old, "backends":[
+            {"id":"source-home-browser-exit","relay_ipc":{"path":old}},
+            {"id":"walletconnect-local-exit","relay_ipc":{"path":wallet.parent().unwrap().with_extension("sock")}},
+            {"id":"owner","relay_ipc":{"path":old}},
+            {"id":"source-home-browser-exit","relay_ipc":{"path":custom}}
+        ]});
+        upgrade_local_exit_paths(data, &mut config);
+        assert_eq!(config["relay_ipc_path"], serde_json::json!(relay));
+        assert_eq!(
+            config["backends"][0]["relay_ipc"]["path"],
+            config["relay_ipc_path"]
+        );
+        assert_eq!(
+            config["backends"][1]["relay_ipc"]["path"],
+            serde_json::json!(wallet)
+        );
+        assert_eq!(
+            config["backends"][2]["relay_ipc"]["path"],
+            serde_json::json!(old)
+        );
+        assert_eq!(config["backends"][3]["relay_ipc"]["path"], custom);
+    }
+
+    #[test]
+    fn local_exit_upgrade_matches_only_exact_generated_values() {
+        let data = Path::new("/tmp/Home");
+        let path = runtime_socket_path(data, &super::super::detect_platform(), "exit-relay");
+        let old = path.parent().unwrap().with_extension("sock");
+        let old = old.to_str().unwrap();
+        for value in [
+            "",
+            ".",
+            "..",
+            "[::1]",
+            "Relay",
+            "RELAYS",
+            "exitRelay",
+            "exit-relay?",
+            "exit-relay#",
+            "/tmp/./relay",
+            "/tmp/../relay",
+            "/tmp//relay",
+            &old.to_uppercase(),
+            &format!("{old}?"),
+            &format!("{old}#"),
+        ] {
+            let mut config = serde_json::json!({
+                "relay_ipc_path": value,
+                "backends": [{"id":"source-home-browser-exit","relay_ipc":{"path":value}}],
+                (old): {"owner": {"label": "Home: 🦊", "value": old}}
+            });
+            let original = config.clone();
+            upgrade_local_exit_paths(data, &mut config);
+            assert_eq!(config, original);
+        }
     }
 
     #[test]

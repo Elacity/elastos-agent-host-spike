@@ -158,7 +158,8 @@ function validateAbsolute(label, value) {
 function runtimeSocketPath(args, role) {
   // Keep Runtime IPC stable and short even for long data dirs with spaces.
   const scope = createHash("sha256").update(path.resolve(args.dataDir)).digest("hex").slice(0, 16);
-  return `/tmp/elastos-browser-${args.platform}-${scope}-${role}.sock`;
+  const stem = `/tmp/elastos-browser-${args.platform}-${scope}-${role}`;
+  return role === "exit-relay" || role === "wc-relay" ? `${stem}/relay.sock` : `${stem}.sock`;
 }
 
 function hasVmIceEnv(env) {

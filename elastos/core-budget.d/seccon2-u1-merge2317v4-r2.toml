@@ -1,0 +1,2 @@
+delta = 10
+reason = "SEC-CON-2 unit 1 checks directory write permissions on the pinned descriptor at admission and again before helper launch."
