@@ -1008,6 +1008,15 @@ fn signed_row_names_no_destination(pins: &crate::capsule_record::ReleasePins, na
         .is_empty()
 }
 
+/// The archive comparison reserves entries for the install receipts. A walk that
+/// already counted them inside `budget` needs that room on top.
+fn with_receipt_room(mut budget: Budget) -> Budget {
+    budget.max_entries = budget
+        .max_entries
+        .saturating_add(elastos_bundle_identity::RELEASE_CAPSULE_RECEIPT_ENTRIES);
+    budget
+}
+
 pub(crate) async fn verify_release_child(
     pins: &crate::capsule_record::ReleasePins,
     name: &str,
@@ -1026,10 +1035,11 @@ pub(crate) async fn verify_release_child(
     if path.is_empty() {
         return Err(no_signed_destination(name));
     }
+    // This walk holds every installed file and receipt to what is left.
     let walked = walk_folder(&store.join(path), budget)?;
     let child = VerifiedReleaseChild { row, walked };
     crate::release_closure::Session::new(store, None)
-        .open_artifact(&child.row, budget, Some(&child.walked))
+        .open_artifact(&child.row, with_receipt_room(budget), Some(&child.walked))
         .await
         .map_err(refused)?;
     Ok(child)

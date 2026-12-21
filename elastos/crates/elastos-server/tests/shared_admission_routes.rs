@@ -108,8 +108,39 @@ struct Home {
     cids: BTreeMap<&'static str, String>,
 }
 
+/// The provider `just prepare-providers` built from this source.
+fn provider_program(name: &str) -> Vec<u8> {
+    let target = if name == "localhost-provider" {
+        "fence-localhost-provider"
+    } else {
+        "provider-fence-tests"
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target")
+        .join(target)
+        .join("debug")
+        .join(name);
+    fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "{name} is not at {}: {error}. Run `just prepare-providers` before this test.",
+            path.display()
+        )
+    })
+}
+
+/// The providers a child Runtime starts, with what each provides.
+const CHILD_PROVIDERS: [(&str, &str); 3] = [
+    ("localhost-provider", "localhost://*"),
+    ("did-provider", "elastos://did/*"),
+    ("wallet-provider", "elastos://wallet/meta/status"),
+];
+
 impl Home {
     fn new() -> Self {
+        Self::with_providers(&[])
+    }
+
+    fn with_providers(providers: &[(&'static str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let program = root.join("elastos");
@@ -131,7 +162,7 @@ impl Home {
             stranger: SigningKey::from_bytes(&[44; 32]),
             cids: BTreeMap::new(),
         };
-        home.install_release();
+        home.install_release(providers);
         home
     }
 
@@ -198,7 +229,30 @@ impl Home {
         })
     }
 
-    fn install_release(&mut self) {
+    /// Install a real provider: its program in `bin` and its capsule folder.
+    fn install_provider(&mut self, name: &'static str, provides: &str, platform: &str) -> Value {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let source = ["capsules", "elastos/capsules"]
+            .map(|folder| repo.join(folder).join(name).join("capsule.json"));
+        let manifest = source.iter().find_map(|path| fs::read(path).ok()).unwrap();
+        let metadata = self.install(name, &Files::from([("capsule.json", manifest)]), None);
+        let program = provider_program(name);
+        write(&self.data.join("bin").join(name), &program, 0o755);
+        json!({
+            "install_path": format!("bin/{name}"),
+            "provider_runtime": {"role": "provider", "substrate": "native",
+                "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider",
+                "provides": provides},
+            "platforms": {(platform): {
+                "release_path": name, "install_path": format!("bin/{name}"),
+                "checksum": format!("sha256:{}", hex_sha(&program)),
+                "size": program.len(), "cid": raw_cid(&program)}},
+            "capsule_metadata": {"install_path": format!("capsules/{name}"),
+                "platforms": {"*": metadata}},
+        })
+    }
+
+    fn install_release(&mut self, providers: &[(&'static str, &str)]) {
         let platform = elastos_server::setup::detect_platform();
         let mut external = serde_json::Map::new();
         for (name, files) in [
@@ -251,6 +305,10 @@ impl Home {
                 }}
             }),
         );
+        for (name, provides) in providers {
+            let row = self.install_provider(name, provides, &platform);
+            external.insert((*name).into(), row);
+        }
         self.publish(&platform, external);
         let keys = [&self.publisher, &self.stranger]
             .map(|key| hex::encode(key.verifying_key().to_bytes()));
@@ -265,28 +323,43 @@ impl Home {
         let did = elastos_server::crypto::encode_signing_key_did(&self.publisher);
         let (mut v1, mut v2) = (Vec::new(), Vec::new());
         for (name, component) in &external {
-            let row = &component["platforms"][platform];
-            let mut payload = json!({
-                "schema": "elastos.capsule.record/v1", "name": name, "platform": platform,
-                "capsule_version": null, "signer_did": did, "release_path": row["release_path"],
-                "sha256": row["checksum"].as_str().unwrap().trim_start_matches("sha256:"),
-                "size": row["size"], "cid": row["cid"],
-            });
-            v1.push(signed(
-                &self.publisher,
-                "elastos.capsule.record.v1",
-                &payload,
-            ));
-            payload["schema"] = json!("elastos.capsule.record/v2");
-            payload["bundle_cid"] = self
-                .cids
-                .get(name.as_str())
-                .map_or_else(|| row["cid"].clone(), |cid| json!(cid));
-            v2.push(signed(
-                &self.publisher,
-                "elastos.capsule.record.v2",
-                &payload,
-            ));
+            let metadata = &component["capsule_metadata"]["platforms"];
+            let rows = [
+                (platform, &component["platforms"][platform]),
+                (platform, &metadata[platform]),
+                ("*", &metadata["*"]),
+            ];
+            let mut seen = Vec::new();
+            for (platform, row) in rows.into_iter().filter(|(_, row)| row.is_object()) {
+                // One archive can serve both rows. It has one signed record.
+                if seen.contains(&&row["release_path"]) {
+                    continue;
+                }
+                seen.push(&row["release_path"]);
+                let folder = row["extract_path"].is_string();
+                let mut payload = json!({
+                    "schema": "elastos.capsule.record/v1", "name": name, "platform": platform,
+                    "capsule_version": null, "signer_did": did,
+                    "release_path": row["release_path"],
+                    "sha256": row["checksum"].as_str().unwrap().trim_start_matches("sha256:"),
+                    "size": row["size"], "cid": row["cid"],
+                });
+                v1.push(signed(
+                    &self.publisher,
+                    "elastos.capsule.record.v1",
+                    &payload,
+                ));
+                payload["schema"] = json!("elastos.capsule.record/v2");
+                payload["bundle_cid"] = match self.cids.get(name.as_str()) {
+                    Some(cid) if folder => json!(cid),
+                    _ => row["cid"].clone(),
+                };
+                v2.push(signed(
+                    &self.publisher,
+                    "elastos.capsule.record.v2",
+                    &payload,
+                ));
+            }
         }
         let components = serde_json::to_vec(&json!({
             "schema": "elastos.components/v1", "external": external, "capsules": {}, "profiles": {}
@@ -735,4 +808,134 @@ fn a_provider_is_refused_with_its_own_program_or_the_one_it_starts() {
     }
     let (ok, text) = run();
     assert!(ok, "the restored provider did not start:\n{text}");
+}
+
+/// The Runtime that runs apps is a child of Home with its own data folder. It
+/// holds the projected release and no capsule folders, so each provider it
+/// starts is admitted from the owning Home's signed folder, and refused when
+/// that folder or program changed. The child here is the built program with the
+/// folder and environment `configure_subordinate_runtime` gives it. Home's own
+/// decision to start a child needs a signed-in owner and is not driven here.
+#[test]
+fn a_child_runtime_starts_its_providers_only_from_the_signed_home() {
+    let home = Home::with_providers(&CHILD_PROVIDERS);
+    let child_home = home.data.join("managed-runtimes/home/home");
+    let child = if cfg!(target_os = "macos") {
+        child_home.join("Library/Application Support/elastos")
+    } else {
+        child_home.join(".local/share/elastos")
+    };
+    for file in [
+        "components.json",
+        "sources.json",
+        "installation/release-head.json",
+        "installation/release.json",
+    ] {
+        let bytes = fs::read(home.data.join(file)).unwrap();
+        write(&child.join(file), &bytes, 0o600);
+    }
+    for folder in [child.clone(), child.join("installation")] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    write(
+        &child.join("managed-home-capsule-parent.json"),
+        &serde_json::to_vec(&home.data).unwrap(),
+        0o600,
+    );
+    // Any free port, so tests on one machine do not meet.
+    let config = b"dev_mode = false\ncarrier_bind_addr = \"127.0.0.1:0\"\n";
+    write(&child.join("config.toml"), config, 0o600);
+    // Home copies these two into the child. The rest stay in the owner's `bin`.
+    let project = || {
+        for name in ["localhost-provider", "did-provider"] {
+            let bytes = fs::read(home.data.join("bin").join(name)).unwrap();
+            write(&child.join("bin").join(name), &bytes, 0o755);
+        }
+    };
+    project();
+    let log = home.root().join("child.log");
+    let run = || {
+        let _ = fs::remove_file(&log);
+        let output = fs::File::create(&log).unwrap();
+        let process = Command::new(&home.program)
+            .args(["serve", "--addr", "127.0.0.1:0"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", home.root())
+            .env("NO_COLOR", "1")
+            .env("HOME", &child_home)
+            .env("XDG_DATA_HOME", child_home.join(".local/share"))
+            .env("ELASTOS_CAPSULE_BIN_DIR", home.data.join("bin"))
+            .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
+            .env("ELASTOS_RUNTIME_KIND", "managed-home")
+            .env(
+                "ELASTOS_RUNTIME_COORDS_FILE",
+                home.data.join("home-runtime-coords.json"),
+            )
+            .current_dir(home.root())
+            .stdin(Stdio::null())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let read = || fs::read_to_string(&log).unwrap();
+        let mut process = Run {
+            child: process,
+            stdout: None,
+            stderr: None,
+        };
+        // Wallet is the last of the three, so its line means all were decided.
+        let deadline = Instant::now() + LIMIT;
+        while !read().contains("wallet-provider v2 capsule from")
+            && !read().contains("Skipping wallet-provider")
+            && process.child.try_wait().unwrap().is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        process.stop();
+        read()
+    };
+    let started = |log: &str, name: &str| match name {
+        "did-provider" => log.contains("schemes=[\"did\"]"),
+        _ => log.contains("wallet-provider v2 capsule from"),
+    };
+
+    let text = run();
+    for name in ["did-provider", "wallet-provider"] {
+        assert!(started(&text, name), "{name} did not start:\n{text}");
+    }
+    assert!(
+        !child.join("capsules/did-provider").exists()
+            && !child.join("capsules/wallet-provider").exists(),
+        "the child holds no signed folder of its own"
+    );
+
+    for (name, other) in [
+        ("did-provider", "wallet-provider"),
+        ("wallet-provider", "did-provider"),
+    ] {
+        let program = if name == "did-provider" {
+            child.join("bin").join(name)
+        } else {
+            home.data.join("bin").join(name)
+        };
+        let manifest = home.data.join("capsules").join(name).join("capsule.json");
+        for path in [program, manifest] {
+            with_change(&path, flip, || {
+                let text = run();
+                let case = format!("{name} with a changed {}", path.display());
+                assert!(!started(&text, name), "{case} started:\n{text}");
+                assert!(
+                    text.contains(&format!("Skipping {name}")),
+                    "{case} was not refused by name:\n{text}"
+                );
+                assert!(
+                    started(&text, other),
+                    "{case} also stopped {other}:\n{text}"
+                );
+            });
+        }
+    }
 }

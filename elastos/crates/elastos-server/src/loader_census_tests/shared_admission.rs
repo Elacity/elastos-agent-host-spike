@@ -528,7 +528,7 @@ fn provider_programs_start_only_listed_programs() {
 /// The gates that check what a provider program starts stay on their paths.
 #[test]
 fn provider_started_programs_keep_their_gates() {
-    let index = function_index(&source::production_sources());
+    let sources = source::production_sources();
     for (file, function, needle) in [
         (
             "elastos-server/src/binaries.rs",
@@ -566,7 +566,11 @@ fn provider_started_programs_keep_their_gates() {
             "program.open_verified(",
         ),
     ] {
-        let body = reachable(&index, file, function);
-        assert!(body.contains(needle), "{file}::{function} lost {needle}");
+        let code = source::code_only(&sources[file]);
+        assert!(
+            code.match_indices(needle)
+                .any(|(at, _)| source::enclosing_fn(&code, at) == function),
+            "{file}::{function} lost {needle}"
+        );
     }
 }

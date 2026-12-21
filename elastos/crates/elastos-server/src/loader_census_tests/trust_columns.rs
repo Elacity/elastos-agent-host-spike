@@ -1501,6 +1501,7 @@ fn columns() -> Vec<TrustColumn> {
             "verify_installed_component_start",
         ),
         ("elastos-server/src/setup.rs", "checked_native_snapshot"),
+        ("elastos-server/src/setup.rs", "checked_host_tool"),
         ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
     ] {
         listed.push(TrustColumn {
@@ -2534,7 +2535,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     // restart_home_host_after_archive_repair.
     // Viewer storage admits a bound content capsule with the same closure
     // as viewer content, before the bytes are read or written.
-    assert_eq!(columns.len(), 145);
+    // CORE-1 adds checked_host_tool, the pin of a program a provider starts.
+    assert_eq!(columns.len(), 146);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&3)
@@ -2542,7 +2544,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&74));
+    assert_eq!(classes.get("n/a"), Some(&75));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2557,11 +2559,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&23));
-        assert_eq!(roots.get("release-signature"), Some(&67));
+        assert_eq!(roots.get("release-signature"), Some(&68));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&37));
+        assert_eq!(roots.get("none"), Some(&38));
         assert_eq!(roots.get("release-signature"), Some(&53));
     }
     assert_eq!(
@@ -2577,13 +2579,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&93));
+    assert_eq!(times.get("at-every-start"), Some(&94));
     #[cfg(windows)]
     {
         assert_eq!(times.get("at-every-start"), Some(&79));
         assert_eq!(
             times.get("signed capsule launch verification is unavailable"),
-            Some(&3)
+            Some(&4)
         );
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));

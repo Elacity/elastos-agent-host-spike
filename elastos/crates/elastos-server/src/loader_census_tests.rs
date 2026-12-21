@@ -1241,6 +1241,7 @@ fn rows() -> Vec<Row> {
             "verify_installed_component_start",
         ),
         ("elastos-server/src/setup.rs", "checked_native_snapshot"),
+        ("elastos-server/src/setup.rs", "checked_host_tool"),
         ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
     ] {
         listed.push(row(
@@ -2243,8 +2244,8 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
     // Slice 7 leaves 50. G1a adds its two stored-bundle `admit_capsule` binds,
     // G2a the shared admission call of `run_signer` and G2b that of
-    // `close_walked_launch`.
-    assert_eq!(closure, 54, "a closure row was added or dropped");
+    // `close_walked_launch`. `checked_host_tool` adds one.
+    assert_eq!(closure, 55, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2252,7 +2253,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        54,
+        55,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2313,10 +2314,10 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     // The CLI adds 13 binds, the browser adds 3, native admission adds 29,
     // viewer storage adds 1, stored-bundle admission adds 2, component
     // admission adds 1, the agent route adds 3 and the chain replacement adds 2
-    // to the original 43.
+    // and the programs a provider starts add 1 to the original 43.
     assert_eq!(
         binds.len(),
-        97,
+        98,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

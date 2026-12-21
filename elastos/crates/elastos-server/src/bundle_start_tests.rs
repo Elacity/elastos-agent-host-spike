@@ -2257,7 +2257,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         "bundle.cid() != *asked",
         "bundle_admission::signed_bundle(&signature, bundle, trust)",
         "AdmissionPolicy::ClosureNode(",
-        "admit_capsule(source, policy, budget, store)",
+        "admit_capsule(store, source, policy, budget, store)",
         "validate_component_imports_for_manifest(",
     ];
     let places: Vec<usize> = order

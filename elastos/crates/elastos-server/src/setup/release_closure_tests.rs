@@ -2943,7 +2943,7 @@ async fn launch_refuses_a_revoked_release_dependency() {
 async fn launch_refuses_a_revoked_release_cid_pin() {
     let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
     let root = pack_manifest(
-        &explicit_requirement("root", "dep", &bundle_cid_of(&dep)),
+        &explicit_requirement("root", "dep", &recorded_member_cid("dep", &dep)),
         &[("payload.bin", b"root")],
     );
     let (home, admission, _) = signed_closure_fixture(
@@ -6706,7 +6706,7 @@ async fn a_pinned_archive_component_strips_the_pin_and_refuses_a_grantless_launc
         &closure_manifest("dep", &[]),
         &[("payload.bin", b"dependency")],
     );
-    let pin = bundle_cid_of(&dep);
+    let pin = recorded_member_cid("dep", &dep);
     let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
         &crate::runtime::tests::component_manifest_json("large-component"),
     )
