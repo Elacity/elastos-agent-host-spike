@@ -4599,6 +4599,12 @@ async function checkSystemUpdate(page, passkey) {
   assert(after.ok && after.body?.appearance?.theme === "light", "Undo lost the account preference", after);
   const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
   record("undone", undone);
+  if (process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1") {
+    await reach("crash-offer", offered("next", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
+      "System did not offer the next release after Undo", 420);
+    await approve();
+    await checkData("crash", await reopen("crash", "Home did not recover after the update stopped"));
+  }
   return { up_to_date: upToDateCurrent, updated, tampered, refused, installer_required: installerRequired,
     next_offer: nextOffer, next_updated: nextUpdated, undone, same_account: true };
 }

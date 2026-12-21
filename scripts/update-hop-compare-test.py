@@ -2163,6 +2163,32 @@ class CliFixtureTests(unittest.TestCase):
             path.write_bytes(original)
         observer.cli_admit_home_support(self.root, self.manifest)
 
+    def test_v3_update_preserves_keys_records_and_staged_bundles(self):
+        home, directory, *_ = self.initial_home_fixture()
+        self.manifest["preserve"]["support"] = ["fixture-tools"]
+        for relative in ("ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.enc",
+                         "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json",
+                         "capsules/by-cid/example/nested/note: 🐚"):
+            with self.subTest(relative=relative):
+                path = directory / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+                before = observer.cli_home_snapshot(self.manifest, home)
+                path.write_bytes(b"changed")
+                self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
+                path.write_bytes(b"original")
+                self.assertEqual(observer.cli_home_snapshot(self.manifest, home), before)
+                path.unlink()
+                self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
+
+    def test_signed_worker_is_required_only_on_the_new_side(self):
+        worker = "elastos-component-worker"
+        self.assertIn(worker, observer.CLI_NATIVE_SETUP)
+        old = {"external": {name: {} for name in observer.CLI_PREVIOUS_COMPONENTS if name != worker}}
+        self.assertNotIn(worker, observer.cli_previous_components(old))
+        old["external"][worker] = {}
+        self.assertIn(worker, observer.cli_previous_components(old))
+
     def test_initial_home_snapshot_preserves_ipfs_provider_and_kubo_bytes(self):
         home, directory, _, _, _, _, _ = self.initial_home_fixture()
         before = observer.cli_home_snapshot(self.manifest, home)
@@ -3432,6 +3458,8 @@ class CliFixtureTests(unittest.TestCase):
                 "previous_release": {"version": pinned},
                 "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
                     "user_data_zero_loss": data,
+                    "crash_rollback": {"event": "update.rollback.automatic", "from": following, "to": new,
+                                       "elapsed_ms": 1000, "authenticated_health": True, "preserved": True},
                     "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
                     "system": {"did_provider_started": True, "provider_warnings": {"new": []},
                                "published_system": {"phase": "updated", "from": pinned, "to": new},
@@ -3453,6 +3481,17 @@ class CliFixtureTests(unittest.TestCase):
                           "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                       observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
                                                                                  "update": {"from": new, "to": following}}}}}}
+
+    def test_crash_rollback_requires_health_preservation_and_fifteen_second_limit(self):
+        for key, wrong in (("event", "manual"), ("from", "wrong"), ("to", "wrong"), ("elapsed_ms", 15001),
+                           ("elapsed_ms", -1), ("elapsed_ms", True), ("authenticated_health", False), ("preserved", False)):
+            result = self.hop_result()
+            row = result["paths"]["m1-install"]["checks"]["initial-home"]["crash_rollback"]
+            row["elapsed_ms"] = 15000
+            self.assertEqual(observer.cli_check_result(result, result["platform"])["status"], "passed")
+            row[key] = wrong
+            with self.subTest(key=key, wrong=wrong), self.assertRaisesRegex(ValueError, "automatic rollback proof differs"):
+                observer.cli_check_result(result, result["platform"])
 
     def test_check_result_requires_unsigned_rollback_refusal_after_cutover(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
@@ -3610,20 +3649,21 @@ const failures = {profile: /authority changed/, proof_binding_id: /changed accou
   phrase_changed: /authority changed/, salt: /salt/, nonce: /nonce/, encrypted_root_descriptor: /root descriptor/,
   signature: /Profile signature/, salt_changed: /authority changed at cutover/, nonce_changed: /authority changed at cutover/,
   encrypted_root_descriptor_changed: /authority changed at cutover/, signature_changed: /authority changed at cutover/};
-for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
+for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   const retry = corrupt !== null;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
+  process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
   const first = offer("new", "2.0.2", "3.0.0");
   states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
     offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
-    offer("next"), updated("3.0.1")];
+    offer("next"), updated("3.0.1"), offer("next")];
   if (!retry) states.splice(2, 1);
   const run = checkSystemUpdate(page, passkey);
   if (corrupt) await assert.rejects(run, failures[corrupt] ?? /document changed/);
   else {
     await run;
-    assert.deepEqual([reads, writes, "rollback" in rows], [retry ? 5 : 4, 1, retry]);
+    assert.deepEqual([reads, writes, "rollback" in rows], [retry ? 6 : 4, 1, retry]);
     if (retry) console.log(JSON.stringify(rows));
   }
 }
@@ -3636,6 +3676,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
         self.assertNotIn("protector:recovery:owner", raw)
         rows = json.loads(raw)
         self.assertIn("rollback", rows)
+        self.assertEqual(rows.pop("crash"), rows["undo"])
         home = self.hop_result()["paths"]["m1-install"]["checks"]["initial-home"]
         proof = {k: dict(v, sentinels_match=True) for k, v in rows.items()} | {"localhost_file_sha256_matches": True}
         self.assertEqual(proof, home["user_data_zero_loss"])

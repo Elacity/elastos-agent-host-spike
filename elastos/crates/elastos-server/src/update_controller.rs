@@ -57,9 +57,9 @@ const HOST_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_HOST";
 const FILE_MOVE_LOCK: &str = "localhost-file-move.lock";
 const MAX_PRIVATE_JSON: u64 = 256 * 1024;
 const UPDATE_CARRIER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-// Every Home start shares runtime_control::RUNTIME_READY_TIMEOUT. One update is
-// bounded by a candidate start plus one rollback start.
+// Initial and restored Homes keep the 120 s slow-device allowance.
 use crate::runtime_control::RUNTIME_READY_TIMEOUT as READY_TIMEOUT;
+const CANDIDATE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 // This budget covers the original rollback and every later recovery run.
 const PREVIOUS_START_ATTEMPTS: usize = 2;
 const RECOVERY_ATTEMPTS: &str = "recovery-attempts.json";
@@ -1368,11 +1368,12 @@ impl Controller {
                 &expected,
                 &format!("Home {} start", source.installed_version),
             )?;
-            let ready = self.wait_ready(
+            let ready = self.supervise_new_generation_until_ready(
                 &generation,
                 &source.installed_version,
                 &expected,
                 READY_TIMEOUT,
+                self.readiness_now(),
             );
             note_while_starting(ready, |seconds| {
                 println!("Still starting Home ({seconds} s)...")
@@ -1426,13 +1427,17 @@ impl Controller {
         Ok(())
     }
 
-    async fn wait_ready(
+    async fn supervise_new_generation_until_ready(
         &mut self,
         generation: &str,
         version: &str,
         binary_sha256: &str,
         budget: Duration,
+        spawned: tokio::time::Instant,
     ) -> Result<()> {
+        // Each 2 s HTTP request also shares the remaining outer deadline
+        // (15 s for the candidate, 120 s for the previous or initial Home).
+        let deadline = spawned + budget;
         let home_sha256 = home_digest(&self.receipt.data_dir)?;
         let child = self.child.as_ref().context("controller host missing")?;
         let pid = child.pid();
@@ -1442,7 +1447,6 @@ impl Controller {
             .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()?;
-        let deadline = self.readiness_now() + budget;
         #[cfg(all(test, unix))]
         let real_started = std::time::Instant::now();
         loop {
@@ -1494,6 +1498,7 @@ impl Controller {
             .is_ok_and(|proof| proof.is_ok())
                 && child.observed_exit()?.is_none()
                 && process_start(pid).as_deref() == Some(start.as_str())
+                && self.readiness_now() < deadline
             {
                 self.host_ready = true;
                 return Ok(());
@@ -1842,10 +1847,10 @@ impl Controller {
             // release is started again.
             transaction.repair_restart_support(true)?;
             transaction.retire_previous_start()?;
+            crate::update::verify_restart_support(&transaction)?;
         } else {
-            transaction.restore_for_restart()?;
+            transaction.auto_rollback_failed_generation()?;
         }
-        crate::update::verify_restart_support(&transaction)?;
         drop(offline);
         self.start_restored_previous(&transaction).await?;
         crate::update::finish_ready_restart(&transaction)?;
@@ -2033,23 +2038,32 @@ impl crate::update::RestartOwner for Controller {
                 ),
             )?;
             let pid = self.child.as_ref().unwrap().pid();
+            let spawned = self.readiness_now();
             transaction.record_started(
                 &record.generation,
                 pid,
                 process_start(pid).context("Home exited during start")?,
             )?;
-            // Tests shorten only the candidate start; the previous Home keeps its budget.
+            let budget = if previous {
+                READY_TIMEOUT
+            } else {
+                CANDIDATE_READY_TIMEOUT
+            };
             #[cfg(all(test, unix))]
             let budget = self
                 .test_readiness
                 .as_ref()
                 .and_then(|clock| clock.candidate_budget)
                 .filter(|_| !previous)
-                .unwrap_or(READY_TIMEOUT);
-            #[cfg(not(all(test, unix)))]
-            let budget = READY_TIMEOUT;
-            self.wait_ready(&record.generation, version, &expected, budget)
-                .await?;
+                .unwrap_or(budget);
+            self.supervise_new_generation_until_ready(
+                &record.generation,
+                version,
+                &expected,
+                budget,
+                spawned,
+            )
+            .await?;
             Ok(())
         })
     }
@@ -2505,6 +2519,20 @@ pub(crate) fn installed_host_binary(data_dir: &Path) -> Result<Option<PathBuf>> 
         );
     }
     Ok(Some(receipt.binary))
+}
+
+// A separate, replaceable receipt keeps legacy status readers compatible.
+pub(crate) fn record_automatic_rollback(data: &Path, record: &RestartRecord) -> Result<()> {
+    write_private(
+        &controller_directory(data)?.join("last-rollback.json"),
+        &serde_json::json!({
+            "event": "update.rollback.automatic",
+            "request_id": record.plan.request_id,
+            "generation": record.generation,
+            "from": record.plan.candidate_version,
+            "to": record.plan.previous_version,
+        }),
+    )
 }
 
 #[cfg(unix)]

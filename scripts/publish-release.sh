@@ -99,6 +99,7 @@ REQUIRED_SUPPORTED_CAPSULES=(
 )
 SUPPORT_BINARY_ASSETS=(
     shell
+    elastos-component-worker
     localhost-provider
     did-provider
     net-provider
@@ -251,6 +252,10 @@ resolve_capsule_dir() {
     fi
     if [[ -f "elastos/capsules/${capsule}/Cargo.toml" ]] || [[ -f "elastos/capsules/${capsule}/capsule.json" ]]; then
         echo "elastos/capsules/${capsule}"
+        return 0
+    fi
+    if [[ "$capsule" == elastos-component-worker && -f "elastos/crates/${capsule}/Cargo.toml" ]]; then
+        echo "elastos/crates/${capsule}"
         return 0
     fi
     if [[ -f "elastos/tools/${capsule}/Cargo.toml" ]]; then
