@@ -1592,8 +1592,11 @@ async fn pending_case_at(root: &Path, legacy: bool, remove: bool, while_pending:
         assert!(!refused);
     }
     if let Some(result) = result {
+        let (host, result) = result.unwrap();
+        assert_host_exclusive(root);
         assert_eq!(result.is_err(), remove);
         drop(result);
+        drop(host);
         assert!(elastos_server::host_lock::active_host_process(root)
             .unwrap()
             .is_none());
@@ -1650,9 +1653,12 @@ async fn tick_requires_the_completed_marker_without_repairing_roots() {
         fs::remove_file(&marker).unwrap();
         fs::remove_dir(&local).unwrap();
         let (stream, _events) = UnixStream::pair().unwrap();
-        let result = tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
-            .await
-            .unwrap();
+        let (_host, result) =
+            tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_host_exclusive(root);
         assert!(
             !marker.try_exists().unwrap(),
             "tick replaced a completed marker"
@@ -1701,6 +1707,21 @@ async fn closed_home_socket_preserves_the_root_failure() {
     check_pending_root_failure(true).await;
 }
 
+fn assert_host_exclusive(root: &Path) {
+    use elastos_server::host_lock::active_host_process;
+
+    let owner = active_host_process(root)
+        .unwrap()
+        .expect("Home lost its host lock");
+    assert_eq!(owner.pid, std::process::id());
+    assert_eq!(owner.addr, "fixture");
+    let second = fs::File::open(root.join("host-process.lock")).unwrap();
+    assert!(matches!(
+        second.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+}
+
 async fn check_pending_root_failure(close_home: bool) {
     use crate::localhost_file_migration as migration;
 
@@ -1740,7 +1761,16 @@ async fn check_pending_root_failure(close_home: bool) {
     let result = tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
         .await
         .unwrap();
-    let err = result.err().unwrap();
+    let err = if close_home {
+        result.err().unwrap()
+    } else {
+        let (_host, outcome) = result.unwrap();
+        assert_host_exclusive(root);
+        outcome.err().unwrap()
+    };
+    assert!(elastos_server::host_lock::active_host_process(root)
+        .unwrap()
+        .is_none());
     assert!(
         err.to_string().contains("cannot prepare local app folders"),
         "{err}"
@@ -1754,10 +1784,13 @@ async fn check_pending_root_failure(close_home: bool) {
     let check = start().await;
     assert!(matches!(check.roots, LocalRoots::Ready(_)));
     let (stream, _peer) = UnixStream::pair().unwrap();
-    tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
-        .await
-        .unwrap()
-        .unwrap();
+    let (_host, outcome) =
+        tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(outcome.unwrap().is_none());
+    assert_host_exclusive(root);
     let key = elastos_identity::load_existing_device_key(root).unwrap();
     assert_eq!(
         fs::read(&marker).unwrap(),
@@ -1827,7 +1860,11 @@ async fn pending_rechecks_after_another_wait_and_stops_on_channel_loss() {
             }
         }
         drop(lease);
-        let result = tokio::time::timeout(LIMIT, ticks).await.unwrap().unwrap();
+        let (host, result) = tokio::time::timeout(LIMIT, ticks)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let err = result.err().unwrap().to_string();
         if fault == "identity" {
             assert_eq!(err, "installed identity changed");
@@ -1842,6 +1879,15 @@ async fn pending_rechecks_after_another_wait_and_stops_on_channel_loss() {
             .unwrap()
             .unwrap();
         assert!(observe_tick(home.path(), &registry, false).await);
+        assert_eq!(
+            elastos_server::local_apps::local_apps_refusal(home.path()).as_deref(),
+            Some("Runtime could not verify local app files. Restore the installed identity and folders, then restart Home.")
+        );
+        assert_host_exclusive(root);
+        drop(host);
+        assert!(elastos_server::host_lock::active_host_process(root)
+            .unwrap()
+            .is_none());
     }
 }
 
@@ -1874,7 +1920,8 @@ async fn checked_helper_keeps_the_derived_configuration_in_runtime() {
     .await
     .unwrap()
     .unwrap();
-    let (mut config, _events) = config.unwrap();
+    assert_host_exclusive(root);
+    let (mut config, _events) = config.unwrap().unwrap();
     let key = elastos_identity::load_existing_device_key(root).unwrap();
     assert!(config.encryption_key == hex::encode(localhost_file_key(&key).unwrap()));
     config.encryption_key.zeroize();

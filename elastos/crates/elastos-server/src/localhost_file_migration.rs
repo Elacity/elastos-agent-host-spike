@@ -140,6 +140,7 @@ thread_local! {
     static PROGRESS_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FILE_KEY_CONFIGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LEGACY_PREPARE_KEY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static RESERVE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1996,6 +1997,8 @@ fn file_key_config(
     device_key: &[u8; 32],
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
     let key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
+    #[cfg(test)]
+    FILE_KEY_CONFIGS.set(FILE_KEY_CONFIGS.get() + 1);
     let file_key = hex::encode(&key[..]);
     Ok(LocalhostBringup::localhost_provider_bridge_config(
         data_dir, file_key, true,
@@ -2009,7 +2012,8 @@ pub(crate) fn migrated_localhost_config(
     data_dir: &Path,
     device_key: &[u8; 32],
     prepare_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
-) -> anyhow::Result<(MarkerPlan, provider::BridgeProviderConfig)> {
+    needs_helper: bool,
+) -> anyhow::Result<(MarkerPlan, Option<provider::BridgeProviderConfig>)> {
     let plan = match prepare_roots {
         None => confirm_completed_marker(data_dir, device_key)?,
         Some(prepare) => migrate_localhost_files_to_file_key(
@@ -2018,7 +2022,32 @@ pub(crate) fn migrated_localhost_config(
             Some(ManagedRoots::Tick(prepare)),
         )?,
     };
-    Ok((plan, file_key_config(data_dir, device_key)?))
+    let config = needs_helper
+        .then(|| file_key_config(data_dir, device_key))
+        .transpose()?;
+    Ok((plan, config))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn no_helper_tick_skips_file_key_config() {
+    use zeroize::Zeroize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let key = [7; 32];
+    let prepare = || {
+        elastos_common::localhost::ensure_file_backed_roots(root)
+            .map(|_| ())
+            .map_err(Into::into)
+    };
+    FILE_KEY_CONFIGS.set(0);
+    let (_, config) = migrated_localhost_config(root, &key, Some(&prepare), false).unwrap();
+    assert_eq!(FILE_KEY_CONFIGS.get(), 0, "NoHelper built a bridge key");
+    assert!(config.is_none());
+    let (_, config) = migrated_localhost_config(root, &key, None, true).unwrap();
+    config.unwrap().encryption_key.zeroize();
+    assert_eq!(FILE_KEY_CONFIGS.get(), 1);
 }
 
 impl LocalhostBringup {

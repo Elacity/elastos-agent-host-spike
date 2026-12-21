@@ -99,7 +99,6 @@ impl ManagedStartup {
             }
         };
         gateway_cmd::verify_ready_after_prepare(&self.root)?;
-        gateway_cmd::verify_auth_audit_after_prepare(&self.root)?;
         if matches!(plan, MarkerPlan::Keep) {
             local_apps::set_local_apps_refusal(&self.root, None);
         }
@@ -160,6 +159,11 @@ impl InitialCheck {
     pub(in crate::server_infra) fn owner_did(&self) -> String {
         elastos_identity::derive_did(&self.key).1
     }
+}
+
+enum Tick {
+    Pending,
+    Ready(Option<BridgeProviderConfig>),
 }
 
 impl ManagedStartup {
@@ -237,7 +241,8 @@ impl ManagedStartup {
         &self,
         first: Option<Zeroizing<[u8; 32]>>,
         completed_marker: bool,
-    ) -> Result<Option<BridgeProviderConfig>> {
+        needs_helper: bool,
+    ) -> Result<Tick> {
         let key = match first {
             Some(key) => key,
             None => self.reload()?,
@@ -252,15 +257,21 @@ impl ManagedStartup {
         } else {
             Some(&prepare)
         };
-        let result = migrated_localhost_config(&self.root, &key, prepare_roots);
+        let result = migrated_localhost_config(&self.root, &key, prepare_roots, needs_helper);
         drop(key);
         let (plan, mut config) = match result {
-            Err(err) if err.to_string() == LOCALHOST_FILES_PENDING_UPDATE => return Ok(None),
+            Err(err) if err.to_string() == LOCALHOST_FILES_PENDING_UPDATE => {
+                return Ok(Tick::Pending)
+            }
             other => other?,
         };
         self.verify_roots(StartupMarker::after_migration(plan))
-            .inspect_err(|_| config.encryption_key.zeroize())?;
-        Ok(Some(config))
+            .inspect_err(|_| {
+                if let Some(config) = &mut config {
+                    config.encryption_key.zeroize();
+                }
+            })?;
+        Ok(Tick::Ready(config))
     }
 }
 
@@ -323,44 +334,54 @@ impl Endpoint {
 
 // Runtime keeps the channel open while the selected helper awaits admission.
 type HelperInput = (BridgeProviderConfig, UnixStream);
+// A delivered refusal leaves Home running. Runtime keeps the guard for
+// both outcomes. Only a channel failure ends this generation.
+type TickOutcome = Result<Option<HelperInput>>;
 
 impl InitialCheck {
     pub(in crate::server_infra) async fn run_ticks(
         self,
         channel: Endpoint,
-    ) -> Result<(FileLock, Option<HelperInput>)> {
+    ) -> Result<(FileLock, TickOutcome)> {
         let startup = self.startup;
         Peer::check_pair(startup.runtime, channel.peer)?;
         let mut events = channel.events()?;
+        let needs_helper = self.helper.is_some();
         let mut first = Some(self.key);
         loop {
             let owner = startup.clone();
             let initial = first.is_some();
             let input = first.take();
-            let result =
-                tokio::task::spawn_blocking(move || owner.tick(input, self.completed_marker))
-                    .await
-                    .context("localhost check stopped")
-                    .and_then(|r| r);
+            let result = tokio::task::spawn_blocking(move || {
+                owner.tick(input, self.completed_marker, needs_helper)
+            })
+            .await
+            .context("localhost check stopped")
+            .and_then(|r| r);
             match result {
-                Ok(Some(config)) if self.helper.is_some() => {
-                    return Ok((self.host, Some((config, events))))
+                Ok(Tick::Ready(Some(config))) => {
+                    return Ok((self.host, Ok(Some((config, events)))))
                 }
-                Ok(Some(mut config)) => {
-                    config.encryption_key.zeroize();
+                Ok(Tick::Ready(None)) => {
                     send_event(&mut events, startup.runtime, LocalhostEvent::Withdraw).await?;
                     local_apps::set_local_apps_refusal(&startup.root, None);
-                    return Ok((self.host, None));
+                    return Ok((self.host, Ok(None)));
                 }
                 Err(err) => {
                     local_apps::set_local_apps_refusal(&startup.root, Some(STOPPED.into()));
-                    let _ = send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await;
-                    return Err(err);
+                    if send_event(&mut events, startup.runtime, LocalhostEvent::Refused)
+                        .await
+                        .is_err()
+                    {
+                        // Preserve the original check failure on disconnect.
+                        return Err(err);
+                    }
+                    return Ok((self.host, Err(err)));
                 }
-                Ok(None) if initial => {
+                Ok(Tick::Pending) if initial => {
                     send_event(&mut events, startup.runtime, LocalhostEvent::Pending).await?
                 }
-                Ok(None) => {}
+                Ok(Tick::Pending) => {}
             }
             tokio::select! {
                 _ = events.read_u8() => anyhow::bail!("localhost channel closed or unexpected input"),
