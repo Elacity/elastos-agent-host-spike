@@ -47,6 +47,20 @@ pub const RUNTIME_KIND_GATEWAY: &str = "gateway";
 pub const RUNTIME_KIND_MANAGED_IDENTITY: &str = "managed-identity";
 pub const RUNTIME_KIND_MANAGED_CHAT: &str = "managed-chat";
 pub const RUNTIME_KIND_MANAGED_HOME: &str = "managed-home";
+pub fn serve_is_subordinate_runtime() -> bool {
+    std::env::var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
+        .ok()
+        .as_deref()
+        == Some("1")
+        || std::env::var("ELASTOS_RUNTIME_KIND")
+            .ok()
+            .is_some_and(|kind| {
+                matches!(
+                    kind.as_str(),
+                    RUNTIME_KIND_MANAGED_IDENTITY | RUNTIME_KIND_MANAGED_CHAT
+                )
+            })
+}
 pub const OPERATOR_RUNTIME_REQUIRED_MESSAGE: &str =
     "This command requires a running runtime.\n\n  elastos serve\n\nThen run this command again.";
 pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TERMINAL";

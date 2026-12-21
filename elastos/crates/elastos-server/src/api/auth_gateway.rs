@@ -4119,7 +4119,7 @@ fn create_recovery_kit_for_principal(
         localhost_root,
     )?;
     let wrapped_data_key =
-        crate::auth::encrypt_aes256_gcm_bytes(&wrapping_key, &wrap_nonce, &data_key)?;
+        crate::auth::encrypt_aes256_gcm_bytes(&wrapping_key[..], &wrap_nonce, &data_key)?;
     let data_key_id = crate::auth::principal_data_key_id(&data_key);
     let descriptor = json!({
         "schema": RECOVERY_DESCRIPTOR_SCHEMA,
@@ -5997,6 +5997,7 @@ mod tests {
 
     #[cfg(unix)]
     fn test_gateway_state(data_dir: &std::path::Path) -> GatewayState {
+        crate::auth::archive_custody::unlock_fixture(data_dir);
         GatewayState {
             provider_registry: None,
             collaboration_chat_product_port: None,
@@ -9814,7 +9815,7 @@ mod tests {
         let archive_key_path =
             elastos_common::localhost::rooted_localhost_fs_path(temp.path(), "ElastOS/System/Auth")
                 .unwrap()
-                .join("recovery-archive.key");
+                .join("recovery-archive.key.enc");
         let archive_key_before = std::fs::read(&archive_key_path).unwrap();
         let object_before = std::fs::read(&object_path).unwrap();
 
@@ -10096,6 +10097,8 @@ mod tests {
     #[tokio::test]
     async fn recovery_kit_import_consumes_matching_did_recovery_proof() {
         let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        crate::auth::archive_custody::unlock_fixture(temp.path());
         let state = did_recovery_test_gateway_state(temp.path(), true).await;
         seed_test_passkey_principal(
             &state,
@@ -10955,8 +10958,8 @@ mod tests {
                 bundle: Some(serde_json::json!({
                     "schema": FULL_RECOVERY_BUNDLE_SCHEMA,
                     "bundle_id": "bundle:sec-kit-row",
-                    "principal_id": kit.principal_id,
-                    "localhost_root": kit.localhost_root,
+                    "principal_id": kit.principal_id.clone(),
+                    "localhost_root": kit.localhost_root.clone(),
                     "data_kit": kit,
                     "wallet_recovery_keys": [],
                 })),
@@ -12865,7 +12868,7 @@ mod tests {
             json!({
                 "ceremony_id": begin["ceremony_id"], "response": response,
                 "bundle": {"schema": FULL_RECOVERY_BUNDLE_SCHEMA, "bundle_id": "bundle:only-owner",
-                    "principal_id": kit.principal_id, "localhost_root": kit.localhost_root,
+                    "principal_id": kit.principal_id.clone(), "localhost_root": kit.localhost_root,
                     "data_kit": kit, "wallet_recovery_keys": []},
             }),
         )

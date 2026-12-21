@@ -234,6 +234,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         agents_only: _,
         listener: _,
     } = config;
+    let attach_secret_present = attach_secret.is_some();
     if let Some(home) = data_dir.as_deref() {
         crate::runtime::wire_home_runtime(home, &runtime.plan_book);
     }
@@ -328,15 +329,13 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // Attach endpoint — exchanges local secret for a session token.
     let attach_shells = handlers::attach::AttachShells::default();
     let attach_routes = if let Some(secret) = attach_secret {
-        let attach_state = handlers::attach::AttachState {
-            data_dir: data_dir.clone(),
-            session_registry: session_registry.clone(),
-            secret,
-            shells: attach_shells.clone(),
-        };
-        Router::new()
-            .route("/api/auth/attach", post(handlers::attach::attach))
-            .with_state(attach_state)
+        let secret = zeroize::Zeroizing::new(secret);
+        super::gateway_local_control::attach_router(
+            data_dir.clone(),
+            session_registry.clone(),
+            &secret,
+            attach_shells.clone(),
+        )
     } else {
         Router::new()
     };
@@ -451,6 +450,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
 
     // File-backed localhost routes (require valid session, optional - only if provider_registry is provided)
     // Public contract: rooted `localhost://...` paths.
+    let home_key_dir = local_apps_dir.clone().or_else(|| data_dir.clone());
     let refusal_dir = local_apps_dir.or(data_dir.clone()).unwrap_or_default();
     let storage_routes = if let Some(registry) = provider_registry {
         let storage_state = handlers::storage::ProviderStorageState {
@@ -580,6 +580,22 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     // One read of a resident's stored frame. The shell is the attach shell.
     let frame_routes = resident_frame_routes(runtime, session_registry.clone(), attach_shells);
 
+    let home_key_routes = match home_key_dir {
+        Some(dir)
+            if attach_secret_present
+                && crate::host_lock::process_holds_host_lock(&dir)
+                && !crate::runtime_control::serve_is_subordinate_runtime() =>
+        {
+            super::gateway_local_control::home_key_router(dir)
+                .layer(axum_middleware::from_fn(shell_only_middleware))
+                .layer(axum_middleware::from_fn_with_state(
+                    api_state.clone(),
+                    auth_middleware,
+                ))
+        }
+        _ => Router::new(),
+    };
+
     // Combine all routes
     let mut app = Router::new()
         .merge(public_routes)
@@ -587,6 +603,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(frame_routes)
         .merge(auth_routes)
         .merge(shell_routes)
+        .merge(home_key_routes)
         .merge(orchestrator_routes)
         .merge(supervisor_routes)
         .merge(namespace_routes)
@@ -686,6 +703,7 @@ pub(crate) mod tests {
             local_apps_dir: data_dir.clone(),
             data_dir,
             provider_registry: None,
+            attach_secret: None,
         })
     }
 
@@ -698,6 +716,7 @@ pub(crate) mod tests {
         local_apps_dir: Option<PathBuf>,
         data_dir: Option<PathBuf>,
         provider_registry: Option<Arc<ProviderRegistry>>,
+        attach_secret: Option<String>,
     }
 
     fn build_test_router(config: TestRouterConfig) -> Router {
@@ -719,7 +738,7 @@ pub(crate) mod tests {
             tls_config: None,
             supervisor: None,
             ready_tx: None,
-            attach_secret: None,
+            attach_secret: config.attach_secret,
             host_helpers: Vec::new(),
             agents_only: false,
             listener: None,
@@ -901,6 +920,7 @@ pub(crate) mod tests {
             local_apps_dir: Some(home.path().to_path_buf()),
             data_dir: Some(public.path().to_path_buf()),
             provider_registry: Some(Arc::new(ProviderRegistry::new())),
+            attach_secret: None,
         });
         let response = app
             .oneshot(
@@ -1087,5 +1107,293 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"public-asset");
+    }
+
+    #[tokio::test]
+    async fn microvm_serve_without_attach_secret_does_not_mount_home_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock =
+            crate::host_lock::acquire_host_process_lock(dir.path(), "serve", "fixture").unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let app = test_server(
+            runtime,
+            sessions,
+            manager,
+            store,
+            pending,
+            Some(dir.path().to_path_buf()),
+        );
+        use tower::ServiceExt;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/security/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", shell.token),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn serve_without_host_lock_does_not_mount_home_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let app = build_test_router(TestRouterConfig {
+            runtime,
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            local_apps_dir: Some(dir.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            provider_registry: None,
+            attach_secret: Some("fixture-secret".into()),
+        });
+        use tower::ServiceExt;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/security/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", shell.token),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn subordinate_serve_does_not_mount_home_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock =
+            crate::host_lock::acquire_host_process_lock(dir.path(), "serve", "fixture").unwrap();
+        struct RestoreKind(Option<std::ffi::OsString>);
+        impl Drop for RestoreKind {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("ELASTOS_RUNTIME_KIND", value),
+                    None => std::env::remove_var("ELASTOS_RUNTIME_KIND"),
+                }
+            }
+        }
+        let _restore = RestoreKind(std::env::var_os("ELASTOS_RUNTIME_KIND"));
+        use tower::ServiceExt;
+        for kind in ["managed-chat", "managed-identity"] {
+            std::env::set_var("ELASTOS_RUNTIME_KIND", kind);
+            let storage = Arc::new(
+                elastos_storage::providers::LocalFSProvider::new(
+                    dir.path().join(format!("storage-{kind}")),
+                )
+                .await
+                .unwrap(),
+            );
+            let runtime = Arc::new(Runtime::with_providers_and_component(
+                storage,
+                Vec::new(),
+                None,
+            ));
+            let audit = Arc::new(AuditLog::new());
+            let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+            let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+            let manager = Arc::new(CapabilityManager::new(
+                store.clone(),
+                audit.clone(),
+                Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+            ));
+            let pending = Arc::new(PendingRequestStore::new(audit));
+            let shell = sessions
+                .create_session(elastos_runtime::session::SessionType::Shell, None)
+                .await;
+            let app = build_test_router(TestRouterConfig {
+                runtime,
+                session_registry: sessions,
+                capability_manager: manager,
+                capability_store: store,
+                pending_store: pending,
+                local_apps_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                provider_registry: None,
+                attach_secret: Some("fixture-secret".into()),
+            });
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/security/status")
+                        .header(
+                            axum::http::header::AUTHORIZATION,
+                            format!("Bearer {}", shell.token),
+                        )
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::NOT_FOUND,
+                "{kind} mounted Home security"
+            );
+        }
+        std::env::set_var("ELASTOS_RUNTIME_KIND", "managed-home");
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage-home"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let app = build_test_router(TestRouterConfig {
+            runtime,
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            local_apps_dir: Some(dir.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            provider_registry: None,
+            attach_secret: Some("fixture-secret".into()),
+        });
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/security/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", shell.token),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "standalone managed-home must mount Home security"
+        );
+        std::env::remove_var("ELASTOS_RUNTIME_KIND");
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage-host"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let app = build_test_router(TestRouterConfig {
+            runtime,
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            local_apps_dir: Some(dir.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            provider_registry: None,
+            attach_secret: Some("fixture-secret".into()),
+        });
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/security/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", shell.token),
+                    )
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "the host owner with attach_secret must mount Home security"
+        );
     }
 }

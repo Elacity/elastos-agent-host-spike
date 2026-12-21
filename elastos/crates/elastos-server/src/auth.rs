@@ -37,7 +37,9 @@ use crate::auth_state_files::{
     open_regular_lock_file, regular_file_identity_from_metadata, sync_parent_directory,
     write_secret_bytes_atomic, write_secret_json_atomic, HomeMutexes, RegularFileIdentity,
 };
+use crate::home_key_custody::SecretKey32;
 use crate::host_lock::FileLock;
+use reads::RootDataKey;
 
 pub(crate) mod envelope_bound;
 mod object_adapter;
@@ -126,6 +128,7 @@ pub(crate) mod principal_object_io {
     }
 }
 
+pub(crate) mod archive_custody;
 pub(crate) mod reads;
 #[cfg(unix)]
 pub(crate) mod recovery_archive_custody;
@@ -4553,6 +4556,8 @@ mod owner_enrollment_tests {
 }
 
 pub fn auth_state_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(any(debug_assertions, test))]
+    reads::note_lookup(true);
     rooted_localhost_fs_path(data_dir, AUTH_STATE_ROOT)
         .ok_or_else(|| anyhow!("invalid auth state root"))
         .map(|root| root.join(AUTH_STATE_FILE))
@@ -4803,7 +4808,7 @@ fn open_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if metadata.uid() != unsafe { libc::geteuid() }
             || metadata.nlink() != 1
-            || metadata.permissions().mode() & 0o777 != 0o600
+            || !crate::auth_state_files::is_exact_private_file_mode(metadata.permissions().mode())
         {
             anyhow::bail!("principal-root lifecycle lock must be owner-only with one link");
         }
@@ -4815,19 +4820,21 @@ fn open_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::
 // fences migration and cleanup across processes without re-entering auth's
 // short state lock while protection or receipts are written.
 #[cfg(unix)]
-fn lock_principal_root_lifecycle(data_dir: &Path) -> anyhow::Result<FileLock> {
-    lock_principal_root_lifecycle_file(data_dir, true)
+pub(crate) fn lock_principal_root_lifecycle(data_dir: &Path) -> anyhow::Result<FileLock> {
+    lock_principal_root_lifecycle_file(data_dir, true, FileLock::try_exclusive)
 }
 
 #[cfg(unix)]
-fn lock_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::Result<FileLock> {
+fn lock_principal_root_lifecycle_file<T>(
+    data_dir: &Path,
+    create: bool,
+    acquire: fn(File) -> std::io::Result<T>,
+) -> anyhow::Result<T> {
     let file = open_principal_root_lifecycle_file(data_dir, create)?;
-    #[cfg(unix)]
     let metadata = file.metadata()?;
-    let lock = FileLock::try_exclusive(file).context(
+    let lock = acquire(file).context(
         "another process owns principal-root migration or cleanup; retry after it finishes",
     )?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let path = auth_state_path(data_dir)?.with_file_name(PRINCIPAL_ROOT_LIFECYCLE_LOCK_FILE);
@@ -4841,12 +4848,7 @@ fn lock_principal_root_lifecycle_file(data_dir: &Path, create: bool) -> anyhow::
 }
 
 #[cfg(not(unix))]
-fn lock_principal_root_lifecycle(_data_dir: &Path) -> anyhow::Result<FileLock> {
-    Err(unsupported_on_this_platform())
-}
-
-#[cfg(not(unix))]
-fn lock_principal_root_lifecycle_file(_data_dir: &Path, _create: bool) -> anyhow::Result<FileLock> {
+pub(crate) fn lock_principal_root_lifecycle(_data_dir: &Path) -> anyhow::Result<FileLock> {
     Err(unsupported_on_this_platform())
 }
 
@@ -4944,20 +4946,14 @@ fn mutate_auth_state<T>(
 }
 
 fn recovery_archive_key_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(any(debug_assertions, test))]
+    reads::note_lookup(false);
     Ok(rooted_localhost_fs_path(data_dir, AUTH_STATE_ROOT)
         .ok_or_else(|| anyhow!("invalid auth state root"))?
         .join(RECOVERY_ARCHIVE_KEY_FILE))
 }
 
-#[cfg(unix)]
-pub use recovery_archive_custody::load_or_create_recovery_archive_key;
-
-#[cfg(not(unix))]
-pub fn load_or_create_recovery_archive_key(
-    _data_dir: &Path,
-) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
-    Err(unsupported_on_this_platform())
-}
+pub(crate) use archive_custody::load_or_create_recovery_archive_key;
 
 fn audit_chain_checkpoint(state: &AuthState) -> anyhow::Result<Option<AuditChainCheckpointV1>> {
     let Some(chain_state) = state.audit_chain_state.as_ref() else {
@@ -7043,12 +7039,23 @@ pub(crate) fn principal_root_object_label_never_opens(damage: &PrincipalRootObje
     )
 }
 
-/// Full parse, binding and AES-GCM over an envelope's whole bytes.
+/// The agent signing-key reader takes ownership and immediately wraps
+/// this allocation in Zeroizing. Transfer it without copying its contents.
+#[cfg(unix)]
 pub(crate) fn decrypt_principal_root_object_envelope_bytes(
     data_key: &[u8; 32],
     expected: &PrincipalRootObjectExpectation<'_>,
     bytes: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
+    decrypt_protected_object(data_key, expected, bytes).map(|mut plain| std::mem::take(&mut *plain))
+}
+
+/// Full parse, binding and AES-GCM over an envelope's whole bytes.
+pub(crate) fn decrypt_protected_object(
+    data_key: &[u8; 32],
+    expected: &PrincipalRootObjectExpectation<'_>,
+    bytes: &[u8],
+) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
     let envelope: PrincipalRootObjectEnvelopeV1 = serde_json::from_slice(bytes)?;
     validate_principal_root_object_envelope(
         &envelope,
@@ -7548,21 +7555,20 @@ pub(crate) fn recovery_kit_from_archive(
     if archive.cipher != DEFAULT_PRINCIPAL_ROOT_CIPHER {
         anyhow::bail!("unsupported recovery kit archive cipher");
     }
-    let archive_key = reads::existing_archive_key(data_dir)?;
+    let archive_key = reads::load_existing_recovery_archive_key(data_dir)?;
     let nonce = b64_url_decode(&archive.nonce)?;
     if nonce.len() != 12 {
         anyhow::bail!("recovery kit archive nonce must be 12 bytes");
     }
     let ciphertext = b64_url_decode(&archive.encrypted_recovery_kit)?;
-    let raw = decrypt_aes256_gcm_bytes(&archive_key[..], &nonce, &ciphertext)?;
-    let plaintext = zeroize::Zeroizing::new(raw);
+    let plaintext = decrypt_aes256_gcm_bytes(&archive_key[..], &nonce, &ciphertext)?;
     serde_json::from_slice(&plaintext).map_err(Into::into)
 }
 
-pub(crate) fn verify_recovery_kit_material(kit: &RecoveryKitV1) -> anyhow::Result<()> {
+pub(crate) fn verify_recovery_kit_material(kit: &RecoveryKitV1) -> anyhow::Result<SecretKey32> {
     elastos_runtime::auth::validate_recovery_kit(kit).map_err(anyhow::Error::msg)?;
     let data_key = recovery_kit_data_key(kit)?;
-    let descriptor = decrypt_root_descriptor(kit, &data_key)?;
+    let descriptor = decrypt_root_descriptor(kit, &data_key[..])?;
     if descriptor.get("schema").and_then(Value::as_str) != Some(RECOVERY_DESCRIPTOR_SCHEMA)
         || descriptor.get("principal_id").and_then(Value::as_str) != Some(kit.principal_id.as_str())
         || descriptor.get("localhost_root").and_then(Value::as_str)
@@ -7571,10 +7577,10 @@ pub(crate) fn verify_recovery_kit_material(kit: &RecoveryKitV1) -> anyhow::Resul
     {
         anyhow::bail!("recovery kit root descriptor binding mismatch");
     }
-    Ok(())
+    Ok(data_key)
 }
 
-pub(crate) fn recovery_kit_data_key(kit: &RecoveryKitV1) -> anyhow::Result<[u8; 32]> {
+pub(crate) fn recovery_kit_data_key(kit: &RecoveryKitV1) -> anyhow::Result<SecretKey32> {
     let salt = b64_url_decode(&kit.salt)?;
     let nonce = b64_url_decode(&kit.nonce)?;
     if salt.len() != 32 {
@@ -7590,15 +7596,11 @@ pub(crate) fn recovery_kit_data_key(kit: &RecoveryKitV1) -> anyhow::Result<[u8; 
         &kit.localhost_root,
     )?;
     let wrapped_data_key = b64_url_decode(&kit.wrapped_data_key)?;
-    let data_key = decrypt_aes256_gcm_bytes(&wrapping_key, &nonce, &wrapped_data_key)?;
-    if data_key.len() != 32 {
-        anyhow::bail!("recovered principal data key must be 32 bytes");
-    }
-    if principal_data_key_id(&data_key) != kit.data_key_id {
+    let raw = decrypt_aes256_gcm_bytes(&wrapping_key[..], &nonce, &wrapped_data_key)?;
+    let key = SecretKey32::from_slice(&raw, "recovered principal data key must be 32 bytes")?;
+    if principal_data_key_id(&key[..]) != kit.data_key_id {
         anyhow::bail!("recovery kit data key binding mismatch");
     }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&data_key);
     Ok(key)
 }
 
@@ -7607,13 +7609,13 @@ pub(crate) fn derive_recovery_wrapping_key(
     salt: &[u8],
     principal_id: &str,
     localhost_root: &str,
-) -> anyhow::Result<[u8; 32]> {
+) -> anyhow::Result<SecretKey32> {
     let hk = Hkdf::<Sha256>::new(Some(salt), recovery_phrase.as_bytes());
-    let mut key = [0u8; 32];
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
     let info = format!("elastos:root-recovery:v1:{principal_id}:{localhost_root}");
-    hk.expand(info.as_bytes(), &mut key)
+    hk.expand(info.as_bytes(), key.as_mut_slice())
         .map_err(|_| anyhow!("recovery key derivation failed"))?;
-    Ok(key)
+    Ok(SecretKey32::from_zeroizing(key))
 }
 
 pub(crate) fn encrypt_aes256_gcm_bytes(
@@ -7628,7 +7630,7 @@ pub(crate) fn decrypt_aes256_gcm_bytes(
     key: &[u8],
     nonce: &[u8],
     ciphertext: &[u8],
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
     decrypt_aes256_gcm_bytes_with_aad(key, nonce, ciphertext, &[])
 }
 
@@ -8059,9 +8061,7 @@ pub fn commit_recovered_root_reassignment(
     let (_, runtime_did) = elastos_identity::load_or_create_did(data_dir)?;
     verify_audit_event_signature(&signed_audit_event, &runtime_did)?;
 
-    // Set only when this commit created the archive key: the archive it sealed.
-    let created_archive_key = std::cell::Cell::new(None::<String>);
-    let result = mutate_auth_state(data_dir, |state| {
+    mutate_auth_state(data_dir, |state| {
         normalize_principal_records(state);
         ensure_recovered_root_reassignable_in_state(
             state,
@@ -8127,17 +8127,6 @@ pub fn commit_recovered_root_reassignment(
             stored.principal_id != protection.principal_id
                 || stored.localhost_root != protection.localhost_root
         });
-        if attach_recovery_archive(data_dir, &mut protection, &kit)? {
-            created_archive_key.set(
-                protection
-                    .protectors
-                    .iter()
-                    .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
-                    .and_then(|protector| protector.archive.as_ref())
-                    .map(|archive| archive.encrypted_recovery_kit.clone()),
-            );
-        }
-        state.principal_root_protections.push(protection);
         state.sessions.push(StoredAuthSession {
             grant: replacement_grant,
             revoked_at: None,
@@ -8148,43 +8137,18 @@ pub fn commit_recovered_root_reassignment(
             RecoveryReassignmentTestFault::AuditChainRejection,
         )?;
         push_audit_event(data_dir, state, signed_audit_event)?;
+        attach_recovery_archive(data_dir, &mut protection, &kit)?;
+        state.principal_root_protections.push(protection);
         Ok(record)
-    });
-    if let (Err(_), Some(sealed)) = (&result, created_archive_key.take()) {
-        // This commit created the archive key and then failed. Remove the key
-        // only if the auth file on disk does not reference its archive: a
-        // failure after the auth write (for example the checkpoint) has
-        // already committed it. An unreadable file keeps the key.
-        let durable = load_auth_state_unverified(data_dir)
-            .map(|raw| {
-                raw.into_iter().any(|state| {
-                    state.principal_root_protections.iter().any(|protection| {
-                        protection.protectors.iter().any(|protector| {
-                            protector
-                                .archive
-                                .as_ref()
-                                .is_some_and(|archive| archive.encrypted_recovery_kit == sealed)
-                        })
-                    })
-                })
-            })
-            .unwrap_or(true);
-        if !durable {
-            let _ = std::fs::remove_file(recovery_archive_key_path(data_dir)?);
-        }
-    }
-    result
+    })
 }
 
-/// Seal the Kit into the protection's Recovery Kit protector. Returns whether
-/// this call created the Home's recovery archive key.
+/// Seal the Kit using the unlocked Home's existing archive key.
 pub(crate) fn attach_recovery_archive(
     data_dir: &Path,
     protection: &mut PrincipalRootProtectionV1,
     kit: &RecoveryKitV1,
-) -> anyhow::Result<bool> {
-    let path = recovery_archive_key_path(data_dir)?;
-    let created = !path.with_extension("key.enc").try_exists()? && !path.is_file();
+) -> anyhow::Result<()> {
     let archive = recovery_archive_from_kit(data_dir, kit)?;
     protection
         .protectors
@@ -8192,7 +8156,7 @@ pub(crate) fn attach_recovery_archive(
         .find(|protector| protector.kind == PrincipalRootProtectorKind::RecoveryKit)
         .ok_or_else(|| anyhow!("candidate protection has no Recovery Kit protector"))?
         .archive = Some(archive);
-    Ok(created)
+    Ok(())
 }
 
 fn validate_recovery_replacement_grant(
@@ -9071,7 +9035,7 @@ pub fn now_ts() -> u64 {
 pub(crate) fn principal_root_data_key_from_protection(
     data_dir: &Path,
     protection: &PrincipalRootProtectionV1,
-) -> anyhow::Result<[u8; 32]> {
+) -> anyhow::Result<RootDataKey> {
     if protection.crypto.cipher != DEFAULT_PRINCIPAL_ROOT_CIPHER {
         anyhow::bail!("unsupported principal-root cipher");
     }
@@ -9084,14 +9048,14 @@ pub(crate) fn principal_root_data_key_from_protection(
     }
     let archive = reads::recovery_kit_archive(protection)?;
     let kit = recovery_kit_from_archive(data_dir, archive)?;
-    verify_recovery_kit_material(&kit)?;
+    let key = RootDataKey::from_secret(verify_recovery_kit_material(&kit)?);
     if kit.principal_id != protection.principal_id
         || kit.localhost_root != protection.localhost_root
         || kit.data_key_id != protection.data_key_id
     {
         anyhow::bail!("recovery kit archive is not bound to this principal root");
     }
-    recovery_kit_data_key(&kit)
+    Ok(key)
 }
 
 /// An agent's data key, opened from the wrap its own stored protection holds.
@@ -9099,7 +9063,7 @@ pub(crate) fn principal_root_data_key_from_protection(
 pub(crate) fn open_agent_root_data_key(
     data_dir: &Path,
     protection: &PrincipalRootProtectionV1,
-) -> anyhow::Result<[u8; 32]> {
+) -> anyhow::Result<RootDataKey> {
     let (owner_id, nonce, wrapped) = crate::agents::stored_wrap(data_dir, protection)?;
     let owner_root =
         principal_stored_localhost_root(Some(data_dir), &owner_id).map_err(anyhow::Error::msg)?;
@@ -9107,12 +9071,11 @@ pub(crate) fn open_agent_root_data_key(
         .ok_or_else(|| anyhow!("agent's owner holds no storage protection"))?;
     let key = decrypt_aes256_gcm_bytes(wrap_key.as_slice(), &nonce, &wrapped)
         .map_err(|_| anyhow!("principal-root decrypt failed"))?;
-    if principal_data_key_id(&key) != protection.data_key_id {
+    let key = RootDataKey::new(key, "agent data key has the wrong length")?;
+    if principal_data_key_id(&key[..]) != protection.data_key_id {
         anyhow::bail!("agent data key does not match its protection");
     }
-    key.as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("agent data key has the wrong length"))
+    Ok(key)
 }
 
 /// What an owner-root wrap key is derived for. Each part is length-prefixed
@@ -9130,12 +9093,11 @@ pub(crate) fn owner_root_wrap_key(
     owner_id: &str,
     owner_root: &str,
     agent: &PrincipalRootProtectionV1,
-) -> anyhow::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+) -> anyhow::Result<Option<SecretKey32>> {
     let Some(owner) = load_principal_root_protection(data_dir, owner_id, owner_root)? else {
         return Ok(None);
     };
-    let owner_key =
-        zeroize::Zeroizing::new(principal_root_data_key_from_protection(data_dir, &owner)?);
+    let owner_key = principal_root_data_key_from_protection(data_dir, &owner)?;
     let mut info = Vec::new();
     for part in [
         OWNER_ROOT_WRAP_INFO,
@@ -9151,7 +9113,7 @@ pub(crate) fn owner_root_wrap_key(
     Hkdf::<Sha256>::new(None, owner_key.as_slice())
         .expand(&info, key.as_mut_slice())
         .map_err(|_| anyhow!("owner-root wrap key derivation failed"))?;
-    Ok(Some(key))
+    Ok(Some(SecretKey32::from_zeroizing(key)))
 }
 
 /// Checks the object URI against the root the minted kind owns. The caller
@@ -10332,7 +10294,7 @@ pub(crate) fn decrypt_aes256_gcm_bytes_with_aad(
     nonce: &[u8],
     ciphertext: &[u8],
     aad: &[u8],
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
     let cipher = Aes256Gcm::new_from_slice(key)?;
     cipher
         .decrypt(
@@ -10342,6 +10304,7 @@ pub(crate) fn decrypt_aes256_gcm_bytes_with_aad(
                 aad,
             },
         )
+        .map(zeroize::Zeroizing::new)
         .map_err(|_| anyhow!("principal-root decrypt failed"))
 }
 
@@ -10401,7 +10364,8 @@ fn migrate_principal_root_objects_offline_locked(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if plan_metadata.permissions().mode() & 0o077 != 0 {
+        if !crate::auth_state_files::is_exact_private_file_mode(plan_metadata.permissions().mode())
+        {
             anyhow::bail!("principal-root migration plan must be owner-only");
         }
     }
@@ -10960,7 +10924,7 @@ fn decrypt_migrated_principal_root_object(
     protection: &PrincipalRootProtectionV1,
     data_key: &[u8; 32],
     plaintext_sha256: &str,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
     let envelope: PrincipalRootObjectEnvelopeV1 = serde_json::from_slice(encrypted)?;
     validate_principal_root_object_envelope(
         &envelope,
@@ -10992,7 +10956,7 @@ fn decrypt_migration_backup(
     object: &PrincipalRootMigrationJournalObjectV1,
     protection: &PrincipalRootProtectionV1,
     data_key: &[u8; 32],
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
     decrypt_migrated_principal_root_object(
         bytes,
         &journal.principal_id,
@@ -11117,7 +11081,7 @@ fn recover_principal_root_migration_journal(data_dir: &Path) -> anyhow::Result<b
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
+        if !crate::auth_state_files::is_exact_private_file_mode(metadata.permissions().mode()) {
             anyhow::bail!("principal-root migration journal must be owner-only");
         }
     }
@@ -11210,7 +11174,9 @@ fn write_principal_root_migration_receipt(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if metadata.permissions().mode() & 0o077 != 0 {
+                if !crate::auth_state_files::is_exact_private_file_mode(
+                    metadata.permissions().mode(),
+                ) {
                     anyhow::bail!("principal-root migration receipt must be owner-only");
                 }
             }
@@ -11325,7 +11291,7 @@ fn restore_journal_plaintext_object(
         anyhow::bail!("principal-root migration backup hash mismatch");
     }
     let plaintext = if journal.schema == LEGACY_PRINCIPAL_ROOT_MIGRATION_JOURNAL_SCHEMA {
-        backup
+        zeroize::Zeroizing::new(backup)
     } else {
         let protection = load_principal_root_protection(
             data_dir,
@@ -11529,7 +11495,7 @@ pub(crate) fn reconcile_legacy_principal_root_migration(
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if metadata.uid() != unsafe { libc::geteuid() }
             || metadata.nlink() != 1
-            || metadata.permissions().mode() & 0o077 != 0
+            || !crate::auth_state_files::is_exact_private_file_mode(metadata.permissions().mode())
         {
             anyhow::bail!("legacy migration plan must be owner-only with one link");
         }
@@ -12075,7 +12041,7 @@ fn read_migration_cleanup_file(
         let metadata = file.metadata()?;
         if !metadata.is_file()
             || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.permissions().mode() & 0o077 != 0
+            || !crate::auth_state_files::is_exact_private_file_mode(metadata.permissions().mode())
             || metadata.nlink() != 1
             || metadata.len() > limit
         {
@@ -12821,7 +12787,8 @@ pub(crate) fn store_test_principal_root_protection_for(
     let wrapping_key =
         derive_recovery_wrapping_key(&recovery_phrase, &salt, principal_id, &localhost_root)
             .unwrap();
-    let wrapped_data_key = encrypt_aes256_gcm_bytes(&wrapping_key, &wrap_nonce, &data_key).unwrap();
+    let wrapped_data_key =
+        encrypt_aes256_gcm_bytes(&wrapping_key[..], &wrap_nonce, &data_key).unwrap();
     let data_key_id = principal_data_key_id(&data_key);
     let descriptor = serde_json::json!({
         "schema": RECOVERY_DESCRIPTOR_SCHEMA,
@@ -12858,6 +12825,8 @@ pub(crate) fn store_test_principal_root_protection_for(
         instructions: vec!["Test recovery kit.".to_string()],
     };
     verify_recovery_kit_material(&kit).unwrap();
+    #[cfg(unix)]
+    recovery_archive_custody::unlock_fixture(data_dir);
     let archive = recovery_archive_from_kit(data_dir, &kit).unwrap();
     let protection = PrincipalRootProtectionV1 {
         schema: elastos_runtime::auth::PRINCIPAL_ROOT_PROTECTION_SCHEMA.to_string(),
@@ -12867,7 +12836,7 @@ pub(crate) fn store_test_principal_root_protection_for(
         crypto,
         protectors: vec![elastos_runtime::auth::PrincipalRootProtectorV1 {
             profile_coverage: None,
-            protector_id: kit.protector_id,
+            protector_id: kit.protector_id.clone(),
             kind: PrincipalRootProtectorKind::RecoveryKit,
             label: "Test Recovery Kit".to_string(),
             subject: None,
@@ -12876,9 +12845,9 @@ pub(crate) fn store_test_principal_root_protection_for(
             envelope: Some(elastos_runtime::auth::PrincipalRootProtectorEnvelopeV1 {
                 cipher: DEFAULT_PRINCIPAL_ROOT_CIPHER.to_string(),
                 kdf: "hkdf-sha256".to_string(),
-                salt: kit.salt,
-                nonce: kit.nonce,
-                wrapped_data_key: kit.wrapped_data_key,
+                salt: kit.salt.clone(),
+                nonce: kit.nonce.clone(),
+                wrapped_data_key: kit.wrapped_data_key.clone(),
             }),
             archive: Some(archive),
         }],
@@ -14306,14 +14275,7 @@ pub(crate) mod tests {
         let recovered_root = reassignment.recovered_localhost_root.clone();
         let protection = serde_json::to_value(&reassignment.protection).unwrap();
         let audit = serde_json::to_value(&reassignment.signed_audit_event).unwrap();
-        let admin = upsert_principal_for_binding_as_role(
-            data_dir.path(),
-            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
-            "person:local:home-admin".to_string(),
-            RuntimePrincipalRole::Admin,
-            10,
-        )
-        .unwrap();
+        let admin = import_admin(data_dir.path());
         let kit = serde_json::to_value(&reassignment.kit).unwrap();
         let before = load_auth_state(data_dir.path()).unwrap();
         let device_key_path = elastos_identity::device_key_path(data_dir.path());
@@ -14521,26 +14483,30 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    fn import_admin(dir: &Path) -> PrincipalRecord {
+        upsert_principal_for_binding_as_role(
+            dir,
+            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
+            "person:local:home-admin".to_string(),
+            RuntimePrincipalRole::Admin,
+            10,
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn recovered_root_reassignment_refused_at_commit_leaves_no_archive_key() {
         for case in ["importer-revoked", "audit-rejected"] {
             let data_dir = tempfile::tempdir().unwrap();
             let (reassignment, current, _) = recovered_root_reassignment_fixture(data_dir.path());
-            upsert_principal_for_binding_as_role(
-                data_dir.path(),
-                passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
-                "person:local:home-admin".to_string(),
-                RuntimePrincipalRole::Admin,
-                10,
-            )
-            .unwrap();
+            import_admin(data_dir.path());
             match case {
                 // Revoked after the route's pre-check, before the commit.
                 "importer-revoked" => {
                     revoke_passkey_binding(data_dir.path(), &current.proof_binding_id, now_ts())
                         .unwrap();
                 }
-                // Refused after the archive was sealed inside the commit.
                 "audit-rejected" => inject_recovery_reassignment_test_fault(
                     data_dir.path(),
                     RecoveryReassignmentTestFault::AuditChainRejection,
@@ -14548,7 +14514,6 @@ pub(crate) mod tests {
                 _ => unreachable!(),
             }
             let key_path = recovery_archive_key_path(data_dir.path()).unwrap();
-            std::fs::remove_file(&key_path).unwrap();
             let auth_path = auth_state_path(data_dir.path()).unwrap();
             let before = std::fs::read(&auth_path).unwrap();
 
@@ -14564,18 +14529,10 @@ pub(crate) mod tests {
     fn recovered_root_reassignment_keeps_archive_key_once_auth_state_is_written() {
         let data_dir = tempfile::tempdir().unwrap();
         let (reassignment, _, _) = recovered_root_reassignment_fixture(data_dir.path());
-        upsert_principal_for_binding_as_role(
-            data_dir.path(),
-            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
-            "person:local:home-admin".to_string(),
-            RuntimePrincipalRole::Admin,
-            10,
-        )
-        .unwrap();
+        import_admin(data_dir.path());
         let principal_id = reassignment.recovered_principal_id.clone();
         let localhost_root = reassignment.recovered_localhost_root.clone();
         let key_path = recovery_archive_key_path(data_dir.path()).unwrap();
-        std::fs::remove_file(&key_path).unwrap();
         // The auth file is written, then a later step (the checkpoint) fails.
         inject_recovery_reassignment_test_fault(
             data_dir.path(),
@@ -14594,7 +14551,7 @@ pub(crate) mod tests {
                 stored.principal_id == principal_id && stored.localhost_root == localhost_root
             })
             .unwrap();
-        assert!(key_path.exists(), "the written archive must stay readable");
+        assert!(key_path.with_extension("key.enc").exists() && !key_path.exists());
         recovery_kit_from_archive(
             data_dir.path(),
             protection.protectors[0].archive.as_ref().unwrap(),
@@ -17354,7 +17311,9 @@ pub(crate) mod tests {
         let backup = std::fs::read(&object.backup_path).unwrap();
         assert_eq!(sha256_label(&backup), object.backup_sha256);
         assert_eq!(
-            decrypt_migration_backup(&backup, &journal, object, &protection, &data_key).unwrap(),
+            decrypt_migration_backup(&backup, &journal, object, &protection, &data_key)
+                .unwrap()
+                .as_slice(),
             fixture.plaintexts[0]
         );
         assert!(fixture
@@ -17588,7 +17547,7 @@ pub(crate) mod tests {
     #[test]
     fn principal_root_lifecycle_lock_rejects_links_and_unsafe_mode() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        for kind in ["symlink", "hardlink", "mode"] {
+        for kind in ["symlink", "hardlink", "mode", "special"] {
             let dir = tempfile::tempdir().unwrap();
             let path = auth_state_path(dir.path())
                 .unwrap()
@@ -17599,10 +17558,10 @@ pub(crate) mod tests {
             match kind {
                 "symlink" => symlink(&target, &path).unwrap(),
                 "hardlink" => std::fs::hard_link(&target, &path).unwrap(),
-                "mode" => {
+                "mode" | "special" => {
+                    let mode = if kind == "special" { 0o1600 } else { 0o644 };
                     write_owner_only_new_file(&path, b"").unwrap();
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-                        .unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
                 }
                 _ => unreachable!(),
             }
@@ -21393,14 +21352,7 @@ pub(crate) mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let (reassignment, _, _) = recovered_root_reassignment_fixture(data_dir.path());
         insert_test_agent(data_dir.path());
-        upsert_principal_for_binding_as_role(
-            data_dir.path(),
-            passkey_binding_with_credential("credential-home-admin", 1, 10, 10),
-            "person:local:home-admin".to_string(),
-            RuntimePrincipalRole::Admin,
-            10,
-        )
-        .expect("account upsert of a person succeeds");
+        import_admin(data_dir.path());
         commit_recovered_root_reassignment(data_dir.path(), reassignment)
             .expect("recovered root reassignment of a person succeeds");
     }

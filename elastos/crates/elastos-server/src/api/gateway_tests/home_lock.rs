@@ -26,6 +26,15 @@ fn plain_key(dir: &Path) -> std::path::PathBuf {
         .join("recovery-archive.key")
 }
 
+// Model a pre-migration Home. The production writer only accepts wrapped keys.
+fn seed_legacy_key(path: &Path) {
+    use std::io::Write;
+    crate::auth_state_files::open_new_secret_file(path)
+        .unwrap()
+        .write_all(&[9; 32])
+        .unwrap();
+}
+
 async fn send(
     dir: &Path,
     method: &str,
@@ -140,7 +149,7 @@ async fn wrap_keys_preserves_the_object_provider_key() {
     prepare(dir);
     let owner = passkey_authority(dir);
     let plain = plain_key(dir);
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9u8; 32]).unwrap();
+    seed_legacy_key(&plain);
     let (status, text) = send(
         dir,
         "POST",
@@ -151,6 +160,8 @@ async fn wrap_keys_preserves_the_object_provider_key() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(text.contains("wrap-keys"), "{text}");
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    assert_eq!(std::fs::read(&plain).unwrap(), [9; 32]);
     assert!(!plain.with_extension("key.enc").exists());
     let (status, _) = send(
         dir,
@@ -161,6 +172,7 @@ async fn wrap_keys_preserves_the_object_provider_key() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
     assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
     assert!(!plain.with_extension("key.enc").exists());
 }
@@ -301,7 +313,7 @@ fn wrap_refuses_an_owner_revoked_during_derivation() {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("x-elastos-home-token", token.parse().unwrap());
     let plain = plain_key(dir);
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    seed_legacy_key(&plain);
     let authorize = || {
         crate::api::home_lock_gateway::owner_session(dir, &headers, true)
             .map(|session| session.principal_id().to_owned())
@@ -310,6 +322,7 @@ fn wrap_refuses_an_owner_revoked_during_derivation() {
     let result = wrap(dir, Revoke(dir, &owner.session_id), authorize);
     assert!(authorize().is_err());
     assert!(result.is_err(), "wrap must recheck the signing session");
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
     assert!(!plain.with_extension("key.enc").exists());
     assert_eq!(std::fs::read(plain).unwrap(), [9; 32]);
 }
@@ -600,10 +613,11 @@ async fn signed_cli_grant_operates_the_gateway_vault() {
     );
     let token = super::issue_home_cli_launch_grant_for_context(dir, &context).unwrap();
     let plain = plain_key(dir);
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    seed_legacy_key(&plain);
     for (action, grant, expected) in [
         ("wrap-keys", "unsigned", StatusCode::FORBIDDEN),
         ("wrap-keys", &token, StatusCode::OK),
+        ("wrap-keys", &token, StatusCode::UNPROCESSABLE_ENTITY),
         ("wrap-keys", &token, StatusCode::OK),
         ("unlock", &token, StatusCode::OK),
         ("lock", &token, StatusCode::OK),
@@ -621,7 +635,28 @@ async fn signed_cli_grant_operates_the_gateway_vault() {
             .unwrap();
         assert_eq!(response.status(), expected, "{action}");
         assert_eq!(crate::HomeKeyVault::is_unlocked(dir), action == "unlock");
-        assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
+        if expected == StatusCode::FORBIDDEN {
+            assert_eq!(std::fs::read(&plain).unwrap(), [9; 32]);
+            assert!(!plain.with_extension("key.enc").exists());
+            continue;
+        }
+        assert!(!plain.try_exists().unwrap());
+        assert!(plain.with_extension("key.enc").is_file());
+        if expected == StatusCode::UNPROCESSABLE_ENTITY {
+            let body = axum::body::to_bytes(response.into_body(), 256)
+                .await
+                .unwrap();
+            assert_eq!(body, "This Home has no plaintext recovery key to wrap");
+            // Repeat the signed wrap with a restored copy beside the envelope.
+            seed_legacy_key(&plain);
+            continue;
+        }
+        if action == "unlock" {
+            assert_eq!(
+                crate::HomeKeyVault::archive_key(dir).unwrap().as_ref(),
+                &[9; 32]
+            );
+        }
         if expected.is_success() {
             let status = crate::api::home_lock_gateway::home_lock_status(dir).unwrap();
             if action == "wrap-keys" {
@@ -632,7 +667,8 @@ async fn signed_cli_grant_operates_the_gateway_vault() {
                 crate::auth::verify_auth_audit_chain_ready(dir).unwrap();
             }
             assert_eq!(status.kek_backend, "passphrase-argon2id");
-            assert!(status.legacy_plaintext_keys_present);
+            assert_eq!(status.locked, action != "unlock");
+            assert!(!status.legacy_plaintext_keys_present);
         }
     }
 }
@@ -818,7 +854,7 @@ async fn gateway_unlock_refuses_to_mint_or_wrap_when_the_envelope_is_absent() {
             Some(&|| Ok("auth:owner-session".to_string())),
         )
     };
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9u8; 32]).unwrap();
+    seed_legacy_key(&plain);
     let error = open(dir).unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -835,13 +871,17 @@ async fn gateway_unlock_refuses_to_mint_or_wrap_when_the_envelope_is_absent() {
     assert!(!plain.exists(), "owner unlock created a plaintext key");
     assert!(!crate::HomeKeyVault::is_unlocked(dir));
 
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9u8; 32]).unwrap();
+    seed_legacy_key(&plain);
     unlock_phrase(dir);
     crate::HomeKeyVault::lock(dir);
     assert!(enc.exists());
     open(dir).unwrap();
     assert!(crate::HomeKeyVault::is_unlocked(dir));
-    assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
+    assert_eq!(
+        crate::HomeKeyVault::archive_key(dir).unwrap().as_ref(),
+        &[9; 32]
+    );
+    assert!(!plain.try_exists().unwrap());
     crate::HomeKeyVault::lock(dir);
 }
 
@@ -912,11 +952,11 @@ async fn lock_status_matches_archive_reads_and_fails_closed_for_unsupported_keys
     crate::auth_state_files::ensure_regular_auth_parent(dir, plain.parent().unwrap()).unwrap();
     for (backend, legacy, locked) in [
         ("none", false, false),
-        ("legacy-plaintext", true, false),
+        ("legacy-plaintext", true, true),
         ("unsupported", true, true),
     ] {
         if backend == "legacy-plaintext" {
-            crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+            seed_legacy_key(&plain);
         } else if backend == "unsupported" {
             crate::auth_state_files::write_secret_bytes_atomic(&enc, b"unsupported").unwrap();
         }
@@ -928,10 +968,15 @@ async fn lock_status_matches_archive_reads_and_fails_closed_for_unsupported_keys
                 "locked": locked, "kek_backend": backend, "legacy_plaintext_keys_present": legacy
             })
         );
-        assert_eq!(
-            crate::auth::reads::archive_key_state(dir).unwrap().locked,
-            locked
-        );
+        let state = crate::auth::reads::archive_key_state(dir);
+        if backend == "unsupported" {
+            let error = state.err().expect("invalid envelope must refuse reads");
+            assert!(error.is::<crate::home_key_custody::CustodyError>());
+            assert_eq!(error.to_string(), "invalid wrapped key");
+        } else {
+            assert_eq!(state.unwrap().locked, locked);
+        }
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
     }
 }
 
@@ -1023,7 +1068,7 @@ async fn stopped_gateway_refuses_all_key_changes_without_touching_the_next_vault
     let owner = passkey_authority(dir);
     let token = super::owner_cli_home_launch_grant(dir, &owner);
     let plain = plain_key(dir);
-    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    seed_legacy_key(&plain);
     let tasks = crate::api::home_lock_gateway::KeyTasks::default();
     let app = super::super::gateway_routes(
         test_state(dir),
@@ -1035,6 +1080,8 @@ async fn stopped_gateway_refuses_all_key_changes_without_touching_the_next_vault
     for action in ["wrap-keys", "lock", "unlock"] {
         if action == "lock" {
             assert!(!plain.with_extension("key.enc").exists());
+            assert_eq!(std::fs::read(&plain).unwrap(), [9; 32]);
+            assert!(!crate::HomeKeyVault::is_unlocked(dir));
             unlock_phrase(dir);
         }
         let response = app
@@ -1058,6 +1105,7 @@ async fn stopped_gateway_refuses_all_key_changes_without_touching_the_next_vault
             .await
             .unwrap();
         assert_eq!(body, "The Home gateway is shutting down");
+        assert_eq!(crate::HomeKeyVault::is_unlocked(dir), action != "wrap-keys");
         assert!(
             crate::api::home_lock_gateway::is_displayable_home_lock_error(
                 std::str::from_utf8(&body).unwrap()
