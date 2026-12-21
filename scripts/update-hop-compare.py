@@ -3784,6 +3784,8 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     need(cli_process_identity(process.pid) == controller_identity and cli_process_identity(host_identity["pid"]) == host_identity
          and cli_private_json(coords_path) == coords and process.poll() is None, "Home generation changed during readiness proof")
     processes.roots[str(controller)] = {expected}
+    # A gateway can outlive its controller with only an fd or private copy in argv.
+    processes.providers[host_identity["pid"]] = host_identity["start"]
     processes.observe_providers(host_identity["pid"])
     return {"status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home",
             "controller": controller_identity, "host": host_identity, "generation": generation,
@@ -4028,11 +4030,14 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
             child = session.identities[-1]
             if name == "staging":
                 request = record["id"]
+                processes.providers[child["pid"]] = child["start"]
             else:
                 restart = record["restart"]
                 phase, request = restart["phase"], restart["plan"]["request_id"]
                 child = cli_process_identity(restart["pid"])
                 candidate = manifest["files"][manifest["publications"]["new"]["binary"]]
+                # An in-place executable path is the same for both releases.
+                need(digest(binary) == candidate["sha256"], "installed candidate Runtime hash differs")
                 need(child and child["parent"] == proc.pid and child["group"] == child["pid"]
                      and child["start"] == restart["process_start"] and cli_executable_matches(child["pid"], binary, candidate)
                      and cli_private_json(journal) == record, "candidate birth or restart phase changed")

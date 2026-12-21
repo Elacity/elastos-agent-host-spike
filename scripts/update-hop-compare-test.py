@@ -2063,7 +2063,7 @@ class CliFixtureTests(unittest.TestCase):
     def test_initial_home_matches_signed_controller_live_generation_and_private_attach(self):
         home, directory, process, status, identities, executables, response = self.initial_home_fixture("http://[::1]:8090/home/")
         observer.cli_admit_home_support(self.root, self.manifest)
-        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
         with patch.object(observer, "cli_process_identity", side_effect=identities.get), \
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
@@ -2099,6 +2099,45 @@ class CliFixtureTests(unittest.TestCase):
         self.assertNotIn("attach_secret", json.dumps(proof))
         self.assertNotIn("private fixture token", json.dumps(proof))
 
+    def test_initial_home_cleanup_tracks_orphan_gateway_by_birth(self):
+        home, _, process, status, identities, executables, response = self.initial_home_fixture()
+        host = identities[status["host_pid"]]
+        pid = host["pid"]
+        for image in ("/proc/self/fd/9", "/tmp/elastos-exec-AbC123/executable"):
+            for outcome in ("exited", "survived", "reused"):
+                manager = observer.CliProcesses(self.root)
+                rows = []
+                with self.subTest(image=image, outcome=outcome), \
+                     patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+                     patch.object(observer, "cli_process_executable", side_effect=executables.get), \
+                     patch.object(observer, "cli_home_response", side_effect=response), \
+                     patch.object(observer, "lock_state", return_value="held"), \
+                     patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
+                     patch.object(observer.os, "killpg") as groups, patch.object(observer.os, "kill") as signals, \
+                     patch.object(observer.time, "sleep"):
+                    observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
+                    rows.append({"pid": pid, "parent": 1, "group": pid, "command": image + " home --browser"})
+                    orphan = dict(host, parent=1)
+                    if outcome == "reused":
+                        orphan["start"] = "different"
+                    if outcome == "exited":
+                        groups.side_effect = lambda *args: rows.clear()
+                    with patch.dict(identities, {pid: orphan}):
+                        result = manager.cleanup()
+                    if outcome == "reused":
+                        groups.assert_not_called()
+                        signals.assert_not_called()
+                        self.assertIn({"pid": pid, "reason": "process identity changed"}, result["ended"])
+                    else:
+                        groups.assert_any_call(pid, observer.signal.SIGTERM)
+                    if outcome == "survived":
+                        groups.assert_called_with(pid, observer.signal.SIGKILL)
+                        self.assertEqual(result["remaining_pids"], [pid])
+                        self.assertEqual(result["errors"], ["owned fixture process remains"])
+                    else:
+                        self.assertEqual(result["remaining_pids"], [])
+                        self.assertEqual(result["errors"], [])
+
     def test_initial_home_probe_binds_the_no_open_choice(self):
         home, directory, process, status, identities, executables, response = self.initial_home_fixture()
         path = directory / "update-controller/receipt.json"
@@ -2112,8 +2151,8 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
             # The option stays in the existing args field and is bound by the launch hash.
-            proof = observer.cli_observe_initial_home(SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock()), self.manifest,
-                                                      home, process, status, no_open=True)
+            manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
+            proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status, no_open=True)
             self.assertTrue(proof["authenticated_health"])
             with self.assertRaisesRegex(ValueError, "launch receipt differs"):
                 observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest,
@@ -2216,7 +2255,7 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_initial_home_accepts_held_macos_controller_and_host_copies(self):
         home, _, process, status, identities, _, response = self.initial_home_fixture()
-        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
         root = self.root / "Temp space: 🍎"
         alias = self.root / "alias"
         alias.symlink_to(root)
@@ -2229,11 +2268,12 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_home_response", side_effect=response):
             proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
         self.assertTrue(proof["authenticated_health"])
+        self.assertEqual(manager.providers, {45002: identities[45002]["start"]})
         manager.observe_providers.assert_called_once_with(45002)
 
     def test_initial_home_refuses_invalid_private_copy_before_attach(self):
         home, _, process, status, identities, installed, _ = self.initial_home_fixture()
-        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
         paths = dict(installed)
 
         def refused(pid, path):
@@ -2323,6 +2363,7 @@ class CliFixtureTests(unittest.TestCase):
                 refused(45002, image)
             attach.assert_not_called()
             manager.observe_providers.assert_not_called()
+            self.assertEqual(manager.providers, {})
             self.assertEqual(manager.roots, {})
 
     def test_system_restarts_match_each_macos_copy_to_its_release(self):
@@ -2532,7 +2573,7 @@ class CliFixtureTests(unittest.TestCase):
             captured.append((argv, env, cwd, label))
             self.installed_metadata_fixture(home)
             return process
-        manager = SimpleNamespace(roots={}, spawn=spawn, observe_providers=unittest.mock.Mock(),
+        manager = SimpleNamespace(roots={}, providers={}, spawn=spawn, observe_providers=unittest.mock.Mock(),
                                   signal_process=lambda pid, sig, group=False: observer.os.killpg(pid, sig))
         real_observe = observer.cli_observe_initial_home
         def observe(*args):
@@ -3676,7 +3717,8 @@ class CliFixtureTests(unittest.TestCase):
                 session.command.assert_not_called()
 
     def run_system_crashes(self, staging=None, fault=None, check_providers=False, *,
-                           versions=("2.0.2", "3.0.0"), handoff=False, executable=None, census=None):
+                           versions=("2.0.2", "3.0.0"), handoff=False, executable=None, census=None,
+                           check_staging=False):
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
             home = Path(directory)
             manifest, paths, support, journal, record = self.crash_fixture(home)
@@ -3686,7 +3728,10 @@ class CliFixtureTests(unittest.TestCase):
             controller.mkdir()
             active = controller / "active-request.json"
             manager = unittest.mock.Mock(providers={51: "controller"})
-            session = unittest.mock.Mock(cli_only=False, stages=home, identities=[{"pid": 52, "group": 52}])
+            gateway = {"pid": 52, "group": 52, "start": "gateway"}
+            session = unittest.mock.Mock(cli_only=False, stages=home, identities=[gateway.copy()])
+            binary = paths["runtime_binary"]
+            original = binary.read_bytes()
             child = {"pid": 53, "group": 53, "parent": 51, "start": "candidate"}
             if fault == "automatic birth":
                 child["start"] = "other"
@@ -3709,6 +3754,16 @@ class CliFixtureTests(unittest.TestCase):
                         "phase": "downloading", "id": name, "controller_pid": 51, "controller_start": "controller",
                         "current_version": versions[0], "new_version": versions[1], "host_pid": 52})
                 else:
+                    if name == "cold":
+                        for key, path in paths.items():
+                            backup = path.parent / ".elastos.update-rollback" / key
+                            backup.parent.mkdir(exist_ok=True)
+                            backups.add(backup.parent)
+                            shutil.copy2(path, backup)
+                            if fault == "cold release" and key == "runtime_binary":
+                                backup.write_bytes(b"wrong")
+                    if fault != name + " old binary":
+                        shutil.copyfile(self.root / manifest["publications"]["new"]["binary"], binary)
                     restart = {"phase": "candidate_running", "pid": 53, "process_start": "candidate", "plan": plan}
                     restart_journal("committed", restart)
                 return unittest.mock.Mock(pid=51, **{"poll.return_value": None, "wait.return_value": -9})
@@ -3724,6 +3779,8 @@ class CliFixtureTests(unittest.TestCase):
                     return fault != "automatic kill"
                 self.assertEqual((pid, group), (51, True))
                 if name == "staging":
+                    if check_staging:
+                        self.assertEqual(manager.providers.get(gateway["pid"]), gateway["start"])
                     if staging in ("staging", "prepared"):
                         self.write_private(journal, dict(record, phase=staging))
                     elif staging:
@@ -3733,13 +3790,6 @@ class CliFixtureTests(unittest.TestCase):
                         status = observer.cli_private_json(controller / "status.json")
                         self.write_private(controller / "status.json", dict(status, id="other"))
                 else:
-                    for key, path in paths.items():
-                        backup = path.parent / ".elastos.update-rollback" / key
-                        backup.parent.mkdir(exist_ok=True)
-                        backups.add(backup.parent)
-                        shutil.copy2(path, backup)
-                        if fault == "cold release" and key == "runtime_binary":
-                            backup.write_bytes(b"wrong")
                     saved = data / ".elastos.update-support"
                     backups.add(saved)
                     shutil.copytree(support.parent, saved / "rollback-0")
@@ -3758,6 +3808,10 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertEqual((release, request), ("old", plan["request_id"]))
                 if request == "staging":
                     self.assertEqual(journal.exists(), staging == "candidate_pending" or handoff)
+                elif request == "cold":
+                    shutil.copy2(binary.parent / ".elastos.update-rollback/runtime_binary", binary)
+                else:
+                    binary.write_bytes(original)
                 if request != "automatic" or fault not in ("late unlink", "stuck request"):
                     active.unlink()
                 journal.unlink(missing_ok=True)
@@ -3801,7 +3855,12 @@ class CliFixtureTests(unittest.TestCase):
                     if executable is not None:
                         manager.observe_providers.assert_not_called()
                         manager.signal_process.assert_called_once_with(51, observer.signal.SIGKILL, group=True)
-                        self.assertEqual(session.identities, [{"pid": 52, "group": 52}])
+                        self.assertEqual(session.identities, [gateway])
+                    if fault in ("automatic old binary", "cold old binary"):
+                        prior = int(fault == "cold old binary")
+                        self.assertEqual(manager.signal_process.call_count, 1 + prior)
+                        self.assertEqual(manager.observe_providers.call_count, prior)
+                        self.assertEqual(session.identities, [gateway] + [child] * prior)
                     if fault == "group timeout":
                         self.assertEqual(elapsed, 35)
                         session.start.assert_not_called()
@@ -3817,6 +3876,18 @@ class CliFixtureTests(unittest.TestCase):
                 call("staging-pending", ["home", "--browser"]), call("staging-offline", ["update"])
             ] if staging in ("staging", "prepared") and not handoff else [])
             return proof
+
+    def test_system_crash_registers_staging_gateway_before_kill(self):
+        self.run_system_crashes(check_staging=True)
+
+    def test_system_crash_refuses_old_installed_candidate_before_signal(self):
+        for platform in ("linux", "darwin"):
+            with patch.object(sys, "platform", platform):
+                self.run_system_crashes()
+                for name in ("automatic", "cold"):
+                    with self.subTest(platform=platform, name=name), \
+                         self.assertRaisesRegex(ValueError, "^installed candidate Runtime hash differs$"):
+                        self.run_system_crashes(fault=name + " old binary")
 
     def test_system_crash_verifies_macos_candidate_copy(self):
         with patch.object(sys, "platform", "darwin"), patch.object(observer, "cli_home_temp_dir", return_value=self.root), \
