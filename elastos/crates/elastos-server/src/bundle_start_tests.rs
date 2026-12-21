@@ -1912,6 +1912,119 @@ async fn modular_record_in_an_older_slot_is_checked_again() {
     assert_eq!(code(home.run(&cid, None).await), "bundle_record_unparsed");
 }
 
+#[cfg(unix)]
+fn signed_record_folder(home: &Home, key: &SigningKey, record: &str) -> PathBuf {
+    use elastos_runtime::signature::{hash_content, sign_capsule};
+    use wasm_encoder::Encode;
+    let mut bytes = quiet_component();
+    bytes.push(0);
+    wasm_encoder::CustomSection {
+        name: elastos_module_record::SCHEMA.into(),
+        data: record.as_bytes().into(),
+    }
+    .encode(&mut bytes);
+    let mut app = serde_json::from_str(&manifest("recorded")).unwrap();
+    sign_capsule(key, &mut app, &hash_content(&bytes)).unwrap();
+    home.bundle("recorded", &serde_json::to_string(&app).unwrap(), &bytes)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_folder_rechecks_walked_module_records_before_load() {
+    let publisher = key(54);
+    let home = Home::trusting(&[&publisher]).await;
+    let good = module_record(
+        "recorded",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(&quiet_component()),
+        &publisher,
+    );
+    let mut bad: serde_json::Value = serde_json::from_str(&good).unwrap();
+    bad["signature"] = "00".repeat(64).into();
+    let bad = bad.to_string();
+    let oversize = "x".repeat(elastos_module_record::MAX_RECORD_BYTES + 1);
+    for (embedded, sidecar, cause) in [
+        (&bad, &good, "bad signature in elastos.module.v1"),
+        (&good, &bad, "bad signature in record.json"),
+        (&oversize, &good, "oversize record in elastos.module.v1"),
+        (&good, &oversize, "oversize record in record.json"),
+    ] {
+        let folder = signed_record_folder(&home, &publisher, embedded);
+        let file = folder.join("record.json");
+        fs::write(&file, sidecar).unwrap();
+        crate::setup::write_install_cid(home.dir.path(), &folder, &folder).unwrap();
+        let expected = format!("bundle_record_unparsed: {cause}");
+        let request = serde_json::from_value(serde_json::json!({"path": folder})).unwrap();
+        let detached = crate::api::routes::launch_capsule(
+            axum::Extension(home.runtime.clone()),
+            axum::Extension(Arc::new(AuditLog::new())),
+            axum::Extension(Some(home.dir.path().to_owned())),
+            None,
+            axum::Json(request),
+        )
+        .await;
+        let error = elastos_common::ElastosError::InvalidManifest(expected.clone());
+        assert_eq!(
+            detached.err(),
+            Some((StatusCode::BAD_REQUEST, error.to_string()))
+        );
+        let bounded = home
+            .runtime
+            .run_local_with_signer_observed(
+                &folder,
+                vec![],
+                |_| {},
+                |_| fs::write(&file, &good).unwrap(),
+            )
+            .await;
+        assert!(
+            matches!(&bounded, Err(elastos_common::ElastosError::InvalidManifest(e)) if e == &expected),
+            "{bounded:?}"
+        );
+        assert!(home.runtime.list_capsules().await.is_empty());
+    }
+    // A key-signed component can also arrive with only its entrypoint
+    // (no folder walk on a development Home). Its embedded record still counts.
+    home.admit(&[&publisher], true).await;
+    let folder = signed_record_folder(&home, &publisher, &bad);
+    let err = home.runtime.run_local(&folder, vec![]).await.unwrap_err();
+    assert!(
+        matches!(err, elastos_common::ElastosError::InvalidManifest(ref e)
+        if e == "bundle_record_unparsed: bad signature in elastos.module.v1"),
+        "{err}"
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+    home.trust(&[&publisher]).await;
+    let folder = signed_record_folder(&home, &publisher, &good);
+    fs::write(folder.join("record.json"), &good).unwrap();
+    crate::setup::write_install_cid(home.dir.path(), &folder, &folder).unwrap();
+    home.runtime.run_local(&folder, vec![]).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_slot_rechecks_module_creator_against_the_slot_signer() {
+    let (publisher, other) = (key(55), key(56));
+    let home = Home::trusting(&[&publisher, &other]).await;
+    let record = module_record(
+        "recorded",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(&quiet_component()),
+        &publisher,
+    );
+    let folder = signed_record_folder(&home, &publisher, &record);
+    let cid = bundle_cid(&folder).unwrap();
+    plant_slot(home.dir.path(), &folder, &cid, &other);
+    let err = home.runtime.run_local(&folder, vec![]).await.unwrap_err();
+    assert!(
+        matches!(err, elastos_common::ElastosError::InvalidManifest(ref e) if e == "bundle_record_creator_mismatch: creator_did is not the bundle signer"),
+        "{err}"
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+    plant_signature(home.dir.path(), &cid, &publisher);
+    home.runtime.run_local(&folder, vec![]).await.unwrap();
+}
+
 /// P2-12 slice P12-a on the product path: a by-CID start of a component with
 /// one `elastos.module.v1` record runs as before; with two it is refused at
 /// admission, before anything loads.

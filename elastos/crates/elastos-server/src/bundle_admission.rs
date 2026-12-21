@@ -1207,7 +1207,7 @@ pub(crate) fn admit_staged_provider(
     bundle: &CheckedBundle,
 ) -> Result<Option<AdmittedBundle>, BundleRefusal> {
     if bundle.manifest_role() != "provider" {
-        if read_manifest(bundle).is_some_and(|m| m.is_modular_bus()) {
+        if record_manifest(bundle.entry(MANIFEST_FILE))?.is_modular_bus() {
             let app = admit_bundle_manifest(bundle)?;
             crate::component::validate_component_imports_for_manifest(
                 &app.component,
@@ -1231,17 +1231,19 @@ fn provides_is_carrier(provides: &str) -> bool {
     provides == "elastos://carrier" || provides == "elastos://carrier/*"
 }
 
-fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
-    let bytes = bundle.entry(MANIFEST_FILE)?;
-    ordinary_manifest(bytes).ok()
-}
-
 #[cfg(unix)]
 fn manifest_bytes_are_carrier(bytes: &[u8]) -> bool {
     ordinary_manifest(bytes)
         .ok()
         .and_then(|manifest| manifest.provides)
         .is_some_and(|provides| provides_is_carrier(&provides))
+}
+
+fn record_manifest(bytes: Option<&[u8]>) -> Result<CapsuleManifest, BundleRefusal> {
+    let bytes = bytes.ok_or_else(|| {
+        BundleRefusal::RecordUnparsed(format!("the bundle has no {MANIFEST_FILE}"))
+    })?;
+    ordinary_manifest(bytes).map_err(|error| BundleRefusal::ManifestInvalid(error.to_string()))
 }
 
 /// Authenticate both forms against the same publisher and unsigned bytes.
@@ -1251,17 +1253,7 @@ pub(crate) fn admit_module_record(
     bundle: &CheckedBundle,
     signer_did: &str,
 ) -> Result<(), BundleRefusal> {
-    use elastos_module_record::{split_module_record, verify_module_record, ModuleRecordError};
-    let refused = |source: &'static str| {
-        move |error: ModuleRecordError| match error {
-            ModuleRecordError::UntrustedCreator => BundleRefusal::RecordCreatorMismatch,
-            ModuleRecordError::ModuleHashMismatch => BundleRefusal::RecordHashMismatch,
-            _ => BundleRefusal::RecordUnparsed(format!("{error} in {source}")),
-        }
-    };
-    let manifest = read_manifest(bundle).ok_or_else(|| {
-        BundleRefusal::RecordUnparsed(format!("the bundle has no {MANIFEST_FILE}"))
-    })?;
+    let manifest = record_manifest(bundle.entry(MANIFEST_FILE))?;
     let sidecar = bundle.entry(MODULE_RECORD_FILE);
     if sidecar.is_none()
         && manifest
@@ -1281,6 +1273,22 @@ pub(crate) fn admit_module_record(
             manifest.entrypoint
         ))
     })?;
+    admit_entrypoint_records(binary, sidecar, signer_did)
+}
+
+pub(crate) fn admit_entrypoint_records(
+    binary: &[u8],
+    sidecar: Option<&[u8]>,
+    signer_did: &str,
+) -> Result<(), BundleRefusal> {
+    use elastos_module_record::{split_module_record, verify_module_record, ModuleRecordError};
+    let refused = |source: &'static str| {
+        move |error: ModuleRecordError| match error {
+            ModuleRecordError::UntrustedCreator => BundleRefusal::RecordCreatorMismatch,
+            ModuleRecordError::ModuleHashMismatch => BundleRefusal::RecordHashMismatch,
+            _ => BundleRefusal::RecordUnparsed(format!("{error} in {source}")),
+        }
+    };
     // Count across nested modules too. Only a single outer record can
     // be stripped by the signer and verifier.
     let section = refused(elastos_module_record::SCHEMA);
@@ -2729,6 +2737,20 @@ pub(crate) mod tests {
         assert!(
             manifest_bytes_are_carrier(&pinned),
             "a pin must not hide a Carrier from the archive record guard"
+        );
+    }
+
+    #[test]
+    fn record_manifest_preserves_the_parse_error() {
+        let bytes = br#"{"requires":[{"name":"dep","kind":"capsule","cid":123}]}"#;
+        let cause = ordinary_manifest(bytes).unwrap_err();
+        assert_eq!(
+            record_manifest(Some(bytes)).unwrap_err().to_string(),
+            format!("bundle_manifest_invalid: {cause}")
+        );
+        assert_eq!(
+            record_manifest(None).unwrap_err().to_string(),
+            "bundle_record_unparsed: the bundle has no capsule.json"
         );
     }
 
