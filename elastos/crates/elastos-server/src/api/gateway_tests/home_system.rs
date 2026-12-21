@@ -21242,6 +21242,92 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web1_https_owner_journey() -> anyhow::Result<()> {
+    use crate::carrier::{live_source_bootstrap_ticket as fetch, tests::web1_publisher};
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut source = web1_publisher(home).await;
+    assert_eq!(fetch(home, &source).await, None);
+    save_web1_hosts(home).await?;
+    assert_eq!(
+        fetch(home, &source).await.as_ref(),
+        Some(&source.connect_ticket)
+    );
+    let publisher = std::mem::replace(
+        &mut source.publisher_node_id,
+        iroh::SecretKey::from_bytes(&[6; 32]).public().to_string(),
+    );
+    assert_eq!(fetch(home, &source).await, None);
+    source.publisher_node_id = publisher;
+    let path = home.join("carrier/web-gateway-policy.sig.json");
+    let mut policy: crate::signature_envelope::EnvelopeV1 =
+        serde_json::from_slice(&std::fs::read(&path)?)?;
+    let sig = &mut policy.signatures[0].sig;
+    sig.replace_range(..1, if sig.starts_with('0') { "1" } else { "0" });
+    std::fs::write(path, serde_json::to_vec(&policy)?)?;
+    assert_eq!(fetch(home, &source).await, None);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn web1_owner_sets_exact_hosts() -> anyhow::Result<()> {
+    save_web1_hosts(tempfile::tempdir()?.path()).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn save_web1_hosts(home: &std::path::Path) -> anyhow::Result<()> {
+    use crate::carrier_www::{check_allowed, WwwRefusal::*};
+    const PATH: &str = "/api/home/system/carrier-www";
+    let app = gateway_router(test_state(home));
+    let token = &passkey_authority(home).system_token;
+    let guest = passkey_authority_with_name_role(
+        home,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let post = async |key: &str, body| ai_provider_raw(&app, "POST", PATH, key, Some(body)).await.0;
+    let mut on = json!({"enabled":true,"allowed_hosts":["LocalHost"]});
+    assert_eq!(post(token, on.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(
+            token,
+            json!({"enabled":true,"allowed_hosts":["a".repeat(65536)]})
+        )
+        .await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let sign = |key: &str, body: &Value| {
+        json!(step_up_token_for_app_context(
+            home,
+            "system",
+            key,
+            "system.www.set",
+            body
+        ))
+    };
+    let mut other = on.clone();
+    other["step_up_token"] = sign(&guest.system_token, &on);
+    assert_eq!(
+        post(&guest.system_token, other).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!home.join("carrier/www-policy.json").exists());
+    let url = url::Url::parse("https://localhost/")?;
+    assert_eq!(check_allowed(home, &url), Err(PolicyUnavailable));
+    on["step_up_token"] = sign(token, &on);
+    assert_eq!(post(token, on.clone()).await, StatusCode::OK);
+    assert_eq!(post(token, on).await, StatusCode::FORBIDDEN);
+    check_allowed(home, &url)?;
+    assert_eq!(
+        check_allowed(home, &url::Url::parse("https://sub.localhost")?),
+        Err(HostNotAllowed)
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn carrier_www_owner_control() -> anyhow::Result<()> {
     const PATH: &str = "/api/apps/system/www-policy";
     let dir = tempfile::tempdir()?;
@@ -21296,7 +21382,7 @@ async fn carrier_www_owner_control() -> anyhow::Result<()> {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
-        json!({"enabled":true,"allowed_hosts":null,"can_change":true})
+        json!({"enabled":false,"allowed_hosts":[],"can_change":true})
     );
     use crate::carrier_www::{check_allowed, recent_refusals, WwwRefusal::*};
     let url = url::Url::parse("https://provider.example/x?secret")?;

@@ -1311,15 +1311,48 @@ pub fn verified_source_bootstrap_ticket(
 }
 
 /// Fetch current endpoint coordinates from the trusted-source gateway.
-pub async fn live_source_bootstrap_ticket(source: &TrustedSource) -> Option<String> {
-    let client = crate::tls_provider::reqwest_client_builder()
-        .timeout(SOURCE_BOOTSTRAP_TIMEOUT)
-        .build()
-        .ok()?;
-
+pub async fn live_source_bootstrap_ticket(
+    data_dir: &Path,
+    source: &TrustedSource,
+) -> Option<String> {
+    use web_gateway_policy::{build_pinned_gateway_client, load_from_data_dir};
+    let publisher = source.publisher_node_id.parse::<iroh::PublicKey>().ok()?;
+    #[cfg(test)]
+    let pem = std::fs::read_to_string(data_dir.join("fixture-ca.pem")).ok();
+    #[cfg(not(test))]
+    let pem: Option<String> = None;
+    let entries = load_from_data_dir(data_dir).ok()?;
     for gateway in normalize_gateways(&source.gateways) {
-        let url = format!("{gateway}{SOURCE_BOOTSTRAP_PATH}");
-        let Ok(response) = client.get(&url).send().await else {
+        let Some(entry) = entries.iter().find(|e| {
+            e.origin
+                .as_str()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(&gateway)
+                && did_to_public_key(&e.gateway_did) == Some(publisher)
+        }) else {
+            continue;
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if crate::carrier_www::check_allowed(data_dir, &entry.origin).is_err() {
+            continue;
+        }
+        let Ok(client) = build_pinned_gateway_client(entry, pem.as_deref()).await else {
+            continue;
+        };
+        if !load_from_data_dir(data_dir).ok()?.contains(entry) {
+            return None;
+        }
+        let url = entry.origin.join(SOURCE_BOOTSTRAP_PATH).ok()?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if crate::carrier_www::check_allowed(data_dir, &url).is_err() {
+            continue;
+        }
+        let Ok(response) = client
+            .get(url)
+            .timeout(SOURCE_BOOTSTRAP_TIMEOUT)
+            .send()
+            .await
+        else {
             continue;
         };
         if !response.status().is_success() {
@@ -1359,7 +1392,7 @@ async fn refresh_trusted_source_replica_ticket(
     let Some(source) = config.source_named(Some(source_name.as_str())).cloned() else {
         return TrustedSourceBootstrapRefresh::NotConfigured;
     };
-    let Some(live) = live_source_bootstrap_ticket(&source).await else {
+    let Some(live) = live_source_bootstrap_ticket(data_dir, &source).await else {
         return TrustedSourceBootstrapRefresh::Rejected;
     };
     if live == current_ticket {
@@ -23891,6 +23924,7 @@ pub(crate) mod tests {
         assert_ne!(source.publisher_dids[0], expected);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn publisher_bootstrap_document(
         ticket: &str,
         node_id: &str,
@@ -23906,9 +23940,10 @@ pub(crate) mod tests {
         })
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn serve_publisher_bootstrap(
         document: serde_json::Value,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    ) -> ((String, String, String), tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = axum::Router::new().route(
@@ -23921,12 +23956,116 @@ pub(crate) mod tests {
                 }
             }),
         );
+        let (acceptor, pem, pin) = web_gateway_policy::tests::tls_fixture();
+        let tls = axum_server::tls_rustls::RustlsConfig::from_config(acceptor.config().clone());
+        let server = axum_server::from_tcp_rustls(listener.into_std().unwrap(), tls).unwrap();
         let handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(30),
+                server.serve(app.into_make_service()),
+            )
+            .await;
         });
-        (format!("http://{addr}"), handle)
+        (
+            (format!("https://localhost:{}", addr.port()), pem, pin),
+            handle,
+        )
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn bootstrap_policy(home: &Path, fixture: (String, String, String), node_id: &str) -> String {
+        let (origin, pem, pin) = fixture;
+        let did = public_key_to_did(&node_id.parse().unwrap()).unwrap();
+        std::fs::write(home.join("fixture-ca.pem"), pem).unwrap();
+        web_gateway_policy::tests::write_config(home, &format!(
+            "[[carrier.web_gateway.allowlist]]\norigin='{origin}'\ngateway_did='{did}'\nspki_sha256_pins='{pin}'"
+        ));
+        origin
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn web1_publisher(home: &Path) -> TrustedSource {
+        let (key, did, _, ticket) = holder_tickets_for_secret([46; 32]);
+        let node = iroh::SecretKey::from_bytes(&key.to_bytes())
+            .public()
+            .to_string();
+        let document = publisher_bootstrap_document(
+            &ticket,
+            &node,
+            "publisher",
+            "elastos.carrier.bootstrap/v1",
+        );
+        let ((origin, pem, pin), _server) = serve_publisher_bootstrap(document).await;
+        let first = "https://blocked.invalid";
+        std::fs::write(home.join("fixture-ca.pem"), pem).unwrap();
+        let entry = |url| {
+            format!("[[carrier.web_gateway.allowlist]]\norigin='{url}'\ngateway_did='{did}'\n")
+        };
+        let config = entry(first) + &entry(&origin) + &format!("spki_sha256_pins='{pin}'");
+        web_gateway_policy::tests::write_config(home, &config);
+        serde_json::from_value(serde_json::json!({
+            "name":"Test publisher", "publisher_node_id":node, "connect_ticket":ticket, "gateways":[first, origin]
+        })).unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn web1_tries_the_next_gateway_after_each_host_refusal() -> Result<()> {
+        use crate::carrier_www::{recent_refusals, set_policy, WwwRefusal::HostNotAllowed};
+        let publisher = iroh::SecretKey::from_bytes(&[46; 32]).public();
+        let did = public_key_to_did(&publisher)?;
+        let source: TrustedSource = serde_json::from_value(serde_json::json!({
+            "name":"Test", "publisher_node_id":publisher.to_string(),
+            "gateways":["https://localhost", "https://second.invalid"]
+        }))?;
+        for revoke_during_lookup in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let home = dir.path();
+            let entry = |host| {
+                format!("[[carrier.web_gateway.allowlist]]\norigin='https://{host}'\ngateway_did='{did}'\n")
+            };
+            web_gateway_policy::tests::write_config(
+                home,
+                &(entry("localhost") + &entry("second.invalid")),
+            );
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            if revoke_during_lookup {
+                set_policy(home, true, Some(vec!["localhost".into()]))?;
+                std::fs::write(
+                    home.join("fixture-ca.pem"),
+                    web_gateway_policy::tests::tls_fixture().1,
+                )?;
+                // A current-thread runtime starts its first blocking worker for
+                // lookup_host. Revoke before the worker can return its addresses.
+                let data = home.to_owned();
+                runtime.on_thread_start(move || set_policy(&data, true, Some(vec![])).unwrap());
+            } else {
+                set_policy(home, true, Some(vec![]))?;
+            }
+            assert_eq!(
+                runtime
+                    .enable_all()
+                    .build()?
+                    .block_on(live_source_bootstrap_ticket(home, &source)),
+                None
+            );
+            let refused: Vec<_> = recent_refusals(home)
+                .into_iter()
+                .map(|(h, r, _)| (h, r))
+                .collect();
+            assert_eq!(
+                refused,
+                [
+                    ("second.invalid".into(), HostNotAllowed),
+                    ("localhost".into(), HostNotAllowed)
+                ],
+                "revoked during lookup: {revoke_during_lookup}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn holder_tickets_for_secret(
         seed: [u8; 32],
     ) -> (ed25519_dalek::SigningKey, String, String, String) {
@@ -23993,6 +24132,7 @@ pub(crate) mod tests {
         assert_eq!(verified_source_bootstrap_ticket(&source, &foreign), None);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn live_source_bootstrap_ticket_rejects_http_refresh_without_bootstrap_schema() {
         let secret = iroh::SecretKey::from_bytes(&[53u8; 32]);
@@ -24005,6 +24145,9 @@ pub(crate) mod tests {
             "",
         ))
         .await;
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = bootstrap_policy(dir.path(), gateway, &node_id);
+        crate::carrier_www::set_policy(dir.path(), true, Some(vec!["localhost".into()])).unwrap();
         let source = TrustedSource {
             name: "official".to_string(),
             publisher_dids: vec![
@@ -24020,14 +24163,18 @@ pub(crate) mod tests {
             publisher_node_id: node_id,
             ipns_name: String::new(),
         };
-        assert_eq!(live_source_bootstrap_ticket(&source).await, None);
+        assert_eq!(
+            live_source_bootstrap_ticket(dir.path(), &source).await,
+            None
+        );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn availability_provider_with_trusted_source(
         stale_ticket: String,
         publisher_node_id: String,
         catalog_publisher_did: String,
-        gateway: String,
+        gateway: (String, String, String),
         local_sk: ed25519_dalek::SigningKey,
         local_did: String,
         fail_tickets: Vec<String>,
@@ -24068,6 +24215,9 @@ pub(crate) mod tests {
                 .insert(topic_name, test_topic_buffer([], 0));
         }
         let data_dir = tempfile::tempdir().unwrap();
+        let gateway = bootstrap_policy(data_dir.path(), gateway, &publisher_node_id);
+        crate::carrier_www::set_policy(data_dir.path(), true, Some(vec!["localhost".into()]))
+            .unwrap();
         crate::sources::save_trusted_sources(
             data_dir.path(),
             &crate::sources::TrustedSourcesConfig {
@@ -24104,6 +24254,7 @@ pub(crate) mod tests {
         (provider, invoker, registry, data_dir, cid.to_string())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn test_carrier_availability_fetch_refreshes_stale_ticket_after_holder_restart() {
         let (local_sk, local_did) = elastos_identity::derive_did(&[48u8; 32]);
@@ -24169,6 +24320,7 @@ pub(crate) mod tests {
     /// A holder read is in transit only when every attempt for it failed on
     /// the network path: a refusal on the announced ticket stays permanent even
     /// when the refreshed ticket then misses its deadline.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn test_carrier_availability_refusal_then_refreshed_ticket_timeout_stays_permanent() {
         for (seed, refused_first, expected) in [
@@ -24685,6 +24837,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn busy_holder_keeps_reputation_and_read_is_retryable() {
         let (local, did) = elastos_identity::derive_did(&[151; 32]);
@@ -25132,6 +25285,7 @@ pub(crate) mod tests {
         consumer.close().await;
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn test_carrier_availability_fetch_rejects_identity_mismatch_and_malformed_refresh() {
         let (local_sk, local_did) = elastos_identity::derive_did(&[50u8; 32]);
@@ -25965,6 +26119,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn start_with_web_gateway_origin(origin: &str) -> Result<CarrierNode> {
         let dir = tempfile::tempdir().unwrap();
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[110u8; 32]);
@@ -25972,13 +26127,9 @@ pub(crate) mod tests {
         let gateway_did = crate::crypto::encode_signing_key_did(
             &ed25519_dalek::SigningKey::from_bytes(&[111u8; 32]),
         );
-        std::fs::write(
-            dir.path().join("config.toml"),
-            format!(
-                "[[carrier.web_gateway.allowlist]]\norigin = \"{origin}\"\ngateway_did = \"{gateway_did}\"\npeer_dids = []\n"
-            ),
-        )
-        .unwrap();
+        web_gateway_policy::tests::write_config(dir.path(), &format!(
+            "[[carrier.web_gateway.allowlist]]\norigin = \"{origin}\"\ngateway_did = \"{gateway_did}\"\npeer_dids = []\n"
+        ));
         start_carrier_node_with_registry_bound(
             &signing_key,
             &did,
@@ -25990,6 +26141,7 @@ pub(crate) mod tests {
         .await
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn web_gateway_offline_start_reaches_local_identity_check() {
         // An invalid local DID stops this real startup path immediately before bind.
@@ -25999,7 +26151,8 @@ pub(crate) mod tests {
         let body = format!(
             "[[carrier.web_gateway.allowlist]]\norigin = 'https://localhost'\ngateway_did = '{gateway}'\n"
         );
-        std::fs::write(dir.path().join("config.toml"), &body).unwrap();
+        web_gateway_policy::tests::write_config(dir.path(), &body);
+        let before = std::fs::read_dir(dir.path()).unwrap().count();
         let error = start_carrier_node(&key, "invalid", dir.path().to_path_buf())
             .await
             .err()
@@ -26008,9 +26161,10 @@ pub(crate) mod tests {
             error.to_string(),
             "Carrier DID must be one canonical Ed25519 did:key"
         );
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn web_gateway_startup_does_not_require_a_dialable_gateway() {
         for origin in ["https://localhost", "https://offline.invalid"] {
@@ -26019,6 +26173,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn web_gateway_http_and_loopback_origins_refuse_startup() {
         for origin in ["http://gateway.example", "https://127.0.0.1:8443"] {

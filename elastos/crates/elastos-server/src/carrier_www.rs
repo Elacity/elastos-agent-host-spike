@@ -96,14 +96,14 @@ fn private(file: &File) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read_policy(dir: &Path) -> anyhow::Result<Option<Policy>> {
+pub(crate) fn read_policy_bytes(dir: &Path, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
     let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let folder = match open(dir, flags | OFlag::O_DIRECTORY, Mode::empty()) {
         Err(nix::errno::Errno::ENOENT) => return Ok(None),
         other => File::from(other?),
     };
     private(&folder)?;
-    let file = match openat(&folder, FILE, flags, Mode::empty()) {
+    let file = match openat(&folder, name, flags, Mode::empty()) {
         Err(nix::errno::Errno::ENOENT) => return Ok(None),
         other => File::from(other?),
     };
@@ -111,7 +111,17 @@ fn read_policy(dir: &Path) -> anyhow::Result<Option<Policy>> {
     ensure!(file.metadata()?.is_file());
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= LIMIT);
+    ensure!(
+        bytes.len() as u64 <= LIMIT,
+        "Web access settings exceed 64 KiB."
+    );
+    Ok(Some(bytes))
+}
+
+fn read_policy(dir: &Path) -> anyhow::Result<Option<Policy>> {
+    let Some(bytes) = read_policy_bytes(dir, FILE)? else {
+        return Ok(None);
+    };
     let mut policy: Policy = serde_json::from_slice(&bytes)?;
     policy.normalize()?;
     Ok(Some(policy))
@@ -121,8 +131,8 @@ pub(crate) fn get_policy(home: &Path) -> anyhow::Result<Policy> {
     let current = read_policy(&home.join("carrier"))?;
     Ok(current.unwrap_or_else(|| Policy {
         schema: SCHEMA.into(),
-        enabled: true,
-        allowed_hosts: None,
+        enabled: false,
+        allowed_hosts: Some(Vec::new()),
     }))
 }
 
@@ -133,10 +143,10 @@ pub(crate) fn check_allowed(home: &Path, url: &Url) -> Result<(), CarrierWwwUnav
             && h.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
     });
-    let reason = match (get_policy(home), host) {
-        (Err(_), _) => PolicyUnavailable,
-        (Ok(p), _) if !p.enabled => WwwOff,
-        (Ok(p), Some(h))
+    let reason = match (read_policy(&home.join("carrier")), host) {
+        (Err(_) | Ok(None), _) => PolicyUnavailable,
+        (Ok(Some(p)), _) if !p.enabled => WwwOff,
+        (Ok(Some(p)), Some(h))
             if p.allowed_hosts
                 .as_ref()
                 .is_none_or(|list| list.iter().any(|s| s == h)) =>
@@ -281,7 +291,7 @@ async fn carrier_www_private_policy_interrupts_lookup() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     let url = &Url::parse("https://example.org/")?;
-    check_allowed(home, url)?;
+    assert_eq!(check_allowed(home, url), Err(PolicyUnavailable));
     set_policy(home, true, Some(vec!["EXAMPLE.org".into()]))?;
     check_allowed(home, url)?;
     let (_end, rx) = watch::channel(0);
@@ -319,6 +329,20 @@ async fn carrier_www_private_policy_interrupts_lookup() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn web1_requires_a_saved_policy() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let url = Url::parse("https://Example.org/?q#frag")?;
+        let check = || check_allowed(home.path(), &url);
+        assert_eq!(check(), Err(PolicyUnavailable));
+        assert!(!get_policy(home.path())?.enabled);
+        set_policy(home.path(), true, Some(vec!["EXAMPLE.org".into()]))?;
+        check()?;
+        fs::remove_file(home.path().join("carrier").join(FILE))?;
+        assert_eq!(check(), Err(PolicyUnavailable));
+        Ok(())
+    }
 
     #[test]
     fn invalid_policy_leaves_approval_unused() {
