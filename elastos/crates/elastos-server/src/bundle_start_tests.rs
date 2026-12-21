@@ -1661,6 +1661,7 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
         serde_json::json!({"memory_mb": 64, "cpu_shares": 2}),
     );
     bus_v2(keys);
+    keys.insert("access".into(), paid_access());
     // A pinned requirement is no authority: it adds nothing to the ceiling.
     keys.insert(
         "requires".into(),
@@ -1736,10 +1737,8 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
         refusal.contains("access_policy_not_allowed_for_role"),
         "{refusal}"
     );
-    // `access` on a Bus v2 component is a valid manifest, so the walk takes
-    // it; this start refuses it by name, because nothing yet checks that the
-    // holder owns the item.
-    full["access"] = paid_access();
+    // A null policy must not turn an explicitly paid bundle into a free one.
+    full["access"] = serde_json::Value::Null;
     full.as_object_mut().unwrap().remove("capabilities");
     let paid = bundle("paid-v2", &full.to_string());
     assert_eq!(
@@ -1758,10 +1757,95 @@ fn bus_v2(keys: &mut serde_json::Map<String, serde_json::Value>) {
     keys.insert("wit_world_sha256".into(), serde_json::json!(wit));
 }
 
+#[cfg(unix)]
+mod paid_live;
+
 /// A valid `access` policy.
 fn paid_access() -> serde_json::Value {
     let contract = format!("0x{}", "ab".repeat(20));
     serde_json::json!({"chain": "base-mainnet", "contract": contract, "item_id": "7"})
+}
+
+pub(crate) struct PaidGate(pub bool);
+
+#[async_trait::async_trait]
+impl crate::access_gate::AccessGate for PaidGate {
+    async fn check_access(
+        &self,
+        q: &crate::access_gate::AccessQuery,
+    ) -> Result<crate::access_gate::AccessGrant, crate::access_gate::AccessDenial> {
+        assert_eq!(q.principal_id, PERSON);
+        assert_eq!(serde_json::to_value(&q.policy).unwrap(), paid_access());
+        if !self.0 {
+            return Err(crate::access_gate::AccessDenial::OwnershipDenied);
+        }
+        Ok(crate::access_gate::AccessGrant {
+            holder_did: "did:example:holder".into(),
+            block: 91,
+            checked_at: std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn paid_launch_checks_the_holder_before_compilation() {
+    let publisher = key(137);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    empty_installed_inventory(&data);
+    let rt = &home.runtime;
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+    let asks =
+        serde_json::json!([{"resource":"localhost://launch/access-proof","actions":["read"]}]);
+    let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("paid", asks)).unwrap();
+    app["access"] = paid_access();
+    let app = app.to_string();
+    let cid = home
+        .staged("paid", &app, &v2_present_text_component(), &publisher)
+        .await;
+    // The import parser accepts this module, but Wasmtime cannot compile it.
+    let invalid = wat::parse_str("(component (core module (func (result i32))))").unwrap();
+    let broken = home.staged("broken", &app, &invalid, &publisher).await;
+    let start = |cid| rt.start_resident_by_bundle(&data, cid, person());
+    assert_eq!(
+        start(&cid).await.unwrap_err(),
+        BundleRefusal::StartFailed(crate::access_gate::AccessDenial::NotConfigured.to_string())
+    );
+    rt.set_access_gate(Arc::new(PaidGate(false))).await;
+    let denied = BundleRefusal::StartFailed("this person does not hold the paid item".into());
+    assert_eq!(home.run(&cid, Some(PERSON)).await.unwrap_err(), denied);
+    for id in [&cid, &broken] {
+        assert_eq!(start(id).await.unwrap_err(), denied);
+    }
+    assert!(rt.list_capsules().await.is_empty());
+    assert!(home.calls().is_empty());
+
+    rt.set_access_gate(Arc::new(PaidGate(true))).await;
+    let failure = start(&broken).await.unwrap_err().to_string();
+    assert!(failure.contains("Failed to compile component capsule"));
+    #[cfg(unix)]
+    elastos_identity::load_or_create_did(&data).unwrap();
+    let (handle, _) = start(&cid).await.unwrap();
+    let id = handle.id.as_str();
+    wait_capsule_running(rt, id).await;
+    let guests = rt.component_guests().unwrap();
+    let mut frame = None;
+    for _ in 0..12 {
+        frame = guests.read_v2_frame(Some(PERSON), id).await;
+        if frame.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let tables = rt.bridge_tables_for_test(id);
+    assert!(tables.launch.is_some());
+    #[cfg(unix)]
+    crate::resource_bridge::tests::check_paid_proof(tables, &data, id, PERSON).await;
+    let stopped = rt.stop_capsule_by_id(id).await.unwrap().unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+    use elastos_compute::providers::bus2_ui::Block;
+    assert_eq!(frame.unwrap().nodes, vec![Block::text("v2-resident!")]);
+    assert!(rt.bridge_tables_for_test(id).launch.is_none());
 }
 
 /// The list holds every key the base manifest uses, and the two lists
@@ -1770,7 +1854,6 @@ fn paid_access() -> serde_json::Value {
 #[test]
 fn the_list_and_the_refused_keys_cover_the_manifest_type() {
     let refused = [
-        "access",
         "agent",
         "capabilities",
         "permissions",
@@ -2639,6 +2722,7 @@ fn the_pins_are_taken_off_a_manifest_at_one_place_and_kept_beside_it() {
     keys.insert("icon".into(), serde_json::json!("icons"));
     keys.insert("resources".into(), serde_json::json!({"memory_mb": 64}));
     bus_v2(keys);
+    keys.insert("access".into(), paid_access());
     keys.insert(
         "requires".into(),
         serde_json::json!([

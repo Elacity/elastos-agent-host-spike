@@ -15,6 +15,7 @@ use std::sync::RwLock as StdRwLock;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::access_gate::AccessGrant;
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
@@ -52,9 +53,26 @@ const SUBMIT_AGENT_PLAN_OPERATION: &str = "submit_agent_plan";
 /// program asks for and is granted: a read of the bare name is the listing,
 /// a read of a name under it is that file of the content.
 pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
-/// Every name of a launch starts so. The bridge answers each itself, at
-/// once: none is put to the shell and none reaches a provider.
+/// Content and output use the original launch namespace.
 pub const LAUNCH_NAMES: &str = "elastos://launch/";
+const ACCESS_PROOF: &str = "localhost://launch/access-proof";
+
+/// Reserve the service before approval. Match the authority as ResourceId
+/// does for empty and dot segments. Only exact names can receive a grant.
+pub(crate) fn is_launch_resource(resource: &str) -> bool {
+    let Some((scheme, rest)) = resource.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("localhost") || scheme.eq_ignore_ascii_case("elastos"))
+        && rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .split('/')
+            .find(|segment| !segment.is_empty() && *segment != ".")
+            .is_some_and(|name| name.eq_ignore_ascii_case("launch"))
+}
+
 /// The bridge's one answer where no launch binds the name for the caller.
 const NO_LAUNCH: &str = "no content launch binds this name for this capsule";
 pub const LAUNCH_CONTENT_PATTERN: &str = "elastos://launch/content/*";
@@ -80,6 +98,7 @@ pub const LAUNCH_OUTPUT_MAX_NAMES: usize = 16;
 /// launch, its output, kept here and nowhere else: it goes when the launch
 /// is over, with this value.
 pub struct LaunchContent {
+    paid: Option<(String, String, AccessGrant)>,
     files: BTreeMap<String, Vec<u8>>,
     listing: Vec<u8>,
     /// What the program has written for the launch, by name.
@@ -111,6 +130,12 @@ pub enum OutputRefusal {
 }
 
 impl LaunchContent {
+    pub(crate) fn paid(session: &str, item: String, grant: AccessGrant) -> Self {
+        let mut launch = Self::new(BTreeMap::new()).expect("an empty listing fits");
+        launch.paid = Some((session.into(), item, grant));
+        launch
+    }
+
     /// `Err` holds the listing's length when it would pass the cap.
     pub fn new(files: BTreeMap<String, Vec<u8>>) -> std::result::Result<Self, usize> {
         let entry = |(path, bytes): (&String, &Vec<u8>)| serde_json::json!({"path": path, "size": bytes.len()});
@@ -121,6 +146,7 @@ impl LaunchContent {
         match listing.len() > LAUNCH_LISTING_MAX_BYTES {
             true => Err(listing.len()),
             false => Ok(Self {
+                paid: None,
                 files,
                 listing,
                 output: std::sync::Mutex::default(),
@@ -204,6 +230,44 @@ impl LaunchContent {
     }
 }
 
+async fn paid_launch_response(
+    ctx: &BridgeContext,
+    request: &serde_json::Value,
+) -> serde_json::Value {
+    use elastos_common::access_proof::{
+        MAX_ACCESS_PROOF_NONCE_BYTES as MAX, MIN_ACCESS_PROOF_NONCE_BYTES as MIN,
+    };
+    let binding = ctx.launch.as_ref().and_then(|launch| launch.paid.as_ref());
+    let Some((session, item, grant)) = binding.filter(|(id, _, _)| {
+        *id == ctx.session_id && *id == ctx.capsule_id && !instance_has_ended(ctx)
+    }) else {
+        return resource_error_response("not_found", "this session has no paid launch");
+    };
+    let nonce = request["nonce"]
+        .as_array()
+        .filter(|v| (MIN..=MAX).contains(&v.len()))
+        .and_then(|_| <Vec<u8> as serde::Deserialize>::deserialize(&request["nonce"]).ok());
+    let Some(nonce) = nonce.filter(|v| v.iter().any(|b| *b != 0)) else {
+        return resource_error_response(
+            "invalid",
+            "supply 16 to 64 challenge bytes with at least one nonzero byte",
+        );
+    };
+    let home = principal_data_dir(ctx.data_dir.as_deref());
+    let (session, item, grant) = (session.clone(), item.clone(), grant.clone());
+    let signed = tokio::task::spawn_blocking(move || {
+        crate::runtime::Runtime::mint_access_proof(home?, session, item, grant, nonce)
+    })
+    .await;
+    match signed {
+        Ok(Some(data)) if !instance_has_ended(ctx) => provider_ok_result(data),
+        _ => resource_error_response(
+            "unavailable",
+            "Home could not sign a current proof for this launch",
+        ),
+    }
+}
+
 /// The bridge's own answer to a launch name, for the caller whose launch this
 /// is: a read gets the bytes, in the window asked for; a write to the output
 /// is kept; anything else, or a caller with no launch, gets `not_found`. Its
@@ -214,7 +278,7 @@ fn launch_response(
     request: &serde_json::Value,
 ) -> serde_json::Value {
     let name = request["path"].as_str().unwrap_or_default();
-    let Some(launch) = launch else {
+    let Some(launch) = launch.filter(|it| it.paid.is_none()) else {
         return resource_error_response("not_found", NO_LAUNCH);
     };
     // A digest names one file of the content, whole: `offset` and `length`
@@ -2681,6 +2745,21 @@ fn resource_invoke_dispatch(
     };
     let uri = scope_path(uri)?;
 
+    // Bus v2 sends a JSON challenge with prove. Ordinary file reads carry
+    // window parameters only. Both the ceiling and the token require Read.
+    if uri == ACCESS_PROOF {
+        if operation != "prove" {
+            return Err("the launch proof requires the prove operation".into());
+        }
+        return Ok(ResourceInvokeDispatch {
+            scheme: "launch".into(),
+            operation,
+            request: request["body"].clone(),
+            resource: uri,
+            required_action: Action::Read,
+            use_spent: false,
+        });
+    }
     let scheme = provider_scheme_for_resource_uri(&uri)?;
     let mut body = request
         .get("body")
@@ -3138,7 +3217,11 @@ async fn dispatch_admitted_effect(
     // never by a provider.
     if dispatch.scheme == "launch" {
         let launch = bridge_ctx.launch.as_deref();
-        let response = launch_response(launch, &dispatch.operation, &dispatch.request);
+        let response = if dispatch.resource == ACCESS_PROOF {
+            paid_launch_response(bridge_ctx, &dispatch.request).await
+        } else {
+            launch_response(launch, &dispatch.operation, &dispatch.request)
+        };
         let outcome = match response.get("type").and_then(|value| value.as_str()) {
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
@@ -4567,14 +4650,16 @@ async fn handle_request_with_launch(
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                if resource.starts_with(LAUNCH_NAMES) {
+                if is_launch_resource(resource) {
                     use elastos_runtime::capability::Action::{Read, Write};
-                    let bound = ctx.launch.is_some()
-                        && match resource {
-                            LAUNCH_CONTENT_PATTERN => action == Read,
-                            LAUNCH_OUTPUT_PATTERN => matches!(action, Read | Write),
-                            _ => false,
-                        };
+                    let bound = ctx.launch.as_ref().is_some_and(|launch| match resource {
+                        ACCESS_PROOF => action == Read && launch.paid.is_some(),
+                        LAUNCH_CONTENT_PATTERN => action == Read && launch.paid.is_none(),
+                        LAUNCH_OUTPUT_PATTERN => {
+                            matches!(action, Read | Write) && launch.paid.is_none()
+                        }
+                        _ => false,
+                    });
                     let response = match bound {
                         true => {
                             let token = ctx.capability_manager.grant(
@@ -5113,7 +5198,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
             // Nor is a launch name ever sent on to be put to the shell.
-            if resource.starts_with(LAUNCH_NAMES) {
+            if is_launch_resource(resource) {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -6032,6 +6117,189 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn check_paid_proof(
+        tables: crate::runtime::BridgeTables,
+        dir: &Path,
+        id: &str,
+        person: &str,
+    ) {
+        use elastos_common::{access_proof::verify, AccessProof, AccessProofChallenge};
+        const URI: &str = "localhost://launch/access-proof";
+        let mut ctx = bridge_context();
+        ctx.capsule_id = id.into();
+        ctx.session_id = id.into();
+        ctx.principal_id = Some(person.into());
+        ctx.manifest_capabilities = tables.manifest_capabilities;
+        ctx.stop = tables.stop;
+        let child = tempfile::tempdir().unwrap();
+        let child_did = elastos_identity::load_or_create_did(child.path())
+            .unwrap()
+            .1;
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(dir);
+        ctx.data_dir = Some(child.path().into());
+        assert_eq!(
+            launch_grant(&ctx, URI, "read").await.unwrap_err(),
+            "not_found"
+        );
+        ctx.launch = tables.launch;
+        let token = launch_grant(&ctx, URI, "read").await.unwrap();
+        let ask = |nonce: Vec<u8>| {
+            serde_json::json!({"id":1,"request":{
+                "type":"resource_invoke","uri":URI,"operation":"prove","token":token,
+                "body":{"nonce":nonce,"session":"other","item_id":"8","holder_did":"other"}
+            }})
+            .to_string()
+        };
+        for tail in [
+            "",
+            "ACCESS-PROOF",
+            "Access-Proof",
+            "accessProof",
+            "access-proofs",
+            "access-proof?",
+            "access-proof#",
+            "./access-proof",
+            "../access-proof",
+            "/access-proof",
+            "[::1]",
+        ] {
+            let line = ask(vec![7; 16]).replace(URI, &format!("localhost://launch/{tail}"));
+            assert_eq!(
+                launch_data(&ctx, &line).await.unwrap_err(),
+                "invalid_resource_invoke"
+            );
+        }
+        for bad in [vec![1; 15], vec![1; 65], vec![0; 16]] {
+            assert_eq!(launch_data(&ctx, &ask(bad)).await.unwrap_err(), "invalid");
+        }
+        let wrong = ask(vec![7; 16]).replace("prove", "write");
+        assert_eq!(
+            launch_data(&ctx, &wrong).await.unwrap_err(),
+            "invalid_resource_invoke"
+        );
+        let signer = elastos_identity::load_existing_did(dir).unwrap().1;
+        assert_ne!(child_did, signer);
+        for size in [16, 64] {
+            let nonce = vec![7; size];
+            let data = launch_data(&ctx, &ask(nonce.clone())).await.unwrap();
+            let proof: AccessProof = serde_json::from_value(data["proof"].clone()).unwrap();
+            let signature: Vec<u8> = serde_json::from_value(data["signature"].clone()).unwrap();
+            assert_eq!(proof.block, 91);
+            let challenge = AccessProofChallenge {
+                trusted_signer_dids: &[&signer],
+                expected_item_id: &format!("base-mainnet:0x{}:7", "ab".repeat(20)),
+                expected_holder_did: "did:example:holder",
+                expected_session: id,
+                expected_nonce: &nonce,
+                now_unix_secs: UNIX_EPOCH.elapsed().unwrap().as_secs(),
+            };
+            verify(&proof, &signature, &challenge).unwrap();
+        }
+        {
+            let missing = dir.join("missing Home");
+            let _missing = crate::api::gateway::set_test_home_launch_auth_data_dir(&missing);
+            assert_eq!(
+                launch_data(&ctx, &ask(vec![7; 16])).await.unwrap_err(),
+                "unavailable"
+            );
+            assert!(!missing.exists());
+        }
+        let mut grant = ctx.launch.as_ref().unwrap().paid.clone().unwrap().2;
+        for time in [1, u64::MAX - 60, u64::MAX] {
+            grant.checked_at = time;
+            ctx.launch = Some(Arc::new(LaunchContent::paid(
+                id,
+                "item".into(),
+                grant.clone(),
+            )));
+            let error = launch_data(&ctx, &ask(vec![7; 16])).await.unwrap_err();
+            assert_eq!(error, "unavailable");
+        }
+        ctx.session_id = "another".into();
+        assert_eq!(
+            launch_data(&ctx, &ask(vec![7; 16])).await.unwrap_err(),
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn launch_service_names_are_reserved_by_authority() {
+        for uri in [
+            "localhost://launch/*",
+            "localhost://launch",
+            "localhost://LaUnCh?item",
+            "localhost://LAUNCH#proof",
+            "localhost://./launch/../proof",
+            "localhost:///LAUNCH/access-proof",
+            "elastos://launch/content/*",
+        ] {
+            assert!(is_launch_resource(uri), "{uri}");
+        }
+        for uri in [
+            "localhost://launches",
+            "localhost://launchProof",
+            "localhost://Users/self/launch",
+            "localhost://[::1]/launch",
+            "localhost://Local/Home: notes 🏠",
+            "localhost://object/sha256:abc",
+            "localhost://wallet?launch",
+            "localhost://",
+        ] {
+            assert!(!is_launch_resource(uri), "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn localhost_launch_names_stay_on_both_bridges() {
+        let mut ctx = bridge_context();
+        for name in [
+            "localhost://launch/*",
+            "localhost://launch",
+            "localhost://launch/",
+            "localhost://LAUNCH/access-proof",
+            "localhost://LaUnCh/*",
+            "localhost://launch?item=7",
+            "localhost://launch#proof",
+            "localhost://launch/ACCESS-PROOF",
+            "localhost://launch/Access-Proof",
+            "localhost://launch/accessProof",
+            "localhost://launch/access-proofs",
+            "localhost://launch/access-proof?",
+            "localhost://launch/access-proof#",
+            "localhost://launch/[::1]",
+            "localhost://launch/./access-proof",
+            "localhost://launch/../access-proof",
+            "localhost://launch//access-proof",
+        ] {
+            let name = name.to_string();
+            ctx.manifest_capabilities = any_action(vec![name.clone()]);
+            let line = launch_request(&name, "read");
+            let local = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_request(&line, &Some(ctx.clone())),
+            )
+            .await
+            .expect("launch names cannot wait for shell approval")
+            .unwrap();
+            let remote = handle_remote_request(
+                &line,
+                "http://127.0.0.1:9",
+                "token",
+                "app",
+                &ctx.manifest_capabilities,
+                None,
+            )
+            .await
+            .unwrap();
+            for answer in [local, remote] {
+                assert_eq!(answer["response"]["code"], "not_found", "{name}: {answer}");
+                assert_eq!(answer["response"]["message"], NO_LAUNCH);
+            }
+        }
+        assert!(ctx.pending_store.list_pending().await.is_empty());
+    }
+
     /// The bytes a read returns, or the refusal's code.
     async fn launch_bytes(ctx: &BridgeContext, line: &str) -> std::result::Result<Vec<u8>, String> {
         let answer = handle_request(line, &Some(ctx.clone()))
@@ -6539,6 +6807,7 @@ pub(crate) mod tests {
         let lines = [
             launch_request(LAUNCH_CONTENT_PATTERN, "read"),
             launch_request("elastos://launch/output/playlist.json", "write"),
+            launch_request("localhost://launch/access-proof", "read"),
             launch_read(
                 "elastos://launch/content/images/01.png",
                 "any-token",
