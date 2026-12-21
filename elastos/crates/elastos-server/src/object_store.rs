@@ -317,8 +317,28 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         uri: &str,
         path: &Path,
     ) -> anyhow::Result<Vec<u8>> {
-        // No lazy protection: a plaintext read stays a plaintext read.
-        self.read(data_dir, authority, uri, path)
+        let access = self.admit_content(authority)?;
+        let crate::object_authority::ContentProtection::Protected { data_key } =
+            access.protection()
+        else {
+            return self.read(data_dir, authority, uri, path);
+        };
+        let store = ObjectStore {
+            data_dir,
+            path,
+            expected: Self::expected(authority, uri),
+        };
+        if let Some(opened) = store.probe_protected(u64::MAX)? {
+            return opened.read(data_key);
+        }
+        // Only Library files migrate. Recheck the complete, bounded input
+        // before replacement in case it changed since the initial probe.
+        #[cfg(test)]
+        crate::auth_state_files::run_auth_state_write_hook(path)?;
+        let bytes = store.legacy_plaintext()?;
+        store.check_legacy_plaintext(&bytes)?;
+        store.prepare_write(Some(data_key), &bytes)?.replace()?;
+        Ok(bytes)
     }
 
     fn read(
@@ -582,6 +602,17 @@ impl ObjectStore<'_> {
         &self,
         max_bytes: u64,
     ) -> anyhow::Result<ProtectedRead<'_>> {
+        self.probe_protected(max_bytes)?.ok_or_else(|| {
+            anyhow!(
+                "{}: {}",
+                auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
+                auth::printable_text(self.expected.object_uri)
+            )
+        })
+    }
+
+    /// Only a plaintext candidate can proceed to the bounded migration check.
+    fn probe_protected(&self, max_bytes: u64) -> anyhow::Result<Option<ProtectedRead<'_>>> {
         self.guard_read()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
@@ -598,26 +629,20 @@ impl ObjectStore<'_> {
         .with_context(|| format!("failed to read {path:?}"))?;
         let damage = match probe.class {
             PrincipalRootObjectFileClass::Plaintext
-            | PrincipalRootObjectFileClass::UnconfirmedPlaintext => {
-                anyhow::bail!(
-                    "{}: {}",
-                    auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
-                    auth::printable_text(self.expected.object_uri)
-                );
-            }
+            | PrincipalRootObjectFileClass::UnconfirmedPlaintext => return Ok(None),
             PrincipalRootObjectFileClass::Envelope => auth::PrincipalRootObjectDamage::FailedCheck,
             PrincipalRootObjectFileClass::Damaged(damage) => damage,
         };
         if auth::principal_root_object_label_never_opens(&damage) {
             return Err(self.damaged(damage));
         }
-        Ok(ProtectedRead {
+        Ok(Some(ProtectedRead {
             store: self,
             file,
             prefix: probe.prefix,
             damage,
             max_bytes,
-        })
+        }))
     }
 
     fn damaged(&self, damage: auth::PrincipalRootObjectDamage) -> anyhow::Error {

@@ -449,8 +449,9 @@ pub(crate) fn wrap(
     };
     let (vault, directory) =
         crate::auth::recovery_archive_custody::unlock(dir, backend, Some(&check), false)?;
+    crate::auth::recovery_archive_custody::finish_wrap(dir, vault, &directory)?;
     let was_open = HomeKeyVault::remove(&home_key(dir));
-    crate::auth::recovery_archive_custody::finish_wrap(dir, vault, directory)?;
+    drop(directory);
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
     if was_open {
         record_home_audit(

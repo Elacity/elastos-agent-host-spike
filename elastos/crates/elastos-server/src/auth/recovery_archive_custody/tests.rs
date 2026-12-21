@@ -320,3 +320,72 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
     assert!(status.success());
     Ok(())
 }
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn interrupted_archive_erase_leaves_only_the_verified_wrap() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = &home.path().canonicalize()?;
+    elastos_identity::load_or_create_did(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    let original = load_or_create_recovery_archive_key(dir)?;
+    let wrap = || {
+        crate::home_key_custody::wrap(dir, Zeroizing::new(PHRASE.to_owned()), || {
+            Ok("person:local:ada".into())
+        })
+    };
+    AUTH_STATE_WRITE_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(
+            plain.clone(),
+            Box::new(|_| anyhow::bail!("interrupted before descriptor overwrite")),
+        );
+    assert_eq!(
+        wrap().unwrap_err().to_string(),
+        "interrupted before descriptor overwrite"
+    );
+    assert!(!plain.try_exists()?);
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    unlock_home(dir)?;
+    assert!(HomeKeyVault::archive_key(dir)? == original);
+    wrap()?;
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    assert!(!plain.try_exists()?);
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn refused_wrap_preserves_the_open_vault_and_plaintext() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    let original = load_or_create_recovery_archive_key(dir)?;
+    unlock_home(dir)?;
+    write_secret_bytes_atomic(&plain, &[1; 32])?;
+    let wrap = || {
+        crate::home_key_custody::wrap(dir, Zeroizing::new(PHRASE.to_owned()), || {
+            Ok("person:local:ada".into())
+        })
+    };
+    assert_eq!(wrap().unwrap_err().to_string(), "archive keys differ");
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert!(HomeKeyVault::archive_key(dir)? == original);
+    assert!(read_legacy(&plain)? == Key::new([1; 32]));
+    write_secret_bytes_atomic(&plain, original.as_ref())?;
+    wrap()?;
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    let state = crate::auth::load_auth_state(dir)?;
+    assert_eq!(
+        state.audit[state.audit.len() - 2].event_type,
+        "auth.home.locked"
+    );
+    assert_eq!(
+        state.audit.last().unwrap().event_type,
+        "auth.home.keys_wrapped"
+    );
+    Ok(())
+}

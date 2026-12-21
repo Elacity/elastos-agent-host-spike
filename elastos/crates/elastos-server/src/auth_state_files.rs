@@ -548,20 +548,18 @@ pub(crate) fn verify_archive_key(
     let name = path.file_name().context("missing key name")?;
     let entry = nix::sys::stat::fstatat(parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
     anyhow::ensure!(
-        entry.st_dev == m.st_dev && entry.st_ino == m.st_ino,
+        entry.st_dev == m.st_dev && entry.st_ino == m.st_ino && entry.st_nlink == 1,
         "the recovery archive key file changed during the check"
     );
     if erase {
-        file.write_all_at(&[0; 32], 0)?;
-        file.sync_all()?;
-        let current =
-            nix::sys::stat::fstatat(parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
-        anyhow::ensure!(
-            current.st_dev == m.st_dev && current.st_ino == m.st_ino && current.st_nlink == 1,
-            "the recovery archive key file changed during the check"
-        );
+        // Make the unlink durable before wiping the held inode. After a crash
+        // the named key is either intact or absent. The verified wrap remains.
         nix::unistd::unlinkat(parent, name, nix::unistd::UnlinkatFlags::NoRemoveDir)?;
         parent.sync_all()?;
+        #[cfg(test)]
+        run_auth_state_write_hook(path)?;
+        file.write_all_at(&[0; 32], 0)?;
+        file.sync_all()?;
     }
     Ok(())
 }
@@ -666,7 +664,7 @@ pub(crate) static AUTH_STATE_WRITE_HOOKS: OnceLock<Mutex<HashMap<PathBuf, AuthSt
     OnceLock::new();
 
 #[cfg(test)]
-fn run_auth_state_write_hook(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn run_auth_state_write_hook(path: &Path) -> anyhow::Result<()> {
     let hook = AUTH_STATE_WRITE_HOOKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()

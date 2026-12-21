@@ -1017,6 +1017,7 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> V
 
     let result = match parsed {
         ObjectProviderRequest::Publish { .. }
+        | ObjectProviderRequest::PublishProgress { .. }
         | ObjectProviderRequest::Unpublish { .. }
         | ObjectProviderRequest::Repair { .. }
         | ObjectProviderRequest::DiscardProtection { .. }
@@ -5567,14 +5568,7 @@ fn library_object_in_context(
     };
     if let Some(protected_content) = active_record
         .and_then(runtime_custody_library_identity_metadata)
-        .or_else(|| {
-            runtime_custody_capsule_identity_metadata(
-                data_dir,
-                context.principal_id(),
-                &target,
-                &name,
-            )
-        })
+        .or_else(|| runtime_custody_capsule_identity_metadata(data_dir, context, &target, &name))
     {
         local_metadata["protected_content"] = protected_content;
     }
@@ -8607,7 +8601,7 @@ fn runtime_custody_capsule_uri_for_mint(
                 continue;
             };
             let Some(identity) =
-                runtime_custody_capsule_identity_metadata(data_dir, principal_id, &target, &name)
+                runtime_custody_capsule_identity_metadata(data_dir, &context, &target, &name)
             else {
                 continue;
             };
@@ -8695,7 +8689,7 @@ pub(crate) fn write_runtime_custody_capsule(
 /// therefore buys nothing: it can only name a mint whose open is refused.
 fn runtime_custody_capsule_identity_metadata(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     name: &str,
 ) -> Option<Value> {
@@ -8708,9 +8702,10 @@ fn runtime_custody_capsule_identity_metadata(
     }
     // Read it the way the Library reads any of its files: what is on disk is a
     // principal-root object carrying the document, not the document itself.
-    let capsule: Value =
-        serde_json::from_slice(&read_library_file_bytes(data_dir, principal_id, target).ok()?)
-            .ok()?;
+    let capsule: Value = serde_json::from_slice(
+        &read_library_file_bytes_in_context(data_dir, context, target).ok()?,
+    )
+    .ok()?;
     if capsule.get("schema").and_then(Value::as_str)
         != Some(crate::protected_content_runtime::RUNTIME_CUSTODY_CAPSULE_SCHEMA_V1)
     {
@@ -10585,7 +10580,7 @@ pub(crate) use crate::protected_content_runtime::ENABLED_CONFIG_KEY as PROTECT_H
 /// Fill `viewer`, `viewers`, and the `protect` capability on library objects
 /// the fenced object helper returned.
 ///
-/// The helper's roots are `ElastOS/System`, `Users`, `UsersAI`, and
+/// The helper's roots are `Users`, `UsersAI`, and
 /// `ElastOS/SystemServices/Library` (the published-CID index only). It does not
 /// receive `components.json`, `capsules`, or `config.toml`. The Runtime reads
 /// those three and writes only these fields. Every other `LibraryObject`

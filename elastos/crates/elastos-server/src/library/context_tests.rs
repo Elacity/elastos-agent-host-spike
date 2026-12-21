@@ -1592,3 +1592,133 @@ fn row_4a2_r15_compress_writes_under_the_admitted_root_without_auth() {
     }
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
 }
+
+#[test]
+fn envelope_capsule_identity_survives_list_and_stat_without_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = "localhost://Users/stored-root";
+    let context = LibraryContext::from_envelope(&envelope_request(
+        "person:local:ada",
+        root,
+        json!({"mode":"stored_unprotected"}),
+    ))
+    .unwrap();
+    let folder = format!("{root}/Documents");
+    let auth = dir.path().join("ElastOS/System/Auth");
+    std::fs::create_dir_all(&auth).unwrap();
+    make_auth_unreadable(dir.path());
+    for (name, mut capsule) in [
+        (
+            "New Film.DdRm",
+            json!({"mintId":"mint:1","contentId":"film:1","contentType":"video/mp4"}),
+        ),
+        (
+            "old.ddrm",
+            json!({"mint_id":"mint:1","content_id":"film:1","asset_mime":"video/mp4"}),
+        ),
+    ] {
+        capsule["schema"] =
+            json!(crate::protected_content_runtime::RUNTIME_CUSTODY_CAPSULE_SCHEMA_V1);
+        let uri = format!("{folder}/{name}");
+        seed(dir.path(), &uri, &serde_json::to_vec(&capsule).unwrap());
+        let list = run(dir.path(), &context, json!({"op":"list","uri":folder}));
+        let stat = run(dir.path(), &context, json!({"op":"stat","uri":uri}));
+        let listed = list["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["uri"] == uri)
+            .unwrap();
+        for object in [listed, &stat["object"]] {
+            let identity = &object["metadata"]["protected_content"];
+            assert_eq!(identity["mint_id"], "mint:1");
+            assert_eq!(identity["content_id"], "film:1");
+            assert_eq!(identity["asset_mime"], "video/mp4");
+        }
+    }
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[test]
+fn envelope_migrates_only_bounded_legacy_files_without_auth() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_principal_root_protection(dir, principal).localhost_root;
+    let uri = format!("{root}/Documents/legacy.txt");
+    let wire = object_wire_request(dir, json!({"op":"read","principal_id":principal,"uri":uri}))?;
+    let context = LibraryContext::from_envelope(&wire)?;
+    make_auth_unreadable(dir);
+    let bytes = "Record: 🌱".as_bytes();
+    let path = seed(dir, &uri, bytes);
+    assert!(is_unencrypted_principal_root_object(
+        &context.read(dir, &uri, &path).unwrap_err()
+    ));
+    let stat = run(dir, &context, json!({"op":"stat","uri":uri}));
+    assert_eq!(stat["object"]["size"], bytes.len());
+    let sealed = std::fs::read(&path)?;
+    assert_ne!(sealed, bytes);
+    assert_eq!(context.read(dir, &uri, &path)?, bytes);
+    for op in ["read", "download"] {
+        assert_eq!(
+            decoded(&run(dir, &context, json!({"op":op,"uri":uri}))),
+            bytes
+        );
+    }
+    assert_eq!(std::fs::read(&path)?, sealed);
+    let read = || {
+        context
+            .store
+            .read_file(dir, &context.authority, &uri, &path)
+    };
+    // A concurrent writer sealed the file after the first probe.
+    std::fs::write(&path, bytes)?;
+    let replacement = sealed.clone();
+    crate::auth_state_files::AUTH_STATE_WRITE_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(
+            path.clone(),
+            Box::new(move |file| {
+                std::fs::write(file, replacement)?;
+                Ok(())
+            }),
+        );
+    assert_eq!(
+        read().unwrap_err().to_string(),
+        "Documents/legacy.txt changed while Home was preparing to encrypt it. Nothing was changed; try again."
+    );
+    assert_eq!(std::fs::read(&path)?, sealed);
+    std::fs::write(&path, &sealed[..sealed.len() - 5])?;
+    let damaged = std::fs::read(&path)?;
+    assert!(is_damaged_principal_root_object(&read().unwrap_err()));
+    assert_eq!(std::fs::read(&path)?, damaged);
+    let limit = crate::auth::MAX_MIGRATION_OBJECT_BYTES;
+    std::fs::File::create(&path)?.set_len(limit + 1)?;
+    let err = read().unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "protected principal-root object is not encrypted: Documents/legacy.txt is not encrypted \
+         and is larger than 16 MiB, so Home will not encrypt it in place. Move it out of your \
+         Home's data folder, then upload it again in Library."
+    );
+    assert_eq!(std::fs::metadata(&path)?.len(), limit + 1);
+    Ok(())
+}
+
+#[test]
+fn raw_publish_progress_requires_runtime_coordinator() {
+    let home = tempfile::tempdir().unwrap();
+    let result = handle_object_provider_raw_request(
+        home.path(),
+        &json!({
+            "op":"publish_progress", "principal_id":"person:local:ada", "uri":"localhost://Users/ada/test"
+        }),
+    );
+    assert_eq!(result["code"], "library_error");
+    assert_eq!(
+        result["message"],
+        "library content operation requires Runtime content coordinator"
+    );
+}

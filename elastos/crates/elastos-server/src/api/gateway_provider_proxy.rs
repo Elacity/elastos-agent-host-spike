@@ -1329,6 +1329,7 @@ fn library_operation_needs_runtime_coordinator(op: &str) -> bool {
     matches!(
         op,
         "publish"
+            | "publish_progress"
             | "unpublish"
             | "repair"
             | "discard_protection"
@@ -1361,6 +1362,14 @@ fn library_request_targets_webspace(request: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn publish_progress_routes_to_runtime() {
+        assert!(super::library_operation_needs_runtime_coordinator(
+            "publish_progress"
+        ));
+        assert!(!super::library_operation_needs_runtime_coordinator("stat"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn r4_buyer_profile_uses_stored_root() {

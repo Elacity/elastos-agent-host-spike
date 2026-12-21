@@ -90,10 +90,10 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     legacy_or_new(&path, true)
 }
 
-pub(crate) fn finish_wrap(dir: &Path, vault: HomeKeyVault, guard: File) -> Result<()> {
+pub(crate) fn finish_wrap(dir: &Path, vault: HomeKeyVault, guard: &File) -> Result<()> {
     let path = recovery_archive_key_path(dir)?;
     if observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
-        verify_archive_key(&path, &vault.archive, &guard, true)?;
+        verify_archive_key(&path, &vault.archive, guard, true)?;
     }
     Ok(())
 }

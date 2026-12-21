@@ -2898,3 +2898,73 @@ async fn fenced_object_refuses_a_capsule_storage_root_at_depth_16() {
     home_starts(&data);
     bridge.shutdown().await.unwrap();
 }
+
+#[cfg(all(
+    feature = "passphrase-unlock",
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[tokio::test]
+async fn wrapped_home_uses_the_fenced_object_provider() -> anyhow::Result<()> {
+    use crate::home_key_custody::{wrap, HomeKeyVault};
+    use serde_json::json;
+    use std::io::Read;
+
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let (hold, data) = helper_data_root();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_principal_root_protection(&data, principal).localhost_root;
+    let (_, did) = elastos_identity::load_or_create_did(&data)?;
+    let key = recovery_key_path(&data);
+    let mut held = std::fs::File::open(&key)?;
+    let phrase = || zeroize::Zeroizing::new(String::from("test Home passphrase"));
+    wrap(&data, phrase(), || Ok(principal.to_owned()))?;
+    assert!(!key.try_exists()? && key.with_extension("key.enc").is_file());
+    let mut bytes = [1; 32];
+    held.read_exact(&mut bytes)?;
+    assert!(bytes == [0; 32]);
+
+    let object = spawn_object(
+        &heavy,
+        &hold,
+        &provider_binary("object-provider"),
+        &data,
+        &did,
+    )
+    .await;
+    let bridge = object.bridge();
+    let uri = format!("{root}/note.txt");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(&data, &uri).unwrap();
+    let write = json!({"op":"write","principal_id":principal,"uri":uri,"data":"aGVsbG8="});
+    let read = json!({"op":"read","principal_id":principal,"uri":uri});
+    let locked =
+        json!({"status":"error","code":"object_authority_refused","message":"home_locked"});
+    assert_eq!(exchange_ok(bridge, write.clone()).await, locked);
+    assert!(!path.try_exists()?);
+    HomeKeyVault::unlock_with_kek(&data, phrase())?;
+    let wrote = exchange_ok(bridge, write).await;
+    assert_eq!(wrote["status"], "ok", "{wrote}");
+    let sealed = std::fs::read(&path)?;
+    assert_ne!(sealed, b"hello");
+    assert_eq!(
+        exchange_ok(bridge, read.clone()).await["data"]["data"],
+        "aGVsbG8="
+    );
+    std::fs::write(&path, b"legacy")?;
+    assert_eq!(
+        exchange_ok(bridge, read.clone()).await["data"]["data"],
+        "bGVnYWN5"
+    );
+    assert_ne!(std::fs::read(&path)?, b"legacy");
+    HomeKeyVault::lock(&data);
+    assert_eq!(exchange_ok(bridge, read).await, locked);
+    assert!(!key.try_exists()?);
+    bridge.shutdown().await.unwrap();
+    Ok(())
+}
