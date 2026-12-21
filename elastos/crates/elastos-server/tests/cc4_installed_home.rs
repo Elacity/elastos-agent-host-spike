@@ -6,14 +6,12 @@
 use anyhow::{ensure, Context, Result};
 use elastos_server::{
     app_catalog::AppCatalogPayload,
-    app_install::{install_or_update_staged_app, list_installed_apps},
+    app_install::list_installed_apps,
     auth,
     publisher_key::open_publisher_key,
-    runtime::Runtime,
     runtime_control::{attach_to_runtime, home_runtime_coord_path},
     sources::{save_trusted_sources, TrustedSource, TrustedSourcesConfig},
 };
-use elastos_storage::{providers::LocalFSProvider, StorageProvider};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -211,15 +209,20 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 fn notes_folder(dir: &Path, version: &str) -> Result<PathBuf> {
-    let folder = dir.join(version);
+    app_folder(dir, "notes-app", version, json!({}))
+}
+
+/// One app that shows a line of text and waits. `extra` adds manifest fields.
+fn app_folder(dir: &Path, name: &str, version: &str, extra: Value) -> Result<PathBuf> {
+    let folder = dir.join(format!("{name}-{version}"));
     fs::create_dir_all(&folder)?;
     let wasm = wat::parse_str(include_str!(
-        "../../../tests/fixtures/components/v2-resident.wat"
+        "../../../tests/fixtures/components/v2-present-text.wat"
     ))?;
-    let manifest = json!({
+    let mut manifest = json!({
         "schema": "elastos.capsule/v1",
         "version": version,
-        "name": "notes-app",
+        "name": name,
         "role": "app",
         "type": "wasm",
         "runtime_abi": "elastos.component/v1",
@@ -229,6 +232,9 @@ fn notes_folder(dir: &Path, version: &str) -> Result<PathBuf> {
         "projections": ["cli"],
         "entrypoint": "app.component.wasm"
     });
+    for (key, value) in extra.as_object().context("manifest fields")? {
+        manifest[key] = value.clone();
+    }
     fs::write(folder.join("capsule.json"), manifest.to_string())?;
     fs::write(folder.join("app.component.wasm"), wasm)?;
     Ok(folder)
@@ -362,15 +368,7 @@ async fn lab() -> Result<Lab> {
         .arg(&signature)
         .arg(&folder))?;
     ensure!(staged["cid"] == entry.bundle_cid, "{staged}");
-    let storage =
-        Arc::new(LocalFSProvider::new(dir.join("storage")).await?) as Arc<dyn StorageProvider>;
-    let runtime = Runtime::with_providers_and_component(storage, Vec::new(), None);
-    runtime
-        .configure_capsule_admission(&dir, &[], false)
-        .await?;
-    install_or_update_staged_app(&runtime, &dir, &entry.bundle_cid).await?;
-    let installed = list_installed_apps(&dir)?.remove(0);
-    ensure!(installed.active_version == "0.1.0", "{installed:?}");
+    ensure!(list_installed_apps(&dir)?.is_empty());
     Ok(Lab {
         publisher_home,
         consumer_home,
@@ -378,7 +376,7 @@ async fn lab() -> Result<Lab> {
         dir,
         _publisher: publisher,
         did,
-        cid: installed.active_cid,
+        cid: entry.bundle_cid,
     })
 }
 
@@ -584,18 +582,216 @@ async fn runtime_capsule(dir: &Path, cid: &str, status: &str) -> Result<String> 
     .with_context(|| format!("waiting for {cid} to be {status}"))?
 }
 
+/// One owner request to the running gateway, as Home sends it.
+async fn owner(
+    origin: &str,
+    dir: &Path,
+    app: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<(u16, Value)> {
+    let client = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let url = format!("{origin}{path}");
+    let request = match body {
+        Some(body) => client.post(url).json(&body),
+        None => client.get(url),
+    };
+    let request = if app == "home" {
+        request
+            .header("origin", origin)
+            .header("sec-fetch-site", "same-origin")
+            .header("referer", format!("{origin}/home/"))
+    } else {
+        request.header("origin", "null")
+    };
+    let response = request
+        .header("x-elastos-home-token", owner_token(dir, app)?)
+        .send()
+        .await?;
+    let status = response.status().as_u16();
+    let text = response.text().await?;
+    let body = serde_json::from_str(&text).unwrap_or(json!({"error": text}));
+    Ok((status, body))
+}
+
+async fn install(origin: &str, dir: &Path, cid: &str) -> Result<(u16, Value)> {
+    let body = json!({"cid": cid});
+    owner(origin, dir, "home", "/api/home/apps/install", Some(body)).await
+}
+
+async fn install_ok(origin: &str, dir: &Path, cid: &str) -> Result<()> {
+    let (status, body) = install(origin, dir, cid).await?;
+    ensure!(
+        status == 200 && body["active_cid"] == cid,
+        "{status} {body}"
+    );
+    Ok(())
+}
+
+async fn launch_ok(origin: &str, dir: &Path, app: &str, cid: &str) -> Result<String> {
+    let (status, body) = launch(origin, dir, app).await?;
+    ensure!(status == 200, "launch {status} {body}");
+    let id = body["capsule_id"].as_str().context("capsule id")?;
+    ensure!(!id.is_empty(), "{body}");
+    ensure!(runtime_capsule(dir, cid, "running").await? == id, "{body}");
+    Ok(id.to_string())
+}
+
+/// The nodes Home draws for one running app.
+async fn frame(origin: &str, dir: &Path, id: &str) -> Result<Value> {
+    let path = format!("/api/apps/home/frame?app={id}");
+    let (status, body) = owner(origin, dir, "home", &path, None).await?;
+    ensure!(status == 200, "frame {status} {body}");
+    Ok(body)
+}
+
+async fn shows_text(origin: &str, dir: &Path, id: &str) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let body = frame(origin, dir, id).await?;
+        if body["nodes"].to_string().contains("v2-resident!") {
+            return Ok(());
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(20),
+            "no frame: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Every capsule the managed Runtime reports now, read once.
+async fn runtime_rows(dir: &Path) -> Result<Vec<Value>> {
+    let coords = serde_json::from_slice(&fs::read(home_runtime_coord_path(dir))?)?;
+    let shell = attach_to_runtime(&coords).await?.shell_token;
+    let listed: Value = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .build()?
+        .get(format!("{}/api/capsules", coords.api_url))
+        .bearer_auth(&shell)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(listed["capsules"].as_array().context("capsules")?.clone())
+}
+
+/// Ask the managed Runtime itself to start a bundle, past Home's own check.
+async fn runtime_start(dir: &Path, cid: &str) -> Result<(u16, Value)> {
+    let coords = serde_json::from_slice(&fs::read(home_runtime_coord_path(dir))?)?;
+    let shell = attach_to_runtime(&coords).await?.shell_token;
+    let grant = owner_token(dir, &format!("bundle:{cid}"))?;
+    let response = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()?
+        .post(format!("{}/api/capsules", coords.api_url))
+        .bearer_auth(shell)
+        .json(&json!({"bundle_cid": cid, "launch_grant": grant}))
+        .send()
+        .await?;
+    let status = response.status().as_u16();
+    let text = response.text().await?;
+    let body = serde_json::from_str(&text).unwrap_or(json!({"error": text}));
+    Ok((status, body))
+}
+
+fn runtime_pid(dir: &Path) -> Result<i32> {
+    let coords: Value = serde_json::from_slice(&fs::read(home_runtime_coord_path(dir))?)?;
+    Ok(coords["pid"].as_i64().context("Runtime pid")? as i32)
+}
+
+fn is_revoked(answer: &(u16, Value)) -> Result<()> {
+    ensure!(
+        answer.0 == 403 && answer.1["code"] == "bundle_revoked",
+        "expected a refusal: {answer:?}"
+    );
+    Ok(())
+}
+
+impl Lab {
+    fn publisher(&self, args: &[&str]) -> Result<Value> {
+        run(elastos(self.publisher_home.path()).args(args))
+    }
+
+    fn publish(&self, folder: &Path) -> Result<String> {
+        let folder = folder.to_str().context("folder")?;
+        let catalog: AppCatalogPayload =
+            serde_json::from_value(self.publisher(&["catalog", "publish", folder])?)?;
+        let entry = catalog.entries.into_iter().find(|e| e.name == "notes-app");
+        Ok(entry.context("published entry")?.bundle_cid)
+    }
+
+    fn revoke(&self, cid: &str) -> Result<()> {
+        self.publisher(&["catalog", "revoke", cid, "--reason", "Withdrawn"])?;
+        Ok(())
+    }
+
+    /// Sign a folder on the publisher Home and stage it on this Home.
+    fn stage(&self, folder: &Path) -> Result<String> {
+        let signature = self.dir.join("stage-signature.json");
+        let _ = fs::remove_file(&signature);
+        run(elastos(self.publisher_home.path())
+            .arg("sign-bundle")
+            .arg(folder)
+            .arg("--out")
+            .arg(&signature))?;
+        let staged = run(elastos(self.consumer_home.path())
+            .args(["stage-bundle", "--signature"])
+            .arg(&signature)
+            .arg(folder))?;
+        Ok(staged["cid"].as_str().context("staged CID")?.to_string())
+    }
+
+    fn refresh_output(&self) -> Result<std::process::Output> {
+        let mut refresh = elastos(self.consumer_home.path());
+        refresh.args(["catalog", "refresh", "--publisher", &self.did]);
+        Ok(refresh.output()?)
+    }
+
+    fn refresh(&self, sequence: u64) -> Result<()> {
+        let output = self.refresh_output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let body: Value = serde_json::from_slice(&output.stdout)?;
+        ensure!(body["sequence"] == sequence, "{body}");
+        Ok(())
+    }
+
+    fn refresh_fails(&self) -> Result<String> {
+        let output = self.refresh_output()?;
+        ensure!(!output.status.success(), "refresh accepted a bad catalog");
+        Ok(String::from_utf8(output.stderr)?)
+    }
+
+    fn active(&self) -> Result<String> {
+        let apps = list_installed_apps(&self.dir)?;
+        let app = apps.into_iter().find(|app| app.app_name == "notes-app");
+        Ok(app.context("notes-app")?.active_cid)
+    }
+}
+
 #[tokio::test]
 async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     let lab = lab().await?;
     let mut gateway = start_gateway(lab.consumer_home.path(), &lab.dir)?;
     let origin = bind_url(&gateway);
+    install_ok(&origin, &lab.dir, &lab.cid).await?;
     let (status, body) = launch(&origin, &lab.dir, "notes-app").await?;
     ensure!(
         status == 200,
         "launch {status} {body}\n{}",
         gateway.log.lock().unwrap()
     );
-    runtime_capsule(&lab.dir, &lab.cid, "running").await?;
+    let id = runtime_capsule(&lab.dir, &lab.cid, "running").await?;
+    shows_text(&origin, &lab.dir, &id).await?;
     let check_draft = save_protected_draft(&origin, &lab.dir).await?;
     check_draft(&lab.dir)?;
     let folder = notes_folder(&lab.remote, "0.2.0")?;
@@ -615,33 +811,156 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
         published["entries"][0]["bundle_cid"] == updated.active_cid,
         "{published}"
     );
-    let (status, body) = launch(&origin, &lab.dir, "notes-app").await?;
-    ensure!(status == 200, "updated launch {status} {body}");
-    runtime_capsule(&lab.dir, &updated.active_cid, "running").await?;
+    let live = launch_ok(&origin, &lab.dir, "notes-app", &updated.active_cid).await?;
+    shows_text(&origin, &lab.dir, &live).await?;
     check_draft(&lab.dir)?;
-    run(elastos(lab.publisher_home.path()).args([
-        "catalog",
-        "revoke",
-        &updated.active_cid,
-        "--reason",
-        "Withdrawn",
-    ]))?;
-    let refreshed = run(elastos(lab.consumer_home.path()).args([
-        "catalog",
-        "refresh",
-        "--publisher",
-        &lab.did,
-    ]))?;
-    ensure!(refreshed["sequence"] == 3, "{refreshed}");
-    runtime_capsule(&lab.dir, &updated.active_cid, "stopped").await?;
+    // A second app shows below that the restarted Home starts a new Runtime.
+    let other = lab.stage(&app_folder(&lab.remote, "tasks-app", "0.1.0", json!({}))?)?;
+    install_ok(&origin, &lab.dir, &other).await?;
+    lab.revoke(&updated.active_cid)?;
+    lab.refresh(3)?;
+    // Refresh returns after the stop. This reads the Runtime once.
+    let rows = runtime_rows(&lab.dir).await?;
+    let row = rows.iter().find(|row| row["id"] == live.as_str());
+    let row = row.context("the withdrawn app left no record")?;
+    ensure!(
+        row["status"] == "stopped" && row["cause"] == "revoked",
+        "{row}"
+    );
+    let gone = frame(&origin, &lab.dir, &live).await?;
+    ensure!(
+        gone["revision"] == 0 && gone["nodes"] == json!([]),
+        "{gone}"
+    );
+    is_revoked(&launch(&origin, &lab.dir, "notes-app").await?)?;
+    is_revoked(&runtime_start(&lab.dir, &updated.active_cid).await?)?;
+    let (status, catalog) = owner(&origin, &lab.dir, "home", "/api/capsules/catalog", None).await?;
+    let app = catalog["capsules"]
+        .as_array()
+        .and_then(|apps| apps.iter().find(|app| app["name"] == "notes-app"));
+    ensure!(
+        app.is_some_and(|app| app["launchable"] == false
+            && app["description"] == "Revoked by publisher: Withdrawn"),
+        "{status} {app:?}"
+    );
+
+    let before = runtime_pid(&lab.dir)?;
     drop(gateway);
-    fs::remove_file(home_runtime_coord_path(&lab.dir)).ok();
+    fs::remove_file(home_runtime_coord_path(&lab.dir))?;
     gateway = start_gateway(lab.consumer_home.path(), &lab.dir)?;
     let origin = bind_url(&gateway);
-    let (status, body) = launch(&origin, &lab.dir, "notes-app").await?;
-    ensure!(status == 403, "revoked launch {status} {body}");
-    ensure!(body["code"] == "bundle_revoked", "{body}");
+    is_revoked(&launch(&origin, &lab.dir, "notes-app").await?)?;
+    launch_ok(&origin, &lab.dir, "tasks-app", &other).await?;
+    ensure!(runtime_pid(&lab.dir)? != before, "the old Runtime answered");
+    is_revoked(&runtime_start(&lab.dir, &updated.active_cid).await?)?;
     check_draft(&lab.dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<()> {
+    let lab = lab().await?;
+    let dir = &lab.dir;
+    let _gateway = start_gateway(lab.consumer_home.path(), dir)?;
+    let origin = bind_url(&_gateway);
+    install_ok(&origin, dir, &lab.cid).await?;
+
+    // The archive is missing: the old version stays and still opens.
+    let next = lab.publish(&notes_folder(&lab.remote, "0.2.0")?)?;
+    let artifacts = elastos_common::localhost::publisher_artifacts_path(&lab.remote);
+    let head = elastos_common::localhost::publisher_root_path(&lab.remote).join("app-catalog.json");
+    let hidden = lab.remote.join("hidden-archives");
+    fs::rename(&artifacts, &hidden)?;
+    lab.refresh_fails()?;
+    ensure!(
+        lab.active()? == lab.cid,
+        "a failed download replaced the app"
+    );
+    launch_ok(&origin, dir, "notes-app", &lab.cid).await?;
+    fs::rename(&hidden, &artifacts)?;
+    lab.refresh(2)?;
+    ensure!(lab.active()? == next);
+
+    // An older version is refused.
+    let (status, body) = install(&origin, dir, &lab.cid).await?;
+    ensure!(status == 403, "downgrade {status} {body}");
+    ensure!(lab.active()? == next, "a downgrade replaced the app");
+
+    // New permissions wait for the owner in Inbox. A declined update is not
+    // offered again, and an approved one runs.
+    let ask =
+        json!({"asks":[{"resource":"localhost://Users/self/Documents/*","actions":["read"]}]});
+    let wide = lab.publish(&app_folder(&lab.remote, "notes-app", "0.3.0", ask)?)?;
+    let card = format!("app-update-request:{wide}");
+    let waiting = async || -> Result<bool> {
+        let (status, body) = owner(&origin, dir, "inbox", "/api/apps/inbox/summary", None).await?;
+        ensure!(status == 200, "inbox {status} {body}");
+        Ok(body["notifications"]["entries"]
+            .as_array()
+            .context("Inbox entries")?
+            .iter()
+            .any(|entry| entry["id"] == card.as_str()))
+    };
+    let decide = async |action: &str| -> Result<()> {
+        let body = json!({"action_id": format!("app-update-{action}:{wide}")});
+        let (status, body) =
+            owner(&origin, dir, "inbox", "/api/apps/inbox/actions", Some(body)).await?;
+        ensure!(status == 200, "{action} {status} {body}");
+        Ok(())
+    };
+    lab.refresh(3)?;
+    ensure!(lab.active()? == next && waiting().await?);
+    decide("deny").await?;
+    lab.refresh(3)?;
+    ensure!(!waiting().await?, "a declined update came back");
+    let (status, body) = install(&origin, dir, &wide).await?;
+    ensure!(
+        status == 403 && body["code"] == "app_update_pending",
+        "{status} {body}"
+    );
+    ensure!(lab.active()? == next && waiting().await?);
+    decide("approve").await?;
+    ensure!(lab.active()? == wide);
+    launch_ok(&origin, dir, "notes-app", &wide).await?;
+
+    // Withdrawing a pinned helper blocks the app that pins it. An older
+    // catalog cannot bring either back.
+    let pins = json!({"requires":[{"name":"notes-app","kind":"capsule","cid":next}]});
+    let root = lab.stage(&app_folder(&lab.remote, "tasks-app", "0.1.0", pins)?)?;
+    install_ok(&origin, dir, &root).await?;
+    launch_ok(&origin, dir, "tasks-app", &root).await?;
+    let replay = fs::read(&head)?;
+    lab.revoke(&next)?;
+    lab.refresh(4)?;
+    let stopped = |rows: Vec<Value>| {
+        rows.iter()
+            .any(|row| row["bundle_cid"] == root.as_str() && row["cause"] == "revoked")
+    };
+    ensure!(
+        stopped(runtime_rows(dir).await?),
+        "the pinned app kept running"
+    );
+    is_revoked(&runtime_start(dir, &root).await?)?;
+    let current = fs::read(&head)?;
+    fs::write(&head, replay)?;
+    let reason = lab.refresh_fails()?;
+    ensure!(reason.contains("Stale catalog"), "{reason}");
+    is_revoked(&runtime_start(dir, &root).await?)?;
+    fs::write(&head, current)?;
+
+    // The unrelated version still runs, until the store cannot be read.
+    let (status, body) = runtime_start(dir, &wide).await?;
+    ensure!(status == 200, "{status} {body}");
+    let store = dir.join("ElastOS/System/Auth/bundle-revocations.json");
+    let saved = fs::read(&store)?;
+    fs::write(&store, b"{")?;
+    let (status, body) = runtime_start(dir, &wide).await?;
+    ensure!(status >= 400, "a damaged store admitted an app: {body}");
+    let (_, body) = launch(&origin, dir, "notes-app").await?;
+    ensure!(body["launch_status"] != "launched", "{body}");
+    fs::write(&store, saved)?;
+    let (status, body) = runtime_start(dir, &wide).await?;
+    ensure!(status == 200, "{status} {body}");
     Ok(())
 }
 
@@ -650,6 +969,7 @@ async fn installed_app_launches_through_the_gateway_runtime_http_path() -> Resul
     let lab = lab().await?;
     let gateway = start_gateway(lab.consumer_home.path(), &lab.dir)?;
     let origin = bind_url(&gateway);
+    install_ok(&origin, &lab.dir, &lab.cid).await?;
     let (status, body) = launch(&origin, &lab.dir, "notes-app").await?;
     ensure!(
         status == 200,
@@ -671,6 +991,7 @@ async fn gateway_restart_stops_revoked_bundle_in_surviving_managed_runtime() -> 
     let home = lab.consumer_home.path();
     let dir = &lab.dir;
     let gateway = start_gateway(home, dir)?;
+    install_ok(&bind_url(&gateway), dir, &lab.cid).await?;
     // A gateway-owned child's watchdog exits with its owner. The fixture owns
     // this managed serve process so it can outlive the first gateway.
     let path = home_runtime_coord_path(dir);

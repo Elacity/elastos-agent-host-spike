@@ -120,7 +120,8 @@
         "provider install request is not pending": "This install request has changed. Refresh Inbox and review the current request.",
       };
       if (Object.hasOwn(installErrors, text)) return installErrors[text];
-      if (text.startsWith("Nothing ran.")) {
+      // The publisher's own reason can contain any word. Show it as written.
+      if (text.startsWith("Nothing ran.") || text.startsWith("Revoked by publisher: ")) {
         return text;
       }
       if (!text || /\b(runtime mirror|projection|schema|derived facts?|capsules?|providers?|capabilit(?:y|ies)|affordances?|authority boundary|provider boundary|gate preview|runtime-owned|launch token|hostcall|request failed|failed to fetch|unauthorized|forbidden|[45]\d\d)\b|engine_[a-z_]+/i.test(text)) {

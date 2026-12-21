@@ -284,6 +284,7 @@ pub async fn refresh_publisher_catalog(
             continue;
         };
         if !compare_release_versions(&app.active_version, &entry.version)?.is_gt()
+            || app.declined_cid.as_ref() == Some(&entry.bundle_cid)
             || revoked.contains_key(&(app.publisher_did, entry.bundle_cid.clone()))
         {
             continue;

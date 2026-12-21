@@ -2120,6 +2120,25 @@ impl ComponentProvider {
         Ok((engine, component))
     }
 
+    /// Whether these Bus v2 bytes compile, link and export the lifecycle call
+    /// the loader makes. No guest code runs and nothing is kept.
+    pub fn check_v2_startable(bytes: &[u8]) -> Result<()> {
+        if bytes.len() > COMPONENT_MAX_BYTES {
+            return Err(ElastosError::Compute(format!(
+                "component is larger than the {COMPONENT_MAX_BYTES} byte limit"
+            )));
+        }
+        let (engine, component) = Self::compile_component(bytes, true)?;
+        let mut linker = Linker::<ComponentState>::new(&engine);
+        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        linker
+            .instantiate_pre(&component)
+            .and_then(v2::ProductCapsuleV2Pre::new)
+            .map(|_| ())
+            .map_err(|err| run_error("Component does not match the v2 contract", err))
+    }
+
     fn instantiate_component(
         engine: &Engine,
         component: &Component,

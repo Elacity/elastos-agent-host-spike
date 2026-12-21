@@ -265,6 +265,11 @@ async function runInboxAppUpdateSmoke() {
   assert.deepEqual(passkey.actions, [{ action_id: approve }]);
   assert.deepEqual(passkey.prompts(), []);
 
+  // The publisher's reason reaches the owner whatever words it uses.
+  const withdrawn = "Revoked by publisher: Incompatible provider version";
+  assert.equal(passkey.context.publicInboxText(withdrawn, "general"), withdrawn);
+  assert.equal(passkey.context.publicInboxText("provider failed", "general"), "general");
+
   function checkMismatch(binding, actionId) {
     const actions = new FakeElement("div");
     passkey.context.fillEntryActions(actions, {

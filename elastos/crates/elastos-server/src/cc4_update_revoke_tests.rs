@@ -437,6 +437,15 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
             .any(|(id, _, body)| id == &format!("app-update-request:{wide}")
                 && body.contains("write"))
     );
+    // A declined update stays declined. The next refresh does not ask again,
+    // and the owner can still ask for it.
+    clear_pending_app_update(data, &wide)?;
+    let pending = || list_installed_apps(data).unwrap().remove(0).pending_update;
+    refresh().await?;
+    assert_eq!(active(), *cid);
+    assert_eq!(pending(), None);
+    install_or_update_staged_app(&rt, data, &wide).await?;
+    assert_eq!(pending().unwrap().cid, wide);
     approve_pending_app_update(&rt, data, &wide).await?;
     assert_eq!(active(), wide);
     let fresh = runtime(data).await?;

@@ -29,6 +29,9 @@ pub struct InstalledAppRecord {
     pub approved_asks: Vec<ManifestAsk>,
     pub previous_cid: Option<String>,
     pub pending_update: Option<PendingAppUpdate>,
+    /// The update the owner declined. Refresh does not offer this bundle again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_cid: Option<String>,
     pub updated_at: u64,
 }
 
@@ -83,6 +86,9 @@ impl Ledger {
             if let Some(old) = &app.previous_cid {
                 old.parse::<LabCid>()?;
                 ensure!(old != &app.active_cid, "Invalid previous app version");
+            }
+            if let Some(declined) = &app.declined_cid {
+                declined.parse::<LabCid>()?;
             }
             if let Some(p) = &app.pending_update {
                 p.cid.parse::<LabCid>()?;
@@ -190,6 +196,7 @@ async fn install(
         approved_asks: manifest.asks,
         previous_cid: None,
         pending_update: None,
+        declined_cid: None,
         updated_at: crate::auth::now_ts(),
     };
     tokio::task::spawn_blocking(move || commit(&dir, app, approve)).await?
@@ -239,6 +246,7 @@ fn commit(dir: &Path, mut app: InstalledAppRecord, approve: bool) -> Result<Inst
                 version: app.active_version,
                 asks: app.approved_asks,
             });
+            old.declined_cid = None;
             old.updated_at = app.updated_at;
             app = old.clone();
         } else {
@@ -279,6 +287,7 @@ pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
             anyhow::bail!("This app update is no longer pending.");
         };
         app.pending_update = None;
+        app.declined_cid = Some(cid.to_owned());
     }
     ledger.validate()?;
     ensure!(

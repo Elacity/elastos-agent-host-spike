@@ -5641,7 +5641,9 @@ impl Runtime {
             .map(|started| (started.handle, started.accepted))
     }
 
-    /// Admit an installed app without loading it or exposing its component bytes.
+    /// Admit an installed app without starting it. Its component must match the
+    /// contract a start needs, so an update cannot replace a working app with
+    /// one that never opens.
     pub(crate) async fn admit_app_install(
         &self,
         data_dir: &Path,
@@ -5656,7 +5658,13 @@ impl Runtime {
                 "App installation requires Bus v2".into(),
             ));
         }
-        Ok((root.accepted.signer_did, root.starts.manifest().clone()))
+        let (manifest, bytes) = root.starts.into_component();
+        let checked =
+            tokio::task::spawn_blocking(move || ComponentProvider::check_v2_startable(&bytes))
+                .await
+                .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
+        checked.map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
+        Ok((root.accepted.signer_did, manifest))
     }
 
     /// Walk and admit `cid` and every bundle it pins, under one reading of

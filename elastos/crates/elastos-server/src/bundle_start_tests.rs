@@ -13654,6 +13654,68 @@ async fn inbox_approval_of_a_revoked_app_update_names_the_withdrawal() -> anyhow
 
 #[cfg(unix)]
 #[tokio::test]
+async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Result<()> {
+    use crate::app_install::{install_or_update_staged_app, list_installed_apps};
+    let publisher = key(161);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    install_or_update_staged_app(&home.runtime, &data, &old).await?;
+    // Valid imports and manifest, but no lifecycle call for the loader.
+    let asks =
+        serde_json::json!([{"resource":"localhost://Users/self/Documents/*", "actions":["read"]}]);
+    let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("notes-app", asks))?;
+    app["version"] = "0.2.0".into();
+    let source = include_str!("../../../tests/fixtures/components/v2-resident.wat")
+        .replace("\r\n", "\n")
+        .replace(
+            "\n  (export \"elastos:bus/lifecycle@2.0.0\" (instance $lifecycle)))",
+            ")",
+        );
+    assert!(!source.contains("lifecycle@2.0.0"));
+    let broken = home
+        .staged(
+            "0.2.0",
+            &app.to_string(),
+            &wat::parse_str(&source)?,
+            &publisher,
+        )
+        .await;
+    let person = || {
+        Some(crate::resource_bridge::BridgePrincipal::for_test(
+            "person:local:notes",
+        ))
+    };
+    let start = |cid: String| {
+        let data = data.clone();
+        let runtime = home.runtime.clone();
+        async move {
+            runtime
+                .start_resident_by_bundle(&data, &cid, person())
+                .await
+        }
+    };
+    assert_eq!(
+        start(broken.clone()).await.unwrap_err().code(),
+        "bundle_start_failed"
+    );
+    let refused = install_or_update_staged_app(&home.runtime, &data, &broken)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<BundleRefusal>().map(|e| e.code()),
+        Some("bundle_start_failed"),
+        "{refused:#}"
+    );
+    assert_eq!(list_installed_apps(&data)?[0].active_cid, old);
+    let (running, _) = start(old).await?;
+    wait_capsule_running(&home.runtime, running.id.as_str()).await;
+    home.runtime.stop_capsule_by_id(running.id.as_str()).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn installed_app_revoked_update_leaves_previous_version_active() -> anyhow::Result<()> {
     use crate::app_install::install_or_update_staged_app;
     let publisher = key(145);
