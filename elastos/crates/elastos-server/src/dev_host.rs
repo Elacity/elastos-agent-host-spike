@@ -1,0 +1,439 @@
+//! One signed Bus v2 resident per loopback preview.
+use crate::resource_bridge::BridgePrincipal;
+use crate::{api::routes, bundle_admission, component, dev_loader, runtime, stage_cmd};
+use axum::{
+    extract::{DefaultBodyLimit, Request, State},
+    http::{Method, StatusCode as Code},
+    middleware::{self, Next},
+    response::Response,
+    routing::{get, post},
+    Json, Router,
+};
+use elastos_compute::providers::ComponentProvider;
+use elastos_storage::providers::LocalFSProvider;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{path::PathBuf, sync::Arc};
+use subtle::ConstantTimeEq;
+use tokio::{net::TcpListener, sync, task::JoinHandle};
+
+#[derive(Clone)]
+pub struct DevHostConfig {
+    pub bundle_dir: PathBuf,
+    pub signature_path: PathBuf,
+    pub trusted_verifying_key_hex: String,
+    pub port: u16,
+}
+
+struct Preview {
+    runtime: Arc<runtime::Runtime>,
+    provider: Arc<ComponentProvider>,
+    id: String,
+    token: String,
+    loader: dev_loader::EmbeddedLoaderReceipt,
+    info: Value,
+    requests: sync::Semaphore,
+    #[cfg(test)]
+    store: PathBuf,
+}
+
+pub struct DevHost {
+    pub url: String,
+    preview: Arc<Preview>,
+    stop: sync::oneshot::Sender<()>,
+    cleanup: JoinHandle<anyhow::Result<()>>,
+    http: axum_server::Handle<std::net::SocketAddr>,
+    server: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+impl DevHost {
+    pub async fn start(config: DevHostConfig) -> anyhow::Result<Self> {
+        let port = config.port;
+        let mut host = Self::prepare(config, dev_loader::verify_embedded_loader()).await?;
+        let bind = TcpListener::bind(("127.0.0.1", port)).await;
+        let bound = bind.and_then(|l| Ok((l.local_addr()?, l)));
+        let (addr, listener) = match bound {
+            Ok(pair) => pair,
+            Err(e) => {
+                host.shutdown().await?;
+                return Err(e.into());
+            }
+        };
+        host.url = format!("http://{addr}");
+        let server = axum_server::Server::<std::net::SocketAddr>::from_listener(listener)
+            .handle(host.http.clone());
+        let app = host.router().into_make_service();
+        host.server = Some(tokio::spawn(server.serve(app)));
+        Ok(host)
+    }
+
+    async fn prepare(
+        config: DevHostConfig,
+        loader: Result<dev_loader::EmbeddedLoaderReceipt, String>,
+    ) -> anyhow::Result<Self> {
+        let loader = loader.map_err(anyhow::Error::msg)?;
+        let store = tempfile::tempdir()?;
+        let dir = store.path();
+        anyhow::ensure!(
+            runtime::shared_home_bundle_and_trust_dir(dir) == dir,
+            "Start the preview outside the managed Home."
+        );
+        let storage = Arc::new(LocalFSProvider::new(dir.join("storage")).await?);
+        let provider = Arc::new(ComponentProvider::new());
+        let ui = Some(provider.clone());
+        let rt = runtime::Runtime::with_providers_and_component(storage, vec![], ui);
+        let runtime = Arc::new(rt);
+        runtime
+            .configure_capsule_admission(dir, &[config.trusted_verifying_key_hex], false)
+            .await?;
+        let staged =
+            stage_cmd::stage_bundle(&runtime, dir, &config.bundle_dir, &config.signature_path)
+                .await?;
+        // Hash the staged snapshot under the same walk budget, never the mutable source.
+        let digest = {
+            let slot = bundle_admission::bundle_slot(dir, &staged.cid.parse()?);
+            let bundle = stage_cmd::staged_bundle(&slot)?;
+            bundle.check_name(&staged.cid)?;
+            let admitted = bundle_admission::admit_bundle_manifest(&bundle)?;
+            hex::encode(Sha256::digest(admitted.component))
+        };
+        let empty = br#"{"external":{},"capsules":{},"profiles":{}}"#;
+        std::fs::write(dir.join("components.json"), empty)?;
+        let mut secret = [0; 32];
+        getrandom::getrandom(&mut secret)
+            .map_err(|e| anyhow::anyhow!("Cannot create a preview token: {e}"))?;
+        let (handle, accepted) = runtime
+            .start_resident_by_bundle(dir, &staged.cid, Some(BridgePrincipal::for_ephemeral_dev()))
+            .await?;
+        let info = json!({
+            "bundle_cid": staged.cid, "signer_did": accepted.signer_did, "app_name": handle.manifest.name,
+            "capsule_id": handle.id.0, "component_sha256": digest,
+            "loader_sha256": loader.loader_sha256(), "loader_verified": true,
+        });
+        let preview = Arc::new(Preview {
+            runtime: runtime.clone(),
+            provider,
+            id: handle.id.0.clone(),
+            loader,
+            info,
+            token: hex::encode(secret),
+            requests: sync::Semaphore::new(16),
+            #[cfg(test)]
+            store: dir.to_owned(),
+        });
+        let (stop, stopped) = sync::oneshot::channel();
+        let http = axum_server::Handle::new();
+        let connections = http.clone();
+        let cleanup = tokio::spawn(async move {
+            let _ = stopped.await;
+            connections.shutdown();
+            runtime.stop(&handle).await?;
+            store.close()?;
+            Ok(())
+        });
+        Ok(Self {
+            url: format!("http://127.0.0.1:{}", config.port),
+            preview,
+            stop,
+            cleanup,
+            http,
+            server: None,
+        })
+    }
+
+    pub fn info(&self) -> &Value {
+        &self.preview.info
+    }
+
+    pub fn router(&self) -> Router {
+        let state = self.preview.clone();
+        let small = DefaultBodyLimit::max(4096);
+        let large = DefaultBodyLimit::max(routes::FRAME_SUBMIT_BODY_LIMIT);
+        let guard = middleware::from_fn_with_state((state.clone(), self.url.clone()), authorize);
+        dev_loader::dev_loader_router(state.loader).merge(
+            Router::new()
+                .route("/api/dev/meta", get(meta))
+                .route("/api/dev/frame", get(frame))
+                .route("/api/dev/frame/press", post(input).layer(small))
+                .route("/api/dev/frame/submit", post(input).layer(large))
+                .route("/api/dev/frame/change", post(input).layer(small))
+                .layer(guard)
+                .with_state(state),
+        )
+    }
+
+    pub async fn shutdown(self) -> anyhow::Result<()> {
+        drop(self.stop);
+        let stopped = self.cleanup.await?;
+        if let Some(task) = self.server {
+            task.await??;
+        }
+        stopped
+    }
+}
+
+type Session = Arc<Preview>;
+async fn authorize(
+    State((p, url)): State<(Session, String)>,
+    req: Request,
+    next: Next,
+) -> Result<Response, Refusal> {
+    let h = req.headers();
+    let host = url.trim_start_matches("http://");
+    let matches = |k: &str, v: &str| h.get_all(k).iter().all(|s| s == v);
+    if !h.contains_key("host")
+        || !matches("host", host)
+        || !matches("origin", &url)
+        || !matches("sec-fetch-site", "same-origin")
+    {
+        return Err((Code::FORBIDDEN, "Open the preview at its local address."));
+    }
+    if req.method() == Method::POST {
+        let valid =
+            |v: &axum::http::HeaderValue| bool::from(v.as_bytes().ct_eq(p.token.as_bytes()));
+        let mut tokens = h.get_all("x-elastos-dev-token").into_iter();
+        if !tokens.next().is_some_and(valid) || tokens.next().is_some() {
+            return Err((Code::FORBIDDEN, "Reload the preview to get a valid token."));
+        }
+    }
+    let busy = (Code::TOO_MANY_REQUESTS, "The preview is busy. Try again.");
+    let _permit = p.requests.try_acquire().map_err(|_| busy)?;
+    let mut res = next.run(req).await;
+    res.headers_mut()
+        .insert("cache-control", "no-store".parse().unwrap());
+    Ok(res)
+}
+
+async fn meta(State(p): State<Session>) -> Json<Value> {
+    let mut info = p.info.clone();
+    info["csrf_token"] = json!(p.token);
+    Json(info)
+}
+
+type Refusal = (Code, &'static str);
+async fn frame(State(p): State<Session>) -> Result<impl axum::response::IntoResponse, Refusal> {
+    let bytes = component::v2_frame_answer(&p.runtime.host_state(), BridgePrincipal::DEV_ID, &p.id)
+        .await
+        .map_err(|reason| (Code::PAYLOAD_TOO_LARGE, reason))?;
+    Ok(([("content-type", "application/json")], bytes))
+}
+
+async fn input(
+    State(p): State<Session>,
+    uri: axum::http::Uri,
+    bytes: axum::body::Bytes,
+) -> Result<Code, Refusal> {
+    let path = uri.path();
+    // The route types keep their fields private. Use their serialized form only after validation.
+    let data = match path {
+        "/api/dev/frame/submit" => json!(routes::ResidentFrameSubmit::parse(&bytes)?),
+        "/api/dev/frame/change" => json!(routes::ResidentFrameChange::parse(&bytes)?),
+        _ => json!(serde_json::from_slice::<routes::ResidentFramePress>(&bytes)
+            .map_err(|_| (Code::BAD_REQUEST, "invalid button press JSON"))?),
+    };
+    if data["app"] != p.id {
+        return Err((Code::BAD_REQUEST, "Wrong preview app."));
+    }
+    let who = Some(BridgePrincipal::DEV_ID);
+    let rev = data["revision"].as_u64().unwrap();
+    let action = data["action"].as_str().unwrap();
+    let (ui, id) = (&p.provider, &p.id);
+    let text = data["text"].as_str().unwrap_or_default();
+    let value = &data["value"];
+    match path {
+        "/api/dev/frame/submit" => ui.submit_v2_frame(who, id, rev, action, text).await,
+        "/api/dev/frame/change" => ui.change_v2_frame(who, id, rev, action, value).await,
+        _ => ui.press_v2_frame(who, id, rev, action).await,
+    }
+    .map_err(|reason| (Code::CONFLICT, reason))?;
+    Ok(Code::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle_admission::tests::{did, key, signed};
+    use crate::bundle_admission::BundleRefusal;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{request::Builder, Request};
+    use std::fs;
+    use tower::ServiceExt;
+
+    // Reuse the Bus v2 fixture's ABI. Present a button, composer and toggle in
+    // turn, advancing only on the corresponding stream event. The label and
+    // action point to "g" at 128, the plain span at 160 and block at 192.
+    fn guest() -> Vec<u8> {
+        let wat = include_str!("../../../tests/fixtures/components/v2-present-loop.wat")
+            .replace("\"host\"", "\"elastos:bus/ui@2.0.0\"");
+        let prefix = wat.split_once("(func $step").unwrap().0;
+        let suffix = wat.split_once("(core instance $guest-i").unwrap().1;
+        wat::parse_str(format!(
+            r#"{prefix}
+        (data (i32.const 160) "\00\00\00\00\80\00\00\00\01")
+        (data (i32.const 204) "\a0\00\00\00\01")
+        (func $wait (result i32) global.get $set i32.const 4 i32.shl i32.const 2 i32.or)
+        (func $read-next
+          global.get $events i32.const 8 i32.const 1 call $read drop
+          global.get $events global.get $set call $join)
+        (func $show (param $kind i32) (result i32) (local $code i32)
+          call $read-next
+          i32.const 192 local.get $kind i32.store8
+          i32.const 192 i32.const 1 i32.const 256 call $present local.set $code
+          local.get $code i32.const 15 i32.and i32.const 2 i32.eq if call $wait return end
+          local.get $code i32.const 4 i32.shr_u call $park)
+        (func (export "run") (param i32) (result i32)
+          local.get 0 global.set $events call $new global.set $set i32.const 7 call $show)
+        (func (export "callback") (param i32 i32 i32) (result i32)
+          local.get 0 i32.const 2 i32.ne if call $wait return end
+          i32.const 8 i32.load8_u i32.const 4 i32.eq if call $read-next call $wait return end
+          i32.const 8 i32.load8_u i32.const 6 i32.eq if i32.const 8 call $show return end
+          i32.const 8 i32.load8_u i32.const 7 i32.eq if i32.const 11 call $show return end
+          i32.const 8 i32.load8_u i32.const 10 i32.eq if i32.const 7 call $show return end
+          call $finish))
+        (core instance $guest-i{suffix}"#
+        ))
+        .unwrap()
+    }
+
+    fn fixture(dir: &std::path::Path) -> DevHostConfig {
+        let bundle_dir = dir.join("bundle");
+        fs::create_dir(&bundle_dir).unwrap();
+        let manifest = crate::bundle_start_tests::v2_manifest("preview", json!([]));
+        fs::write(bundle_dir.join("capsule.json"), manifest).unwrap();
+        fs::write(bundle_dir.join("app.component.wasm"), guest()).unwrap();
+        let signature_path = dir.join("bundle.sig.json");
+        let cid = stage_cmd::bundle_cid(&bundle_dir).unwrap();
+        fs::write(&signature_path, signed(&cid, &key(42))).unwrap();
+        let trusted_verifying_key_hex = hex::encode(key(42).verifying_key().as_bytes());
+        DevHostConfig {
+            bundle_dir,
+            signature_path,
+            trusted_verifying_key_hex,
+            port: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_host_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = fixture(dir.path());
+        let refuse = |c| async move { DevHost::start(c).await.err().unwrap() };
+        let denied = |c| async move { refuse(c).await.downcast::<BundleRefusal>().unwrap() };
+        let bad = DevHost::prepare(c.clone(), Err("bad digest".into())).await;
+        assert_eq!(bad.err().unwrap().to_string(), "bad digest");
+        let mut wrong = c.clone();
+        wrong.trusted_verifying_key_hex = hex::encode(key(43).verifying_key().as_bytes());
+        assert_eq!(denied(wrong).await, BundleRefusal::SignatureNotAccepted);
+        c.signature_path = dir.path().join("missing");
+        assert_eq!(denied(c.clone()).await, BundleRefusal::Unsigned);
+        let _guard = crate::api::gateway::set_test_home_launch_auth_data_dir(dir.path());
+        let msg = refuse(c).await.to_string();
+        assert_eq!(msg, "Start the preview outside the managed Home.");
+    }
+
+    async fn fetch(app: &Router, req: Request<Body>, status: u16) -> Value {
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status);
+        let headers = response.headers();
+        assert!(status != 200 || headers["cache-control"] == "no-store");
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        serde_json::from_slice(&body).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn dev_router_serves_verified_meta_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = fixture(dir.path());
+        let cid = stage_cmd::bundle_cid(&c.bundle_dir).unwrap();
+        let loader = dev_loader::verify_embedded_loader().unwrap();
+        let host = DevHost::prepare(c, Ok(loader)).await.unwrap();
+        let router = host.router();
+        let addr = "127.0.0.1:0";
+        let send = |r: Builder, b, s| fetch(&router, r.body(b).unwrap(), s);
+        let get = |path| Request::get(path).header("host", addr);
+        let path = "/api/dev/meta";
+        let read = |req, status| send(req, Body::empty(), status);
+        let meta = read(get(path).header("sec-fetch-site", "same-origin"), 200).await;
+        assert_eq!(meta["loader_verified"], true);
+        assert_eq!(meta["loader_sha256"], loader.loader_sha256());
+        assert_eq!(meta["bundle_cid"], cid);
+        assert_eq!(meta["app_name"], "preview");
+        assert_eq!(meta["signer_did"], did(&key(42).verifying_key()));
+        let hash = hex::encode(Sha256::digest(guest()));
+        assert_eq!(meta["component_sha256"], hash);
+        let token = meta["csrf_token"].as_str().unwrap();
+        assert_eq!(token.len(), 64);
+        read(get(path).header("sec-fetch-site", "cross-site"), 403).await;
+        read(get(path).header("origin", "null"), 403).await;
+        let bad_hosts = "[::1]|LOCALHOST|LocalHost|localHosts|127.0.0.1:0?|127.0.0.1:0#||.|..";
+        for bad in bad_hosts.split('|') {
+            read(Request::get(path).header("host", bad), 403).await;
+        }
+        read(Request::get(path), 403).await;
+        let full = host.preview.requests.try_acquire_many(16).unwrap();
+        read(get(path), 429).await;
+        drop(full);
+        let runtime = host.preview.runtime.clone();
+        let store = host.preview.store.clone();
+        let id = meta["capsule_id"].as_str().unwrap();
+        let run = runtime.run_unsigned_development_component(dir.path(), vec![]);
+        let reason = "--dev-unsigned-component requires a source Home with dev_mode = true";
+        assert!(run.await.unwrap_err().to_string().contains(reason));
+        let mut rev = 0;
+        for (kind, mut data) in [
+            ("press", json!({})),
+            ("submit", json!({"text":"Note: 🍎"})),
+            ("change", json!({"value":true})),
+            ("", Value::Null),
+        ] {
+            let mut next = 0;
+            for _ in 0..250 {
+                let frame = read(get("/api/dev/frame"), 200).await;
+                next = frame["revision"].as_u64().unwrap();
+                if next > rev {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(next > rev, "{kind} at {next} after {rev}");
+            rev = next;
+            if kind.is_empty() {
+                break;
+            }
+            data["app"] = json!("other");
+            data["revision"] = json!(rev);
+            data["action"] = json!("g");
+            let post = || Request::post(format!("/api/dev/frame/{kind}")).header("host", addr);
+            let auth = |t: &str| post().header("x-elastos-dev-token", t);
+            send(auth(token), Body::from(data.to_string()), 400).await;
+            data["app"] = json!(id);
+            let body = || Body::from(data.to_string());
+            send(post(), body(), 403).await;
+            send(auth(&"0".repeat(64)), body(), 403).await;
+            let twin = auth(token).header("x-elastos-dev-token", token);
+            send(twin, body(), 403).await;
+            send(auth(token).header("origin", "null"), body(), 403).await;
+            let limit = if kind == "submit" { 8192 } else { 4096 };
+            send(auth(token), Body::from(vec![0; limit + 1]), 413).await;
+            send(auth(token), Body::empty(), 400).await;
+            send(auth(token).header("origin", &host.url), body(), 204).await;
+            send(auth(token), body(), 409).await;
+        }
+        host.shutdown().await.unwrap();
+        assert!(!store.exists());
+        let ended = runtime::tests::wait_v2_status(&runtime, id, false).await;
+        assert_eq!(ended.status, "stopped");
+    }
+
+    #[tokio::test]
+    async fn dev_host_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = DevHost::start(fixture(dir.path())).await.unwrap();
+        assert!(host.url.starts_with("http://127.0.0.1:"));
+        let url = format!("{}/api/dev/meta", host.url);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = client.get(url).timeout(std::time::Duration::from_secs(5));
+        assert_eq!(request.send().await.unwrap().status(), 200);
+        host.shutdown().await.unwrap();
+    }
+}
