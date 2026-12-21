@@ -25511,13 +25511,12 @@ pub(crate) mod tests {
         let gateway_did = crate::crypto::encode_signing_key_did(
             &ed25519_dalek::SigningKey::from_bytes(&[111u8; 32]),
         );
-        crate::auth::atomic_write(
-            &dir.path().join("config.toml"),
-            format!(
+        web_gateway_policy::write_config(
+            dir.path(),
+            &format!(
                 "[[carrier.web_gateway.allowlist]]\norigin = \"{origin}\"\ngateway_did = \"{gateway_did}\"\npeer_dids = []\n"
-            ).as_bytes(),
-        )
-        .unwrap();
+            ),
+        );
         start_carrier_node_with_registry_bound(
             &signing_key,
             &did,
@@ -25538,23 +25537,32 @@ pub(crate) mod tests {
         let body = format!(
             "[[carrier.web_gateway.allowlist]]\norigin = 'https://localhost'\ngateway_did = '{gateway}'\n"
         );
-        crate::auth::atomic_write(&dir.path().join("config.toml"), body.as_bytes()).unwrap();
+        web_gateway_policy::write_config(dir.path(), &body);
         let error = start_carrier_node(&key, "invalid", dir.path().to_path_buf())
             .await
             .err()
             .expect("local identity check must run before bind");
-        assert_eq!(
-            error.to_string(),
-            "Carrier DID must be one canonical Ed25519 did:key"
-        );
+        if web_gateway_policy::OWNERSHIP_SUPPORTED {
+            assert_eq!(
+                error.to_string(),
+                "Carrier DID must be one canonical Ed25519 did:key"
+            );
+        } else {
+            web_gateway_policy::assert_unsupported(error);
+        }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
     async fn web_gateway_startup_does_not_require_a_dialable_gateway() {
         for origin in ["https://localhost", "https://offline.invalid"] {
-            let node = start_with_web_gateway_origin(origin).await.unwrap();
-            shutdown_test_carrier_node(node).await;
+            let result = start_with_web_gateway_origin(origin).await;
+            if web_gateway_policy::OWNERSHIP_SUPPORTED {
+                shutdown_test_carrier_node(result.unwrap()).await;
+            } else {
+                let error = result.err().expect("ownership check before bind");
+                web_gateway_policy::assert_unsupported(error);
+            }
         }
     }
 
@@ -25565,6 +25573,9 @@ pub(crate) mod tests {
                 Ok(node) => {
                     shutdown_test_carrier_node(node).await;
                     panic!("allow-list origin {origin} must refuse startup with the https:// rule");
+                }
+                Err(error) if !web_gateway_policy::OWNERSHIP_SUPPORTED => {
+                    web_gateway_policy::assert_unsupported(error);
                 }
                 Err(error) => {
                     let text = format!("{error:#}");

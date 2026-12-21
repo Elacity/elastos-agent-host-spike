@@ -28,88 +28,87 @@ pub(crate) enum PolicyRead {
     SettingsUpdate,
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    not(elastos_unsupported_os_check)
-))]
 fn open_policy(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.read(true).open(path)
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    not(elastos_unsupported_os_check)
-))]
 pub(crate) fn read_policy(data_dir: &Path, purpose: PolicyRead) -> anyhow::Result<toml::Table> {
     use std::io::{Error, ErrorKind};
+    let label = match purpose {
+        PolicyRead::Gateway => "Web gateway config.toml",
+        PolicyRead::SettingsUpdate => "config.toml",
+    };
     let file = match open_policy(&data_dir.join("config.toml")) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(toml::Table::new()),
+        #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "Web gateway config.toml cannot be a symbolic link",
+                format!("{label} cannot be a symbolic link"),
             )
             .into());
         }
         Err(e) => return Err(e.into()),
     };
     let meta = file.metadata()?;
-    if !meta.is_file() {
+    #[cfg(windows)]
+    let regular = elastos_bundle_identity::entry_kind(&meta)
+        == elastos_bundle_identity::EntryKind::RegularFile;
+    #[cfg(not(windows))]
+    let regular = meta.is_file();
+    if !regular {
         return Err(Error::new(
             ErrorKind::InvalidInput,
-            "Web gateway config.toml must be a regular file",
+            format!("{label} must be a regular file"),
         )
         .into());
     }
-    let private = crate::carrier_www::require_private(
-        &meta,
-        nix::unistd::geteuid().as_raw(),
-        "web gateway config.toml",
-    );
-    // Settings saves replace the file with mode 0600. Preserve unrelated settings,
-    // but never promote a shared gateway policy to an owner-only one.
-    if matches!(purpose, PolicyRead::SettingsUpdate) {
-        let table = parse(file)?;
-        if table
-            .get("carrier")
-            .and_then(|c| c.get("web_gateway"))
-            .is_some()
-        {
-            private?;
-        }
-        return Ok(table);
-    }
-    private?;
-    parse(file)
-}
 
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "macos"),
-    not(elastos_unsupported_os_check)
-)))]
-pub(crate) fn read_policy(data_dir: &Path, _: PolicyRead) -> anyhow::Result<toml::Table> {
-    use std::io::{Error, ErrorKind};
-    match data_dir.join("config.toml").symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(toml::Table::new()),
-        Err(e) => Err(e.into()),
-        Ok(_) => Err(Error::new(
+    // A first-run or older Home can have shared settings. Only a gateway
+    // section needs ownership proof, both at startup and before a 0600 save.
+    let table = parse(file)?;
+    if table
+        .get("carrier")
+        .and_then(|c| c.get("web_gateway"))
+        .is_some()
+    {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            not(elastos_unsupported_os_check)
+        ))]
+        crate::carrier_www::require_private(
+            &meta,
+            nix::unistd::geteuid().as_raw(),
+            "web gateway config.toml",
+        )?;
+        #[cfg(not(all(
+            any(target_os = "linux", target_os = "macos"),
+            not(elastos_unsupported_os_check)
+        )))]
+        return Err(Error::new(
             ErrorKind::Unsupported,
             "This system cannot verify web gateway file ownership",
         )
-        .into()),
+        .into());
     }
+    Ok(table)
 }
 
-#[cfg(all(
-    test,
-    any(target_os = "linux", target_os = "macos"),
-    not(elastos_unsupported_os_check)
-))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn web_gateway_open_is_nonblocking_and_reads_the_original_file() {
     use nix::fcntl::{fcntl, FcntlArg};
@@ -125,14 +124,133 @@ fn web_gateway_open_is_nonblocking_and_reads_the_original_file() {
     assert_eq!(parse(file).unwrap()["label"].as_str(), Some("original"));
 }
 
-#[cfg(all(test, any(not(unix), elastos_unsupported_os_check)))]
+#[cfg(test)]
+#[tokio::test]
+async fn web_gateway_accepts_first_run_and_legacy_settings_without_egress() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    assert!(elastos_runtime::bootstrap::RuntimeConfig::load(dir.path()).1);
+    for body in [
+        std::fs::read_to_string(&path).unwrap(),
+        "browser_exit_number = '01-02'\n[carrier]\nlabel = 'My Home: 🔑'".into(),
+    ] {
+        std::fs::write(&path, &body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(
+            crate::carrier::web_gateway_policy::load_from_data_dir(dir.path())
+                .unwrap()
+                .is_empty()
+        );
+        let key = ed25519_dalek::SigningKey::from_bytes(&[112; 32]);
+        let err = crate::carrier::start_carrier_node(&key, "invalid", dir.path().to_owned())
+            .await
+            .err()
+            .expect("identity check before bind");
+        assert_eq!(
+            err.to_string(),
+            "Carrier DID must be one canonical Ed25519 did:key"
+        );
+        assert_eq!(
+            read_policy(dir.path(), PolicyRead::SettingsUpdate).unwrap(),
+            body.parse::<toml::Table>().unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn web_gateway_only_checks_the_exact_policy_key() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let body = "[carrier]\nwebGateway = 'web_gateway'\nWEB_GATEWAY = {}\nweb_gateways = {}";
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for purpose in [PolicyRead::Gateway, PolicyRead::SettingsUpdate] {
+        assert_eq!(
+            read_policy(dir.path(), purpose).unwrap(),
+            body.parse::<toml::Table>().unwrap()
+        );
+    }
+    std::fs::write(&path, "carrier.'web_gateway' = {}").unwrap();
+    for purpose in [PolicyRead::Gateway, PolicyRead::SettingsUpdate] {
+        let err = read_policy(dir.path(), purpose).unwrap_err();
+        let kind = if cfg!(all(
+            any(target_os = "macos", target_os = "linux"),
+            not(elastos_unsupported_os_check)
+        )) {
+            std::io::ErrorKind::PermissionDenied
+        } else {
+            std::io::ErrorKind::Unsupported
+        };
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn web_gateway_settings_errors_name_only_the_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+    let target = dir.path().join("settings");
+    std::fs::write(&target, "dev_mode = true").unwrap();
+    symlink(&target, &path).unwrap();
+    let refuse = |message: &str| {
+        let err = read_policy(dir.path(), PolicyRead::SettingsUpdate).unwrap_err();
+        assert_eq!(err.to_string(), message);
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    };
+    #[cfg(unix)]
+    refuse("config.toml cannot be a symbolic link");
+    #[cfg(windows)]
+    refuse("config.toml must be a regular file");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    refuse("config.toml must be a regular file");
+    assert!(path.is_dir());
+}
+
+#[cfg(all(
+    test,
+    any(
+        not(any(target_os = "linux", target_os = "macos")),
+        elastos_unsupported_os_check
+    )
+))]
 #[test]
 fn web_gateway_requires_platform_ownership_checks() {
     let dir = tempfile::tempdir().unwrap();
     let load = crate::carrier::web_gateway_policy::load_from_data_dir;
     assert!(load(dir.path()).unwrap().is_empty());
-    std::fs::write(dir.path().join("config.toml"), "[carrier.web_gateway]").unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "dev_mode = true").unwrap();
+    assert!(load(dir.path()).unwrap().is_empty());
+    #[cfg(unix)]
+    update(dir.path(), |_| Ok(())).unwrap();
+    std::fs::write(&path, "[carrier.web_gateway]").unwrap();
     let error = load(dir.path()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "This system cannot verify web gateway file ownership"
+    );
+    let save = update(dir.path(), |_| panic!("edit ran before refusal")).unwrap_err();
+    assert_eq!(save.to_string(), error.to_string());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[carrier.web_gateway]"
+    );
     assert_eq!(
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::Unsupported

@@ -60,6 +60,13 @@ pub(super) fn load_from_data_dir_for_fixture(data_dir: &Path) -> Result<Vec<Allo
 
 fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<AllowlistEntry>> {
     let table = crate::config_file::read_policy(data_dir, crate::config_file::PolicyRead::Gateway)?;
+    parse_allowlist(&table, allow_loopback_fixture)
+}
+
+fn parse_allowlist(
+    table: &toml::Table,
+    allow_loopback_fixture: bool,
+) -> Result<Vec<AllowlistEntry>> {
     let Some(web) = table
         .get("carrier")
         .and_then(|carrier| carrier.get("web_gateway"))
@@ -318,11 +325,49 @@ impl ServerCertVerifier for PinnedGatewayCert {
 }
 
 #[cfg(test)]
+pub(super) const OWNERSHIP_SUPPORTED: bool = cfg!(all(
+    any(target_os = "macos", target_os = "linux"),
+    not(elastos_unsupported_os_check)
+));
+
+#[cfg(test)]
+pub(super) fn assert_unsupported(error: anyhow::Error) {
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        error.to_string(),
+        "This system cannot verify web gateway file ownership"
+    );
+}
+
+#[cfg(test)]
+pub(super) fn write_config(dir: &Path, body: &str) {
+    let path = dir.join("config.toml");
+    #[cfg(unix)]
+    crate::auth::atomic_write(&path, body.as_bytes()).unwrap();
+    #[cfg(not(unix))]
+    std::fs::write(path, body).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn write_config(dir: &Path, body: &str) {
-        crate::auth::atomic_write(&dir.join("config.toml"), body.as_bytes()).unwrap();
+    // Keep origin, identity and TLS tests active even where the file loader
+    // must refuse policy. Only the test parser gets the fixture in that case.
+    fn test_entries(dir: &Path, fixture: bool) -> Result<Vec<AllowlistEntry>> {
+        let result = if fixture {
+            load_from_data_dir_for_fixture(dir)
+        } else {
+            load_from_data_dir(dir)
+        };
+        if OWNERSHIP_SUPPORTED {
+            return result;
+        }
+        assert_unsupported(result.unwrap_err());
+        parse_allowlist(&crate::config_file::read(dir)?, fixture)
     }
 
     fn sample_did(seed: u8) -> String {
@@ -354,7 +399,7 @@ mod tests {
                     "[[carrier.web_gateway.allowlist]]\norigin = \"{origin}\"\ngateway_did = \"{did}\"\n"
                 ),
             );
-            let error = load_from_data_dir(dir.path()).unwrap_err().to_string();
+            let error = test_entries(dir.path(), false).unwrap_err().to_string();
             assert!(error.contains("https://"), "{origin}: {error}");
         }
     }
@@ -542,7 +587,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let body = gateway("https://localhost") + &gateway("https://offline.invalid");
         write_config(dir.path(), &body);
-        let entries = load_from_data_dir(dir.path()).unwrap();
+        let entries = test_entries(dir.path(), false).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
@@ -582,7 +627,7 @@ mod tests {
         ] {
             write_config(dir.path(), &gateway(origin));
             assert_eq!(
-                load_from_data_dir(dir.path()).unwrap_err().to_string(),
+                test_entries(dir.path(), false).unwrap_err().to_string(),
                 HTTPS_RULE,
                 "{origin}"
             );
@@ -597,20 +642,20 @@ mod tests {
             body.push_str(&gateway(&format!("HTTPS://MyGateways{n}.Example:443/")));
         }
         write_config(dir.path(), &body);
-        let entries = load_from_data_dir(dir.path()).unwrap();
+        let entries = test_entries(dir.path(), false).unwrap();
         assert_eq!(entries.len(), 16);
         assert_eq!(entries[0].origin.as_str(), "https://mygateways0.example/");
         body.push_str(&gateway("https://other.example"));
         write_config(dir.path(), &body);
         assert_eq!(
-            load_from_data_dir(dir.path()).unwrap_err().to_string(),
+            test_entries(dir.path(), false).unwrap_err().to_string(),
             "web gateway allow-list holds at most 16 entries"
         );
         let duplicate =
             gateway("https://GATEWAY.EXAMPLE:443/") + &gateway("https://gateway.example");
         write_config(dir.path(), &duplicate);
         assert_eq!(
-            load_from_data_dir(dir.path()).unwrap_err().to_string(),
+            test_entries(dir.path(), false).unwrap_err().to_string(),
             "web gateway allow-list repeats an origin"
         );
     }
@@ -628,14 +673,14 @@ mod tests {
             (base.clone() + "PEER_DIDS = []", "PEER_DIDS"),
         ] {
             write_config(dir.path(), &body);
-            let error = load_from_data_dir(dir.path()).unwrap_err().to_string();
+            let error = test_entries(dir.path(), false).unwrap_err().to_string();
             assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
         }
         let pin = "aB".repeat(32);
         let peer = sample_did(5);
         let valid = format!("{base}peer_dids = [{peer:?}]\nspki_sha256_pins = '{pin}'\n");
         write_config(dir.path(), &valid);
-        let entry = &load_from_data_dir(dir.path()).unwrap()[0];
+        let entry = &test_entries(dir.path(), false).unwrap()[0];
         assert_eq!(entry.gateway_did, sample_did(4));
         assert_eq!(entry.peer_dids, std::slice::from_ref(&peer));
         assert_eq!(
@@ -659,7 +704,7 @@ mod tests {
         ] {
             write_config(dir.path(), &body);
             assert_eq!(
-                load_from_data_dir(dir.path()).unwrap_err().to_string(),
+                test_entries(dir.path(), false).unwrap_err().to_string(),
                 format!("web gateway allow-list {cause}")
             );
         }
@@ -669,7 +714,7 @@ mod tests {
     async fn gateway_dial_rejects_localhost_without_fixture_ca() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), &gateway("https://localhost"));
-        let entry = &load_from_data_dir(dir.path()).unwrap()[0];
+        let entry = &test_entries(dir.path(), false).unwrap()[0];
         assert_eq!(
             build_pinned_gateway_client(entry, None)
                 .await
@@ -769,7 +814,7 @@ mod tests {
         for (digest, matches) in [(pin, true), ("00".repeat(32), false)] {
             let body = format!("{}spki_sha256_pins = '{digest}'\n", gateway(&origin));
             write_config(dir.path(), &body);
-            let entry = &load_from_data_dir(dir.path()).unwrap()[0];
+            let entry = &test_entries(dir.path(), false).unwrap()[0];
             let client = build_pinned_gateway_client(entry, Some(&pem))
                 .await
                 .unwrap();
@@ -819,7 +864,7 @@ mod tests {
     async fn ipv6_fixture_resolves_without_url_brackets() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), &gateway("https://[::1]:8443"));
-        let entry = &load_from_data_dir_for_fixture(dir.path()).unwrap()[0];
+        let entry = &test_entries(dir.path(), true).unwrap()[0];
         assert_eq!(entry.host, "::1");
         assert_eq!(
             resolve_checked_addresses(entry, true).await.unwrap(),
@@ -837,7 +882,7 @@ mod tests {
                 "[[carrier.web_gateway.allowlist]]\norigin = \"https://127.0.0.1:8443\"\ngateway_did = \"{did}\"\n"
             ),
         );
-        let entries = load_from_data_dir_for_fixture(dir.path()).unwrap();
+        let entries = test_entries(dir.path(), true).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].host, "127.0.0.1");
     }
