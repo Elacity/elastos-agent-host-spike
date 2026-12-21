@@ -2190,6 +2190,7 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", uuid_like_token()),
         session_id: format!("auth:{}", uuid_like_token()),
+        principal_did: None,
         principal_id: incomplete["principal_id"].as_str().unwrap().to_string(),
         proof_binding_id: replacement.proof_binding_id.clone(),
         issued_at: now,

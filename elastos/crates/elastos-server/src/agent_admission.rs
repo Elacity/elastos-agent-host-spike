@@ -91,6 +91,15 @@ pub(crate) struct AdmissionContext {
     model_token_ceiling: u64,
 }
 
+/// The principal and signing identity verified together by launch admission.
+pub(crate) struct AdmittedActor(String, String);
+
+impl AdmittedActor {
+    pub(crate) fn identity(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
 impl AdmissionContext {
     /// The stored agent id this launch was admitted as. Reading it gives no
     /// authority: the seal is that only `admit_launch` builds this type.
@@ -98,6 +107,7 @@ impl AdmissionContext {
         &self.actor
     }
 
+    #[cfg(test)]
     pub(crate) fn actor_did(&self) -> &str {
         &self.actor_did
     }
@@ -111,15 +121,17 @@ impl AdmissionContext {
         self.model_token_ceiling
     }
 
-    /// The exact manifest and entrypoint bytes admission walked. The loader
-    /// compiles these and reads neither back from the folder. `actor_did` is
-    /// set only by `admit_launch` after `verify_agent_signing_key` opens the
-    /// sealed key and matches the recorded DID; later units bind it onto
-    /// grants. Reading it here keeps the field live in non-test builds
-    /// without panicking on the launch path.
-    pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>) {
-        let _ = self.actor_did();
-        (self.manifest, self.entrypoint, self.manifest_bytes)
+    /// The exact manifest, entrypoint, manifest bytes, and verified agent DID
+    /// admission walked. The loader compiles these and reads neither back from
+    /// the folder. `actor_did` is set only by `admit_launch` after
+    /// `verify_agent_signing_key` opens the sealed key and matches the recorded DID.
+    pub(crate) fn into_parts(self) -> (CapsuleManifest, Vec<u8>, Vec<u8>, AdmittedActor) {
+        (
+            self.manifest,
+            self.entrypoint,
+            self.manifest_bytes,
+            AdmittedActor(self.actor, self.actor_did),
+        )
     }
 }
 

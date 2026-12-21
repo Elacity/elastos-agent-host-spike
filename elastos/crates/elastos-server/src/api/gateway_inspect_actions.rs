@@ -20,6 +20,7 @@ use store::{
 /// it is the owner's to read and decide; the agent is its requester. Every
 /// identity is the caller's Runtime context; the submitted plan cannot name
 /// one. Nothing here runs a step.
+#[cfg(test)]
 pub(crate) fn submit_pending_agent_plan(
     data_dir: &FsPath,
     owner_id: &str,
@@ -29,14 +30,46 @@ pub(crate) fn submit_pending_agent_plan(
     plan: &serde_json::Value,
     now: u64,
 ) -> anyhow::Result<serde_json::Value> {
+    submit_pending_agent_plan_with_envelope(
+        data_dir,
+        (owner_id, requester_id, capsule_id, session_id),
+        plan,
+        None,
+        now,
+    )
+}
+
+pub(crate) fn submit_pending_agent_plan_signed(
+    data_dir: &FsPath,
+    identities: (&str, &str, &str, &str),
+    plan: &serde_json::Value,
+    agent_envelope: serde_json::Value,
+    now: u64,
+) -> anyhow::Result<serde_json::Value> {
+    submit_pending_agent_plan_with_envelope(data_dir, identities, plan, Some(agent_envelope), now)
+}
+
+fn submit_pending_agent_plan_with_envelope(
+    data_dir: &FsPath,
+    (owner_id, requester_id, capsule_id, session_id): (&str, &str, &str, &str),
+    plan: &serde_json::Value,
+    agent_envelope: Option<serde_json::Value>,
+    now: u64,
+) -> anyhow::Result<serde_json::Value> {
     let context = agent_plan::AgentPlanContext {
         principal_id: owner_id,
         requester_id,
         capsule_id,
         session_id,
     };
-    let record = agent_plan::create_pending_agent_plan_record(data_dir, &context, plan, now)?;
-    Ok(serde_json::json!({
+    let record = agent_plan::create_pending_agent_plan_record_with_envelope(
+        data_dir,
+        &context,
+        plan,
+        agent_envelope,
+        now,
+    )?;
+    let mut body = serde_json::json!({
         "schema": INSPECT_ACTION_SCHEMA,
         "status": "pending",
         "request_id": record.request_id,
@@ -48,7 +81,11 @@ pub(crate) fn submit_pending_agent_plan(
         "principal_id": record.principal_id,
         "requester_id": record.requester_id,
         "created_at": record.created_at,
-    }))
+    });
+    if let Some(envelope) = record.agent_envelope {
+        body["agent_envelope"] = envelope;
+    }
+    Ok(body)
 }
 
 pub(super) async fn gateway_inspect_action_request(
@@ -1615,6 +1652,7 @@ async fn create_inspect_action_request(
         result: None,
         error: None,
         audit_recorded: false,
+        agent_envelope: None,
     };
     write_inspect_action_record(&state.data_dir, &record)?;
     append_provider_effect_audit(

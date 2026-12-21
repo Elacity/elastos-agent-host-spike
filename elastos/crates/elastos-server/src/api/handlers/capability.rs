@@ -359,7 +359,25 @@ pub struct GrantRequestOutput {
 /// Grant a pending capability request (shell only).
 pub async fn grant_request(
     State(state): State<CapabilityState>,
+    Extension(session): Extension<Session>, // Shell check done by middleware
+    runtime: Option<Extension<Arc<crate::runtime::Runtime>>>,
+    Json(input): Json<GrantRequestInput>,
+) -> Result<Json<GrantRequestOutput>, (StatusCode, String)> {
+    let principal_did = match (
+        runtime,
+        state.pending_store.get_request(&input.request_id).await,
+    ) {
+        (Some(Extension(rt)), Some(req)) => rt.bridge_principal_did(req.session_id.as_str()),
+        _ => None,
+    };
+    grant_request_for_principal_did(State(state), Extension(session), principal_did, Json(input))
+        .await
+}
+
+pub(crate) async fn grant_request_for_principal_did(
+    State(state): State<CapabilityState>,
     Extension(_session): Extension<Session>, // Shell check done by middleware
+    principal_did: Option<String>,
     Json(input): Json<GrantRequestInput>,
 ) -> Result<Json<GrantRequestOutput>, (StatusCode, String)> {
     // Parse duration
@@ -400,8 +418,9 @@ pub async fn grant_request(
     };
 
     // Use session ID as capsule ID for now
-    let token = state.capability_manager.grant(
+    let token = state.capability_manager.grant_for_principal_did(
         &request.session_id.to_string(),
+        principal_did,
         request.resource.clone(),
         request.action,
         constraints,
@@ -556,7 +575,11 @@ async fn is_live(
     match r.granted_token() {
         Some(token) => {
             manager
-                .can_still_validate_for_caller(token, r.session_id.as_str())
+                .can_still_validate_for_principal(
+                    token,
+                    r.session_id.as_str(),
+                    token.principal_did(),
+                )
                 .await
                 || guest_still_holds(guests, r.session_id.as_str(), token).await
         }

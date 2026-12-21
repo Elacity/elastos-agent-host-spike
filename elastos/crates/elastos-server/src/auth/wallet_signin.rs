@@ -1348,6 +1348,7 @@ pub(crate) fn complete(
                 session_id: format!("auth:wallet:{}", random_secret_hex()),
                 grant_id: format!("grant:{}", random_secret_hex()),
                 principal_id: m.principal_id.clone(),
+                principal_did: None,
                 proof_binding_id: m.proof_binding_id.clone(),
                 issued_at: now,
                 expires_at: now + AUTH_SESSION_TTL_SECS,
@@ -2047,6 +2048,7 @@ pub(crate) mod tests {
             grant_id: format!("grant:{credential}"),
             session_id: format!("auth:{credential}"),
             principal_id: p.principal_id,
+            principal_did: None,
             proof_binding_id: p.proof_binding_id,
             issued_at: now,
             expires_at: now + 3600,
@@ -2173,19 +2175,21 @@ pub(crate) mod tests {
             let legacy_complete = |b: &rc1::BeginResult| {
                 serde_json::from_value(proof(&b.ceremony_id, &b.message)).unwrap()
             };
+            let legacy_actor: super::super::rc1_fixture::AuthSessionGrantV1 =
+                serde_json::from_value(serde_json::to_value(&f.actor).unwrap()).unwrap();
             let b = rc1::begin(
                 f.data.path(),
                 ORIGIN,
                 "home-test",
                 legacy_input("add", ""),
-                Some(f.actor.clone()),
+                Some(legacy_actor.clone()),
             )
             .unwrap();
             let id = rc1::complete(
                 f.data.path(),
                 ORIGIN,
                 &legacy_complete(&b),
-                Some(&f.actor),
+                Some(&legacy_actor),
                 |_| Ok(()),
             )
             .unwrap()["method_id"]
@@ -2239,14 +2243,14 @@ pub(crate) mod tests {
                 ORIGIN,
                 "home-test",
                 legacy_input("remove", &id),
-                Some(f.actor.clone()),
+                Some(legacy_actor.clone()),
             )
             .unwrap();
             rc1::complete(
                 f.data.path(),
                 ORIGIN,
                 &legacy_complete(&b),
-                Some(&f.actor),
+                Some(&legacy_actor),
                 |_| Ok(()),
             )
             .unwrap();

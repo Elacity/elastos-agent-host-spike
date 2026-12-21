@@ -3909,6 +3909,7 @@ pub(crate) mod tests {
         elastos_server::auth::store_session_grant(
             data_dir,
             elastos_runtime::auth::AuthSessionGrantV1 {
+                principal_did: None,
                 schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: grant_id.to_string(),
                 session_id: session_id.to_string(),

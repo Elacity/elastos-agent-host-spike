@@ -917,6 +917,7 @@ async fn grant_if_asker_is_live(
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+    let mut principal_did = None;
     if let Some(request) = state.pending_store.get_request(&input.request_id).await {
         let live = runtime
             .get_capsule(request.session_id.as_str())
@@ -925,6 +926,7 @@ async fn grant_if_asker_is_live(
         if !live {
             return (StatusCode::CONFLICT, "the asking session has ended").into_response();
         }
+        principal_did = runtime.bridge_principal_did(request.session_id.as_str());
         if let Some(dir) = data_dir.as_deref() {
             if let Some(record) = runtime.agent_session(request.session_id.as_str()).await {
                 if let Err(error) = crate::agents::refuse_inactive_agent(dir, &record.agent_id) {
@@ -934,10 +936,24 @@ async fn grant_if_asker_is_live(
                 if !crate::agents::owner_is_admin_now(dir, &owner).unwrap_or(false) {
                     return (StatusCode::FORBIDDEN, crate::agents::OWNER_NOT_ADMIN).into_response();
                 }
+                if principal_did.is_none() {
+                    return (
+                        StatusCode::CONFLICT,
+                        "the asking agent session has no verified signing identity",
+                    )
+                        .into_response();
+                }
             }
         }
     }
-    match crate::api::handlers::grant_request(State(state), Extension(session), Json(input)).await {
+    match crate::api::handlers::capability::grant_request_for_principal_did(
+        State(state),
+        Extension(session),
+        principal_did,
+        Json(input),
+    )
+    .await
+    {
         Ok(body) => body.into_response(),
         Err((status, text)) => (status, text).into_response(),
     }

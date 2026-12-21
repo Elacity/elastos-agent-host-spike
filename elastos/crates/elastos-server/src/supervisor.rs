@@ -399,6 +399,7 @@ impl Supervisor {
                 pending_store: pending.clone(),
                 capsule_id: format!("vm-{name}"),
                 session_id: format!("vm-{name}"),
+                principal_did: principal_id.as_ref().and_then(|p| p.signing_did()),
                 principal_id: principal_id
                     .map(crate::resource_bridge::BridgePrincipal::into_bridge_principal_string),
                 manifest_capabilities: manifest.resource_authority_bounds(),

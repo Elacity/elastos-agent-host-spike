@@ -105,6 +105,7 @@ fn software_owner(data_dir: &std::path::Path) -> TestPasskeyAuthority {
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", uuid_like_token()),
         session_id: format!("auth:{}", uuid_like_token()),
+        principal_did: None,
         principal_id: principal.principal_id.clone(),
         proof_binding_id: principal.proof_binding_id.clone(),
         issued_at: now,

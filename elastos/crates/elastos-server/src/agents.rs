@@ -8,10 +8,11 @@
 //! `ElastOS/System/Auth/agent-records.json`. The owner's sign-in file never
 //! holds one.
 //!
-//! Known gap. Nothing yet detects an agent file that someone with write
-//! access to the data folder replaces, rolls back or deletes. The feature is
-//! off in every default build. A separate change adds that protection before
-//! agents can be on by default.
+//! Every write to `agent-records.json` (except `Heal`) records its monotonic
+//! `sequence` and SHA-256 in the device-signed audit chain.
+//! `agents::open` enforces that floor through `verify_agent_file_floor`, so
+//! deleting, rolling back, or tampering with `agent-records.json` refuses
+//! agent operations closed while the owner's sign-in file stays readable.
 //!
 //! `model_tokens_spent` stays on the agent record. An older build of this fork
 //! refuses that file by name (`NOT_OUR_FORM`). Home still loads, and agents
@@ -134,6 +135,8 @@ const REPEATED_ROOT: &str = "agent root is repeated";
 const REPEATED_AGENT_DID: &str = "Two agents have the same signing identity";
 const BAD_AGENT_DID: &str = "An agent's signing identity is not valid";
 pub(crate) const DEVICE_KEY_UNREADABLE: &str = "device signing key cannot be read";
+pub(crate) const AGENT_FILE_FLOOR_MISMATCH: &str =
+    "agent file does not match this Home's signed audit floor";
 const HELD_BY_OWNER_FILE: &str =
     "agent id, root or binding is held by a record in the sign-in file";
 const BAD_PROTECTION: &str = "agent storage protection is invalid";
@@ -141,7 +144,7 @@ const BAD_PROTECTION: &str = "agent storage protection is invalid";
 /// Whether this build carries agents at all. The only place the cargo
 /// feature is read.
 pub(crate) fn build_allows() -> bool {
-    cfg!(feature = "prototype-agents")
+    cfg!(any(feature = "agents", feature = "prototype-agents"))
 }
 
 /// Agents are on when the file says so. A missing file is not turned on.
@@ -367,6 +370,7 @@ pub(crate) fn agent_file_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// What a load found.
+#[cfg(test)]
 #[derive(Debug)]
 enum AgentFile {
     Missing,
@@ -374,22 +378,142 @@ enum AgentFile {
     Unavailable(&'static str),
 }
 
+enum LoadedAgentFile {
+    Missing,
+    Loaded(Box<AgentRecordsFile>, Vec<u8>),
+    Unavailable(&'static str),
+}
+
 /// Reads the agent file. Takes no lock and writes nothing. `owner_file` is
 /// every record of the owner's sign-in file, as its own load returned it.
+#[cfg(test)]
 fn load(data_dir: &Path, owner_file: &[PrincipalRecord]) -> anyhow::Result<AgentFile> {
+    Ok(match load_with_bytes(data_dir, owner_file)? {
+        LoadedAgentFile::Missing => AgentFile::Missing,
+        LoadedAgentFile::Loaded(file, _) => AgentFile::Loaded(file),
+        LoadedAgentFile::Unavailable(reason) => AgentFile::Unavailable(reason),
+    })
+}
+
+fn load_with_bytes(
+    data_dir: &Path,
+    owner_file: &[PrincipalRecord],
+) -> anyhow::Result<LoadedAgentFile> {
     let bytes = match read_agent_file(data_dir, &agent_file_path(data_dir)?) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(AgentFile::Missing),
-        Err(reason) => return Ok(AgentFile::Unavailable(reason)),
+        Ok(None) => return Ok(LoadedAgentFile::Missing),
+        Err(reason) => return Ok(LoadedAgentFile::Unavailable(reason)),
     };
     Ok(
         match parse_strict(&bytes)
             .and_then(|file| check(data_dir, &file, owner_file).map(|()| file))
         {
-            Ok(file) => AgentFile::Loaded(Box::new(file)),
-            Err(reason) => AgentFile::Unavailable(reason),
+            Ok(file) => LoadedAgentFile::Loaded(Box::new(file), bytes),
+            Err(reason) => LoadedAgentFile::Unavailable(reason),
         },
     )
+}
+
+fn parse_agent_floor_row(event: &RuntimeAuditEventV1) -> Option<(u64, &str, bool)> {
+    if event.result != "ok" {
+        return None;
+    }
+    let (id_seq, id_prefix) = event
+        .event_id
+        .strip_prefix("audit:agent-records:")?
+        .split_once(':')?;
+    let seq: u64 = id_seq.parse().ok()?;
+    let mut words = event.reason.split_whitespace();
+    let (mut reason_seq, mut reason_sha) = (None, None);
+    for word in &mut words {
+        if let Some(v) = word.strip_prefix("seq=") {
+            reason_seq = v.parse::<u64>().ok();
+        } else if let Some(v) = word.strip_prefix("sha256=") {
+            reason_sha = Some(v);
+        }
+    }
+    let sha = reason_sha
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))?;
+    if reason_seq != Some(seq) || id_prefix.len() != 16 || !sha.starts_with(id_prefix) {
+        return None;
+    }
+    Some((seq, sha, event.event_type == "agent.record.spend"))
+}
+
+fn unconfirmed_agent_file_digest(
+    file: &AgentRecordsFile,
+    raw_bytes: &[u8],
+) -> Result<String, &'static str> {
+    if file
+        .last_audit
+        .as_ref()
+        .is_some_and(|a| a.sequence == file.sequence && a.confirmed)
+    {
+        let mut copy = file.clone();
+        if let Some(audit) = copy.last_audit.as_mut() {
+            audit.confirmed = false;
+        }
+        let bytes = serde_json::to_vec_pretty(&copy).map_err(|_| DOES_NOT_PARSE)?;
+        return Ok(hex::encode(Sha256::digest(&bytes)));
+    }
+    Ok(hex::encode(Sha256::digest(raw_bytes)))
+}
+
+fn verify_agent_file_floor_rows(
+    rows: &[RuntimeAuditEventV1],
+    chain_rolled_off: impl Fn(u64) -> bool,
+    loaded: Option<(&AgentRecordsFile, &[u8])>,
+) -> Result<(), &'static str> {
+    let mut non_spend: Option<(u64, &str)> = None;
+    let mut spend: Option<(u64, &str)> = None;
+    for event in rows {
+        let Some((seq, sha, is_spend)) = parse_agent_floor_row(event) else {
+            continue;
+        };
+        let slot = if is_spend { &mut spend } else { &mut non_spend };
+        if slot.is_none_or(|(best, _)| seq >= best) {
+            *slot = Some((seq, sha));
+        }
+    }
+    let Some((file, raw)) = loaded else {
+        return if non_spend.is_some() || spend.is_some() {
+            Err(AGENT_FILE_FLOOR_MISMATCH)
+        } else {
+            Ok(())
+        };
+    };
+    if let Some((seq, sha)) = non_spend {
+        if file.sequence < seq
+            || (file.sequence == seq && unconfirmed_agent_file_digest(file, raw)? != sha)
+        {
+            return Err(AGENT_FILE_FLOOR_MISMATCH);
+        }
+    }
+    if let Some((seq, sha)) = spend {
+        // A crash after appending a spend row leaves the file at `seq - 1` until healed.
+        if file.sequence.saturating_add(1) < seq
+            || (file.sequence == seq && hex::encode(Sha256::digest(raw)) != sha)
+        {
+            return Err(AGENT_FILE_FLOOR_MISMATCH);
+        }
+    }
+    if let Some(audit) = file.last_audit.as_ref().filter(|a| a.confirmed) {
+        if audit.sequence > non_spend.map_or(0, |(s, _)| s) && !chain_rolled_off(audit.at) {
+            return Err(AGENT_FILE_FLOOR_MISMATCH);
+        }
+    }
+    Ok(())
+}
+
+/// Checks `agent-records.json` (or its absence) against this Home's signed audit floor.
+pub(crate) fn verify_agent_file_floor(
+    data_dir: &Path,
+    loaded: Option<(&AgentRecordsFile, &[u8])>,
+) -> Result<(), &'static str> {
+    let Ok(chain) = crate::auth::reads::AuditChainView::read(data_dir) else {
+        return Err(SIGN_IN_CANNOT_READ);
+    };
+    verify_agent_file_floor_rows(chain.rows(), |at| chain.chain_rolled_off(at), loaded)
 }
 
 fn windows_agent_file_refused() -> bool {
@@ -1094,10 +1218,20 @@ fn open_or_unreadable(
                 && record.proof_binding.kind != ProofBindingKind::AgentAdmission
         })
         .collect();
-    let mut file = match load(data_dir, &owner_file)? {
-        AgentFile::Missing => AgentRecordsFile::unwritten(),
-        AgentFile::Loaded(file) => *file,
-        AgentFile::Unavailable(reason) => return Ok(Err(reason)),
+    let (mut file, raw_bytes) = match load_with_bytes(data_dir, &owner_file)? {
+        LoadedAgentFile::Missing => {
+            if let Err(reason) = verify_agent_file_floor(data_dir, None) {
+                return Ok(Err(reason));
+            }
+            (AgentRecordsFile::unwritten(), None)
+        }
+        LoadedAgentFile::Loaded(file, bytes) => {
+            if let Err(reason) = verify_agent_file_floor(data_dir, Some((&file, &bytes))) {
+                return Ok(Err(reason));
+            }
+            (*file, Some(bytes))
+        }
+        LoadedAgentFile::Unavailable(reason) => return Ok(Err(reason)),
     };
     if for_write {
         if let Some(pending) = file.last_audit.clone().filter(|audit| {
@@ -1109,8 +1243,8 @@ fn open_or_unreadable(
             if !held {
                 anyhow::bail!("retired agent's owner is not in the sign-in file");
             }
-            let bytes = std::fs::read(agent_file_path(data_dir)?)?;
-            crate::agent_record_audit::repair_recorded_audit(data_dir, &pending, &bytes)?;
+            let bytes = raw_bytes.as_deref().ok_or(Named(CANNOT_READ))?;
+            crate::agent_record_audit::repair_recorded_audit(data_dir, &pending, bytes)?;
             if let Some(audit) = file.last_audit.as_mut() {
                 audit.confirmed = true;
             }
@@ -2981,9 +3115,21 @@ pub(crate) fn merge_into(data_dir: &Path, state: &mut crate::auth::AuthState) {
     if !build_allows_for_home(data_dir) {
         return;
     }
-    let Ok(AgentFile::Loaded(file)) = load(data_dir, &state.principals) else {
+    let Ok(LoadedAgentFile::Loaded(file, raw_bytes)) = load_with_bytes(data_dir, &state.principals)
+    else {
         return;
     };
+    let oldest = state.audit.first().map(|event| event.occurred_at);
+    let anchor_present = state.audit_chain_anchor.is_some();
+    if verify_agent_file_floor_rows(
+        &state.audit,
+        |at| anchor_present && oldest.is_none_or(|first| first >= at),
+        Some((&file, &raw_bytes)),
+    )
+    .is_err()
+    {
+        return;
+    }
     if file.enabled.is_none() {
         return;
     }

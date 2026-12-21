@@ -1251,6 +1251,7 @@ mod on {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{}", uuid_like_token()),
             session_id: format!("auth:{}", uuid_like_token()),
+            principal_did: None,
             principal_id: agent_id.clone(),
             proof_binding_id: binding.clone(),
             issued_at: now,
@@ -1634,6 +1635,49 @@ mod on {
             .to_string()
     }
 
+    #[tokio::test]
+    async fn wire_u14_signed_floor_guards_list_write_and_principal_lookup() {
+        let installed = installed_home();
+        let id = create_agent(&installed, "wire-u14").await;
+        let dir = &installed.home.data;
+        let token = &installed.owner.system_token;
+        let path = agent_file(dir);
+        let earlier = std::fs::read(&path).unwrap();
+        let on = json!({"agent_id": id, "active": true});
+        assert_eq!(
+            call(&installed.app, ACTIVATE, token, Some(on)).await.0,
+            StatusCode::OK
+        );
+        let current = std::fs::read(&path).unwrap();
+        let mut changed: Value = serde_json::from_slice(&current).unwrap();
+        changed["agents"][0]["record"]["display_name"] = json!("Other");
+        let events = audit_len(dir);
+        let refusal = conflict(
+            "agents are unavailable: agent file does not match this Home's signed audit floor",
+        );
+        for bytes in [earlier, serde_json::to_vec_pretty(&changed).unwrap()] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(call(&installed.app, LIST, token, None).await, refusal);
+            assert_eq!(call(&installed.app, ENABLE, token, None).await, refusal);
+            assert!(crate::auth::stored_principal_record(dir, &id)
+                .unwrap()
+                .is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(audit_len(dir), events);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(call(&installed.app, ENABLE, token, None).await, refusal);
+        assert!(!path.exists());
+        crate::auth::atomic_write(&path, &current).unwrap();
+        assert_eq!(
+            call(&installed.app, LIST, token, None).await.0,
+            StatusCode::OK
+        );
+        assert!(crate::auth::stored_principal_record(dir, &id)
+            .unwrap()
+            .is_some());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn new_agent_off_until_owner_activation() {
@@ -1800,6 +1844,7 @@ mod on {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{}", uuid_like_token()),
             session_id: format!("auth:{}", uuid_like_token()),
+            principal_did: None,
             principal_id: agent_id.clone(),
             proof_binding_id: binding,
             issued_at: now,

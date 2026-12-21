@@ -32,10 +32,22 @@ pub(super) struct AgentPlanContext<'a> {
 }
 
 /// Record one pending agent plan without any effect.
+#[cfg(test)]
 pub(super) fn create_pending_agent_plan_record(
     data_dir: &Path,
     context: &AgentPlanContext<'_>,
     plan: &Value,
+    now: u64,
+) -> anyhow::Result<InspectActionRequestRecord> {
+    create_pending_agent_plan_record_with_envelope(data_dir, context, plan, None, now)
+}
+
+/// Record one pending agent plan with an optional signed agent envelope.
+pub(super) fn create_pending_agent_plan_record_with_envelope(
+    data_dir: &Path,
+    context: &AgentPlanContext<'_>,
+    plan: &Value,
+    agent_envelope: Option<Value>,
     now: u64,
 ) -> anyhow::Result<InspectActionRequestRecord> {
     for value in [
@@ -91,6 +103,7 @@ pub(super) fn create_pending_agent_plan_record(
         result: None,
         error: None,
         audit_recorded: false,
+        agent_envelope,
     };
     let request_binding = agent_plan_request_binding(&record)
         .ok_or_else(|| anyhow::anyhow!("agent plan requires a requester"))?;

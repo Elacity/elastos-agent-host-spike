@@ -5519,6 +5519,7 @@ mod tests {
                     schema: AuthSessionGrantV1::SCHEMA.into(),
                     grant_id: context.grant_id.clone(),
                     session_id: context.session_id.clone(),
+                    principal_did: None,
                     principal_id: context.principal_id().to_string(),
                     proof_binding_id: context.proof_binding_id.clone().unwrap(),
                     issued_at: timestamp,
@@ -5721,6 +5722,7 @@ mod tests {
                     schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
                     grant_id: context.grant_id.clone(),
                     session_id: context.session_id.clone(),
+                    principal_did: None,
                     principal_id: context.principal_id().to_string(),
                     proof_binding_id: context.proof_binding_id.clone().unwrap(),
                     issued_at: timestamp,
@@ -10317,6 +10319,7 @@ server.serve_forever()
             let context = stored_context(root.path());
             let grant = AuthSessionGrantV1 {
                 schema: AuthSessionGrantV1::SCHEMA.into(),
+                principal_did: None,
                 principal_id: context.principal_id().to_string(),
                 session_id: context.session_id.clone(),
                 proof_binding_id: context.proof_binding_id.clone().unwrap(),

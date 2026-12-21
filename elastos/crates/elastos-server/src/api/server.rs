@@ -361,7 +361,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .with_state(capability_state.clone());
 
     // Shell-only routes (require shell session)
-    let shell_routes = shell_capability_routes(api_state.clone(), capability_state.clone());
+    let shell_routes = shell_capability_routes(api_state.clone(), capability_state.clone())
+        .layer(Extension(runtime.clone()));
 
     // Orchestrator routes (shell-only — runtime coordination for attach flow)
     let orchestrator_state = handlers::orchestrator::OrchestratorState {

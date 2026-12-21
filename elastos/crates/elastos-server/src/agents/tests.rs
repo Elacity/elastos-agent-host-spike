@@ -383,6 +383,25 @@ impl Home {
         set_mode(&path, 0o600);
     }
 
+    /// These fixtures represent a Home that really wrote the older shape or
+    /// boundary sequence. Sign the exact unconfirmed bytes before confirming.
+    fn plant_audited(&self, value: &Value, sequence: u64) {
+        let mut file: AgentRecordsFile = serde_json::from_value(value.clone()).unwrap();
+        file.sequence = sequence;
+        let row = file.last_audit.as_mut().unwrap();
+        row.sequence = sequence;
+        row.confirmed = false;
+        let bytes = serde_json::to_vec_pretty(&file).unwrap();
+        crate::agent_record_audit::repair_recorded_audit(
+            self.path(),
+            file.last_audit.as_ref().unwrap(),
+            &bytes,
+        )
+        .unwrap();
+        file.last_audit.as_mut().unwrap().confirmed = true;
+        self.plant(&serde_json::to_value(file).unwrap());
+    }
+
     /// The owner's sign-in file as JSON, without its audit chain.
     fn owner_json_without_audit(&self) -> Value {
         let mut value = self.owner_json();
@@ -2210,7 +2229,7 @@ fn create_records_agent_signing_key_and_admission_refuses_pre_u2() {
         .as_object_mut()
         .unwrap()
         .remove("agent_did");
-    home.plant(&records);
+    home.plant_audited(&records, records["sequence"].as_u64().unwrap() + 1);
     let _ = std::fs::remove_file(&key_path);
     assert_eq!(
         admit_walked(
@@ -2638,12 +2657,8 @@ fn create_stores_the_signing_key_when_the_data_dir_is_world_readable() {
 fn create_refuses_sequence_overflow_before_minting_signing_key() {
     let home = Home::new();
     turn_on(&home);
-    let mut records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
-    records["sequence"] = json!(u64::MAX);
-    if let Some(audit) = records.get_mut("last_audit").and_then(Value::as_object_mut) {
-        audit.insert("sequence".to_string(), json!(u64::MAX));
-    }
-    home.plant(&records);
+    let records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
+    home.plant_audited(&records, u64::MAX);
     let before = home.agent_bytes();
     assert_eq!(
         refusal_of(create_as(
@@ -2663,11 +2678,11 @@ fn create_refuses_sequence_overflow_before_minting_signing_key() {
         "overflow must not mint a signing key"
     );
 
-    records["sequence"] = json!(u64::MAX - 1);
-    if let Some(audit) = records.get_mut("last_audit").and_then(Value::as_object_mut) {
-        audit.insert("sequence".to_string(), json!(u64::MAX - 1));
-    }
-    home.plant(&records);
+    // A different Home has its own floor and can still advance one step.
+    let home = Home::new();
+    turn_on(&home);
+    let records: Value = serde_json::from_slice(&home.agent_bytes()).unwrap();
+    home.plant_audited(&records, u64::MAX - 1);
     let created = create_one(&home, "request-sequence-max-minus-one");
     let file = loaded(&home);
     assert_eq!(file.sequence, u64::MAX);
@@ -4870,7 +4885,7 @@ fn a_pre_u2_record_without_agent_did_lists_and_retires() {
         .as_object_mut()
         .unwrap()
         .remove("agent_did");
-    home.plant(&records);
+    home.plant_audited(&records, records["sequence"].as_u64().unwrap() + 1);
 
     let listed = list_in_any_build(home.path(), &home.caller()).unwrap();
     let view = listed

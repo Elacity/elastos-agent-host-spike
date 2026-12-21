@@ -172,8 +172,10 @@ async fn grant_opening_asks(
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        let token = host.manager.grant(
+        let token = host.manager.grant_for_principal_did(
             pending.session_id.as_str(),
+            host.runtime
+                .bridge_principal_did(pending.session_id.as_str()),
             pending.resource.clone(),
             pending.action,
             TokenConstraints::default(),
