@@ -417,10 +417,19 @@ def sign_install(home, data, runtime, environment, preserve_source=False, packag
             "latest_release_cid": raw_cid(hashlib.sha256(release).digest()),
             "release_sha256": hashlib.sha256(release).hexdigest()},
             "elastos.release.head.v1"), sort_keys=True, separators=(",", ":")).encode()
-        publisher = data / "ElastOS/SystemServices/Publisher"
-        publisher.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (publisher / "release.json").write_bytes(release)
-        (publisher / "release-head.json").write_bytes(head)
+        # Runtime checks each release ancestor and both files. With umask 002,
+        # mkdir(parents=True) would leave intermediate directories group-writable.
+        publisher = data
+        for part in ("ElastOS", "SystemServices", "Publisher"):
+            publisher /= part
+            publisher.mkdir(mode=0o700, exist_ok=True)
+
+        def private_file(path, flags):
+            return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+        for name, contents in (("release.json", release), ("release-head.json", head)):
+            with open(publisher / name, "wb", opener=private_file) as output:
+                output.write(contents)
         installation = data / "installation"
         if installation.exists():
             assert installation.is_dir() and not installation.is_symlink()

@@ -269,13 +269,12 @@ async fn run_native_chat_with_runtime(
     coords: crate::runtime_control::RuntimeCoords,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
-    let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
+    let shell_token = crate::runtime_control::attach_shell_to_runtime(&coords).await?;
     let client = elastos_server::tls_provider::reqwest_client();
     let api = &coords.api_url;
-    let client_token = &tokens.client_token;
-    let shell_token = tokens.shell_token.clone();
+    let client_token = &shell_token;
     let identity = load_attached_chat_identity(&client, api, client_token).await;
-    let local_nickname = load_local_chat_nickname(&default_data_dir())?;
+    let local_nickname = load_local_chat_nickname(data_dir)?;
     let self_did = identity.did;
     let self_session_id = new_chat_session_id();
     let room_consumer_id = native_room_consumer_id(CHAT_TOPIC, &self_session_id);
@@ -285,12 +284,9 @@ async fn run_native_chat_with_runtime(
         identity.nickname,
         std::env::var("USER").ok(),
     );
-    let peer_cap =
-        request_attached_capability(&client, api, client_token, "elastos://peer/*", "execute")
-            .await?;
-    let did_cap =
-        request_attached_capability(&client, api, client_token, "elastos://did/*", "execute")
-            .await?;
+    // Direct host calls use the attached bearer alone. As in RuntimeClient,
+    // an empty grant means the request carries no capability header.
+    let (peer_cap, did_cap) = (String::new(), String::new());
     let using_bootstrap_rendezvous = connect.is_some();
     let discovery_topic = elastos_server::carrier::chat_discovery_topic(CHAT_TOPIC);
     let discovery_consumer_id = native_discovery_consumer_id(&discovery_topic, &self_session_id);
@@ -401,7 +397,7 @@ async fn run_native_chat_with_runtime(
             if let Ok(resp) = recv_client
                 .post(format!("{}/api/provider/peer/gossip_recv", recv_api))
                 .header("Authorization", format!("Bearer {}", recv_token))
-                .header("X-Capability-Token", &recv_cap)
+                .with_grant(&recv_cap)
                 .json(&serde_json::json!({
                     "topic": CHAT_TOPIC,
                     "limit": 20,
@@ -999,17 +995,26 @@ fn bootstrap_ticket_from_config(config: &TrustedSourcesConfig) -> Option<String>
     }
 }
 
+trait ChatRequest {
+    fn with_grant(self, grant: &str) -> Self;
+}
+
+impl ChatRequest for reqwest::RequestBuilder {
+    fn with_grant(self, grant: &str) -> Self {
+        if grant.is_empty() {
+            self
+        } else {
+            self.header("X-Capability-Token", grant)
+        }
+    }
+}
+
 async fn load_attached_chat_identity(
     client: &reqwest::Client,
     api: &str,
     client_token: &str,
 ) -> AttachedChatIdentity {
-    let Ok(did_cap) =
-        request_attached_capability(client, api, client_token, "elastos://did/*", "execute").await
-    else {
-        return AttachedChatIdentity::default();
-    };
-
+    let did_cap = String::new();
     let mut identity = AttachedChatIdentity::default();
     if let Ok(body) = did_provider_request(
         client,
@@ -1060,7 +1065,7 @@ async fn did_provider_request(
     let resp = client
         .post(format!("{}/api/provider/did/{}", api, op))
         .header("Authorization", format!("Bearer {}", client_token))
-        .header("X-Capability-Token", did_cap)
+        .with_grant(did_cap)
         .json(&body)
         .send()
         .await?;
@@ -1479,7 +1484,7 @@ async fn sign_via_did_provider(
     let resp = client
         .post(format!("{}/api/provider/did/sign_chat_message", api))
         .header("Authorization", format!("Bearer {}", bearer))
-        .header("X-Capability-Token", did_cap)
+        .with_grant(did_cap)
         .json(&serde_json::json!({
             "sender_id": sender_id,
             "ts": ts,
@@ -1566,7 +1571,7 @@ fn send_chat_message(
         match client
             .post(format!("{}/api/provider/peer/gossip_send", api))
             .header("Authorization", format!("Bearer {}", token))
-            .header("X-Capability-Token", peer_cap)
+            .with_grant(peer_cap)
             .json(&payload)
             .send()
             .await
@@ -1747,7 +1752,7 @@ async fn peer_provider_request(
     let resp = client
         .post(format!("{}/api/provider/peer/{}", api, op))
         .header("Authorization", format!("Bearer {}", token))
-        .header("X-Capability-Token", cap)
+        .with_grant(cap)
         .json(&body)
         .send()
         .await?;
@@ -1858,6 +1863,8 @@ fn native_chat_exit_hint(parent_surface: Option<&str>) -> &'static str {
     }
 }
 
+// Simulate a capsule waiting for the preview operator in the Inbox test.
+#[cfg(all(test, unix))]
 pub(crate) async fn request_attached_capability(
     client: &reqwest::Client,
     api: &str,
@@ -2742,6 +2749,61 @@ mod tests {
             "did:key:self",
             "session-native"
         ));
+    }
+
+    #[tokio::test]
+    async fn chat_without_shell_reads_identity_and_joins_as_host() {
+        use axum::{extract::Path, http::HeaderMap, routing::post, Json, Router};
+        use serde_json::{json, Value};
+        let home = tempfile::tempdir().unwrap();
+        assert!(!home.path().join("bin/shell").exists());
+        let (tx, mut calls) = tokio::sync::mpsc::channel(3);
+        let scopes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = scopes.clone();
+        let attach = move |Json(body): Json<Value>| {
+            let record = record.clone();
+            async move {
+                record
+                    .lock()
+                    .expect("attach scopes")
+                    .push(body["scope"].as_str().unwrap_or("").to_string());
+                Json(json!({"token": body["scope"]}))
+            }
+        };
+        let provider = move |headers: HeaderMap, Path((_, op)): Path<(String, String)>| async move {
+            assert_eq!(headers["authorization"], "Bearer shell");
+            assert!(!headers.contains_key("X-Capability-Token"));
+            tx.send(op.clone()).await.unwrap();
+            // Hold the response before Chat starts reading the operator's terminal.
+            if op == "gossip_join" {
+                std::future::pending::<()>().await;
+            }
+            Json(json!({"status":"ok","data":{"did":"did:key:chat","nickname":"Alice"}}))
+        };
+        let app = Router::new()
+            .route("/api/auth/attach", post(attach))
+            .route("/api/provider/:scheme/:op", post(provider));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let data = json!({"api_url":url,"pid":std::process::id(),"attach_secret":"fixture"});
+        let coords = serde_json::from_value(data).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let chat = run_native_chat_with_runtime(None, None, coords, home.path());
+        let check = async {
+            for op in ["get_did", "get_nickname", "gossip_join"] {
+                assert_eq!(calls.recv().await.as_deref(), Some(op));
+            }
+            assert_eq!(
+                scopes.lock().expect("attach scopes").as_slice(),
+                ["shell"],
+                "chat attaches a shell session only"
+            );
+        };
+        tokio::select! {
+            result = chat => panic!("Chat stopped before joining: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), check) => result.unwrap(),
+        }
+        server.abort();
     }
 
     #[tokio::test]

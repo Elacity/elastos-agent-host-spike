@@ -776,6 +776,241 @@ fn pending_foreign_marker_waits_for_replacement_before_creating_roots() {
     assert!(root.join("ElastOS/System/Auth").is_dir());
 }
 
+struct ClearPublicationHooks;
+impl Drop for ClearPublicationHooks {
+    fn drop(&mut self) {
+        crate::localhost_file_migration::set_localhost_migration_before_marker(None);
+        crate::localhost_file_migration::set_localhost_migration_before_rename(None);
+    }
+}
+
+#[test]
+fn managed_marker_survives_interrupted_startup() {
+    use crate::localhost_file_migration::{localhost_marker_record, MarkerPlan};
+
+    for reset in [false, true] {
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        if reset {
+            fs::write(root.join(MARKER), localhost_marker_record(&[7; 32])).unwrap();
+        }
+        let (startup, _home) = request_startup(root, &did);
+        let prepared = {
+            let _clear = ClearPublicationHooks;
+            let install = root.to_owned();
+            // Observe the actual rename. A check after prepare alone would
+            // also pass if the folders were made just after publication.
+            crate::localhost_file_migration::set_localhost_migration_before_rename(Some(Box::new(
+                move |path| {
+                    if path == install.join(MARKER) && !reset {
+                        for name in ["AppCapsules", "ElastOS", "Local", "Users", "UsersAI"] {
+                            assert!(install.join(name).is_dir(), "{name} missing before rename");
+                        }
+                    }
+                },
+            )));
+            startup.prepare("fixture").unwrap()
+        };
+        let published = fs::read(root.join(MARKER)).unwrap();
+        if reset {
+            let key = root.join("identity/device.key");
+            let saved = root.join("saved.key");
+            fs::rename(&key, &saved).unwrap();
+            let err = prepared.serve_identity().err().unwrap();
+            assert_eq!(
+                err.to_string(),
+                "Runtime cannot read the installed identity. Restore it and restart."
+            );
+            fs::rename(saved, key).unwrap();
+        } else {
+            drop(prepared);
+        }
+        let (next, _home) = request_startup(root, &did);
+        let (_host, roots) = next.prepare("fixture").unwrap().serve_identity().unwrap();
+        assert!(matches!(roots, LocalRoots::Ready(MarkerPlan::Keep)));
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), published);
+        assert!(root.join("ElastOS/System/Auth").is_dir());
+    }
+}
+
+#[test]
+fn managed_retry_reports_pending_update_after_identity_repair() {
+    use crate::localhost_file_migration::{
+        localhost_marker_record, LOCALHOST_FILES_PENDING_UPDATE,
+    };
+    use elastos_server::{host_lock::active_host_process, local_apps::local_apps_refusal};
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let foreign = localhost_marker_record(&[7; 32]);
+    fs::write(root.join(MARKER), &foreign).unwrap();
+    let (startup, _home) = request_startup(root, &did);
+    let key = root.join("identity/device.key");
+    let saved = root.join("saved.key");
+    fs::rename(&key, &saved).unwrap();
+    let err = startup.prepare("fixture").err().unwrap();
+    let reason = "Runtime cannot read the installed identity. Restore it and restart.";
+    assert_eq!(err.to_string(), reason);
+    assert_eq!(local_apps_refusal(root).as_deref(), Some(reason));
+    assert!(active_host_process(root).unwrap().is_none());
+    assert_unmade(root);
+
+    fs::rename(saved, key).unwrap();
+    let lease = rollback(root);
+    let (next, _home) = request_startup(root, &did);
+    let prepared = next.prepare("fixture").unwrap();
+    let pending = Some(LOCALHOST_FILES_PENDING_UPDATE);
+    assert_eq!(local_apps_refusal(root).as_deref(), pending);
+    let (_host, roots) = prepared.serve_identity().unwrap();
+    assert!(matches!(roots, LocalRoots::Deferred));
+    assert_eq!(local_apps_refusal(root).as_deref(), pending);
+    assert_eq!(fs::read(root.join(MARKER)).unwrap(), foreign);
+    drop(lease);
+    assert_unmade(root);
+}
+
+#[test]
+fn managed_recheck_preserves_this_starts_pending_update() {
+    use crate::localhost_file_migration::{MarkerPlan, LOCALHOST_FILES_PENDING_UPDATE};
+    use elastos_server::local_apps::local_apps_refusal;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let _lease = rollback(root);
+    let (startup, _home) = request_startup(root, &did);
+    let prepared = startup.prepare("fixture").unwrap();
+    let pending = Some(LOCALHOST_FILES_PENDING_UPDATE);
+    assert_eq!(local_apps_refusal(root).as_deref(), pending);
+    // With an existing root the recheck leaves migration to provider bringup.
+    fs::create_dir(root.join("Local")).unwrap();
+    let (_host, roots) = prepared.serve_identity().unwrap();
+    assert!(matches!(roots, LocalRoots::Ready(MarkerPlan::Write)));
+    assert_eq!(local_apps_refusal(root).as_deref(), pending);
+    assert!(!root.join(MARKER).try_exists().unwrap());
+}
+
+#[test]
+fn managed_folder_failure_retries_without_a_matching_marker() {
+    use crate::localhost_file_migration::{localhost_marker_record, MarkerPlan};
+    use elastos_server::{host_lock::active_host_process, local_apps::local_apps_refusal};
+
+    for reset in [false, true] {
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        if reset {
+            fs::write(root.join(MARKER), localhost_marker_record(&[7; 32])).unwrap();
+        }
+        // Public comes after Local and before Users in the real root creator.
+        let obstacle = root.join("Public");
+        fs::write(&obstacle, b"keep").unwrap();
+        let (startup, _home) = request_startup(root, &did);
+        let err = startup
+            .prepare("fixture")
+            .and_then(|prepared| prepared.serve_identity())
+            .err()
+            .unwrap();
+        let reason = "Runtime cannot prepare local app folders. Check permissions and restart.";
+        assert_eq!(err.to_string(), reason);
+        assert_eq!(local_apps_refusal(root).as_deref(), Some(reason));
+        assert!(active_host_process(root).unwrap().is_none());
+        assert_eq!(fs::read(&obstacle).unwrap(), b"keep");
+        assert!(root.join("Local").is_dir());
+        assert!(!root.join("Users").try_exists().unwrap());
+        assert!(!root.join("ElastOS/System/Auth").try_exists().unwrap());
+        if reset {
+            assert_eq!(
+                fs::read(root.join(MARKER)).unwrap(),
+                b"elastos-localhost-file-v1\n"
+            );
+        } else {
+            assert!(!root.join(MARKER).try_exists().unwrap());
+        }
+        fs::remove_file(obstacle).unwrap();
+        let (next, _home) = request_startup(root, &did);
+        let (_host, roots) = next.prepare("fixture").unwrap().serve_identity().unwrap();
+        assert!(matches!(roots, LocalRoots::Ready(MarkerPlan::Write)));
+        assert_eq!(local_apps_refusal(root), None);
+        assert!(root.join("UsersAI").is_dir());
+        assert!(root.join("ElastOS/System/Auth").is_dir());
+        // With existing roots, normal provider bringup finishes the walk.
+        let key = elastos_identity::load_existing_device_key(root).unwrap();
+        crate::localhost_file_migration::localhost_provider_bridge_config(root, &key).unwrap();
+        let file_key = crate::localhost_file_migration::localhost_file_key(&key).unwrap();
+        assert_eq!(
+            fs::read(root.join(MARKER)).unwrap(),
+            localhost_marker_record(&file_key)
+        );
+    }
+}
+
+#[test]
+fn managed_publication_rechecks_the_empty_install() {
+    use crate::localhost_file_migration as migration;
+
+    for add_root in [true, false] {
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        let key = elastos_identity::load_existing_device_key(root).unwrap();
+        let matching =
+            migration::localhost_marker_record(&migration::localhost_file_key(&key).unwrap());
+        let foreign = migration::localhost_marker_record(&[7; 32]);
+        fs::write(root.join(MARKER), &foreign).unwrap();
+        let install = root.to_owned();
+        let replacement = matching.clone();
+        let _clear = ClearPublicationHooks;
+        migration::set_localhost_migration_before_marker(Some(Box::new(move || {
+            if add_root {
+                fs::create_dir(install.join("Local")).unwrap();
+            } else {
+                fs::write(install.join(MARKER), &replacement).unwrap();
+            }
+        })));
+        let (startup, _home) = request_startup(root, &did);
+        let result = startup.prepare("fixture");
+        let reason = if add_root {
+            "Local app folders changed during startup. Restart Home."
+        } else {
+            "identity/localhost-file-key-v1 is changed while read. Leave it unchanged, then restart."
+        };
+        assert_eq!(result.err().unwrap().to_string(), reason);
+        assert_eq!(
+            elastos_server::local_apps::local_apps_refusal(root).as_deref(),
+            Some(reason)
+        );
+        assert_eq!(
+            fs::read(root.join(MARKER)).unwrap(),
+            if add_root { foreign } else { matching }
+        );
+        assert_eq!(root.join("Local").is_dir(), add_root);
+        assert!(!root.join("AppCapsules").try_exists().unwrap());
+        assert!(!root.join("ElastOS").try_exists().unwrap());
+    }
+}
+
+#[test]
+fn managed_published_marker_cannot_recreate_a_removed_folder() {
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let (startup, _home) = request_startup(root, &did);
+    let prepared = startup.prepare("fixture").unwrap();
+    let local = root.join("Local");
+    if local.try_exists().unwrap() {
+        fs::remove_dir(&local).unwrap();
+    }
+    let err = prepared.serve_identity().err().unwrap();
+    assert_eq!(
+        err.to_string(),
+        "Local is unavailable. Restore the folder and restart."
+    );
+    assert!(!local.try_exists().unwrap());
+}
+
 #[test]
 fn matching_marker_cannot_repair_missing_roots_or_bypass_auth() {
     use crate::localhost_file_migration as migration;

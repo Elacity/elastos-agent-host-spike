@@ -110,13 +110,25 @@ test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", asyn
     const entry = { id: `wallet-approval-request:${request.request_id}`, source_app: request.capsule_id,
       kind: "wallet_approval_request", title, body: `${request.capsule_id} requests wallet approval for ${request.reason}.`, severity: "attention", read: true,
       requesting_origin: request.requesting_origin, action_ref: { action_id: `wallet-review-request:${request.request_id}` } };
-    const r = await runtimeView(t, app, { approvals: [request], entries: [entry] });
+    const transactionReview = app === "wallet" && intent === "transaction_intent" ? {
+      request_id: request.request_id, requesting_app: request.capsule_id, expires_at: request.expires_at,
+      payload_hash: "0x" + "ab".repeat(32),
+      transaction: { chain_id: 20, from: request.address, to: "0x" + "3".repeat(40), value: "0x1",
+        nonce: "0x1", gas_limit: "0x5208", gas_price: "0x3b9aca00", data: "0x" },
+    } : undefined;
+    const r = await runtimeView(t, app, { approvals: [request], entries: [entry], transactionReview });
+    const reviewed = transactionReview && r.frame.locator(".wallet-transaction").filter({ hasText: transactionReview.payload_hash });
+    if (reviewed) await reviewed.waitFor();
     if(app==="inbox")await r.frame.getByText("Site in Browser", { exact: true }).waitFor();
     const origin = r.frame.getByText(app==="wallet"?new URL(request.requesting_origin).host:request.requesting_origin, { exact: true });
-    assert.equal(await origin.count(), 1);
-    assert.equal(await origin.evaluate(el => el.tagName), "SPAN");
-    assert.equal(await origin.evaluate(el => el.dir), "auto");
-    assert.equal(await origin.evaluate(el => getComputedStyle(el).unicodeBidi), "isolate");
+    // Wallet replaces the request cards when market data arrives. Resolve the
+    // current origin on each poll and check all properties on the same span.
+    await t.waitFor(async () => {
+      const sites = await origin.evaluateAll(nodes => nodes.map(el => ({
+        tagName: el.tagName, dir: el.dir, unicodeBidi: getComputedStyle(el).unicodeBidi,
+      })));
+      assert.deepEqual(sites, [{ tagName: "SPAN", dir: "auto", unicodeBidi: "isolate" }]);
+    }, { timeout: 5000 });
     const state = intent === "transaction_intent" ? "transaction" : intent === "browser_typed_data_sign" ? "typed-data" : "request";
     await r.capture(`${app}-${state}-external-light-window.png`);
     const canonical = "https://shop_sub.example:8443";
@@ -124,6 +136,7 @@ test("n7_browser_site_projection_all_surfaces: Inbox and Wallet consumers", asyn
     r.state.entries[0].requesting_origin = canonical;
     await r.page.reload();
     await r.frame.getByText(app==="wallet"?new URL(canonical).host:canonical, { exact:true }).waitFor();
+    if (reviewed) await reviewed.waitFor();
     assert.deepEqual(r.errors, []);
     }
   });

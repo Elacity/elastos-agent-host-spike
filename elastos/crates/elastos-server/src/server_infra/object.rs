@@ -31,6 +31,6 @@ pub(super) fn object_config_for_did(
         allowed_paths: file_backed_prefixes(),
         read_only: false,
         encryption_key: Default::default(),
-        extra: elastos_server::library::object_helper_init_extra(did),
+        extra: elastos_server::library::object_helper_init_extra(data_dir, did)?,
     })
 }

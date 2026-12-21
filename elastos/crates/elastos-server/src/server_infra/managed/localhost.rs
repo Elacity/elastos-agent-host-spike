@@ -25,6 +25,11 @@ impl ManagedStartup {
         &self,
         first: Option<&StartupMarker>,
     ) -> Result<(StartupMarker, Zeroizing<[u8; 32]>)> {
+        // The host lock protects both checks. Only the first starts a new
+        // generation. The recheck can still need this generation's refusal.
+        if first.is_none() {
+            local_apps::set_local_apps_refusal(&self.root, None);
+        }
         self.prepare_localhost(first).inspect_err(|err| {
             local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()));
         })
@@ -44,10 +49,10 @@ impl ManagedStartup {
             prepare_managed_localhost_files(&self.root, &key, first, || self.ensure_roots())?;
         if matches!(marker, StartupMarker::Checked(MarkerPlan::Keep)) {
             // A matching read confirms our own write but cannot grant a new one.
+            self.require_roots()?;
             if matches!(first, Some(StartupMarker::Published)) {
                 return Ok((StartupMarker::Published, key));
             }
-            self.require_roots()?;
         }
         Ok((marker, key))
     }
@@ -94,7 +99,6 @@ impl ManagedStartup {
             }
         };
         gateway_cmd::verify_ready_after_prepare(&self.root)?;
-        gateway_cmd::verify_auth_audit_after_prepare(&self.root)?;
         if matches!(plan, MarkerPlan::Keep) {
             local_apps::set_local_apps_refusal(&self.root, None);
         }

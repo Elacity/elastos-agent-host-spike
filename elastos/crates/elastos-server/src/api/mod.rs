@@ -12,6 +12,8 @@ pub mod browser_engine_protocol;
 mod browser_profile_reset;
 pub mod browser_sessions;
 pub(crate) mod capsule_inventory;
+#[cfg(unix)]
+pub mod home_lock_gateway;
 // Runtime startup composition; this is not a capsule operation or HTTP route.
 #[cfg(unix)]
 pub use capsule_inventory::preparation::{
@@ -27,7 +29,7 @@ pub mod middleware;
 mod model_provider_config;
 #[cfg(unix)]
 pub use model_provider_config::publish_model_offer_projection;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod model_provider_egress;
 #[cfg(unix)]
 mod model_provider_egress_decision;

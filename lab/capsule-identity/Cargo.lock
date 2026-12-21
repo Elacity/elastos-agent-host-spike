@@ -414,6 +414,7 @@ dependencies = [
 name = "elastos-common"
 version = "2.0.2"
 dependencies = [
+ "base64",
  "errno",
  "hex",
  "libc",

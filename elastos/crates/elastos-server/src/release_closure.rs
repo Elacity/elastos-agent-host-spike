@@ -7,6 +7,274 @@ use elastos_bundle_identity::{
 };
 use std::path::{Path, PathBuf};
 
+// Leave time for Home to answer a launch within the client's 30-second wait.
+#[cfg(any(unix, test))]
+pub(crate) const RUNTIME_PUBLICATION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(20);
+
+// The published updater freezes the entire capsules tree until after its
+// first GET /home/. It installs the folders but does not keep the archives.
+// The gateway serves the first request from private copies. Once the writer
+// is free it can publish the archives for Runtime without replacing folders.
+#[cfg(unix)]
+struct RestartCopy {
+    name: String,
+    file: std::sync::Arc<std::fs::File>,
+    cutover: std::sync::Arc<tokio::sync::RwLock<()>>,
+}
+
+#[cfg(unix)]
+type RestartCopies = std::collections::BTreeMap<PathBuf, RestartCopy>;
+
+#[cfg(unix)]
+fn restart_archives() -> std::sync::MutexGuard<'static, RestartCopies> {
+    static ARCHIVES: std::sync::Mutex<RestartCopies> = std::sync::Mutex::new(RestartCopies::new());
+    ARCHIVES.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(unix)]
+pub(crate) struct RestartArchives {
+    data: PathBuf,
+    paths: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+impl Drop for RestartArchives {
+    fn drop(&mut self) {
+        let mut active = restart_archives();
+        for path in &self.paths {
+            active.remove(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl RestartArchives {
+    pub(crate) async fn prepare(data: &Path) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let data = std::fs::canonicalize(data)?;
+        let pins = crate::setup::installed_launch_release_pins(&data)?
+            .context("Home restart requires a signed release")?;
+        let capsules = data.join("capsules");
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&capsules)?.is_dir(),
+            "invalid capsule root"
+        );
+        use std::io::Write as _;
+        let mut copies = RestartCopies::new();
+        let cutover = std::sync::Arc::new(tokio::sync::RwLock::new(()));
+        for entry in std::fs::read_dir(capsules)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(row) = name
+                .to_str()
+                .and_then(|name| pins.resolve(name, false).ok())
+            else {
+                continue;
+            };
+            let path = archive_path(&data, &row)?;
+            if !matches!(archive_node(&path)?, ArchiveNode::Absent) || copies.contains_key(&path) {
+                continue;
+            }
+            let bytes = crate::setup::fetch_first_party_component_via_carrier(
+                &data,
+                &row,
+                crate::setup::FirstPartyCarrierContext::Runtime,
+            )
+            .await?;
+            crate::setup::require_component_space(&data, &bytes, false)?;
+            // An anonymous file is reclaimed even if the controller kills
+            // the candidate before it becomes ready.
+            let mut copy = tempfile::tempfile_in(&data)?;
+            copy.write_all(&bytes)?;
+            copies.insert(
+                path,
+                RestartCopy {
+                    name: row.name().to_owned(),
+                    file: std::sync::Arc::new(copy),
+                    cutover: cutover.clone(),
+                },
+            );
+        }
+        let mut active = restart_archives();
+        anyhow::ensure!(
+            copies.keys().all(|path| !active.contains_key(path)),
+            "Home already has a restart archive owner"
+        );
+        let paths = copies.keys().cloned().collect();
+        active.extend(copies);
+        Ok(Self { data, paths })
+    }
+
+    // Every archive write changes the directory captured by all browser
+    // snapshots in this Home. Readers keep this gate through the asset read.
+    pub(crate) fn cutover_gate(data: &Path) -> Option<std::sync::Arc<tokio::sync::RwLock<()>>> {
+        let active = restart_archives();
+        if active.is_empty() {
+            return None;
+        }
+        let cache = data.join("capsules/.archives");
+        active
+            .iter()
+            .find_map(|(path, copy)| (path.parent() == Some(&cache)).then(|| copy.cutover.clone()))
+    }
+
+    /// The gateway can stay on the sign-in screen for its whole lifetime.
+    /// Drive publication alongside the server, then flush before dropping
+    /// the private files if shutdown won the race.
+    pub(crate) async fn serve<F: std::future::Future>(self, server: F) -> F::Output {
+        if self.paths.is_empty() {
+            return server.await;
+        }
+        tokio::pin!(server);
+        let result = tokio::select! {
+            result = &mut server => result,
+            published = self.publish_after_update() => {
+                if let Err(error) = published {
+                    eprintln!("[gateway] Could not save restart archives: {error:#}");
+                }
+                server.await
+            }
+        };
+        if let Err(error) = Self::publish_once(&self.data).await {
+            eprintln!("[gateway] Could not save restart archives at shutdown: {error:#}");
+        }
+        result
+    }
+
+    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+    async fn publish_after_update(&self) -> anyhow::Result<()> {
+        use crate::install_transaction::{installed_binary, InstallTransaction};
+        use anyhow::Context as _;
+        let binary = installed_binary(&self.data, None)?.context("missing installed binary")?;
+        loop {
+            tokio::time::sleep(Self::RETRY_INTERVAL).await;
+            if InstallTransaction::has_pending_recovery(&binary) {
+                continue;
+            }
+            // The controller can still own the writer after clearing its
+            // journal. The writer checks the journal again under lock.
+            match Self::publish_once(&self.data).await {
+                Err(error) if error.is::<crate::install_transaction::WriterUnavailable>() => {
+                    continue
+                }
+                result => return result,
+            }
+        }
+    }
+
+    pub(crate) async fn publish_for_runtime(data: &Path) -> anyhow::Result<()> {
+        use tokio::time::{sleep_until, timeout_at, Instant};
+
+        // Home can answer before the old controller clears its journal and
+        // releases the writer. Give both conditions one deadline. Between
+        // attempts the browser can still read the private archives.
+        let deadline = Instant::now() + RUNTIME_PUBLICATION_TIMEOUT;
+        let mut last_error = None;
+        while Instant::now() < deadline {
+            match timeout_at(deadline, Self::publish_once(data)).await {
+                Ok(Err(error)) if error.is::<crate::install_transaction::WriterUnavailable>() => {
+                    last_error = Some(error);
+                    sleep_until(deadline.min(Instant::now() + Self::RETRY_INTERVAL)).await;
+                }
+                Ok(result) => return result,
+                Err(_) => break,
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out publishing Runtime archives",
+            )
+            .into()
+        }))
+    }
+
+    async fn publish_once(data: &Path) -> anyhow::Result<()> {
+        if restart_archives().is_empty() {
+            return Ok(());
+        }
+        let data = tokio::fs::canonicalize(data).await?;
+        let Some(gate) = Self::cutover_gate(&data) else {
+            return Ok(());
+        };
+        let guard = gate.write_owned().await;
+        tokio::task::spawn_blocking(move || {
+            // Cancellation of the async caller cannot interrupt file writes.
+            let _guard = guard;
+            Self::publish(&data)
+        })
+        .await?
+    }
+
+    fn publish(data: &Path) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        let capsules = data.join("capsules");
+        let cache = capsules.join(".archives");
+        let pending: Vec<_> = restart_archives()
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(&cache))
+            .map(|(path, copy)| (path.clone(), copy.name.clone()))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        // Runtime admission holds the installation writer and refuses a
+        // pending journal. Resolve each copy against the now committed release.
+        let release = crate::setup::admit_installed_components(
+            data,
+            crate::setup::FirstPartyCarrierContext::Runtime,
+        )?
+        .context("Home restart requires a signed release")?;
+        let pins = release
+            .admission
+            .pins
+            .as_ref()
+            .context("missing signed capsule records")?;
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&capsules)?.is_dir(),
+            "invalid capsule root"
+        );
+        match std::fs::create_dir(&cache) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::ensure!(
+                    std::fs::symlink_metadata(&cache)?.is_dir(),
+                    "invalid archive directory"
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let session = Session::new(data, None);
+        for (path, name) in pending {
+            let row = pins.resolve(&name, false)?;
+            anyhow::ensure!(
+                archive_path(data, &row)? == path,
+                "restart archive changed for {name}"
+            );
+            // The read checks the signed size and digest, including for an
+            // archive another writer already supplied. Never repair folders here.
+            let bytes = futures_lite::future::block_on(session.read_archive(&row))?;
+            if matches!(archive_node(&path)?, ArchiveNode::Absent) {
+                crate::setup::require_component_space(&cache, &bytes, false)?;
+                crate::setup::atomic_write_file(&path, &bytes)?;
+            }
+            restart_archives().remove(&path);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn restart_copy(path: &Path) -> Option<std::sync::Arc<std::fs::File>> {
+    restart_archives().get(path).map(|copy| copy.file.clone())
+}
+
 pub(crate) struct Session<'a> {
     data: &'a Path,
     fetch: Option<&'a crate::update::FetchFn>,
@@ -79,6 +347,7 @@ impl<'a> Session<'a> {
         &mut self,
         row: &AdmittedRow,
         budget: Budget,
+        walked_installed: Option<&WalkedBundle>,
     ) -> anyhow::Result<(Vec<u8>, usize)> {
         anyhow::ensure!(
             budget.max_entries > 0,
@@ -103,9 +372,15 @@ impl<'a> Session<'a> {
         );
         let (expected, entries) = artifact_files(&folder, budget, None)?;
         if self.fetch.is_none() {
-            let installed = self.data.join(row.info().install_path.as_ref().unwrap());
+            let receipts = marker_receipts(row);
+            let actual = if let Some(walked) = walked_installed {
+                artifact_files_from_walk(walked, budget, &receipts)?
+            } else {
+                let installed = self.data.join(row.info().install_path.as_ref().unwrap());
+                artifact_files(&installed, budget, Some(&receipts))?.0
+            };
             anyhow::ensure!(
-                expected == artifact_files(&installed, budget, Some(&marker_receipts(row)))?.0,
+                expected == actual,
                 "installed bytes differ from the signed release archive"
             );
         } else {
@@ -131,6 +406,19 @@ impl<'a> Session<'a> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if !matches!(archive_node(&path)?, ArchiveNode::Absent) {
                     anyhow::bail!("release archive is not a regular file");
+                }
+                #[cfg(unix)]
+                if self.fetch.is_none() {
+                    use std::os::unix::fs::FileExt as _;
+                    let copy = restart_copy(&path).ok_or(error)?;
+                    anyhow::ensure!(
+                        copy.metadata()?.len() == size,
+                        "restart archive size differs"
+                    );
+                    let mut bytes = vec![0; usize::try_from(size)?];
+                    copy.read_exact_at(&mut bytes, 0)?;
+                    crate::setup::verify_release_bytes(row.name(), &bytes, row.info())?;
+                    return Ok(bytes);
                 }
                 let fetch = self.fetch.ok_or(error)?;
                 fetch(
@@ -471,8 +759,8 @@ pub(crate) fn verify_installed_archive_component(
         expected == installed,
         "archive_launch_installed_tree_mismatch"
     );
-    let manifest: elastos_common::CapsuleManifest =
-        serde_json::from_slice(&manifest_bytes).context("archive_launch_manifest_invalid")?;
+    let manifest = crate::bundle_admission::ordinary_manifest(&manifest_bytes)
+        .context("archive_launch_manifest_invalid")?;
     manifest
         .validate()
         .map_err(|err| anyhow::anyhow!("archive_launch_manifest_invalid: {err}"))?;
@@ -826,6 +1114,62 @@ fn check_markers(
     Ok(())
 }
 
+/// Reuse the installed tree already checked for its bundle CID.
+fn artifact_files_from_walk(
+    walked: &WalkedBundle,
+    budget: Budget,
+    receipts: &MarkerReceipts,
+) -> anyhow::Result<ArtifactFiles> {
+    use sha2::{Digest, Sha256};
+
+    let reject_marker_directory = |path: &str| {
+        anyhow::ensure!(
+            !marker_name(path.split('/').next().unwrap_or(path)),
+            "artifact marker is not a regular file: {path}"
+        );
+        Ok(())
+    };
+    for folder in &walked.report.empty_folders {
+        reject_marker_directory(folder)?;
+    }
+    let mut files = ArtifactFiles::new();
+    let mut markers = std::collections::BTreeMap::new();
+    let mut payload_bytes = 0u64;
+    for entry in walked.bundle.entries() {
+        let len = entry.content.len() as u64;
+        if marker_name(&entry.path) {
+            anyhow::ensure!(
+                len <= MARKER_MAX_BYTES,
+                "artifact marker exceeds its bound: {}",
+                entry.path
+            );
+            markers.insert(entry.path.clone(), entry.content.clone());
+        } else {
+            reject_marker_directory(&entry.path)?;
+            payload_bytes = payload_bytes.saturating_add(len);
+            files.insert(
+                entry.path.clone(),
+                (len, Sha256::digest(&entry.content).into()),
+            );
+        }
+    }
+    let entries = walked
+        .report
+        .entries
+        .saturating_sub(markers.len())
+        .saturating_add(RELEASE_CAPSULE_RECEIPT_ENTRIES);
+    anyhow::ensure!(
+        entries <= budget.max_entries.min(RELEASE_CAPSULE_MAX_ENTRIES),
+        "bundle_walk_over_budget: artifact passes the entries limit"
+    );
+    anyhow::ensure!(
+        payload_bytes.saturating_add(RELEASE_CAPSULE_RECEIPT_BYTES) <= RELEASE_CAPSULE_MAX_BYTES,
+        "bundle_walk_over_budget: artifact passes the total bytes limit"
+    );
+    check_markers(&markers, receipts, &files)?;
+    Ok(files)
+}
+
 pub(crate) fn artifact_files(
     root: &Path,
     budget: Budget,
@@ -995,6 +1339,44 @@ mod tests {
             cid: "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu".into(),
             sha256: "ab".repeat(32),
         }
+    }
+
+    #[test]
+    fn artifact_parity_reuses_the_checked_files_and_validates_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let receipts = receipts();
+        let manifest = root.path().join("capsule.json");
+        std::fs::write(
+            &manifest,
+            r#"{"schema":"elastos.capsule/v1","version":"1.0.0","name":"fixture","role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(".elastos-cid"),
+            format!("{}\n", receipts.cid),
+        )
+        .unwrap();
+        let sha = root.path().join(".elastos-artifact-sha256");
+        std::fs::write(&sha, format!("{}\n", receipts.sha256)).unwrap();
+        let expected = artifact_files(root.path(), BUNDLE_WALK_BUDGET, Some(&receipts))
+            .unwrap()
+            .0;
+        let walked = crate::bundle_admission::walk_folder(root.path(), BUNDLE_WALK_BUDGET).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::remove_file(&sha).unwrap();
+        let actual =
+            super::artifact_files_from_walk(&walked, BUNDLE_WALK_BUDGET, &receipts).unwrap();
+        assert_eq!(actual, expected);
+        let wrong = MarkerReceipts {
+            sha256: "cd".repeat(32),
+            ..receipts
+        };
+        let error =
+            super::artifact_files_from_walk(&walked, BUNDLE_WALK_BUDGET, &wrong).unwrap_err();
+        assert!(
+            error.to_string().contains("differs from the signed record"),
+            "{error}"
+        );
     }
 
     #[test]

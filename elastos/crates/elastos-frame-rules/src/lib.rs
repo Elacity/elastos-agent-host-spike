@@ -13,6 +13,9 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 pub const MAX_ANSWER_BYTES: usize = 48 * 1024;
 pub const MAX_REVOKED: usize = 32;
 pub const MAX_QUOTE_PARAGRAPHS: usize = 32;
+pub const MAX_ROWS: usize = 32;
+pub const MAX_COLUMNS: usize = 8;
+pub const MAX_OPTIONS: usize = 16;
 
 pub const CONTROL: &str = "a text has a control character other than newline or tab";
 /// The refusal of a document whose encoded answer is over [`MAX_ANSWER_BYTES`].
@@ -71,13 +74,14 @@ pub fn action_refusal(action: &str) -> Option<&'static str> {
     .then_some("an action has 1 to 64 bytes from [a-z0-9._-]")
 }
 
-/// Checks a press against the stored frame while its owner holds the frame lock.
-pub fn press_refusal(
+/// Checks an input against the stored frame while its owner holds the frame lock.
+pub fn input_refusal(
     revision: u64,
     current: u64,
     declared: bool,
     disabled: bool,
-    pressed: bool,
+    consumed: bool,
+    control: &str,
 ) -> Option<&'static str> {
     if revision != current {
         return Some("the frame revision is stale");
@@ -86,10 +90,18 @@ pub fn press_refusal(
         return Some("the frame does not declare this action");
     }
     if disabled {
-        return Some("the button is disabled");
+        return Some(match control {
+            "composer" => "the composer is disabled",
+            "choice" => "the choice is disabled",
+            _ => "the button is disabled",
+        });
     }
-    if pressed {
-        return Some("the button was already pressed");
+    if consumed {
+        return Some(match control {
+            "composer" => "the composer already submitted",
+            "choice" => "the choice already changed",
+            _ => "the button was already pressed",
+        });
     }
     None
 }
@@ -192,5 +204,27 @@ mod tests {
             &image_refusal("old", &revoked, &dropped, Some(held), 0),
             Some(Refusal::Denied(text)) if text.contains("not among the 32")
         ));
+    }
+
+    #[test]
+    fn capsule_os_crate_is_in_workspace_and_shares_table_limits() {
+        let workspace = include_str!("../../../Cargo.toml");
+        let rules = include_str!("lib.rs");
+        let member = format!("\"{}\",", ["crates", "elastos-capsule-os"].join("/"));
+        assert!(
+            workspace.lines().any(|line| line.trim() == member),
+            "missing workspace member {member}"
+        );
+        for (name, value) in [
+            ("MAX_ROWS", 32_usize),
+            ("MAX_COLUMNS", 8_usize),
+            ("MAX_OPTIONS", 16_usize),
+        ] {
+            let declared = format!("pub const {name}: usize = {value};");
+            assert!(
+                rules.lines().any(|line| line.trim() == declared),
+                "missing {declared}"
+            );
+        }
     }
 }
