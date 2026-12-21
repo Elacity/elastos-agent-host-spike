@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::pin::Pin;
-#[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc as thread_mpsc;
 use std::sync::{
@@ -42,6 +41,8 @@ bindgen!({
     path: "../../wit",
     world: "product-capsule-v1",
 });
+
+pub(super) mod worker;
 
 mod v2 {
     wasmtime::component::bindgen!({
@@ -212,6 +213,10 @@ struct ComponentActivation {
     #[cfg(any(test, feature = "test-hooks"))]
     v1_cleanup_hold: Option<tokio::sync::oneshot::Receiver<()>>,
     events: Option<mpsc::UnboundedSender<v2::elastos::bus::types::Event>>,
+    pending_selectors: Vec<Vec<u8>>,
+    /// The person the first selector on this activation named.
+    selector_principal: Option<String>,
+    queued_selectors: Arc<AtomicUsize>,
     cancel_requested: Arc<AtomicBool>,
     task: Option<tokio::task::AbortHandle>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -488,6 +493,7 @@ struct ComponentState {
     /// See [`ComponentActivation::host_deadline_tail_ms`].
     #[cfg(test)]
     host_deadline_tail_ms: Arc<std::sync::atomic::AtomicU64>,
+    queued_selectors: Arc<AtomicUsize>,
     /// The guest's event stream, weakly: the first stored frame says
     /// `opened`. It does not keep the stream open after stop drops it.
     ui_events: Option<mpsc::WeakUnboundedSender<v2::elastos::bus::types::Event>>,
@@ -756,6 +762,21 @@ impl ComponentProvider {
             instance.publish_hold = Some(hold.clone());
         }
         hold
+    }
+
+    /// Holds the one activation that is still loading, before its guest is published.
+    /// Selectors queued in that window stay unread until the test releases the hold.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn testing_hold_loading_publish(
+        &self,
+    ) -> Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>> {
+        let mut instances = self.instances.write().await;
+        let instance = instances.values_mut().find(|instance| {
+            instance.status == CapsuleStatus::Loading && instance.publish_hold.is_none()
+        })?;
+        let hold = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        instance.publish_hold = Some(Arc::clone(&hold));
+        Some(hold)
     }
 
     /// Records `grant` on a loaded guest. A test uses this before the guest runs.
@@ -1137,6 +1158,77 @@ impl ComponentProvider {
         Ok(())
     }
 
+    /// Navigation does not enter the launch document or its read grant.
+    /// `principal_id` is the person Runtime admitted for this activation.
+    pub async fn deliver_launch_selector(
+        &self,
+        id: &CapsuleId,
+        principal_id: &str,
+        message: Vec<u8>,
+    ) -> Result<()> {
+        let unavailable = || ElastosError::Compute("launch selector unavailable".into());
+        let refused = || ElastosError::Compute("launch selector refused".into());
+        if principal_id.is_empty() {
+            return Err(refused());
+        }
+        // `Some(None)` is an activation bound to nobody. Absence of a row is not.
+        match self.bridge_principals.read().await.get(id).cloned() {
+            Some(None) => return Err(refused()),
+            Some(Some(person)) if person != principal_id => return Err(refused()),
+            Some(Some(_)) | None => {}
+        }
+        let mut entries = self.instances.write().await;
+        let instance = entries
+            .get_mut(id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
+        if instance
+            .selector_principal
+            .as_deref()
+            .is_some_and(|person| person != principal_id)
+        {
+            return Err(refused());
+        }
+        if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT) {
+            return Err(refused());
+        }
+        if instance.stop_requested.load(Ordering::Acquire)
+            || instance.cancel_requested.load(Ordering::Acquire)
+            || instance.grants.lock().expect("grant book").closed
+        {
+            return Err(unavailable());
+        }
+        if instance.selector_principal.is_none() {
+            instance.selector_principal = Some(principal_id.to_string());
+        }
+        // The instances lock serializes producers. Keep the slot until the guest reads it.
+        let queued = &instance.queued_selectors;
+        if queued.load(Ordering::Relaxed) >= 8 {
+            return Err(ElastosError::Compute("launch selector queue full".into()));
+        }
+        if instance.status == CapsuleStatus::Loading {
+            queued.fetch_add(1, Ordering::Relaxed);
+            instance.pending_selectors.push(message);
+            return Ok(());
+        }
+        let sender = instance.events.as_ref().ok_or_else(unavailable)?;
+        queued.fetch_add(1, Ordering::Relaxed);
+        sender.send(selector_event(message)).map_err(|_| {
+            queued.fetch_sub(1, Ordering::Relaxed);
+            unavailable()
+        })
+    }
+
+    /// A test closes the grant book so delivery refuses while the resident is still listed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub async fn testing_close_selector_grants(&self, id: &CapsuleId) {
+        let instances = self.instances.read().await;
+        let Some(instance) = instances.get(id) else {
+            return;
+        };
+        instance.grants.lock().expect("grant book").closed = true;
+    }
+
     /// Runtime supplies only the document selected by its verified launch grant.
     pub async fn set_launch_document(&self, id: &CapsuleId, uri: String) -> Result<()> {
         let mut entries = self.instances.write().await;
@@ -1307,9 +1399,18 @@ impl ComponentProvider {
                 let ticker = engine.clone();
                 std::thread::Builder::new()
                     .name("component-deadline-tick".into())
-                    .spawn(move || loop {
-                        std::thread::sleep(DEADLINE_TICK);
-                        ticker.increment_epoch();
+                    .spawn(move || {
+                        // Linux workers admit timed futex waits. Keep waiting
+                        // through spurious wakes so each tick lasts a full interval.
+                        let timer = Condvar::new();
+                        let lock = Mutex::new(());
+                        let mut guard = lock.lock().unwrap();
+                        loop {
+                            (guard, _) = timer
+                                .wait_timeout_while(guard, DEADLINE_TICK, |_| true)
+                                .unwrap();
+                            ticker.increment_epoch();
+                        }
                     })
                     .map_err(|err| format!("deadline ticker: {err}"))?;
                 Ok(engine)
@@ -1446,15 +1547,7 @@ impl ComponentProvider {
                 if let Some(gate) = worker_gate {
                     gate.hold();
                 }
-                let engine = if is_v2 {
-                    Self::v2_engine()?
-                } else {
-                    Self::engine()?
-                };
-                let component = Component::from_binary(&engine, &bytes).map_err(|err| {
-                    ElastosError::Compute(format!("Failed to compile component capsule: {err}"))
-                })?;
-                Ok((engine, component))
+                Self::compile_component(&bytes, is_v2)
             })
             .await
             .map_err(|err| {
@@ -1489,6 +1582,9 @@ impl ComponentProvider {
                 #[cfg(any(test, feature = "test-hooks"))]
                 v1_cleanup_hold: None,
                 events: None,
+                pending_selectors: Vec::new(),
+                selector_principal: None,
+                queued_selectors: Arc::default(),
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 task: None,
                 worker: None,
@@ -1576,6 +1672,11 @@ impl ComponentProvider {
                 ))
                 .expect("resident event receiver");
         }
+        for message in instance.pending_selectors.drain(..) {
+            sender
+                .send(selector_event(message))
+                .expect("resident event receiver");
+        }
         let reads = self.read_budget.clone();
         let async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
         #[cfg(test)]
@@ -1602,6 +1703,7 @@ impl ComponentProvider {
             present_gate: instance.present_gate.clone(),
             #[cfg(test)]
             host_deadline_tail_ms: instance.host_deadline_tail_ms.clone(),
+            queued_selectors: instance.queued_selectors.clone(),
             ui_events: Some(sender.downgrade()),
             ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
         };
@@ -1802,6 +1904,14 @@ impl ComponentProvider {
             instance.task = Some(abort);
             instance.starting = false;
             instance.status = CapsuleStatus::Running;
+            // An open can reuse the activation while its worker starts.
+            for message in instance.pending_selectors.drain(..) {
+                let event = selector_event(message);
+                if sender.send(event).is_err() {
+                    instance.queued_selectors.fetch_sub(1, Ordering::Relaxed);
+                    tracing::warn!(capsule_id = %handle.id, "guest closed before selector delivery");
+                }
+            }
             instance.events = Some(sender);
         }
 
@@ -1912,6 +2022,14 @@ impl ComponentProvider {
                 "ComponentProvider only accepts elastos.component/v1 manifests".into(),
             ));
         }
+        // Unit 5 replaces this refusal with modular linking.
+        // Test: provider_refuses_modular_manifest_before_v1_load
+        if manifest.is_modular_bus() {
+            return Err(ElastosError::InvalidManifest(
+                "modular component capsules cannot load: this Runtime does not yet link wit_interfaces"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1929,11 +2047,41 @@ impl ComponentProvider {
         manifest.runtime_abi.as_ref() == Some(&CapsuleRuntimeAbi::ElastosComponentV1)
     }
 
+    fn compile_component(bytes: &[u8], is_v2: bool) -> Result<(Engine, Component)> {
+        let engine = if is_v2 {
+            Self::v2_engine()?
+        } else {
+            Self::engine()?
+        };
+        let component = Component::from_binary(&engine, bytes).map_err(|err| {
+            ElastosError::Compute(format!("Failed to compile component capsule: {err}"))
+        })?;
+        Ok((engine, component))
+    }
+
     fn instantiate_component(
         engine: &Engine,
         component: &Component,
-        mut state: ComponentState,
+        state: ComponentState,
         started: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> std::result::Result<(), ActivationOutcome> {
+        let mut linker = Linker::new(engine);
+        ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
+            |err| ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}")),
+        )?;
+        Self::run_linked(engine, component, state, linker, || {
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+        })
+    }
+
+    fn run_linked(
+        engine: &Engine,
+        component: &Component,
+        mut state: ComponentState,
+        linker: Linker<ComponentState>,
+        ready: impl FnOnce(),
     ) -> std::result::Result<(), ActivationOutcome> {
         // The deadline is armed before instantiation: a start function is guest code.
         state.run_started = Instant::now();
@@ -1947,10 +2095,6 @@ impl ComponentProvider {
             ActivationOutcome::Trapped(format!("Failed to set component fuel: {err}"))
         })?;
 
-        let mut linker = Linker::new(engine);
-        ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
-            |err| ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}")),
-        )?;
         let bindings =
             ProductCapsuleV1::instantiate(&mut store, component, &linker).map_err(|err| {
                 activation_trap(
@@ -1959,9 +2103,7 @@ impl ComponentProvider {
                     store.data().ended_by_stop,
                 )
             })?;
-        if let Some(started) = started {
-            let _ = started.send(());
-        }
+        ready();
         bindings
             .elastos_bus_lifecycle()
             .call_run(&mut store)
@@ -2153,14 +2295,14 @@ struct V2EventFeed(
     #[cfg(feature = "test-fixtures")] Option<mpsc::UnboundedSender<ObservedInput>>,
 );
 
-impl<D> StreamProducer<D> for V2EventFeed {
+impl StreamProducer<ComponentState> for V2EventFeed {
     type Item = v2::elastos::bus::types::Event;
     type Buffer = Option<Self::Item>;
 
     fn poll_produce<'a>(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut store: StoreContextMut<'a, D>,
+        mut store: StoreContextMut<'a, ComponentState>,
         mut destination: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
@@ -2176,6 +2318,13 @@ impl<D> StreamProducer<D> for V2EventFeed {
                 close_wait_loan(&self.4, &mut store);
                 // Epochs that passed while the guest was parked are not ticks.
                 store.set_epoch_deadline(1);
+                let (event, selector) = guest_selector(event);
+                if selector {
+                    let queued = &store.data().queued_selectors;
+                    if queued.load(Ordering::Relaxed) > 0 {
+                        queued.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
                 note_delivered_event(&self.1, &self.2, &self.3, &event);
                 #[cfg(feature = "test-fixtures")]
                 if let Some(observed) = {
@@ -3405,6 +3554,7 @@ impl ComponentState {
             present_gate: None,
             #[cfg(test)]
             host_deadline_tail_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            queued_selectors: Arc::default(),
             ui_events: None,
         }
     }
@@ -4911,6 +5061,28 @@ pub(crate) fn v2_read_stopped(
             .blocks_presented_image(grant)
 }
 
+/// Host-only prefix. The guest stream carries the bytes after it.
+/// A launch document and every other bus message omit it, so reading
+/// them does not free a selector slot.
+const SELECTOR_TAG: &[u8] = b"\x1eela-selector\x1e";
+
+fn selector_event(body: Vec<u8>) -> v2::elastos::bus::types::Event {
+    let mut tagged = Vec::with_capacity(SELECTOR_TAG.len() + body.len());
+    tagged.extend_from_slice(SELECTOR_TAG);
+    tagged.extend(body);
+    v2::elastos::bus::types::Event::Message(tagged)
+}
+
+fn guest_selector(event: v2::elastos::bus::types::Event) -> (v2::elastos::bus::types::Event, bool) {
+    match event {
+        v2::elastos::bus::types::Event::Message(bytes) => match bytes.strip_prefix(SELECTOR_TAG) {
+            Some(body) => (v2::elastos::bus::types::Event::Message(body.to_vec()), true),
+            None => (v2::elastos::bus::types::Event::Message(bytes), false),
+        },
+        other => (other, false),
+    }
+}
+
 /// A delivered `grant-revoked` marks that grant. The picture in the stored
 /// frame becomes a named empty place. The other blocks stay.
 fn note_delivered_event(
@@ -5499,6 +5671,50 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
+    /// Direct provider loads skip the server import check. A modular
+    /// manifest with a Bus v1 binary must fail closed here, not run as v1.
+    #[tokio::test]
+    async fn provider_refuses_modular_manifest_before_v1_load() {
+        let provider = ComponentProvider::new();
+        let (path, mut manifest) = component_fixture();
+        let core = elastos_common::wit_interface_sha256("elastos:core@0.1").expect("core pin");
+        manifest.bus_contract = None;
+        manifest.wit_world_sha256 = None;
+        manifest
+            .wit_interfaces
+            .insert("elastos:core@0.1".into(), core);
+        manifest.validate().unwrap();
+        assert!(manifest.is_modular_bus());
+        let bytes = std::fs::read(path.join(&manifest.entrypoint)).unwrap();
+        let expected =
+            "modular component capsules cannot load: this Runtime does not yet link wit_interfaces";
+
+        let err = provider
+            .load_admitted(bytes.clone(), manifest.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ElastosError::InvalidManifest(ref message) if message == expected),
+            "{err}"
+        );
+
+        let err = provider
+            .load_admitted_sealed(bytes, manifest.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ElastosError::InvalidManifest(ref message) if message == expected),
+            "{err}"
+        );
+
+        let err = provider.load(&path, manifest).await.unwrap_err();
+        assert!(
+            matches!(err, ElastosError::InvalidManifest(ref message) if message == expected),
+            "{err}"
+        );
+        assert!(provider.instances.read().await.is_empty());
+    }
+
     #[tokio::test]
     async fn v2_launch_context_is_isolated_and_detects_a_copied_identity() {
         for copy_identity in [false, true] {
@@ -5606,6 +5822,210 @@ mod tests {
             provider.stop(&first).await.unwrap();
             provider.stop(&second).await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_launch_selectors_are_bounded_for_a_stalled_guest() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let gate = TestGate::new();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .publish_gate = Some(gate.clone());
+        let provider = Arc::new(provider);
+        let starting = {
+            let provider = provider.clone();
+            let handle = handle.clone();
+            tokio::spawn(async move { provider.start(&handle).await })
+        };
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("the guest is held before it can read");
+        for i in 0..9u8 {
+            let result = provider
+                .deliver_launch_selector(&handle.id, "person:stalled", vec![i])
+                .await;
+            assert_eq!(result.is_ok(), i < 8, "selector {i}");
+        }
+        gate.open();
+        starting.await.expect("start task").expect("start");
+        provider.stop(&handle).await.expect("stop");
+    }
+
+    /// A launch document is also a Message. Reading it must not free a selector slot.
+    #[tokio::test]
+    async fn v2_selector_bound_counts_only_selector_messages() {
+        let provider = ComponentProvider::new();
+        let source = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
+        let rewrite = |wat: &str, from: &str, to: &str| -> String {
+            assert!(
+                wat.contains(from),
+                "fixture edit removed the selector instrumentation anchor: {from}"
+            );
+            let next = wat.replacen(from, to, 1);
+            assert_ne!(next, wat, "selector instrumentation missed: {from}");
+            next
+        };
+        let source = rewrite(
+            source,
+            "    ;; A blocked async read",
+            r#"
+    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.eq
+      if
+        global.get $out i32.const 77 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+        global.get $out i32.const 136 i32.load i32.add global.set $out
+        global.get $out i32.const 124 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+        );
+        let source = rewrite(
+            &source,
+            "local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
+            "local.get $code i32.const 15 i32.and i32.eqz\n        if\n          call $observe if i32.const 0 return end\n          br $again\n        end)",
+        );
+        let source = rewrite(
+            &source,
+            "call $next return",
+            "call $observe if i32.const 0 return end call $next return",
+        );
+        assert_eq!(source.matches("call $observe").count(), 2);
+        let uri = "localhost://home/Documents/note.md";
+        let handle = load_v2_fixture(&provider, wat::parse_str(&source).unwrap()).await;
+        provider
+            .set_launch_document(&handle.id, uri.into())
+            .await
+            .unwrap();
+        for byte in 0..8u8 {
+            provider
+                .deliver_launch_selector(&handle.id, "person:bound", vec![byte])
+                .await
+                .expect("eight selectors fit");
+        }
+        let queued = provider.instances.read().await[&handle.id]
+            .queued_selectors
+            .clone();
+        assert_eq!(queued.load(Ordering::Relaxed), 8);
+        let ninth = provider
+            .deliver_launch_selector(&handle.id, "person:bound", vec![9])
+            .await;
+        assert!(ninth.is_err(), "nine unread selectors were accepted");
+        provider.start_resident(&handle).await.unwrap();
+        let ending = v2_ending(&provider, &handle).await;
+        let expected = format!("M{uri}|");
+        assert!(
+            ending.contains(&format!("Denied({expected:?})")),
+            "the guest did not report the launch document: {ending}"
+        );
+        assert_eq!(
+            queued.load(Ordering::Relaxed),
+            8,
+            "a launch document must not free a selector slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_launch_selector_refuses_a_different_principal() {
+        let (provider, state, _rx) = press_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        provider
+            .set_bridge_principal(&id, Some("person:a".into()))
+            .await;
+        let wrong = provider
+            .deliver_launch_selector(&id, "person:b", b"{}".to_vec())
+            .await;
+        assert!(
+            matches!(wrong, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            "a selector for another person was not a refusal: {wrong:?}"
+        );
+        provider
+            .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
+            .await
+            .expect("the bound person");
+        let (provider, state, _rx) = press_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        provider
+            .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
+            .await
+            .expect("the first caller names the person");
+        let second = provider
+            .deliver_launch_selector(&id, "person:b", b"{}".to_vec())
+            .await;
+        assert!(
+            matches!(second, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            "a second person reused the activation: {second:?}"
+        );
+        provider.testing_close_selector_grants(&id).await;
+        let closed = provider
+            .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
+            .await;
+        assert!(
+            matches!(closed, Err(ElastosError::Compute(ref reason)) if reason == "launch selector unavailable"),
+            "a closed grant book was not an unavailable resident: {closed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_launch_selector_refuses_an_activation_bound_to_no_principal() {
+        let (provider, state, _rx) = press_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        provider.set_bridge_principal(&id, None).await;
+        let bound = provider
+            .deliver_launch_selector(&id, "person:a", b"{}".to_vec())
+            .await;
+        assert!(
+            matches!(bound, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            "an activation bound to no principal accepted a selector: {bound:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_launch_selector_refuses_an_empty_principal_and_a_non_v2_manifest() {
+        let (provider, state, _rx) = press_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        let empty = provider
+            .deliver_launch_selector(&id, "", b"{}".to_vec())
+            .await;
+        assert!(
+            matches!(empty, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            "an empty principal was not a refusal: {empty:?}"
+        );
+        let provider = ComponentProvider::new();
+        let (path, manifest) = component_fixture();
+        let bytes = std::fs::read(path.join(&manifest.entrypoint)).expect("v1 entrypoint");
+        let handle = provider
+            .load_admitted(bytes, manifest)
+            .await
+            .expect("v1 load");
+        let manifest_refusal = provider
+            .deliver_launch_selector(&handle.id, "person:a", b"{}".to_vec())
+            .await;
+        assert!(
+            matches!(
+                manifest_refusal,
+                Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"
+            ),
+            "a non-v2 manifest was not a refusal: {manifest_refusal:?}"
+        );
     }
 
     /// The Wasm guest reports every Message in stream order, then ends on a
@@ -13786,6 +14206,14 @@ mod tests {
             assert!(instance.starting);
             assert!(instance.join.is_some());
         }
+        let id = &handle.id;
+        let mut accepted = [false; 9];
+        for (slot, byte) in accepted.iter_mut().zip(b'0'..=b'8') {
+            let result = provider
+                .deliver_launch_selector(id, "person:startup", vec![byte])
+                .await;
+            *slot = result.is_ok();
+        }
         gate.open();
         starting.await.expect("start task").expect("start");
         {
@@ -13797,6 +14225,16 @@ mod tests {
             assert!(instance.join.is_some());
             assert_eq!(instance.status, CapsuleStatus::Running);
         }
+        assert_eq!(accepted[..8], [true; 8]);
+        assert!(!accepted[8]);
+        let queued = provider.instances.read().await[id].queued_selectors.clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queued.load(Ordering::Relaxed) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("guest reads all eight selectors");
         provider.stop(&handle).await.expect("stop");
     }
 

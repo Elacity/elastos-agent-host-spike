@@ -6,7 +6,10 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::sync::OnceLock;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 #[cfg(unix)]
 const SCHEMA: &str = "elastos.provider.install-grants/v1";
 #[cfg(unix)]
@@ -121,8 +124,18 @@ pub(crate) fn validate_store(store: &Store) -> anyhow::Result<()> {
 // consume another card's headroom. Use the same pretty serializer as custody.
 #[cfg(unix)]
 fn validate_approval_capacity(store: &mut Store) -> anyhow::Result<()> {
+    const INBOX: &str = "localhost://inbox";
     let pending = std::mem::take(&mut store.pending);
     for (cid, request) in &pending {
+        // Size both copies of an Inbox ask with the longer spelling. Keep
+        // the stored request and the bytes used for step-up intact.
+        let mut request = request.clone();
+        for ask in &mut request.asks {
+            let end = ask.rfind(" (").unwrap_or(ask.len());
+            if elastos_common::localhost::canonicalize_resource_uri(&ask[..end]) == INBOX {
+                ask.replace_range(..end, INBOX);
+            }
+        }
         // Runtime-minted person/session ids fit 69 bytes; passkey proof ids
         // include an RP id capped at 253 bytes (auth.rs). 512 control bytes
         // conservatively cover each field, including worst-case JSON escaping.
@@ -135,9 +148,9 @@ fn validate_approval_capacity(store: &mut Store) -> anyhow::Result<()> {
             proof_binding_id: Some(identity.clone()),
             session_id: Some(identity.clone()),
             challenge_id: Some(cid.clone()),
-            capsule_id: Some("elastos://inbox".into()),
+            capsule_id: Some(INBOX.into()),
             result: "approved".into(),
-            reason: serde_json::to_string(request)?,
+            reason: serde_json::to_string(&request)?,
             occurred_at: u64::MAX,
             // Ed25519 did:key and base64 signature fit within these bounds.
             signer_did: Some(identity.clone()),
@@ -146,7 +159,7 @@ fn validate_approval_capacity(store: &mut Store) -> anyhow::Result<()> {
         store.grants.insert(
             cid.clone(),
             Grant {
-                request: request.clone(),
+                request,
                 granted_by_principal_id: identity.clone(),
                 proof_binding_id: identity,
                 granted_at: u64::MAX,
@@ -337,24 +350,50 @@ pub(crate) fn pending_cards(data: &Path) -> anyhow::Result<Vec<PendingCard>> {
 }
 
 #[rustfmt::skip]
-pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, name: Option<&str>, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+pub(crate) fn stage_provider<T>(
+    data: &Path,
+    cid: &str,
+    publisher: &str,
+    surface: &BundleAuthoritySurface,
+    name: Option<&str>,
+    kind: crate::bundle_admission::BundleKind,
+    persist: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let request = install_request_from_surface(cid, publisher, surface)?;
     let scheme = request.scheme.clone();
     with_store(data, true, |store| {
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
-            anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
+            anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed");
+            ensure_scheme_free(data, store, &request, Some(kind))?;
+            return Ok((persist()?, false));
         }
-        let prior = name.and_then(|name| {
-            store.grants.iter().find_map(|(old_cid, grant)| {
-                if grant.request.publisher_did != publisher { return None; }
-                let bundle = stored_provider(data, &grant.request.bundle_cid)?;
-                (bundle.manifest.name == name).then(|| (old_cid.clone(), grant.clone(), bundle.surface))
+        // A Carrier library is not a stdio child. Slice 8 owns library load,
+        // so a later library is a new install, not a replacement. Recording
+        // `replacements` would leave that cutover unsettled: reconcile skips
+        // the library, the next same-name library cannot stage, and
+        // `watch_updates` keeps polling the successor.
+        let prior = if kind == crate::bundle_admission::BundleKind::CarrierLibrary {
+            None
+        } else {
+            name.and_then(|name| {
+                store.grants.iter().find_map(|(old_cid, grant)| {
+                    if grant.request.publisher_did != publisher {
+                        return None;
+                    }
+                    let bundle = stored_provider(data, &grant.request.bundle_cid)?;
+                    if bundle.manifest.name != name || bundle.kind != kind {
+                        return None;
+                    }
+                    Some((old_cid.clone(), grant.clone(), bundle.surface))
+                })
             })
-        });
+        };
         if let Some((old, mut grant, previous_surface)) = prior {
-            verify_saved_approval(data, &grant.request, &grant)?;
+            verify_signed_grant(data, &old, &grant)
+                .context("provider_install_approval_invalid")?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
+            ensure_scheme_free(data, store, &request, Some(kind))?;
             let mut delta = added_asks(&request, &grant.request);
             delta.rights = added_rights(surface, &previous_surface);
             if delta.scheme.is_empty() && delta.operations.is_empty() && delta.asks.is_empty() && delta.rights.is_empty() {
@@ -368,6 +407,8 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
                 return Ok((persist()?, true));
             }
             store.update_cards.insert(cid.into(), delta);
+        } else {
+            ensure_scheme_free(data, store, &request, Some(kind))?;
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
@@ -401,13 +442,218 @@ pub(crate) fn record_staged_provider(
     publisher: &str,
     surface: &BundleAuthoritySurface,
 ) -> anyhow::Result<()> {
-    stage_provider(data, cid, publisher, surface, None, || Ok(()))
+    stage_provider(
+        data,
+        cid,
+        publisher,
+        surface,
+        None,
+        crate::bundle_admission::BundleKind::Provider,
+        || Ok(()),
+    )
 }
 #[cfg(test)]
 #[rustfmt::skip]
 pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { with_store(data, false, |s| Ok((s.pending.values().cloned().collect(), false))) }
 #[rustfmt::skip]
 pub(crate) fn pending_step_up_request(data: &Path, cid: &str) -> anyhow::Result<serde_json::Value> { with_store(data, false, |s| Ok((serde_json::to_value(s.pending.get(cid).context("provider install request is not pending")?)?, false))) }
+
+fn claims<'a>(store: &'a Store, scheme: &str) -> Vec<(&'a str, &'a Grant)> {
+    store
+        .grants
+        .iter()
+        .filter(|(cid, grant)| {
+            grant.request.scheme.eq_ignore_ascii_case(scheme)
+                && !store.replacements.iter().any(|(new, old)| {
+                    new != *cid
+                        && old == *cid
+                        && store
+                            .grants
+                            .get(new)
+                            .is_some_and(|g| g.request.scheme.eq_ignore_ascii_case(scheme))
+                })
+        })
+        .map(|(cid, grant)| (cid.as_str(), grant))
+        .collect()
+}
+
+pub(crate) fn claim_age(store: &Store, scheme: &str, cid: &str) -> Option<u64> {
+    let mut age: Option<u64> = None;
+    let mut current = Some(cid);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(step) = current.filter(|step| seen.insert(*step)) {
+        if let Some(grant) = store
+            .grants
+            .get(step)
+            .filter(|g| g.request.scheme.eq_ignore_ascii_case(scheme))
+        {
+            age = Some(age.map_or(grant.granted_at, |min| min.min(grant.granted_at)));
+        }
+        current = store.replacements.get(step).map(String::as_str);
+    }
+    age
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option<String> {
+    scheme_conflict_except(store, request, |_| false)
+}
+
+fn scheme_conflict_except(
+    store: &Store,
+    request: &InstallRequest,
+    skip: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let prior = store
+        .replacements
+        .get(&request.bundle_cid)
+        .map(String::as_str);
+    let age = claim_age(store, &request.scheme, &request.bundle_cid);
+    let rank = (
+        age.is_none(),
+        age.unwrap_or(u64::MAX),
+        request.bundle_cid.as_str(),
+    );
+    claims(store, &request.scheme)
+        .into_iter()
+        .filter(|(cid, _)| *cid != request.bundle_cid && Some(*cid) != prior && !skip(cid))
+        .map(|(cid, _)| {
+            let other = claim_age(store, &request.scheme, cid);
+            ((other.is_none(), other.unwrap_or(u64::MAX), cid), cid)
+        })
+        .filter(|(other_rank, _)| *other_rank < rank)
+        // Name the owner: the oldest outranking claim, not whichever one the map yields first.
+        .min_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, cid)| cid.to_owned())
+}
+
+/// Refuse a second claim on a granted scheme, naming the bundle that holds it.
+/// `kind` is the requester's kind when its bundle is not stored yet.
+pub(crate) fn ensure_scheme_free(
+    data: &Path,
+    store: &Store,
+    request: &InstallRequest,
+    kind: Option<crate::bundle_admission::BundleKind>,
+) -> anyhow::Result<()> {
+    use crate::bundle_admission::BundleKind::CarrierLibrary;
+    let library = |cid: &str| stored_provider(data, cid).is_some_and(|b| b.kind == CarrierLibrary);
+    // A Carrier library claims no registry scheme (Slice 8 owns library load), so a
+    // later library is a new install: another library never holds a scheme against it.
+    let requester_is_library =
+        kind.map_or_else(|| library(&request.bundle_cid), |k| k == CarrierLibrary);
+    match scheme_conflict_except(store, request, |cid| requester_is_library && library(cid)) {
+        Some(holder) => anyhow::bail!(
+            "provider_scheme_held: scheme {} is held by approved bundle {holder}; uninstall that bundle first",
+            request.scheme
+        ),
+        None => Ok(()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SchemeGrant {
+    pub request: InstallRequest,
+    pub granted_by_principal_id: String,
+    pub replaced_bundle_cid: Option<String>,
+    pub replaced_operations: Vec<String>,
+}
+
+impl SchemeGrant {
+    /// The operations granted to the bundle that owns `owner`, if it is one of the pair.
+    pub(crate) fn owner_operations(&self, owner: &str) -> Option<&[String]> {
+        [
+            (
+                Some(self.request.bundle_cid.as_str()),
+                &self.request.operations,
+            ),
+            (
+                self.replaced_bundle_cid.as_deref(),
+                &self.replaced_operations,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(cid, operations)| {
+            cid.filter(|cid| {
+                !cid.trim().is_empty()
+                    && !cid.contains(':')
+                    && owner.starts_with(&format!("capsule:{cid}:"))
+            })
+            .map(|_| operations.as_slice())
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SchemeGrantLookup {
+    None,
+    Ambiguous,
+    Unique(Box<SchemeGrant>),
+}
+
+fn superseded_predecessors(store: &Store) -> BTreeSet<&str> {
+    store
+        .replacements
+        .iter()
+        .filter(|(successor, predecessor)| {
+            successor != predecessor
+                && store.grants.contains_key(*successor)
+                && store.grants.contains_key(*predecessor)
+        })
+        .map(|(_, predecessor)| predecessor.as_str())
+        .collect()
+}
+
+pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<SchemeGrantLookup> {
+    with_store(data, false, |store| {
+        let superseded = superseded_predecessors(store);
+        let mut matches = store.grants.iter().filter(|(cid, grant)| {
+            grant.request.scheme.eq_ignore_ascii_case(scheme) && !superseded.contains(cid.as_str())
+        });
+        let Some((cid, grant)) = matches.next() else {
+            return Ok((SchemeGrantLookup::None, false));
+        };
+        if matches.next().is_some() {
+            return Ok((SchemeGrantLookup::Ambiguous, false));
+        }
+        verify_signed_grant(data, cid, grant).context("provider_install_approval_invalid")?;
+        let (replaced_bundle_cid, replaced_operations) = match store
+            .replacements
+            .get(cid)
+            .map(String::as_str)
+            .filter(|old| *old != cid && !store.replacements.contains_key(*old))
+            .and_then(|old| store.grants.get(old).map(|g| (old, g)))
+            .filter(|(_, g)| g.request.scheme.eq_ignore_ascii_case(scheme))
+        {
+            Some((old, old_grant)) => {
+                anyhow::ensure!(
+                    old_grant.request.publisher_did == grant.request.publisher_did,
+                    "provider_install_approval_invalid"
+                );
+                verify_signed_grant(data, old, old_grant)
+                    .context("provider_install_approval_invalid")?;
+                (Some(old.to_owned()), old_grant.request.operations.clone())
+            }
+            None => (None, Vec::new()),
+        };
+        let scheme_grants = store
+            .grants
+            .values()
+            .filter(|g| g.request.scheme.eq_ignore_ascii_case(scheme))
+            .count();
+        if scheme_grants > 1 + usize::from(replaced_bundle_cid.is_some()) {
+            return Ok((SchemeGrantLookup::Ambiguous, false));
+        }
+        Ok((
+            SchemeGrantLookup::Unique(Box::new(SchemeGrant {
+                request: grant.request.clone(),
+                granted_by_principal_id: grant.granted_by_principal_id.clone(),
+                replaced_bundle_cid,
+                replaced_operations,
+            })),
+            false,
+        ))
+    })
+}
 #[cfg(all(test, unix))]
 pub(crate) fn plant_pending_install_for_test(data: &Path, request: InstallRequest) {
     with_store(data, true, |s| {
@@ -493,6 +739,47 @@ mod tests {
         attempts.record("example", 8);
         assert_eq!(attempts.decision("example", 8), LiveStart::Wait);
     }
+    #[test]
+    fn superseded_predecessor_stays_visible_until_its_successor_is_granted() {
+        let mut store = empty();
+        let mut predecessor = request();
+        predecessor.bundle_cid = "old".into();
+        store.grants.insert(
+            "old".into(),
+            Grant {
+                request: predecessor,
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        store.replacements.insert("new".into(), "old".into());
+        assert!(
+            superseded_predecessors(&store).is_empty(),
+            "a pending successor must leave the approved predecessor routable"
+        );
+        let mut successor = request();
+        successor.bundle_cid = "new".into();
+        store.grants.insert(
+            "new".into(),
+            Grant {
+                request: successor,
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        assert_eq!(
+            superseded_predecessors(&store)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["old"]
+        );
+        store.grants.remove("new");
+        assert!(superseded_predecessors(&store).is_empty());
+    }
 
     #[test]
     fn provider_update_only_added_actions_and_rules_need_approval() {
@@ -547,6 +834,7 @@ mod tests {
     fn provider_install_stage_reserves_existing_grants_and_all_pending_approvals() {
         let dir = tempfile::tempdir().unwrap();
         let mut large = request();
+        large.scheme = "other12".into();
         large.operations = vec!["x".repeat(230_000)];
         with_store(dir.path(), true, |store| {
             store.grants.insert(
@@ -571,6 +859,7 @@ mod tests {
             "did:key:publisher",
             &surface(),
             None,
+            crate::bundle_admission::BundleKind::Provider,
             || -> anyhow::Result<()> {
                 panic!("an unapprovable provider reached bundle persistence")
             },
@@ -585,6 +874,49 @@ mod tests {
         assert_eq!(fs::read(path(dir.path())).unwrap(), before);
         assert_eq!(pending(dir.path()).unwrap().len(), 1);
     }
+    #[test]
+    fn ns1_install_refuses_a_folder_before_custody() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("data");
+        let mut invalid = surface();
+        invalid.provides = Some("localhost://users/*".into());
+        let err = record_staged_provider(&data, "cid", "did:key:test", &invalid).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"provides "localhost://users/*" names a Home folder"#
+        );
+        assert!(!data.exists());
+    }
+
+    #[test]
+    fn ns1_inbox_aliases_reserve_the_same_approval_bytes() {
+        // Pretty v1 store with this approved request, a full audit reserve and
+        // an empty padding value. Each extra ASCII byte is stored exactly once.
+        const FIXED_BYTES: usize = 22_705;
+        for uri in ["localhost://inbox", "elastos://inbox"] {
+            let mut store = empty();
+            let mut card = request();
+            card.asks.push(format!("{uri} (read)"));
+            store.pending.insert(card.bundle_cid.clone(), card);
+            store
+                .replacements
+                .insert("next".into(), "x".repeat(MAX_BYTES - FIXED_BYTES));
+            let before = serde_json::to_vec_pretty(&store).unwrap();
+            validate_approval_capacity(&mut store).unwrap();
+            assert_eq!(serde_json::to_vec_pretty(&store).unwrap(), before);
+            store.replacements.get_mut("next").unwrap().push('x');
+            let before = serde_json::to_vec_pretty(&store).unwrap();
+            assert_eq!(
+                validate_approval_capacity(&mut store)
+                    .unwrap_err()
+                    .to_string(),
+                "provider install store is full",
+                "{uri}"
+            );
+            assert_eq!(serde_json::to_vec_pretty(&store).unwrap(), before);
+        }
+    }
+
     #[test]
     fn provider_install_capacity_preflight_preserves_pending_store() {
         let mut store = empty();
@@ -839,6 +1171,154 @@ mod tests {
             fs::write(&record, &good).unwrap();
         }
     }
+
+    #[test]
+    fn scheme_conflict_enforces_age_replacement_inheritance_and_cid_ties() {
+        let req = |cid: &str, scheme: &str| InstallRequest {
+            bundle_cid: cid.into(),
+            publisher_did: format!("did:key:{cid}"),
+            scheme: scheme.into(),
+            operations: vec!["get".into()],
+            asks: vec![],
+            rights: vec![],
+        };
+        let grant = |cid: &str, scheme: &str, granted_at: u64| Grant {
+            request: req(cid, scheme),
+            granted_by_principal_id: "owner".into(),
+            proof_binding_id: "proof".into(),
+            granted_at,
+            signed_approval: None,
+        };
+
+        // Older grant owns regardless of CID order; ungranted requests lose even at u64::MAX.
+        let mut store = empty();
+        store
+            .grants
+            .insert("z-older".into(), grant("z-older", "example", 10));
+        store
+            .grants
+            .insert("a-newer".into(), grant("a-newer", "example", 20));
+        assert_eq!(scheme_conflict(&store, &req("z-older", "example")), None);
+        assert_eq!(
+            scheme_conflict(&store, &req("a-newer", "example")),
+            Some("z-older".into())
+        );
+        assert_eq!(
+            scheme_conflict(&store, &req("000-ungranted", "example")),
+            Some("z-older".into())
+        );
+        assert_eq!(
+            scheme_conflict(&store, &req("000-ungranted", "EXAMPLE")),
+            Some("z-older".into())
+        );
+        assert_eq!(
+            scheme_conflict(&store, &req("000-ungranted", "other")),
+            None
+        );
+
+        let mut max_store = empty();
+        max_store
+            .grants
+            .insert("z-max".into(), grant("z-max", "example", u64::MAX));
+        assert_eq!(
+            scheme_conflict(&max_store, &req("a-ungranted", "example")),
+            Some("z-max".into())
+        );
+
+        // Equal grant times break ties by lower CID.
+        let mut tied = empty();
+        tied.grants
+            .insert("cid-a".into(), grant("cid-a", "example", 15));
+        tied.grants
+            .insert("cid-b".into(), grant("cid-b", "example", 15));
+        assert_eq!(scheme_conflict(&tied, &req("cid-a", "example")), None);
+        assert_eq!(
+            scheme_conflict(&tied, &req("cid-b", "example")),
+            Some("cid-a".into())
+        );
+
+        // Successors inherit predecessor age along the same-scheme replacement chain,
+        // drop their predecessor as a separate claim, and bound cyclic replacement walks.
+        let mut chain = empty();
+        chain.grants.insert("v1".into(), grant("v1", "example", 5));
+        chain
+            .grants
+            .insert("foreign".into(), grant("foreign", "example", 20));
+        chain.replacements.insert("v2".into(), "v1".into());
+        assert_eq!(scheme_conflict(&chain, &req("v2", "example")), None);
+        chain.grants.insert("v2".into(), grant("v2", "example", 30));
+        assert_eq!(scheme_conflict(&chain, &req("v2", "example")), None);
+        assert_eq!(
+            scheme_conflict(&chain, &req("foreign", "example")),
+            Some("v2".into())
+        );
+        assert_eq!(claims(&chain, "example").len(), 2);
+
+        // A replacement from another scheme never inherits seniority onto a held scheme.
+        chain
+            .grants
+            .insert("other-v1".into(), grant("other-v1", "harmless", 1));
+        chain
+            .replacements
+            .insert("hijack-v2".into(), "other-v1".into());
+        assert_eq!(
+            scheme_conflict(&chain, &req("hijack-v2", "example")),
+            Some("v2".into())
+        );
+
+        let mut cyclic = empty();
+        cyclic.grants.insert("c1".into(), grant("c1", "example", 9));
+        cyclic.replacements.insert("c1".into(), "c2".into());
+        cyclic.replacements.insert("c2".into(), "c1".into());
+        assert_eq!(claim_age(&cyclic, "example", "c1"), Some(9));
+    }
+
+    #[tokio::test]
+    async fn stage_refuses_second_claim_preserving_holder_store_and_reclaims_after_uninstall() {
+        let holder = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let contender = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let dir = tempfile::tempdir().unwrap();
+        let mut holder_req = request();
+        holder_req.bundle_cid = holder.into();
+        with_store(dir.path(), true, |store| {
+            store.grants.insert(
+                holder.into(),
+                Grant {
+                    request: holder_req,
+                    granted_by_principal_id: "owner".into(),
+                    proof_binding_id: "proof".into(),
+                    granted_at: 10,
+                    signed_approval: None,
+                },
+            );
+            Ok(((), true))
+        })
+        .unwrap();
+        let before = fs::read(path(dir.path())).unwrap();
+        let error = stage_provider(
+            dir.path(),
+            contender,
+            "did:key:contender",
+            &surface(),
+            None,
+            crate::bundle_admission::BundleKind::Provider,
+            || -> anyhow::Result<()> { panic!("refused second claim reached persist") },
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("provider_scheme_held"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(holder), "{error}");
+        assert_eq!(fs::read(path(dir.path())).unwrap(), before);
+        assert!(pending(dir.path()).unwrap().is_empty());
+
+        uninstall_provider_bundle(dir.path(), holder).await.unwrap();
+        record_staged_provider(dir.path(), contender, "did:key:contender", &surface()).unwrap();
+        let staged = pending(dir.path()).unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].bundle_cid, contender);
+    }
 }
 
 #[cfg(all(test, not(unix)))]
@@ -848,6 +1328,11 @@ fn provider_install_non_unix_custody_fails_closed() {
     let error = pending(dir.path()).unwrap_err();
     assert_eq!(
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    let grant_error = grant_for_scheme(dir.path(), "example").unwrap_err();
+    assert_eq!(
+        grant_error.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::Unsupported
     );
     let result: anyhow::Result<()> = with_store(dir.path(), true, |_| {
@@ -1095,44 +1580,46 @@ impl BundleStop {
         })
     }
 }
-#[rustfmt::skip]
+fn verify_signed_grant(data: &Path, cid: &str, grant: &Grant) -> anyhow::Result<()> {
+    anyhow::ensure!(grant.request.bundle_cid == cid, "grant cid binding");
+    let event = grant.signed_approval.as_ref().context("missing approval")?;
+    let (_, did) = elastos_identity::load_existing_did(data)?;
+    anyhow::ensure!(
+        event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA
+            && event.signer_did.as_deref() == Some(did.as_str())
+            && event.event_type == "provider.install.approved"
+            && event.result == "approved"
+            && event.principal_id.as_deref() == Some(grant.granted_by_principal_id.as_str())
+            && event.challenge_id.as_deref() == Some(cid)
+            && event.reason == serde_json::to_string(&grant.request)?,
+        "approval binding"
+    );
+    let signature = event.signature.as_deref().context("missing signature")?;
+    let mut unsigned = event.clone();
+    unsigned.signature = None;
+    crate::crypto::verify_domain_separated_signature(
+        &did,
+        "elastos.audit.event.v1",
+        &serde_json::to_vec(&unsigned)?,
+        signature,
+    )
+}
+
 fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()> {
     with_store(data, false, |store| {
-        let grant = store.grants.get(&expected.bundle_cid).context("provider_install_grant_missing")?;
-        anyhow::ensure!(grant.request == *expected, "provider_install_grant_mismatch");
-        verify_saved_approval(data, expected, grant)?;
+        let grant = store
+            .grants
+            .get(&expected.bundle_cid)
+            .context("provider_install_grant_missing")?;
+        anyhow::ensure!(
+            grant.request == *expected,
+            "provider_install_grant_mismatch"
+        );
+        ensure_scheme_free(data, store, expected, None)?;
+        verify_signed_grant(data, &expected.bundle_cid, grant)
+            .context("provider_install_approval_invalid")?;
         Ok(((), false))
     })
-}
-fn verify_saved_approval(
-    data: &Path,
-    expected: &InstallRequest,
-    grant: &Grant,
-) -> anyhow::Result<()> {
-    let verify = || -> anyhow::Result<()> {
-        let event = grant.signed_approval.as_ref().context("missing approval")?;
-        let (_, did) = elastos_identity::load_existing_did(data)?;
-        anyhow::ensure!(
-            event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA
-                && event.signer_did.as_deref() == Some(&did)
-                && event.event_type == "provider.install.approved"
-                && event.result == "approved"
-                && event.challenge_id.as_deref() == Some(&expected.bundle_cid)
-                && event.reason == serde_json::to_string(expected)?,
-            "approval binding"
-        );
-        let signature = event.signature.as_deref().context("missing signature")?;
-        let mut unsigned = event.clone();
-        unsigned.signature = None;
-        crate::crypto::verify_domain_separated_signature(
-            &did,
-            "elastos.audit.event.v1",
-            &serde_json::to_vec(&unsigned)?,
-            signature,
-        )
-    };
-    verify().context("provider_install_approval_invalid")?;
-    Ok(())
 }
 #[rustfmt::skip]
 async fn withdraw(running: &RunningBundleProviders, registry: &ProviderRegistry, scheme: &str, launch_id: u64) {
@@ -1307,14 +1794,14 @@ pub(crate) async fn start_approved_provider_bundle_within(
     let launch_id = LAUNCH_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| anyhow::anyhow!("provider launch ids exhausted"))?;
-    // The registry transfers this slot atomically under its existing owner.
-    // The launch id fences the predecessor's exit watcher from the successor.
-    let owner = predecessor
-        .map(|entry| entry.owner.clone())
-        .unwrap_or_else(|| ClaimOwner::Capsule {
-            name: cid.clone(),
-            instance: launch_id.to_string(),
-        });
+    // The successor owns the scheme under its bundle CID. The predecessor hands
+    // that claim over in one registry write. The route accepts either verified
+    // owner until settlement. The launch id fences the predecessor's exit watcher.
+    let predecessor_owner = predecessor.map(|entry| entry.owner.clone());
+    let owner = ClaimOwner::Capsule {
+        name: cid.clone(),
+        instance: launch_id.to_string(),
+    };
     let storage_root = data_dir.join(format!("provider-{cid}"));
     let config = ProviderConfig {
         base_path: storage_root.to_string_lossy().into_owned(),
@@ -1330,16 +1817,16 @@ pub(crate) async fn start_approved_provider_bundle_within(
     .await?;
     let bridge = confined.bridge().clone();
     let exit_watch = bridge.clone_exit_watch().await;
-    if let Err(error) = provider_claims::register_capsule(
-        registry,
-        &owner,
-        Arc::new(CapsuleProvider::with_elastos_namespace(
-            bridge.clone(),
-            &scheme,
-        )),
-    )
-    .await
-    {
+    let provider = Arc::new(CapsuleProvider::with_elastos_namespace(
+        bridge.clone(),
+        &scheme,
+    ));
+    let claimed = if let Some(predecessor_owner) = predecessor_owner.as_ref() {
+        provider_claims::transfer_capsule(registry, predecessor_owner, &owner, provider).await
+    } else {
+        provider_claims::register_capsule(registry, &owner, provider).await
+    };
+    if let Err(error) = claimed {
         let _ = bridge.shutdown().await;
         return Err(error.into());
     }
@@ -1562,6 +2049,34 @@ pub fn stored_bundle_is_provider(data_dir: &Path, cid: &str) -> bool {
         return false;
     };
     value.get("role").and_then(|role| role.as_str()) == Some("provider")
+}
+
+/// `runtime_abi` from `capsule.json` only. This is not a bundle walk.
+/// A missing or unreadable manifest is not a library provider.
+/// The read uses the same byte cap as capsule admission, so a valid
+/// library manifest is not missed when it is larger than 64 KiB.
+pub(crate) fn stored_bundle_is_carrier_library(data_dir: &Path, cid: &str) -> bool {
+    use std::io::Read;
+    let Ok(cid) = cid.parse::<elastos_bundle_identity::LabCid>() else {
+        return false;
+    };
+    let path = crate::bundle_admission::bundle_slot(data_dir, &cid)
+        .join(elastos_bundle_identity::MANIFEST_FILE);
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let cap = elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES;
+    if file.metadata().map(|meta| meta.len() > cap).unwrap_or(true) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.take(cap).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value.get("runtime_abi").and_then(|abi| abi.as_str()) == Some("elastos.carrier-library/v1")
 }
 
 /// Start a stored bundle. Non-providers take the existing one-walk path.
@@ -1875,6 +2390,30 @@ async fn reconcile_providers(
                         continue;
                     }
                 };
+                // A library provider is not a stdio child. Starting it fails
+                // closed, and that failure drops an approved update grant.
+                // Slice 8 owns library load, so a leftover replacement is
+                // settled here without dropping either approved grant.
+                if stored_bundle_is_carrier_library(data_dir, &cid)
+                    || old.as_ref().is_some_and(|predecessor| {
+                        stored_bundle_is_carrier_library(data_dir, predecessor)
+                    })
+                {
+                    if old.is_some() {
+                        if let Err(error) = with_store(data_dir, false, |s| {
+                            s.replacements.remove(&cid);
+                            s.update_cards.remove(&cid);
+                            Ok(((), true))
+                        }) {
+                            healthy = false;
+                            tracing::warn!(
+                                %error,
+                                "Library replacement record could not be settled"
+                            );
+                        }
+                    }
+                    continue;
+                }
                 let started = runtime
                     .running_bundle_providers
                     .lock()
@@ -1991,6 +2530,13 @@ async fn reconcile_providers(
                         continue;
                     }
                     if let Err(error) = with_store(data_dir, false, |s| {
+                        let age = s
+                            .grants
+                            .get(&cid)
+                            .and_then(|g| claim_age(s, &g.request.scheme, &cid));
+                        if let (Some(age), Some(grant)) = (age, s.grants.get_mut(&cid)) {
+                            grant.granted_at = age;
+                        }
                         s.grants.remove(&old);
                         s.replacements.remove(&cid);
                         s.update_cards.remove(&cid);
@@ -2674,7 +3220,7 @@ mod startup_wiring_tests {
             !micro[setup..shutdown].contains("return "),
             "microvm serve returns before it shuts approved providers down"
         );
-        let web = source_fn(include_str!("main.rs"), "async fn serve_web_capsule");
+        let web = source_fn(include_str!("main.rs"), "async fn serve_web_capsule(");
         let setup = web
             .find("setup_server_infrastructure")
             .expect("web capsule starts providers");
