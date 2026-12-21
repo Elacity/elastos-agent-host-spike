@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
-    build_capability_resource, ensure_generic_wallet_capability, is_wallet_resource,
-    provider_operation_action, WALLET_STATUS_RESOURCE,
+    build_capability_resource, ensure_generic_wallet_capability, provider_operation_action,
+    request_target, RequestTarget, BROWSER_INTERNET_DENIAL, WALLET_STATUS_RESOURCE,
 };
 use anyhow::{Context, Result};
 use elastos_common::localhost::{
@@ -4535,6 +4535,10 @@ async fn handle_request_with_launch(
                         }));
                     }
                 };
+                let target = request_target(resource);
+                if target == RequestTarget::BrowserInternet {
+                    return Ok(bridge_error_envelope(id, "denied", BROWSER_INTERNET_DENIAL));
+                }
                 if let Err(message) = ensure_generic_wallet_capability(resource, action) {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -4575,11 +4579,10 @@ async fn handle_request_with_launch(
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                let canonical_launch = canonicalize_resource_uri(resource);
-                if canonical_launch.starts_with(LAUNCH_NAMES) {
+                if target == RequestTarget::Launch {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.is_some()
-                        && match canonical_launch.as_ref() {
+                        && match canonicalize_resource_uri(resource).as_ref() {
                             LAUNCH_CONTENT_PATTERN => action == Read,
                             LAUNCH_OUTPUT_PATTERN => matches!(action, Read | Write),
                             _ => false,
@@ -5122,7 +5125,11 @@ pub async fn handle_remote_request_with_audit_dir(
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
             // Nor is a launch name ever sent on to be put to the shell.
-            if canonicalize_resource_uri(resource).starts_with(LAUNCH_NAMES) {
+            let target = request_target(resource);
+            if target == RequestTarget::BrowserInternet {
+                return Ok(bridge_error_envelope(id, "denied", BROWSER_INTERNET_DENIAL));
+            }
+            if target == RequestTarget::Launch {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -5148,7 +5155,7 @@ pub async fn handle_remote_request_with_audit_dir(
                     "response": refusal,
                 }));
             }
-            if is_wallet_resource(resource) {
+            if target == RequestTarget::Wallet {
                 let action = match parse_action(action_str) {
                     Some(action) => action,
                     None => {
@@ -5349,6 +5356,10 @@ fn random_hex(bytes_len: usize) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/fixtures/ns1_did_guest.rs"]
+mod did_guest;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -5404,6 +5415,82 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(unoffered_v2_read_root("https://example/a"), None);
+    }
+
+    // Run the same guest as the modular staging test with the Bus v2 imports.
+    // The test owner grants its one pending request. Only the DID endpoint is a fixture.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ns1_bus_v2_guest_invokes_localhost_did() {
+        use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
+        use elastos_compute::{ComputeProvider, ResidentLifecycle};
+        use elastos_runtime::capability::GrantDuration;
+        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v1/capsule.json"
+        ))
+        .unwrap();
+        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        manifest.capabilities = vec!["localhost://did/*".into()];
+        let mut ctx = bridge_context();
+        ctx.manifest_capabilities = manifest.resource_authority_bounds();
+        let did = Arc::new(CapturingProvider::default());
+        ctx.provider_registry
+            .register_sub_provider("did", did.clone())
+            .await
+            .unwrap();
+        let component = ComponentProvider::new();
+        component.set_bus_hostcall_async(Arc::new(move |line, capsule, _| {
+            let mut ctx = ctx.clone();
+            ctx.capsule_id = capsule.into();
+            ctx.session_id = capsule.into();
+            Box::pin(async move {
+                let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+                let request = &envelope["request"];
+                let bridge = handle_component_resource_request(line, ctx.clone());
+                let response = if request["type"] == "request_capability" {
+                    // Poll the bridge first. It files the request before its first approval sleep.
+                    let approve = async {
+                        let pending = ctx.pending_store.list_pending().await;
+                        assert_eq!(pending.len(), 1);
+                        let ask = &pending[0];
+                        assert_eq!(ask.resource.as_str(), "localhost://did/get_did");
+                        assert_eq!(ask.action, Action::Execute);
+                        let token = ctx.capability_manager.grant(
+                            &ctx.capsule_id,
+                            ask.resource.clone(),
+                            ask.action,
+                            TokenConstraints::default(),
+                            None,
+                        );
+                        ctx.pending_store
+                            .grant_request(ask.id.as_str(), token, GrantDuration::Session)
+                            .await
+                            .unwrap();
+                    };
+                    tokio::join!(biased; bridge, approve).0
+                } else {
+                    assert_eq!(request["type"], "resource_invoke");
+                    assert_eq!(request["uri"], "localhost://did/get_did");
+                    assert_eq!(request["operation"], "get_did");
+                    bridge.await
+                };
+                response.map(|v| v.to_string()).map_err(|e| e.to_string())
+            })
+        }));
+        let handle = component
+            .load_admitted(did_guest::wasm(false), manifest)
+            .await
+            .unwrap();
+        let mut resident = component.start_resident(&handle).await.unwrap();
+        // The guest gets 40 s total for the 30 s approval and 2 s provider deadlines.
+        let outcome = tokio::time::timeout(Duration::from_secs(40), resident.ended()).await;
+        if outcome.is_err() {
+            component.stop(&handle).await.unwrap();
+        }
+        assert_eq!(outcome.unwrap(), ActivationOutcome::Returned);
+        let calls = did.requests().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["op"], "get_did");
     }
 
     #[test]
@@ -9534,6 +9621,41 @@ pub(crate) mod tests {
         assert_eq!(response["id"], 16);
         assert_eq!(response["response"]["type"], "error");
         assert_eq!(response["response"]["code"], "invalid_resource_invoke");
+    }
+
+    #[tokio::test]
+    async fn ns1_bridges_refuse_reserved_aliases_before_pending_or_http() {
+        let mut ctx = launched(&bridge_context(), "guest", &[]);
+        // A regression that starts an approval wait returns cancelled immediately.
+        let stop = Arc::new(ActivationStopFlag::default());
+        stop.requested.store(true, Ordering::Release);
+        ctx.stop = Some(stop.clone());
+        for (name, code) in [
+            ("localhost://./launch/content/*", "not_found"),
+            ("elastos:///launch/content/*", "not_found"),
+            ("localhost:///wallet/account/list", "generic_wallet_denied"),
+            ("elastos://./Wallet#status", "generic_wallet_denied"),
+            ("localhost:///browser/internet", "denied"),
+            ("elastos://browser/./internet", "denied"),
+        ] {
+            ctx.manifest_capabilities = any_action(vec![name.to_string()]);
+            let line = launch_request(name, "read");
+            let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+            assert_eq!(local["response"]["code"], code, "{name}: {local}");
+            assert!(ctx.pending_store.list_requests().await.is_empty());
+            assert!(!stop.cancelled.load(Ordering::Acquire));
+            let remote = handle_remote_request(
+                &line,
+                "http://127.0.0.1:9",
+                "client",
+                "guest",
+                &ctx.manifest_capabilities,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(remote["response"], local["response"], "{name}");
+        }
     }
 
     #[tokio::test]

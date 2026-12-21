@@ -19,7 +19,9 @@ use elastos_runtime::capability::{
 };
 use elastos_runtime::session::{Session, SessionId};
 
-use crate::provider_resource::ensure_generic_wallet_capability;
+use crate::provider_resource::{
+    ensure_generic_wallet_capability, request_target, RequestTarget, BROWSER_INTERNET_DENIAL,
+};
 use crate::resource_bridge::reject_localhost_user_area_root;
 
 /// Shared state for capability handlers
@@ -130,23 +132,20 @@ pub async fn request_capability(
 
     // A launch name is the Runtime's own to answer, at once, for the program
     // of a content launch. It is never a request for the shell, from anyone.
-    let canonical_resource = elastos_common::localhost::canonicalize_resource_uri(&input.resource);
-    if canonical_resource.starts_with(crate::resource_bridge::LAUNCH_NAMES) {
+    let target = request_target(&input.resource);
+    if target == RequestTarget::Launch {
         return Err((
             StatusCode::NOT_FOUND,
             "no content launch binds this name".to_string(),
         ));
     }
 
-    if canonical_resource == "localhost://browser/internet" {
+    if target == RequestTarget::BrowserInternet {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".into(),
             request_id: None,
             token: None,
-            reason: Some(
-                "An admin of this Home can allow Browser to use the internet from its request in Inbox."
-                    .into(),
-            ),
+            reason: Some(BROWSER_INTERNET_DENIAL.into()),
         }));
     }
     if is_system_only_backend_resource(&input.resource) {
@@ -2448,6 +2447,12 @@ mod tests {
             ("elastos://launch/content/*", "read"),
             ("elastos://launch/content/images/01.png", "read"),
             ("elastos://launch/output/playlist.json", "write"),
+            ("localhost://./launch/content/*", "read"),
+            ("elastos:///./launch//output/*", "write"),
+            ("localhost://launch/", "read"),
+            ("elastos://./LaUnCh/content/*", "read"),
+            ("localhost://launch?x", "read"),
+            ("localhost://./launch/../content/*", "read"),
             ("elastos://launch/anything", "admin"),
         ] {
             let refused = request_capability(
@@ -2466,6 +2471,164 @@ mod tests {
             assert_eq!(refused.1, "no content launch binds this name");
         }
         assert!(state.pending_store.list_pending().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ns1_capsule_root_listing_reaches_the_local_apps_provider() {
+        use crate::api::handlers::storage::{
+            handle_get_root, ProviderStorageState, StorageApiError, StorageQuery,
+        };
+        use crate::local_apps::{RefusingLocalhostProvider, LOCAL_APPS_OFF_TO_OTHERS};
+        use elastos_runtime::provider::ProviderRegistry;
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::provider_claims::register_builtin(
+            &registry,
+            "localhost",
+            Arc::new(RefusingLocalhostProvider::new("private file detail".into())),
+        )
+        .await
+        .unwrap();
+        let manager = test_state().capability_manager;
+        let session = Session::new_capsule("guest".into());
+        let state = ProviderStorageState {
+            registry,
+            audit_log: None,
+            capability_manager: Some(manager.clone()),
+            storage_quota_mb: 0,
+            data_dir: home.path().into(),
+        };
+        for grant in ["localhost://Public/*", "localhost://*"] {
+            let token = manager.grant(
+                session.id.as_str(),
+                ResourceId::new(grant),
+                Action::Read,
+                TokenConstraints::default(),
+                None,
+            );
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                "X-Capability-Token",
+                token.to_base64().unwrap().parse().unwrap(),
+            );
+            let err = handle_get_root(
+                State(state.clone()),
+                Extension(session.clone()),
+                headers,
+                Query(StorageQuery {
+                    list: Some(true),
+                    mkdir: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+            if grant == "localhost://*" {
+                assert!(
+                    matches!(&err, StorageApiError::LocalApps(msg) if msg == LOCAL_APPS_OFF_TO_OTHERS),
+                    "{err:?}"
+                );
+            } else {
+                assert!(matches!(err, StorageApiError::PermissionDenied(_)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_file_delegation_stays_within_home_roots() {
+        use elastos_runtime::capability::manager::ValidationError;
+        let manager = test_state().capability_manager;
+        let parent = manager.grant(
+            "parent",
+            ResourceId::new("localhost://*"),
+            Action::Read,
+            TokenConstraints::new(0, true, None, None),
+            None,
+        );
+        let public = ResourceId::new("localhost://Public/*");
+        let child = manager
+            .delegate(&parent, "parent", "child", public.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(child.resource(), &public);
+        assert!(!child.constraints().delegatable());
+        for name in [
+            "localhost://wallet/*",
+            "elastos://did/*",
+            "localhost://Public/../did/*",
+        ] {
+            assert!(
+                matches!(
+                    manager
+                        .delegate(&parent, "parent", "child", ResourceId::new(name), None)
+                        .await,
+                    Err(ValidationError::DelegationScopeWidened)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_http_refuses_reserved_aliases_before_pending() {
+        let state = test_state();
+        let browser = "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
+        let wallet = "generic Wallet access is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations";
+        for (resource, reason) in [
+            ("localhost:///browser/internet", browser),
+            ("elastos://./browser//./internet/", browser),
+            ("localhost://BROWSER/internet?x", browser),
+            ("elastos://./BrOwSer/internet#x", browser),
+            ("localhost:///wallet/account/list", wallet),
+            ("elastos://./wallet/../account/list", wallet),
+        ] {
+            let output = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("guest".into())),
+                Json(RequestCapabilityInput {
+                    resource: resource.into(),
+                    action: "write".into(),
+                    reason: "test".into(),
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(output.status, "denied", "{resource}");
+            assert_eq!(output.reason.as_deref(), Some(reason));
+            assert!(output.request_id.is_none() && output.token.is_none());
+        }
+        assert!(state.pending_store.list_pending().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ns1_http_preserves_unrelated_requests() {
+        let state = test_state();
+        for name in [
+            "localhost://wallets/list",
+            "localhost://launcher/content/*",
+            "localhost://browser/pages/page/input",
+            "localhost://Public/Launch notes: 🦀",
+            "localhost://walletApp/status",
+            "localhost://browser/internet/history",
+            "localhost://Public/wallet/account/list",
+            "elastos://chain/esc-mainnet/status",
+        ] {
+            let output = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("guest".into())),
+                Json(RequestCapabilityInput {
+                    resource: name.into(),
+                    action: "read".into(),
+                    reason: "test".into(),
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            let id = output.request_id.unwrap();
+            let held = state.pending_store.get_request(&id).await.unwrap();
+            assert_eq!(held.resource.as_str(), name);
+        }
     }
 
     #[tokio::test]

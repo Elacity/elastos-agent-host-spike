@@ -1486,7 +1486,8 @@ impl ProviderRegistry {
                 };
                 return provider.handle(request).await;
             }
-            if parse_localhost_path(&path).is_none() {
+            let root_listing = path.is_empty() && action == ResourceAction::List;
+            if !root_listing && parse_localhost_path(&path).is_none() {
                 return Err(ProviderError::InvalidUri(uri.to_string()));
             }
         }
@@ -1676,7 +1677,10 @@ impl ProviderRegistry {
                     provider: provider.name().to_string(),
                 });
             }
-            parse_localhost_path(&path)?;
+            // The provider declares this namespace. It is never a file operation.
+            if path != "*" {
+                parse_localhost_path(&path)?;
+            }
         }
         if scheme == "elastos" {
             let (route, _) = Self::split_sub_path(&path)?;
@@ -3497,6 +3501,57 @@ mod tests {
 
         fn name(&self) -> &'static str {
             "mock-localhost"
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_file_namespace_is_registration_only() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register("builtin:localhost", Arc::new(MockProvider::new()), false)
+            .await
+            .unwrap();
+        for uri in ["localhost://*", "LoCaLhOsT://*"] {
+            let entry = registry
+                .registration_for_uri(uri)
+                .await
+                .expect("file namespace");
+            assert_eq!(entry.route_kind, "scheme");
+            assert_eq!(entry.route, "localhost");
+            assert_eq!(entry.provider, "mock-localhost");
+        }
+        for uri in [
+            "localhost://*",
+            "localhost://*/file",
+            "localhost://*?x",
+            "localhost://*#x",
+            "localhost:///*",
+            "localhost://./*",
+            "localhost://../*",
+            "localhost://[::1]",
+        ] {
+            if uri != "localhost://*" {
+                assert!(registry.registration_for_uri(uri).await.is_none(), "{uri}");
+            }
+            assert!(
+                matches!(registry.route(uri, "guest", ResourceAction::List, None).await,
+                Err(ProviderError::InvalidUri(bad)) if bad == uri),
+                "{uri}"
+            );
+        }
+        for action in [
+            ResourceAction::Read,
+            ResourceAction::Write,
+            ResourceAction::Delete,
+            ResourceAction::Stat,
+            ResourceAction::Exists,
+            ResourceAction::Mkdir,
+        ] {
+            assert!(
+                matches!(registry.route("localhost://", "guest", action, None).await,
+                Err(ProviderError::InvalidUri(bad)) if bad == "localhost://"),
+                "{action:?}"
+            );
         }
     }
 

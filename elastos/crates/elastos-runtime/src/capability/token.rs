@@ -69,17 +69,17 @@ impl ResourceId {
         &self.0
     }
 
-    /// Normalize a resource path: collapse repeated `/` and reject `.`/`..` segments
-    /// in the path portion (after the `://` scheme), then canonicalize local services
-    /// to `localhost://<service>`.
+    /// Token matching and request policy skip the same empty and current-directory
+    /// segments. Keep parent segments visible so callers can refuse them.
+    pub fn path_segments(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/').filter(|seg| !seg.is_empty() && *seg != ".")
+    }
+
     fn normalize(s: &str) -> String {
         // Find the path portion (after "://host" or "://")
         let normalized = if let Some(scheme_end) = s.find("://") {
             let (scheme, rest) = s.split_at(scheme_end + 3);
-            let normalized: Vec<&str> = rest
-                .split('/')
-                .filter(|seg| !seg.is_empty() && *seg != ".")
-                .collect();
+            let normalized: Vec<&str> = Self::path_segments(rest).collect();
             format!("{}{}", scheme, normalized.join("/"))
         } else {
             s.to_string()
@@ -89,7 +89,7 @@ impl ResourceId {
 
     /// Check if this resource ID matches a pattern
     /// Supports wildcards: localhost://Users/self/Documents/photos/* matches localhost://Users/self/Documents/photos/vacation.jpg
-    /// Normalizes paths (collapses `//`, rejects `.`/`..` segments) before comparison
+    /// Wildcards reject parent segments in the matched suffix.
     pub fn matches(&self, pattern: &ResourceId) -> bool {
         let pattern_norm = Self::normalize(pattern.as_str());
         let resource_norm = Self::normalize(self.as_str());
@@ -101,8 +101,10 @@ impl ResourceId {
             }
             // Reject path traversal: the suffix after the prefix must not contain ".."
             let suffix = &resource_norm[prefix.len()..];
-            // The file provider's scheme grant covers Home roots only.
+            // The file grant covers Home roots, the root listing, and its own
+            // literal pattern during delegation. Services need explicit grants.
             (pattern_norm != "localhost://*"
+                || matches!(self.as_str(), "localhost://" | "localhost://*")
                 || elastos_common::localhost::parse_localhost_uri(&resource_norm).is_some())
                 && !suffix.split('/').any(|seg| seg == "..")
         } else {
@@ -996,6 +998,28 @@ mod tests {
             assert_eq!(on_the_wire, serde_json::to_string(&expected).unwrap());
             let parsed: AskAction = serde_json::from_str(&on_the_wire).unwrap();
             assert_eq!(parsed, expected);
+        }
+    }
+
+    #[test]
+    fn ns1_file_grant_matches_root_listing_and_itself() {
+        let files = ResourceId::new("localhost://*");
+        let root = ResourceId::new("localhost://");
+        assert!(root.matches(&files));
+        assert!(files.matches(&files));
+        assert!(!root.matches(&ResourceId::new("localhost://Public/*")));
+        for bad in [
+            "localhost:///",
+            "localhost://.",
+            "localhost://./*",
+            "localhost://*/file",
+            "localhost://*?x",
+            "localhost://*#x",
+            "localhost://../*",
+            "localhost://./wallet/status",
+            "localhost:///did/get_did",
+        ] {
+            assert!(!ResourceId::new(bad).matches(&files), "{bad}");
         }
     }
 

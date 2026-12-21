@@ -308,6 +308,8 @@ async fn ns1_live_binary_canonical_localhost_service_grants_and_refusals() {
 
     for denied in [
         "localhost://wallet/account/list",
+        "localhost:///wallet/account/list",
+        "elastos://./browser//internet",
         "localhost://ipfs/cat",
         "localhost://exit/open_stream",
         "localhost://net/resolve",
@@ -346,36 +348,8 @@ async fn ns1_live_binary_canonical_localhost_service_grants_and_refusals() {
     }
 }
 
-// The grant guest requests execute, passes its grant to get_did, and checks
-// the status, audit id, nonempty reply and trailer before it returns.
-fn did_guest() -> Vec<u8> {
-    let uri = "localhost://did/get_did";
-    let source = include_str!("../../../tests/fixtures/components/v2-grant.wat")
-        .replace("elastos:bus/", "elastos:core/")
-        .replace("@2.0.0", "@0.1.0")
-        .replace(
-            "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt",
-            uri,
-        )
-        .replace(
-            "i32.const 57 i32.store",
-            &format!("i32.const {} i32.store", uri.len()),
-        )
-        .replace(
-            r#"(data (i32.const 192) "read")"#,
-            r#"(data (i32.const 192) "get_did") (data (i32.const 240) "execute")"#,
-        )
-        .replace("i32.const 76 i32.const 4", "i32.const 76 i32.const 7")
-        .replace(r"\c0\00\00\00\04", r"\f0\00\00\00\07")
-        .replace("to read", "get DID")
-        .replace(r#"{\"max_bytes\":64}"#, "{}")
-        .replace("i32.const 96 i32.const 16", "i32.const 96 i32.const 2")
-        .replace(
-            "i32.add i32.const 64 i32.gt_u",
-            "i32.add i32.const 4096 i32.gt_u",
-        );
-    wat::parse_str(source).unwrap()
-}
+#[path = "fixtures/ns1_did_guest.rs"]
+mod did_guest;
 
 #[test]
 fn ns1_live_binary_stages_signed_did_guest_and_rejects_changed_bytes() {
@@ -422,7 +396,7 @@ fn ns1_live_binary_stages_signed_did_guest_and_rejects_changed_bytes() {
             .chain_update(payload);
         hex::encode(key.sign(&digest.finalize()).to_bytes())
     };
-    let wasm = did_guest();
+    let wasm = did_guest::wasm(true);
     let record = json!({
         "creator_did":did, "dependencies":[], "module_sha256":hex::encode(Sha256::digest(&wasm)),
         "name":"did-guest", "schema":"elastos.module.v1"

@@ -11,7 +11,7 @@ use crate::resource_bridge::{LAUNCH_CONTENT, LAUNCH_CONTENT_PATTERN, LAUNCH_OUTP
 use elastos_common::localhost::{
     canonical_provider_resource_prefix, canonicalize_resource_uri, rooted_localhost_uri,
 };
-use elastos_runtime::capability::Action;
+use elastos_runtime::capability::{Action, ResourceId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -899,12 +899,47 @@ fn wallet_resource(op: &str) -> Result<String, String> {
     }
 }
 
-pub fn is_wallet_resource(resource: &str) -> bool {
-    resource
+pub(crate) const BROWSER_INTERNET_DENIAL: &str =
+    "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestTarget {
+    Launch,
+    BrowserInternet,
+    Wallet,
+    Other,
+}
+
+/// Classify both spellings before asking for approval. Only the original
+/// name can qualify for a launch grant or the Wallet status exception.
+pub(crate) fn request_target(resource: &str) -> RequestTarget {
+    let Some(rest) = resource
         .strip_prefix("localhost://")
         .or_else(|| resource.strip_prefix("elastos://"))
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
-        .is_some_and(|name| name.eq_ignore_ascii_case("wallet"))
+    else {
+        return RequestTarget::Other;
+    };
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let mut segments = ResourceId::path_segments(path);
+    let name = segments.next().unwrap_or_default();
+    if name.eq_ignore_ascii_case("launch") {
+        RequestTarget::Launch
+    } else if name.eq_ignore_ascii_case("wallet") {
+        RequestTarget::Wallet
+    } else if name.eq_ignore_ascii_case("browser")
+        && segments
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("internet"))
+        && segments.next().is_none()
+    {
+        RequestTarget::BrowserInternet
+    } else {
+        RequestTarget::Other
+    }
+}
+
+pub fn is_wallet_resource(resource: &str) -> bool {
+    request_target(resource) == RequestTarget::Wallet
 }
 
 pub fn ensure_generic_wallet_capability(resource: &str, action: Action) -> Result<(), String> {
@@ -2604,6 +2639,11 @@ mod tests {
         for denied in [
             "localhost://wallet/account/list",
             "localhost://wallet/*",
+            "localhost:///wallet/account/list",
+            "localhost://././WaLLet/account/list",
+            "elastos:///./wallet?x",
+            "elastos://.//wallet#x",
+            "localhost:///wallet/meta/status",
             "localhost://wallet/meta/status?principal=other",
             "localhost://wallet/meta/status#frag",
             "localhost://WALLET/meta/status",
