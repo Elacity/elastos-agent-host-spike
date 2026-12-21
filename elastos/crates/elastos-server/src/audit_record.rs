@@ -209,6 +209,14 @@ fn read(root: &Path, name: &str) -> Result<Evidence, AuditRecordError> {
     })
 }
 
+fn leading_word(value: &str) -> &str {
+    value
+        .trim_start()
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("")
+}
+
 fn closed(root: &Path) -> Result<(), AuditRecordError> {
     let bytes = read(root, "SECURITY.md")?.bytes;
     let text =
@@ -258,16 +266,22 @@ fn closed(root: &Path) -> Result<(), AuditRecordError> {
         let clean = line.replace(['*', '_', '`'], "");
         let label = clean.trim_start_matches(['#', '-', '+', '>', ' ']);
         let serious = |s: &str| matches!(s.trim(), "critical" | "high");
-        // Parse field values, table cells and severity tags on headings or list items.
-        let field = label
-            .strip_prefix("severity")
-            .map(|v| v.trim_start_matches([' ', ':', '=']));
-        let urgent = field.is_some_and(|v| !matches!(v, "low" | "medium"))
-            || clean.split('|').any(serious)
+        // Notes can follow the severity. Check each field, even after a Low one.
+        let unsafe_field = label.match_indices("severity").any(|(i, key)| {
+            if label[..i].ends_with(char::is_alphanumeric) {
+                return false;
+            }
+            let tail = label[i + key.len()..].trim_start();
+            let value = match tail.strip_prefix([':', '=']) {
+                Some(value) => value,
+                None if i == 0 && !tail.starts_with('|') => tail,
+                None => return false,
+            };
+            !matches!(leading_word(value), "low" | "medium")
+        });
+        let urgent = unsafe_field
+            || (clean.contains('|') && clean.split('|').any(|cell| serious(leading_word(cell))))
             || clean.split(['[', ']', '(', ')']).any(serious)
-            || clean
-                .split_once("severity:")
-                .is_some_and(|(_, v)| serious(v))
             || label
                 .split([':', ']', ')', '—', '–', '-'])
                 .next()
@@ -334,9 +348,27 @@ fn token<'a>(input: &mut &'a str) -> Option<&'a str> {
                 *input = body.split_once(&format!("\"{hashes}"))?.1;
                 return Some("literal");
             }
-            if word == "'" && tail.get(1..2) == Some("'") {
-                *input = &tail[2..];
-                return Some("literal");
+            if word == "'" {
+                // Consume one scalar or one complete escape. A lifetime such
+                // as 'a has no closing quote and stays in the token stream.
+                let mut chars = tail.chars();
+                let first = chars.next()?;
+                let after = if first == '\\' {
+                    match chars.next()? {
+                        'x' => chars.as_str().get(2..)?,
+                        'u' => chars.as_str().strip_prefix('{')?.split_once('}')?.1,
+                        _ => chars.as_str(),
+                    }
+                } else {
+                    chars.as_str()
+                };
+                if let Some(rest) = after.strip_prefix('\'') {
+                    *input = rest;
+                    return Some("literal");
+                }
+                if first == '\\' {
+                    return None;
+                }
             }
             *input = tail;
             return Some(word);
@@ -348,7 +380,48 @@ fn find_tests(path: &str, mut text: &str, missing: &mut HashSet<&str>) {
     let stem = path.trim_end_matches(".rs").trim_end_matches("/mod");
     let mut modules = stem.split('/').collect::<Vec<_>>();
     let mut depth = 0usize;
+    let (mut test, mut ignored) = (false, false);
     while let Some(word) = token(&mut text) {
+        if depth == 0 && word == "#" {
+            let mut rest = text;
+            if token(&mut rest) == Some("[") {
+                let mut head = rest;
+                let mut name = token(&mut head);
+                if name == Some("r") && head.starts_with('#') {
+                    head = &head[1..];
+                    name = token(&mut head);
+                }
+                match name {
+                    Some("ignore") => ignored = true,
+                    Some("test") => test |= token(&mut head) == Some("]"),
+                    Some("tokio") => {
+                        test |= token(&mut head) == Some(":")
+                            && token(&mut head) == Some(":")
+                            && token(&mut head) == Some("test")
+                            && matches!(token(&mut head), Some("]" | "("));
+                    }
+                    _ => {}
+                }
+                // Skip the whole attribute, including nested brackets and
+                // quoted ']' characters. Every token advances within FILE_LIMIT.
+                let mut brackets = 1;
+                while brackets != 0 {
+                    match token(&mut rest) {
+                        Some("[") => brackets += 1,
+                        Some("]") => brackets -= 1,
+                        None => return,
+                        _ => {}
+                    }
+                }
+                text = rest;
+                continue;
+            }
+        }
+        if word == "async" && depth == 0 {
+            continue;
+        }
+        let declared = test && !ignored;
+        (test, ignored) = (false, false);
         match word {
             "{" | "(" | "[" => depth += 1,
             "}" if depth == 0 => {
@@ -362,21 +435,8 @@ fn find_tests(path: &str, mut text: &str, missing: &mut HashSet<&str>) {
                     }
                 }
             }
-            "#" if depth == 0 => {
-                let Some((attr, mut rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']'))
-                else {
-                    continue;
-                };
-                if attr != "test" && attr != "tokio::test" && !attr.starts_with("tokio::test(") {
-                    continue;
-                }
-                let mut next = token(&mut rest);
-                if next == Some("async") {
-                    next = token(&mut rest);
-                }
-                if next != Some("fn") {
-                    continue;
-                }
+            "fn" if depth == 0 && declared => {
+                let mut rest = text;
                 let Some(name) = token(&mut rest) else {
                     continue;
                 };
@@ -586,6 +646,144 @@ mod tests {
             verify("### High throughput\n**Severity:** Medium\n### Other\nSeverity: Low"),
             None
         );
+    }
+
+    #[test]
+    fn auditmed_annotated_open_severity() {
+        let (dir, record) = setup();
+        for (finding, allowed) in [
+            ("- Issue 5: Severity: High (open)", false),
+            ("- Issue 5: **Severity:** Critical, **Status:** Open", false),
+            ("- Issue 5: Severity = hIgH: pending", false),
+            ("Severity: Low; Severity: Critical (open)", false),
+            ("| #5 | High (open) |", false),
+            ("Critical, pending | #5", false),
+            ("| #5 | **CrItIcAl**: open |", false),
+            ("- Issue: severity=unknown", false),
+            ("Issue: severity: ", false),
+            ("**Severity:** Low (reduced from Medium)", true),
+            ("- Issue: severity = Medium, formerly High", true),
+            ("| #5 | Low (reduced from High) |", true),
+            ("### High throughput\nSeverity: Medium (open)", true),
+            ("| Highlighter | Low |", true),
+            ("Severity | Issue\n--- | ---\nMedium (open) | #5", true),
+            ("Issue: severity: MediumHigh", false),
+            ("Issue: severity: LowRisk", false),
+            ("Issue: prioritySeverity: High", true),
+        ] {
+            fs::write(
+                dir.path().join("SECURITY.md"),
+                format!("## Open Findings\n{finding}"),
+            )
+            .unwrap();
+            assert_eq!(
+                check(dir.path(), &record).err().map(|e| e.0),
+                (!allowed).then_some("A required fix is still open"),
+                "{finding}"
+            );
+        }
+    }
+
+    fn check_source(source: &str, name: &str, allowed: bool) {
+        let (dir, mut record) = setup();
+        fs::write(dir.path().join("source 📄.rs"), source).unwrap();
+        for surface in record["surfaces"].as_array_mut().unwrap() {
+            surface["files"][0]["sha256"] = json!(hex::encode(Sha256::digest(source)));
+        }
+        record["findings"][0]["regression_test"] = json!(name);
+        assert_eq!(
+            check(dir.path(), &record).err().map(|e| e.0),
+            (!allowed).then_some("Regression test not found in audited source"),
+            "{name} in {source}"
+        );
+    }
+
+    #[test]
+    fn auditmed_char_literals_preserve_test_boundaries() {
+        let quote = r##"const QUOTE: char = '\"';
+            const EXAMPLE: &str = "#[test] fn example() {}";
+            #[test] fn real() {}"##;
+        check_source(quote, "example", false);
+        check_source(quote, "real", true);
+        for value in [
+            r#"'\"'"#,
+            r"'\n'",
+            r"'\''",
+            r"'\\'",
+            r"'\x22'",
+            r"'\u{1_f600}'",
+            "'📄'",
+        ] {
+            let source = format!(
+                r##"mod tests {{
+                const PAIR: [char; 2] = [{value},'"'];
+                const SAMPLE: &str = "#[test] fn example() {{}}";
+                fn borrow<'a>(s: &'a str) -> &'a str {{ s }}
+                #[test] fn real() {{}}
+            }}"##
+            );
+            check_source(&source, "tests::example", false);
+            check_source(&source, "tests::real", true);
+        }
+    }
+
+    #[test]
+    fn auditmed_stacked_test_attributes() {
+        let source = r##"mod tests {
+            #[test] #[cfg(unix)] fn native() {}
+            #[test] #[should_panic(expected = "]")] fn panic_case() { panic!("]") }
+            #[tokio::test(flavor = "current_thread")] #[cfg(any(unix, windows))]
+            async fn task() {}
+            #[test] fn previous() {}
+            fn helper() {}
+            #[doc = "#[test]"] fn example() {}
+        }"##;
+        for name in ["tests::native", "tests::panic_case", "tests::task"] {
+            check_source(source, name, true);
+        }
+        for name in ["tests::helper", "tests::example"] {
+            check_source(source, name, false);
+        }
+        check_source(
+            "#[test] #[doc = concat!(\"[\", \"]\")] fn valid() {}",
+            "valid",
+            true,
+        );
+        check_source(
+            "#[test] #[cfg(unix) fn incomplete() {}",
+            "incomplete",
+            false,
+        );
+        check_source("#[test] fn takes_arg(x: i32) {}", "takes_arg", false);
+        check_source(
+            r#"#[test] #[doc = concat!["ok"]] fn nested() {}"#,
+            "nested",
+            true,
+        );
+        check_source(
+            r#"#[test] #[doc = concat!["ok"] fn unclosed() {}"#,
+            "unclosed",
+            false,
+        );
+        // live_bytes exercises the refusal at FILE_LIMIT + 1.
+        let prefix = "#[test] #[doc = \"";
+        let suffix = "\"] fn at_limit() {}";
+        let padding = "]".repeat(FILE_LIMIT as usize - prefix.len() - suffix.len());
+        check_source(&format!("{prefix}{padding}{suffix}"), "at_limit", true);
+    }
+
+    #[test]
+    fn auditmed_ignored_tests_cannot_supply_evidence() {
+        for attrs in [
+            "#[ ignore ] #[test]",
+            "#[r#ignore] #[test]",
+            "#[test] #[ignore = \"pending\"]",
+            "#[ ignore ] #[cfg(unix)] #[tokio::test] async",
+        ] {
+            let source = format!("{attrs} fn skipped() {{}} #[test] fn active() {{}}");
+            check_source(&source, "skipped", false);
+            check_source(&source, "active", true);
+        }
     }
 
     #[test]

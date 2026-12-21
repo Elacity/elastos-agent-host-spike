@@ -399,20 +399,29 @@ pub(crate) mod managed {
         }
     }
 
-    async fn post_check(url: url::Url, request: Vec<u8>) -> Option<reqwest::Response> {
-        // Give this pre-compile check 10s of the 120s Home startup budget
-        // (RUNTIME_READY_TIMEOUT). A slow wallet must not hold up capsule start
-        // for a full provider deadline per account.
+    fn check_request(url: url::Url, request: Vec<u8>) -> Option<reqwest::RequestBuilder> {
         static CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
             std::sync::LazyLock::new(|| {
                 crate::tls_provider::reqwest_client_builder()
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(10))
                     .build()
                     .ok()
             });
-        CLIENT.as_ref()?.post(url).body(request).send().await.ok()
+        // Allow one chain RPC read (RIGHTS_READ_BUDGET, 20s) plus 5s for
+        // gateway work. Cap all accounts together at 25s so Home retains
+        // 95s of its 120s startup budget (RUNTIME_READY_TIMEOUT).
+        Some(
+            CLIENT
+                .as_ref()?
+                .post(url)
+                .body(request)
+                .timeout(Duration::from_secs(25)),
+        )
+    }
+
+    async fn post_check(url: url::Url, request: Vec<u8>) -> Option<reqwest::Response> {
+        check_request(url, request)?.send().await.ok()
     }
 
     #[cfg(test)]
@@ -445,13 +454,58 @@ pub(crate) mod managed {
     }
 
     #[cfg(test)]
-    #[test]
-    fn auditmed_gateway_leaves_time_for_start() {
-        let body = function_body("async fn post_check(");
-        let deadline = ".timeout(Duration::from_secs(10))";
-        let bounded = |s: &str| s.lines().any(|line| line.trim() == deadline);
-        assert!(bounded(body), "{body}");
-        assert!(!bounded(&body.replace(deadline, "")));
+    #[tokio::test(start_paused = true)]
+    async fn auditmed_gateway_leaves_time_for_start() {
+        let url = format!("http://[::1]:1234{PATH}").parse().unwrap();
+        let request = check_request(url, vec![1]).unwrap().build().unwrap();
+        assert_eq!(request.timeout(), Some(&Duration::from_secs(25)));
+        assert!(request.timeout().unwrap() < &control::RUNTIME_READY_TIMEOUT);
+        // Stall connection setup without opening a socket. Bound the test
+        // at 26s of virtual time, one second beyond the request deadline.
+        let stalled = tower::ServiceBuilder::new().map_future(|connect| async move {
+            std::future::pending::<()>().await;
+            connect.await
+        });
+        let client = crate::tls_provider::reqwest_client_builder()
+            .no_proxy()
+            .connector_layer(stalled)
+            .build()
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(26), client.execute(request)).await;
+        assert!(result.unwrap().unwrap_err().is_timeout());
+        assert_eq!(start.elapsed().as_secs(), 25);
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn auditmed_gateway_times_out_on_silent_loopback() {
+        use tokio::{io::AsyncReadExt, net::TcpListener, time};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{PATH}", listener.local_addr().unwrap());
+        let send = post_check(url.parse().unwrap(), vec![1]);
+        tokio::pin!(send);
+        // Wait up to 5 real seconds for the POST, then advance only Tokio time.
+        let receive = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut method = [0; 5];
+            socket.read_exact(&mut method).await.unwrap();
+            assert_eq!(&method, b"POST ");
+            socket
+        };
+        let _silent = tokio::select! {
+            _ = &mut send => panic!("Request ended before the gateway received it"),
+            socket = time::timeout(Duration::from_secs(5), receive) => socket.unwrap(),
+        };
+        time::pause();
+        let start = time::Instant::now();
+        // The 26s test deadline must outlast the 25s HTTP timeout.
+        assert!(time::timeout(Duration::from_secs(26), send)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(start.elapsed() >= Duration::from_secs(20));
     }
 
     #[async_trait]
