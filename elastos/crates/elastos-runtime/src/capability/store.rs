@@ -370,6 +370,35 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn persist_refuses_epoch_symlink_and_leaves_target() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        // 15s supervisor wait; 5s kill-and-reap bound for the child's process group.
+        let (m, ms) = ("ELASTOS_STORE_FIFO_W", std::time::Duration::from_millis);
+        if std::env::var(m).ok() != Some(std::os::unix::process::parent_id().to_string()) {
+            use {elastos_provider_fence::GroupChild as G, tokio::time::timeout as t};
+            let (f, p) = (tempfile::NamedTempFile::new().unwrap(), std::process::id());
+            let mut c = tokio::process::Command::new(std::env::current_exe().unwrap());
+            let (o, g) = (f.reopen().unwrap(), || fs::read_to_string(f.path()));
+            c.args([
+                "--exact",
+                "capability::store::tests::persist_refuses_epoch_symlink_and_leaves_target",
+            ])
+            .env(m, p.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(o.try_clone().unwrap())
+            .stderr(o);
+            let st = rt(async {
+                let mut ch = G::new(c.process_group(0).spawn().unwrap());
+                match t(ms(15_000), ch.wait()).await {
+                    Ok(Ok(st)) => st,
+                    other => {
+                        let k = (ch.start_kill(), t(ms(5_000), ch.wait()).await);
+                        panic!("15s:{other:?}:{k:?}\n{}", g().unwrap_or_default());
+                    }
+                }
+            });
+            let out = g().unwrap_or_default();
+            return assert!(st.success() && out.contains("1 passed"), "{st:?}\n{out}");
+        }
         let (d, a) = (tempdir().unwrap(), fs::Permissions::from_mode(0o644));
         let (p, s, u) = (d.path(), open(d.path()), d.path().join("o"));
         let (w, e, t) = (fs::write(&u, "7"), p.join("epoch"), p.join("epoch.tmp"));
@@ -385,15 +414,11 @@ mod tests {
             let c = std::ffi::CString::new(p.join(n).as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         }
-        let ((tx, rx), q, rm) = (std::sync::mpsc::channel(), p.to_path_buf(), fs::remove_file);
-        let h = std::thread::spawn(move || {
-            assert!(err_is(&q, "regular file") && s.advance_epoch() == 1 && rm(e.clone()).is_ok());
-            assert!(rm(q.join("revoked_tokens")).is_ok() && fs::create_dir(&e).is_ok());
-            let r = rt(s.revoke_token(TokenId::new())).unwrap_err();
-            assert!(r.kind() == Id && r.to_string().contains("revoked_tokens.tmp: not a regular"));
-            assert!(err_is(&q, "epoch: not a regular") && tx.send(()).is_ok());
-        });
-        assert!(rx.recv_timeout(std::time::Duration::from_secs(15)).is_ok() && h.join().is_ok());
+        assert!(err_is(p, "regular file") && s.advance_epoch() == 1 && fs::remove_file(&e).is_ok());
+        assert!(fs::remove_file(p.join("revoked_tokens")).is_ok() && fs::create_dir(&e).is_ok());
+        let r = rt(s.revoke_token(TokenId::new())).unwrap_err();
+        assert!(r.kind() == Id && r.to_string().contains("revoked_tokens.tmp: not a regular"));
+        assert!(err_is(p, "epoch: not a regular"));
     }
     #[cfg(any(unix, windows))]
     #[test]
