@@ -99,6 +99,13 @@ fn places() -> Vec<Place> {
     let spawn = joined(SPAWN);
     let mut listed = vec![
         place(
+            "elastos-server/src/worker_load_home.rs",
+            "spawn",
+            spawn.clone(),
+            1,
+            "installed worker, checked executable, zero rights",
+        ),
+        place(
             "elastos-server/src/runtime.rs",
             "load_dev_unsigned_component",
             label_of("component", &admitted),

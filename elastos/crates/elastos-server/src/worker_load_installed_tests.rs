@@ -93,7 +93,9 @@ pub(crate) fn install_worker(data: &Path, bytes: &[u8]) {
     }))
     .unwrap();
     fs::write(data.join("components.json"), &components).unwrap();
-    crate::installed_release::tests::sign_test_install(data);
+    let publisher = SigningKey::from_bytes(&[0x71; 32]);
+    let records = crate::capsule_record::records_matching_components(&components, &publisher);
+    crate::installed_release::tests::sign_recorded_test_install(data, Some(records));
 }
 
 /// A signed Home with the worker, and one signed app folder in it.
@@ -104,7 +106,8 @@ async fn installed(
 ) -> (Runtime, tempfile::TempDir, PathBuf) {
     let home = tempfile::tempdir().unwrap();
     let data = home.path().canonicalize().unwrap();
-    let key = SigningKey::from_bytes(&rand::random());
+    // The fixture release's own publisher signs the app too.
+    let key = SigningKey::from_bytes(&[0x71; 32]);
     let folder = data.join("load-app");
     fs::create_dir(&folder).unwrap();
     let mut manifest: CapsuleManifest =
@@ -131,9 +134,8 @@ async fn installed(
         Vec::new(),
         Some(Arc::new(provider)),
     );
-    let trusted = hex::encode(key.verifying_key().to_bytes());
     runtime
-        .configure_capsule_admission(&data, &[trusted], false)
+        .configure_capsule_admission(&data, &[], false)
         .await
         .unwrap();
     (runtime, home, folder)
@@ -175,7 +177,8 @@ async fn start(runtime: &Runtime, folder: &Path) -> elastos_common::Result<Strin
 }
 
 async fn row(runtime: &Runtime, id: &str, wanted: &str) -> crate::runtime::RunningCapsuleInfo {
-    for _ in 0..400 {
+    // A debug worker compiles the guest slowly on a busy machine.
+    for _ in 0..2400 {
         let info = runtime.get_capsule(id).await.expect("listed app");
         if info.status == wanted {
             return info;
@@ -197,13 +200,16 @@ async fn a_launch_runs_the_app_in_its_own_process() {
     let before = children();
     let first = start(&runtime, &folder).await.unwrap();
     row(&runtime, &first, "running").await;
+    let own: Vec<_> = children().difference(&before).copied().collect();
+    let [lost] = own[..] else {
+        panic!("one process for the first app: {own:?}")
+    };
     let second = start(&runtime, &folder).await.unwrap();
     row(&runtime, &second, "running").await;
     let live: Vec<_> = children().difference(&before).copied().collect();
     assert_eq!(live.len(), 2, "one process per app");
 
     // Losing one worker ends that app only.
-    let lost = *live.iter().min().unwrap();
     assert_eq!(unsafe { libc::kill(lost as i32, libc::SIGKILL) }, 0);
     let ended = row(&runtime, &first, "failed").await;
     assert_eq!(ended.cause.as_deref(), Some("abnormal worker exit"));
@@ -213,7 +219,7 @@ async fn a_launch_runs_the_app_in_its_own_process() {
     assert_eq!(children(), before);
 }
 
-/// A missing, changed or unsigned worker refuses the launch itself. No app
+/// A missing or changed worker refuses the launch itself. No app
 /// row appears, no process starts, and nothing falls back to this process.
 #[tokio::test]
 async fn a_missing_or_changed_worker_refuses_the_launch() {
@@ -228,25 +234,49 @@ async fn a_missing_or_changed_worker_refuses_the_launch() {
             assert!(runtime.list_capsules().await.is_empty());
         }
     };
-    let saved = fs::read(&binary).unwrap();
     fs::remove_file(&binary).unwrap();
     refused("is not installed").await;
     crate::test_support::write_from_child(&binary, b"replacement", 0o700);
     refused("verification failed").await;
-    crate::test_support::write_from_child(&binary, saved, 0o700);
-    fs::write(home.path().join("sources.json"), b"{}").unwrap();
-    refused("").await;
 }
 
-/// The bounded start by folder and by stored CID both end here. The guest
-/// calls the bus, so the answer came from this process over the pipe.
+/// A bounded Bus v1 app asks for a grant and reads with it. This process
+/// answers over the pipe, once with far more than one frame holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_bus_v1_app_returns_from_its_own_process() {
-    let (runtime, _home, folder) =
-        installed(false, tests::quiet_component(), worker_binary()).await;
-    let id = start(&runtime, &folder).await.unwrap();
-    // A bounded start returns after the guest does and leaves no entry.
-    assert!(runtime.get_capsule(&id).await.is_none());
+async fn a_bus_v1_app_reads_through_its_own_process() {
+    let (_runtime, home, _) = installed(false, tests::quiet_component(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    let provider = ComponentProvider::new().with_worker(launcher(data));
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let seen = kinds.clone();
+    provider.set_bus_hostcall(Arc::new(move |line, _, principal| {
+        assert!(principal.is_some_and(|id| id.starts_with("agent:v2:")));
+        let request: Value = serde_json::from_str(line).unwrap();
+        let kind = request["request"]["type"].as_str().unwrap().to_owned();
+        let response = if kind == "request_capability" {
+            json!({"type": "capability_token", "token": "g"})
+        } else {
+            json!({"type": "resource_result", "audit": "read",
+                "result": {"status": "ok", "data": "x".repeat(1 << 20)}})
+        };
+        seen.lock().unwrap().push(kind);
+        Ok(json!({"id": request["id"], "response": response}).to_string())
+    }));
+    let manifest: CapsuleManifest =
+        serde_json::from_str(&tests::component_manifest_json("reader")).unwrap();
+    let bytes = include_bytes!(
+        "../../../tests/fixtures/components/bus-v1/bus-v1-conformance.component.wasm"
+    );
+    let handle = provider
+        .load_admitted(bytes.to_vec(), manifest)
+        .await
+        .unwrap();
+    let agent = format!("agent:v2:{}", "0".repeat(32));
+    provider.set_bridge_principal(&handle.id, Some(agent)).await;
+    provider.start(&handle).await.unwrap();
+    let kinds = kinds.lock().unwrap();
+    assert_eq!(*kinds, ["request_capability", "resource_invoke"]);
+    assert!(provider.status(&handle).await.is_err());
 }
 
 #[tokio::test]

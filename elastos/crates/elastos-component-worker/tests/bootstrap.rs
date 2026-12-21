@@ -485,6 +485,7 @@ fn v2_bytes(case: &str) -> Vec<u8> {
             .replace("local.get $stream", "i32.const 0"),
         // The same callable clock import runs in v2_sleep_past_the_run_deadline_returns.
         "import" => include_str!("../../../tests/fixtures/components/v2-sleep.wat").to_owned(),
+        "app" => include_str!("../../../tests/fixtures/components/v2-journey.wat").to_owned(),
         "parked" | "broken_pipe" | "home_park" | "eof" | "partial" | "wrong" => {
             return wat::parse_str(source).unwrap()
         }
@@ -786,7 +787,128 @@ where
     close(channel);
     let mut run = record("run", 2);
     run["bus"] = json!(bus);
+    if case == "app" {
+        run["calls"] = json!(true);
+    }
     write_load(channel, run).await;
+}
+
+async fn send_app(channel: &mut (impl tokio::io::AsyncWrite + Unpin), json: &serde_json::Value) {
+    send_app_with(channel, json, &[]).await
+}
+
+async fn send_app_with(
+    channel: &mut (impl tokio::io::AsyncWrite + Unpin),
+    json: &serde_json::Value,
+    bytes: &[u8],
+) {
+    use elastos_common::worker_load::app::{next_frame, pack};
+    use tokio::io::AsyncWriteExt;
+    let (message, mut sent) = (pack(json, bytes).unwrap(), 0);
+    while sent < message.len() {
+        channel
+            .write_all(&next_frame(&message, &mut sent))
+            .await
+            .unwrap();
+    }
+    channel.flush().await.unwrap();
+}
+
+async fn read_app(channel: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_json::Value {
+    use elastos_common::worker_load::app::{unpack, Assembly};
+    use tokio::io::AsyncReadExt;
+    let mut inbox = Assembly::default();
+    loop {
+        let size = channel.read_u32().await.unwrap() as usize;
+        let mut body = vec![0; size];
+        channel.read_exact(&mut body).await.unwrap();
+        if let Some(message) = inbox.push(&body).unwrap() {
+            return unpack(message).unwrap().0;
+        }
+    }
+}
+
+/// The whole bus under the real fence. The guest asks, reads, shows a picture
+/// and hears events. This process answers, as Home does.
+#[tokio::test]
+async fn confined_v2_app_calls_home() {
+    use serde_json::json;
+    let (_data, worker) = confined_worker(Path::new(WORKER)).await;
+    let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
+    let mut channel = worker.into_worker_channel().unwrap();
+    let run = async {
+        loaded_then(&mut channel, 2, "app", |_| {}).await;
+        send_app(
+            &mut channel,
+            &json!({"start": {"principal": "person", "capsule": "app", "session": "live",
+                "device": null, "cid": null, "sealed": false}}),
+        )
+        .await;
+        let mut ready = read_loaded(&mut channel).await;
+        assert_eq!(ready["op"], "guest_ready");
+
+        let asked = read_app(&mut channel).await;
+        assert_eq!(asked["ask"]["ask"]["request"]["actions"], json!(["read"]));
+        let grant = json!({"granted": {"id": "g", "expires_at_ms": null}});
+        send_app(&mut channel, &json!({"answer": {"id": 1, "answer": grant}})).await;
+
+        let asked = read_app(&mut channel).await;
+        assert_eq!(asked["ask"]["ask"]["invoke"]["grant"], "g");
+        let read = json!({"invoked": {"status": "ok", "audit": "read"}});
+        let answer = json!({"answer": {"id": 2, "answer": read}});
+        send_app_with(&mut channel, &answer, b"\x89PNG\r\n\x1a\n").await;
+
+        let asked = read_app(&mut channel).await;
+        let blocks = &asked["ask"]["ask"]["present"]["blocks"];
+        assert_eq!(blocks[0]["Image"]["grant"], "g");
+        let shown = json!({"answer": {"id": 3, "answer": {"presented": {}}}});
+        send_app(&mut channel, &shown).await;
+        send_app(&mut channel, &json!({"event": {"grant_revoked": "g"}})).await;
+
+        // The guest shows its picture again. Home refuses, as it should.
+        let asked = read_app(&mut channel).await;
+        assert_eq!(asked["ask"]["id"], 4);
+        let denied = json!({"refused": {"why": "denied", "message": "the grant is closed"}});
+        send_app(
+            &mut channel,
+            &json!({"answer": {"id": 4, "answer": denied}}),
+        )
+        .await;
+        ready["op"] = json!("stop");
+        ready["seq"] = json!(3);
+        write_load(&mut channel, ready).await;
+        let end = read_loaded(&mut channel).await;
+        assert_eq!(end["op"], "ended");
+        assert!(
+            matches!(end["outcome"].as_str(), Some("stopped" | "returned")),
+            "{end}"
+        );
+        assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
+    };
+    let bound = std::time::Duration::from_secs(20);
+    tokio::time::timeout(bound, run).await.unwrap();
+}
+
+/// A first message that does not say who the app runs for starts no guest.
+#[tokio::test]
+async fn an_app_without_its_start_message_never_runs() {
+    use serde_json::json;
+    for first in [
+        json!({"event": "opened"}),
+        json!({"revoked_all": {}}),
+        json!({"start": {"capsule": "app"}}),
+    ] {
+        let (mut child, input, output) = ready_worker().await;
+        let mut channel = tokio::io::join(output, input);
+        loaded_then(&mut channel, 2, "app", |_| {}).await;
+        send_app(&mut channel, &first).await;
+        let mut left = Vec::new();
+        let read = tokio::io::AsyncReadExt::read_to_end(&mut channel, &mut left);
+        let bound = std::time::Duration::from_secs(7);
+        tokio::time::timeout(bound, read).await.unwrap().unwrap();
+        assert!(left.is_empty(), "the worker went on after {first}");
+        assert!(!child.wait().await.unwrap().success());
+    }
 }
 
 #[tokio::test]

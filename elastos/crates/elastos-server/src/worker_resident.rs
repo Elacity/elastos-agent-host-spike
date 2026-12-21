@@ -475,6 +475,8 @@ async fn drive_until_reap<T: AsyncRead + AsyncWrite + Unpin>(
                         ensure!(notify.send(()).is_ok(), "start caller left");
                     }
                     Event::Ended(result) => {
+                        let whole = pump.as_ref().is_none_or(|p| !p.inbox.is_partial());
+                        ensure!(whole, "app message cut off by Ended");
                         // Reserve the sequence now. The limit bit waits for
                         // EOF and a zero exit in `finish`.
                         request.order.observe_process_exit();

@@ -54,6 +54,10 @@ pub const GATEWAY_OWNED_HOME_TERMINAL_ENV: &str = "ELASTOS_GATEWAY_OWNED_HOME_TE
 const MANAGED_RUNTIME_REQUIRED_NATIVE_PROVIDERS: &[&str] = &["localhost-provider", "did-provider"];
 #[cfg(any(unix, test))]
 const MANAGED_RUNTIME_REQUIRED_COMPONENTS: &[&str] = &[];
+/// Runs each app in its own process. The child Runtime starts it, so the child
+/// needs its own copy. Without one the rest of Home still starts.
+#[cfg(any(unix, test))]
+const APP_WORKER: &str = "elastos-component-worker";
 
 #[cfg(any(unix, test))]
 enum ManagedRuntimeStart {
@@ -708,6 +712,27 @@ fn sync_managed_runtime_child_components_manifest(
     }
     for (name, parent_binary) in verified_binaries {
         std::fs::copy(parent_binary, child_bin_dir.join(name))?;
+    }
+    let parent_worker = parent_data_dir.join("bin").join(APP_WORKER);
+    let child_worker = child_bin_dir.join(APP_WORKER);
+    match crate::binaries::verify_component_binary_with_data_dir(
+        parent_data_dir,
+        APP_WORKER,
+        &parent_worker,
+    ) {
+        Ok(()) => {
+            std::fs::copy(parent_worker, child_worker)?;
+        }
+        Err(error) => {
+            // No earlier copy outlives the parent's. Each app launch is refused.
+            match std::fs::remove_file(child_worker) {
+                Err(remove) if remove.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(remove.into())
+                }
+                _ => {}
+            }
+            eprintln!("Apps cannot start: {error:#}");
+        }
     }
     match crate::setup::installed_release_source(parent_data_dir)? {
         Some(source) => {
@@ -2612,6 +2637,39 @@ mod tests {
         );
         assert!(!child_data_dir.join("model-catalog.json").exists());
     }
+
+    /// Home opens apps in the child Runtime, so that one needs the app worker.
+    /// A changed parent copy is not passed on, and an earlier copy goes.
+    #[test]
+    fn subordinate_managed_runtime_gets_only_a_verified_app_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = managed_runtime_child_home_dir(tmp.path(), RUNTIME_KIND_MANAGED_HOME);
+        let bytes = write_managed_runtime_parent_support_artifacts(tmp.path());
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut row = manifest["external"]["shell"].clone();
+        row["install_path"] = serde_json::json!(format!("bin/{APP_WORKER}"));
+        for info in row["platforms"].as_object_mut().unwrap().values_mut() {
+            info["checksum"] = serde_json::json!(format!("sha256:{}", sha256_bytes(b"worker")));
+            info["install_path"] = serde_json::json!(format!("bin/{APP_WORKER}"));
+        }
+        manifest["external"][APP_WORKER] = row;
+        std::fs::write(tmp.path().join("components.json"), manifest.to_string()).unwrap();
+        let parent = tmp.path().join("bin").join(APP_WORKER);
+        let child = managed_runtime_child_data_dir(&home)
+            .join("bin")
+            .join(APP_WORKER);
+
+        std::fs::write(&parent, b"worker").unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert_eq!(std::fs::read(&child).unwrap(), b"worker");
+        std::fs::write(&parent, b"changed").unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert!(!child.exists());
+        std::fs::remove_file(&parent).unwrap();
+        sync_managed_runtime_child_components_manifest(tmp.path(), &home).unwrap();
+        assert!(!child.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn subordinate_managed_runtime_copies_signed_model_catalog_into_child_data_dir() {
