@@ -942,11 +942,22 @@ impl TestingOpenRead {
 }
 
 impl ComponentProvider {
-    pub fn new() -> Self {
-        Self::with_host_state(Arc::new(HostState::new()))
+    /// Every app gets its own process, started by `launcher`. This is the only
+    /// provider a program people install can build.
+    pub fn in_workers(launcher: WorkerLauncher) -> Self {
+        let provider = Self::with_host_state(Arc::default());
+        let _ = provider.worker_launcher.set(launcher);
+        provider
     }
 
-    pub fn with_host_state(host_state: Arc<HostState>) -> Self {
+    /// Runs apps inside the calling process. Test builds only, so a product
+    /// path that forgets the launcher does not compile.
+    #[cfg(any(test, feature = "test-fixtures", feature = "test-hooks"))]
+    pub fn new() -> Self {
+        Self::with_host_state(Arc::default())
+    }
+
+    fn with_host_state(host_state: Arc<HostState>) -> Self {
         Self {
             instances: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
@@ -978,12 +989,6 @@ impl ComponentProvider {
     #[cfg(test)]
     fn with_resident_cap(mut self, cap: usize) -> Self {
         self.v2_resident_cap = cap;
-        self
-    }
-
-    /// Run every app in its own process, started by `launcher`.
-    pub fn with_worker(self, launcher: WorkerLauncher) -> Self {
-        let _ = self.worker_launcher.set(launcher);
         self
     }
 
@@ -3543,6 +3548,7 @@ impl Drop for ComponentProvider {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures", feature = "test-hooks"))]
 impl Default for ComponentProvider {
     fn default() -> Self {
         Self::new()

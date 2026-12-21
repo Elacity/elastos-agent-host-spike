@@ -15,7 +15,9 @@ use elastos_common::worker_load::{
     body_length, Admitted, Load, Loaded, MAX_CHUNK_BYTES, MAX_TOTAL_BYTES,
 };
 use elastos_common::ProviderAuthority;
-use elastos_compute::providers::{DriverCause, WorkerJob, WorkerLauncher, WorkerStart};
+use elastos_compute::providers::{
+    ComponentProvider, DriverCause, WorkerJob, WorkerLauncher, WorkerStart,
+};
 use elastos_runtime::provider::{bridge::WorkerChannel, CheckedExecutable, ProviderBridge};
 use futures_util::future::Either;
 use rand::RngCore;
@@ -27,7 +29,12 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) async fn load(home: PathBuf, bytes: Vec<u8>) -> Result<Loaded> {
     load_only(spawn(&home, &admit(&home)?, bytes, None).await?)
 }
@@ -60,6 +67,11 @@ pub(super) fn resident_result(result: Completion) -> std::result::Result<Outcome
 }
 
 const WORKER: &str = "elastos-component-worker";
+
+/// The provider each of this Home's Runtimes uses for its apps.
+pub fn app_provider(home: &Path) -> ComponentProvider {
+    ComponentProvider::in_workers(launcher(home.to_path_buf()))
+}
 
 /// Every app of this Home runs in a process this returns. The worker is
 /// checked before the app is accepted, so a missing or changed one refuses the

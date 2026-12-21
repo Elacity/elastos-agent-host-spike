@@ -4,13 +4,15 @@
 Build the shipped programs first, with no test features, from elastos/:
   cargo build --locked --release -p elastos-server -p elastos-component-worker
   cargo build --locked --release --manifest-path capsules/localhost-provider/Cargo.toml
-Then run this file. ELASTOS_ACCEPTANCE_BIN names the folder with the three
+  cargo build --locked --release --manifest-path ../capsules/did-provider/Cargo.toml
+Then run this file. ELASTOS_ACCEPTANCE_BIN names the folder with the four
 programs when they are not in one target folder.
 """
 import hashlib
 import importlib.util
 import json
 import os
+import pty
 from pathlib import Path
 import shutil
 import signal
@@ -18,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -73,7 +76,7 @@ class InstalledHome(unittest.TestCase):
         self.worker_digest = hashlib.sha256((BIN / WORKER).read_bytes()).hexdigest()
         template = json.loads((ROOT / "components.json").read_text())
         manifest = {"external": {}, "profiles": {}, "capsules": {}}
-        for name in (WORKER, "localhost-provider"):
+        for name in (WORKER, "localhost-provider", "did-provider"):
             target = self.data / "bin" / name
             shutil.copyfile(BIN / name, target)
             target.chmod(0o700)
@@ -137,12 +140,47 @@ class InstalledHome(unittest.TestCase):
              str(self.data / "storage")], env=self.environment(), cwd=self.home, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         self.addCleanup(self.end_host)
-        coords = self.data / "runtime-coords.json"
+        self.attach("runtime-coords.json")
+
+    def open_home(self):
+        """`elastos home` in a terminal. It starts the child Runtime that runs
+        the apps a person opens, in a data folder of its own."""
+        ours, theirs = pty.openpty()
+        self.addCleanup(os.close, ours)
+        self.host = subprocess.Popen(
+            [str(self.runtime), "home"], env={**self.environment(), "TERM": "xterm"}, cwd=self.home,
+            stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True)
+        os.close(theirs)
+        self.addCleanup(self.end_host)
+        screen = open(self.home / "serve.log", "wb", buffering=0)
+        self.addCleanup(screen.close)
+
+        def drain():
+            try:
+                while True:
+                    screen.write(os.read(ours, 65536))
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=drain, daemon=True).start()
+        self.attach("home-runtime-coords.json")
+        self.addCleanup(self.end_child, self.child)
+
+    @staticmethod
+    def end_child(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def attach(self, name):
+        coords = self.data / name
 
         def attached():
             self.assertIsNone(self.host.poll(), self.log())
             try:
                 found = json.loads(coords.read_text())
+                self.child = found["pid"]
                 self.api, self.token = found["api_url"].rstrip("/"), None
                 reply = self.http("POST", "/api/auth/attach",
                                   {"secret": found["attach_secret"], "scope": "shell"})[1]
@@ -150,7 +188,8 @@ class InstalledHome(unittest.TestCase):
             except (OSError, ValueError, KeyError, TypeError):
                 return None
 
-        self.token = until("the Runtime", attached)
+        self.token = until("the Runtime", attached, 120)
+        self.before = set(self.family())
 
     def end_host(self):
         if self.host.poll() is None:
@@ -197,43 +236,56 @@ class InstalledHome(unittest.TestCase):
         until("the app to run", check)
 
     def family(self):
-        """Every process below this Home, however the launcher nests it."""
+        """Every process below this Runtime, however the launcher nests it."""
         rows = processes()
-        family = {self.host.pid}
+        family = {self.child}
         while True:
             more = {pid for pid, parent, _ in rows if parent in family} - family
             if not more:
                 break
             family |= more
-        return {pid: command for pid, _, command in rows if pid in family - {self.host.pid}}
+        return {pid: command for pid, _, command in rows if pid in family - {self.child}}
 
     def workers(self):
-        """The processes that run the installed worker's exact bytes. A Mac
-        starts a private checked copy, so its name says nothing."""
+        """A Mac starts a private checked copy, so the bytes it runs name the
+        worker. Linux hides those of a protected process, so there it is each
+        process that appeared after this Runtime was ready."""
+        family = self.family()
+        if sys.platform == "linux":
+            return {pid: command for pid, command in family.items() if pid not in self.before}
         found = {}
-        for pid, command in self.family().items():
-            program = Path(f"/proc/{pid}/exe" if sys.platform == "linux" else command)
+        for pid, command in family.items():
             try:
-                if hashlib.sha256(program.read_bytes()).hexdigest() == self.worker_digest:
+                if hashlib.sha256(Path(command).read_bytes()).hexdigest() == self.worker_digest:
                     found[pid] = command
             except OSError:
                 pass  # It ended, or it is another program's child.
         return found
 
     def assert_key_free(self, pid, command):
-        """The worker process holds three pipes and nothing of this Home."""
+        """The worker holds three pipes and nothing of this Home."""
         if sys.platform == "linux":
-            opened = {int(fd.name): os.readlink(fd) for fd in Path(f"/proc/{pid}/fd").iterdir()}
-            self.assertLessEqual(set(opened), {0, 1, 2}, opened)
+            status = dict(line.split(":\t", 1) for line in
+                          Path(f"/proc/{pid}/status").read_text().splitlines() if ":\t" in line)
+            self.assertEqual((status["Seccomp"], status["NoNewPrivs"]), ("2", "1"))
+            if os.getuid():
+                # The process refuses inspection, so a test of this user cannot
+                # read more. bootstrap.rs checks its descriptors from inside.
+                for name in ("environ", "fd"):
+                    path = Path(f"/proc/{pid}/{name}")
+                    with self.assertRaises(PermissionError):
+                        os.listdir(path) if name == "fd" else path.read_bytes()
+                return
+            opened = {fd.name for fd in Path(f"/proc/{pid}/fd").iterdir()}
             environment = Path(f"/proc/{pid}/environ").read_bytes()
         else:
             rows = subprocess.run(["lsof", "-nP", "-a", "-p", str(pid), "-d", "0-999", "-Fftn"],
                                   capture_output=True, text=True).stdout
             opened = {row[1:] for row in rows.splitlines() if row.startswith("f")}
-            self.assertLessEqual(opened, {"0", "1", "2"}, rows)
-            self.assertNotIn(str(self.data / "identity"), rows)
             environment = subprocess.run(["ps", "-Eww", "-o", "command=", "-p", str(pid)],
                                          capture_output=True).stdout
+        self.assertTrue(opened, "no descriptor was listed")
+        self.assertLessEqual(opened, {"0", "1", "2"})
         environment = environment.replace(command.encode(), b"")
         for secret in (str(self.home), "ELASTOS_", "HOME="):
             self.assertNotIn(secret.encode(), environment)
@@ -242,11 +294,11 @@ class InstalledHome(unittest.TestCase):
         """The Runtime has no app thread. Only a worker compiles or runs one."""
         if sys.platform == "linux":
             names = [(task / "comm").read_text().strip()
-                     for task in Path(f"/proc/{self.host.pid}/task").iterdir()]
+                     for task in Path(f"/proc/{self.child}/task").iterdir()]
         else:
-            names = subprocess.run(["sample", str(self.host.pid), "1", "-mayDie"],
+            names = subprocess.run(["sample", str(self.child), "1", "-mayDie"],
                                    capture_output=True, text=True).stdout.splitlines()
-            self.assertTrue(names, "sample gave no threads")
+            self.assertTrue([name for name in names if "Thread_" in name], "sample listed no thread")
         self.assertFalse([name for name in names if "component-v2" in name or "component-deadline" in name])
 
     def test_an_app_runs_in_its_own_key_free_process(self):
@@ -290,6 +342,17 @@ class InstalledHome(unittest.TestCase):
         os.kill(self.host.pid, signal.SIGKILL)
         self.host.wait()
         until("the last worker to end", lambda: all(row[0] != last for row in processes()), 10)
+
+    def test_an_app_opened_from_home_runs_in_its_own_process(self):
+        self.open_home()
+        self.assertNotEqual(self.child, self.host.pid, "Home runs apps in a child Runtime")
+        status, opened = self.launch()
+        self.assertEqual(status, 200, f"{opened} {self.log()}")
+        self.running(opened["id"])
+        self.assertEqual(len(self.workers()), 1, self.family())
+        pid, = self.workers()
+        self.assert_key_free(pid, self.workers()[pid])
+        self.assert_no_guest_here()
 
     def test_a_missing_or_changed_worker_refuses_the_launch(self):
         self.serve()

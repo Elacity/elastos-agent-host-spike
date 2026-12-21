@@ -128,7 +128,7 @@ async fn installed(
     let storage = elastos_storage::providers::LocalFSProvider::new(data.join("storage"))
         .await
         .unwrap();
-    let provider = ComponentProvider::new().with_worker(launcher(data.clone()));
+    let provider = ComponentProvider::in_workers(launcher(data.clone()));
     let runtime = Runtime::with_providers_and_component(
         Arc::new(storage),
         Vec::new(),
@@ -246,7 +246,7 @@ async fn a_missing_or_changed_worker_refuses_the_launch() {
 async fn a_bus_v1_app_reads_through_its_own_process() {
     let (_runtime, home, _) = installed(false, tests::quiet_component(), worker_binary()).await;
     let data = home.path().canonicalize().unwrap();
-    let provider = ComponentProvider::new().with_worker(launcher(data));
+    let provider = ComponentProvider::in_workers(launcher(data));
     let kinds = Arc::new(Mutex::new(Vec::new()));
     let seen = kinds.clone();
     provider.set_bus_hostcall(Arc::new(move |line, _, principal| {
@@ -472,5 +472,26 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
         assert_eq!(children(), before);
         assert!(provider.status(&handle).await.is_err());
     }
+    Ok(())
+}
+
+/// The agent Runtime inside Home is a second Runtime. Its apps leave that
+/// process too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_runtime_runs_a_guest_in_its_own_process() -> anyhow::Result<()> {
+    let name = "worker_load_installed_tests::the_agent_runtime_runs_a_guest_in_its_own_process";
+    if !crate::binaries::run_isolated(name) {
+        return Ok(());
+    }
+    let (_runtime, home, folder) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize()?;
+    let provider = crate::api::agent_plane::app_provider(&data);
+    let manifest = serde_json::from_slice(&fs::read(folder.join("capsule.json"))?)?;
+    let before = children();
+    let handle = provider.load_admitted(parked_guest(), manifest).await?;
+    provider.start(&handle).await?;
+    assert_eq!(children().difference(&before).count(), 1);
+    provider.stop(&handle).await?;
+    assert_eq!(children(), before);
     Ok(())
 }

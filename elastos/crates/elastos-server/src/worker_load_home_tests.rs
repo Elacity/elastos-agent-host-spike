@@ -1426,3 +1426,53 @@ async fn clean_status_at_grace_without_ended_stays_unconfirmed() -> Result<()> {
     owner.await?;
     Ok(())
 }
+
+/// The two test owners behave as named on every system: one kills at once and
+/// sends no Stop, the other leaves Stop unfinished until grace ends.
+#[tokio::test(start_paused = true)]
+async fn test_owners_lose_or_stall_the_worker() -> Result<()> {
+    use elastos_common::worker_load::Event::GuestReady;
+    for mode in [TestStop::LoseWorker, TestStop::Stall] {
+        let (io, mut peer) = duplex(4096);
+        let (sender, exit) = watch::channel(None);
+        let (done, result) = oneshot::channel();
+        let json = crate::runtime::tests::component_manifest_json("app");
+        let (run, start, control) = request(json.as_bytes(), mode)?;
+        let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
+        let bytes = vec![42];
+        let task = tokio::spawn(super::exchange_load(
+            io,
+            exit,
+            bytes,
+            Some(run),
+            done,
+            move |_| signal.send(()).unwrap(),
+        ));
+        let ack = ack(receive(&mut peer).await);
+        let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
+        peer.write_all(&frame(ack)).await?;
+        control_frame(&mut peer).await;
+        let mut ready = Vec::new();
+        receipt.write_event(&mut ready, 2, GuestReady)?;
+        peer.write_all(&ready).await?;
+        start.await?;
+        let at = Instant::now();
+        control.send(at).unwrap();
+        assert_eq!(killed.recv().await, Some(()));
+        let waited = if mode == TestStop::Stall { 1 } else { 0 };
+        assert_eq!(at.elapsed().as_secs(), waited);
+        sender.send_replace(Some(libc::SIGKILL));
+        peer.shutdown().await?;
+        let result = result.await?;
+        if mode == TestStop::Stall {
+            assert!(matches!(result?, Either::Right(Outcome::Stopped)));
+        } else {
+            assert!(result.is_err());
+        }
+        task.await?;
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).await?;
+        assert_eq!(sent.is_empty(), mode == TestStop::LoseWorker);
+    }
+    Ok(())
+}

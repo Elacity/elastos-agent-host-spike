@@ -2831,14 +2831,12 @@ pub(crate) async fn create_folder_runtime(
 /// Every app runs in its own worker process, never in this one.
 fn app_component_provider(data_dir: &std::path::Path) -> ComponentProvider {
     #[cfg(unix)]
-    return ComponentProvider::new().with_worker(elastos_server::worker_load_home::launcher(
-        data_dir.to_path_buf(),
-    ));
+    return elastos_server::worker_load_home::app_provider(data_dir);
     // No confined worker exists on this system, so an app is refused here.
     #[cfg(not(unix))]
     {
         let _ = data_dir;
-        ComponentProvider::new().with_worker(Arc::new(|| {
+        ComponentProvider::in_workers(Arc::new(|| {
             Box::pin(async { Err("it is not available on this system".into()) })
         }))
     }

@@ -1266,6 +1266,17 @@ async fn start_owned(
     started
 }
 
+/// Agents run in their own processes too. Most agent tests use a Home with no
+/// installed worker, and run their guests here instead.
+#[cfg(unix)]
+pub(crate) fn app_provider(data_dir: &Path) -> elastos_compute::providers::ComponentProvider {
+    #[cfg(test)]
+    if !data_dir.join("bin/elastos-component-worker").exists() {
+        return elastos_compute::providers::ComponentProvider::new();
+    }
+    crate::worker_load_home::app_provider(data_dir)
+}
+
 #[cfg(unix)]
 async fn listen(
     data_dir: PathBuf,
@@ -1280,9 +1291,7 @@ async fn listen(
     let mut runtime = crate::runtime::Runtime::with_providers_and_component(
         storage,
         Vec::new(),
-        Some(std::sync::Arc::new(
-            elastos_compute::providers::ComponentProvider::new(),
-        )),
+        Some(std::sync::Arc::new(app_provider(&data_dir))),
     );
     runtime.bind_home_epoch(home_start_epoch(&data_dir));
     // This Home already has the one plan book. A second Runtime, including a

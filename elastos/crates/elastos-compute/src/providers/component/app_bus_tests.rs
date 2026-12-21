@@ -58,7 +58,7 @@ async fn join_ends(mut job: WorkerJob) -> WorkerEnd {
 }
 
 fn joined() -> ComponentProvider {
-    ComponentProvider::new().with_worker(Arc::new(|| {
+    ComponentProvider::in_workers(Arc::new(|| {
         Box::pin(async {
             let start: WorkerStart = Box::new(|job| Box::pin(join_ends(job)));
             Ok(start)
