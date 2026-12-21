@@ -607,6 +607,16 @@ impl ObjectProviderRequest {
         matches!(self, Self::Buy { .. } | Self::BuyOffer { .. })
     }
 
+    fn require_helper_route(&self) -> anyhow::Result<()> {
+        match self.route() {
+            ObjectOpRoute::Coordinator => {
+                bail!("library content operation requires Runtime content coordinator")
+            }
+            ObjectOpRoute::SpacesOnly => bail!("library sync is only supported for Spaces objects"),
+            ObjectOpRoute::Helper => Ok(()),
+        }
+    }
+
     fn route(&self) -> ObjectOpRoute {
         match self {
             Self::Publish { .. }
@@ -1026,15 +1036,7 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<ObjectLine> {
     let mut request: Value = serde_json::from_str(line)?;
     let op = Op::deserialize(&request)?;
     // Coordinator ops stay in Runtime. Refuse before Auth or key unwrap.
-    match op.route() {
-        ObjectOpRoute::Coordinator => {
-            anyhow::bail!("library content operation requires Runtime content coordinator");
-        }
-        ObjectOpRoute::SpacesOnly => {
-            anyhow::bail!("library sync is only supported for Spaces objects");
-        }
-        ObjectOpRoute::Helper => {}
-    }
+    op.require_helper_route()?;
     let principal = op.principal_id();
     let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
     let root = resolved.localhost_root();
@@ -1248,17 +1250,28 @@ fn dispatch_object_request(data_dir: &Path, request: std::borrow::Cow<'_, Value>
     if elastos_identity::object_helper_process() {
         return handle_admitted_object_request(data_dir, request.into_owned());
     }
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     {
         admitted_local_request(data_dir, &request)
     }
-    #[cfg(not(any(unix, test)))]
+    #[cfg(not(unix))]
     {
-        provider_error(
-            "library_error",
-            "Object storage is unavailable on this platform",
-        )
+        unsupported_object_request(&request)
     }
+}
+
+#[cfg(any(not(unix), test))]
+fn unsupported_object_request(request: &Value) -> Value {
+    let Ok(op) = ObjectProviderRequest::deserialize(request) else {
+        return provider_error("invalid_request", "Invalid object request");
+    };
+    if let Err(error) = op.require_helper_route() {
+        return provider_error_from("library_error", &error);
+    }
+    provider_error(
+        "library_error",
+        "Object storage is unavailable on this platform",
+    )
 }
 
 #[cfg(test)]
@@ -17215,6 +17228,46 @@ mod r5a_tests {
         .unwrap();
         assert_eq!(std::fs::read(&sibling_path).unwrap(), b"archive sibling");
         assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+    }
+
+    #[test]
+    fn unsupported_object_storage_preserves_runtime_and_spaces_refusals() {
+        let home = tempfile::tempdir().unwrap();
+        for (op, message) in [
+            (
+                "publish",
+                "library content operation requires Runtime content coordinator",
+            ),
+            ("sync", "library sync is only supported for Spaces objects"),
+            ("stat", "Object storage is unavailable on this platform"),
+        ] {
+            let request = json!({
+                "op": op, "principal_id": "alice",
+                "uri": "localhost://Users/alice/Documents/file.txt"
+            });
+            let expected = json!({"status":"error", "code":"library_error", "message":message});
+            assert_eq!(unsupported_object_request(&request), expected, "{op}");
+            if !cfg!(unix) || op != "stat" {
+                assert_eq!(
+                    handle_object_provider_raw_request(home.path(), &request),
+                    expected
+                );
+                assert_eq!(
+                    handle_owned_object_provider_request(home.path(), request),
+                    expected
+                );
+            }
+        }
+        assert!(home.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn unsupported_object_storage_refuses_malformed_publish_before_routing() {
+        let missing_uri = json!({"op":"publish", "principal_id":"alice"});
+        assert_eq!(
+            unsupported_object_request(&missing_uri),
+            json!({"status":"error", "code":"invalid_request", "message":"Invalid object request"})
+        );
     }
 
     #[cfg(unix)]

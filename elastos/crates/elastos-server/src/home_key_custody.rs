@@ -374,6 +374,30 @@ pub struct HomeKeyVault {
 static LOCKS: HomeMutexes = OnceLock::new();
 static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::new(Mutex::default);
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static LOCK_BEFORE_ARCHIVE_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn archive_inspection_reports_locked_when_vault_closes_before_lookup() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    crate::auth::archive_custody::unlock_fixture(dir);
+    assert!(HomeKeyVault::is_unlocked(dir));
+    LOCK_BEFORE_ARCHIVE_LOOKUP.set(true);
+    let state = HomeKeyVault::inspect(dir)?;
+    assert!(matches!(state, HomeKeyState::LockedWrapped(summary) if summary.path.is_file()));
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    assert!(crate::auth::reads::archive_key_state(dir)?.locked);
+    assert!(
+        crate::auth::archive_custody::load_existing_recovery_archive_key(dir)
+            .is_err_and(|error| error.is::<HomeLockedError>())
+    );
+    Ok(())
+}
+
 // Writers serialize startup, authorization and publication. A transition can
 // enter Auth or principal-root mutation, then take the directory flock and
 // finally VAULTS. Readers already holding either mutation lock only take the
@@ -710,11 +734,21 @@ impl HomeKeyVault {
             .clone())
     }
 
-    /// The caller holds the Auth directory lock. Release the vault map before
-    /// reading the envelope. A pending unlock is private to its readiness scan.
+    /// The caller holds the Auth directory lock. Decide locked state and copy
+    /// the keys in one VAULTS lookup, then release the map before decryption.
+    /// A pending unlock is private to its readiness scan.
     #[cfg(unix)]
-    pub(crate) fn wrapped_archive_key(dir: &Path, enc: &Path) -> Result<Key> {
+    pub(crate) fn wrapped_archive_key(
+        dir: &Path,
+        envelope: &WrappedHomeKeyEnvelopeV1,
+    ) -> Result<Option<Key>> {
         let dir = home_key(dir);
+        // Reproduce the removal shared by lock and session expiry at this
+        // exact point without relying on thread scheduling.
+        #[cfg(test)]
+        if LOCK_BEFORE_ARCHIVE_LOOKUP.replace(false) {
+            assert!(Self::remove(&dir));
+        }
         let pending = CHECKING.try_with(|(path, kek, did, archive)| {
             (path == &dir).then(|| (kek.clone(), did.clone(), archive.clone()))
         });
@@ -722,15 +756,17 @@ impl HomeKeyVault {
             keys
         } else {
             let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
-            let vault = vaults.get(&dir).ok_or(HomeLockedError)?;
+            let Some(vault) = vaults.get(&dir) else {
+                return Ok(None);
+            };
             (vault.kek.clone(), vault.did.clone(), vault.archive.clone())
         };
-        let wrapped = WrappedHomeKeyEnvelopeV1::read(enc, "recovery-archive")?.open(&did, &kek)?;
+        let wrapped = envelope.open(&did, &kek)?;
         ensure!(
             wrapped.ct_eq(&archive),
             "the wrapped recovery archive key does not match the open Home key"
         );
-        Ok(archive)
+        Ok(Some(archive))
     }
 
     #[cfg(unix)]

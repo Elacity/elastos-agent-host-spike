@@ -85,13 +85,13 @@ pub(crate) fn inspect_locked(dir: &Path) -> Result<HomeKeyState> {
         envelope
             .validate_structure()
             .map_err(|error| custody(error.to_string()))?;
-        if HomeKeyVault::is_unlocked(dir) {
-            if plain {
+        if plain {
+            if HomeKeyVault::is_unlocked(dir) {
                 return Err(custody(
                     crate::auth_state_files::RECOVERY_ARCHIVE_KEY_PLAINTEXT_BESIDE_ENVELOPE,
                 ));
             }
-            let key = HomeKeyVault::wrapped_archive_key(dir, &enc)?;
+        } else if let Some(key) = HomeKeyVault::wrapped_archive_key(dir, &envelope)? {
             return Ok(HomeKeyState::Unlocked(key));
         }
         // Locked Home with both files is interrupted migration. Startup stays
