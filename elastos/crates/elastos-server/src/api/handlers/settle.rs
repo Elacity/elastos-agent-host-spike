@@ -420,7 +420,7 @@ mod tests {
             .validate(token, session, Action::Write, &resource, None)
             .await
     }
-    #[cfg(unix)]
+
     #[tokio::test]
     async fn settle_and_revoke_settles_only_the_named_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -459,7 +459,7 @@ mod tests {
         let b_check = validate(&state, "session-b", &b_token).await;
         assert_eq!(b_check, Ok(()), "B token still live");
     }
-    #[cfg(unix)]
+
     /// A3-R S3 fix 2 row 1. A revoke whose save fails is returned to the
     /// caller; the token is refused in this process, its request still
     /// settles, and its id is kept in the pending revocation list. The saved
@@ -515,7 +515,7 @@ mod tests {
             );
         }
     }
-    #[cfg(unix)]
+
     /// A3-R S3 fix 2 row 2. A start applies the pending list and keeps it
     /// while the store still cannot save; the first start whose saves
     /// succeed clears it. From then the saved store alone refuses the token,
@@ -614,17 +614,16 @@ mod tests {
     #[tokio::test]
     async fn a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused() {
         if std::env::var_os("SETTLE_CRASH_SUB").is_none() {
-            let cap = tempfile::tempdir().unwrap();
+            let (cap, s) = (tempfile::tempdir().unwrap(), std::time::Duration::from_secs);
             let f = std::fs::File::create(cap.path().join("o")).unwrap();
             let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
             cmd.arg("--exact").env("SETTLE_CRASH_SUB", "1");
             cmd.arg("api::handlers::settle::tests::a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused");
             cmd.process_group(0).stdout(f.try_clone().unwrap());
             let mut ch = elastos_provider_fence::GroupChild::new(cmd.stderr(f).spawn().unwrap());
-            let Ok(st) = tokio::time::timeout(std::time::Duration::from_secs(30), ch.wait()).await
-            else {
-                let _ = (ch.start_kill(), ch.wait().await);
-                panic!("settle crash test timed out after 30s");
+            let Ok(st) = tokio::time::timeout(s(30), ch.wait()).await else {
+                let (k, w) = (ch.start_kill(), tokio::time::timeout(s(5), ch.wait()).await);
+                panic!("settle crash test timed out after 30s (kill={k:?}, wait={w:?})");
             };
             let o = std::fs::read_to_string(cap.path().join("o")).unwrap_or_default();
             return assert!(st.unwrap().success() && o.contains("1 passed"), "{o}");
@@ -635,12 +634,8 @@ mod tests {
         let (_, _, token) = seed(&state, "session-a").await;
         let store_dir_lock = std::fs::File::open(capability_store_dir(dir.path())).unwrap();
         store_dir_lock.lock().unwrap();
-        let (p, m) = (state.pending_store, state.capability_manager);
-        let h = dir.path().to_path_buf();
-        let end = std::thread::spawn(move || {
-            let f = settle_and_revoke(&p, &m, Some(&h), "session-a", "trapped");
-            tokio::runtime::Runtime::new().unwrap().block_on(f)
-        });
+        let (h, f) = (dir.path().to_owned(), tokio::runtime::Runtime::new);
+        let end = std::thread::spawn(move || f().unwrap().block_on(settle_session_a(&state, &h)));
         while !pending_list(dir.path()).contains(token.id()) && !end.is_finished() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -674,7 +669,7 @@ mod tests {
             "a saved revoke leaves the list"
         );
     }
-    #[cfg(unix)]
+
     /// A3-R S3 fix 3 row 2. The pending list holds at most [`PENDING_CAP`]
     /// ids, each once. An id already listed takes no room. An end whose ids
     /// do not fit is reported as not settled and leaves the list as it was,
@@ -737,7 +732,7 @@ mod tests {
             assert!(saved.is_token_revoked(id).await, "the store saved {id}");
         }
     }
-    #[cfg(unix)]
+
     /// A3-R S3 fix 3 row 3. A start applies the list in one pass. An id the
     /// saved store already holds costs no store save and leaves the list; an
     /// id listed twice is applied once, and it stays listed while its save

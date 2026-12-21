@@ -78,11 +78,8 @@ impl CapabilityStore {
     /// the next startup loads the higher epoch and tokens stay revoked.
     pub fn advance_epoch(&self) -> u64 {
         let _g = self.epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let next = match &self.storage_path {
-            Some(p) => write_epoch(p, self.current_epoch(), true),
-            None => Ok(self.current_epoch().saturating_add(1)),
-        };
-        match next {
+        let (c, r) = (self.current_epoch(), self.storage_path.as_deref());
+        match r.map_or_else(|| Ok(c.saturating_add(1)), |p| write_epoch(p, c, true)) {
             Ok(n) => (self.epoch.store(n, Ordering::SeqCst), n).1,
             Err((p, e)) => {
                 tracing::error!("CRITICAL: epoch advance failed: {e}");
@@ -396,7 +393,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn persist_refuses_epoch_symlink_and_leaves_target() {
-        use std::os::unix::fs::PermissionsExt as _;
         let m = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let (d, nr) = (tempdir().unwrap(), "not a regular file");
         let (p, s, u) = (d.path(), open(d.path()), d.path().join("o"));
