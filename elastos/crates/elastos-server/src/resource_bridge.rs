@@ -2629,14 +2629,25 @@ async fn serve_guest_frames(
     ctx: &Option<BridgeContext>,
     frame_timeout: Duration,
 ) {
+    let mut frame = Vec::new();
+    serve_guest_frames_with_buf(reader, writer, ctx, frame_timeout, &mut frame).await;
+}
+
+#[cfg(unix)]
+async fn serve_guest_frames_with_buf(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    writer: impl tokio::io::AsyncWrite + Unpin + Send,
+    ctx: &Option<BridgeContext>,
+    frame_timeout: Duration,
+    frame: &mut Vec<u8>,
+) {
     let mut reader = AsyncFrameReader::<_, TokioInstant>::new(TokioRead(reader));
     let mut writer = TokioWrite(writer);
-    let mut frame = Vec::new();
     loop {
-        let read = read_guest_frame(&mut reader, &mut frame, frame_timeout).await;
+        let read = read_guest_frame(&mut reader, frame, frame_timeout).await;
         let response = match read {
             GuestFrame::Line => {
-                let Ok(line) = std::str::from_utf8(&frame) else {
+                let Ok(line) = std::str::from_utf8(frame) else {
                     tracing::warn!("Resource bridge: invalid UTF-8 frame, closing");
                     break;
                 };
@@ -2676,7 +2687,7 @@ async fn serve_guest_frames(
             }
             GuestFrame::Closed => break,
         };
-        frame = Vec::new();
+        *frame = Vec::new();
 
         let bytes = serialize_bridge_response(response);
         let sent = reader
@@ -3419,6 +3430,49 @@ mod guest_frame_tests {
 
     #[tokio::test]
     async fn guest_frame_zero_idle_frame_memory() {
+        struct BrokenPipeWriter;
+        impl tokio::io::AsyncWrite for BrokenPipeWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Production must drop the 1 MiB frame buffer before write_guest_reply,
+        // even when the loop exits before calling read_guest_frame a second time.
+        let prefix =
+            br#"{"id":7,"request":{"type":"launch_capsule","cid":"QmExample","config":{}}}"#;
+        let mut padded = prefix.to_vec();
+        padded.resize(MAX_RESOURCE_FRAME_BYTES - 1, b' ');
+        padded.push(b'\n');
+        let mut frame = Vec::new();
+        serve_guest_frames_with_buf(
+            padded.as_slice(),
+            BrokenPipeWriter,
+            &None,
+            SHORT,
+            &mut frame,
+        )
+        .await;
+        assert_eq!(frame.capacity(), 0);
+
+        // read_guest_frame must also drop a prior 1 MiB frame buffer on entry
+        // rather than reusing its capacity while waiting or on close.
         let mut input = vec![b'a'; MAX_RESOURCE_FRAME_BYTES - 1];
         input.push(b'\n');
         let mut reader = frame_reader(input.as_slice());
@@ -3428,12 +3482,12 @@ mod guest_frame_tests {
             GuestFrame::Line
         ));
         assert_eq!(line.len(), MAX_RESOURCE_FRAME_BYTES);
-        line = Vec::new();
-        assert_eq!(line.capacity(), 0);
+        assert!(line.capacity() >= MAX_RESOURCE_FRAME_BYTES);
         assert!(matches!(
             read_with(&mut reader, &mut line).await,
             GuestFrame::Closed
         ));
+        assert_eq!(line.capacity(), 0);
         assert_eq!(reader.buffered_len(), 0);
     }
 

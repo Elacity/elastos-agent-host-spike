@@ -534,6 +534,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
           components: clippy
+          targets: x86_64-pc-windows-msvc
       - name: configure Rust compile cache
         if: env.CI_USE_CACHE == 'true'
         uses: ./.github/actions/rust-compile-cache
@@ -551,11 +552,13 @@ jobs:
       - name: cargo clippy
         working-directory: elastos
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # ring's C build has no FreeBSD headers here, so the unsupported dispatch
-      # is compiled on the host with this cfg. The workflow's RUSTFLAGS already
-      # deny warnings; this step adds the cfg and keeps that denial. It also
-      # runs the elastos-server OS-refusal tests under the same cfg, with a
-      # separate --target-dir so the normal build cache stays untouched.
+      # `elastos-common` has no C build and is checked directly against the
+      # non-Unix Windows target (`cfg(unix)` off) under `-D warnings`, including
+      # its test targets. `elastos-runtime` and `elastos-server` depend on C
+      # builds (`aws-lc-rs`, `ring`) that lack cross-target headers here, so
+      # their unsupported-OS arm is also compiled on the host with
+      # `elastos_unsupported_os_check` (keeping `-D warnings`) with a separate
+      # --target-dir so the normal build cache stays untouched.
       # The binary filter covers server_infra. The agent-launch row is a
       # integration test and runs only with the agents feature; exactly one pass
       # is required, so a missing row cannot pass.
@@ -564,6 +567,7 @@ jobs:
       - name: unsupported operating system arm
         working-directory: elastos
         run: |
+          cargo check --locked --target x86_64-pc-windows-msvc -p elastos-common --all-targets
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo check -p elastos-runtime --lib --tests
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.

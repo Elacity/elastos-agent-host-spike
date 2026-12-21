@@ -1739,68 +1739,170 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn frame_limit_sync_worker_timestamp_accuracy() {
+    #[tokio::test]
+    async fn frame_limit_sync_worker_timestamp_accuracy() {
         use std::io::Write;
+        use std::sync::mpsc;
+
+        let (bridge, _) = create_test_bridge().await;
         let (read, mut write) = std::io::pipe().unwrap();
         write
-            .write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{")
+            .write_all(b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n")
             .unwrap();
-        let mut reader = SyncFrameReader::new(NonBlockingFd::new(read).unwrap());
-        match map_outcome(reader.next_frame(&POLICY)) {
-            BoundedLine::Line(_) => {}
-            _ => panic!("first frame was not a line"),
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        // Send the second frame's opening byte 1.5s into a 6s reply write so
+        // the spawn_blocking watch worker observes and stamps it before handing
+        // the reader back to process_lines for the next blocking read.
+        let feeder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let sent_at = std::time::Instant::now();
+            write.write_all(b"{").unwrap();
+            let _ = sent_tx.send(sent_at);
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(21));
+            drop(write);
+        });
+        let mut output = SlowFirstWrite {
+            out: Vec::new(),
+            pause: std::time::Duration::from_secs(6),
+            waited: false,
+        };
+        bridge.process_lines(pipe_reader(read), &mut output).await;
+        let sent_at = sent_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("second frame opening byte sent");
+        let since_send = sent_at.elapsed();
+        let _ = done_tx.send(());
+        feeder.join().unwrap();
+        assert!(
+            since_send >= FRAME_READ_TIMEOUT,
+            "timed out too soon after the in-worker read: {since_send:?}"
+        );
+        assert!(
+            since_send < FRAME_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "worker handoff lost the observation time and restarted the deadline: {since_send:?}"
+        );
+        let replies: Vec<ResponseEnvelope> = output
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies[0].id, 3);
+        assert!(matches!(replies[0].response, RuntimeResponse::Pong));
+        match &replies[1].response {
+            RuntimeResponse::Error { code, message } => {
+                assert_eq!(code, "request_timeout");
+                assert_eq!(message, "Request frame exceeded 15 seconds");
+            }
+            other => panic!("expected request_timeout, got {other:?}"),
         }
-        let observed = reader.chunk_at().expect("chunk stamped inside the read");
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        let start = std::time::Instant::now();
-        let outcome = map_outcome(reader.next_frame(&POLICY));
-        let elapsed = start.elapsed();
-        drop(write);
-        assert!(
-            matches!(outcome, BoundedLine::Timeout),
-            "leftover after async-style delay was not a timeout"
-        );
-        let since_read = observed.elapsed();
-        assert!(
-            since_read >= FRAME_READ_TIMEOUT,
-            "timed out too soon after the in-worker read: {since_read:?}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(14),
-            "deadline restarted after the resume delay: {elapsed:?}"
-        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn frame_limit_nonblocking_pipe_readiness_race() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        struct ReadinessRacePipe {
+            fd: NonBlockingFd<std::io::PipeReader>,
+            drain: NonBlockingFd<std::io::PipeReader>,
+            trigger: Option<mpsc::Sender<()>>,
+            wakeups: Arc<AtomicUsize>,
+            would_blocks_after_wakeup: Arc<AtomicUsize>,
+            just_woke: bool,
+        }
+
+        impl std::io::Read for ReadinessRacePipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let result = self.fd.read(buf);
+                if self.just_woke {
+                    self.just_woke = false;
+                    if let Err(ref error) = result {
+                        if error.kind() == std::io::ErrorKind::WouldBlock {
+                            self.would_blocks_after_wakeup
+                                .fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                result
+            }
+        }
+
+        impl FrameRead for ReadinessRacePipe {
+            fn wait_readable(
+                &mut self,
+                deadline: Option<std::time::Instant>,
+            ) -> std::io::Result<()> {
+                let armed = self.trigger.take();
+                if let Some(tx) = armed.as_ref() {
+                    let _ = tx.send(());
+                }
+                self.fd.wait_readable(deadline)?;
+                if armed.is_some() {
+                    let mut byte = [0u8; 1];
+                    assert_eq!(
+                        self.drain.read(&mut byte).unwrap(),
+                        1,
+                        "synthetic wakeup byte must be drained before read"
+                    );
+                    self.wakeups.fetch_add(1, Ordering::SeqCst);
+                    self.just_woke = true;
+                }
+                Ok(())
+            }
+        }
+
         let (bridge, _) = create_test_bridge().await;
-        let (read, write) = std::io::pipe().unwrap();
-        let mut fd = NonBlockingFd::new(read).unwrap();
-        let mut buf = [0u8; 8];
-        let error = std::io::Read::read(&mut fd, &mut buf).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-        let mut write = write;
-        std::io::Write::write_all(&mut write, b"{").unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let watchdog = std::thread::spawn(move || {
+        let (read, mut write) = std::io::pipe().unwrap();
+        let drain = NonBlockingFd::new(read.try_clone().unwrap()).unwrap();
+        let fd = NonBlockingFd::new(read).unwrap();
+        write.write_all(b"{").unwrap();
+        let (trigger_tx, trigger_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let would_blocks = Arc::new(AtomicUsize::new(0));
+        let feeder = std::thread::spawn(move || {
+            if trigger_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok()
+            {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                let _ = write.write_all(b"x");
+            }
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(21));
             drop(write);
         });
         let mut output = Vec::new();
         let start = std::time::Instant::now();
-        bridge.process_lines(fd, &mut output).await;
+        bridge
+            .process_lines(
+                ReadinessRacePipe {
+                    fd,
+                    drain,
+                    trigger: Some(trigger_tx),
+                    wakeups: wakeups.clone(),
+                    would_blocks_after_wakeup: would_blocks.clone(),
+                    just_woke: false,
+                },
+                &mut output,
+            )
+            .await;
         let elapsed = start.elapsed();
         let _ = done_tx.send(());
-        watchdog.join().unwrap();
+        feeder.join().unwrap();
+        assert_eq!(wakeups.load(Ordering::SeqCst), 1);
+        assert_eq!(would_blocks.load(Ordering::SeqCst), 1);
         assert!(
             elapsed >= FRAME_READ_TIMEOUT,
-            "empty nonblocking pipe returned too soon: {elapsed:?}"
+            "nonblocking pipe readiness race returned too soon: {elapsed:?}"
         );
         assert!(
             elapsed < FRAME_READ_TIMEOUT + std::time::Duration::from_secs(3),
-            "empty nonblocking pipe took {elapsed:?}"
+            "nonblocking pipe readiness race extended deadline or blocked: {elapsed:?}"
         );
         let reply: ResponseEnvelope = serde_json::from_slice(&output).unwrap();
         match reply.response {
@@ -1812,28 +1914,125 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn frame_limit_async_nested_bufreader_and_cursor_provenance() {
+        use tokio::io::AsyncWriteExt;
+
+        struct CursorThenPending(Cursor<&'static [u8]>);
+        impl tokio::io::AsyncRead for CursorThenPending {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let mut tmp = [0u8; 256];
+                let limit = buf.remaining().min(tmp.len());
+                let n = std::io::Read::read(&mut self.0, &mut tmp[..limit])?;
+                if n == 0 {
+                    std::task::Poll::Pending
+                } else {
+                    buf.put_slice(&tmp[..n]);
+                    std::task::Poll::Ready(Ok(()))
+                }
+            }
+        }
+
         let (bridge, _) = create_test_bridge().await;
-        let input = b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{\"id\":4,\"request\":{\"type\":\"ping\"}}\n";
-        let nested = tokio::io::BufReader::with_capacity(
-            1,
-            tokio::io::BufReader::with_capacity(8192, &input[..]),
-        );
-        let mut nested_out = Vec::new();
+        let partial = b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{";
+
+        // Nested async BufReaders must preserve the observation time of an
+        // incomplete second frame across a 10s slow write of the first reply.
+        let (mut tx, rx) = tokio::io::duplex(128);
+        tx.write_all(partial).await.unwrap();
+        let hold = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(tx);
+        });
+        let nested =
+            tokio::io::BufReader::with_capacity(1, tokio::io::BufReader::with_capacity(8192, rx));
+        let mut nested_out = SlowFirstAsyncWrite {
+            out: Vec::new(),
+            pause: std::time::Duration::from_secs(10),
+            sleep: None,
+            waited: false,
+        };
+        let nested_start = tokio::time::Instant::now();
         bridge.process_lines_async(nested, &mut nested_out).await;
+        let nested_elapsed = nested_start.elapsed();
+        hold.abort();
+        assert!(
+            nested_elapsed >= FRAME_READ_TIMEOUT,
+            "nested async frame returned too soon: {nested_elapsed:?}"
+        );
+        assert!(
+            nested_elapsed < FRAME_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "nested async incomplete second frame got a fresh deadline: {nested_elapsed:?}"
+        );
         let nested_replies: Vec<ResponseEnvelope> = nested_out
+            .out
             .split(|b| *b == b'\n')
             .filter(|part| !part.is_empty())
             .map(|part| serde_json::from_slice(part).unwrap())
             .collect();
         assert_eq!(nested_replies.len(), 2, "{nested_replies:?}");
         assert_eq!(nested_replies[0].id, 3);
-        assert_eq!(nested_replies[1].id, 4);
+        assert!(matches!(nested_replies[0].response, RuntimeResponse::Pong));
+        match &nested_replies[1].response {
+            RuntimeResponse::Error { code, message } => {
+                assert_eq!(code, "request_timeout");
+                assert_eq!(message, "Request frame exceeded 15 seconds");
+            }
+            other => panic!("expected request_timeout, got {other:?}"),
+        }
 
+        // Cursor-backed async reader must also preserve the incomplete second
+        // frame's observation time across a 10s slow write.
+        let mut cursor_async_out = SlowFirstAsyncWrite {
+            out: Vec::new(),
+            pause: std::time::Duration::from_secs(10),
+            sleep: None,
+            waited: false,
+        };
+        let cursor_start = tokio::time::Instant::now();
+        bridge
+            .process_lines_async(
+                CursorThenPending(Cursor::new(partial)),
+                &mut cursor_async_out,
+            )
+            .await;
+        let cursor_elapsed = cursor_start.elapsed();
+        assert!(
+            cursor_elapsed >= FRAME_READ_TIMEOUT,
+            "cursor async frame returned too soon: {cursor_elapsed:?}"
+        );
+        assert!(
+            cursor_elapsed < FRAME_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            "cursor async incomplete second frame got a fresh deadline: {cursor_elapsed:?}"
+        );
+        let cursor_async_replies: Vec<ResponseEnvelope> = cursor_async_out
+            .out
+            .split(|b| *b == b'\n')
+            .filter(|part| !part.is_empty())
+            .map(|part| serde_json::from_slice(part).unwrap())
+            .collect();
+        assert_eq!(cursor_async_replies.len(), 2, "{cursor_async_replies:?}");
+        assert_eq!(cursor_async_replies[0].id, 3);
+        assert!(matches!(
+            cursor_async_replies[0].response,
+            RuntimeResponse::Pong
+        ));
+        match &cursor_async_replies[1].response {
+            RuntimeResponse::Error { code, message } => {
+                assert_eq!(code, "request_timeout");
+                assert_eq!(message, "Request frame exceeded 15 seconds");
+            }
+            other => panic!("expected request_timeout, got {other:?}"),
+        }
+
+        // Plain sync Cursor with an incomplete second frame reports incomplete_request.
         let mut cursor_out = Vec::new();
         bridge
-            .process_lines(std::io::Cursor::new(input.to_vec()), &mut cursor_out)
+            .process_lines(Cursor::new(partial.to_vec()), &mut cursor_out)
             .await;
         let cursor_replies: Vec<ResponseEnvelope> = cursor_out
             .split(|b| *b == b'\n')
@@ -1841,6 +2040,11 @@ mod tests {
             .map(|part| serde_json::from_slice(part).unwrap())
             .collect();
         assert_eq!(cursor_replies.len(), 2, "{cursor_replies:?}");
-        assert_eq!(cursor_replies[1].id, 4);
+        assert_eq!(cursor_replies[0].id, 3);
+        assert!(matches!(cursor_replies[0].response, RuntimeResponse::Pong));
+        match &cursor_replies[1].response {
+            RuntimeResponse::Error { code, .. } => assert_eq!(code, "incomplete_request"),
+            other => panic!("expected incomplete_request, got {other:?}"),
+        }
     }
 }
