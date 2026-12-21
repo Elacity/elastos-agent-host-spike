@@ -28,6 +28,7 @@ ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 sha2 = "0.10"
 base64 = "0.22"
 hex = "0.4"
+zeroize = { version = "1", features = ["serde"] }
 rand10 = { package = "rand", version = "0.10" }
 
 # Capability tokens

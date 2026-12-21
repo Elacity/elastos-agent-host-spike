@@ -112,6 +112,9 @@ mod elacity_access_gate;
 #[cfg(unix)]
 pub(crate) use elacity_access_gate::managed::router as home_access_router;
 use elacity_access_gate::provider_access_gate;
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[path = "server_infra/home_startup.rs"]
+mod home_startup;
 pub mod init;
 pub mod inspect_provider;
 mod install_transaction;
@@ -153,9 +156,6 @@ pub mod room_service;
 pub mod running_executable;
 pub mod runtime;
 pub mod runtime_control;
-#[cfg(all(test, unix))]
-#[path = "server_infra/managed_spend_tests.rs"]
-mod server_infra;
 pub mod setup;
 pub mod shares;
 pub mod signature_envelope;
@@ -202,3 +202,6 @@ extern crate self as elastos_server;
     reason = "other migration entry points run in the binary suite"
 )]
 mod localhost_file_migration;
+#[cfg(all(test, unix))]
+#[path = "server_infra/managed_spend_tests.rs"]
+mod server_infra;

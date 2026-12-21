@@ -130,7 +130,56 @@ impl LocalhostChecking {
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
 pub enum LocalhostEvent {
+    Ready,
     Pending,
     Withdraw,
     Refused,
+}
+
+/// The only operations accepted on a published localhost channel. Init and
+/// executable selection belong to Runtime. Close ends this one connection.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalhostCall {
+    Read {
+        path: String,
+        token: Option<String>,
+        encoding: Option<String>,
+        offset: Option<u64>,
+        length: Option<u64>,
+        #[serde(default)]
+        check_revision: bool,
+        #[serde(default)]
+        ranged: bool,
+        if_revision: Option<String>,
+    },
+    Write {
+        path: String,
+        token: Option<String>,
+        content: Vec<u8>,
+        append: bool,
+    },
+    List {
+        path: String,
+        token: Option<String>,
+    },
+    Delete {
+        path: String,
+        token: Option<String>,
+        recursive: bool,
+    },
+    Stat {
+        path: String,
+        token: Option<String>,
+    },
+    Mkdir {
+        path: String,
+        token: Option<String>,
+        parents: bool,
+    },
+    Exists {
+        path: String,
+        token: Option<String>,
+    },
+    Shutdown {},
 }
