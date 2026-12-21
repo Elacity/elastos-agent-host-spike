@@ -150,6 +150,8 @@ data-encoding = "2.6"
 custody-provider = { path = "../../../capsules/custody-provider", optional = true }
 
 [build-dependencies]
+base64 = "0.22"
+sha2 = "0.10"
 url = "2.5"
 
 [dev-dependencies]
