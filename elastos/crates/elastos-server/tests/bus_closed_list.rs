@@ -933,8 +933,9 @@ fn declared_versus_mapped_open() {
     // v2.0.2: the 24 mapped-only legacy decrypt/drm/key/rights pairs left
     // with their schemes; `object/download_owned_copy` is new and mapped-only.
     // archive_entries, archive_preview_entry, and archive_extract_entries are
-    // mapped and absent from the object-provider manifest, so this count is 48.
-    assert_eq!(mapped_only.len(), 48);
+    // mapped and absent from the object-provider manifest.
+    // The local Assistant bridge owns get and put without a provider manifest.
+    assert_eq!(mapped_only.len(), 50);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -967,10 +968,10 @@ fn file_operations_first() {
     );
     // v2.0.2: `object/download_owned_copy` joins the file operations;
     // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
-    // operations. The three archive object operations are file operations,
-    // so this count is 65. The non-file count stays 94.
+    // operations. The three archive object operations are file operations.
     assert_eq!(file.len(), 65);
-    assert_eq!(all.len() - file.len(), 94);
+    // Assistant get and put operate on the caller's workspace, outside WebSpace.
+    assert_eq!(all.len() - file.len(), 96);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -984,7 +985,8 @@ fn third_party_operation_open() {
     let first_party = manifests();
     // Mapped schemes with no first-party manifest. `localhost` has one
     // (elastos/capsules/localhost-provider), found by the repository walk.
-    let internal = ["launch", "content", "inspect", "peer"];
+    let internal = ["assistant", "launch", "content", "inspect", "peer"];
+    assert!(!first_party.contains_key("assistant"));
     for scheme in map.keys() {
         assert!(
             first_party.contains_key(scheme) || internal.contains(&scheme.as_str()),
@@ -1223,10 +1225,11 @@ fn not_dispatchable(
 /// provider_resource.rs, and prints the count next to layer 2's total so the
 /// headline number is not over-read.
 ///
-/// Today's 16. (Until v2.0.2 it was 40: `drm` 7, `key` 7, `decrypt` 6 and
-/// `rights` 4 shared the nine-operation `read_only_provider_action` helper
-/// with smaller builders; v2.0.2 retired those four schemes from both the
-/// action map and the builder, so those 24 pairs are gone.) `did` 6
+/// Of the 18 pairs, `assistant/get` and `assistant/put` use the local workspace
+/// bridge directly. The generic builder cannot dispatch either operation.
+/// Retiring `drm` (7), `key` (7), `decrypt` (6) and `rights` (4) previously
+/// reduced the gap from 40 to 16. Those schemes shared the nine-operation
+/// `read_only_provider_action` helper with smaller builders. `did` 6
 /// are operations in `execute_op_required_action` that `did_resource` does
 /// not build (chat_completions, health, list_backends, list_models, ping,
 /// status); the did manifest declares only the eight buildable ones.
@@ -1239,7 +1242,7 @@ fn not_dispatchable(
 /// the action map does not classify them, and the Message grant list does
 /// not name them. `list_peers` stays on that list. The three archive object
 /// operations are dispatchable, so they stay outside this gap. The mapped
-/// pair count is 159.
+/// pair count is 161.
 #[test]
 fn mapped_but_not_dispatchable_today() {
     let table = mapped_pairs();
@@ -1261,6 +1264,7 @@ fn mapped_but_not_dispatchable_today() {
         );
     }
     let expected: BTreeMap<String, BTreeSet<String>> = [
+        ("assistant", ["get", "put"].as_slice()),
         ("browser-engine", ["readiness"].as_slice()),
         (
             "did",
@@ -1290,10 +1294,9 @@ fn mapped_but_not_dispatchable_today() {
         )
     })
     .collect();
-    // The three archive object operations are in the action map and in
-    // object_resource, so the pair count is 159. They are dispatchable, so
-    // the gap stays 16.
-    assert_eq!(pairs(&table).len(), 159);
-    assert_eq!(total, 16);
+    // object_resource dispatches all three archive operations. Only the
+    // local Assistant bridge dispatches assistant/get and assistant/put.
+    assert_eq!(pairs(&table).len(), 161);
+    assert_eq!(total, 18);
     assert_eq!(gap, expected);
 }

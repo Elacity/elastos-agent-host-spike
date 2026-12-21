@@ -310,6 +310,7 @@ fn record_capsule_folders(tx: &InstallTransaction, entries: &[Entry]) -> anyhow:
 
 #[cfg(unix)]
 pub(super) fn verify_archive(
+    data_dir: &Path,
     dir: &Path,
     admission: Option<&Admission>,
     error: anyhow::Error,
@@ -329,7 +330,9 @@ pub(super) fn verify_archive(
     let row = pins
         .resolve_installed_path(store, dir)
         .context("capsule outside signed destinations")?;
-    futures_lite::future::block_on(crate::setup::judge_installed_closure(store, &row, pins))
+    futures_lite::future::block_on(crate::setup::judge_installed_closure(
+        data_dir, store, &row, pins,
+    ))
 }
 
 #[cfg(unix)]
@@ -348,7 +351,7 @@ fn stage_capsule_records(
                     let dest = root.join(dir.file_name().unwrap());
                     rows.insert(dest.to_string_lossy().into_owned(), cid);
                 }
-                Err(error) => verify_archive(&dir, admission, error)?,
+                Err(error) => verify_archive(data_dir, &dir, admission, error)?,
             }
         }
     }

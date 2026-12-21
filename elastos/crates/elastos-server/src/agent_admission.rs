@@ -420,10 +420,24 @@ pub(crate) fn manifest_signed_by_release(
 /// An unpinned requirement is refused here. A launch grant is minted only
 /// after [`verify_agent_host`], which refuses that requirement, so a Home
 /// with no capsule records does not skip the name on this walk.
+///
+/// When the signed release lists this manifest name, the walked folder has to
+/// be that record's installed path. A release that lists only other capsules
+/// is not this host. [`admit_launch`] still requires the stored name and bundle.
 #[cfg(all(unix, not(elastos_unsupported_os_check)))]
 pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
+    let recorded = if let Some(pins) = release.as_deref() {
+        let name = walked.manifest.name.as_str();
+        let member = pins.resolve_installed_path(data_dir, &walked.directory);
+        if pins.component(name).is_some() && member.as_ref().map(|row| row.name()) != Some(name) {
+            return Err(Refused(NOT_THE_STORED_HOST.to_string()).into());
+        }
+        member.map(|_| pins)
+    } else {
+        None
+    };
     crate::bundle_admission::judge_release_closure(
         &walked.bundle_cid,
         &walked.manifest.name,
@@ -431,12 +445,7 @@ pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> any
         &trust,
         walked.left,
         data_dir,
-        crate::bundle_admission::RequirementRelease::from_pins(
-            release
-                .as_deref()
-                .filter(|pins| pins.member(data_dir, &walked.directory)),
-            false,
-        ),
+        crate::bundle_admission::RequirementRelease::from_pins(recorded, false),
     )
     .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     Ok(())
@@ -957,6 +966,40 @@ pub(crate) mod tests {
         crate::setup::copy_dir_recursive(&folder, &home.data.join("capsules/pinned-dep")).unwrap();
         publish_agent_folders(&mut home);
         (home, config)
+    }
+
+    #[cfg(not(elastos_unsupported_os_check))]
+    #[test]
+    fn a_copied_agent_host_is_outside_the_signed_release() -> anyhow::Result<()> {
+        let home = installed_agent_host(Signed::ByPublisher);
+        let installed = home.data.join("capsules").join(AGENT_HOST);
+        let copy = home.data.join("copy");
+        crate::setup::copy_dir_recursive(&installed, &copy)?;
+        let original = walk_launch(&installed)?;
+        close_walked_launch(&home.data, &original)?;
+        let walked = walk_launch(&copy)?;
+        assert_eq!(walked.bundle_cid, original.bundle_cid);
+        let error = close_walked_launch(&home.data, &walked).unwrap_err();
+        assert!(error.to_string().contains(NOT_THE_STORED_HOST), "{error}");
+        Ok(())
+    }
+
+    #[cfg(not(elastos_unsupported_os_check))]
+    #[test]
+    fn a_release_that_lists_another_capsule_keeps_the_walked_host() -> anyhow::Result<()> {
+        let home = installed_agent_host(Signed::ByPublisher);
+        let installed = home.data.join("capsules").join(AGENT_HOST);
+        let other = home.data.join("other-host");
+        crate::setup::copy_dir_recursive(&installed, &other)?;
+        let manifest_path = other.join("capsule.json");
+        let mut manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        manifest.name = "route-capsule".to_string();
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let walked = walk_launch(&other)?;
+        assert_eq!(walked.manifest.name, "route-capsule");
+        close_walked_launch(&home.data, &walked)?;
+        Ok(())
     }
 
     #[test]

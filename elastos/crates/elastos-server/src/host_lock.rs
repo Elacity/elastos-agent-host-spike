@@ -219,6 +219,9 @@ pub fn acquire_host_process_lock(
     if let Err(reason) = elastos_runtime::provider::recover_verified_copies(data_dir) {
         tracing::warn!("provider copy recovery skipped: {reason}");
     }
+    if let Err(reason) = crate::enclave::recover_abandoned_enclaves(data_dir) {
+        tracing::warn!("enclave recovery skipped: {reason}");
+    }
     Ok(lock)
 }
 

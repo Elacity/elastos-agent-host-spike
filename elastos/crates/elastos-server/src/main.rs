@@ -26,6 +26,21 @@ mod room_cmd;
 mod run_cmd;
 mod security_cmd;
 mod serve_cmd;
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+use elastos_server::enclave;
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+#[path = "../tests/fixtures/host_shutdown.rs"]
+mod host_shutdown;
 mod server_infra;
 mod share_cmd;
 mod shares_cmd;
@@ -99,6 +114,15 @@ fn should_isolate_process_group(argv: &[String]) -> bool {
         return false;
     }
     !is_interactive_frontdoor_command(argv)
+}
+
+#[cfg(unix)]
+fn process_group_grace(argv: &[String]) -> std::time::Duration {
+    // Hosts drain HTTP for up to two seconds before retiring services and slots.
+    let host = matches!(argv.first().map(String::as_str), Some("gateway" | "serve"))
+        || (matches!(argv.first().map(String::as_str), None | Some("home"))
+            && argv.iter().any(|arg| arg == "--browser"));
+    std::time::Duration::from_secs(if host { 15 } else { 2 })
 }
 
 #[derive(Parser)]
@@ -448,7 +472,7 @@ enum Commands {
         port: Option<u16>,
     },
 
-    /// Launch a packaged capsule by name or build a Bus v2 capsule
+    /// Launch a packaged capsule, create a Bus v2 project, or build its bundle
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Capsule {
         #[command(subcommand)]
@@ -694,6 +718,16 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum CapsuleSubcommand {
+    /// Create a Bus v2 capsule project
+    Init {
+        /// Name of the new capsule and its project directory
+        name: String,
+
+        /// Parent directory for the project (defaults to the current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+
     /// Build a clean Bus v2 capsule bundle and print its CID and directory
     Build {
         /// Capsule directory
@@ -1447,11 +1481,7 @@ async fn run() -> anyhow::Result<()> {
                 libc::setpgid(0, 0);
             }
 
-            // Gateway shutdown owns draining and awaiting separate child groups.
-            // Its two-second HTTP drain must finish before the host lock is released.
-            let gateway_lifecycle = argv.first().is_some_and(|arg| arg == "gateway")
-                || (matches!(argv.first().map(String::as_str), None | Some("home"))
-                    && argv.iter().any(|arg| arg == "--browser"));
+            let grace = process_group_grace(&argv);
             // Register both streams before the parent watcher can send TERM.
             let mut sigint =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -1467,12 +1497,7 @@ async fn run() -> anyhow::Result<()> {
                 unsafe {
                     libc::kill(0, libc::SIGTERM);
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(if gateway_lifecycle {
-                    15
-                } else {
-                    2
-                }))
-                .await;
+                tokio::time::sleep(grace).await;
                 // Force kill if still alive
                 unsafe {
                     libc::kill(0, libc::SIGKILL);
@@ -1809,6 +1834,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             lifecycle,
             interactive,
         } => match command {
+            Some(CapsuleSubcommand::Init { name, dir }) => {
+                init_cmd::run_capsule_init(name, dir)?;
+            }
             Some(CapsuleSubcommand::Build { dir, out, json }) => {
                 build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
             }
@@ -3473,6 +3501,18 @@ mod tests {
         }
         sites.sort();
         assert_eq!(sites, ["gateway_entry.rs", "update_controller.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_has_time_for_teardown_after_http_drain() {
+        let grace = super::process_group_grace(&["serve".into()]);
+        assert!(grace > std::time::Duration::from_secs(2));
+        assert_eq!(grace, super::process_group_grace(&["gateway".into()]));
+        assert_eq!(
+            super::process_group_grace(&["run".into()]),
+            std::time::Duration::from_secs(2)
+        );
     }
 
     #[cfg(unix)]

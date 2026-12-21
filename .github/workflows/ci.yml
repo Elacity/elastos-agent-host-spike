@@ -3041,14 +3041,35 @@ jobs:
     env:
       # musl-tools is the only host package the musl release check needs.
       CI_APT_PACKAGES: musl-tools
+      # The host lib-test builds once. Avoid writing incremental state even
+      # on a cold run where the compiler cache is unavailable.
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
-      # Published tarballs keep the shipped Cargo release profile. The nightly
-      # builds the PR profile, so the musl check compiles what PR runs compile.
+      # Cache compiler objects only. Cargo still links the three release
+      # helpers and the host lib-test, then runs the exact test on every run.
+      # A shipped push can fill an immutable key before the nightly. Split
+      # the prefix on the same condition as the release profile below.
+      - name: configure Rust compile cache
+        if: env.CI_USE_CACHE == 'true'
+        uses: ./.github/actions/rust-compile-cache
+        with:
+          sccache-cache-size: 4G
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: env.CI_USE_CACHE == 'true'
+        with:
+          workspaces: elastos
+          prefix-key: ${{ runner.os }}-musl-fence-bd-${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')) && 'pr' || 'shipped' }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          cache-targets: false
+          cache-bin: false
+          cache-directories: ${{ env.SCCACHE_DIR }}
+          save-if: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host') }}
       - name: use CI journey release profile
+        # Published tarballs keep the shipped Cargo release profile. The nightly
+        # builds the PR profile, so the musl check compiles what PR runs compile.
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/develop')
         run: |
           echo "CARGO_PROFILE_RELEASE_LTO=false" >> "$GITHUB_ENV"
@@ -3061,8 +3082,8 @@ jobs:
       # The helper fence step builds the elastos-server lib-test (`cargo test --lib`), the
       # rustc that peaks at 14.5 GB in test-elastos. Run 47819202349 lost this 16 GB hosted
       # runner in that step ("The hosted runner lost communication"). So both Cargo steps
-      # run in test-elastos's cgroup: 12 GB with swap allowed, zswap on. This job runs no
-      # compile cache daemon, so the cap step moves none; each Cargo step joins the cgroup.
+      # and the compile cache daemon run in test-elastos's cgroup: 12 GB with swap
+      # allowed, zswap on. Each Cargo step joins the cgroup.
       - name: cap Rust compile memory below the runner's
         # Only the 16 GB hosted runner needs it.
         if: runner.environment == 'github-hosted'
@@ -3091,6 +3112,14 @@ jobs:
           echo 12G | sudo tee "$cg/memory.max" >/dev/null
           echo max | sudo tee "$cg/memory.swap.max" >/dev/null
           echo "CI_COMPILE_CGROUP=$cg" >> "$GITHUB_ENV"
+          # The sccache daemon (RUSTC_WRAPPER) runs rustc for the crates it caches. Crates
+          # it cannot cache (test, bin and proc-macro crates, this lib-test among them) run
+          # under the Cargo process instead, so each compile step below joins the cgroup too.
+          daemons=$(pgrep -x sccache || true)
+          for pid in $daemons; do echo "$pid" | sudo tee "$cg/cgroup.procs" >/dev/null; done
+          if [ -z "$daemons" ]; then
+            echo "::warning::no sccache daemon to move into $cg; any daemon a capped compile step starts is capped with it"
+          fi
           swapon --show
           free -m
           df -h /
@@ -3100,9 +3129,9 @@ jobs:
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           bash scripts/check-release-musl.sh aarch64-unknown-linux-musl
       - name: start musl helpers under the fence
-        # 65 is the backstop. At 39 minutes the script stopped three slow but live
-        # compiles (19 Dec). It now stops at 64 minutes, names the cargo that
-        # stalled, and kills its whole session, so GitHub does not kill the step.
+        # The host compile has 39 minutes inside the 64-minute script budget.
+        # The extra minute before the 65-minute step ends lets the script
+        # stop the stalled command and name it. The job limit is 90 minutes.
         timeout-minutes: 65
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
@@ -3121,6 +3150,32 @@ jobs:
           if swapon --show=NAME --noheadings | grep -qx /ci-swapfile; then sudo swapoff /ci-swapfile; fi
           sudo rm -f /ci-swapfile
           df -h /
+      - name: Rust compile cache statistics
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        run: sccache --show-stats
+      - name: Rust compile cache holds no Actions credential
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        run: |
+          test -z "${ACTIONS_RUNTIME_TOKEN:-}"
+          # The daemon that the cache action started compiled every step above.
+          seen=0
+          for pid in $(pgrep -x sccache || true); do
+            if [ "$RUNNER_OS" = Linux ]; then
+              environ=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" || true)
+            else
+              environ=$(ps -wwE -o command= -p "$pid" || true)
+            fi
+            if grep -qF ACTIONS_RUNTIME_TOKEN= <<< "$environ"; then
+              echo "::error::sccache daemon $pid holds ACTIONS_RUNTIME_TOKEN"
+              exit 1
+            fi
+            if grep -qF SCCACHE_DIR= <<< "$environ"; then seen=$((seen + 1)); fi
+          done
+          # Both runners show a same-user daemon's environment; reading none proves nothing.
+          if [ "$seen" = 0 ]; then
+            echo "::error::no readable sccache daemon environment"
+            exit 1
+          fi
 
   # The one check that sums up the run, for branch protection to require: it fails
   # unless every job succeeded or was skipped by its own guard for a reason pinned
