@@ -166,6 +166,10 @@ impl<R: Read> FrameRead for ImmediateRead<R> {
 
 /// Unix pipe or socket set to `O_NONBLOCK`. Reads and writes try the fd first
 /// and wait only on `WouldBlock`.
+///
+/// Non-Unix platforms (including Windows) do not ship a non-blocking pipe
+/// adapter in this unit; the Windows `NonBlockingPipe` adapter is a follow-up,
+/// and host-process callers such as `carrier_service` refuse clearly there.
 #[cfg(unix)]
 pub struct NonBlockingFd<T> {
     inner: T,

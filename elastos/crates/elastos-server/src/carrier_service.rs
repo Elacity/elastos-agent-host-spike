@@ -356,9 +356,16 @@ impl CarrierServiceBridge {
             not(any(target_os = "linux", target_os = "macos"))
         ))]
         {
+            // Non-Unix platforms (including Windows) refuse carrier service
+            // requests here. The Windows `NonBlockingPipe` framing adapter is
+            // a follow-up (DECISIONS.md, 21 Dec); Windows acceptance for this
+            // unit is compilation with warnings denied (tests included) plus
+            // this explicit refusal.
+            // Test: carrier_service_unsupported_platform_refuses_request
             let _ = request;
             return Err(ProviderError::Provider(
-                "carrier service is unsupported on this platform".into(),
+                "carrier service is unsupported on this platform; only macOS and Linux are supported"
+                    .into(),
             ));
         }
         #[cfg(all(
@@ -767,9 +774,53 @@ printf '%s\n' '{"status":"ok"}'
         elapsed
     }
 
-    /// Init reply and a partial next frame arrive together. The caller waits
-    /// before the first request; that leftover must keep the original
-    /// observation time instead of receiving a fresh 15 s deadline.
+    fn read_process_group_pids(pid_file: &Path) -> (libc::pid_t, libc::pid_t) {
+        let text = std::fs::read_to_string(pid_file).unwrap();
+        let mut parts = text.split_whitespace();
+        let shell_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
+        let child_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
+        (shell_pid, child_pid)
+    }
+
+    fn assert_process_group_reaped(shell_pid: libc::pid_t, child_pid: libc::pid_t) {
+        // A live child returns 0 and a zombie returns its PID. Only a reaped child is gone.
+        assert_eq!(
+            unsafe { libc::waitpid(shell_pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut child_gone = false;
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(child_pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                child_gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !child_gone {
+            unsafe {
+                libc::kill(child_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            child_gone,
+            "service grandchild {child_pid} survived process-group kill"
+        );
+    }
+
+    /// After a separate init exchange, the first ordinary reply and a partial
+    /// next frame arrive in one chunk. The caller waits 0.6T before the second
+    /// request; that buffered leftover must keep the observation time from the
+    /// first reply's read instead of receiving a fresh 15 s deadline. Unlike
+    /// `carrier_multi_frame_single_chunk`, which packs init, a complete reply,
+    /// and a partial reply into one initial chunk, this isolates observation
+    /// time carried across two ordinary request exchanges after a refill.
     #[tokio::test]
     async fn carrier_cross_exchange_buffered_observation_time() {
         let (_root, data) = home();
@@ -885,38 +936,8 @@ wait
         );
         let error = result.unwrap_err().to_string();
         assert!(error.contains("timed out"), "{error}");
-        let text = std::fs::read_to_string(pid_file).unwrap();
-        let mut parts = text.split_whitespace();
-        let shell_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
-        let child_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
-        assert_eq!(
-            unsafe { libc::waitpid(shell_pid, std::ptr::null_mut(), libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut child_gone = false;
-        while std::time::Instant::now() < deadline {
-            if unsafe { libc::kill(child_pid, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                child_gone = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if !child_gone {
-            unsafe {
-                libc::kill(child_pid, libc::SIGKILL);
-            }
-        }
-        assert!(
-            child_gone,
-            "service grandchild {child_pid} survived process-group kill"
-        );
+        let (shell_pid, child_pid) = read_process_group_pids(&pid_file);
+        assert_process_group_reaped(shell_pid, child_pid);
     }
 
     #[test]
@@ -1267,7 +1288,8 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+sleep 60 </dev/null >/dev/null 2>&1 &
+printf '%s %s\n' "$$" "$!" > "$REQUESTS"
 read -r init
 printf '{"status":"ok"}\n'
 exec sleep 60
@@ -1291,19 +1313,8 @@ exec sleep 60
             "{elapsed:?}"
         );
         assert!(service.bridge.io.lock().unwrap().is_none());
-        let pid = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
+        let (shell_pid, child_pid) = read_process_group_pids(&pid_file);
+        assert_process_group_reaped(shell_pid, child_pid);
     }
 
     #[tokio::test]
@@ -1312,7 +1323,8 @@ exec sleep 60
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+sleep 60 </dev/null >/dev/null 2>&1 &
+printf '%s %s\n' "$$" "$!" > "$REQUESTS"
 while IFS= read -r line; do
 printf '%s\n' '{"status":"ok"}'
 done
@@ -1324,6 +1336,12 @@ done
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
             .unwrap();
+        let (shell_pid, child_pid) = read_process_group_pids(&pid_file);
+        assert_eq!(
+            unsafe { libc::kill(child_pid, 0) },
+            0,
+            "service grandchild {child_pid} must be running before drop"
+        );
         let bridge = std::sync::Arc::clone(&service.bridge);
         let poisoned = std::thread::spawn(move || {
             let _guard = bridge.io.lock().unwrap();
@@ -1331,19 +1349,7 @@ done
         });
         assert!(poisoned.join().is_err());
         drop(service);
-        let pid = std::fs::read_to_string(pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
+        assert_process_group_reaped(shell_pid, child_pid);
     }
 
     #[tokio::test]
@@ -1352,7 +1358,8 @@ done
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+sleep 60 </dev/null >/dev/null 2>&1 &
+printf '%s %s\n' "$$" "$!" > "$REQUESTS"
 while IFS= read -r line; do
 printf '%s\n' '{"status":"ok"}'
 done
@@ -1364,6 +1371,12 @@ done
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
             .unwrap();
+        let (shell_pid, child_pid) = read_process_group_pids(&pid_file);
+        assert_eq!(
+            unsafe { libc::kill(child_pid, 0) },
+            0,
+            "service grandchild {child_pid} must be running before poison refusal"
+        );
         let bridge = std::sync::Arc::clone(&service.bridge);
         let poisoned = std::thread::spawn(move || {
             let _guard = bridge.io.lock().unwrap();
@@ -1386,19 +1399,7 @@ done
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .is_none());
-        let pid = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
+        assert_process_group_reaped(shell_pid, child_pid);
         // Subsequent requests stay refused and do not respawn a child.
         let second = service
             .send_raw(&serde_json::json!({"op":"ping"}))
@@ -1423,7 +1424,8 @@ done
         let binary = install_signed(
             &data,
             br#"#!/bin/sh
-echo $$ > "$REQUESTS"
+sleep 60 </dev/null >/dev/null 2>&1 &
+printf '%s %s\n' "$$" "$!" > "$REQUESTS"
 while IFS= read -r line; do
 printf '%s\n' '{"status":"ok"}'
 done
@@ -1435,24 +1437,27 @@ done
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
             .unwrap();
-        let first = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let (first_shell, first_child) = read_process_group_pids(&pid_file);
+        assert_eq!(
+            unsafe { libc::kill(first_child, 0) },
+            0,
+            "first service grandchild {first_child} must be running before replacement"
+        );
         *service.bridge.io.lock().unwrap() = None;
-        assert_eq!(
-            unsafe { libc::waitpid(first, std::ptr::null_mut(), libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
+        assert_process_group_reaped(first_shell, first_child);
         service
             .send_raw(&serde_json::json!({"op":"ping"}))
             .await
             .unwrap();
+        let (second_shell, second_child) = read_process_group_pids(&pid_file);
+        assert_ne!(second_shell, first_shell);
+        assert_eq!(
+            unsafe { libc::kill(second_child, 0) },
+            0,
+            "replacement service grandchild {second_child} must be running before drop"
+        );
+        drop(service);
+        assert_process_group_reaped(second_shell, second_child);
     }
 
     /// Frame 1 completes on a refill that also starts Frame 2. Frame 2 then
@@ -1639,7 +1644,7 @@ exec sleep 60
 ))]
 mod unsupported_os_tests {
     use super::CarrierServiceProvider;
-    use elastos_runtime::provider::Provider;
+    use elastos_runtime::provider::{Provider, ResourceAction, ResourceRequest};
     use std::path::PathBuf;
 
     #[tokio::test]
@@ -1652,14 +1657,27 @@ mod unsupported_os_tests {
             Vec::new(),
             serde_json::json!({}),
         );
+        let expected =
+            "provider error: carrier service is unsupported on this platform; only macOS and Linux are supported";
         let error = service
             .send_raw(&serde_json::json!({"op": "ping"}))
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            error.contains("carrier service is unsupported on this platform"),
-            "{error}"
-        );
+        assert_eq!(error, expected);
+        let handle_error = service
+            .handle(ResourceRequest {
+                uri: "carrier://ping".to_string(),
+                _scheme: "carrier".to_string(),
+                path: "ping".to_string(),
+                _capsule_id: "test".to_string(),
+                action: ResourceAction::Read,
+                content: None,
+                recursive: false,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(handle_error, expected);
     }
 }
