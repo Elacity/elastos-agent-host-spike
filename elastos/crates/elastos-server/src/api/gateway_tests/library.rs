@@ -2394,13 +2394,6 @@ async fn test_library_provider_marks_generic_archive_families_policy_gated() {
         "Test Archive viewer",
         "<!doctype html><title>Archive</title>",
     );
-    write_test_static_capsule(
-        dir.path(),
-        "documents",
-        "viewer",
-        "Test Documents viewer",
-        "<!doctype html><title>Documents</title>",
-    );
 
     let (write_status, _) = post_library(
         app.clone(),
@@ -3294,13 +3287,6 @@ async fn test_library_provider_lists_supported_archive_entries_through_viewer_ro
         "viewer",
         "Test Archive viewer",
         "<!doctype html><title>Archive</title>",
-    );
-    write_test_static_capsule(
-        dir.path(),
-        "documents",
-        "viewer",
-        "Test Documents viewer",
-        "<!doctype html><title>Documents</title>",
     );
 
     let (mkdir_status, _) = post_library(
@@ -5277,13 +5263,6 @@ async fn test_library_gateway_operator_webspace_adapter_caches_bytes_and_viewer(
     let app = gateway_router(library_webspace_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
-    write_test_static_capsule(
-        dir.path(),
-        DOCUMENTS_CAPSULE_ID,
-        "viewer",
-        "Test Documents viewer",
-        "<!doctype html><title>Documents Viewer</title>",
-    );
 
     let uri = "localhost://WebSpaces/Operator/Projects/Brief.md";
     let (read_status, read) = post_library(
@@ -5652,13 +5631,6 @@ async fn test_library_gateway_webspace_sync_caches_adapter_bytes_without_foregro
     let app = gateway_router(library_webspace_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
     let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
-    write_test_static_capsule(
-        dir.path(),
-        DOCUMENTS_CAPSULE_ID,
-        "viewer",
-        "Test Documents viewer",
-        "<!doctype html><title>Documents Viewer</title>",
-    );
 
     let uri = "localhost://WebSpaces/Operator/Projects/Brief.md";
     let expected = b"# Operator Brief\n\nAdapter-backed bytes.\n";
@@ -5748,6 +5720,47 @@ async fn test_library_gateway_webspace_sync_caches_adapter_bytes_without_foregro
         "content_cached"
     );
     assert_eq!(read["data"]["object"]["availability"], "resolver-cached");
+}
+
+#[tokio::test]
+async fn test_library_gateway_excludes_legacy_html_documents_viewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_webspace_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let uri = "localhost://WebSpaces/Operator/Projects/Brief.md";
+
+    // Positive control: the admitted Bus v2 documents component is returned.
+    let (read_status, read) =
+        post_library(app.clone(), &token, "read", json!({ "uri": uri })).await;
+    assert_eq!(read_status, StatusCode::OK);
+    assert_eq!(read["data"]["object"]["viewer"], "documents");
+
+    // Replacing Documents with a legacy HTML data viewer removes it from
+    // Library viewer discovery on read, stat, and sync.
+    std::fs::remove_dir_all(dir.path().join("capsules").join(DOCUMENTS_CAPSULE_ID)).unwrap();
+    write_test_static_capsule(
+        dir.path(),
+        DOCUMENTS_CAPSULE_ID,
+        "viewer",
+        "Legacy HTML Documents viewer",
+        "<!doctype html><title>Documents Viewer</title>",
+    );
+    for op in ["read", "stat", "sync"] {
+        let (status, payload) = post_library(app.clone(), &token, op, json!({ "uri": uri })).await;
+        assert_eq!(status, StatusCode::OK, "{op}");
+        assert!(
+            payload["data"]["object"]["viewer"].is_null(),
+            "{op}: legacy HTML documents must not be discovered as viewer: {payload}"
+        );
+        let viewers = payload["data"]["object"]
+            .get("viewers")
+            .and_then(|value| value.as_array());
+        assert!(
+            viewers.map(|list| list.is_empty()).unwrap_or(true),
+            "{op}: legacy HTML documents must not appear in viewers: {payload}"
+        );
+    }
 }
 
 #[tokio::test]

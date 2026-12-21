@@ -898,11 +898,15 @@ async fn viewer_launch_read(
     if let Some(removed) = crate::api::browser_capsules::removed_web_projection_name(viewer) {
         return crate::api::browser_capsules::removed_web_projection_response(removed);
     }
-    let Ok((id, _content_name, _binding, token, context)) =
+    let Ok((id, content_name, _binding, token, context)) =
         require_launch_bound_token(data_dir, headers, viewer, false)
     else {
         return not_found();
     };
+    if let Some(removed) = crate::api::browser_capsules::removed_web_projection_name(&content_name)
+    {
+        return crate::api::browser_capsules::removed_web_projection_response(removed);
+    }
     let bytes = match plain {
         true => kept_launch_from_runtime(data_dir, &id, Some(&token), kind, rest).await,
         false => None,
@@ -1013,11 +1017,22 @@ pub(super) async fn kept_launch_page_from_runtime(
     for value in page_headers {
         extra_pages.push(value.to_str().ok().map(str::to_string));
     }
+    let mut content_headers = answer.headers().get_all("x-elastos-launch-content").iter();
+    let first_content = content_headers
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let mut extra_contents = Vec::new();
+    for value in content_headers {
+        extra_contents.push(value.to_str().ok().map(str::to_string));
+    }
     let bytes = answer.bytes().await.map_err(|_| not_found())?;
     for candidate in first_page
         .as_deref()
         .into_iter()
         .chain(extra_pages.iter().filter_map(Option::as_deref))
+        .chain(first_content.as_deref())
+        .chain(extra_contents.iter().filter_map(Option::as_deref))
     {
         if let Some(removed) =
             crate::api::browser_capsules::removed_web_projection_name(candidate.trim())
@@ -1039,9 +1054,15 @@ pub(super) async fn kept_launch_page_from_runtime(
         }
         return Err(not_found());
     }
-    // An older Runtime that does not name a single plain page cannot be
-    // trusted to keep a removed projection off this route.
-    if !extra_pages.is_empty() || !first_page.as_deref().is_some_and(valid_launch_page_name) {
+    // An older Runtime that does not name a single plain page and content
+    // cannot be trusted to keep a removed projection off this route.
+    if !extra_pages.is_empty()
+        || !first_page.as_deref().is_some_and(valid_launch_page_name)
+        || !extra_contents.is_empty()
+        || !first_content
+            .as_deref()
+            .is_some_and(|name| valid_launch_page_name(name) && !name.contains(".."))
+    {
         return Err(not_found());
     }
     Ok(bytes.to_vec())
@@ -1155,8 +1176,10 @@ pub async fn home_launch_content(
         Ok(opened) => opened,
         Err((status, refusal)) => return (status, refusal).into_response(),
     };
-    // An older Runtime can still name a removed page. Refuse before minting.
-    if let Some(removed) = crate::api::browser_capsules::removed_web_projection_name(&opened.page) {
+    // An older Runtime can still name a removed page or content. Refuse before minting.
+    if let Some(removed) = crate::api::browser_capsules::removed_web_projection_name(&opened.page)
+        .or_else(|| crate::api::browser_capsules::removed_web_projection_name(&opened.content_name))
+    {
         return crate::api::browser_capsules::removed_web_projection_response(removed);
     }
     let token = match issue_launch_page_token(
@@ -1232,10 +1255,8 @@ async fn open_at_runtime(
     // launch id of 32 hex, one plain page name, a plain entrypoint path.
     let launch_id = opened.id.len() == 32 && opened.id.bytes().all(|byte| byte.is_ascii_hexdigit());
     let page = valid_launch_page_name(&opened.page);
-    let content_name = !opened.content_name.is_empty()
-        && !opened.content_name.contains('/')
-        && !opened.content_name.contains("..")
-        && crate::page_launch::plain_content_path(&opened.content_name);
+    let content_name =
+        valid_launch_page_name(&opened.content_name) && !opened.content_name.contains("..");
     let binding =
         opened.binding.len() == 32 && opened.binding.bytes().all(|byte| byte.is_ascii_hexdigit());
     let entrypoint = crate::page_launch::plain_content_path(&opened.entrypoint);

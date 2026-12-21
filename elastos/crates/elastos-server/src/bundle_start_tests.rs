@@ -5285,6 +5285,283 @@ async fn kept_launch_page_file_refuses_removed_web_projection_page_independently
     }
 }
 
+/// Regression test for #2282: a content bundle whose own name is on the
+/// web-projection removal list is refused at admission before anything it pins
+/// is walked or kept, even when it pins an ordinary viewer page, while an
+/// ordinary content bundle pinning the same viewer still opens.
+#[tokio::test]
+async fn a_content_bundle_named_for_a_removed_web_projection_is_refused_before_it_is_kept() {
+    use crate::page_launch::OpenRefusal;
+
+    let publisher = key(107);
+    let home = Home::trusting(&[&publisher]).await;
+    let core = home
+        .staged("core", &manifest("core"), &quiet_component(), &publisher)
+        .await;
+    let page = page_manifest("image-viewer", &[("core", &core)]).to_string();
+    let page = home
+        .staged("image-viewer", &page, b"a page", &publisher)
+        .await;
+
+    let mut removed_cids = Vec::new();
+    for name in ["documents", "Documents", "DOCUMENTS"] {
+        let content = content_manifest(name, &[("image-viewer", &page)]).to_string();
+        let cid = home
+            .staged(&format!("content-{name}"), &content, b"a doc", &publisher)
+            .await;
+        let refused = home.runtime.open_for_page(&home.data(), &cid, PERSON).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(OpenRefusal::WebProjectionRemoved(removed)) if removed == "documents"
+            ),
+            "{name}: {refused:?}"
+        );
+        assert_eq!(home.runtime.kept_launch_count(), 0, "{name}");
+        removed_cids.push(cid);
+    }
+
+    // Removal answers before ContentRequiresInvalid on a removed content root.
+    let zero_pins = content_manifest("documents", &[]).to_string();
+    let zero_cid = home
+        .staged("content-documents-zero", &zero_pins, b"a doc", &publisher)
+        .await;
+    let refused = home
+        .runtime
+        .open_for_page(&home.data(), &zero_cid, PERSON)
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(OpenRefusal::WebProjectionRemoved(removed)) if removed == "documents"
+        ),
+        "zero-pin removed content: {refused:?}"
+    );
+    removed_cids.push(zero_cid);
+
+    #[cfg(unix)]
+    {
+        use crate::api::routes::kept_launch_test_tokens as tokens;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let data = home.data();
+        let app = axum::Router::new()
+            .route(
+                "/api/launch/open",
+                axum::routing::post(crate::api::routes::open_launch),
+            )
+            .layer(axum::Extension(Some(data.clone())))
+            .layer(axum::Extension(home.runtime.clone()));
+        for cid in removed_cids {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/launch/open")
+                .header("content-type", "application/json")
+                .header("x-elastos-home-token", tokens::shell(&data))
+                .body(Body::from(serde_json::json!({"cid": cid}).to_string()))
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            let status = answer.status();
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{cid}");
+            assert_eq!(body.as_ref(), b"web_projection_removed: documents", "{cid}");
+        }
+        assert_eq!(home.runtime.kept_launch_count(), 0);
+    }
+
+    // Positive control: an ordinary content bundle pinning the same viewer opens.
+    let ordinary = content_manifest("pictures", &[("image-viewer", &page)]).to_string();
+    let ordinary_cid = home
+        .staged("pictures", &ordinary, b"a picture", &publisher)
+        .await;
+    let opened = home
+        .runtime
+        .open_for_page(&home.data(), &ordinary_cid, PERSON)
+        .await
+        .unwrap();
+    assert_eq!(opened.page, "image-viewer");
+    assert_eq!(opened.content_name, "pictures");
+}
+
+/// Independent falsifier for Runtime's kept-launch read routes when a kept
+/// launch holds a removed web projection content name under an ordinary page.
+#[cfg(unix)]
+#[tokio::test]
+async fn kept_launch_routes_refuse_removed_web_projection_content_independently() {
+    use crate::api::routes::kept_launch_test_tokens as tokens;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    let publisher = key(108);
+    let home = Home::trusting(&[&publisher]).await;
+    let (cid, _) = staged_quiet_set(&home, &publisher, b"a picture").await;
+    let data = home.data();
+    let runtime = &home.runtime;
+    let person = tokens::person(&data);
+    let opened = runtime.open_for_page(&data, &cid, &person).await.unwrap();
+    let id = opened.id;
+    let binding = runtime.kept_launch_binding(&id).unwrap();
+    runtime.write_kept_output(&id, "playlist.json", b"[1]");
+
+    let app = axum::Router::new()
+        .route(
+            "/api/launch/:id/page/*path",
+            get(crate::api::routes::kept_launch_page_file),
+        )
+        .route(
+            "/api/launch/:id/output/:name",
+            get(crate::api::routes::kept_launch_output),
+        )
+        .route(
+            "/api/launch/:id/content/*path",
+            get(crate::api::routes::kept_launch_content),
+        )
+        .layer(axum::Extension(Some(data.clone())))
+        .layer(axum::Extension(home.runtime.clone()));
+
+    for content_name in ["documents", "Documents", "DOCUMENTS"] {
+        runtime.set_kept_launch_content_name_for_test(&id, content_name);
+        let page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/launch/{id}/page/{ENTRYPOINT}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::NOT_FOUND, "{content_name}");
+        assert!(page.headers().get("x-elastos-launch-page").is_none());
+        assert!(page.headers().get("x-elastos-launch-content").is_none());
+        assert_eq!(
+            axum::body::to_bytes(page.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"web_projection_removed: documents",
+            "{content_name}"
+        );
+
+        let token = tokens::page(
+            &data,
+            &format!("elastos://launch/{id}/{content_name}/{binding}"),
+            "page",
+        );
+        for uri in [
+            format!("/api/launch/{id}/output/playlist.json"),
+            format!("/api/launch/{id}/content/{ENTRYPOINT}"),
+        ] {
+            let answer = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header("x-elastos-home-token", token.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                answer.status(),
+                StatusCode::NOT_FOUND,
+                "{content_name} {uri}"
+            );
+            assert_eq!(
+                axum::body::to_bytes(answer.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"web_projection_removed: documents",
+                "{content_name} {uri}"
+            );
+        }
+    }
+
+    // Positive control: ordinary content name serves page (with both headers),
+    // output, and content bytes.
+    runtime.set_kept_launch_content_name_for_test(&id, "pictures");
+    let page = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/launch/{id}/page/{ENTRYPOINT}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(
+        page.headers()
+            .get("x-elastos-launch-page")
+            .and_then(|value| value.to_str().ok()),
+        Some("page")
+    );
+    assert_eq!(
+        page.headers()
+            .get("x-elastos-launch-content")
+            .and_then(|value| value.to_str().ok()),
+        Some("pictures")
+    );
+    assert_eq!(
+        axum::body::to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"a page"
+    );
+    let token = tokens::page(
+        &data,
+        &format!("elastos://launch/{id}/pictures/{binding}"),
+        "page",
+    );
+    let output = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/launch/{id}/output/playlist.json"))
+                .header("x-elastos-home-token", token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(output.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"[1]"
+    );
+    let content = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/launch/{id}/content/{ENTRYPOINT}"))
+                .header("x-elastos-home-token", token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(content.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(content.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"a picture"
+    );
+}
+
 /// B2-edit. An ask is inside the bytes the CID names, so an edit to the asks
 /// is an edit to the signed bundle. One more action in the ask gives the
 /// folder another CID; the slot staged under the old CID holds that edited

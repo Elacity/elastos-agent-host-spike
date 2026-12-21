@@ -1304,7 +1304,13 @@ pub(crate) fn require_launch_bound_token(
     let (content_name, binding) = rest
         .split_once('/')
         .filter(|(name, binding)| {
-            !name.is_empty() && !name.contains("..") && !binding.contains('/')
+            !name.is_empty()
+                && !name.contains("..")
+                && !name.contains('?')
+                && !name.contains('#')
+                && !name.chars().any(char::is_whitespace)
+                && crate::page_launch::plain_content_path(name)
+                && !binding.contains('/')
         })
         .ok_or_else(|| anyhow::anyhow!("home launch token is not bound to a content launch"))?;
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {

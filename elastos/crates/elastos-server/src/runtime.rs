@@ -5370,6 +5370,15 @@ impl Runtime {
         let trust = self.trust_now().await;
         let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
             self.admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)?;
+        // A removed web projection content root answers before any other check
+        // of the content or its pinned page.
+        if admitted.kind() == BundleKind::Content && allow_content {
+            if let Some(removed) =
+                crate::api::browser_capsules::removed_web_projection_name(&admitted.manifest().name)
+            {
+                return Err(BundleRefusal::WebProjectionRemoved(removed.to_string()));
+            }
+        }
         // What may sit below the bundle asked for follows from what it is. A
         // program pins programs. Content pins exactly one bundle, its
         // viewer, which must be a page. A page is reached through the

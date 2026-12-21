@@ -11004,28 +11004,13 @@ mod tests {
     #[test]
     fn archive_preview_viewers_match_the_unfenced_answer_including_an_empty_list() {
         let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("config.toml"), "dev_mode = true\n").unwrap();
         let capsule = data.path().join("capsules/documents");
         std::fs::create_dir_all(&capsule).unwrap();
-        std::fs::write(
-            capsule.join("index.html"),
-            "<!doctype html><title>Documents</title>",
-        )
-        .unwrap();
-        std::fs::write(
-            capsule.join("capsule.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema": "elastos.capsule/v1",
-                "name": "documents",
-                "version": "0.1.0",
-                "description": "Documents",
-                "author": "elastos",
-                "role": "viewer",
-                "type": "data",
-                "entrypoint": "index.html"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let manifest = include_str!("../../../../capsules/documents/capsule.json");
+        let documents: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
+        std::fs::write(capsule.join("capsule.json"), manifest).unwrap();
+        std::fs::write(capsule.join(documents.entrypoint), b"\0asm").unwrap();
         std::fs::write(
             data.path().join("components.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -11053,11 +11038,94 @@ mod tests {
             assert!(value["entry"].get("viewers").is_some(), "{name}");
             assert!(value["entry"].get("viewer").is_none(), "{name}");
         }
+        #[cfg(unix)]
         assert!(
             !super::viewer_options_for_name(data.path(), "note.txt").is_empty(),
-            "the documents capsule is the unfenced viewer for a text entry"
+            "the admitted Bus v2 documents capsule is the unfenced viewer for a text entry"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            super::viewer_options_for_name(data.path(), "note.txt").is_empty(),
+            "non-Unix refuses dev_mode admission for Bus v2 components"
         );
         assert!(super::viewer_options_for_name(data.path(), "blob.bin").is_empty());
+    }
+
+    /// Legacy HTML `documents` viewers are excluded from Library viewer
+    /// discovery and archive preview fill, while ordinary HTML viewers remain.
+    #[test]
+    fn archive_preview_and_library_viewers_exclude_legacy_html_documents() {
+        for (capsule_type, entrypoint, rel_file) in [
+            ("data", "index.html", "index.html"),
+            ("wasm", "documents.wasm", "browser/index.html"),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let capsule = data.path().join("capsules/documents");
+            let file_path = capsule.join(rel_file);
+            std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+            std::fs::write(&file_path, "<!doctype html><title>Documents</title>").unwrap();
+            std::fs::write(
+                capsule.join("capsule.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema": "elastos.capsule/v1",
+                    "name": "documents",
+                    "version": "0.1.0",
+                    "description": "Legacy Documents",
+                    "author": "elastos",
+                    "role": "viewer",
+                    "type": capsule_type,
+                    "entrypoint": entrypoint
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let gba = data.path().join("capsules/gba-emulator");
+            std::fs::create_dir_all(&gba).unwrap();
+            std::fs::write(gba.join("index.html"), "<!doctype html><title>GBA</title>").unwrap();
+            std::fs::write(
+                gba.join("capsule.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema": "elastos.capsule/v1",
+                    "name": "gba-emulator",
+                    "version": "0.1.0",
+                    "description": "GBA Emulator",
+                    "author": "elastos",
+                    "role": "viewer",
+                    "type": "data",
+                    "entrypoint": "index.html"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                data.path().join("components.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "external": {
+                        "documents": { "install_path": "capsules/documents", "platforms": {} },
+                        "gba-emulator": { "install_path": "capsules/gba-emulator", "platforms": {} }
+                    },
+                    "capsules": {},
+                    "profiles": {}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            assert!(
+                super::viewer_options_for_name(data.path(), "note.txt").is_empty(),
+                "legacy {capsule_type} documents must be excluded from viewer discovery"
+            );
+            let mut preview = serde_json::json!({
+                "schema": super::LIBRARY_ARCHIVE_PREVIEW_ENTRY_SCHEMA,
+                "entry": { "path": "note.txt", "viewers": ["stale"] }
+            });
+            super::fill_fenced_library_fields(data.path(), &mut preview);
+            assert_eq!(preview["entry"]["viewers"], serde_json::json!([]));
+
+            let gba_viewers = super::viewer_options_for_name(data.path(), "game.gba");
+            assert_eq!(gba_viewers.len(), 1, "{capsule_type}");
+            assert_eq!(gba_viewers[0].id, "gba-emulator", "{capsule_type}");
+        }
     }
 
     /// A5-S3c-0b, class I: the object provider request no longer carries a

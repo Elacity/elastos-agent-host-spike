@@ -1055,6 +1055,54 @@ async fn fake_runtime_open_launch(
             "entrypoint": "browser/index.html",
         }))
         .into_response(),
+        Some("bafy-removed-content") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "image-viewer",
+            "content_name": "documents",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-content-mixed") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "image-viewer",
+            "content_name": "Documents",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-content-upper") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "image-viewer",
+            "content_name": "DOCUMENTS",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-content-padded") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "image-viewer",
+            "content_name": " documents ",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-content-query") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "image-viewer",
+            "content_name": "documents?x",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
+        Some("bafy-removed-content-frag") => AxumJson(json!({
+            "id": "ab".repeat(16),
+            "page": "image-viewer",
+            "content_name": "documents#x",
+            "binding": "cd".repeat(16),
+            "entrypoint": "browser/index.html",
+        }))
+        .into_response(),
         _ => (StatusCode::BAD_REQUEST, "bundle_cid_form_invalid").into_response(),
     }
 }
@@ -1119,14 +1167,61 @@ async fn fake_runtime_kept_launch_read(
         return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
     }
     if path.contains("/launch/e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9/page/browser/index.html") {
-        let mut response = (StatusCode::OK, b"<html>duplicate header</html>".to_vec()).into_response();
+        let mut response =
+            (StatusCode::OK, b"<html>duplicate header</html>".to_vec()).into_response();
         response
             .headers_mut()
             .append("x-elastos-launch-page", HeaderValue::from_static("image-viewer"));
         response
             .headers_mut()
             .append("x-elastos-launch-page", HeaderValue::from_static("documents"));
+        response
+            .headers_mut()
+            .insert("x-elastos-launch-content", HeaderValue::from_static("photo-set"));
         return response;
+    }
+    if path.contains("/launch/e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8/page/browser/index.html") {
+        let mut response = (
+            StatusCode::OK,
+            b"<html>duplicate ordinary page headers</html>".to_vec(),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .append("x-elastos-launch-page", HeaderValue::from_static("image-viewer"));
+        response
+            .headers_mut()
+            .append("x-elastos-launch-page", HeaderValue::from_static("photo-viewer"));
+        response
+            .headers_mut()
+            .insert("x-elastos-launch-content", HeaderValue::from_static("photo-set"));
+        return response;
+    }
+    if path.contains("/launch/e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5/page/browser/index.html") {
+        let mut response = (
+            StatusCode::OK,
+            b"<html>duplicate ordinary content headers</html>".to_vec(),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert("x-elastos-launch-page", HeaderValue::from_static("image-viewer"));
+        response
+            .headers_mut()
+            .append("x-elastos-launch-content", HeaderValue::from_static("photo-set"));
+        response
+            .headers_mut()
+            .append("x-elastos-launch-content", HeaderValue::from_static("album-set"));
+        return response;
+    }
+    if path.contains("/launch/e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4/page/browser/index.html") {
+        // Older Runtime response: `x-elastos-launch-page` without `x-elastos-launch-content`.
+        return (
+            StatusCode::OK,
+            [("x-elastos-launch-page", "image-viewer")],
+            b"<html>missing content header</html>".to_vec(),
+        )
+            .into_response();
     }
     let page_name = if path.contains("/launch/efefefefefefefefefefefefefefefef/") {
         "documents"
@@ -1137,10 +1232,20 @@ async fn fake_runtime_kept_launch_read(
     } else {
         "image-viewer"
     };
+    let content_name = if path.contains("/launch/e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7/") {
+        "documents"
+    } else if path.contains("/launch/e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6/") {
+        "Documents"
+    } else {
+        "photo-set"
+    };
     if path.ends_with("/page/browser/index.html") {
         return (
             StatusCode::OK,
-            [("x-elastos-launch-page", page_name)],
+            [
+                ("x-elastos-launch-page", page_name),
+                ("x-elastos-launch-content", content_name),
+            ],
             b"<html>the page</html>".to_vec(),
         )
             .into_response();
@@ -1148,7 +1253,10 @@ async fn fake_runtime_kept_launch_read(
     if path.ends_with("/page/browser/my%20page%231.html") {
         return (
             StatusCode::OK,
-            [("x-elastos-launch-page", page_name)],
+            [
+                ("x-elastos-launch-page", page_name),
+                ("x-elastos-launch-content", content_name),
+            ],
             b"<html>the odd page</html>".to_vec(),
         )
             .into_response();
@@ -1156,7 +1264,10 @@ async fn fake_runtime_kept_launch_read(
     if path.ends_with("/page/browser/photos.js") {
         return (
             StatusCode::OK,
-            [("x-elastos-launch-page", page_name)],
+            [
+                ("x-elastos-launch-page", page_name),
+                ("x-elastos-launch-content", content_name),
+            ],
             b"export {};".to_vec(),
         )
             .into_response();

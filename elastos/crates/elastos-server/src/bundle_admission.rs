@@ -159,8 +159,9 @@ pub enum BundleRefusal {
     RecordMissing,
     /// `record.json` is not an `elastos.module.v1` record.
     RecordUnparsed(String),
-    /// A content pins a page whose name is on the web-projection removal
-    /// list. Refused once the page is known, before its program is admitted.
+    /// A content root or pinned page whose name is on the web-projection
+    /// removal list. Refused once that name is known, before anything below it
+    /// is admitted.
     WebProjectionRemoved(String),
     /// A pin sits deeper than [`CLOSURE_MAX_DEPTH`].
     ClosureTooDeep,

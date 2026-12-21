@@ -1536,6 +1536,17 @@ pub async fn open_launch(
     }
 }
 
+fn removed_kept_launch_name(page: &str, content_name: &str) -> Option<&'static str> {
+    crate::api::browser_capsules::removed_web_projection_name(page)
+        .or_else(|| crate::api::browser_capsules::removed_web_projection_name(content_name))
+}
+
+enum KeptLaunchReaderError {
+    NotFound,
+    GrantMismatch,
+    WebProjectionRemoved(&'static str),
+}
+
 /// Who reads a kept launch: the page's own launch token, bound to
 /// `elastos://launch/<id>/<content>/<binding>` with the page the launch was kept for as its
 /// executable, gives the person. Nothing else does.
@@ -1544,28 +1555,31 @@ fn kept_launch_reader(
     data_dir: Option<&std::path::Path>,
     headers: &HeaderMap,
     id: &str,
-) -> Result<Option<(String, String)>, &'static str> {
+) -> Result<Option<(String, String)>, KeptLaunchReaderError> {
     let Some(page) = runtime.kept_launch_page(id) else {
         return Ok(None);
     };
     let Some(content_name) = runtime.kept_launch_content_name(id) else {
         return Ok(None);
     };
+    if let Some(removed) = removed_kept_launch_name(&page, &content_name) {
+        return Err(KeptLaunchReaderError::WebProjectionRemoved(removed));
+    }
     let Some(binding) = runtime.kept_launch_binding(id) else {
         return Ok(None);
     };
     let bound = format!("elastos://launch/{id}/{content_name}/{binding}");
     let token = super::gateway::require_internal_shell_projection_context(
-        data_dir.ok_or("not_found")?,
+        data_dir.ok_or(KeptLaunchReaderError::NotFound)?,
         headers,
         &bound,
         &page,
     )
     .map_err(|err| {
         if err.to_string().contains("kept_launch_grant_mismatch") {
-            "kept_launch_grant_mismatch"
+            KeptLaunchReaderError::GrantMismatch
         } else {
-            "not_found"
+            KeptLaunchReaderError::NotFound
         }
     })?;
     Ok(Some((token.principal_id().to_string(), page)))
@@ -1598,10 +1612,17 @@ pub async fn kept_launch_output(
 ) -> axum::response::Response {
     let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
         Ok(reader) => reader,
-        Err("kept_launch_grant_mismatch") => {
+        Err(KeptLaunchReaderError::WebProjectionRemoved(removed)) => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("web_projection_removed: {removed}"),
+            )
+                .into_response()
+        }
+        Err(KeptLaunchReaderError::GrantMismatch) => {
             return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
         }
-        Err(_) => None,
+        Err(KeptLaunchReaderError::NotFound) => None,
     };
     let read = reader.and_then(|(person, page)| {
         let what = crate::page_launch::KeptRead::Output(&name);
@@ -1621,10 +1642,17 @@ pub async fn kept_launch_content(
 ) -> axum::response::Response {
     let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
         Ok(reader) => reader,
-        Err("kept_launch_grant_mismatch") => {
+        Err(KeptLaunchReaderError::WebProjectionRemoved(removed)) => {
+            return (
+                StatusCode::NOT_FOUND,
+                format!("web_projection_removed: {removed}"),
+            )
+                .into_response()
+        }
+        Err(KeptLaunchReaderError::GrantMismatch) => {
             return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
         }
-        Err(_) => None,
+        Err(KeptLaunchReaderError::NotFound) => None,
     };
     let read = reader.and_then(|(person, page)| {
         let what = crate::page_launch::KeptRead::Content(&path);
@@ -1643,7 +1671,10 @@ pub async fn kept_launch_page_file(
     let Some(page) = runtime.kept_launch_page(&id) else {
         return kept_launch_answer(None);
     };
-    if let Some(removed) = crate::api::browser_capsules::removed_web_projection_name(&page) {
+    let Some(content_name) = runtime.kept_launch_content_name(&id) else {
+        return kept_launch_answer(None);
+    };
+    if let Some(removed) = removed_kept_launch_name(&page, &content_name) {
         return (
             StatusCode::NOT_FOUND,
             format!("web_projection_removed: {removed}"),
@@ -1656,6 +1687,11 @@ pub async fn kept_launch_page_file(
             response
                 .headers_mut()
                 .insert("x-elastos-launch-page", value);
+        }
+        if let Ok(value) = axum::http::HeaderValue::from_str(&content_name) {
+            response
+                .headers_mut()
+                .insert("x-elastos-launch-content", value);
         }
     }
     response

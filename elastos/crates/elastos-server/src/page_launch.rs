@@ -386,6 +386,12 @@ impl Runtime {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_kept_launch_content_name_for_test(&self, id: &str, content_name: &str) {
+        let mut kept = kept_ones(&self.page_launches);
+        kept.get_mut(id).expect("a kept launch").content_name = content_name.to_string();
+    }
+
+    #[cfg(test)]
     pub(crate) fn reuse_kept_id_for_test(&self, old: &str, new: &str, old_binding: &str) {
         let mut kept = self.page_launches.lock().unwrap();
         let mut new_launch = kept.remove(new).expect("a new kept launch");

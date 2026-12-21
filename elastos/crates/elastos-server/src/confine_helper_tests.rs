@@ -964,31 +964,18 @@ async fn fenced_object_library_list_gets_viewers_from_the_runtime() {
     }
     std::fs::write(
         data.join("config.toml"),
-        format!("{} = true\n", crate::library::PROTECT_HOST_CONFIG_KEY),
+        format!(
+            "dev_mode = true\n{} = true\n",
+            crate::library::PROTECT_HOST_CONFIG_KEY
+        ),
     )
     .unwrap();
     let capsule = data.join("capsules/documents");
     std::fs::create_dir_all(&capsule).unwrap();
-    std::fs::write(
-        capsule.join("index.html"),
-        "<!doctype html><title>Documents</title>",
-    )
-    .unwrap();
-    std::fs::write(
-        capsule.join("capsule.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "schema": "elastos.capsule/v1",
-            "name": "documents",
-            "version": "0.1.0",
-            "description": "Documents",
-            "author": "elastos",
-            "role": "viewer",
-            "type": "data",
-            "entrypoint": "index.html"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    let manifest = include_str!("../../../../capsules/documents/capsule.json");
+    let documents: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
+    std::fs::write(capsule.join("capsule.json"), manifest).unwrap();
+    std::fs::write(capsule.join(documents.entrypoint), b"\0asm").unwrap();
     std::fs::write(
         data.join("components.json"),
         serde_json::to_vec(&serde_json::json!({

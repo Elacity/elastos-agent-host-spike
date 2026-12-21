@@ -748,6 +748,227 @@ async fn gateway_refuses_a_runtime_page_that_names_a_removed_projection() {
     let _ = runtime;
 }
 
+/// Regression test for #2282: gateway refuses a removed web projection content
+/// name on CID open (both routes, before minting), kept page fetch, and launch
+/// reads under an ordinary viewer, and independently refuses duplicate ordinary
+/// launch headers.
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_refuses_removed_content_name_and_duplicate_ordinary_launch_headers() {
+    use super::gateway_home_token::home_launch_signature_calls_for_test as sigs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(dir.path(), bus, "launch-open-removed-content").await;
+    let cookie = home_cookie(&authority);
+
+    for cid in [
+        "bafy-removed-content",
+        "bafy-removed-content-mixed",
+        "bafy-removed-content-upper",
+    ] {
+        let before = sigs(dir.path());
+        let (status, body) = open(&app, cid, Some(&cookie), None).await;
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).as_ref()),
+            (StatusCode::NOT_FOUND, "web_projection_removed: documents"),
+            "{cid}"
+        );
+        assert_eq!(sigs(dir.path()), before + 1, "{cid} minted a page token");
+    }
+
+    for cid in [
+        "bafy-removed-content-padded",
+        "bafy-removed-content-query",
+        "bafy-removed-content-frag",
+    ] {
+        let before = sigs(dir.path());
+        let (status, body) = open(&app, cid, Some(&cookie), None).await;
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).as_ref()),
+            (StatusCode::BAD_GATEWAY, "runtime open answered oddly"),
+            "{cid}"
+        );
+        assert_eq!(sigs(dir.path()), before + 1, "{cid} minted a page token");
+    }
+
+    let before = sigs(dir.path());
+    let sibling = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/launch/open")
+                .header(COOKIE, cookie.as_str())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"cid":"bafy-removed-content"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sibling.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        axum::body::to_bytes(sibling.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"web_projection_removed: documents"
+    );
+    assert_eq!(sigs(dir.path()), before + 1, "sibling minted a page token");
+
+    for (launch_id, expected) in [
+        // Duplicate ordinary `x-elastos-launch-page` headers (neither removed)
+        // must fail closed without relying on the removal list.
+        ("e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8", b"not_found".as_slice()),
+        // Duplicate ordinary `x-elastos-launch-content` headers must fail closed.
+        ("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5", b"not_found".as_slice()),
+        // Missing `x-elastos-launch-content` header must fail closed.
+        ("e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4", b"not_found".as_slice()),
+        // Removed `x-elastos-launch-content` under an ordinary page must refuse.
+        (
+            "e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7",
+            b"web_projection_removed: documents".as_slice(),
+        ),
+        (
+            "e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6",
+            b"web_projection_removed: documents".as_slice(),
+        ),
+    ] {
+        let page = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/launch/{launch_id}/page/browser/index.html"))
+                    .header(HOST, "localhost:61180")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::NOT_FOUND, "{launch_id}");
+        assert_eq!(
+            axum::body::to_bytes(page.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            expected,
+            "{launch_id}"
+        );
+    }
+
+    let reads_before = runtime.kept_launch_reads.lock().await.len();
+    let context = local_home_launch_token_context(dir.path()).unwrap();
+    let launch = "ef".repeat(16);
+    let binding = "cd".repeat(16);
+    for content_name in ["documents", "Documents", "DOCUMENTS"] {
+        let token = issue_home_projection_launch_token_with_context(
+            dir.path(),
+            &format!("elastos://launch/{launch}/{content_name}/{binding}"),
+            "image-viewer",
+            &context,
+        )
+        .unwrap();
+        for uri in [
+            "/api/viewers/image-viewer/launch/content/images/01.png",
+            "/api/viewers/image-viewer/launch/output/playlist.json",
+        ] {
+            let viewer = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(HOST, "localhost:61180")
+                        .header("origin", "null")
+                        .header("x-elastos-home-token", token.as_str())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                viewer.status(),
+                StatusCode::NOT_FOUND,
+                "{content_name} {uri}"
+            );
+            assert_eq!(
+                axum::body::to_bytes(viewer.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"web_projection_removed: documents",
+                "{content_name} {uri}"
+            );
+        }
+    }
+    for bad_content in [" documents ", "documents?x", "documents#x"] {
+        let token = issue_home_projection_launch_token_with_context(
+            dir.path(),
+            &format!("elastos://launch/{launch}/{bad_content}/{binding}"),
+            "image-viewer",
+            &context,
+        )
+        .unwrap();
+        let viewer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/viewers/image-viewer/launch/content/images/01.png")
+                    .header(HOST, "localhost:61180")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", token.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer.status(), StatusCode::NOT_FOUND, "{bad_content}");
+        assert_eq!(
+            axum::body::to_bytes(viewer.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"not_found",
+            "{bad_content}"
+        );
+    }
+    assert_eq!(
+        runtime.kept_launch_reads.lock().await.len(),
+        reads_before,
+        "refused launch reads must never reach Runtime"
+    );
+
+    // Positive control: ordinary content name under image-viewer still reads.
+    let ordinary_token = issue_home_projection_launch_token_with_context(
+        dir.path(),
+        &format!("elastos://launch/{launch}/photo-set/{binding}"),
+        "image-viewer",
+        &context,
+    )
+    .unwrap();
+    let served = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/viewers/image-viewer/launch/content/images/01.png")
+                .header(HOST, "localhost:61180")
+                .header("origin", "null")
+                .header("x-elastos-home-token", ordinary_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(served.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"a picture"
+    );
+}
+
 /// A data capsule named after a removed web projection (`documents`) with an
 /// HTML entrypoint and a legacy viewer must stay out of that viewer's library
 /// and content serving endpoints, while an ordinary sibling content capsule
