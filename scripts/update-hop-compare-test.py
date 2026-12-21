@@ -3577,9 +3577,11 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_system_reads_the_original_document_after_each_restart(self):
         source = Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs").read_text()
+        # The smoke helper keeps details on the error. Node 26 appends extra arguments to the message.
+        smoke_assert, = re.findall(r"^function assert\(.*?^}", source, re.M | re.S)
         functions, = re.findall(r"// #region system-update-journey(.*?)// #endregion system-update-journey", source, re.S)
         script = r"""
-import assert from "node:assert/strict";
+import check from "node:assert/strict";
 import { createHash } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
 const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
@@ -3629,9 +3631,9 @@ const capsuleFrameForTarget = () => missing() ? null : ({locator: selector => ({
   evaluate: fn => fn === readSystemUpdateState ? fn() : null});
 const openDesktopAppWindow = async (_, target) => {
   if (target === "system" && approvals === dropAt && !files[stage]) {
-    assert(missing(), "opened System while its frame was already present");
-    assert(verified && now >= readyAt, "opened System before the controller and account were ready");
-    assert.equal(++opens, 1);
+    check(missing(), "opened System while its frame was already present");
+    check(verified && now >= readyAt, "opened System before the controller and account were ready");
+    check.equal(++opens, 1);
     if (corrupt === "slow_open") now = dropAt === 5 ? 150001 : 300001;
     if (corrupt !== "absent") states.shift();
   }
@@ -3679,12 +3681,12 @@ async function checkSystemRecoveryExport(_, frame, user, bind) {
   return {download_deleted: true, virtual_step_up_checked: true};
 }
 async function fetch(path, options) {
-  assert.equal(new URL(path, "http://localhost").searchParams.get("uri"), root + "/Documents/upgrade.txt");
+  check.equal(new URL(path, "http://localhost").searchParams.get("uri"), root + "/Documents/upgrade.txt");
   if (options.method === "PUT") {
     [doc, writes] = [options.body, writes + 1];
     return Response.json({status: "ok"});
   }
-  assert(path.startsWith("/api/provider/object/download/raw?"));
+  check(path.startsWith("/api/provider/object/download/raw?"));
   return new Response(++reads === corrupt ? "changed" : doc);
 }
 const failures = {profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
@@ -3700,10 +3702,10 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
   states = journeyStates();
   if (!retry) states.splice(2, 1);
   const run = checkSystemUpdate(page, passkey);
-  if (corrupt) await assert.rejects(run, failures[corrupt] ?? /document changed/);
+  if (corrupt) await check.rejects(run, failures[corrupt] ?? /document changed/);
   else {
     await run;
-    assert.deepEqual([reads, writes, "rollback" in rows], [retry ? 5 : 4, 1, retry]);
+    check.deepEqual([reads, writes, "rollback" in rows], [retry ? 5 : 4, 1, retry]);
     if (retry) console.log(JSON.stringify(rows));
   }
 }
@@ -3744,27 +3746,27 @@ for (const next of [false, true]) {
     else if (corrupt !== "moved_reload") states.splice(index, corrupt === "ok" ? 1 : states.length, null, fresh);
     const run = checkSystemUpdate(page, passkey);
     if (corrupt === "ok" || corrupt === "restored") {
-      await assert.doesNotReject(run);
-      assert.equal((await run).same_account, true);
-      assert.deepEqual(JSON.parse(files[stage]), fresh);
-      assert.equal(now, readyAt);
-      assert.deepEqual([opens, approvals, reads], [restored ? 0 : 1, 5, 5]);
+      await check.doesNotReject(run);
+      check.equal((await run).same_account, true);
+      check.deepEqual(JSON.parse(files[stage]), fresh);
+      check.equal(now, readyAt);
+      check.deepEqual([opens, approvals, reads], [restored ? 0 : 1, 5, 5]);
     } else {
       const rejected = beforeOpen[corrupt] ?? afterOpen[corrupt];
       const observed = corrupt === "late" ? {controller:"pending"} : corrupt === "absent" ? {frame:false} : fresh;
-      await assert.rejects(run, rejected ?? {message:
+      await check.rejects(run, rejected ?? {details: observed, message:
         `System did not reconnect, expected ${version} within ${timeout / 1000}s, observed ${JSON.stringify(observed)}`});
-      assert.equal(opens, beforeOpen[corrupt] || corrupt === "late" ? 0 : 1);
-      assert.equal(approvals, next ? 5 : 2);
-      assert.equal(next ? rows.next : rows.cutover, undefined);
-      assert.equal(files[stage + ".tmp"], undefined);
-      assert.equal(files[stage], undefined);
-      if (!rejected) assert.equal(now, corrupt === "slow_open" ? timeout + 1 : timeout);
+      check.equal(opens, beforeOpen[corrupt] || corrupt === "late" ? 0 : 1);
+      check.equal(approvals, next ? 5 : 2);
+      check.equal(next ? rows.next : rows.cutover, undefined);
+      check.equal(files[stage + ".tmp"], undefined);
+      check.equal(files[stage], undefined);
+      if (!rejected) check.equal(now, corrupt === "slow_open" ? timeout + 1 : timeout);
     }
   }
 }
 """
-        result = subprocess.run(["node", "--input-type=module"], input=functions + script,
+        result = subprocess.run(["node", "--input-type=module"], input=smoke_assert + functions + script,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         raw = result.stdout
