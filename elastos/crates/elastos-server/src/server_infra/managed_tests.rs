@@ -2626,3 +2626,128 @@ fn tick_child(mut command: Command) -> (std::process::Child, UnixStream) {
     drop(events);
     (child, stream)
 }
+
+const OBJECT_PROBE: &str = "server_infra::managed_tests::home_object_probe";
+
+thread_local! {
+    static OBJECT_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn observe_object_key(_: &[u8; 32]) {
+    OBJECT_KEYS.set(OBJECT_KEYS.get() + 1);
+}
+
+// S07 server_infra.rs:1825, after the device key load at :1589.
+// To falsify, restore this load and call inside managed::object_config.
+fn legacy_object_config(root: &Path) -> anyhow::Result<super::provider::BridgeProviderConfig> {
+    let key = elastos_identity::load_or_create_device_key(root)?;
+    super::object::object_provider_bridge_config(root, &key)
+}
+
+#[test]
+fn home_object_probe() {
+    let Some(identity) = home_identity() else {
+        return;
+    };
+    let root = std::env::current_dir().unwrap();
+    let denied = root.join("identity").is_symlink();
+    let config = if root.join("control").exists() {
+        legacy_object_config(&root)
+    } else {
+        super::managed::object_config(&root, &identity)
+    };
+    let extra = config.as_ref().ok().map(|c| c.extra.clone());
+    if let Ok(config) = config {
+        assert!(config.encryption_key.is_empty());
+        if denied {
+            assert_eq!(config.extra["runtime_did"], identity.did());
+            read_device_object(config, identity.did());
+        }
+    }
+    let report = (std::process::id(), OBJECT_KEYS.get(), extra);
+    fs::write("object", serde_json::to_vec(&report).unwrap()).unwrap();
+}
+
+// Exercise the real helper's Init and read protocol in the key-denied Home.
+fn read_device_object(config: super::provider::BridgeProviderConfig, did: &str) {
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Write};
+    let binary = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target/provider-fence-tests/debug/object-provider");
+    let mut child = Command::new(binary)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("build object-provider with just prepare-providers");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut ask = |request: Value| {
+        writeln!(input, "{request}").unwrap();
+        let reply: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        reply["data"].clone()
+    };
+    ask(serde_json::to_value(super::provider::bridge::ProviderRequest::Init { config }).unwrap());
+    let id = format!("device:{did}");
+    let list = ask(json!({"op":"list", "principal_id":id}));
+    let uri = format!("{}/note.txt", list["uri"].as_str().unwrap());
+    ask(json!({"op":"write", "principal_id":id, "uri":uri, "data":"aGVsbG8="}));
+    let read = ask(json!({"op":"read", "principal_id":id, "uri":uri}));
+    assert_eq!(read["data"], "aGVsbG8=");
+    ask(json!({"op":"shutdown"}));
+    wait_child(child);
+}
+
+#[test]
+fn object_init_needs_only_did() {
+    use serde_json::{json, Value};
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let run = |control: bool, denied: bool| {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        if denied {
+            std::os::unix::fs::symlink("absent", dir.join("identity")).unwrap();
+            assert!(elastos_identity::load_existing_device_key(dir).is_err());
+        } else {
+            // A different readable Home identity exposes a key input even
+            // when the old builder leaves the wire encryption field empty.
+            let (_, local) = elastos_identity::load_or_create_did(dir).unwrap();
+            assert_ne!(local, did);
+            if control {
+                fs::write(dir.join("control"), local).unwrap();
+            }
+        }
+        let mut children = vec![];
+        start(root, &did, dir, &mut children, OBJECT_PROBE).unwrap();
+        let (pid, inputs, extra): (u32, usize, Value) =
+            serde_json::from_slice(&fs::read(dir.join("object")).unwrap()).unwrap();
+        assert_eq!(children, [pid]);
+        assert_ne!(pid, std::process::id());
+        if denied {
+            assert!(dir.join("identity").is_symlink());
+            assert!(elastos_identity::load_existing_device_key(dir).is_err());
+        }
+        if control {
+            assert_eq!(
+                extra["runtime_did"],
+                fs::read_to_string(dir.join("control")).unwrap()
+            );
+        }
+        (inputs, extra)
+    };
+    assert_eq!(run(true, false).0, 1);
+    let readable = run(false, false);
+    let denied = run(false, true);
+    assert_eq!(readable.0, 0, "Home key inputs to object configuration");
+    let expected = (0, json!({"runtime_did":did}));
+    assert_eq!(denied, expected);
+    assert_eq!(readable, expected);
+    for invalid in ["", "did:key:zbad", &format!(" {did}")] {
+        let error = super::object::object_config_for_did(root, invalid)
+            .expect_err("invalid DID produced a launch configuration");
+        assert_eq!(error.to_string(), "no public runtime DID");
+    }
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+}
