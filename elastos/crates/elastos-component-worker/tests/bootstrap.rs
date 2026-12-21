@@ -399,6 +399,48 @@ fn v1_bytes(case: &str) -> Vec<u8> {
     .unwrap()
 }
 
+fn proxy_guest(case: &str) -> String {
+    let mut guest = include_str!("../../../tests/fixtures/components/v2-journey.wat").to_owned();
+    let mut edit = |from: &str, to: &str| {
+        assert_eq!(guest.matches(from).count(), 1, "{case}: {from}");
+        guest = guest.replacen(from, to, 1);
+    };
+    match case {
+        "proxy" => {}
+        "reuse" => {
+            // Delay the first request until one read completes. Once the
+            // guest has a grant, use its usual event handler.
+            edit("call $begin-request)", "call $begin-event)");
+            let handler = "(func $on-event (param $code i32) (result i32)";
+            edit(
+                handler,
+                &format!(
+                    "{handler}\n      global.get $glen i32.eqz if call $begin-request return end"
+                ),
+            );
+        }
+        "drop_events" => {
+            // Use the drop shim for the event stream. This guest ends
+            // after the capability reply, before opening a body stream.
+            edit("stream.drop-readable $body", "stream.drop-readable $events");
+            edit(
+                "local.get $events global.set $events",
+                "local.get $events call $drop",
+            );
+            // The grant's optional u64 aligns either result payload to 8.
+            // Require result.err (1) and bus-error.denied (0) after revoke.
+            edit(
+                "i32.const 1536 i32.load8_u i32.const 0 i32.ne if i32.const 1 call $fail return end",
+                "i32.const 1536 i32.load8_u i32.const 1 i32.ne if unreachable end
+                 i32.const 1544 i32.load8_u if unreachable end
+                 call $finish return",
+            );
+        }
+        _ => panic!("unknown proxy case {case}"),
+    }
+    guest
+}
+
 fn v2_bytes(case: &str) -> Vec<u8> {
     let source = include_str!("../../../tests/fixtures/components/v2-resident.wat");
     let run =
@@ -462,7 +504,7 @@ fn v2_bytes(case: &str) -> Vec<u8> {
             "call $new-stream global.set $other global.get $other i32.wrap_i64 global.set $events",
             1,
         ),
-        "proxy" => include_str!("../../../tests/fixtures/components/v2-journey.wat").to_owned(),
+        "proxy" | "reuse" | "drop_events" => proxy_guest(case),
         "parked" | "broken_pipe" => return wat::parse_str(source).unwrap(),
         _ => panic!("unknown v2 case {case}"),
     };
@@ -719,7 +761,7 @@ where
     close(channel);
     let mut run = record("run", 2);
     run["bus"] = json!(bus);
-    if matches!(case, "proxy" | "stop_deadline") {
+    if matches!(case, "proxy" | "stop_deadline" | "reuse" | "drop_events") {
         run["op"] = json!("run_proxied");
     }
     write_load(channel, run).await;
@@ -805,12 +847,28 @@ async fn worker_v2_proxy() {
     }
 }
 
+#[tokio::test]
+async fn proxied_guest_reuses_event_slots() {
+    // The 20 s case includes 7 s frame reads and the 2 s startup check.
+    tokio::time::timeout(Duration::from_secs(20), proxy_case("reuse"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn proxied_guest_drops_events_before_revocation() {
+    // The 20 s case includes 7 s frame reads and the 2 s startup check.
+    tokio::time::timeout(Duration::from_secs(20), proxy_case("drop_events"))
+        .await
+        .unwrap();
+}
+
 async fn proxy_case(case: &str) {
     let (mut child, input, output) = ready_worker().await;
     let channel = tokio::io::join(output, input);
     proxy_exchange(channel, case).await;
     let exit = child.wait().await.unwrap().code();
-    let success = matches!(case, "returned" | "stopped");
+    let success = matches!(case, "returned" | "stopped" | "reuse" | "drop_events");
     assert_eq!(exit, Some(i32::from(!success)), "{case}");
 }
 
@@ -837,9 +895,14 @@ async fn proxy_exchange(
 ) {
     use serde_json::json;
     use tokio::io::AsyncReadExt;
-    let success = matches!(case, "returned" | "stopped");
+    let reuse = case == "reuse";
+    let success = matches!(case, "returned" | "stopped") || reuse;
     let deadline = case == "stop_deadline";
-    let guest = if deadline { case } else { "proxy" };
+    let guest = if deadline || reuse || case == "drop_events" {
+        case
+    } else {
+        "proxy"
+    };
     let loaded = loaded_then(&mut channel, 2, guest, |_| {}).await;
     let size = channel.read_u32().await.ok();
     assert!(size.is_some(), "expected GuestReady, got {size:?}");
@@ -867,6 +930,13 @@ async fn proxy_exchange(
         assert_eq!(channel.read(&mut [0]).await.unwrap(), 0);
         return;
     }
+    if reuse {
+        write_load(
+            &mut channel,
+            send("deliver_event", json!({"event":"opened"})),
+        )
+        .await;
+    }
     for id in 1..=4 {
         let call = read_loaded(&mut channel).await;
         assert_eq!(call["op"], "bridge_call", "{case} {id} {call}");
@@ -882,6 +952,26 @@ async fn proxy_exchange(
         };
         if case == "eof" {
             break;
+        }
+        if case == "drop_events" {
+            // The request proves the guest already dropped its stream.
+            write_load(
+                &mut channel,
+                send("deliver_event", json!({"event":"opened"})),
+            )
+            .await;
+            write_load(&mut channel, send("revoke_grant", json!({"grant":"g"}))).await;
+        }
+        if reuse && id == 1 {
+            // The call proves the guest read event 1. Queue 30 while it
+            // waits for the reply. Revocation and the press make 32 more.
+            for _ in 0..30 {
+                write_load(
+                    &mut channel,
+                    send("deliver_event", json!({"event":"opened"})),
+                )
+                .await;
+            }
         }
         if case == "overflow" {
             for _ in 0..33 {
@@ -924,6 +1014,14 @@ async fn proxy_exchange(
             _ => {}
         }
         write_load(&mut channel, reply).await;
+        if case == "drop_events" {
+            let end = read_loaded(&mut channel).await;
+            assert_eq!(end["op"], "ended");
+            assert_eq!(end["outcome"], "returned");
+            assert_eq!(end["seq"], 4);
+            // Home closes stdin immediately. proxy_case checks exit 0.
+            return;
+        }
         if !success {
             break;
         }
@@ -941,7 +1039,9 @@ async fn proxy_exchange(
         };
         write_load(&mut channel, last).await;
         let end = read_loaded(&mut channel).await;
-        assert_eq!(end["outcome"], case, "{end}");
+        assert_eq!(end["op"], "ended");
+        let expected = if reuse { "returned" } else { case };
+        assert_eq!(end["outcome"], expected, "{end}");
         assert_eq!(end["seq"], 8);
     }
     if case != "eof" {

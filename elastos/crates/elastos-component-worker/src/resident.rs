@@ -2,6 +2,7 @@ use super::{wire_error, PipeReader};
 use elastos_common::worker_load::{Event, Loaded, Proxy, Run};
 use elastos_compute::providers::{run_v2_proxied, Inbox};
 use std::io::{self, BufRead, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -9,14 +10,55 @@ use std::time::Duration;
 // `recv` with no deadline then waits until the process is killed.
 const START_WAIT: Duration = Duration::from_secs(5);
 
+enum Record {
+    Sealed(Event),
+    Proxied(Proxy),
+}
+
+impl Record {
+    fn send(
+        self,
+        loaded: &Loaded,
+        output: &mut impl Write,
+        seq: u64,
+        ending: &AtomicBool,
+    ) -> io::Result<()> {
+        // Home can close stdin as soon as Ended is visible on stdout.
+        // Publish this before the first write. Output errors still fail the run.
+        if matches!(
+            self,
+            Self::Sealed(Event::Ended(_)) | Self::Proxied(Proxy::Ended { .. })
+        ) {
+            ending.store(true, Ordering::Release);
+        }
+        match self {
+            Self::Sealed(event) => loaded.write_event(output, seq, event),
+            Self::Proxied(msg) => loaded.write_proxy(output, seq, msg),
+        }
+        .map_err(wire_error)?;
+        output.flush()
+    }
+}
+
+fn frame_start(input: &mut impl Read, ending: &AtomicBool) -> io::Result<Option<[u8; 1]>> {
+    let mut first = [0];
+    match input.read(&mut first)? {
+        0 if ending.load(Ordering::Acquire) => Ok(None),
+        0 => Err(io::ErrorKind::UnexpectedEof.into()),
+        _ => Ok(Some(first)),
+    }
+}
+
 fn listen(
     mut pipe: PipeReader<'_>,
     loaded: &Loaded,
     first_seq: Option<u64>,
     ready: mpsc::Receiver<Inbox>,
+    ending: &AtomicBool,
 ) -> io::Result<()> {
-    let mut first = [0];
-    pipe.read_exact(&mut first)?;
+    let Some(mut first) = frame_start(&mut pipe, ending)? else {
+        return Ok(());
+    };
     let Some(mut seq) = first_seq else {
         return Err(io::ErrorKind::InvalidData.into());
     };
@@ -34,7 +76,10 @@ fn listen(
         }
         seq = seq.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
         pipe.deadline = None;
-        pipe.read_exact(&mut first)?;
+        let Some(next) = frame_start(&mut pipe, ending)? else {
+            return Ok(());
+        };
+        first = next;
     }
 }
 
@@ -47,6 +92,8 @@ pub(super) fn run(
     // The watcher owns all read-ahead. Only a proxied run receives an inbox.
     let loaded = Arc::new(loaded);
     let binding = loaded.clone();
+    let ending = Arc::new(AtomicBool::new(false));
+    let watcher_ending = ending.clone();
     let first_seq = match &mode {
         Run::Proxied(seq, _) => Some(*seq),
         Run::Sealed(_) => None,
@@ -64,7 +111,7 @@ pub(super) fn run(
                 input,
                 deadline: None,
             };
-            if listen(pipe, &binding, first_seq, inbox).is_ok() {
+            if listen(pipe, &binding, first_seq, inbox, &watcher_ending).is_ok() {
                 return;
             }
         }
@@ -86,18 +133,16 @@ pub(super) fn run(
         return run_v2_proxied(bytes, launch, open, move |msg| {
             let mut stream = stream.lock().unwrap();
             let (seq, out) = &mut *stream;
-            if loaded.write_proxy(out, *seq, msg).is_err() || out.flush().is_err() {
+            if Record::Proxied(msg)
+                .send(&loaded, out, *seq, &ending)
+                .is_err()
+            {
                 std::process::exit(1);
             }
             *seq += 1;
         });
     }
-    let mut send = |seq, event| {
-        loaded
-            .write_event(&mut output, seq, event)
-            .map_err(wire_error)?;
-        output.flush()
-    };
+    let mut send = |seq, event| Record::Sealed(event).send(&loaded, &mut output, seq, &ending);
     let mut end_seq = 2;
     let mut ready = || {
         send(2, Event::GuestReady)?;
@@ -139,6 +184,64 @@ fn after_probe(read: io::Result<usize>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::io::{self, ErrorKind};
+
+    #[test]
+    fn only_terminal_frame_boundary_accepts_eof() {
+        use super::{frame_start, Event, Loaded, Proxy, Record};
+        use elastos_common::worker_load::Outcome;
+        use std::sync::atomic::AtomicBool;
+
+        // Check the marker at the first write. Home can close stdin
+        // before flush returns. An output failure must still propagate.
+        struct Probe<'a>(&'a AtomicBool, bool);
+        impl io::Write for Probe<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let eof = frame_start(&mut io::empty(), self.0);
+                if self.1 {
+                    assert_eq!(eof.unwrap(), None);
+                } else {
+                    assert_eq!(eof.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.1 {
+                    return Err(ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            }
+        }
+        let loaded = Loaded {
+            activation: "bootstrap".into(),
+            generation: 1,
+            total: 1,
+            digest: [0; 32],
+        };
+        let outcome = Outcome::Returned;
+        for (ready, end) in [
+            (
+                Record::Sealed(Event::GuestReady),
+                Record::Sealed(Event::Ended(outcome)),
+            ),
+            (
+                Record::Proxied(Proxy::GuestReady {}),
+                Record::Proxied(Proxy::Ended { outcome }),
+            ),
+        ] {
+            let ending = AtomicBool::new(false);
+            ready
+                .send(&loaded, &mut Probe(&ending, false), 2, &ending)
+                .unwrap();
+            let err = end
+                .send(&loaded, &mut Probe(&ending, true), 3, &ending)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+            let first = frame_start(&mut &[0][..], &ending).unwrap().unwrap();
+            assert_eq!(first, [0]);
+            let short = loaded.read_from_host(&mut first.as_slice(), 3).unwrap_err();
+            assert_eq!(super::wire_error(short).kind(), ErrorKind::UnexpectedEof);
+        }
+    }
 
     #[test]
     fn pipelined_byte_after_run_is_rejected_before_compile() {

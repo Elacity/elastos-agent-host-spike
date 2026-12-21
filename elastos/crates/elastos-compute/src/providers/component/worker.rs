@@ -174,12 +174,23 @@ impl Port {
             };
             // One stdin producer. Apply revocation before the next reply, even
             // if the guest never polls. The stream releases one slot per read.
-            if port.queued.load(Ordering::Acquire) >= 32 {
+            let full = port.queued.load(Ordering::Acquire) >= 32;
+            if full && !events.is_closed() {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             super::note_delivered_event(&grants, &frames, &id, &event);
-            port.queued.fetch_add(1, Ordering::Release);
-            events.send(event).map_err(|_| invalid.into())
+            if !full {
+                // Reserve before publishing. The guest can read immediately
+                // or drop the stream between the check and the send.
+                port.queued.fetch_add(1, Ordering::Release);
+                if events.send(event).is_ok() {
+                    return Ok(());
+                }
+            }
+            // The sole receiver dropped all queued events. The guest
+            // can still make calls and Runtime still owns revocation.
+            port.queued.store(0, Ordering::Release);
+            Ok(())
         })
     }
 }
@@ -505,6 +516,57 @@ mod tests {
         input(reply(1)).unwrap();
         assert!(matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
         assert!(state.grants.lock().unwrap().blocks_read("g"));
+    }
+
+    #[test]
+    fn dropped_event_stream_keeps_revocation_and_replies_live() {
+        let port = super::Port::new(|_| {});
+        let mut state = super::sealed_state();
+        let (events, receiver) = super::mpsc::unbounded_channel();
+        let input = port.connect(&mut state, events);
+        assert!(state.grants.lock().unwrap().hold("g", "photo", "read"));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut call = Box::pin(port.call("read"));
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        drop(receiver);
+        input(super::Proxy::DeliverEvent {
+            event: super::Input::Pressed("A: 🦀".into()),
+        })
+        .unwrap();
+        input(super::Proxy::RevokeGrant { grant: "g".into() }).unwrap();
+        assert!(state.grants.lock().unwrap().blocks_read("g"));
+        assert_eq!(port.queued.load(super::Ordering::Acquire), 0);
+        input(reply(1)).unwrap();
+        assert!(matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+        assert_eq!(
+            input(reply(1)).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn full_event_queue_distinguishes_overflow_from_guest_drop() {
+        let port = super::Port::new(|_| {});
+        let mut state = super::sealed_state();
+        let (events, receiver) = super::mpsc::unbounded_channel();
+        let input = port.connect(&mut state, events);
+        assert!(state.grants.lock().unwrap().hold("g", "photo", "read"));
+        let opened = || super::Proxy::DeliverEvent {
+            event: super::Input::Opened,
+        };
+        for _ in 0..32 {
+            input(opened()).unwrap();
+        }
+        assert_eq!(receiver.len(), 32);
+        assert_eq!(
+            input(opened()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(port.queued.load(super::Ordering::Acquire), 32);
+        drop(receiver);
+        input(super::Proxy::RevokeGrant { grant: "g".into() }).unwrap();
+        assert!(state.grants.lock().unwrap().blocks_read("g"));
+        assert_eq!(port.queued.load(super::Ordering::Acquire), 0);
     }
 
     #[test]
