@@ -105,6 +105,21 @@ const V2_PLAN_HOST_DEADLINE: Duration = Duration::from_secs(V2_PLAN_PARK_SECS + 
 /// A 192 KiB journal of JSON numbers does fit.
 const V2_INVOKE_BODY_MAX: usize = 1_048_576;
 const V2_BRIDGE_FRAME_MAX: usize = V2_INVOKE_BODY_MAX;
+// The local bridge measures the workspace body separately from its envelope.
+const WORKSPACE_URI: &str = "elastos://assistant/workspace-v2";
+const WORKSPACE_PUT_MAX: usize = 8 * 1024 * 1024;
+
+fn workspace_put(request: &v2::elastos::bus::types::InvokeRequest) -> bool {
+    request.resource == WORKSPACE_URI && request.operation == "put"
+}
+
+fn invoke_body_limit(request: &v2::elastos::bus::types::InvokeRequest) -> usize {
+    if workspace_put(request) {
+        WORKSPACE_PUT_MAX
+    } else {
+        V2_INVOKE_BODY_MAX
+    }
+}
 #[cfg(not(test))]
 const V2_EPOCH_TICKS: u64 = 1_000;
 /// Tick cap for compute tests and for the worker binary's test build.
@@ -3569,8 +3584,8 @@ struct PendingRead {
 struct PendingInvoke {
     bridge: OpenBridge,
     grant: String,
-    /// The bridge line, the host's copy of that line, and the caller's
-    /// `params`, until the result replaces them.
+    workspace: bool,
+    /// Holds the encoded request until the result replaces it.
     hold: super::bus2_stream::ReadHold,
 }
 
@@ -4022,29 +4037,56 @@ impl ComponentState {
         &self,
         request: &v2::elastos::bus::types::InvokeRequest,
         body: serde_json::Value,
+        input: super::bus2_stream::ReadHold,
     ) -> V2Result<PendingInvoke> {
         let grant = self.provider_invoke_grant(request)?;
-        let line = guest_bus::bridge_envelope_json(
-            1,
-            guest_bus::invoke_request(guest_bus::InvokeRequest {
-                resource: request.resource.clone(),
-                operation: request.operation.clone(),
-                body,
-                grant: Some(grant.clone()),
-            }),
-        )
-        .map_err(|_| V2BusError::Internal("provider invoke was not encoded".into()))?;
-        if line.len() > V2_BRIDGE_FRAME_MAX {
-            return Err(V2BusError::Invalid(
-                "provider invoke is over the bridge frame".into(),
-            ));
+        let encode = |body| {
+            guest_bus::bridge_envelope_json(
+                1,
+                guest_bus::invoke_request(guest_bus::InvokeRequest {
+                    resource: request.resource.clone(),
+                    operation: request.operation.clone(),
+                    body,
+                    grant: Some(grant.clone()),
+                }),
+            )
+            .map_err(|_| V2BusError::Internal("provider invoke was not encoded".into()))
+        };
+        let workspace_put = workspace_put(request);
+        let oversized = || V2BusError::Invalid("provider invoke is over the bridge frame".into());
+        // Measure the actual encoded envelope, including JSON escapes in the grant.
+        // Replacing null with the body changes only those four bytes.
+        let frame_limit = if workspace_put {
+            let envelope = encode(serde_json::Value::Null)?.len() - "null".len();
+            if envelope > V2_BRIDGE_FRAME_MAX {
+                return Err(oversized());
+            }
+            envelope + WORKSPACE_PUT_MAX
+        } else {
+            V2_BRIDGE_FRAME_MAX
+        };
+        let line = encode(body)?;
+        if line.len() > frame_limit {
+            return Err(oversized());
         }
-        let hold = super::bus2_stream::ReadHold::try_reserve(
-            &self.reads,
-            provider_invoke_reservation(line.len(), request.params.len()),
-        )
-        .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
+        // Runtime borrows the line. A workspace save transfers the input
+        // reservation to the encoded frame under the same 16 MiB budget.
+        let hold = if workspace_put {
+            settle_invoke_hold(
+                &self.reads,
+                input,
+                line.len().saturating_add(request.params.len()),
+            )?
+        } else {
+            super::bus2_stream::ReadHold::try_reserve(
+                &self.reads,
+                provider_invoke_reservation(line.len(), request.params.len()),
+            )
+            .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?
+        };
         Ok(PendingInvoke {
+            workspace: request.resource == WORKSPACE_URI
+                && matches!(request.operation.as_str(), "get" | "put"),
             bridge: self.open_bridge(line),
             grant,
             hold,
@@ -4057,14 +4099,34 @@ impl ComponentState {
         raw: HostAnswer,
     ) -> V2Result<PreparedInvoke> {
         let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
-        let PendingInvoke { grant, hold, .. } = pending;
+        let PendingInvoke {
+            grant,
+            hold,
+            workspace,
+            ..
+        } = pending;
         let finished = (|| {
             if self.book_closed() {
                 return Err(V2BusError::Denied(BOOK_CLOSED.into()));
             }
-            let response = decode_bridge(raw).map_err(v2_error)?;
+            let response = bridge_response(raw).map_err(v2_error)?;
             let (result, audit) = match response {
                 RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+                RuntimeResponse::Error { code, message } if workspace => {
+                    let detail = || format!("{code}: {message}");
+                    return Err(match code.as_str() {
+                        "assistant_workspace_revision_conflict"
+                        | "assistant_workspace_migration_conflict" => {
+                            V2BusError::Conflict(detail())
+                        }
+                        "protected_record_kept_elsewhere" | "principal_context_required" => {
+                            V2BusError::Denied(detail())
+                        }
+                        "invalid_workspace" => V2BusError::Invalid(detail()),
+                        "workspace_unavailable" => V2BusError::Unavailable(detail()),
+                        _ => v2_error(bus_error(&code, message)),
+                    });
+                }
                 other => return Err(v2_error(response_error(&other))),
             };
             if self.grants.lock().expect("grant book").blocks_read(&grant) {
@@ -4092,14 +4154,14 @@ impl ComponentState {
     }
 }
 
-/// The open call keeps the bridge line, and the host copies that line again
-/// before it returns. `params` stays beside both for the whole call.
+/// Ordinary invokes retain their existing allowance for a second copy
+/// and the caller's params throughout the call.
 fn provider_invoke_reservation(line_len: usize, params_len: usize) -> usize {
     line_len.saturating_mul(2).saturating_add(params_len)
 }
 
-/// The parked frame hold becomes the result. A hold that was already released
-/// is replaced by a new one on `budget`.
+/// Transfer the input hold to the frame or the frame hold to the result.
+/// A released hold is replaced by a new one on `budget`.
 fn settle_invoke_hold(
     budget: &std::sync::Arc<super::bus2_stream::ReadBudget>,
     mut hold: super::bus2_stream::ReadHold,
@@ -4158,16 +4220,23 @@ fn runtime_spent_use(raw: &str) -> bool {
     )
 }
 
-fn decode_bridge(
-    raw: std::result::Result<String, String>,
+fn bridge_response(
+    raw: HostAnswer,
 ) -> std::result::Result<RuntimeResponse, elastos::bus::types::BusError> {
     let raw = raw.map_err(bridge_failure)?;
     let envelope: ResponseEnvelope =
         serde_json::from_str(&raw).map_err(|err| bus_error("internal", err.to_string()))?;
-    if matches!(&envelope.response, RuntimeResponse::Error { .. }) {
-        return Err(response_error(&envelope.response));
-    }
     Ok(envelope.response)
+}
+
+fn decode_bridge(
+    raw: HostAnswer,
+) -> std::result::Result<RuntimeResponse, elastos::bus::types::BusError> {
+    let response = bridge_response(raw)?;
+    if matches!(&response, RuntimeResponse::Error { .. }) {
+        return Err(response_error(&response));
+    }
+    Ok(response)
 }
 
 impl elastos::bus::types::Host for ComponentState {}
@@ -4633,8 +4702,8 @@ fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
     V2_HOST_DEADLINE
 }
 
-fn invoke_body_object(bytes: &[u8]) -> V2Result<serde_json::Value> {
-    if bytes.len() > V2_INVOKE_BODY_MAX {
+fn invoke_body_object(bytes: &[u8], limit: usize) -> V2Result<serde_json::Value> {
+    if bytes.len() > limit {
         return Err(V2BusError::Invalid("invoke body is over the cap".into()));
     }
     if bytes.is_empty() {
@@ -4658,11 +4727,22 @@ fn invoke_body_object(bytes: &[u8]) -> V2Result<serde_json::Value> {
     Ok(value)
 }
 
-#[derive(Default)]
 struct InvokeBodySlot {
     buf: Vec<u8>,
+    limit: usize,
     done: bool,
     too_large: bool,
+}
+
+impl Default for InvokeBodySlot {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            limit: V2_INVOKE_BODY_MAX,
+            done: false,
+            too_large: false,
+        }
+    }
 }
 
 /// Copies `incoming` when the whole chunk fits. A chunk past the room is
@@ -4675,20 +4755,20 @@ fn store_invoke_body(slot: &mut InvokeBodySlot, incoming: &[u8]) -> bool {
     if incoming.is_empty() {
         return true;
     }
-    let room = V2_INVOKE_BODY_MAX.saturating_sub(slot.buf.len());
+    let room = slot.limit.saturating_sub(slot.buf.len());
     if incoming.len() > room {
         slot.too_large = true;
         slot.buf.clear();
         return false;
     }
-    reserve_invoke_body(&mut slot.buf, incoming.len());
+    reserve_invoke_body(&mut slot.buf, incoming.len(), slot.limit);
     slot.buf.extend_from_slice(incoming);
     true
 }
 
 /// Grows `buf` so `extra` more bytes fit. Each step doubles. The allocator
-/// is asked only for a size at or under [`V2_INVOKE_BODY_MAX`].
-fn reserve_invoke_body(buf: &mut Vec<u8>, extra: usize) {
+/// is asked only for a size at or under the reserved body limit.
+fn reserve_invoke_body(buf: &mut Vec<u8>, extra: usize, limit: usize) {
     let Some(need) = buf.len().checked_add(extra) else {
         return;
     };
@@ -4697,8 +4777,8 @@ fn reserve_invoke_body(buf: &mut Vec<u8>, extra: usize) {
     }
     let mut next = buf.capacity().max(1);
     while next < need {
-        if next > V2_INVOKE_BODY_MAX / 2 {
-            next = V2_INVOKE_BODY_MAX;
+        if next > limit / 2 {
+            next = limit;
             break;
         }
         next *= 2;
@@ -4792,17 +4872,20 @@ impl StreamConsumer<ComponentState> for InvokeBodySink {
 async fn drain_invoke_body(
     accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
     mut body: StreamReader<u8>,
+    limit: usize,
 ) -> V2Result<(serde_json::Value, super::bus2_stream::ReadHold)> {
-    let hold = accessor.with(|mut access| {
-        super::bus2_stream::ReadHold::try_reserve(&access.get().reads, V2_INVOKE_BODY_MAX)
-    });
+    let hold = accessor
+        .with(|mut access| super::bus2_stream::ReadHold::try_reserve(&access.get().reads, limit));
     let Some(mut hold) = hold else {
         let _ = accessor.with(|mut access| body.close(&mut access));
         return Err(V2BusError::Unavailable(
             "the host read cap is already in use".into(),
         ));
     };
-    let shared = Arc::new(Mutex::new(InvokeBodySlot::default()));
+    let shared = Arc::new(Mutex::new(InvokeBodySlot {
+        limit,
+        ..Default::default()
+    }));
     let notify = Arc::new(tokio::sync::Notify::new());
     let _close = InvokeBodyClose {
         shared: shared.clone(),
@@ -4833,7 +4916,7 @@ async fn drain_invoke_body(
         return Err(V2BusError::Invalid("invoke body is over the cap".into()));
     }
     hold.shrink(bytes.len());
-    let value = invoke_body_object(&bytes)?;
+    let value = invoke_body_object(&bytes, limit)?;
     Ok((value, hold))
 }
 
@@ -4858,7 +4941,7 @@ fn refuse_unbounded_invoke_request(
             "provider invoke is over the bridge frame".into(),
         ));
     }
-    if request.params.len() > V2_INVOKE_BODY_MAX {
+    if request.params.len() > invoke_body_limit(request) {
         return Err(V2BusError::Invalid("invoke body is over the cap".into()));
     }
     Ok(())
@@ -4866,7 +4949,7 @@ fn refuse_unbounded_invoke_request(
 
 async fn invoke_provider(
     accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
-    request: v2::elastos::bus::types::InvokeRequest,
+    mut request: v2::elastos::bus::types::InvokeRequest,
     body: Option<StreamReader<u8>>,
 ) -> V2Result<ProviderInvokeOut> {
     let (opened, bucket, grant) = accessor.with(|mut access| {
@@ -4883,27 +4966,32 @@ async fn invoke_provider(
         }
         return Err(err);
     }
-    let pending = match body {
+    let limit = invoke_body_limit(&request);
+    let (value, input) = match body {
         Some(body) => {
-            let (value, body_hold) = drain_invoke_body(accessor, body).await?;
-            let pending =
-                accessor.with(|mut access| access.get().begin_provider_invoke(&request, value))?;
-            drop(body_hold);
-            pending
+            // Stream data takes precedence. Release unused workspace params
+            // before the guest can park with an open stream.
+            if workspace_put(&request) {
+                request.params = Vec::new();
+            }
+            drain_invoke_body(accessor, body, limit).await?
         }
         None => accessor.with(|mut access| {
             let state = access.get();
-            let params_hold =
+            let hold =
                 super::bus2_stream::ReadHold::try_reserve(&state.reads, request.params.len())
                     .ok_or_else(|| {
                         V2BusError::Unavailable("the host read cap is already in use".into())
                     })?;
-            let value = invoke_body_object(&request.params)?;
-            let pending = state.begin_provider_invoke(&request, value)?;
-            drop(params_hold);
-            Ok(pending)
+            let value = invoke_body_object(&request.params, limit)?;
+            if workspace_put(&request) {
+                request.params = Vec::new();
+            }
+            Ok((value, hold))
         })?,
     };
+    let pending =
+        accessor.with(|mut access| access.get().begin_provider_invoke(&request, value, input))?;
     let grant_id = pending.grant.clone();
     let deadline = provider_host_deadline(&request.resource, &request.operation);
     let raw = await_v2_bridge(&pending.bridge, deadline).await;
@@ -5266,6 +5354,7 @@ fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::bus2_stream::ReadHold;
 
     /// The two-kind view that rows from before typed blocks are written in.
     /// A one-span plain paragraph is text. A shown picture is an image. A
@@ -8817,6 +8906,225 @@ mod tests {
         wat::parse_str(provider_invoke_source(resource, operation)).expect("provider invoke guest")
     }
 
+    const WORKSPACE: &str = "elastos://assistant/workspace-v2";
+    const WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_guest_receives_typed_refusals() {
+        for (op, code, status, variant) in [
+            (
+                "put",
+                "assistant_workspace_revision_conflict",
+                409,
+                "Conflict",
+            ),
+            (
+                "put",
+                "assistant_workspace_migration_conflict",
+                409,
+                "Conflict",
+            ),
+            ("put", "protected_record_kept_elsewhere", 403, "Denied"),
+            ("get", "principal_context_required", 403, "Denied"),
+            ("put", "invalid_workspace", 400, "Invalid"),
+            ("get", "workspace_unavailable", 503, "Unavailable"),
+        ] {
+            let provider = ComponentProvider::new();
+            provider.set_bus_hostcall(Arc::new(move |_, _, _| {
+                Ok(serde_json::json!({"id":1,"response":{"type":"error",
+                    "code":code,"status":status,"message":"detail","use_spent":true}})
+                .to_string())
+            }));
+            let guest = load_v2_fixture(&provider, provider_invoke_guest(WORKSPACE, op)).await;
+            provider
+                .testing_hold_grant(&guest.id, "grant-token", WORKSPACE, op)
+                .await;
+            provider.start(&guest).await.unwrap();
+            let ending = invoke_ending(&provider, &guest).await;
+            assert!(
+                ending.ends_with(&format!(r#"{variant}("{code}: detail")"#)),
+                "{code}: {ending}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_exact_workspace_put_gets_the_larger_body() {
+        let mut request = invoke_request(WORKSPACE, "put");
+        request.params = object_of_len(V2_INVOKE_BODY_MAX + 1);
+        refuse_unbounded_invoke_request(&request).expect("exact workspace put");
+        for (uri, op) in [
+            (WORKSPACE, "get"),
+            (WORKSPACE, "PUT"),
+            (WORKSPACE, "Put"),
+            (WORKSPACE, "puts"),
+            (WORKSPACE, "putWorkspace"),
+            (WORKSPACE, ""),
+            ("", "put"),
+            ("ELASTOS://ASSISTANT/WORKSPACE-V2", "put"),
+            ("elastos://Assistant/workspace-v2", "put"),
+            ("elastos://assistants/workspace-v2", "put"),
+            ("elastos://assistant/workspaceV2", "put"),
+            ("elastos://assistant/workspace-v2?", "put"),
+            ("elastos://assistant/workspace-v2#x", "put"),
+            ("elastos://assistant//workspace-v2", "put"),
+            ("elastos://assistant/./workspace-v2", "put"),
+            ("elastos://assistant/../workspace-v2", "put"),
+            ("elastos://[::1]/workspace-v2", "put"),
+            ("file:///tmp/workspace-v2", "put"),
+        ] {
+            request.resource = uri.into();
+            request.operation = op.into();
+            assert!(
+                matches!(refuse_unbounded_invoke_request(&request),
+                Err(V2BusError::Invalid(m)) if m == "invoke body is over the cap"),
+                "{uri} {op}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_frame_uses_one_hold_and_spends_a_refused_use() {
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let mut request = invoke_request(WORKSPACE, "put");
+        request.params.clear();
+        state
+            .grants
+            .lock()
+            .unwrap()
+            .hold_limited("g", WORKSPACE, "put", Some(1), None);
+        let body = serde_json::json!({"draft":"a".repeat(2 * 1024 * 1024)});
+        let input = ReadHold::try_reserve(&state.reads, 2 * 1024 * 1024).unwrap();
+        let pending = state
+            .begin_provider_invoke(&request, body.clone(), input)
+            .expect("large workspace frame");
+        let host = crate::providers::bus2_stream::HOST_MAX_READ_BYTES;
+        let room = host - pending.bridge.line.len();
+        assert!(read_room(&state.reads, room));
+        assert!(!read_room(&state.reads, room + 1));
+        let held = crate::providers::bus2_stream::ReadHold::try_reserve(
+            &state.reads,
+            room - pending.bridge.line.len() + 1,
+        )
+        .unwrap();
+        assert!(
+            matches!(state.begin_provider_invoke(&request, body, ReadHold::empty()),
+            Err(V2BusError::Unavailable(m)) if m == "the host read cap is already in use")
+        );
+        drop(held);
+        let raw = serde_json::json!({"id":1,"response":{"type":"error","code":"invalid_workspace","message":"fields","use_spent":true}});
+        assert!(
+            matches!(state.finish_provider_invoke(pending, Ok(raw.to_string())),
+            Err(V2BusError::Invalid(m)) if m == "invalid_workspace: fields")
+        );
+        assert!(state.grants.lock().unwrap().blocks_read("g"));
+        assert!(read_room(&state.reads, host));
+    }
+
+    #[test]
+    fn workspace_put_bounds_params_stream_and_envelope_separately() {
+        let (state, mut request) = granted_invoke(WORKSPACE);
+        request.operation = "put".into();
+        request.params = object_of_len(WORKSPACE_BYTES);
+        refuse_unbounded_invoke_request(&request).expect("8 MiB params");
+        request.params.push(b' ');
+        let err = refuse_unbounded_invoke_request(&request).unwrap_err();
+        assert!(matches!(err, V2BusError::Invalid(m) if m == "invoke body is over the cap"));
+        request.params.clear();
+        let check = |body| match state.begin_provider_invoke(&request, body, ReadHold::empty()) {
+            Err(V2BusError::Invalid(m)) => {
+                assert_eq!(m, "provider invoke is over the bridge frame")
+            }
+            _ => panic!("oversize encoded body reached the bridge"),
+        };
+        check(serde_json::json!({"j":"a".repeat(WORKSPACE_BYTES - 7)}));
+        let small = serde_json::json!({});
+        let overhead = state
+            .begin_provider_invoke(&request, small.clone(), ReadHold::empty())
+            .unwrap()
+            .bridge
+            .line
+            .len()
+            - 2;
+        request
+            .grant
+            .as_mut()
+            .unwrap()
+            .push_str(&"x".repeat(V2_BRIDGE_FRAME_MAX - overhead));
+        state
+            .grants
+            .lock()
+            .unwrap()
+            .hold(request.grant.as_ref().unwrap(), WORKSPACE, "put");
+        state
+            .begin_provider_invoke(&request, small.clone(), ReadHold::empty())
+            .expect("1 MiB envelope");
+        request.grant.as_mut().unwrap().push('x');
+        state
+            .grants
+            .lock()
+            .unwrap()
+            .hold(request.grant.as_ref().unwrap(), WORKSPACE, "put");
+        assert!(
+            matches!(state.begin_provider_invoke(&request, small, ReadHold::empty()),
+            Err(V2BusError::Invalid(m)) if m == "provider invoke is over the bridge frame")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_guest_can_use_the_full_body_budget() {
+        for stream in [true, false] {
+            for len in [WORKSPACE_BYTES, WORKSPACE_BYTES + 1] {
+                let provider = ComponentProvider::new();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let seen = calls.clone();
+                provider.set_bus_hostcall_async(Arc::new(move |line, _, _| {
+                    let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(
+                        value["request"]["body"]["j"].as_str().unwrap().len(),
+                        len - 8
+                    );
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(async { Ok(provider_invoke_ok()) })
+                }));
+                let template = if stream {
+                    include_str!("../../../../tests/fixtures/components/v2-provider-invoke.wat")
+                } else {
+                    include_str!("../../../../tests/fixtures/components/v2-provider-params.wat")
+                };
+                let source = template.replace(SHORT_RESOURCE, WORKSPACE)
+                    .replace("i32.const 21 ;; resource length", &format!("i32.const {}", WORKSPACE.len()))
+                    .replace(r#"(data (i32.const 200) "write")"#, r#"(data (i32.const 200) "put")"#)
+                    .replace("i32.const 76 i32.const 5", "i32.const 76 i32.const 3")
+                    .replace("(memory (export \"memory\") 1)", "(memory (export \"memory\") 130)")
+                    .replace("(global $heap", &format!(r#"(data (i32.const 65536) "{{\"j\":\"")
+                        (data (i32.const {}) "\"}}")
+                        (global $heap"#, INVOKE_BUFFER + len - 2))
+                    .replace("call $new-set global.set $set", &format!(
+                        "i32.const 65542 i32.const 97 i32.const {} memory.fill call $new-set global.set $set", len - 8))
+                    .replace("i32.const 224 i32.const 7", &format!("i32.const 65536 i32.const {len}"))
+                    .replace("i32.const 92 i32.const 224", "i32.const 92 i32.const 65536")
+                    .replace("i32.const 96 i32.const 17", &format!("i32.const 96 i32.const {len}"));
+                let guest = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
+                provider
+                    .testing_hold_grant(&guest.id, "grant-token", WORKSPACE, "put")
+                    .await;
+                provider.start(&guest).await.unwrap();
+                let ending = invoke_ending(&provider, &guest).await;
+                if len == WORKSPACE_BYTES {
+                    assert_eq!(ending, "returned", "stream={stream}");
+                    assert_eq!(calls.load(Ordering::Relaxed), 1);
+                } else {
+                    assert!(
+                        ending.ends_with(r#"Invalid("invoke body is over the cap")"#),
+                        "{ending}"
+                    );
+                    assert_eq!(calls.load(Ordering::Relaxed), 0);
+                }
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_provider_invoke_delivers_json_body_and_honors_stop_during_parked_wait() {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -8984,24 +9292,25 @@ mod tests {
     fn invoke_body_rejects_a_bad_object_and_accepts_a_journal_under_the_frame() {
         assert_eq!(V2_INVOKE_BODY_MAX, V2_BRIDGE_FRAME_MAX);
         assert_eq!(V2_INVOKE_BODY_MAX, 1_048_576);
-        let dup = invoke_body_object(br#"{"a":1,"a":2}"#).unwrap_err();
+        let dup = invoke_body_object(br#"{"a":1,"a":2}"#, V2_INVOKE_BODY_MAX).unwrap_err();
         let dup_text = format!("{dup:?}");
         assert!(dup_text.contains("JSON"), "{dup_text}");
         assert!(dup_text.contains("duplicate key"), "{dup_text}");
-        let list = invoke_body_object(b"[]").unwrap_err();
+        let list = invoke_body_object(b"[]", V2_INVOKE_BODY_MAX).unwrap_err();
         assert!(format!("{list:?}").contains("object"));
 
         let journal = journal_numbers(192 * 1024);
         assert!(journal.len() > 192 * 1024, "{}", journal.len());
         assert!(journal.len() < V2_INVOKE_BODY_MAX, "{}", journal.len());
-        let value = invoke_body_object(&journal).expect("a 192 KiB journal is one object");
+        let value = invoke_body_object(&journal, V2_INVOKE_BODY_MAX)
+            .expect("a 192 KiB journal is one object");
         assert_eq!(
             value["journal"].as_array().expect("numbers").len(),
             192 * 1024
         );
         let (state, request) = granted_invoke("elastos://object/stat");
         let pending = state
-            .begin_provider_invoke(&request, value)
+            .begin_provider_invoke(&request, value, ReadHold::empty())
             .expect("the journal fits in one bridge frame");
         assert!(pending.bridge.line.len() <= V2_BRIDGE_FRAME_MAX);
         assert!(pending.bridge.line.contains("\"journal\""));
@@ -9011,8 +9320,9 @@ mod tests {
     fn a_body_near_the_cap_is_an_invalid_frame_not_an_internal_error() {
         let (state, request) = granted_invoke("elastos://object/stat");
         let near = object_of_len(1_048_500);
-        let value = invoke_body_object(&near).expect("1,048,500 bytes is under the body cap");
-        match state.begin_provider_invoke(&request, value) {
+        let value = invoke_body_object(&near, V2_INVOKE_BODY_MAX)
+            .expect("1,048,500 bytes is under the body cap");
+        match state.begin_provider_invoke(&request, value, ReadHold::empty()) {
             Err(V2BusError::Invalid(message)) => {
                 assert!(message.contains("frame"), "{message}");
             }
@@ -9025,8 +9335,9 @@ mod tests {
             Err(other) => panic!("near-cap body must be ok or invalid, got {other:?}"),
         }
         let full = object_of_len(V2_INVOKE_BODY_MAX);
-        let value = invoke_body_object(&full).expect("the body cap allows one MiB");
-        match state.begin_provider_invoke(&request, value) {
+        let value =
+            invoke_body_object(&full, V2_INVOKE_BODY_MAX).expect("the body cap allows one MiB");
+        match state.begin_provider_invoke(&request, value, ReadHold::empty()) {
             Err(V2BusError::Invalid(message)) => {
                 assert!(message.contains("frame"), "{message}");
             }
@@ -9062,7 +9373,7 @@ mod tests {
         assert!(streamed.buf.is_empty());
         assert!(streamed.buf.capacity() <= V2_INVOKE_BODY_MAX);
 
-        let err = invoke_body_object(&over).unwrap_err();
+        let err = invoke_body_object(&over, V2_INVOKE_BODY_MAX).unwrap_err();
         assert!(format!("{err:?}").contains("over the cap"), "{err:?}");
     }
 
@@ -9458,15 +9769,16 @@ mod tests {
 
     #[test]
     fn a_provider_body_keeps_a_surrogate_pair_and_names_a_deep_refusal() {
-        let emoji = invoke_body_object(br#"{"emoji":"\uD83D\uDE00"}"#).expect("pair");
+        let emoji =
+            invoke_body_object(br#"{"emoji":"\uD83D\uDE00"}"#, V2_INVOKE_BODY_MAX).expect("pair");
         assert_eq!(emoji["emoji"].as_str(), Some("\u{1F600}"));
-        let lone = invoke_body_object(br#"{"emoji":"\uD83D"}"#).unwrap_err();
+        let lone = invoke_body_object(br#"{"emoji":"\uD83D"}"#, V2_INVOKE_BODY_MAX).unwrap_err();
         let lone_text = format!("{lone:?}");
         assert!(lone_text.contains("JSON"), "{lone_text}");
         assert!(lone_text.contains("surrogate"), "{lone_text}");
-        let deep = invoke_body_object(&nested_object(9)).expect("depth 9");
+        let deep = invoke_body_object(&nested_object(9), V2_INVOKE_BODY_MAX).expect("depth 9");
         assert_eq!(deep["n"]["n"]["n"]["n"]["n"]["n"]["n"]["n"]["n"], "leaf");
-        let too_deep = invoke_body_object(&nested_object(32)).unwrap_err();
+        let too_deep = invoke_body_object(&nested_object(32), V2_INVOKE_BODY_MAX).unwrap_err();
         let deep_text = format!("{too_deep:?}");
         assert!(deep_text.contains("depth cap 32"), "{deep_text}");
         assert!(deep_text.contains("JSON"), "{deep_text}");
@@ -9723,6 +10035,7 @@ mod tests {
 
     fn pending_invoke(grant: &str) -> PendingInvoke {
         PendingInvoke {
+            workspace: false,
             bridge: OpenBridge {
                 line: String::new(),
                 async_host: None,
@@ -9780,9 +10093,9 @@ mod tests {
     fn a_provider_invoke_frame_stays_on_the_read_budget_until_the_result_replaces_it() {
         let (mut state, mut request) = granted_invoke("elastos://object/stat");
         request.params = object_of_len(4096);
-        let value = invoke_body_object(&request.params).expect("params object");
+        let value = invoke_body_object(&request.params, V2_INVOKE_BODY_MAX).expect("params object");
         let pending = state
-            .begin_provider_invoke(&request, value)
+            .begin_provider_invoke(&request, value, ReadHold::empty())
             .expect("the frame fits");
         let charged = invoke_frame_charge(pending.bridge.line.len(), request.params.len());
         assert!(charged >= pending.bridge.line.len());
@@ -9821,7 +10134,7 @@ mod tests {
         // beside it, and it does fit once the frame hold moves onto the result.
         request.params = vec![b'p'; 4 * 1024 * 1024];
         let pending = state
-            .begin_provider_invoke(&request, serde_json::json!({}))
+            .begin_provider_invoke(&request, serde_json::json!({}), ReadHold::empty())
             .expect("a small body still reserves the params");
         let blob = "x".repeat(13 * 1024 * 1024);
         let raw = resource_result(serde_json::json!({"status": "ok", "blob": blob}));

@@ -1,8 +1,10 @@
 //! Canonical Assistant workspace adoption. Runtime retains all legacy sources;
 //! the capsule owns the new document shape. Adoption never dispatches a run.
 use super::*;
+use crate::auth::ResolvedPrincipalRoot;
 use serde_json::Value;
 use std::path::Path;
+#[cfg(not(unix))]
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -34,6 +36,81 @@ pub(super) struct PutRequest {
     migration_revision: Option<String>,
 }
 
+// Unix locks the existing Home directory itself. Its inode survives each
+// atomic object replacement and a read or refused write creates no lock file.
+// Order: workspace, legacy writer (if any), principal object. All are
+// synchronous with no deadlines. No await or process startup in this scope.
+#[cfg(unix)]
+fn workspace_guard(data_dir: &Path) -> anyhow::Result<crate::host_lock::FileLock> {
+    let directory = std::fs::File::open(data_dir)?;
+    Ok(crate::host_lock::FileLock::exclusive(directory)?)
+}
+
+// The three synchronous legacy writers start their guard before passing
+// their directory to ensure_legacy_writable or preserve_legacy_home_agent.
+// Bind that lock to the caller's guard so it lasts through the final write.
+#[cfg(unix)]
+type LegacyLock = std::cell::RefCell<Option<crate::host_lock::FileLock>>;
+
+#[cfg(unix)]
+thread_local! {
+    static LEGACY_WRITER: std::cell::RefCell<std::rc::Weak<LegacyLock>> =
+        const { std::cell::RefCell::new(std::rc::Weak::new()) };
+}
+
+#[cfg(unix)]
+pub(super) fn mutation_guard() -> anyhow::Result<std::rc::Rc<LegacyLock>> {
+    let guard = std::rc::Rc::new(LegacyLock::default());
+    LEGACY_WRITER.with_borrow_mut(|slot| {
+        anyhow::ensure!(
+            slot.strong_count() == 0,
+            "Assistant workspace write already active"
+        );
+        *slot = std::rc::Rc::downgrade(&guard);
+        Ok(guard)
+    })
+}
+
+#[cfg(unix)]
+fn lock_legacy_workspace(data_dir: &Path) -> anyhow::Result<()> {
+    let guard = LEGACY_WRITER
+        .with_borrow(std::rc::Weak::upgrade)
+        .ok_or_else(|| anyhow::anyhow!("Assistant workspace write guard missing"))?;
+    let mut lock = guard.borrow_mut();
+    anyhow::ensure!(lock.is_none(), "Assistant workspace write already active");
+    *lock = Some(workspace_guard(data_dir)?);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn legacy_write_guard_owns_one_lock_until_drop() {
+    let home = tempfile::tempdir().unwrap();
+    let bind = || lock_legacy_workspace(home.path());
+    assert_eq!(
+        bind().unwrap_err().to_string(),
+        "Assistant workspace write guard missing"
+    );
+    let guard = mutation_guard().unwrap();
+    let busy = "Assistant workspace write already active";
+    assert_eq!(mutation_guard().unwrap_err().to_string(), busy);
+    bind().unwrap();
+    assert_eq!(bind().unwrap_err().to_string(), busy);
+    let other = std::fs::File::open(home.path()).unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(guard);
+    other.try_lock().unwrap();
+}
+
+#[cfg(not(unix))]
+fn workspace_guard(_dir: &Path) -> anyhow::Result<MutexGuard<'static, ()>> {
+    mutation_guard()
+}
+
+#[cfg(not(unix))]
 pub(super) fn mutation_guard() -> anyhow::Result<MutexGuard<'static, ()>> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -41,10 +118,14 @@ pub(super) fn mutation_guard() -> anyhow::Result<MutexGuard<'static, ()>> {
         .map_err(|_| anyhow::anyhow!("Assistant workspace mutation lock poisoned"))
 }
 
-pub(super) fn migration_error_response(error: &anyhow::Error) -> Option<Response> {
-    let code = [MIGRATED, CONFLICT, SOURCE_CONFLICT]
+fn migration_code(error: &anyhow::Error) -> Option<&'static str> {
+    [MIGRATED, CONFLICT, SOURCE_CONFLICT]
         .into_iter()
-        .find(|code| error.chain().any(|cause| cause.to_string() == *code))?;
+        .find(|code| error.chain().any(|cause| cause.to_string() == *code))
+}
+
+pub(super) fn migration_error_response(error: &anyhow::Error) -> Option<Response> {
+    let code = migration_code(error)?;
     Some(
         (
             StatusCode::CONFLICT,
@@ -67,7 +148,7 @@ pub(super) async fn get(State(state): State<GatewayState>, headers: HeaderMap) -
         Ok(context) => context,
         Err(error) => return home_error_response(error),
     };
-    match read(&state.data_dir, &context) {
+    match read(&state.data_dir, context.root()) {
         Ok(value) => Json(value).into_response(),
         Err(error) => home_error_response(error),
     }
@@ -85,7 +166,7 @@ pub(super) async fn put(
     if let Err(error) = validate_document(&request.schema, &request.document) {
         return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
     }
-    match save(&state.data_dir, &context, request) {
+    match save(&state.data_dir, context.root(), request) {
         Ok(value) => Json(value).into_response(),
         Err(error) => {
             migration_error_response(&error).unwrap_or_else(|| home_error_response(error))
@@ -93,12 +174,95 @@ pub(super) async fn put(
     }
 }
 
+impl GatewayState {
+    pub(crate) const WORKSPACE_BODY_LIMIT: usize = MAX_BYTES;
+
+    // The Bus has already checked the manifest and spent the capability.
+    pub(crate) fn bus_assistant_workspace(
+        data_dir: Option<&Path>,
+        principal: Option<&str>,
+        put: Option<Value>,
+    ) -> Result<Value, (StatusCode, &'static str, String)> {
+        let context_required = || {
+            (
+                StatusCode::FORBIDDEN,
+                "principal_context_required",
+                "Open Assistant from your Home to use this workspace.".to_owned(),
+            )
+        };
+        let (dir, id) = data_dir.zip(principal).ok_or_else(context_required)?;
+        let auth_dir = home_launch_auth_data_dir(dir);
+        // A trusted sign-in store alone does not make this a managed child.
+        // Match both the launch role and the actual gateway-owned directory.
+        #[cfg(unix)]
+        let dir = if crate::host_lock::is_subordinate_managed_runtime()
+            && dir == crate::runtime_control::managed_home_child_data_dir(&auth_dir)
+        {
+            let parent = auth_dir.canonicalize().map_err(|_| context_required())?;
+            if dir.canonicalize().map_err(|_| context_required())?
+                != crate::runtime_control::managed_home_child_data_dir(&parent)
+            {
+                return Err(context_required());
+            }
+            auth_dir.as_path()
+        } else {
+            dir
+        };
+        let root =
+            ResolvedPrincipalRoot::resolve(dir, &auth_dir, id).map_err(|_| context_required())?;
+        let unavailable = if put.is_some() {
+            "Assistant cannot save the workspace. Keep your draft and try again."
+        } else {
+            "Assistant cannot read the saved workspace."
+        };
+        let result = if let Some(body) = put {
+            let request: PutRequest = serde_json::from_value(body).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_workspace",
+                    "Check the workspace fields and revision.".to_owned(),
+                )
+            })?;
+            validate_document(&request.schema, &request.document)
+                .map_err(|e| (StatusCode::BAD_REQUEST, "invalid_workspace", e.to_string()))?;
+            save(dir, &root, request)
+        } else {
+            read(dir, &root)
+        };
+        result.map_err(|error| {
+            if let Some(held) = error
+                .chain()
+                .find(|cause| cause.is::<crate::auth::ProtectedRecordKeptElsewhere>())
+            {
+                (
+                    StatusCode::FORBIDDEN,
+                    "protected_record_kept_elsewhere",
+                    held.to_string(),
+                )
+            } else if let Some(code) = migration_code(&error) {
+                let message = if code == SOURCE_CONFLICT {
+                    "The original conversations changed. Reload them before saving."
+                } else {
+                    "The saved workspace changed. Keep your draft and reload before saving."
+                };
+                (StatusCode::CONFLICT, code, message.to_owned())
+            } else {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "workspace_unavailable",
+                    unavailable.to_owned(),
+                )
+            }
+        })
+    }
+}
+
 fn object_location(
     data_dir: &Path,
-    context: &HomeLaunchTokenContext,
+    context: &ResolvedPrincipalRoot,
     relative: &str,
 ) -> anyhow::Result<(String, PathBuf)> {
-    let root = context.root().localhost_root();
+    let root = context.localhost_root();
     let uri = format!("{root}/{relative}");
     let path = rooted_localhost_fs_path(data_dir, &uri)
         .ok_or_else(|| anyhow::anyhow!("invalid Assistant workspace object root"))?;
@@ -107,7 +271,7 @@ fn object_location(
 
 fn optional_object(
     data_dir: &Path,
-    context: &HomeLaunchTokenContext,
+    context: &ResolvedPrincipalRoot,
     relative: &str,
     max_bytes: usize,
 ) -> anyhow::Result<Option<Vec<u8>>> {
@@ -117,8 +281,7 @@ fn optional_object(
         Err(error) => return Err(error.into()),
         Ok(_) => {}
     }
-    let bytes =
-        crate::auth::read_principal_root_object_resolved(data_dir, context.root(), &uri, &path)?;
+    let bytes = crate::auth::read_principal_root_object_resolved(data_dir, context, &uri, &path)?;
     anyhow::ensure!(
         bytes.len() <= max_bytes,
         "Assistant workspace source exceeds its byte limit"
@@ -128,7 +291,7 @@ fn optional_object(
 
 fn load(
     data_dir: &Path,
-    context: &HomeLaunchTokenContext,
+    context: &ResolvedPrincipalRoot,
 ) -> anyhow::Result<Option<StoredWorkspace>> {
     let Some(bytes) = optional_object(data_dir, context, RELATIVE_PATH, MAX_BYTES)? else {
         return Ok(None);
@@ -152,7 +315,9 @@ pub(super) fn ensure_legacy_writable(
     data_dir: &Path,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<()> {
-    if load(data_dir, context)?.is_some() {
+    #[cfg(unix)]
+    lock_legacy_workspace(data_dir)?;
+    if load(data_dir, context.root())?.is_some() {
         anyhow::bail!(MIGRATED);
     }
     Ok(())
@@ -160,7 +325,7 @@ pub(super) fn ensure_legacy_writable(
 
 pub(super) fn legacy_home_agent(
     data_dir: &Path,
-    context: &HomeLaunchTokenContext,
+    context: &ResolvedPrincipalRoot,
 ) -> anyhow::Result<Option<Value>> {
     let Some(bytes) = optional_object(
         data_dir,
@@ -178,7 +343,7 @@ pub(super) fn legacy_home_agent(
     anyhow::ensure!(
         state.schema == HOME_BROWSER_STATE_SCHEMA
             && state.principal_id == context.principal_id()
-            && state.localhost_root == context.root().localhost_root(),
+            && state.localhost_root == context.localhost_root(),
         "invalid legacy Home workspace identity"
     );
     if let Some(session) = raw.get("session").filter(|value| !value.is_null()) {
@@ -194,7 +359,7 @@ pub(super) fn legacy_home_agent(
     Ok(None)
 }
 
-fn capture_legacy(data_dir: &Path, context: &HomeLaunchTokenContext) -> anyhow::Result<Value> {
+fn capture_legacy(data_dir: &Path, context: &ResolvedPrincipalRoot) -> anyhow::Result<Value> {
     let assistant = optional_object(
         data_dir,
         context,
@@ -245,8 +410,8 @@ fn response(stored: &StoredWorkspace) -> Value {
     serde_json::json!({ "schema": stored.schema, "revision": stored.revision, "document": stored.document })
 }
 
-fn read(data_dir: &Path, context: &HomeLaunchTokenContext) -> anyhow::Result<Value> {
-    let _guard = mutation_guard()?;
+fn read(data_dir: &Path, context: &ResolvedPrincipalRoot) -> anyhow::Result<Value> {
+    let _guard = workspace_guard(data_dir)?;
     if let Some(stored) = load(data_dir, context)? {
         return Ok(response(&stored));
     }
@@ -259,10 +424,10 @@ fn read(data_dir: &Path, context: &HomeLaunchTokenContext) -> anyhow::Result<Val
 
 fn save(
     data_dir: &Path,
-    context: &HomeLaunchTokenContext,
+    context: &ResolvedPrincipalRoot,
     request: PutRequest,
 ) -> anyhow::Result<Value> {
-    let _guard = mutation_guard()?;
+    let _guard = workspace_guard(data_dir)?;
     let current = load(data_dir, context)?;
     let revision = current.as_ref().map(|stored| stored.revision).unwrap_or(0);
     if revision != request.if_revision {
@@ -296,11 +461,7 @@ fn save(
     );
     let (uri, path) = object_location(data_dir, context, RELATIVE_PATH)?;
     crate::auth::write_protected_principal_root_object_resolved(
-        data_dir,
-        context.root(),
-        &uri,
-        &path,
-        &bytes,
+        data_dir, context, &uri, &path, &bytes,
     )?;
     Ok(response(&stored))
 }
@@ -336,8 +497,10 @@ pub(super) fn preserve_legacy_home_agent(
     context: &HomeLaunchTokenContext,
     input: &mut HomeBrowserStateUpdate,
 ) -> anyhow::Result<()> {
-    let existing = legacy_home_agent(data_dir, context)?;
-    let adopted = load(data_dir, context)?.is_some();
+    #[cfg(unix)]
+    lock_legacy_workspace(data_dir)?;
+    let existing = legacy_home_agent(data_dir, context.root())?;
+    let adopted = load(data_dir, context.root())?.is_some();
     let Some(session) = input.session.as_mut() else {
         return Ok(());
     };
@@ -373,7 +536,7 @@ mod r3_tests {
     #[test]
     fn agent_location_uses_stored_root() {
         let (dir, context) = fixture(true);
-        let (uri, path) = object_location(dir.path(), &context, RELATIVE_PATH).unwrap();
+        let (uri, path) = object_location(dir.path(), context.root(), RELATIVE_PATH).unwrap();
         assert_eq!(
             uri,
             format!("{AGENT_ROOT}/.AppData/ElastOS/Assistant/workspace-v2.json"),
@@ -396,7 +559,7 @@ mod r3_tests {
             ".AppData/ElastOS/Assistant/workspace-v2.json",
             b"agent bytes",
         );
-        let result = optional_object(dir.path(), &context, RELATIVE_PATH, MAX_BYTES)
+        let result = optional_object(dir.path(), context.root(), RELATIVE_PATH, MAX_BYTES)
             .map_err(|err| err.to_string());
         assert_eq!(
             result,
@@ -421,7 +584,7 @@ mod r3_tests {
             ".AppData/ElastOS/Home/browser-state.json",
             browser_state.as_bytes(),
         );
-        let result = legacy_home_agent(dir.path(), &context).map_err(|err| err.to_string());
+        let result = legacy_home_agent(dir.path(), context.root()).map_err(|err| err.to_string());
         assert_eq!(
             result,
             Ok(Some(serde_json::json!({"draft":"legacy agent"}))),
@@ -432,14 +595,14 @@ mod r3_tests {
     #[test]
     fn agent_write_uses_stored_root() {
         let (dir, context) = fixture(true);
-        let initial = read(dir.path(), &context).unwrap();
+        let initial = read(dir.path(), context.root()).unwrap();
         let request = PutRequest {
             schema: "elastos.assistant.workspace/v2".into(),
             if_revision: 0,
             document: serde_json::json!({"draft":"agent draft"}),
             migration_revision: Some(initial["migration_revision"].as_str().unwrap().into()),
         };
-        let result = save(dir.path(), &context, request);
+        let result = save(dir.path(), context.root(), request);
         let writes = crate::auth::principal_object_io::writes(dir.path());
         assert!(
             writes.iter().any(|path| path.ends_with(
@@ -457,7 +620,7 @@ mod r3_tests {
     #[test]
     fn human_keeps_workspace_round_trip() {
         let (dir, context) = fixture(false);
-        let initial = read(dir.path(), &context).unwrap();
+        let initial = read(dir.path(), context.root()).unwrap();
         assert_eq!(initial["revision"], 0);
         let request = PutRequest {
             schema: "elastos.assistant.workspace/v2".into(),
@@ -465,13 +628,13 @@ mod r3_tests {
             document: serde_json::json!({"draft":"human draft"}),
             migration_revision: Some(initial["migration_revision"].as_str().unwrap().into()),
         };
-        let saved = save(dir.path(), &context, request).unwrap();
+        let saved = save(dir.path(), context.root(), request).unwrap();
         assert_eq!(
             saved,
             serde_json::json!({"schema":"elastos.assistant.workspace/v2",
             "revision":1, "document":{"draft":"human draft"}})
         );
-        assert_eq!(read(dir.path(), &context).unwrap(), saved);
+        assert_eq!(read(dir.path(), context.root()).unwrap(), saved);
     }
 
     #[cfg(unix)]
@@ -488,7 +651,7 @@ mod r3_tests {
             route_error.to_string().contains("Signer DID mismatch"),
             "{route_error}"
         );
-        let (uri, path) = object_location(dir.path(), &context, RELATIVE_PATH).unwrap();
+        let (uri, path) = object_location(dir.path(), context.root(), RELATIVE_PATH).unwrap();
         assert_eq!(uri, format!("{parent_root}/{RELATIVE_PATH}"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let legacy = serde_json::json!({
@@ -515,7 +678,7 @@ mod r3_tests {
             "migration_revision": migration_revision(&decoy_legacy).unwrap(), "legacy": decoy_legacy
         })).unwrap()).unwrap();
         assert_eq!(
-            read(dir.path(), &context)
+            read(dir.path(), context.root())
                 .map(|value| value["revision"].clone())
                 .map_err(|error| error.to_string()),
             Ok(serde_json::json!(7))
@@ -527,7 +690,9 @@ mod r3_tests {
             migration_revision: None,
         };
         assert_eq!(
-            save(dir.path(), &context, request).unwrap_err().to_string(),
+            save(dir.path(), context.root(), request)
+                .unwrap_err()
+                .to_string(),
             NEEDS_PROTECTION
         );
         assert!(!crate::auth::principal_object_io::reads(dir.path()).contains(&child_path));
@@ -543,16 +708,16 @@ mod r3_tests {
             context.principal_id(),
             &parent_root,
         );
-        let initial = read(dir.path(), &context).unwrap();
+        let initial = read(dir.path(), context.root()).unwrap();
         let request = PutRequest {
             schema: SCHEMA.into(),
             if_revision: 0,
             document: serde_json::json!({"draft":"protected parent"}),
             migration_revision: Some(initial["migration_revision"].as_str().unwrap().into()),
         };
-        let saved = save(dir.path(), &context, request);
+        let saved = save(dir.path(), context.root(), request);
         assert!(saved.is_ok(), "parent workspace save: {saved:?}");
-        assert_eq!(read(dir.path(), &context).unwrap()["revision"], 1);
+        assert_eq!(read(dir.path(), context.root()).unwrap()["revision"], 1);
         assert!(!child_path.exists());
         assert!(!crate::auth::principal_object_io::writes(dir.path()).contains(&child_path));
     }
