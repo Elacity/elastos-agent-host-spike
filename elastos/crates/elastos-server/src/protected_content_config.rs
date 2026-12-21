@@ -1040,6 +1040,7 @@ pub(crate) struct ValidatedCustodyNodeDescriptor {
 }
 
 pub(crate) fn read_policy_authority_key(path: &Path) -> anyhow::Result<SigningKey> {
+    elastos_identity::ensure_key_access()?;
     let bytes = read_owner_only_file(path, 32, "protected-content policy authority key")?;
     let key: [u8; 32] = bytes.try_into().map_err(|_| {
         anyhow::anyhow!("protected-content policy authority key must contain exactly 32 bytes")

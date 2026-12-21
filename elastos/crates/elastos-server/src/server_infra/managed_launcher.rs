@@ -79,10 +79,17 @@ async fn run_runtime(root: &Path, no_open: bool) -> Result<()> {
     // Custody comes first. Without the installed key no Home process starts.
     let admitted = admit(runtime, links, install).await?;
     let mut child = channel::spawn_home(&binary, no_open, home, inherited)?;
+    let mut serving = std::pin::pin!(serve_home(admitted, root));
     let result = tokio::select! {
-        result = serve_home(admitted, root) => result.and(Err(anyhow::anyhow!("Runtime stopped serving Home"))),
+        result = &mut serving => {
+            Err(result.err().unwrap_or_else(|| anyhow::anyhow!("Runtime stopped serving Home")))
+        }
         status = child.wait() => return home_result(status?),
-        () = stop.next() => Ok(()),
+        // Keep serving while Home closes its open requests.
+        () = stop.next() => tokio::select! {
+            result = stop_home(&mut child) => return result,
+            _ = &mut serving => Ok(()),
+        },
     };
     stop_home(&mut child).await?;
     result

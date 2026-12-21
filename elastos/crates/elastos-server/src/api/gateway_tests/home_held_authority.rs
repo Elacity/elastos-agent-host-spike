@@ -1636,6 +1636,27 @@ fn rows() -> Vec<HeldRow> {
         mark("runtime-own", "device key", "Home", "Runtime verifies the installed identity again on each localhost retry."),
     ),
     row(
+        "elastos-server/src/server_infra/managed_launcher.rs",
+        "serve_home",
+        "CapabilityManager::load_or_generate",
+        1,
+        mark("runtime-own", "capability signer", "Runtime", "The process that starts managed Home loads the Runtime capability signer."),
+    ),
+    row(
+        "elastos-server/src/server_infra/managed_launcher/record.rs",
+        "enroll",
+        "load_or_create_did",
+        1,
+        mark("runtime-own", "device key", "installer", "The installer creates the identity of a new managed install and records its public DID."),
+    ),
+    row(
+        "elastos-server/src/server_infra/managed_launcher/record.rs",
+        "enroll",
+        "load_existing_did",
+        1,
+        mark("runtime-own", "device key", "installer", "The installer checks the installed identity against the recorded public DID."),
+    ),
+    row(
         "elastos-server/src/server_infra.rs",
         "setup_server_infrastructure_impl",
         "CapabilityManager::load_or_generate",
