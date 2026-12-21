@@ -1455,19 +1455,18 @@ impl ProviderRegistry {
     ) -> Result<ResourceResponse, ProviderError> {
         let (scheme, path) = Self::parse_uri(uri)?;
 
-        if scheme == "localhost" && Self::is_webspaces_localhost_path(&path) {
-            if let Some(provider) = self.get("webspace").await {
-                let request = ResourceRequest {
-                    uri: uri.to_string(),
-                    _scheme: "webspace".to_string(),
-                    path,
-                    _capsule_id: capsule_id.to_string(),
-                    action,
-                    content,
-                    recursive,
-                };
-                return provider.handle(request).await;
-            }
+        if scheme == "localhost" && matches!(parse_localhost_path(&path), Some(("WebSpaces", _))) {
+            let provider = self.webspace_provider().await?;
+            let request = ResourceRequest {
+                uri: uri.to_string(),
+                _scheme: "webspace".to_string(),
+                path,
+                _capsule_id: capsule_id.to_string(),
+                action,
+                content,
+                recursive,
+            };
+            return provider.handle(request).await;
         }
 
         if scheme == "localhost" {
@@ -1486,6 +1485,9 @@ impl ProviderRegistry {
                     recursive,
                 };
                 return provider.handle(request).await;
+            }
+            if parse_localhost_path(&path).is_none() {
+                return Err(ProviderError::InvalidUri(uri.to_string()));
             }
         }
 
@@ -1657,8 +1659,8 @@ impl ProviderRegistry {
     /// used for provider requests.
     pub async fn registration_for_uri(&self, uri: &str) -> Option<ProviderRegistration> {
         let (scheme, path) = Self::parse_uri(uri).ok()?;
-        if scheme == "localhost" && Self::is_webspaces_localhost_path(&path) {
-            let provider = self.get("webspace").await?;
+        if scheme == "localhost" && matches!(parse_localhost_path(&path), Some(("WebSpaces", _))) {
+            let provider = self.webspace_provider().await.ok()?;
             return Some(ProviderRegistration {
                 route_kind: "localhost-webspace".to_string(),
                 route: "webspace".to_string(),
@@ -1674,6 +1676,7 @@ impl ProviderRegistry {
                     provider: provider.name().to_string(),
                 });
             }
+            parse_localhost_path(&path)?;
         }
         if scheme == "elastos" {
             let (route, _) = Self::split_sub_path(&path)?;
@@ -2303,21 +2306,20 @@ impl ProviderRegistry {
         {
             return Err(private_ipfs_unavailable());
         }
-        if scheme == "localhost"
-            && request
-                .get("path")
-                .and_then(|value| value.as_str())
-                .is_some_and(Self::is_webspaces_localhost_path)
-        {
-            let providers = self.providers.read().await;
-            if let Some(provider) = providers
-                .get("webspace")
-                .map(|(_, provider)| provider.clone())
-            {
-                drop(providers);
-                return provider
-                    .send_raw_fenced(request, super::dispatch::current())
-                    .await;
+        if scheme == "localhost" {
+            // Raw file operations may use either a URI or a rooted path.
+            if let Some(path) = request.get("path") {
+                let path = path.as_str().unwrap_or_default();
+                let (root, _) = parse_localhost_uri(path)
+                    .or_else(|| parse_localhost_path(path))
+                    .ok_or_else(|| ProviderError::InvalidUri(path.to_string()))?;
+                if root == "WebSpaces" {
+                    return self
+                        .webspace_provider()
+                        .await?
+                        .send_raw_fenced(request, super::dispatch::current())
+                        .await;
+                }
             }
         }
 
@@ -2512,11 +2514,10 @@ impl ProviderRegistry {
         })
     }
 
-    fn is_webspaces_localhost_path(path: &str) -> bool {
-        parse_localhost_uri(path)
-            .or_else(|| parse_localhost_path(path))
-            .map(|(root, _)| root == "WebSpaces")
-            .unwrap_or(false)
+    async fn webspace_provider(&self) -> Result<Arc<dyn Provider>, ProviderError> {
+        self.get("webspace")
+            .await
+            .ok_or_else(|| ProviderError::NoProvider("webspace".into()))
     }
 }
 
@@ -7694,6 +7695,13 @@ mod claim_guard_tests {
                     format!("{}:{}", self.0, r.path).into_bytes(),
                 ))
             }
+            async fn send_raw(
+                &self,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, ProviderError> {
+                *self.2.lock().await += 1;
+                Ok(serde_json::json!({"provider":self.0}))
+            }
             fn schemes(&self) -> Vec<&'static str> {
                 vec![self.1]
             }
@@ -7776,6 +7784,7 @@ mod claim_guard_tests {
         );
         for (uri, scheme) in [
             ("localhost://model/offers", "model"),
+            ("localhost://dids/get_did", "dids"),
             ("localhost://custody/status", "custody"),
         ] {
             assert!(
@@ -7786,24 +7795,58 @@ mod claim_guard_tests {
         }
         assert_eq!(*fs_n.lock().await, 0);
         assert_eq!(*c_n.lock().await, 0);
-        let _ = reg
-            .route(
-                "localhost://chain/esc/balance",
-                "c",
-                ResourceAction::Read,
-                None,
-            )
-            .await;
-        assert_eq!(*chain_n.lock().await, 0);
+        let dynamic = "localhost://WebSpaces/site";
+        assert!(
+            matches!(reg.route(dynamic, "c", ResourceAction::List, None).await,
+            Err(ProviderError::NoProvider(name)) if name == "webspace")
+        );
+        assert!(reg.registration_for_uri(dynamic).await.is_none());
+        assert!(
+            matches!(reg.send_raw("localhost", &serde_json::json!({"op":"list","path":dynamic})).await,
+            Err(ProviderError::NoProvider(name)) if name == "webspace")
+        );
         for bad in [
+            "localhost://chain/esc/balance",
             "localhost://Did/get_did",
+            "localhost://DID/get_did",
+            "localhost://myApp/get_did",
             "localhost://did?x",
             "localhost://did#x",
+            "localhost://",
+            "localhost:///did/get_did",
+            "localhost://./did/get_did",
+            "localhost://../did/get_did",
+            "localhost://[::1]/get_did",
+            "localhost://users/file",
+            "localhost://sha256:0123456789",
+            "localhost://bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxa",
         ] {
-            let before = *did_n.lock().await;
-            let _ = reg.route(bad, "c", ResourceAction::Read, None).await;
-            assert_eq!(*did_n.lock().await, before, "{bad}");
+            let result = reg.route(bad, "c", ResourceAction::Read, None).await;
+            assert!(
+                matches!(&result, Err(ProviderError::InvalidUri(uri)) if uri == bad),
+                "{bad}: {result:?}"
+            );
+            assert!(reg.registration_for_uri(bad).await.is_none(), "{bad}");
+            for path in [bad, bad.strip_prefix("localhost://").unwrap()] {
+                let raw = reg
+                    .send_raw("LOCALHOST", &serde_json::json!({"op":"read", "path":path}))
+                    .await;
+                assert!(
+                    matches!(&raw, Err(ProviderError::InvalidUri(uri)) if uri == path),
+                    "{path}: {raw:?}"
+                );
+            }
+            assert_eq!(*did_n.lock().await, 2, "{bad}");
+            assert_eq!(*chain_n.lock().await, 0, "{bad}");
+            assert_eq!(*fs_n.lock().await, 0, "{bad}");
         }
+        assert_eq!(
+            reg.registration_for_uri("localhost://Public/A B:🦀")
+                .await
+                .unwrap()
+                .provider,
+            "localhost-fs"
+        );
         let ResourceResponse::Data(d) = reg
             .route(
                 "localhost://Public/hello.txt",
@@ -7817,5 +7860,12 @@ mod claim_guard_tests {
             panic!()
         };
         assert_eq!(d, b"localhost-fs:Public/hello.txt");
+        for path in ["Public/A B:🦀", "localhost://Public/A B:🦀"] {
+            let reply = reg
+                .send_raw("localhost", &serde_json::json!({"op":"read","path":path}))
+                .await
+                .unwrap();
+            assert_eq!(reply["provider"], "localhost-fs");
+        }
     }
 }

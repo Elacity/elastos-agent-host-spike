@@ -584,8 +584,8 @@ pub async fn create_request_retiring(
         if let Some(existing) = store.list_requests().await.into_iter().find(|request| {
             request.is_pending()
                 && request.session_id.as_str() == session_id.as_str()
-                && request.resource.as_str() == resource.as_str()
                 && request.action == action
+                && plan_submit_reuses_its_card(&request.resource)
         }) {
             return existing;
         }
@@ -1110,6 +1110,44 @@ mod tests {
                 assert_eq!(result.status, "denied");
                 assert!(result.request_id.is_none());
                 assert!(result.token.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_plan_aliases_share_only_the_same_pending_session_and_action() {
+        for (first, second) in [("localhost", "elastos"), ("elastos", "localhost")] {
+            let state = test_state();
+            let ask = |session: &str, scheme: &str, action| {
+                create_request_retiring(
+                    &state.pending_store,
+                    &state.capability_manager,
+                    None,
+                    elastos_runtime::session::SessionId::from_string(session),
+                    ResourceId::new(format!("{scheme}://inspect/submit_agent_plan")),
+                    action,
+                    "plan".into(),
+                )
+            };
+            let original = ask("one", first, Action::Write).await;
+            let other = ask("two", second, Action::Write).await;
+            let read = ask("one", second, Action::Read).await;
+            let alias = ask("one", second, Action::Write).await;
+            assert_ne!(original.id.as_str(), other.id.as_str());
+            assert_ne!(original.id.as_str(), read.id.as_str());
+            if crate::agents::build_allows() {
+                assert_eq!(original.id.as_str(), alias.id.as_str());
+                assert_eq!(state.pending_store.list_pending().await.len(), 3);
+                state
+                    .pending_store
+                    .deny_request_by(original.id.as_str(), "declined", Settler::Runtime)
+                    .await
+                    .unwrap();
+                let retry = ask("one", second, Action::Write).await;
+                assert_ne!(original.id.as_str(), retry.id.as_str());
+            } else {
+                assert_ne!(original.id.as_str(), alias.id.as_str());
+                assert_eq!(state.pending_store.list_pending().await.len(), 4);
             }
         }
     }

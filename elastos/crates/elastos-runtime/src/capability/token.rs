@@ -101,7 +101,10 @@ impl ResourceId {
             }
             // Reject path traversal: the suffix after the prefix must not contain ".."
             let suffix = &resource_norm[prefix.len()..];
-            !suffix.split('/').any(|seg| seg == "..")
+            // The file provider's scheme grant covers Home roots only.
+            (pattern_norm != "localhost://*"
+                || elastos_common::localhost::parse_localhost_uri(&resource_norm).is_some())
+                && !suffix.split('/').any(|seg| seg == "..")
         } else {
             resource_norm == pattern_norm
         }
@@ -994,6 +997,38 @@ mod tests {
             let parsed: AskAction = serde_json::from_str(&on_the_wire).unwrap();
             assert_eq!(parsed, expected);
         }
+    }
+
+    #[test]
+    fn ns1_scheme_wildcards_do_not_authorize_services() {
+        let files = ResourceId::new("localhost://*");
+        let remote = ResourceId::new("elastos://*");
+        for name in [
+            "did",
+            "wallet",
+            "demo-service",
+            "documents",
+            "did?x",
+            "did#x",
+        ] {
+            for scheme in ["localhost", "elastos"] {
+                let service = ResourceId::new(format!("{scheme}://{name}/op"));
+                assert!(!service.matches(&files), "{service}");
+                assert!(!service.matches(&remote), "{service}");
+            }
+        }
+        for root in elastos_common::localhost::ALL_ROOTS {
+            let file = ResourceId::new(format!("localhost://{root}/A B:🦀/file"));
+            assert!(file.matches(&files), "{file}");
+            assert!(!file.matches(&remote), "{file}");
+        }
+        for bad in ["DID", "dId", "myApp", "chain", "[::1]", "..", "users"] {
+            assert!(!ResourceId::new(format!("localhost://{bad}/op")).matches(&files));
+        }
+        assert!(!ResourceId::new("localhost://Public/../did/op").matches(&files));
+        let peer = ResourceId::new("elastos://peer/alice");
+        assert!(peer.matches(&remote));
+        assert!(!peer.matches(&files));
     }
 
     #[test]
