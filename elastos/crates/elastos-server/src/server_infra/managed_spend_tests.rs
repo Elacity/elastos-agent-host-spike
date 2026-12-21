@@ -36,6 +36,40 @@ mod managed_tests {
     }
     include!("managed_tests.rs");
 
+    pub(super) async fn assert_mint_receipts(
+        home: Arc<ProviderRegistry>,
+        receipt: serde_json::Value,
+    ) {
+        use crate::protected_content_runtime::{
+            invoke_json_provider_classified, ProviderInvocationFailure,
+        };
+        use elastos_runtime::provider::ProviderInvocationTransport;
+
+        let op = receipt["op"].as_str().unwrap();
+        crate::api::gateway::seams::assert_mint_receipt_unavailable(home.clone(), receipt.clone())
+            .await;
+        let read = || {
+            invoke_json_provider_classified(
+                &home,
+                "chain",
+                op,
+                receipt.clone(),
+                ProviderInvocationTransport::Local,
+            )
+        };
+        for expected in ["chain_resolver_changed", "chain_call_failed"] {
+            let Err(ProviderInvocationFailure::NotCompleted { detail }) = read().await else {
+                panic!("expected an incomplete receipt read");
+            };
+            assert!(detail.contains(expected), "{detail}");
+            assert!(!detail.contains("private fixture detail"));
+        }
+        assert!(
+            matches!(read().await, Err(ProviderInvocationFailure::Refused {code, message}) if code == "invalid_receipt" && message == "wrong creator")
+        );
+        assert_eq!(read().await.unwrap()["minted"], true);
+    }
+
     // The library selects the same Chain issuer as server startup, without
     // the rest of the control plane. Both config builders record that issuer.
     #[cfg(feature = "product-bundle")]
@@ -219,3 +253,5 @@ mod managed_tests {
         assert_eq!(crate::model_budget::take_spend_audit_loads(), 1);
     }
 }
+
+include!("chain_receipt_tests.rs");

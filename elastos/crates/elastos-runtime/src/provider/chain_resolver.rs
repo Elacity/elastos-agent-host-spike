@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 
 pub(super) const CHAIN_RESOLVER_CHANGED: &str = "chain_resolver_changed";
-pub(super) const CHAIN_IS_OFF: &str = "chain is off";
+pub(crate) const CHAIN_IS_OFF: &str = "chain is off";
 
 /// Raw follow-up Inits a restart replays after the saved config, in order.
 /// One more than this and the next restart fails closed: chain is off.
@@ -344,7 +344,45 @@ pub(super) struct ChainResolver {
     restarts: AtomicU64,
 }
 
+#[cfg(feature = "test-hooks")]
+impl ProviderBridge {
+    /// Simulate a changed inode without altering the host resolver or fence.
+    pub fn remember_resolver_for_test(&self, previous: &Path) {
+        let resolver = self.chain_resolver().unwrap();
+        *resolver.held.lock().unwrap() = read_identity(previous).unwrap();
+    }
+}
+
+impl ProviderBridge {
+    /// A resolver restart reaps the previous child under the restart lock.
+    /// Wait outside that lock, then check which generation owns the exit.
+    pub async fn chain_stopped(&self) -> Option<()> {
+        let Some(resolver) = self.chain_resolver() else {
+            return self.exited().await.map(drop);
+        };
+        let mut guard = resolver.restart.lock().await;
+        loop {
+            let (child, generation) = resolver.sampled();
+            drop(guard);
+            child.as_deref().unwrap_or(self).exited().await;
+            guard = resolver.restart.lock().await;
+            if resolver.off.load(Ordering::Acquire) || resolver.generation() == generation {
+                return Some(());
+            }
+        }
+    }
+}
+
 impl ChainResolver {
+    #[cfg(test)]
+    pub(super) async fn replace_for_test(&self, host: &ProviderBridge, next: Arc<ProviderBridge>) {
+        let _lock = self.restart.lock().await;
+        self.generation.fetch_add(1, Ordering::Release);
+        host.abandon_child_for_restart().await;
+        *self.replacement.lock().unwrap() = Some(next);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
     #[cfg(all(
         test,
         not(elastos_unsupported_os_check),

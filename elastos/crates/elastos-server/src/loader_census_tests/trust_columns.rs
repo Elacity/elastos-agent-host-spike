@@ -1001,10 +1001,7 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
             os_path: "",
         },
-        // Unix is spawn_path_allow. Windows is ProviderBridge::spawn.
-        // Both re-check the CheckedExecutable's pinned release digest in
-        // verify_at_spawn before the process starts. The scanner's label is
-        // ProviderBridge::spawn because spawn_path_allow starts with that prefix.
+        // Both platform entries recheck the pinned executable digest.
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "spawn_allow_listed_provider",
@@ -1013,7 +1010,18 @@ fn columns() -> Vec<TrustColumn> {
             checks: "admitted rights+checked directory+bound executable",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: "ProviderBridge::spawn(".into(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "spawn_allow_listed_provider",
+            call: "ProviderBridge::spawn_path_allow",
+            class: "n/a",
+            checks: "admitted rights+checked directory+bound executable",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "ProviderBridge::spawn_path_allow(".into(),
             os_path: "",
         },
         // Chain restart calls spawn_path_allow again. The scanner's label is
@@ -1032,14 +1040,25 @@ fn columns() -> Vec<TrustColumn> {
         },
         // spawn_path_allow calls verify_at_spawn before the chain process starts.
         TrustColumn {
+            file: "elastos-server/src/server_infra/managed/chain.rs",
+            function: "launch_chain",
+            call: "ProviderBridge::spawn_path_allow",
+            class: "n/a",
+            checks: "admitted rights+checked directory+bound executable",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "ProviderBridge::spawn_path_allow(".into(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "register_chain_provider_plane",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_path_allow",
             class: "n/a",
             checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: "ProviderBridge::spawn_path_allow(".into(),
             os_path: "",
         },
         TrustColumn {
@@ -2419,7 +2438,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Retiring the helper removes one command and two signed starts.
     // Viewer storage admits a bound content capsule with the same closure
     // as viewer content, before the bytes are read or written.
-    assert_eq!(columns.len(), 141);
+    assert_eq!(columns.len(), 143);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&3)
@@ -2427,7 +2446,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&71));
+    assert_eq!(classes.get("n/a"), Some(&73));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&37));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2442,12 +2461,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&26));
-        assert_eq!(roots.get("release-signature"), Some(&49));
+        assert_eq!(roots.get("release-signature"), Some(&51));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&36));
-        assert_eq!(roots.get("release-signature"), Some(&39));
+        assert_eq!(roots.get("release-signature"), Some(&41));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2462,10 +2481,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&86));
+    assert_eq!(times.get("at-every-start"), Some(&88));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&76));
+        assert_eq!(times.get("at-every-start"), Some(&78));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

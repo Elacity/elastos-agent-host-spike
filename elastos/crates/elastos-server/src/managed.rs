@@ -198,3 +198,272 @@ pub struct DecryptTrust {
     pub issuer: [u8; 32],
     pub helper_cid: String,
 }
+
+/// Home can attach to the selected Chain, but only Runtime can configure it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ChainOpen {
+    Chain { home: Peer },
+}
+
+/// The provider validates the invocation metadata against the operation and
+/// local JSON ABI. Preserve it as a separate object, including required nulls.
+#[derive(Serialize, Deserialize)]
+pub struct ChainCall {
+    #[serde(flatten)]
+    operation: ChainOperation,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "invocation"
+    )]
+    _runtime_invocation: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn invocation<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, D::Error> {
+    serde_json::Map::deserialize(d).map(Some)
+}
+
+// Mirrors chain-provider's Request, except for Runtime-owned Init and Shutdown.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum ChainOperation {
+    Networks {},
+    Status(ChainNetwork),
+    BlockNumber(ChainNetwork),
+    SyncHealth(ChainNetwork),
+    Balance(ChainAddress),
+    ContractCall {
+        network: String,
+        to: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<String>,
+    },
+    EstimateGas {
+        network: String,
+        from: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+    },
+    TransactionCount(ChainAddress),
+    GasPrice(ChainNetwork),
+    FeeHistory {
+        network: String,
+        block_count: String,
+        newest_block: String,
+        #[serde(default)]
+        reward_percentiles: Vec<f64>,
+    },
+    Code(ChainAddress),
+    Logs {
+        network: String,
+        filter: serde_json::Value,
+    },
+    Transaction(ChainTransaction),
+    Receipt(ChainTransaction),
+    ProtectedContentRightsEvidence {
+        signed_runtime_release_operation: String,
+    },
+    ResolveProtectedContentPolicy {
+        encrypted_content: String,
+        content_access_id: String,
+        action: ChainPolicyAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_item: Option<ChainExpectedItem>,
+    },
+    DescribeProtectedContentCreatorMintSource {},
+    DescribeProtectedContentMarketSource(ChainNetwork),
+    ResolveProtectedContentCreatorMint {
+        creator: String,
+        token_uri: String,
+        content_access_id: String,
+        copies: String,
+        price: String,
+        #[serde(default)]
+        royalties: Vec<ChainRoyaltyShare>,
+        #[serde(default = "buy_once")]
+        op_type_code: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reseller_cut: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ledger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pay_token: Option<String>,
+    },
+    ResolveProtectedContentMintReceipt {
+        network: String,
+        hash: String,
+        creator: String,
+        ledger: String,
+        token_uri: String,
+        op_type_code: u16,
+    },
+    ResolveProtectedContentVerifiedListing {
+        network: String,
+        seller: String,
+        ledger: String,
+        token_id: String,
+    },
+    ResolveProtectedContentItem(ChainItem),
+    ResolveProtectedContentKidBinding {
+        network: String,
+        content_access_id: String,
+    },
+    ResolveProtectedContentItemOffers(ChainItem),
+    ClassifyProtectedContentItemFinality {
+        network: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ledger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_access_id: Option<String>,
+    },
+    ResolveProtectedContentPaymentProcessor {
+        network: String,
+        operative: String,
+    },
+    ResolveProtectedContentChannelAccess {
+        network: String,
+        account: String,
+        channels: Vec<String>,
+    },
+    ResolveProtectedContentPurchase {
+        seller: String,
+        chain_namespace: String,
+        network: String,
+        ledger: String,
+        token_id: String,
+    },
+    ResolveProtectedContentPurchaseAccess {
+        request_id: String,
+        network: String,
+        wallet: String,
+        content_access_id: String,
+        #[serde(default)]
+        block: ChainAccessBlock,
+    },
+    ResolveProtectedContentItemAccess {
+        request_id: String,
+        network: String,
+        wallet: String,
+        ledger: String,
+        token_id: String,
+        block: ChainAccessBlock,
+    },
+    Proof {
+        network: String,
+        proof_kind: ChainProofKind,
+        subject: String,
+    },
+    Erc1271IsValidSignature {
+        network: String,
+        contract: String,
+        message_hash: String,
+        signature: String,
+    },
+    PrepareTransaction {
+        network: String,
+        from: String,
+        to: String,
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+    },
+    BroadcastTransaction {
+        network: String,
+        signed_transaction: String,
+    },
+    NodeLifecycle {
+        network: String,
+        action: NodeLifecycleAction,
+    },
+}
+
+fn buy_once() -> u16 {
+    1
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChainAddress {
+    network: String,
+    address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChainItem {
+    network: String,
+    ledger: String,
+    token_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChainExpectedItem {
+    channel: String,
+    token_id: String,
+    creator: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChainRoyaltyShare {
+    address: String,
+    units: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChainPolicyAction {
+    View,
+    Stream,
+    Download,
+    Execute,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChainAccessBlock {
+    Finalized,
+    #[default]
+    Latest,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChainProofKind {
+    Status,
+    SyncHealth,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NodeLifecycleAction {
+    Status,
+    Start,
+    Stop,
+    Restart,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChainNetwork {
+    network: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChainTransaction {
+    network: String,
+    hash: String,
+}

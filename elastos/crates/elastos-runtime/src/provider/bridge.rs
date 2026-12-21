@@ -164,7 +164,7 @@ pub struct BridgeTail {
     shutdown_completed: std::sync::atomic::AtomicBool,
     /// A shutdown attempt makes worker pipe transfer terminal, even if cancelled.
     shutdown_started: std::sync::atomic::AtomicBool,
-    /// Provider transport has ended; retries only owe engine settlement.
+    /// The fork is gone. Shutdown still owns resolver and engine cleanup.
     fork_reaped: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
@@ -1819,7 +1819,7 @@ impl ProviderBridge {
             .unwrap_or_else(|err| err.into_inner()) = Some(resolver);
     }
 
-    fn chain_resolver(&self) -> Option<Arc<super::chain_resolver::ChainResolver>> {
+    pub(super) fn chain_resolver(&self) -> Option<Arc<super::chain_resolver::ChainResolver>> {
         self.chain_resolver
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -1879,8 +1879,14 @@ impl ProviderBridge {
                 }
             }
         }
-        self.shutdown_completed
-            .store(true, std::sync::atomic::Ordering::Release);
+        // Only the resolver host still owns a replacement after this reap.
+        if self.chain_resolver().is_some() {
+            self.fork_reaped
+                .store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            self.shutdown_completed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Admit only Runtime-selected private engine sockets for the native model provider.
@@ -3109,6 +3115,10 @@ impl ProviderBridge {
             io.writer = Box::new(tokio::io::sink());
             return Ok(());
         }
+        self.request_shutdown().await
+    }
+
+    async fn request_shutdown(&self) -> Result<(), BridgeError> {
         tokio::time::timeout(
             self.shutdown_timeout,
             self.request_raw(ProviderRequest::Shutdown),
@@ -3217,46 +3227,14 @@ impl ProviderBridge {
                 .shutdown_completed
                 .load(std::sync::atomic::Ordering::Acquire)
             {
-                // The child was already reaped (or the protocol shutdown was
-                // already delivered): shutdown is idempotent.
                 return Ok(());
             }
-            // Never had a child process: the transport is the only handle on
-            // the provider, so the protocol shutdown must still be delivered
-            // for an attached provider to stop cleanly.
-            let result = tokio::time::timeout(
-                self.shutdown_timeout,
-                self.request_raw(ProviderRequest::Shutdown),
-            )
-            .await
-            .map_err(|_| BridgeError::Timeout)
-            .and_then(|result| result)
-            .and_then(|response| match response {
-                ProviderResponse::Ok { .. } => Ok(()),
-                ProviderResponse::Error { code, message } => {
-                    Err(BridgeError::Provider { code, message })
-                }
-            });
+            let shutdown_result = self.request_shutdown().await;
             self.shutdown_completed
                 .store(true, std::sync::atomic::Ordering::Release);
-            return result;
+            return shutdown_result;
         };
-
-        let shutdown_result = tokio::time::timeout(
-            self.shutdown_timeout,
-            self.request_raw(ProviderRequest::Shutdown),
-        )
-        .await
-        .map_err(|_| BridgeError::Timeout)
-        .and_then(|result| result)
-        .and_then(|response| match response {
-            ProviderResponse::Ok { .. } => Ok(()),
-            ProviderResponse::Error { code, message } => {
-                Err(BridgeError::Provider { code, message })
-            }
-        });
-
-        let protocol_error = shutdown_result.err();
+        let protocol_error = self.request_shutdown().await.err();
         let result = match tokio::time::timeout(self.shutdown_timeout, child.wait()).await {
             Ok(Ok(status)) => {
                 child_guard.take();
@@ -3521,6 +3499,10 @@ impl CapsuleProvider {
 
 #[async_trait::async_trait]
 impl Provider for CapsuleProvider {
+    async fn chain_stopped(&self) -> Option<()> {
+        self.bridge.chain_stopped().await
+    }
+
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
         self.reject_uninterned_scheme()?;
         let action = request.action;
@@ -3732,6 +3714,174 @@ mod tests {
 
     // Every delayed-reap test owns the same process-global fence hook.
     use super::super::child::tests::REAP_HOLD_LOCK as REAP_TEST_LOCK;
+
+    #[tokio::test]
+    async fn non_chain_shutdown_after_abandon_is_idempotent() {
+        use std::sync::atomic::Ordering::Acquire;
+        let (output, mut peer) = tokio::io::duplex(256);
+        let bridge = ProviderBridge::from_io(tokio::io::empty(), output);
+        assert!(bridge.chain_resolver().is_none());
+        *bridge.fork.lock().await = Some(ForkChild::start(sleeping_reap_child()).unwrap());
+        bridge.abandon_child_for_restart().await;
+        assert!(bridge.fork.lock().await.is_none());
+        assert!(bridge.shutdown_completed.load(Acquire));
+        let (first, second) = tokio::join!(bridge.shutdown(), bridge.shutdown());
+        first.unwrap();
+        second.unwrap();
+        assert!(bridge.shutdown_completed.load(Acquire));
+        drop(bridge);
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut bytes)
+            .await
+            .unwrap();
+        assert!(bytes.is_empty(), "Shutdown wrote to a retired helper");
+    }
+
+    #[tokio::test]
+    async fn did_unregister_sends_one_shutdown_and_releases_the_route() {
+        use super::super::ProviderRegistry;
+        let registry = ProviderRegistry::new();
+        let (writer, mut peer) = tokio::io::duplex(256);
+        let bridge = Arc::new(ProviderBridge::from_io(
+            &b"{\"status\":\"ok\"}\n"[..],
+            writer,
+        ));
+        let did = Arc::new(CapsuleProvider::with_scheme(bridge, "did"));
+        registry.register_sub_provider("did", did).await.unwrap();
+        registry.unregister_sub_provider("did").await.unwrap();
+        registry.unregister_sub_provider("did").await.unwrap();
+        assert!(registry.sub_provider_schemes().await.is_empty());
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut bytes)
+            .await
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&bytes).unwrap(),
+            ProviderRequest::Shutdown
+        ));
+    }
+
+    #[tokio::test]
+    async fn chain_registration_withdraws_on_idle_helper_exit() {
+        use super::super::ProviderRegistry;
+        let registry = ProviderRegistry::new();
+        let bridge = Arc::new(ProviderBridge::from_io(
+            tokio::io::empty(),
+            tokio::io::sink(),
+        ));
+        *bridge.fork.lock().await = Some(ForkChild::start(sleeping_reap_child()).unwrap());
+        let provider = Arc::new(CapsuleProvider::with_scheme(bridge.clone(), "chain"));
+        registry
+            .register_sub_provider("chain", provider)
+            .await
+            .unwrap();
+        assert_eq!(registry.sub_provider_schemes().await, ["chain"]);
+        bridge.fork.lock().await.as_ref().unwrap().force_kill();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !registry.sub_provider_schemes().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle Chain route survived helper exit");
+        assert!(bridge
+            .shutdown_completed
+            .load(std::sync::atomic::Ordering::Acquire));
+        let fresh = Arc::new(ProviderBridge::from_io(
+            tokio::io::empty(),
+            tokio::io::sink(),
+        ));
+        let next = Arc::new(CapsuleProvider::with_scheme(fresh, "chain"));
+        registry.register_sub_provider("chain", next).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chain_watch_releases_helper_on_registry_drop() {
+        let registry = super::super::ProviderRegistry::new();
+        let bridge = Arc::new(ProviderBridge::from_io(
+            tokio::io::empty(),
+            tokio::io::sink(),
+        ));
+        *bridge.fork.lock().await = Some(ForkChild::start(sleeping_reap_child()).unwrap());
+        let weak = Arc::downgrade(&bridge);
+        let provider = Arc::new(CapsuleProvider::with_scheme(bridge, "chain"));
+        registry
+            .register_sub_provider("chain", provider)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        drop(registry);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watch kept the helper alive");
+    }
+
+    // Exercise both exit notifications independently of the native launcher.
+    #[tokio::test]
+    async fn chain_watch_follows_the_replacement_until_permanent_exit() {
+        use super::super::{chain_resolver::ChainResolver, ProviderRegistry};
+        use std::sync::atomic::Ordering::Acquire;
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = ChainResolver::prepare(
+            "chain-provider",
+            &committed_authority("chain"),
+            &CheckedExecutable::refused(dir.path(), "fixture".into()),
+            dir.path(),
+            &ProviderConfig::default(),
+            None,
+        );
+        let child = |response: &'static [u8]| async move {
+            let bridge = Arc::new(ProviderBridge::from_io(response, tokio::io::sink()));
+            *bridge.fork.lock().await = Some(ForkChild::start(sleeping_reap_child()).unwrap());
+            bridge
+        };
+        let host = child(b"").await;
+        let next = child(b"{\"status\":\"ok\",\"data\":42}\n").await;
+        host.install_chain_resolver(resolver.clone());
+        let registry = ProviderRegistry::new();
+        let provider = CapsuleProvider::with_scheme(host.clone(), "chain");
+        registry
+            .register_sub_provider("chain", Arc::new(provider))
+            .await
+            .unwrap();
+        let stopped = host.chain_stopped();
+        tokio::pin!(stopped);
+        tokio::select! {
+            biased;
+            _ = &mut stopped => panic!("live helper"),
+            () = resolver.replace_for_test(&host, next.clone()) => {}
+        }
+        let call = serde_json::json!({"op":"networks"});
+        tokio::select! {
+            biased;
+            _ = &mut stopped => panic!("replacement retired"),
+            reply = registry.send_raw("chain", &call) => assert_eq!(reply.unwrap()["data"], 42),
+        }
+        assert_eq!(registry.sub_provider_schemes().await, ["chain"]);
+        assert!(host.fork_reaped.load(Acquire));
+        assert!(!host.shutdown_completed.load(Acquire));
+        next.fork.lock().await.as_ref().unwrap().force_kill();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), stopped)
+                .await
+                .unwrap(),
+            Some(())
+        );
+        // The same registration follows the replacement without another call.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !registry.sub_provider_schemes().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(host.shutdown_completed.load(Acquire));
+        assert!(next.shutdown_completed.load(Acquire));
+    }
 
     fn sleeping_reap_child() -> libc::pid_t {
         // Resolve the bound before fork: only signal-safe syscalls run in the child.

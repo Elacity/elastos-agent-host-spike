@@ -315,6 +315,11 @@
       "slice": 2
     },
     {
+      "file": "elastos/crates/elastos-server/src/api/gateway_tests/item_finality_tests.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/api/gateway_tests/library.rs",
       "name": "decrypt-provider",
       "slice": 3
@@ -875,6 +880,11 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/server_infra/chain_receipt_tests.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/server_infra/managed/chain.rs",
       "name": "literal:protected_content_network",
       "slice": 3
@@ -932,6 +942,16 @@
     {
       "file": "elastos/crates/elastos-server/src/server_infra/managed_tests.rs",
       "name": "literal:protected-content-decrypt-provider",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/server_infra/managed_tests.rs",
+      "name": "literal:protected_content_network",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/server_infra/managed_tests.rs",
+      "name": "literal:protected_content_runtime_issuer",
       "slice": 3
     },
     {

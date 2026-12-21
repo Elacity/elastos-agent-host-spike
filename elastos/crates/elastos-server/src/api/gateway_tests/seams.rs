@@ -130,3 +130,18 @@ pub(crate) fn arm_chat_send_clock(data_dir: &Path, now: u64) {
 pub(crate) fn chat_send_clock(data_dir: &Path) -> Option<u64> {
     guard(&CHAT_SEND_CLOCK).get(data_dir).copied()
 }
+
+#[cfg(unix)]
+pub(crate) async fn assert_mint_receipt_unavailable(
+    registry: std::sync::Arc<elastos_runtime::provider::ProviderRegistry>,
+    request: serde_json::Value,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = super::test_state(dir.path());
+    state.provider_registry = Some(registry);
+    let (status, message) = super::wallet_chain_provider_data(&state, request)
+        .await
+        .unwrap_err();
+    assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(message.contains("chain_resolver_changed"), "{message}");
+}
