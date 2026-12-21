@@ -258,12 +258,11 @@ entrypoint inside the capsule directory.
 `elastos capsule build [--hermetic] [DIR] [--out DIR] [--json]` is
 **Self-contained**. It reads the capsule files and no Runtime coordinates.
 The default build uses the local Rust toolchain with the
-`wasm32-unknown-unknown` target. Create a lockfile once and keep it with the
-source so each host uses the same dependencies.
+`wasm32-unknown-unknown` target. `elastos init` writes the pinned
+`Cargo.lock`. Keep it with the source so each host uses the same dependencies.
 
 ```bash
 elastos init hello --type bus2
-cargo generate-lockfile --manifest-path hello/Cargo.toml
 elastos capsule build hello --json
 elastos stage-bundle hello/dist/bundle
 ```

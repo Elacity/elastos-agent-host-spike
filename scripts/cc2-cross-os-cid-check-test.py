@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Exercise CC-2 without an image, container runtime or network."""
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -70,11 +73,21 @@ class CrossOS(unittest.TestCase):
         scaffold = self.root / "guest"
         (scaffold / "src").mkdir(parents=True)
         lib = scaffold / "src/lib.rs"
-        lib.write_text('"Hello from Bus v2"')
+        lib.write_text('"Starter"')
+        crate = b"locked crate bytes"
+        (scaffold / "Cargo.lock").write_text(
+            '[[package]]\nname = "guest"\nversion = "0.1.0"\n\n'
+            '[[package]]\nname = "dep"\nversion = "1.0.0"\nsource = "registry+https://example.org"\n'
+            f'checksum = "{hashlib.sha256(crate).hexdigest()}"\n')
+        cargo_home = self.root / "cargo-home"
+        archive = cargo_home / "registry/cache/example/dep-1.0.0.crate"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(crate)
         output = self.root / "receipt.json"
         cli = self.root / "elastos"
-        cli.write_text(r'''#!/usr/bin/env python3
-import hashlib, json, sys
+        # The no-engine check runs the command with an empty PATH.
+        cli.write_text(f"#!{sys.executable}\n" + r'''
+import hashlib, json, os, re, shutil, sys
 from pathlib import Path
 root = Path(__file__).parent
 mode = (root / "mode").read_text()
@@ -85,16 +98,37 @@ if sys.argv[1] == "stage-bundle":
     print(json.dumps({"cid": other if mode == "stage" else staged}))
 else:
     assert sys.argv[1:4] == ["capsule", "build", "--hermetic"]
-    assert "--json" in sys.argv and sys.argv[sys.argv.index("--builder-image") + 1] == json.loads(
-        (root / "tools/capsule-builder/builder-pin.json").read_text())["builder_image"]
+    assert "--json" in sys.argv
     src = Path(sys.argv[4])
     out = Path(sys.argv[sys.argv.index("--out") + 1])
+    image = sys.argv[sys.argv.index("--builder-image") + 1]
+    lock = src / "Cargo.lock"
+    def refuse(name, cause):
+        # A faulty build accepts this input, blames something else, or leaves a bundle behind.
+        if mode == "accept-" + name:
+            print(json.dumps({"bundle_cid": cid, "component_sha256": "0" * 64}))
+            raise SystemExit(0)
+        if mode == "leave-" + name:
+            out.mkdir()
+        raise SystemExit("other cause" if mode == "blame-" + name else cause)
+    if "@sha256:" not in image:
+        refuse("unpinned-image", "expected a builder image REF@sha256:<64 hex digits>")
+    assert image == json.loads((root / "tools/capsule-builder/builder-pin.json").read_text())["builder_image"]
+    if not lock.is_file():
+        refuse("no-lockfile", "hermetic builds require a regular Cargo.lock file")
+    if (src / "src/extra.rs").is_symlink():
+        refuse("symlink", "source symlink at src/extra.rs")
+    crate = Path(os.environ["CARGO_HOME"]) / "registry/cache/example/dep-1.0.0.crate"
+    if hashlib.sha256(crate.read_bytes()).hexdigest() not in lock.read_text():
+        refuse("tampered-crate", "dep-1.0.0.crate checksum does not match Cargo.lock")
+    if not shutil.which("podman"):
+        refuse("no-engine", "hermetic builds require docker or podman on PATH")
     lib = src / "src/lib.rs"
     stat = lib.stat()
     stray = (src / ".DS_Store").exists()
     with (root / "calls").open("a") as log:
         print(json.dumps([str(src), stray, stat.st_mode, stat.st_mtime, lib.read_text()]), file=log)
-    if (mode != "constant" and lib.read_text() == '"Jello from Bus v2"') or (mode == "drift" and stray):
+    if (mode != "constant" and lib.read_text() == '"Ttarter"') or (mode == "drift" and stray):
         cid = other
     out.mkdir()
     (out / "capsule.json").write_text(json.dumps({"entrypoint": "guest.component.wasm"}))
@@ -102,12 +136,19 @@ else:
     print(json.dumps({"bundle_cid": cid, "component_sha256": hashlib.sha256(cid.encode()).hexdigest()}))
 ''')
         cli.chmod(0o755)
-        for mode in ("stage", "constant", "drift", "success"):
+        engine = self.root / "engine/podman"
+        engine.parent.mkdir()
+        engine.write_text("")
+        engine.chmod(0o755)
+        env = {**os.environ, "CARGO_HOME": str(cargo_home), "PATH": f"{engine.parent}:{os.environ['PATH']}"}
+        faults = [f"{fault}-{name}" for fault in ("accept", "leave", "blame")
+                  for name in ("no-lockfile", "symlink", "unpinned-image", "no-engine", "tampered-crate")]
+        for mode in ("stage", "constant", "drift", *faults, "success"):
             (self.root / "mode").write_text(mode)
             calls = self.root / "calls"
             calls.write_text("")
             result = subprocess.run([script, "build", "--elastos", cli, "--scaffold", scaffold,
-                                     "--out-receipt", output], text=True, capture_output=True)
+                                     "--out-receipt", output], text=True, capture_output=True, env=env)
             self.assertEqual(result.returncode == 0, mode == "success", (mode, result.stderr))
             self.assertEqual(output.exists(), mode == "success")
         receipt = json.loads(output.read_text())
@@ -122,7 +163,7 @@ else:
         self.assertNotEqual(first[3], second[3])
         self.assertEqual(first[4], second[4])
         self.assertEqual(first[4], lib.read_text())
-        self.assertEqual(changed[4], '"Jello from Bus v2"')
+        self.assertEqual(changed[4], '"Ttarter"')
 
 
 if __name__ == "__main__":

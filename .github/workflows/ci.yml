@@ -853,9 +853,9 @@ jobs:
           export CARGO_TARGET_DIR="$RUNNER_TEMP/cc2-target"
           (cd elastos && cargo build --locked -p elastos-server --bin elastos)
           cli="$CARGO_TARGET_DIR/debug/elastos"
-          guest=elastos-bus-v2-conformance
+          # init writes the pinned Cargo.lock and refuses the fixture's own package name.
+          guest=cc2-app
           "$cli" init "$guest" --type bus2
-          cp elastos/tests/fixtures/components/bus-v2/Cargo.lock "$guest/"
           cargo fetch --locked --manifest-path "$guest/Cargo.toml"
           scripts/cc2-cross-os-cid-check.sh build --elastos "$cli" --scaffold "$guest" \
             --out-receipt "$RUNNER_TEMP/receipt.json"

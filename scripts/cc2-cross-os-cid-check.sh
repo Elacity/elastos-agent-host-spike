@@ -57,6 +57,51 @@ def source_hash(root):
     return digest.hexdigest()
 
 
+def refusals(args, temp, source, image):
+    """Run the real command on bad input. Each case must name its cause and write no bundle."""
+    def refuse(name, cause, directory=source, image=image, **env):
+        out = temp / f"refused-{name}"
+        command = [args.elastos, "capsule", "build", "--hermetic", directory, "--out", out,
+                   "--builder-image", image, "--json"]
+        result = subprocess.run(command, env={**os.environ, **env}, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        require(result.returncode != 0, f"{name}: the build was not refused")
+        require(cause in result.stderr, f"{name}: expected {cause!r}, got {result.stderr!r}")
+        require(not out.exists(), f"{name}: the refused build wrote {out}")
+
+    unlocked = shutil.copytree(source, temp / "unlocked")
+    (unlocked / "Cargo.lock").unlink()
+    refuse("no-lockfile", "require a regular Cargo.lock file", unlocked)
+
+    linked = shutil.copytree(source, temp / "linked")
+    (linked / "src/extra.rs").symlink_to(linked / "src/lib.rs")
+    refuse("symlink", "source symlink at src/extra.rs", linked)
+
+    refuse("unpinned-image", "expected a builder image REF@sha256:", image=image.split("@")[0] + ":latest")
+
+    empty = temp / "no-engine"
+    empty.mkdir()
+    refuse("no-engine", "require docker or podman on PATH", PATH=str(empty))
+
+    # Copy the locked crates into a private Cargo home and change one byte of one archive.
+    cache = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo") / "registry/cache"
+    home = temp / "tampered-home"
+    names = [f"{name}-{version}.crate" for name, version in
+             re.findall(r'(?m)^name = "(.+)"\nversion = "(.+)"\nsource = ', (source / "Cargo.lock").read_text())]
+    require(names, "Cargo.lock names no registry crate")
+    copied = []
+    for name in names:
+        archive = next(iter(sorted(cache.glob(f"*/{name}"))), None)
+        require(archive is not None, f"{name} is not in {cache}")
+        target = home / "registry/cache" / archive.parent.name / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        copied.append(Path(shutil.copy(archive, target)))
+    data = bytearray(copied[-1].read_bytes())
+    data[len(data) // 2] ^= 1
+    copied[-1].write_bytes(data)
+    refuse("tampered-crate", f"{names[-1]} checksum does not match Cargo.lock", CARGO_HOME=str(home))
+
+
 def build(args, temp):
     pin = Path(sys.argv[1]).resolve().parents[1] / "tools/capsule-builder/builder-pin.json"
     builder = json.loads(pin.read_bytes())
@@ -109,11 +154,13 @@ def build(args, temp):
     # Change exactly one displayed byte, keeping the same path and lockfile.
     lib = first / "src/lib.rs"
     original = lib.read_bytes()
-    greeting = b'"Hello from Bus v2"'
-    require(original.count(greeting) == 1, "expected the Bus v2 scaffold greeting in src/lib.rs")
-    lib.write_bytes(original.replace(greeting, b'"Jello from Bus v2"'))
+    heading = b'"Starter"'
+    require(original.count(heading) == 1, "expected the Bus v2 scaffold heading once in src/lib.rs")
+    lib.write_bytes(original.replace(heading, b'"Ttarter"'))
     changed = compile_bundle(first, "mutation")
     require(changed["bundle_cid"] != baseline["bundle_cid"], "one-byte mutation kept the same bundle_cid")
+    lib.write_bytes(original)
+    refusals(args, temp, first, image)
     args.out_receipt.write_text(json.dumps(baseline, indent=2) + "\n")
 
 

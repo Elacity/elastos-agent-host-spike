@@ -3404,6 +3404,10 @@ class ReleasePolicyTests(unittest.TestCase):
         pull = pulls[0]
         build, = [step for step in shared if "scripts/cc2-cross-os-cid-check.sh build" in step]
         self.assertLess(shared.index(pull), shared.index(build))
+        # elastos init refuses a name the pinned Bus v2 lockfile already holds.
+        guest, = re.findall(r"(?m)^ +guest=(\S+)$", build)
+        locked = (REPO / "elastos/tests/fixtures/components/bus-v2/Cargo.lock").read_text(encoding="utf-8")
+        self.assertNotIn(f'name = "{guest}"', locked)
         self.assertFalse(step_guard(pull))
         self.assertNotIn("continue-on-error:", pull)
         script = textwrap.dedent(pull.split("        run: |\n", 1)[1])
