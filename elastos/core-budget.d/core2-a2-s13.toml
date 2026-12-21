@@ -1,0 +1,2 @@
+delta = 7
+reason = "CORE-2 A2 S13 lets one Runtime listener own the registry's Carrier claim and releases its invoker before shutdown"

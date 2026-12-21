@@ -30,9 +30,11 @@ use elastos_server::{api, collaboration_startup, fetcher, library, local_apps, o
 use elastos_wallet_contract::WALLET_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
+mod carrier_start;
 mod did_start;
 mod home_startup;
 mod object;
+use carrier_start::{carrier_peer_attestation_exchange_config_from_env, start_owned_carrier_plane};
 #[cfg(test)]
 pub(crate) use did_start::did_provider_bridge_config;
 use did_start::start_did_provider;
@@ -1407,24 +1409,16 @@ pub(crate) async fn start_carrier_plane(
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
 ) -> anyhow::Result<elastos_server::carrier::CarrierNode> {
-    let carrier_node = elastos_server::carrier::start_carrier_node_with_registry_bound(
+    let (node, _) = start_owned_carrier_plane(
+        provider_registry,
         signing_key,
         did,
-        data_dir.to_path_buf(),
-        Some(Arc::downgrade(provider_registry)),
+        data_dir,
         bind_addr,
         community_bootstrap_node_ids,
     )
     .await?;
-    provider_registry
-        .set_carrier_invoker(Arc::new(
-            elastos_server::carrier::CarrierProviderInvoker::with_carrier_node_and_registry(
-                &carrier_node,
-                Arc::downgrade(provider_registry),
-            ),
-        ))
-        .await;
-    Ok(carrier_node)
+    Ok(node)
 }
 
 async fn serve_capability_store(
@@ -2781,39 +2775,6 @@ pub(crate) fn availability_provider_config_from_env() -> Option<serde_json::Valu
     Some(serde_json::json!({
         "targets": [target]
     }))
-}
-
-fn carrier_peer_attestation_exchange_config_from_env() -> Option<serde_json::Value> {
-    if let Ok(raw) = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_CONFIG") {
-        match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(value) => return Some(value),
-            Err(err) => {
-                tracing::warn!(
-                    "Ignoring invalid ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_CONFIG JSON: {}",
-                    err
-                );
-                return None;
-            }
-        }
-    }
-
-    let url = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_URL")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())?;
-    let mut config = serde_json::json!({ "url": url });
-    if let Ok(value) = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_AUTHORIZATION") {
-        let value = value.trim();
-        if !value.is_empty() {
-            config["authorization"] = serde_json::Value::String(value.to_string());
-        }
-    }
-    if let Ok(value) = std::env::var("ELASTOS_CARRIER_PEER_ATTESTATION_EXCHANGE_TIMEOUT_SECS") {
-        if let Ok(timeout_secs) = value.trim().parse::<u64>() {
-            config["timeout_secs"] = serde_json::Value::from(timeout_secs);
-        }
-    }
-    Some(config)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

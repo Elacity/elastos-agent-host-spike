@@ -5,10 +5,12 @@ use crate::sources::{default_data_dir, local_session_owner};
 use elastos_runtime::{primitives, provider, session};
 use managed_tests::derive_protected_content_runtime_issuer;
 
+mod carrier_start;
 mod chain_config;
 mod did_start;
 mod managed;
 mod object;
+use carrier_start::{carrier_peer_attestation_exchange_config_from_env, start_owned_carrier_plane};
 use chain_config::{
     chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
 };
@@ -37,6 +39,33 @@ mod managed_tests {
         ($($item:item)*) => {};
     }
     include!("managed_tests.rs");
+
+    // The library has no CLI control plane. Bind the native listener here
+    // in the child Home and publish its local gossip provider for observation.
+    async fn legacy_carrier_home() -> anyhow::Result<()> {
+        use crate::carrier::{
+            configured_carrier_bind_addr, CarrierGossipProvider, CarrierRuntimeService,
+        };
+        use crate::collaboration_startup::load_and_accept_collaboration_startup_configuration;
+        let root = std::env::current_dir()?;
+        let (signer, did) = elastos_identity::load_existing_did(&root)?;
+        let config = load_and_accept_collaboration_startup_configuration(&root)?;
+        let registry = Arc::new(ProviderRegistry::new());
+        let (node, _) = super::start_owned_carrier_plane(
+            &registry,
+            &signer,
+            &did,
+            &root,
+            configured_carrier_bind_addr(&root)?,
+            &config.community_bootstrap_node_ids(),
+        )
+        .await?;
+        let gossip = Arc::new(CarrierGossipProvider::new(node.gossip_state.clone()));
+        registry.register_sub_provider("peer", gossip).await?;
+        let mut service = CarrierRuntimeService::new(node);
+        carrier::observe(&service, &registry).await;
+        service.shutdown().await
+    }
 
     pub(super) async fn assert_mint_receipts(
         home: Arc<ProviderRegistry>,

@@ -7,6 +7,7 @@ use elastos_server::host_lock::{acquire_host_process_lock, FileLock};
 use elastos_server::managed::{AdmittedIdentity, Peer, Role};
 #[cfg(test)]
 use elastos_server::managed::{StartupRequest, StartupResult};
+pub(super) use events::CarrierSession;
 pub(super) use localhost::LocalRoots;
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{Read, Write};
@@ -16,8 +17,10 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod carrier;
 mod chain;
 mod did;
+mod events;
 mod issuer;
 pub(super) mod localhost;
 pub(super) mod proxy;
