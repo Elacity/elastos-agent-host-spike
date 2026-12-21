@@ -2354,7 +2354,26 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(samples.call_args_list, [unittest.mock.call(45002)] * 2)
 
     def test_system_controller_deadline_reports_both_versions_before_cutover(self):
+        self.check_controller_deadline(f"ready {self.manifest['old']['version']}")
+
+    def test_system_controller_deadline_reports_missing_status_before_cutover(self):
+        self.check_controller_deadline("status absent", missing=True)
+
+    def test_system_controller_rejects_invalid_status_before_cutover(self):
+        self.check_controller_deadline("invalid status", invalid="{")
+
+    def test_system_controller_rejects_incomplete_status_before_cutover(self):
+        self.check_controller_deadline("invalid status", invalid='{"phase":"updated"}')
+
+    def test_system_controller_rejects_non_object_status_before_cutover(self):
+        self.check_controller_deadline("invalid status", invalid="[]")
+
+    def check_controller_deadline(self, expected, *, missing=False, invalid=None):
         home, data, *_ = self.initial_home_fixture()
+        if missing:
+            (data / "update-controller/status.json").unlink()
+        if invalid is not None:
+            (data / "update-controller/status.json").write_text(invalid)
         self.manifest["next"] = {"version": "3.0.1"}
         self.manifest["publications"]["next"] = {"binary": self.add("next-bin", b"next")}
         (data / "update-controller/runtime.log").touch()
@@ -2371,12 +2390,14 @@ class CliFixtureTests(unittest.TestCase):
         manager = SimpleNamespace(output=self.root, roots={}, spawn=spawn)
         observations = []
         with patch.dict(os.environ, PLAYWRIGHT_BROWSERS_PATH="fixture"), \
+             patch.object(shutil, "which", return_value="node"), \
              patch.object(observer.time, "monotonic", side_effect=lambda: now), \
              patch.object(observer.time, "sleep", side_effect=expire), self.assertRaises(ValueError) as error:
             observer.cli_home_system_journey(manager, self.manifest, home, lambda phase: None,
                                              self.root, observations.append, lambda: None)
         self.assertIn(f"expected controller updated {self.manifest['new']['version']}, observed "
-                      f"ready {self.manifest['old']['version']}, browser stage updated absent or stopped", str(error.exception))
+                      f"{expected}, browser stage updated absent or stopped", str(error.exception))
+        self.assertEqual(now, 0 if invalid is not None else 481)
         self.assertEqual(observations, ["before", "rollback"])
         self.assertFalse((stage / "controller-updated.json").exists())
 
@@ -3600,17 +3621,25 @@ const currentPasskey = () => {
   if (opens && corrupt === "after_open") return {...passkey, proof_binding_id: "other"};
   return reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
 };
-const refreshCurrentHomeToken = () => ({ ok: !(missing() && corrupt === "signed_out"), homeToken: "home" });
+const refreshCurrentHomeToken = () => {
+  check(!(missing() && ["signed_out", "locked"].includes(corrupt)), "refreshed before signed Home");
+  return { ok: !(missing() && corrupt === "refresh_failed"), homeToken: "home" };
+};
 const existsSync = name => !name.startsWith("controller-") ||
   (name === (approvals >= 4 ? "controller-next-updated.json" : "controller-updated.json")
    && (approvals !== dropAt || now >= readyAt));
-const waitForSignedHome = async () => {
-  if (missing() && corrupt === "locked") throw new Error("Home stayed locked");
+const waitForSignedHome = async (_, timeout) => {
+  if (missing() && ["signed_out", "locked"].includes(corrupt)) {
+    throw new Error(`page.waitForFunction: Timeout ${timeout}ms exceeded.`);
+  }
+  if (corrupt === "slow_verify" && approvals === dropAt && !files[stage]) now += 1001;
 };
 const location = {hash: "#home_token=library"};
 const moved = () => (missing() && corrupt === "moved") || (opens && corrupt === "moved_after_open") ||
   (approvals === dropAt && (corrupt === "moved_reload" || corrupt === "moved_restored"));
-const page = { url: () => moved() ? "elsewhere" : "home",
+const homeUrl = "http://localhost:8090/home/#home_token=fixture";
+const otherUrl = "http://localhost:8090/home/#home_token=changed";
+const page = { url: () => moved() ? otherUrl : homeUrl,
   screenshot: async () => {}, reload: async () => {} };
 const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
   ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
@@ -3715,20 +3744,27 @@ for (const next of [false, true]) {
   stage = next ? "next-updated.json" : "updated.json";
   const version = next ? "3.0.1" : "3.0.0";
   const timeout = next ? 150000 : 300000;
-  const movedError = {message: "Home moved away during the update"};
+  const movedError = {message: "Home moved away during the update", details: {
+    expected_url_sha256: createHash("sha256").update(homeUrl).digest("hex"),
+    observed_url_sha256: createHash("sha256").update(otherUrl).digest("hex"),
+  }};
+  const unsigned = {message: "page.waitForFunction: Timeout 60000ms exceeded."};
   const beforeOpen = {
     changed_owner: /binding match true, principal match false/,
     changed_key: /binding match false, principal match true/,
-    signed_out: next ? /Home session did not survive the System update/ : /Home lost the account after cutover/,
-    locked: /Home stayed locked/,
+    signed_out: unsigned,
+    locked: unsigned,
+    refresh_failed: next ? /Home session did not survive the System update/ : /Home lost the account after cutover/,
     moved: movedError,
     moved_reload: movedError,
     moved_restored: movedError,
   };
   const afterOpen = {after_open: /binding match false, principal match true/, moved_after_open: movedError};
-  for (corrupt of ["ok", "restored", ...Object.keys(beforeOpen), ...Object.keys(afterOpen), "late", "slow_open", "absent",
+  for (corrupt of ["ok", "restored", "slow_verify", ...Object.keys(beforeOpen), ...Object.keys(afterOpen), "late", "slow_open", "absent",
                    "old_runtime", "old_install", "old_window", "bad_status", "still_offered", "hidden"]) {
     [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, corrupt === "late" ? timeout + 1 : 2000];
+    // System matches one poll before expiry. Signed Home finishes 1 ms after it.
+    if (corrupt === "slow_verify") readyAt = timeout - 1000;
     [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
     const fresh = {...updated(version), status:"Home is up to date.", offer:false};
     if (corrupt === "old_runtime") fresh.current_version = "2.0.2";
@@ -3741,15 +3777,15 @@ for (const next of [false, true]) {
     delete files[stage];
     delete files[stage + ".tmp"];
     const index = next ? 9 : 3;
-    const restored = corrupt === "restored" || corrupt === "moved_restored";
+    const restored = ["restored", "moved_restored", "slow_verify"].includes(corrupt);
     if (restored) states[index] = fresh;
     else if (corrupt !== "moved_reload") states.splice(index, corrupt === "ok" ? 1 : states.length, null, fresh);
     const run = checkSystemUpdate(page, passkey);
-    if (corrupt === "ok" || corrupt === "restored") {
+    if (corrupt === "ok" || corrupt === "restored" || corrupt === "slow_verify") {
       await check.doesNotReject(run);
       check.equal((await run).same_account, true);
       check.deepEqual(JSON.parse(files[stage]), fresh);
-      check.equal(now, readyAt);
+      check.equal(now, corrupt === "slow_verify" ? timeout + 1 : readyAt);
       check.deepEqual([opens, approvals, reads], [restored ? 0 : 1, 5, 5]);
     } else {
       const rejected = beforeOpen[corrupt] ?? afterOpen[corrupt];

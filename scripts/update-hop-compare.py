@@ -4087,19 +4087,31 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
         if update:
             name, version = update
             signal = output / ("controller-" + name + ".json")
+
+            def failure(observed):
+                return ValueError(message + f"; expected controller updated {version}, observed {observed}, "
+                                  f"browser stage {stage} absent or stopped"
+                                  + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
+
+            def controller_state():
+                try:
+                    status = cli_private_json(status_path)
+                    return status["phase"], status["current_version"]
+                except FileNotFoundError:
+                    return None
+                except (ValueError, KeyError, TypeError) as error:
+                    raise failure("invalid status") from error
+
         while browser.poll() is None and not result.exists() and time.monotonic() < deadline:
             # A System frame can disappear while Home restarts. Only the controller
             # knows when this release has finished. The browser still proves the account.
-            if update and not signal.exists():
-                status = cli_private_json(status_path)
-                if status["phase"] == "updated" and status["current_version"] == version:
-                    write(signal, {"version": version})
+            if update and not signal.exists() and controller_state() == ("updated", version):
+                write(signal, {"version": version})
             time.sleep(.2)
         if not result.exists() or browser.poll() is not None:
             if update:
-                status = cli_private_json(status_path)
-                message += (f"; expected controller updated {version}, observed "
-                            f"{status['phase']} {status['current_version']}, browser stage {stage} absent or stopped")
+                state = controller_state()
+                raise failure(f"{state[0]} {state[1]}" if state else "status absent")
             raise ValueError(message + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
 
     def installed(release):

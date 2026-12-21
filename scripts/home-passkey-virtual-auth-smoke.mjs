@@ -4442,7 +4442,7 @@ async function checkSystemUpdate(page, passkey) {
   };
   // System polls every 5 s, Runtime caches a Carrier check for 30 s, and an
   // approved update restarts Home.
-  const reach = async (name, predicate, message, seconds = 150, sample = read) => {
+  const observe = async (name, predicate, message, seconds = 150, sample = read) => {
     const deadline = performance.now() + seconds * 1_000;
     let state = await sample();
     while (!predicate(state) && performance.now() < deadline) {
@@ -4452,6 +4452,10 @@ async function checkSystemUpdate(page, passkey) {
     const reached = predicate(state) && performance.now() < deadline;
     await page.screenshot({ path: join(SYSTEM_UPDATE_DIR, `${name}.png`) }).catch(() => {});
     assert(reached, `${message} within ${seconds}s, observed ${JSON.stringify(state)}`, state);
+    return state;
+  };
+  const reach = async (name, predicate, message, seconds) => {
+    const state = await observe(name, predicate, message, seconds);
     // The fixture runner takes its next step when it sees this file.
     record(name, state);
     return state;
@@ -4486,15 +4490,20 @@ async function checkSystemUpdate(page, passkey) {
   // The controller publishes "updated" after Home starts. System can disappear
   // with the old shell. Check the signed page before opening System once through
   // the desktop. Never reload Home, sign in again or send another approval.
-  // Signed Home has 60 s inside the browser's 300 s / 150 s, inside the
-  // runner's 480 s / 420 s for the first / second update respectively.
+  // The runner allows 480 s / 420 s. System has 300 s / 150 s to match,
+  // including any pre-open check. Signed Home then has a separate 60 s wait.
   const reconnected = async (name, version, seconds, accountMessage) => {
     const ready = join(SYSTEM_UPDATE_DIR, `controller-${name}.json`);
-    let opened = false, token;
+    let opened = false;
     const verifyHome = async () => {
       await waitForSignedHome(page, 60_000);
       const currentToken = await sameAccount(accountMessage);
-      assert(page.url() === signedPage, "Home moved away during the update");
+      const observedPage = page.url();
+      // The URL can contain a Home token. Compare it exactly and log only digests.
+      assert(observedPage === signedPage, "Home moved away during the update", {
+        expected_url_sha256: createHash("sha256").update(signedPage).digest("hex"),
+        observed_url_sha256: createHash("sha256").update(observedPage).digest("hex"),
+      });
       return currentToken;
     };
     // The shell can restore System before the first sample. A fresh window
@@ -4509,11 +4518,11 @@ async function checkSystemUpdate(page, passkey) {
         opened = true;
         await openDesktopAppWindow(page, "system");
       }
-      const state = await read();
-      if (matches(state)) token = await verifyHome();
-      return state;
+      return read();
     };
-    const state = await reach(name, matches, `System did not reconnect, expected ${version}`, seconds, sample);
+    const state = await observe(name, matches, `System did not reconnect, expected ${version}`, seconds, sample);
+    const token = await verifyHome();
+    record(name, state);
     return { state, token };
   };
   // The runner stopped Home, changed the installed release and started Home again:
