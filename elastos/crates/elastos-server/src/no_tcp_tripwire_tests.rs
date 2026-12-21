@@ -15,8 +15,9 @@ use crate::resource_bridge::{
 };
 use crate::start_census_tests::{
     census_extern_crates, census_idents_and_paths, census_use_items, code_only,
-    declared_sources_from, decoded_strings, production_sources_from, resolve_target_bindings,
-    resolved_paths, start_census_roots, without_test_items, CensusBindings, CensusUseItem,
+    declared_sources_from, declared_sources_from_crates, decoded_strings, production_sources_from,
+    production_sources_from_crates, resolve_target_bindings, resolved_paths,
+    start_census_crate_roots, without_test_items, CensusBindings, CensusUseItem,
 };
 use elastos_runtime::capability::token::{ResourceId, TokenConstraints};
 use elastos_runtime::capability::Action;
@@ -171,11 +172,15 @@ fn tripwire_crate_specs(crates: &Path) -> Vec<(&'static str, Vec<PathBuf>)> {
     ]
 }
 
-fn tripwire_production_roots(crates: &Path) -> Vec<PathBuf> {
+fn tripwire_crate_roots(crates: &Path) -> Vec<Vec<PathBuf>> {
     tripwire_crate_specs(crates)
         .into_iter()
-        .flat_map(|(_, roots)| roots)
+        .map(|(_, roots)| roots)
         .collect()
+}
+
+fn tripwire_production_roots(crates: &Path) -> Vec<PathBuf> {
+    tripwire_crate_roots(crates).into_iter().flatten().collect()
 }
 
 fn bridge_context() -> BridgeContext {
@@ -1131,7 +1136,7 @@ fn manifest_hits_resolved(manifest: &str, workspace: Option<&str>) -> Vec<String
 #[test]
 fn no_tcp_tripwire_source_census() {
     let crates = crates_dir();
-    let sources = production_sources_from(&crates, tripwire_production_roots(&crates));
+    let sources = production_sources_from_crates(&crates, &tripwire_crate_roots(&crates));
     for expected in [
         "elastos-compute/src/lib.rs",
         "elastos-compute/src/providers/component.rs",
@@ -2758,7 +2763,7 @@ const START_CENSUS_PINS: &[(&str, &str)] = &[];
 fn census_sources_cover_every_file_on_disk() {
     let crates = crates_dir();
     let server = crates.join("elastos-server/src");
-    let roots = tripwire_production_roots(&crates);
+    let crate_roots = tripwire_crate_roots(&crates);
     let mut trees = Vec::new();
     for crate_name in ["elastos-compute", "elastos-component-worker"] {
         trees.extend(crate_completeness_trees(&crates.join(crate_name)));
@@ -2770,12 +2775,12 @@ fn census_sources_cover_every_file_on_disk() {
     assert_census_complete(
         &crates,
         &trees,
-        &production_sources_from(&crates, roots.clone()),
-        &declared_sources_from(&crates, roots),
+        &production_sources_from_crates(&crates, &crate_roots),
+        &declared_sources_from_crates(&crates, &crate_roots),
         TRIPWIRE_PINS,
     );
 
-    let roots = start_census_roots(&crates);
+    let crate_roots = start_census_crate_roots(&crates);
     let mut trees = Vec::new();
     for crate_name in [
         "elastos-server",
@@ -2788,8 +2793,8 @@ fn census_sources_cover_every_file_on_disk() {
     assert_census_complete(
         &crates,
         &trees,
-        &production_sources_from(&crates, roots.clone()),
-        &declared_sources_from(&crates, roots),
+        &production_sources_from_crates(&crates, &crate_roots),
+        &declared_sources_from_crates(&crates, &crate_roots),
         START_CENSUS_PINS,
     );
 }
@@ -4133,9 +4138,7 @@ fn census_crate_scan_covers_canonical_files_and_refuses_unowned() {
 
     let roots_a = vec![crate_a.join("lib.rs")];
     let roots_b = vec![crate_b.join("lib.rs")];
-    let mut all_roots = roots_a.clone();
-    all_roots.extend(roots_b.clone());
-    let reached = production_sources_from(dir.path(), all_roots);
+    let reached = production_sources_from_crates(dir.path(), &[roots_a.clone(), roots_b.clone()]);
     assert!(reached.contains_key("shared/sneaky.rs"), "{reached:?}");
     assert!(reached.contains_key("crate-b/src/cross.rs"), "{reached:?}");
     #[cfg(unix)]
@@ -4429,5 +4432,232 @@ fn census_handles_verbatim_grouped_absolute_imports_and_paths() {
         bad,
         &["unparsed use tree"],
         "invalid grouped absolute use must fail closed",
+    );
+}
+
+/// Test-only generic parameters and test-only `syn::*::Verbatim` items (such as
+/// grouped absolute imports, macro 2.0 items, and `become` expressions) must
+/// not trigger false positives in the production census, while adjacent
+/// production code and non-test-only forms must still trip.
+/// Failing-first: `census_excludes_test_only_generics_and_verbatim_items`.
+#[test]
+fn census_excludes_test_only_generics_and_verbatim_items() {
+    let needles = forbidden_source_needles();
+    let tcp = needle(&["Tcp", "Stream"]);
+    let lookup = needle(&["tokio", "::", "net", "::", "lookup_host"]);
+
+    let test_only_cases = [
+        (
+            "cfg(test) type generic default",
+            "struct S<#[cfg(test)] T = std::net::TcpStream, U = ()>(U);\n",
+        ),
+        (
+            "cfg(test) comma-less last generic param",
+            "struct S<U, #[cfg(test)] T = std::net::TcpStream>(U);\n",
+        ),
+        (
+            "cfg(test) fn generic bound",
+            "fn f<#[cfg(test)] T: From<std::net::TcpStream>, U>(u: U) -> U { u }\n",
+        ),
+        (
+            "cfg(test) const generic expression",
+            "struct C<#[cfg(test)] const N: usize = { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); 1 }, const M: usize = 2>;\n",
+        ),
+        (
+            "cfg(test) grouped absolute alias beside local module",
+            concat!(
+                "#[cfg(test)]\n",
+                "use {::tokio::net as n};\n",
+                "mod n { pub fn lookup_host(_: &str) {} }\n",
+                "fn prod() { n::lookup_host(\"local\"); }\n",
+            ),
+        ),
+        (
+            "cfg(test) grouped absolute direct import",
+            "#[cfg(test)]\nuse {::std::net::TcpStream};\nfn prod() {}\n",
+        ),
+        (
+            "cfg(test) macro 2.0 verbatim item",
+            "#[cfg(test)]\npub macro m() { std::net::TcpStream::connect(\"127.0.0.1:1\") }\nfn prod() {}\n",
+        ),
+        (
+            "cfg(test) become verbatim expression",
+            "fn prod() { #[cfg(test)] become tokio::net::lookup_host(\"x\"); }\n",
+        ),
+    ];
+    for (label, snippet) in test_only_cases {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.is_empty(),
+            "{label} must not trigger production census hits, got {hits:?}"
+        );
+    }
+
+    // Adjacent production code must still trip after test-only generic params
+    // or verbatim items are stripped.
+    let adjacent_cases = [
+        (
+            "production TcpStream after cfg(test) generic param",
+            "struct S<#[cfg(test)] T = u8, U = ()>(U);\nfn prod() { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+            &tcp,
+        ),
+        (
+            "production TcpStream after cfg(test) grouped absolute use",
+            "#[cfg(test)]\nuse {::tokio::net as n};\nfn prod() { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+            &tcp,
+        ),
+        (
+            "cfg(not(test)) generic param stays in production",
+            "struct S<#[cfg(not(test))] T = std::net::TcpStream>;\n",
+            &tcp,
+        ),
+        (
+            "cfg(not(test)) grouped absolute alias stays in production",
+            "#[cfg(not(test))]\nuse {::tokio::net as n};\nfn prod() { let _ = n::lookup_host(\"x\"); }\n",
+            &lookup,
+        ),
+    ];
+    for (label, snippet, expected) in adjacent_cases {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.contains(expected),
+            "{label} must still trip {expected}, got {hits:?}"
+        );
+    }
+
+    // A `#[cfg(test)]` grouped absolute include alias must not rewrite an
+    // unrelated production macro with the same name.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(
+        src.join("lib.rs"),
+        concat!(
+            "#[cfg(test)]\n",
+            "use {::std::include as pull};\n",
+            "macro_rules! pull { ($x:expr) => { $x }; }\n",
+            "pub fn ok() -> &'static str { pull!(concat!(\"not\", \"_a_file\")) }\n",
+        ),
+    )
+    .expect("write lib.rs");
+    let reached = production_sources_from(dir.path(), vec![src.join("lib.rs")]);
+    assert!(reached.contains_key("src/lib.rs"), "{reached:?}");
+}
+
+/// Include-alias resolution must stay inside each compiling crate: an include
+/// alias declared in crate A must not reinterpret an unrelated macro with the
+/// same name in crate B, while each crate still follows its own include aliases.
+/// Failing-first: `census_keeps_include_aliases_isolated_per_crate`.
+#[test]
+fn census_keeps_include_aliases_isolated_per_crate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crate_a = dir.path().join("crate-a");
+    let crate_b = dir.path().join("crate-b");
+    fs::create_dir_all(crate_a.join("src")).expect("mkdir crate-a/src");
+    fs::create_dir_all(crate_b.join("src")).expect("mkdir crate-b/src");
+
+    let manifest_a = "[package]\nname = \"crate-a\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+    let manifest_b = "[package]\nname = \"crate-b\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+    fs::write(crate_a.join("Cargo.toml"), manifest_a).expect("write crate-a/Cargo.toml");
+    fs::write(crate_b.join("Cargo.toml"), manifest_b).expect("write crate-b/Cargo.toml");
+
+    fs::write(
+        crate_a.join("src/lib.rs"),
+        concat!(
+            "pub use std::include as pull;\n",
+            "pull!(\"a_hidden.rs\");\n",
+            "#[cfg(test)]\n",
+            "mod a_hidden;\n",
+        ),
+    )
+    .expect("write crate-a/src/lib.rs");
+    fs::write(crate_a.join("src/a_hidden.rs"), planted_tcp_child())
+        .expect("write crate-a/src/a_hidden.rs");
+
+    fs::write(
+        crate_b.join("src/lib.rs"),
+        concat!(
+            "macro_rules! pull { ($x:expr) => { $x }; }\n",
+            "macro_rules! wrap_pull { () => { pull!(\"not_a_file\") }; }\n",
+            "pub fn ok() -> &'static str {\n",
+            "    let _ = pull!(concat!(\"not\", \"_a_file\"));\n",
+            "    let _ = pull!(\"missing_file.rs\");\n",
+            "    let _ = pull!(\"test_only.rs\");\n",
+            "    wrap_pull!()\n",
+            "}\n",
+            "use core::include as grab;\n",
+            "grab!(\"b_hidden.rs\");\n",
+            "#[cfg(test)]\n",
+            "mod test_only;\n",
+            "#[cfg(test)]\n",
+            "mod b_hidden;\n",
+        ),
+    )
+    .expect("write crate-b/src/lib.rs");
+    fs::write(crate_b.join("src/test_only.rs"), planted_tcp_child())
+        .expect("write crate-b/src/test_only.rs");
+    fs::write(crate_b.join("src/b_hidden.rs"), planted_tcp_child())
+        .expect("write crate-b/src/b_hidden.rs");
+
+    let roots_a = vec![crate_a.join("src/lib.rs")];
+    let roots_b = vec![crate_b.join("src/lib.rs")];
+    let crate_roots = vec![roots_a.clone(), roots_b.clone()];
+
+    let reached = production_sources_from_crates(dir.path(), &crate_roots);
+    assert!(
+        reached.contains_key("crate-a/src/a_hidden.rs"),
+        "crate-a's own include alias must reach a_hidden.rs, got {:?}",
+        reached.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        reached.contains_key("crate-b/src/b_hidden.rs"),
+        "crate-b's own include alias must reach b_hidden.rs, got {:?}",
+        reached.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !reached.contains_key("crate-b/src/test_only.rs"),
+        "crate-a's include alias must not pull crate-b's test_only.rs into production, got {:?}",
+        reached.keys().collect::<Vec<_>>()
+    );
+
+    let declared = declared_sources_from_crates(dir.path(), &crate_roots);
+    assert!(
+        declared.contains_key("crate-b/src/test_only.rs"),
+        "declared walk must still find crate-b's test_only.rs without misreading pull!"
+    );
+
+    let hits = scan_tripwire_crate_roots(
+        dir.path(),
+        &reached,
+        &[(roots_a.clone(), manifest_a), (roots_b.clone(), manifest_b)],
+        None,
+    );
+    let tcp = needle(&["Tcp", "Stream"]);
+    assert!(
+        hits.get("crate-a/src/a_hidden.rs")
+            .is_some_and(|found| found.contains(&tcp)),
+        "crate-a/src/a_hidden.rs must report TcpStream, got {hits:?}"
+    );
+    assert!(
+        hits.get("crate-b/src/b_hidden.rs")
+            .is_some_and(|found| found.contains(&tcp)),
+        "crate-b/src/b_hidden.rs must report TcpStream, got {hits:?}"
+    );
+    assert!(
+        !hits.contains_key("crate-b/src/lib.rs") && !hits.contains_key("crate-b/src/test_only.rs"),
+        "crate-b's unrelated pull! macro must not trigger false positives, got {hits:?}"
+    );
+
+    // Passing roots from two distinct Cargo crates to the single-crate walker
+    // must fail closed instead of silently sharing include aliases.
+    let mut mixed = roots_a;
+    mixed.extend(roots_b);
+    let failed = std::panic::catch_unwind(|| {
+        let _ = production_sources_from(dir.path(), mixed);
+    });
+    let _ = expect_panic_with(
+        failed,
+        &["multiple crates"],
+        "single-crate walk must reject roots from multiple crates",
     );
 }

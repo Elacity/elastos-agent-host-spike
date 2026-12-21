@@ -5,6 +5,7 @@
 //! macro bodies from their token streams. A parse or include the visitor
 //! cannot read panics.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -335,14 +336,15 @@ impl TestRanges {
         self.ranges.push(shift_range(range, self.offset));
     }
 
-    fn visit_punctuated<'ast, T, FAttrs, FVisit>(
+    fn visit_punctuated<'ast, T, A, FAttrs, FVisit>(
         &mut self,
         list: &'ast Punctuated<T, syn::Token![,]>,
         get_attrs: FAttrs,
         mut visit_elem: FVisit,
     ) where
         T: Spanned,
-        FAttrs: Fn(&'ast T) -> &'ast [Attribute],
+        A: AsRef<[Attribute]>,
+        FAttrs: Fn(&'ast T) -> A,
         FVisit: FnMut(&mut Self, &'ast T),
     {
         for pair in list.pairs() {
@@ -351,6 +353,7 @@ impl TestRanges {
                 syn::punctuated::Pair::End(elem) => (elem, None),
             };
             let attrs = get_attrs(elem);
+            let attrs = attrs.as_ref();
             if attrs_are_test_only(attrs) {
                 self.take_with_punct(elem.span(), attrs, comma);
             } else {
@@ -363,11 +366,44 @@ impl TestRanges {
 impl Visit<'_> for TestRanges {
     fn visit_item(&mut self, item: &Item) {
         let attrs = item_attrs(item);
-        if attrs_are_test_only(attrs) {
-            self.take(item.span(), attrs);
+        if attrs_are_test_only(&attrs) {
+            self.take(item.span(), &attrs);
             return;
         }
         visit::visit_item(self, item);
+    }
+
+    /// Strip `#[cfg(test)]` generic parameters (type, lifetime, and const)
+    /// along with any trailing comma so test-only bounds/defaults stay out of
+    /// production text while adjacent parameters reparse cleanly. Deleting
+    /// this fails `test_item_filter_strips_cfg_test_generics_and_verbatim_items`
+    /// and `census_excludes_test_only_generics_and_verbatim_items`.
+    fn visit_generics(&mut self, generics: &syn::Generics) {
+        self.visit_punctuated(
+            &generics.params,
+            generic_param_attrs,
+            visit::visit_generic_param,
+        );
+        if let Some(where_clause) = &generics.where_clause {
+            self.visit_where_clause(where_clause);
+        }
+    }
+
+    fn visit_bound_lifetimes(&mut self, lifetimes: &syn::BoundLifetimes) {
+        self.visit_punctuated(
+            &lifetimes.lifetimes,
+            generic_param_attrs,
+            visit::visit_generic_param,
+        );
+    }
+
+    fn visit_generic_param(&mut self, param: &syn::GenericParam) {
+        let attrs = generic_param_attrs(param);
+        if attrs_are_test_only(attrs) {
+            self.take(param.span(), attrs);
+            return;
+        }
+        visit::visit_generic_param(self, param);
     }
 
     fn visit_item_enum(&mut self, item: &syn::ItemEnum) {
@@ -422,8 +458,8 @@ impl Visit<'_> for TestRanges {
 
     fn visit_impl_item(&mut self, item: &ImplItem) {
         let attrs = impl_item_attrs(item);
-        if attrs_are_test_only(attrs) {
-            self.take(item.span(), attrs);
+        if attrs_are_test_only(&attrs) {
+            self.take(item.span(), &attrs);
             return;
         }
         visit::visit_impl_item(self, item);
@@ -431,8 +467,8 @@ impl Visit<'_> for TestRanges {
 
     fn visit_trait_item(&mut self, item: &TraitItem) {
         let attrs = trait_item_attrs(item);
-        if attrs_are_test_only(attrs) {
-            self.take(item.span(), attrs);
+        if attrs_are_test_only(&attrs) {
+            self.take(item.span(), &attrs);
             return;
         }
         visit::visit_trait_item(self, item);
@@ -440,8 +476,8 @@ impl Visit<'_> for TestRanges {
 
     fn visit_foreign_item(&mut self, item: &ForeignItem) {
         let attrs = foreign_item_attrs(item);
-        if attrs_are_test_only(attrs) {
-            self.take(item.span(), attrs);
+        if attrs_are_test_only(&attrs) {
+            self.take(item.span(), &attrs);
             return;
         }
         visit::visit_foreign_item(self, item);
@@ -488,8 +524,8 @@ impl Visit<'_> for TestRanges {
             }
             Stmt::Expr(expr, semi) => {
                 let attrs = expr_attrs(expr);
-                if attrs_are_test_only(attrs) {
-                    self.take_with_punct(expr.span(), attrs, semi.as_ref());
+                if attrs_are_test_only(&attrs) {
+                    self.take_with_punct(expr.span(), &attrs, semi.as_ref());
                     return;
                 }
             }
@@ -508,8 +544,8 @@ impl Visit<'_> for TestRanges {
 
     fn visit_expr(&mut self, expr: &Expr) {
         let attrs = expr_attrs(expr);
-        if attrs_are_test_only(attrs) {
-            self.take(expr.span(), attrs);
+        if attrs_are_test_only(&attrs) {
+            self.take(expr.span(), &attrs);
             return;
         }
         visit::visit_expr(self, expr);
@@ -576,8 +612,8 @@ impl Visit<'_> for TestRanges {
 
     fn visit_pat(&mut self, pat: &Pat) {
         let attrs = pat_attrs(pat);
-        if attrs_are_test_only(attrs) {
-            self.take(pat.span(), attrs);
+        if attrs_are_test_only(&attrs) {
+            self.take(pat.span(), &attrs);
             return;
         }
         visit::visit_pat(self, pat);
@@ -636,6 +672,14 @@ impl Visit<'_> for TestRanges {
             return;
         }
         visit::visit_field_pat(self, field);
+    }
+}
+
+fn generic_param_attrs(param: &syn::GenericParam) -> &[Attribute] {
+    match param {
+        syn::GenericParam::Lifetime(param) => param.attrs.as_slice(),
+        syn::GenericParam::Type(param) => param.attrs.as_slice(),
+        syn::GenericParam::Const(param) => param.attrs.as_slice(),
     }
 }
 
@@ -1784,126 +1828,141 @@ fn collect_paths_in_tokens(
     }
 }
 
-fn item_attrs(item: &Item) -> &[Attribute] {
+/// Parse leading outer attributes (`#[...]`) from a `syn::*::Verbatim` token
+/// stream (such as `#[cfg(test)] use {::tokio::net as n};`, macro 2.0 items,
+/// or `become` expressions). Unparseable leading tokens fail closed by
+/// returning no attributes so unknown code stays in production. Deleting this
+/// fails `test_item_filter_strips_cfg_test_generics_and_verbatim_items` and
+/// `census_excludes_test_only_generics_and_verbatim_items`.
+fn verbatim_outer_attrs(tokens: &TokenStream) -> Vec<Attribute> {
+    let parser = |input: syn::parse::ParseStream<'_>| -> syn::Result<Vec<Attribute>> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let _rest: TokenStream = input.parse()?;
+        Ok(attrs)
+    };
+    parser.parse2(tokens.clone()).unwrap_or_default()
+}
+
+fn item_attrs(item: &Item) -> Cow<'_, [Attribute]> {
     match item {
-        Item::Const(item) => &item.attrs,
-        Item::Enum(item) => &item.attrs,
-        Item::ExternCrate(item) => &item.attrs,
-        Item::Fn(item) => &item.attrs,
-        Item::ForeignMod(item) => &item.attrs,
-        Item::Impl(item) => &item.attrs,
-        Item::Macro(item) => &item.attrs,
-        Item::Mod(item) => &item.attrs,
-        Item::Static(item) => &item.attrs,
-        Item::Struct(item) => &item.attrs,
-        Item::Trait(item) => &item.attrs,
-        Item::TraitAlias(item) => &item.attrs,
-        Item::Type(item) => &item.attrs,
-        Item::Union(item) => &item.attrs,
-        Item::Use(item) => &item.attrs,
-        Item::Verbatim(_) => &[],
-        _ => &[],
+        Item::Const(item) => Cow::Borrowed(&item.attrs),
+        Item::Enum(item) => Cow::Borrowed(&item.attrs),
+        Item::ExternCrate(item) => Cow::Borrowed(&item.attrs),
+        Item::Fn(item) => Cow::Borrowed(&item.attrs),
+        Item::ForeignMod(item) => Cow::Borrowed(&item.attrs),
+        Item::Impl(item) => Cow::Borrowed(&item.attrs),
+        Item::Macro(item) => Cow::Borrowed(&item.attrs),
+        Item::Mod(item) => Cow::Borrowed(&item.attrs),
+        Item::Static(item) => Cow::Borrowed(&item.attrs),
+        Item::Struct(item) => Cow::Borrowed(&item.attrs),
+        Item::Trait(item) => Cow::Borrowed(&item.attrs),
+        Item::TraitAlias(item) => Cow::Borrowed(&item.attrs),
+        Item::Type(item) => Cow::Borrowed(&item.attrs),
+        Item::Union(item) => Cow::Borrowed(&item.attrs),
+        Item::Use(item) => Cow::Borrowed(&item.attrs),
+        Item::Verbatim(tokens) => Cow::Owned(verbatim_outer_attrs(tokens)),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
-fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
+fn impl_item_attrs(item: &ImplItem) -> Cow<'_, [Attribute]> {
     match item {
-        ImplItem::Const(item) => &item.attrs,
-        ImplItem::Fn(item) => &item.attrs,
-        ImplItem::Type(item) => &item.attrs,
-        ImplItem::Macro(item) => &item.attrs,
-        ImplItem::Verbatim(_) => &[],
-        _ => &[],
+        ImplItem::Const(item) => Cow::Borrowed(&item.attrs),
+        ImplItem::Fn(item) => Cow::Borrowed(&item.attrs),
+        ImplItem::Type(item) => Cow::Borrowed(&item.attrs),
+        ImplItem::Macro(item) => Cow::Borrowed(&item.attrs),
+        ImplItem::Verbatim(tokens) => Cow::Owned(verbatim_outer_attrs(tokens)),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
-fn trait_item_attrs(item: &TraitItem) -> &[Attribute] {
+fn trait_item_attrs(item: &TraitItem) -> Cow<'_, [Attribute]> {
     match item {
-        TraitItem::Const(item) => &item.attrs,
-        TraitItem::Fn(item) => &item.attrs,
-        TraitItem::Type(item) => &item.attrs,
-        TraitItem::Macro(item) => &item.attrs,
-        TraitItem::Verbatim(_) => &[],
-        _ => &[],
+        TraitItem::Const(item) => Cow::Borrowed(&item.attrs),
+        TraitItem::Fn(item) => Cow::Borrowed(&item.attrs),
+        TraitItem::Type(item) => Cow::Borrowed(&item.attrs),
+        TraitItem::Macro(item) => Cow::Borrowed(&item.attrs),
+        TraitItem::Verbatim(tokens) => Cow::Owned(verbatim_outer_attrs(tokens)),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
-fn foreign_item_attrs(item: &ForeignItem) -> &[Attribute] {
+fn foreign_item_attrs(item: &ForeignItem) -> Cow<'_, [Attribute]> {
     match item {
-        ForeignItem::Fn(item) => &item.attrs,
-        ForeignItem::Static(item) => &item.attrs,
-        ForeignItem::Type(item) => &item.attrs,
-        ForeignItem::Macro(item) => &item.attrs,
-        ForeignItem::Verbatim(_) => &[],
-        _ => &[],
+        ForeignItem::Fn(item) => Cow::Borrowed(&item.attrs),
+        ForeignItem::Static(item) => Cow::Borrowed(&item.attrs),
+        ForeignItem::Type(item) => Cow::Borrowed(&item.attrs),
+        ForeignItem::Macro(item) => Cow::Borrowed(&item.attrs),
+        ForeignItem::Verbatim(tokens) => Cow::Owned(verbatim_outer_attrs(tokens)),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
-fn expr_attrs(expr: &Expr) -> &[Attribute] {
+fn expr_attrs(expr: &Expr) -> Cow<'_, [Attribute]> {
     match expr {
-        Expr::Array(inner) => &inner.attrs,
-        Expr::Assign(inner) => &inner.attrs,
-        Expr::Async(inner) => &inner.attrs,
-        Expr::Await(inner) => &inner.attrs,
-        Expr::Binary(inner) => &inner.attrs,
-        Expr::Block(inner) => &inner.attrs,
-        Expr::Break(inner) => &inner.attrs,
-        Expr::Call(inner) => &inner.attrs,
-        Expr::Cast(inner) => &inner.attrs,
-        Expr::Closure(inner) => &inner.attrs,
-        Expr::Const(inner) => &inner.attrs,
-        Expr::Continue(inner) => &inner.attrs,
-        Expr::Field(inner) => &inner.attrs,
-        Expr::ForLoop(inner) => &inner.attrs,
-        Expr::Group(inner) => &inner.attrs,
-        Expr::If(inner) => &inner.attrs,
-        Expr::Index(inner) => &inner.attrs,
-        Expr::Infer(inner) => &inner.attrs,
-        Expr::Let(inner) => &inner.attrs,
-        Expr::Lit(inner) => &inner.attrs,
-        Expr::Loop(inner) => &inner.attrs,
-        Expr::Macro(inner) => &inner.attrs,
-        Expr::Match(inner) => &inner.attrs,
-        Expr::MethodCall(inner) => &inner.attrs,
-        Expr::Paren(inner) => &inner.attrs,
-        Expr::Path(inner) => &inner.attrs,
-        Expr::Range(inner) => &inner.attrs,
-        Expr::RawAddr(inner) => &inner.attrs,
-        Expr::Reference(inner) => &inner.attrs,
-        Expr::Repeat(inner) => &inner.attrs,
-        Expr::Return(inner) => &inner.attrs,
-        Expr::Struct(inner) => &inner.attrs,
-        Expr::Try(inner) => &inner.attrs,
-        Expr::TryBlock(inner) => &inner.attrs,
-        Expr::Tuple(inner) => &inner.attrs,
-        Expr::Unary(inner) => &inner.attrs,
-        Expr::Unsafe(inner) => &inner.attrs,
-        Expr::Verbatim(_) => &[],
-        Expr::While(inner) => &inner.attrs,
-        Expr::Yield(inner) => &inner.attrs,
-        _ => &[],
+        Expr::Array(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Assign(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Async(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Await(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Binary(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Block(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Break(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Call(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Cast(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Closure(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Const(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Continue(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Field(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::ForLoop(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Group(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::If(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Index(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Infer(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Let(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Lit(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Loop(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Macro(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Match(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::MethodCall(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Paren(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Path(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Range(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::RawAddr(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Reference(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Repeat(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Return(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Struct(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Try(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::TryBlock(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Tuple(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Unary(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Unsafe(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Verbatim(tokens) => Cow::Owned(verbatim_outer_attrs(tokens)),
+        Expr::While(inner) => Cow::Borrowed(&inner.attrs),
+        Expr::Yield(inner) => Cow::Borrowed(&inner.attrs),
+        _ => Cow::Borrowed(&[]),
     }
 }
 
-fn pat_attrs(pat: &Pat) -> &[Attribute] {
+fn pat_attrs(pat: &Pat) -> Cow<'_, [Attribute]> {
     match pat {
-        Pat::Const(inner) => &inner.attrs,
-        Pat::Ident(inner) => &inner.attrs,
-        Pat::Lit(inner) => &inner.attrs,
-        Pat::Macro(inner) => &inner.attrs,
-        Pat::Or(inner) => &inner.attrs,
-        Pat::Paren(inner) => &inner.attrs,
-        Pat::Path(inner) => &inner.attrs,
-        Pat::Range(inner) => &inner.attrs,
-        Pat::Reference(inner) => &inner.attrs,
-        Pat::Rest(inner) => &inner.attrs,
-        Pat::Slice(inner) => &inner.attrs,
-        Pat::Struct(inner) => &inner.attrs,
-        Pat::Tuple(inner) => &inner.attrs,
-        Pat::TupleStruct(inner) => &inner.attrs,
-        Pat::Type(inner) => &inner.attrs,
-        Pat::Verbatim(_) => &[],
-        Pat::Wild(inner) => &inner.attrs,
-        _ => &[],
+        Pat::Const(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Ident(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Lit(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Macro(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Or(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Paren(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Path(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Range(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Reference(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Rest(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Slice(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Struct(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Tuple(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::TupleStruct(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Type(inner) => Cow::Borrowed(&inner.attrs),
+        Pat::Verbatim(tokens) => Cow::Owned(verbatim_outer_attrs(tokens)),
+        Pat::Wild(inner) => Cow::Borrowed(&inner.attrs),
+        _ => Cow::Borrowed(&[]),
     }
 }

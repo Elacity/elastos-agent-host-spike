@@ -880,35 +880,108 @@ fn fn_prefix(prefix: &str) -> bool {
     })
 }
 
-/// Production sources reachable via `mod` and `include!` from `roots`, keyed
-/// relative to `base` (with `/` separators), with every `#[cfg(test)]` item
-/// removed before child declarations are resolved.
+/// Production sources reachable via `mod` and `include!` from one compiling
+/// crate's `roots`, keyed relative to `base` (with `/` separators), with every
+/// `#[cfg(test)]` item removed before child declarations are resolved.
 pub(super) fn production_sources_from(
     base: &Path,
     roots: Vec<PathBuf>,
 ) -> BTreeMap<String, String> {
-    walk_sources(base, roots, true)
+    walk_crate_sources(base, &roots, true)
 }
 
-/// Every source reachable from `roots` when test items are kept: the
-/// production files plus those only a `#[cfg(test)]` item declares. The
-/// census completeness check uses it to tell a test-only file from a file
-/// the walk missed.
+/// Production sources across multiple compiling crates, walking each crate's
+/// roots with its own isolated include-alias map so an include alias in one
+/// crate cannot rewrite an unrelated macro in another. Deleting this per-crate
+/// isolation fails `census_keeps_include_aliases_isolated_per_crate`.
+pub(super) fn production_sources_from_crates(
+    base: &Path,
+    crate_roots: &[Vec<PathBuf>],
+) -> BTreeMap<String, String> {
+    walk_crates_sources(base, crate_roots, true)
+}
+
+/// Every source reachable from one compiling crate's `roots` when test items
+/// are kept: the production files plus those only a `#[cfg(test)]` item
+/// declares. The census completeness check uses it to tell a test-only file
+/// from a file the walk missed.
 pub(super) fn declared_sources_from(base: &Path, roots: Vec<PathBuf>) -> BTreeMap<String, String> {
-    walk_sources(base, roots, false)
+    walk_crate_sources(base, &roots, false)
 }
 
-fn walk_sources(base: &Path, roots: Vec<PathBuf>, strip_tests: bool) -> BTreeMap<String, String> {
+/// Every source reachable across multiple compiling crates when test items are
+/// kept, with include-alias resolution isolated per crate.
+pub(super) fn declared_sources_from_crates(
+    base: &Path,
+    crate_roots: &[Vec<PathBuf>],
+) -> BTreeMap<String, String> {
+    walk_crates_sources(base, crate_roots, false)
+}
+
+fn walk_crates_sources(
+    base: &Path,
+    crate_roots: &[Vec<PathBuf>],
+    strip_tests: bool,
+) -> BTreeMap<String, String> {
+    let mut sources = BTreeMap::new();
+    for roots in crate_roots {
+        sources.extend(walk_crate_sources(base, roots, strip_tests));
+    }
+    sources
+}
+
+/// Nearest enclosing `Cargo.toml` directory under `base` for a canonical root
+/// path. Used to fail closed when roots from multiple Cargo crates are passed
+/// to the single-crate walker.
+fn nearest_crate_manifest(base: &Path, path: &Path) -> Option<PathBuf> {
+    let mut dir = path.parent();
+    while let Some(current) = dir {
+        if !current.starts_with(base) {
+            break;
+        }
+        if current.join("Cargo.toml").is_file() {
+            return Some(current.to_path_buf());
+        }
+        if current == base {
+            break;
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+fn walk_crate_sources(
+    base: &Path,
+    roots: &[PathBuf],
+    strip_tests: bool,
+) -> BTreeMap<String, String> {
     let base = fs::canonicalize(base).unwrap_or_else(|_| panic!("missing {}", base.display()));
+    // Reject mixed-crate root lists in the single-crate walker so include
+    // aliases stay scoped to one compiling crate. Deleting this guard fails
+    // `census_keeps_include_aliases_isolated_per_crate`.
+    let mut crate_manifest: Option<Option<PathBuf>> = None;
     let mut queue: Vec<(PathBuf, ModDir)> = roots
-        .into_iter()
+        .iter()
         .map(|root| {
+            let canonical =
+                fs::canonicalize(root).unwrap_or_else(|_| panic!("missing {}", root.display()));
+            let manifest = nearest_crate_manifest(&base, &canonical);
+            if let Some(expected) = &crate_manifest {
+                if expected != &manifest {
+                    panic!(
+                        "single-crate census walk received roots from multiple crates: {:?} and {:?}",
+                        expected, manifest
+                    );
+                }
+            } else {
+                crate_manifest = Some(manifest);
+            }
             let beside = matches!(
                 root.file_name().and_then(|name| name.to_str()),
                 Some("lib.rs" | "main.rs" | "mod.rs")
             );
             (
-                root,
+                root.clone(),
                 if beside {
                     ModDir::Beside
                 } else {
@@ -958,10 +1031,10 @@ fn walk_sources(base: &Path, roots: Vec<PathBuf>, strip_tests: bool) -> BTreeMap
             files.insert(file.clone(), (path, parsed));
             sources.insert(file, text);
         }
-        // Resolve include aliases across all discovered files using the same
-        // fixed-point resolver as the networking tripwire, then re-scan
-        // includes until both bindings and reached files settle. Deleting
-        // this crate-wide pass fails
+        // Resolve include aliases across all discovered files in this crate
+        // using the same fixed-point resolver as the networking tripwire, then
+        // re-scan includes until both bindings and reached files settle.
+        // Deleting this crate-wide pass fails
         // `production_sources_from_follows_qualified_and_reexported_include_aliases`.
         let include_bindings = syn_census::resolve_include_bindings(&bindings, &globs);
         if last_include_bindings.as_ref() != Some(&include_bindings) {
@@ -995,20 +1068,25 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the crates directory");
-    production_sources_from(crates, start_census_roots(crates))
+    production_sources_from_crates(crates, &start_census_crate_roots(crates))
 }
 
-/// The library and binary roots the start census walks from.
-pub(super) fn start_census_roots(crates: &Path) -> Vec<PathBuf> {
+/// The library and binary roots the start census walks from, grouped by
+/// compiling crate so include aliases stay within each crate.
+pub(super) fn start_census_crate_roots(crates: &Path) -> Vec<Vec<PathBuf>> {
     vec![
-        crates.join("elastos-server/src/lib.rs"),
-        crates.join("elastos-server/src/main.rs"),
-        // Count the staged Runtime composition even before the installer can select it.
-        crates.join("elastos-server/src/server_infra/managed.rs"),
-        crates.join("elastos-runtime/src/lib.rs"),
-        crates.join("elastos-vz/src/lib.rs"),
-        crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
-        crates.join("elastos-crosvm/src/lib.rs"),
+        vec![
+            crates.join("elastos-server/src/lib.rs"),
+            crates.join("elastos-server/src/main.rs"),
+            // Count the staged Runtime composition even before the installer can select it.
+            crates.join("elastos-server/src/server_infra/managed.rs"),
+        ],
+        vec![crates.join("elastos-runtime/src/lib.rs")],
+        vec![
+            crates.join("elastos-vz/src/lib.rs"),
+            crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
+        ],
+        vec![crates.join("elastos-crosvm/src/lib.rs")],
     ]
 }
 
@@ -1863,4 +1941,188 @@ fn test_item_filter_preserves_byte_offsets_with_bom_and_shebang() {
         "{walked}"
     );
     assert!(!walked.contains("fn hidden"), "{walked}");
+}
+
+/// `#[cfg(test)]` generic parameters (type, lifetime, const, and `for<...>`)
+/// and `#[cfg(test)]` `syn::*::Verbatim` items/expressions (such as grouped
+/// absolute imports, macro 2.0 items, and `become`) must be stripped while
+/// adjacent production code survives and reparses cleanly.
+/// Failing-first: `test_item_filter_strips_cfg_test_generics_and_verbatim_items`.
+#[test]
+fn test_item_filter_strips_cfg_test_generics_and_verbatim_items() {
+    // Confirm `syn` produces `Verbatim` for these forms so the test exercises
+    // the verbatim attribute path rather than ordinary AST nodes.
+    let parsed_use =
+        syn::parse_file("#[cfg(test)]\nuse {::tokio::net as n};\n").expect("grouped use parses");
+    assert!(
+        matches!(&parsed_use.items[0], syn::Item::Verbatim(_)),
+        "expected syn::Item::Verbatim for cfg(test) grouped absolute use"
+    );
+    let parsed_macro2 =
+        syn::parse_file("#[cfg(test)]\npub macro m() { component.start_resident(&handle) }\n")
+            .expect("macro 2.0 parses");
+    assert!(
+        matches!(&parsed_macro2.items[0], syn::Item::Verbatim(_)),
+        "expected syn::Item::Verbatim for cfg(test) macro 2.0"
+    );
+    let parsed_become =
+        syn::parse_file("fn prod() { #[cfg(test)] become component.start_resident(&handle); }\n")
+            .expect("become parses");
+    let syn::Item::Fn(item_fn) = &parsed_become.items[0] else {
+        panic!("expected fn item");
+    };
+    assert!(
+        matches!(
+            &item_fn.block.stmts[0],
+            syn::Stmt::Expr(syn::Expr::Verbatim(_), _)
+        ),
+        "expected syn::Expr::Verbatim for cfg(test) become"
+    );
+
+    let cases = [
+        (
+            "struct generic param first with comment before comma",
+            concat!(
+                "struct Example<\n",
+                "    #[cfg(test)]\n",
+                "    Hidden = std::net::TcpStream /* test only */ ,\n",
+                "    Live = (),\n",
+                ">(Live);\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "TcpStream",
+            "Live",
+        ),
+        (
+            "struct generic param last comma-less",
+            concat!(
+                "struct Example<Live, #[cfg(test)] Hidden = std::net::TcpStream>(Live);\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "TcpStream",
+            "Live",
+        ),
+        (
+            "sole generic param on struct and fn",
+            concat!(
+                "struct Sole<#[cfg(test)] Hidden = std::net::TcpStream>;\n",
+                "fn production<#[cfg(test)] Hidden: From<std::net::TcpStream>>() {\n",
+                "    component.start_resident(&handle);\n",
+                "}\n",
+            ),
+            "TcpStream",
+            "Sole",
+        ),
+        (
+            "enum, union, trait, type, impl, const generic, and bound lifetimes",
+            concat!(
+                "enum E<#[cfg(test)] Hidden = std::net::TcpStream, Live = ()> { A(Live) }\n",
+                "union U<#[cfg(test)] Hidden: Copy = std::net::TcpStream, Live: Copy = u8> { v: Live }\n",
+                "trait Tr<#[cfg(test)] Hidden = std::net::TcpStream, Live = ()> { fn ok(&self) -> Live; }\n",
+                "type Alias<#[cfg(test)] Hidden = std::net::TcpStream, Live = ()> = Live;\n",
+                "impl<#[cfg(test)] Hidden = std::net::TcpStream, Live> E<Live> {\n",
+                "    fn m<#[cfg(test)] Hidden2 = std::net::TcpStream>(&self) {}\n",
+                "}\n",
+                "struct ConstG<#[cfg(test)] const HIDDEN: usize = { component.start_resident(&handle); 1 }, const LIVE: usize = 2>;\n",
+                "struct Life<'a, #[cfg(test)] 'hidden>(&'a str);\n",
+                "type Hrtb = for<'a, #[cfg(test)] 'hidden> fn(&'a str);\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "Hidden",
+            "LIVE",
+        ),
+        (
+            "cfg(test) grouped absolute use verbatim item",
+            concat!(
+                "#[cfg(test)]\n",
+                "use {::tokio::net as n};\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "tokio",
+            "fn production()",
+        ),
+        (
+            "multi-attr cfg(test) grouped absolute use verbatim item",
+            concat!(
+                "/// doc comment\n",
+                "#[allow(unused)]\n",
+                "#[cfg(test)]\n",
+                "pub use {::std::include as pull};\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "include",
+            "fn production()",
+        ),
+        (
+            "cfg(test) macro 2.0 verbatim item",
+            concat!(
+                "#[cfg(test)]\n",
+                "pub macro hidden_mac() { component.start_resident(&handle) }\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "hidden_mac",
+            "fn production()",
+        ),
+        (
+            "cfg(test) become verbatim statement and tuple element",
+            concat!(
+                "fn production() {\n",
+                "    #[cfg(test)]\n",
+                "    become hidden_call();\n",
+                "    let _ = (1, #[cfg(test)] become hidden_tuple());\n",
+                "    component.start_resident(&handle);\n",
+                "}\n",
+            ),
+            "hidden_",
+            "component.start_resident",
+        ),
+    ];
+
+    for (label, source, stripped, kept) in cases {
+        let filtered = without_test_items(source);
+        syn::parse_file(&filtered).unwrap_or_else(|err| {
+            panic!("{label}: filtered source must reparse cleanly: {err}\n{filtered}")
+        });
+        assert!(
+            !filtered.contains(stripped),
+            "{label}: test-only token {stripped} must be stripped:\n{filtered}"
+        );
+        assert!(
+            filtered.contains(kept),
+            "{label}: production token {kept} must remain:\n{filtered}"
+        );
+        assert_eq!(
+            sites("sample.rs", &filtered).len(),
+            1,
+            "{label}: production start site must remain:\n{filtered}"
+        );
+    }
+
+    // Positive controls: `#[cfg(not(test))]` and `#[cfg(any(test, unix))]` on
+    // generic params and `Item::Verbatim` remain in production text.
+    for attr in ["#[cfg(not(test))]", "#[cfg(any(test, unix))]"] {
+        let generic = format!("struct Keep<{attr} T = std::net::TcpStream>;\n");
+        let filtered_generic = without_test_items(&generic);
+        assert!(
+            filtered_generic.contains("TcpStream"),
+            "{attr} generic param must remain in production:\n{filtered_generic}"
+        );
+        let verbatim = format!("{attr}\nuse {{::tokio::net as n}};\n");
+        let filtered_verbatim = without_test_items(&verbatim);
+        assert!(
+            filtered_verbatim.contains("tokio"),
+            "{attr} grouped absolute use must remain in production:\n{filtered_verbatim}"
+        );
+    }
+
+    // BOM + shebang + verbatim test item preserves exact byte ranges.
+    let with_prefix = "\u{feff}#!/usr/bin/env rust-script\nfn prod() { component.start_resident(&handle); }\n#[cfg(test)]\nuse {::tokio::net as n};\n";
+    let ranges = test_item_ranges(with_prefix);
+    assert_eq!(ranges.len(), 1, "{ranges:?}");
+    let slice = &with_prefix[ranges[0].clone()];
+    assert!(
+        slice.starts_with("#[cfg(test)]") && slice.contains("::tokio::net"),
+        "expected verbatim range, got {slice:?}"
+    );
+    assert!(!slice.contains("start_resident"), "{slice:?}");
 }
