@@ -289,7 +289,7 @@ mod tests {
     }
     fn err_is(d: &Path, s: &str) -> bool {
         let r = rt(CapabilityStore::with_persistence(d));
-        r.is_err_and(|e| e.kind() == ErrorKind::InvalidData && e.to_string().contains(s))
+        r.is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData && e.to_string().contains(s))
     }
 
     #[test]
@@ -429,8 +429,8 @@ mod tests {
     #[cfg(not(any(unix, windows)))]
     #[test]
     fn unsupported_platform_refuses_store_directory_sync() {
-        let (d, u) = (tempdir().unwrap(), ErrorKind::Unsupported);
-        let (s, k) = (open(d.path()), |e: Error| e.kind() == u);
+        let (d, u) = (tempdir().unwrap(), std::io::ErrorKind::Unsupported);
+        let (s, k) = (open(d.path()), |e: std::io::Error| e.kind() == u);
         assert!((s.advance_epoch() | s.current_epoch()) == 0 && !d.path().join("epoch").exists());
         assert!(rt(s.persist()).is_err_and(k) && rt(s.revoke_token(TokenId::new())).is_err_and(k));
     }
