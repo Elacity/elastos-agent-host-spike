@@ -1,6 +1,21 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
+use sha2::{Digest, Sha256};
 use std::env;
 
+fn loader_digest(name: &str, path: &str) {
+    println!("cargo:rerun-if-changed={path}");
+    let bytes = std::fs::read(path).unwrap_or_else(|err| panic!("Cannot read {path}: {err}"));
+    let digest = Sha256::digest(bytes);
+    println!("cargo:rustc-env=ELASTOS_EMBEDDED_{name}_SHA256={digest:x}");
+    println!(
+        "cargo:rustc-env=ELASTOS_EMBEDDED_{name}_SRI=sha256-{}",
+        STANDARD.encode(digest)
+    );
+}
+
 fn main() {
+    loader_digest("HOME_FRAME", "../../../capsules/home/browser/home-frame.js");
+    loader_digest("DEV_SHELL", "src/dev_loader/dev-shell.js");
     println!("cargo:rerun-if-env-changed=ELASTOS_RELEASE_RELAY_URL");
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
     let pin_file =

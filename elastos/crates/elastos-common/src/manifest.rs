@@ -68,6 +68,16 @@ pub struct CapsuleManifest {
     #[serde(default)]
     pub wit_world_sha256: Option<String>,
 
+    /// Per-interface WIT pins for a modular component capsule.
+    ///
+    /// Keys are canonical pin ids such as `"elastos:core@0.1"`. Values are
+    /// lowercase SHA-256 digests of the pinned package bytes. Empty means
+    /// this capsule is not on the modular path. Skipped when empty so every
+    /// existing signing message is unchanged; an older Runtime refuses the
+    /// field (`deny_unknown_fields`), failing closed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wit_interfaces: BTreeMap<String, String>,
+
     /// Current execution shape for this capsule.
     #[serde(default)]
     pub execution: Option<CapsuleExecution>,
@@ -117,7 +127,7 @@ pub struct CapsuleManifest {
     pub asks: Vec<ManifestAsk>,
 
     /// The chain item a holder must own before this capsule's main module
-    /// (the entrypoint) runs. Only a Bus v2 component may declare it. A
+    /// (the entrypoint) runs. Only a bounded Bus component may declare it. A
     /// condition only: it grants nothing. Skipped when absent so every
     /// existing signing message is unchanged; an older Runtime refuses the
     /// field (`deny_unknown_fields`), failing closed.
@@ -255,6 +265,7 @@ impl ModelContentMetadata {
             || manifest.execution.is_some()
             || manifest.bus_contract.is_some()
             || manifest.wit_world_sha256.is_some()
+            || !manifest.wit_interfaces.is_empty()
             || manifest.viewer.is_some()
             || manifest.microvm.is_some()
             || manifest.providers.is_some()
@@ -776,6 +787,7 @@ impl CapsuleManifest {
             ("execution", self.execution.is_some()),
             ("bus_contract", self.bus_contract.is_some()),
             ("wit_world_sha256", self.wit_world_sha256.is_some()),
+            ("wit_interfaces", !self.wit_interfaces.is_empty()),
             ("viewer", self.viewer.is_some()),
             ("microvm", self.microvm.is_some()),
             ("providers", self.providers.is_some()),
@@ -1116,18 +1128,16 @@ impl CapsuleManifest {
         Ok(())
     }
 
-    /// A paid item's policy: on a Bus v2 component only, each field in its
-    /// one spelling.
+    /// A paid item's policy: on a bounded Bus component only, each field in
+    /// its one spelling.
     fn validate_access(&self) -> Result<(), String> {
         let Some(access) = &self.access else {
             return Ok(());
         };
         // A component is already held to type wasm and its contract's WIT.
-        if !self.is_component_capsule()
-            || self.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT)
-        {
+        if !self.is_component_capsule() || !self.uses_bounded_bus() {
             return Err(format!(
-                "access_policy_not_allowed_for_role: only a Bus v2 component may declare access, not a {} {:?} capsule",
+                "access_policy_not_allowed_for_role: only a bounded Bus component may declare access, not a {} {:?} capsule",
                 self.role.as_str(),
                 self.execution_type()
             ));
@@ -1173,6 +1183,17 @@ impl CapsuleManifest {
             || self.execution.as_ref() == Some(&CapsuleExecution::Component)
             || self.bus_contract.as_deref() == Some(ELASTOS_BUS_V1_CONTRACT)
             || self.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
+    }
+
+    /// True when this manifest pins modular WIT interfaces.
+    pub fn is_modular_bus(&self) -> bool {
+        !self.wit_interfaces.is_empty()
+    }
+
+    /// True when this manifest uses the bounded Bus path: modular pins, or
+    /// the legacy Bus v2 contract.
+    pub fn uses_bounded_bus(&self) -> bool {
+        self.is_modular_bus() || self.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
     }
 
     pub fn is_runtime_projection(&self) -> bool {
@@ -1270,6 +1291,10 @@ impl CapsuleManifest {
             );
         }
 
+        if !self.is_component_capsule() && self.is_modular_bus() {
+            return Err("wit_interfaces is only allowed on component capsules".to_string());
+        }
+
         if self.is_component_capsule() {
             if self.capsule_type != CapsuleType::Wasm {
                 return Err("component capsules must use type=wasm".to_string());
@@ -1283,26 +1308,30 @@ impl CapsuleManifest {
             if self.execution.as_ref() != Some(&CapsuleExecution::Component) {
                 return Err("component capsules must declare execution=\"component\"".to_string());
             }
-            let (expected_hash, world) = match self.bus_contract.as_deref() {
-                Some(ELASTOS_BUS_V1_CONTRACT) => {
-                    enforce_bus_v1_sunset_for_today()?;
-                    (elastos_bus_v1_wit_sha256(), ELASTOS_BUS_V1_WORLD)
-                }
-                Some(ELASTOS_BUS_V2_CONTRACT) => {
-                    (elastos_bus_v2_wit_sha256(), ELASTOS_BUS_V2_WORLD)
-                }
-                _ => {
+            if self.is_modular_bus() {
+                self.validate_modular_wit_interfaces()?;
+            } else {
+                let (expected_hash, world) = match self.bus_contract.as_deref() {
+                    Some(ELASTOS_BUS_V1_CONTRACT) => {
+                        enforce_bus_v1_sunset_for_today()?;
+                        (elastos_bus_v1_wit_sha256(), ELASTOS_BUS_V1_WORLD)
+                    }
+                    Some(ELASTOS_BUS_V2_CONTRACT) => {
+                        (elastos_bus_v2_wit_sha256(), ELASTOS_BUS_V2_WORLD)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "component capsules must declare bus_contract=\"{}\"",
+                            ELASTOS_BUS_V1_CONTRACT
+                        ));
+                    }
+                };
+                if self.wit_world_sha256.as_deref() != Some(expected_hash.as_str()) {
                     return Err(format!(
-                        "component capsules must declare bus_contract=\"{}\"",
-                        ELASTOS_BUS_V1_CONTRACT
+                        "component capsules must declare wit_world_sha256=\"{}\" for {}",
+                        expected_hash, world
                     ));
                 }
-            };
-            if self.wit_world_sha256.as_deref() != Some(expected_hash.as_str()) {
-                return Err(format!(
-                    "component capsules must declare wit_world_sha256=\"{}\" for {}",
-                    expected_hash, world
-                ));
             }
         }
         if self.capsule_type == CapsuleType::WebProjection || self.is_runtime_projection() {
@@ -1413,6 +1442,34 @@ impl CapsuleManifest {
             return Err("data execution metadata requires type=data".to_string());
         }
 
+        Ok(())
+    }
+
+    /// Modular pins replace the whole-file WIT hash. Each declared id must
+    /// be a pinned package, and each digest must match that package.
+    fn validate_modular_wit_interfaces(&self) -> Result<(), String> {
+        if self.wit_world_sha256.is_some() {
+            return Err("modular component capsules cannot declare wit_world_sha256".to_string());
+        }
+        if let Some(contract) = self.bus_contract.as_deref() {
+            return Err(format!(
+                "modular component capsules cannot declare bus_contract=\"{contract}\""
+            ));
+        }
+        if !self.wit_interfaces.contains_key("elastos:core@0.1") {
+            return Err("modular component capsules must pin \"elastos:core@0.1\"".to_string());
+        }
+        for (id, digest) in &self.wit_interfaces {
+            let Some(expected) = crate::wit_interface_sha256(id) else {
+                return Err(format!("wit_interfaces names unknown interface \"{id}\""));
+            };
+            validate_sha256_hex(&format!("wit_interfaces digest for \"{id}\""), digest)?;
+            if digest != &expected {
+                return Err(format!(
+                    "wit_interfaces digest for \"{id}\" does not match the pinned package"
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -2881,7 +2938,7 @@ mod tests {
     fn v2_manifest_requires_the_v2_wit_hash() {
         assert_eq!(
             elastos_bus_v2_wit_sha256(),
-            "dec05fb7e39c8967c0ed548540d8ed32e3c70e8a23af560710460f55b11466fe"
+            "644f6b804c47626cc72df76ec0489cf9ecbc00430c654e0afb49c15a54adad47"
         );
         let mut value = serde_json::json!({
             "schema": SCHEMA_V1, "version": "0.1.0", "name": "v2-fixture",
@@ -2977,6 +3034,220 @@ mod tests {
             Some(ui_digest.as_str())
         );
         assert!(crate::wit_interface_sha256("elastos:unknown@0.1").is_none());
+    }
+
+    /// BUS-1 unit 2: a component capsule may pin modular WIT interfaces.
+    /// On the parent this compiles and fails: `wit_interfaces` is an unknown
+    /// field (`deny_unknown_fields`).
+    #[test]
+    fn modular_component_manifest_accepts_wit_interfaces() {
+        let core = crate::wit_interface_sha256("elastos:core@0.1").expect("core pin");
+        let raw = format!(
+            r#"{{
+            "schema": "elastos.capsule/v1",
+            "version": "0.1.0",
+            "name": "modular-capsule",
+            "role": "app",
+            "type": "wasm",
+            "runtime_abi": "elastos.component/v1",
+            "execution": "component",
+            "entrypoint": "main.component.wasm",
+            "wit_interfaces": {{ "elastos:core@0.1": "{core}" }}
+        }}"#
+        );
+        let parsed = serde_json::from_str::<CapsuleManifest>(&raw);
+        assert!(
+            parsed.is_ok(),
+            "modular manifest must parse: {:?}",
+            parsed.as_ref().err()
+        );
+        let manifest = parsed.expect("parsed modular manifest");
+        assert!(
+            manifest.validate().is_ok(),
+            "modular manifest must validate: {}",
+            manifest.validate().unwrap_err()
+        );
+        assert!(manifest.is_component_capsule());
+    }
+
+    /// Extra modular coverage that uses the new predicates: core plus ui,
+    /// a legacy v2 manifest that still omits `wit_interfaces` on the wire,
+    /// and a paid modular component.
+    #[test]
+    fn modular_component_manifest_covers_ui_legacy_and_access() {
+        let core = crate::wit_interface_sha256("elastos:core@0.1").expect("core pin");
+        let raw = format!(
+            r#"{{
+            "schema": "elastos.capsule/v1",
+            "version": "0.1.0",
+            "name": "modular-capsule",
+            "role": "app",
+            "type": "wasm",
+            "runtime_abi": "elastos.component/v1",
+            "execution": "component",
+            "entrypoint": "main.component.wasm",
+            "wit_interfaces": {{ "elastos:core@0.1": "{core}" }}
+        }}"#
+        );
+        let manifest: CapsuleManifest = serde_json::from_str(&raw).unwrap();
+        manifest.validate().unwrap();
+        assert!(manifest.is_modular_bus());
+        assert!(manifest.uses_bounded_bus());
+
+        let ui = crate::wit_interface_sha256("elastos:ui@0.2").expect("ui pin");
+        let mut with_ui: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        with_ui["wit_interfaces"]["elastos:ui@0.2"] = serde_json::json!(ui);
+        let with_ui: CapsuleManifest = serde_json::from_value(with_ui).unwrap();
+        with_ui.validate().unwrap();
+
+        let legacy = serde_json::json!({
+            "schema": SCHEMA_V1, "version": "0.1.0", "name": "legacy-v2",
+            "role": "app", "type": "wasm", "runtime_abi": "elastos.component/v1",
+            "execution": "component", "entrypoint": "main.component.wasm",
+            "bus_contract": ELASTOS_BUS_V2_CONTRACT,
+            "wit_world_sha256": elastos_bus_v2_wit_sha256()
+        });
+        let legacy: CapsuleManifest = serde_json::from_value(legacy).unwrap();
+        legacy.validate().unwrap();
+        assert!(!legacy.is_modular_bus());
+        assert!(legacy.uses_bounded_bus());
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("wit_interfaces")
+            .is_none());
+
+        let mut paid: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        paid["access"] = serde_json::json!({
+            "chain": "base-mainnet",
+            "contract": format!("0x{}", "ab".repeat(20)),
+            "item_id": "7"
+        });
+        let paid: CapsuleManifest = serde_json::from_value(paid).unwrap();
+        paid.validate().unwrap();
+    }
+
+    /// Companion refusals for modular pins: wrong digest, unknown id, missing
+    /// core, mixed whole-file hash, and pins on a non-component capsule.
+    #[test]
+    fn modular_component_manifest_refuses_bad_wit_interfaces() {
+        let core = crate::wit_interface_sha256("elastos:core@0.1").expect("core pin");
+        let ui = crate::wit_interface_sha256("elastos:ui@0.2").expect("ui pin");
+        let base = serde_json::json!({
+            "schema": SCHEMA_V1, "version": "0.1.0", "name": "modular-capsule",
+            "role": "app", "type": "wasm", "runtime_abi": "elastos.component/v1",
+            "execution": "component", "entrypoint": "main.component.wasm",
+            "wit_interfaces": { "elastos:core@0.1": core }
+        });
+        let refused = |value: serde_json::Value| {
+            let manifest: CapsuleManifest = serde_json::from_value(value).unwrap();
+            manifest.validate().unwrap_err()
+        };
+
+        let mut wrong = base.clone();
+        wrong["wit_interfaces"]["elastos:core@0.1"] = serde_json::json!("0".repeat(64));
+        let error = refused(wrong);
+        assert!(error.contains("elastos:core@0.1"), "{error}");
+
+        let mut malformed = base.clone();
+        malformed["wit_interfaces"]["elastos:core@0.1"] = serde_json::json!("ABC");
+        let error = refused(malformed);
+        assert!(error.contains("SHA-256"), "{error}");
+        assert!(error.contains("elastos:core@0.1"), "{error}");
+
+        let mut uppercase = base.clone();
+        uppercase["wit_interfaces"]["elastos:core@0.1"] = serde_json::json!("A".repeat(64));
+        let error = refused(uppercase);
+        assert!(error.contains("lowercase"), "{error}");
+        assert!(error.contains("elastos:core@0.1"), "{error}");
+
+        let mut unknown = base.clone();
+        unknown["wit_interfaces"]["elastos:unknown@0.1"] = serde_json::json!("0".repeat(64));
+        let error = refused(unknown);
+        assert!(error.contains("elastos:unknown@0.1"), "{error}");
+
+        let mut missing = base.clone();
+        missing["wit_interfaces"] = serde_json::json!({ "elastos:ui@0.2": ui });
+        let error = refused(missing);
+        assert!(error.contains("elastos:core@0.1"), "{error}");
+
+        let mut mixed_hash = base.clone();
+        mixed_hash["wit_world_sha256"] = serde_json::json!(elastos_bus_v2_wit_sha256());
+        let error = refused(mixed_hash);
+        assert!(error.contains("wit_world_sha256"), "{error}");
+
+        let mut mixed_contract = base.clone();
+        mixed_contract["bus_contract"] = serde_json::json!(ELASTOS_BUS_V2_CONTRACT);
+        let error = refused(mixed_contract);
+        assert!(error.contains("bus_contract"), "{error}");
+
+        let mut page = serde_json::json!({
+            "schema": SCHEMA_V1, "version": "0.1.0", "name": "page",
+            "role": "app", "type": "web-projection",
+            "runtime_abi": "elastos.runtime-projection/v1",
+            "bus_contract": "elastos.runtime-projection/v1",
+            "execution": "web-projection", "projections": ["web"],
+            "entrypoint": "index.html"
+        });
+        page["wit_interfaces"] = base["wit_interfaces"].clone();
+        let error = refused(page);
+        assert!(error.contains("wit_interfaces"), "{error}");
+
+        let mut content = serde_json::json!({
+            "schema": SCHEMA_V1, "version": "0.1.0", "name": "pictures",
+            "role": "content", "type": "data", "entrypoint": "images/01.png",
+            "projections": ["content"]
+        });
+        content["wit_interfaces"] = base["wit_interfaces"].clone();
+        let error = refused(content);
+        assert!(error.contains("wit_interfaces"), "{error}");
+
+        let mut model = model_content_fixture();
+        model["wit_interfaces"] = base["wit_interfaces"].clone();
+        let error = refused(model);
+        assert!(error.contains("model_content"), "{error}");
+    }
+
+    /// Modular capsules omit `bus_contract`. Any present value is refused,
+    /// including legacy v1, v2, mixed case, and an unknown descriptor.
+    #[test]
+    fn modular_component_manifest_refuses_any_bus_contract() {
+        let core = crate::wit_interface_sha256("elastos:core@0.1").expect("core pin");
+        let base = serde_json::json!({
+            "schema": SCHEMA_V1, "version": "0.1.0", "name": "modular-capsule",
+            "role": "app", "type": "wasm", "runtime_abi": "elastos.component/v1",
+            "execution": "component", "entrypoint": "main.component.wasm",
+            "wit_interfaces": { "elastos:core@0.1": core }
+        });
+        for contract in [
+            ELASTOS_BUS_V1_CONTRACT,
+            ELASTOS_BUS_V2_CONTRACT,
+            "elastos:bus@unknown",
+            "elastos:bus@1.0.0",
+            "Elastos:Bus@v1",
+            "ELASTOS:BUS@V1",
+        ] {
+            let mut value = base.clone();
+            value["bus_contract"] = serde_json::json!(contract);
+            let manifest: CapsuleManifest = serde_json::from_value(value).unwrap();
+            let error = manifest.validate().unwrap_err();
+            assert!(
+                error.contains("bus_contract"),
+                "contract {contract:?} must be refused: {error}"
+            );
+            assert!(
+                error.contains(contract),
+                "refusal must name {contract:?}: {error}"
+            );
+        }
+        let mut unknown = base;
+        unknown["bus_contract"] = serde_json::json!("elastos:bus@unknown");
+        let bytes = serde_json::to_vec(&unknown).unwrap();
+        match crate::PinnedManifest::parse(&bytes) {
+            Err(crate::PinnedManifestError::Invalid(text)) => {
+                assert!(text.contains("bus_contract"), "{text}");
+            }
+            other => panic!("pinned parse must refuse unknown bus_contract: {other:?}"),
+        }
     }
 
     #[test]
@@ -4883,7 +5154,7 @@ mod tests {
     }
 
     /// The one list of what makes a manifest something other than passive
-    /// content. Passive content has none of them; each of the twenty, set
+    /// content. Passive content has none of them; each of the twenty-one, set
     /// alone, is named, by its key; two set together are named in the list's
     /// order. Each row is parsed from text, without validation: the list
     /// reads fields, and what a field may hold is not its business.
@@ -4919,6 +5190,11 @@ mod tests {
             ("execution", "execution", json(r#""data""#)),
             ("bus_contract", "bus_contract", json(r#""elastos:bus@v1""#)),
             ("wit_world_sha256", "wit_world_sha256", json(r#""00""#)),
+            (
+                "wit_interfaces",
+                "wit_interfaces",
+                json(r#"{"elastos:core@0.1":"00"}"#),
+            ),
             ("viewer", "viewer", json(r#""image-viewer""#)),
             ("microvm", "microvm", json("{}")),
             ("providers", "providers", json(r#"{"did": "did-provider"}"#)),
@@ -4970,16 +5246,16 @@ mod tests {
             assert_eq!(active(&[(key, value.clone())]), [*named], "{named}");
         }
         let names: Vec<&str> = rows.iter().map(|(named, _, _)| *named).collect();
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 21);
 
-        let (asks, role) = (rows[13].2.clone(), rows[0].2.clone());
+        let (asks, role) = (rows[14].2.clone(), rows[0].2.clone());
         assert_eq!(active(&[("asks", asks), ("role", role)]), ["role", "asks"]);
         // Every row at once, the permissions as one object: the whole list,
         // in its order.
         let all_permissions = json(
             r#"{"host_process": true, "guest_network": true, "storage": ["shared"], "messaging": ["chat"]}"#,
         );
-        let mut every: Vec<(&str, serde_json::Value)> = rows[..16]
+        let mut every: Vec<(&str, serde_json::Value)> = rows[..17]
             .iter()
             .map(|(_, key, value)| (*key, value.clone()))
             .collect();

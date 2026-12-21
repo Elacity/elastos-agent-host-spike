@@ -10,12 +10,14 @@ cd "$(dirname "$0")/.."
 
 product_data() {
   python3 scripts/capsule-authority-stable-check.py
+  python3 -I scripts/capsule-builder-recipe-test.py
   bash scripts/vendor-ui-tokens.sh --check
   python3 scripts/check-carrier-vendor.py
   python3 scripts/check-carrier-vendor-test.py
   python3 scripts/check-shell-pipe-readers.py
   python3 scripts/check-shell-pipe-readers-test.py
   node scripts/check-product-data.mjs
+  node scripts/demo-rong-truth-check.mjs
   python3 -I scripts/check-generic-runtime-inventory.py
   node scripts/check-elastos-bus-wit.mjs
   node scripts/check-capsule-templates.mjs
@@ -104,7 +106,7 @@ bus_wit() {
 
 release() {
   bash scripts/managed-install-marker.test.sh
-  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-two-home.test.mjs
+  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-two-home.test.mjs scripts/lib/e2e-journey-common.test.mjs
   python3 scripts/holder-canary-fixture-test.py
   # Bounded-cargo fence: every cargo has a deadline; --self-test must run here.
   bash scripts/musl-helper-fence.sh --self-test

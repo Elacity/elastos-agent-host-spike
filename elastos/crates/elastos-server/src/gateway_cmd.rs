@@ -1,4 +1,5 @@
 use crate::binaries::checked_native_provider_with_data_dir;
+use crate::enclave;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -115,6 +116,14 @@ where
     })?;
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway");
     verify_ready_after_prepare(&data_dir)?;
+    let enclaves = enclave::start_host_enclaves(&data_dir);
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    let _proof = host_shutdown::activate(enclaves.as_ref(), &data_dir);
     // The host lock has admitted this process and its restart generation.
     #[cfg(unix)]
     let restart_archives =
@@ -165,7 +174,7 @@ where
     }
     drop(shutdown_registry);
     drop(approved_provider_runtime);
-    finish_gateway_result(
+    let result = finish_gateway_result(
         server_result,
         &mut collaboration_service,
         &mut carrier_service,
@@ -175,7 +184,9 @@ where
             data_dir: &data_dir,
         }),
     )
-    .await
+    .await;
+    enclave::shutdown_host_enclaves(enclaves.as_ref());
+    result
 }
 
 async fn run_gateway_public<F, Fut, P>(
@@ -203,6 +214,14 @@ where
         })?;
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway-public");
     verify_ready_after_prepare(&data_dir)?;
+    let enclaves = enclave::start_host_enclaves(&data_dir);
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    let _proof = host_shutdown::activate(enclaves.as_ref(), &data_dir);
     let components_path = data_dir.join("components.json");
     if !components_path.exists() {
         anyhow::bail!(
@@ -215,6 +234,7 @@ where
 
     let components_data = tokio::fs::read_to_string(&components_path).await?;
     let registry: setup::ComponentsManifest = serde_json::from_str(&components_data)?;
+    let mut teardown = None;
 
     let GatewayControlPlane {
         provider_registry,
@@ -228,6 +248,16 @@ where
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
     });
     let run_result: anyhow::Result<()> = async {
+        // Only tunnel setup is replaced. All hosts run the teardown below.
+        #[cfg(all(
+            test,
+            not(elastos_unsupported_os_check),
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if _proof.is_some() {
+            return wait_for_gateway_stop().await;
+        }
         for external in ["ipfs-provider", "kubo"] {
             if registry.external.contains_key(external) {
                 eprintln!("[gateway] ensuring external '{}'", external);
@@ -332,6 +362,7 @@ where
             handles.push(handle);
         }
 
+        let shutdown = api::gateway::shutdown_signal()?;
         let gateway_resp = supervisor_require_ok(
             &sup,
             supervisor::SupervisorRequest::StartGateway {
@@ -341,6 +372,7 @@ where
         )
         .await?;
         let effective_addr = gateway_resp.path.unwrap_or(bind_addr);
+        teardown = Some((sup, handles));
 
         println!("Gateway: http://{}", effective_addr);
 
@@ -410,14 +442,9 @@ where
         }
 
         eprintln!("[gateway] runtime gateway running; press Ctrl+C to stop");
-        tokio::signal::ctrl_c().await?;
-
-        for handle in handles.iter().rev() {
-            let _ = sup
-                .handle_request(supervisor::SupervisorRequest::StopCapsule {
-                    handle: handle.clone(),
-                })
-                .await;
+        tokio::select! {
+            _ = shutdown => {}
+            result = wait_for_gateway_stop() => result?,
         }
         let _ = crate::browser_app_hosts::record_ephemeral_browser_app_urls(
             &data_dir,
@@ -427,6 +454,12 @@ where
         Ok(())
     }
     .await;
+    // Tunnel setup can also fail after the HTTP gateway starts.
+    let run_result = if let Some((sup, handles)) = teardown {
+        run_result.and(stop_public_gateway(&sup, &handles).await)
+    } else {
+        run_result
+    };
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }
@@ -435,13 +468,46 @@ where
     }
     drop(provider_registry);
     drop(approved_provider_runtime);
-    finish_gateway_result(
+    let result = finish_gateway_result(
         run_result,
         &mut collaboration_service,
         &mut carrier_service,
         None,
     )
-    .await
+    .await;
+    enclave::shutdown_host_enclaves(enclaves.as_ref());
+    result
+}
+
+async fn wait_for_gateway_stop() -> anyhow::Result<()> {
+    let stop = crate::api::server::host_stop_signal()?;
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    tests::note_gateway_shutdown_ready("armed");
+    stop.await;
+    Ok(())
+}
+
+pub(crate) async fn stop_public_gateway(
+    sup: &supervisor::Supervisor,
+    handles: &[String],
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let result = sup.shutdown_gateway().await;
+    #[cfg(not(unix))]
+    let result = Ok(());
+    for handle in handles.iter().rev() {
+        let _ = sup
+            .handle_request(supervisor::SupervisorRequest::StopCapsule {
+                handle: handle.clone(),
+            })
+            .await;
+    }
+    result
 }
 
 /// The Home gateway's public IPFS supervisor, with what its stop needs.
@@ -669,6 +735,15 @@ async fn publish_to_content_availability(
     eprintln!("[gateway] published {} as CID {}", filename, cid);
     Ok(cid.to_string())
 }
+
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+#[path = "../tests/fixtures/host_shutdown.rs"]
+mod host_shutdown;
 
 #[cfg(test)]
 mod tests {
@@ -1134,5 +1209,151 @@ for line in sys.stdin:
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub(super) fn note_gateway_shutdown_ready(url: &str) {
+        let Some(path) = std::env::var_os("ELASTOS_ENCLAVE_REPORT") else {
+            return;
+        };
+        std::fs::write(std::path::Path::new(&path).join("host-ready"), url)
+            .expect("record gateway readiness");
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[tokio::test]
+    async fn gateway_direct_sigint_wipes_host_enclave_before_exit() {
+        if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
+            gateway_shutdown_child(false).await;
+            return;
+        }
+        prove_gateway_signal(
+            "gateway_cmd::tests::gateway_direct_sigint_wipes_host_enclave_before_exit",
+            "gateway",
+            libc::SIGINT,
+        )
+        .await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[tokio::test]
+    async fn gateway_direct_sigterm_wipes_host_enclave_before_exit() {
+        if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
+            gateway_shutdown_child(false).await;
+            return;
+        }
+        prove_gateway_signal(
+            "gateway_cmd::tests::gateway_direct_sigterm_wipes_host_enclave_before_exit",
+            "gateway",
+            libc::SIGTERM,
+        )
+        .await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[tokio::test]
+    async fn gateway_public_sigterm_wipes_host_enclave_before_exit() {
+        if std::env::var_os("ELASTOS_ENCLAVE_SHUTDOWN_CHILD").is_some() {
+            gateway_shutdown_child(true).await;
+            return;
+        }
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/gateway_cmd.rs"))
+                .unwrap();
+        let start = source
+            .find("async fn run_gateway_public")
+            .expect("run_gateway_public");
+        let rest = &source[start..];
+        let end = ["\nfn ", "\nasync fn ", "\npub async fn ", "\npub fn "]
+            .into_iter()
+            .filter_map(|needle| rest[1..].find(needle).map(|index| index + 1))
+            .min()
+            .expect("run_gateway_public ends");
+        let body = &rest[..end];
+        assert!(
+            !body.contains("tokio::signal::ctrl_c"),
+            "public gateway waits on Ctrl+C only"
+        );
+        assert_eq!(
+            body.matches("wait_for_gateway_stop()").count(),
+            2,
+            "the fixture and the running public gateway share one stop"
+        );
+        prove_gateway_signal(
+            "gateway_cmd::tests::gateway_public_sigterm_wipes_host_enclave_before_exit",
+            "public",
+            libc::SIGTERM,
+        )
+        .await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    async fn gateway_shutdown_child(public: bool) {
+        let report = PathBuf::from(std::env::var_os("ELASTOS_ENCLAVE_REPORT").unwrap());
+        let data = default_data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(report.join("data-dir"), data.display().to_string()).unwrap();
+        std::fs::write(
+            data.join("components.json"),
+            r#"{"external":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        run_gateway_direct_with_ready(
+            "127.0.0.1:0".into(),
+            public,
+            None,
+            None,
+            || async {
+                let report = PathBuf::from(std::env::var_os("ELASTOS_ENCLAVE_REPORT").unwrap());
+                std::fs::write(report.join("control-plane"), b"started")?;
+                Ok(GatewayControlPlane {
+                    provider_registry: Arc::new(provider::ProviderRegistry::new()),
+                    approved_provider_runtime: None,
+                    host_helpers: Vec::new(),
+                    carrier_service: None,
+                    collaboration_context: Default::default(),
+                    collaboration_service: None,
+                })
+            },
+            |_| Ok(()),
+            (!public).then_some(note_gateway_shutdown_ready),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    async fn prove_gateway_signal(test_name: &str, kind: &str, signal: i32) {
+        host_shutdown::prove_enclave_shutdown(
+            test_name,
+            kind,
+            signal,
+            std::time::Duration::from_secs(45),
+        )
+        .await;
     }
 }
