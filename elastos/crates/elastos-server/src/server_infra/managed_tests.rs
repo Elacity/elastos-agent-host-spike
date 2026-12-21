@@ -1584,7 +1584,7 @@ async fn home_tick_probe() {
         return;
     }
     let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
-    let (registry, cid) = initial_check(stream, false).await;
+    let (_, (registry, cid)) = initial_check(stream, false).await;
     assert!(cid.is_none());
     assert_checking(&super::default_data_dir(), &registry).await;
     let refused = tokio::time::timeout(LIMIT, async {
@@ -2225,16 +2225,6 @@ pub(super) fn sign_probe(root: &Path, binary: &Path) {
 }
 
 cli_only! {
-pub(super) async fn launch_probe(
-    helper: &CheckedExecutable,
-    root: &Path,
-    config: super::provider::BridgeProviderConfig,
-) -> anyhow::Result<Arc<super::provider::ProviderBridge>> {
-    super::spawn_allow_listed_provider("localhost-provider", helper, root, config)
-        .await
-        .map_err(anyhow::Error::from)
-}
-
 // 89aad3d54: lc_check -> refuse_localhost::apply, server_infra.rs:917.
 // Wait for the real admission, spawn and replacement, not just the initial claim.
 async fn home_spawn(root: &Path) -> Arc<ProviderRegistry> {
@@ -2289,7 +2279,7 @@ async fn home_start_probe() {
     let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
     let root = super::default_data_dir();
     fs::create_dir_all(&root).unwrap();
-    let (registry, cid) = initial_check(stream, true).await;
+    let (_, (registry, cid)) = initial_check(stream, true).await;
     assert!(cid.is_some());
     assert_checking(&root, &registry).await;
     use std::os::fd::FromRawFd;

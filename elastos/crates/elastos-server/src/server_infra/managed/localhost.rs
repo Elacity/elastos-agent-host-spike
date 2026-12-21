@@ -284,6 +284,7 @@ impl Endpoint {
         Ok(UnixStream::from_std(self.stream)?)
     }
 
+    #[cfg(test)]
     pub(in crate::server_infra) async fn follow_check(
         self,
         home: Peer,
@@ -499,7 +500,9 @@ async fn spawn_localhost(
             && config.encryption_key.bytes().all(|b| b.is_ascii_hexdigit()),
         "localhost file encryption key must contain exactly 64 hexadecimal characters"
     );
-    super::super::managed_tests::launch_probe(helper, root, config).await
+    super::super::spawn_allow_listed_provider("localhost-provider", helper, root, config)
+        .await
+        .map_err(anyhow::Error::from)
 }
 
 async fn serve_helper(
@@ -600,7 +603,8 @@ mod tests {
             elastos_common::localhost::ensure_file_backed_roots(root.path())?;
             Ok(())
         };
-        let (_, config) = migrated_localhost_config(root.path(), &key, Some(&prepare), true).unwrap();
+        let (_, config) =
+            migrated_localhost_config(root.path(), &key, Some(&prepare), true).unwrap();
         let config = config.unwrap();
         assert_eq!(config.encryption_key.len(), 64);
         WATCHED.store(config.encryption_key.as_ptr().cast_mut(), SeqCst);

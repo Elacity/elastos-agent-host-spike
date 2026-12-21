@@ -8,6 +8,17 @@ use managed_tests::derive_protected_content_runtime_issuer;
 mod managed;
 mod object;
 
+// The library has no OS launcher. Run the signed stdio fixture instead.
+async fn spawn_allow_listed_provider(
+    component_key: &str,
+    helper: &provider::CheckedExecutable,
+    root: &std::path::Path,
+    config: provider::BridgeProviderConfig,
+) -> Result<std::sync::Arc<provider::ProviderBridge>, provider::bridge::BridgeError> {
+    assert_eq!(component_key, "localhost-provider");
+    managed_tests::launch_probe(helper, root, config).await
+}
+
 const LOCALHOST_UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 mod managed_tests {
@@ -44,13 +55,14 @@ mod managed_tests {
         helper: &super::provider::CheckedExecutable,
         root: &Path,
         config: super::provider::BridgeProviderConfig,
-    ) -> anyhow::Result<Arc<super::provider::ProviderBridge>> {
+    ) -> Result<Arc<super::provider::ProviderBridge>, super::provider::bridge::BridgeError> {
         let admitted = crate::binaries::AdmittedProvider::admit_path(
             root,
             "localhost-provider",
             helper.path(),
-        )?
-        .ok_or_else(|| anyhow::anyhow!("missing fixture provider"))?;
+        )
+        .unwrap()
+        .expect("missing fixture provider");
         assert_eq!(admitted.path(), root.join("bin/localhost-provider"));
         Ok(Arc::new(
             super::provider::ProviderBridge::spawn(helper, config).await?,

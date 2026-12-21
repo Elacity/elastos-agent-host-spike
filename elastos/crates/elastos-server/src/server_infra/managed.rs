@@ -4,7 +4,9 @@ use crate::localhost_file_migration::StartupMarker;
 use anyhow::{ensure, Result};
 use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
 use elastos_server::host_lock::{acquire_host_process_lock, FileLock};
-use elastos_server::managed::{AdmittedIdentity, Peer, Role, StartupRequest, StartupResult};
+use elastos_server::managed::{AdmittedIdentity, Peer, Role};
+#[cfg(test)]
+use elastos_server::managed::{StartupRequest, StartupResult};
 pub(super) use localhost::LocalRoots;
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{Read, Write};
@@ -15,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod issuer;
-mod localhost;
+pub(super) mod localhost;
 mod proxy;
 
 pub(super) struct VerifiedInstall<'a> {
@@ -45,6 +47,8 @@ impl Endpoint {
         Ok(())
     }
 
+    // The launcher asks for the identity and the helper selection together.
+    #[cfg(test)]
     pub(super) fn request_identity(self, home: Peer) -> Result<AdmittedIdentity> {
         Peer::check_pair(self.peer, home)?;
         self.send(StartupRequest::Identity { home })?;
@@ -107,12 +111,14 @@ impl ManagedStartup {
         })
     }
 
+    #[cfg(test)]
     fn verify_request(&self) -> Result<()> {
         self.endpoint
             .receive::<StartupRequest>()?
             .verify(self.endpoint.peer)
     }
 
+    #[cfg(test)]
     fn reply(self) -> Result<()> {
         self.endpoint.send(StartupResult::Identity {
             runtime: self.runtime,
@@ -128,6 +134,7 @@ impl ManagedStartup {
     }
 
     /// Verify the peer before taking the host lock.
+    #[cfg(test)]
     pub(super) fn prepare(self, addr: &str) -> Result<PreparedStartup> {
         self.verify_request()?;
         self.prepare_guarded("gateway", addr)
@@ -158,6 +165,7 @@ impl PreparedStartup {
 
     /// Repeat the infrastructure check under the original guard. Only the
     /// public DID crosses the channel. The host keeps the guard for its lifetime.
+    #[cfg(test)]
     pub(super) fn serve_identity(self) -> Result<(FileLock, LocalRoots)> {
         let (roots, ..) = self.recheck()?;
         self.startup.reply()?;
@@ -167,6 +175,7 @@ impl PreparedStartup {
 
 // Bind the portable full-server fixture to the managed operation. S06
 // uses the fixture's LegacyStart implementation on the same channel.
+#[cfg(test)]
 impl Endpoint {
     pub(super) async fn start_full(self, startup: ManagedStartup) -> Result<FileLock> {
         let (host, outcome) = startup
