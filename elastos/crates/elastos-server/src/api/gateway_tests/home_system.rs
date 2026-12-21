@@ -13955,6 +13955,24 @@ async fn bus_v2_home_cli_stays_launchable_without_developer_mode() {
     assert_eq!(st, StatusCode::OK, "{launched}");
     assert_eq!(launched["attach_kind"], "component", "{launched}");
     assert_eq!(launched["route"], "", "{launched}");
+    assert_eq!(launched["launch_status"], "launched", "{launched}");
+    assert!(
+        launched["capsule_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{launched}"
+    );
+    assert!(launched["launch_detail"].is_null(), "{launched}");
+    {
+        let requests = runtime.launch_requests.lock().await;
+        assert_eq!(requests.len(), 1, "direct launch must call Runtime once");
+        assert!(
+            requests[0]["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("/capsules/home-cli")),
+            "{requests:?}"
+        );
+    }
 
     let (st, opened) = invoke_shell_open(
         &app,
@@ -13968,6 +13986,24 @@ async fn bus_v2_home_cli_stays_launchable_without_developer_mode() {
     assert_eq!(st, StatusCode::OK, "{opened}");
     assert_eq!(opened["output"]["attach_kind"], "component", "{opened}");
     assert_eq!(opened["output"]["route"], "", "{opened}");
+    assert_eq!(opened["output"]["launch_status"], "launched", "{opened}");
+    assert!(
+        opened["output"]["capsule_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{opened}"
+    );
+    assert!(opened["output"]["launch_detail"].is_null(), "{opened}");
+    {
+        let requests = runtime.launch_requests.lock().await;
+        assert_eq!(requests.len(), 2, "shell open must call Runtime once");
+        assert!(
+            requests[1]["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("/capsules/home-cli")),
+            "{requests:?}"
+        );
+    }
 
     let cli_token = app_token_for_authority(data, HOME_CLI_SHELL_ID, &authority);
     let contract = app
@@ -13988,7 +14024,7 @@ async fn bus_v2_home_cli_stays_launchable_without_developer_mode() {
         body.as_ref(),
         b"Web terminal requires host developer mode and closed guest registration."
     );
-    assert!(!runtime.launch_requests.lock().await.is_empty());
+    assert_eq!(runtime.launch_requests.lock().await.len(), 2);
 }
 
 #[cfg(unix)]

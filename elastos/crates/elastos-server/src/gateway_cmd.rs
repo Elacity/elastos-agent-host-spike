@@ -367,11 +367,7 @@ where
             wait_for_public_tunnel_url(&provider_registry, std::time::Duration::from_secs(90))
                 .await?;
         let public_base = format!("{}/", url.trim_end_matches('/'));
-        let public_apps = api::browser_capsules::list_launchable_browser_capsules_async(&data_dir)
-            .await
-            .into_iter()
-            .map(|app| app.name)
-            .collect::<Vec<_>>();
+        let public_apps = hosted_browser_app_names(&data_dir).await;
         let hosted_apps = crate::browser_app_hosts::record_ephemeral_browser_app_urls(
             &data_dir,
             public_apps.iter().map(String::as_str),
@@ -442,6 +438,15 @@ where
         None,
     )
     .await
+}
+
+async fn hosted_browser_app_names(data_dir: &Path) -> Vec<String> {
+    api::browser_capsules::list_launchable_browser_capsules_async(data_dir)
+        .await
+        .into_iter()
+        .filter(|app| !app.typed_frame)
+        .map(|app| app.name)
+        .collect()
 }
 
 /// The Home gateway's public IPFS supervisor, with what its stop needs.
@@ -1134,5 +1139,113 @@ for line in sys.stdin:
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn public_gateway_hosted_apps_exclude_typed_frame_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::write(data.join("config.toml"), "dev_mode = true").unwrap();
+
+        let activate = |name: &str| {
+            let path = data.join("components.json");
+            let mut components = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "external": {},
+                        "capsules": {},
+                        "profiles": {}
+                    })
+                });
+            components["external"][name] = serde_json::json!({
+                "install_path": format!("capsules/{name}"),
+                "platforms": {}
+            });
+            std::fs::write(path, serde_json::to_vec_pretty(&components).unwrap()).unwrap();
+        };
+
+        let write_bus_v2 = |name: &str, role: &str| {
+            activate(name);
+            let cap_dir = data.join("capsules").join(name);
+            std::fs::create_dir_all(&cap_dir).unwrap();
+            let entry = format!("{name}.component.wasm");
+            let manifest = serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": name,
+                "version": "0.1.0",
+                "author": "elastos",
+                "role": role,
+                "type": "wasm",
+                "runtime_abi": "elastos.component/v1",
+                "execution": "component",
+                "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+                "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+                "entrypoint": entry
+            });
+            std::fs::write(cap_dir.join("capsule.json"), manifest.to_string()).unwrap();
+            std::fs::write(cap_dir.join(entry), b"\0asm").unwrap();
+        };
+
+        // Install an ordinary web-projected browser app alongside Bus v2 components.
+        activate("chat-room");
+        let chat_dir = data.join("capsules/chat-room");
+        std::fs::create_dir_all(chat_dir.join("browser")).unwrap();
+        std::fs::write(
+            chat_dir.join("capsule.json"),
+            serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "chat-room",
+                "version": "0.1.0",
+                "author": "elastos",
+                "role": "app",
+                "type": "wasm",
+                "entrypoint": "chat-room.wasm"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(chat_dir.join("browser/index.html"), "<!doctype html>").unwrap();
+
+        write_bus_v2("notes-component", "app");
+        write_bus_v2("home-cli", "shell");
+        write_bus_v2("documents", "viewer");
+
+        let discovered = api::browser_capsules::list_launchable_browser_capsules_async(data).await;
+        assert!(discovered
+            .iter()
+            .any(|app| app.name == "chat-room" && !app.typed_frame));
+        assert!(discovered
+            .iter()
+            .any(|app| app.name == "notes-component" && app.typed_frame));
+        #[cfg(unix)]
+        {
+            assert!(discovered
+                .iter()
+                .any(|app| app.name == "home-cli" && app.typed_frame));
+            assert!(discovered
+                .iter()
+                .any(|app| app.name == "documents" && app.typed_frame));
+        }
+
+        let public_apps = hosted_browser_app_names(data).await;
+        assert_eq!(public_apps, vec!["chat-room".to_string()]);
+
+        let hosted = crate::browser_app_hosts::record_ephemeral_browser_app_urls(
+            data,
+            public_apps.iter().map(String::as_str),
+            Some("https://demo.trycloudflare.com/"),
+        )
+        .unwrap();
+        assert_eq!(hosted.len(), 1);
+        assert_eq!(hosted[0].app, "chat-room");
+        assert!(elastos_common::localhost::edge_browser_app_path(data, "chat-room").exists());
+        for component in ["notes-component", "home-cli", "documents"] {
+            assert!(
+                !elastos_common::localhost::edge_browser_app_path(data, component).exists(),
+                "typed_frame component must not get a hosted browser app URL: {component}"
+            );
+        }
     }
 }

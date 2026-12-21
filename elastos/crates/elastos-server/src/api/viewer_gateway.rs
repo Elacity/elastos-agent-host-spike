@@ -74,6 +74,9 @@ pub async fn viewer_library_summary(
         Ok(viewer) => viewer,
         Err(err) => return viewer_error_response(err),
     };
+    if let Err(err) = refuse_removed_web_projection(&viewer) {
+        return viewer_error_response(err);
+    }
     if !super::browser_capsules::is_viewer_capsule(&state.data_dir, &viewer) {
         return (StatusCode::NOT_FOUND, "viewer capsule not found").into_response();
     }
@@ -114,6 +117,11 @@ pub async fn viewer_content(
         Ok(capsule) => capsule,
         Err(err) => return viewer_error_response(err),
     };
+    if let Err(err) = refuse_removed_web_projection(&viewer)
+        .and_then(|()| refuse_removed_web_projection(&capsule))
+    {
+        return viewer_error_response(err);
+    }
     if !super::browser_capsules::is_viewer_capsule(&state.data_dir, &viewer) {
         return (StatusCode::NOT_FOUND, "viewer capsule not found").into_response();
     }
@@ -242,6 +250,9 @@ pub async fn viewer_library_roots_get(
         Ok(viewer) => viewer,
         Err(err) => return viewer_error_response(err),
     };
+    if let Err(err) = refuse_removed_web_projection(&viewer) {
+        return viewer_error_response(err);
+    }
     if viewer != "archive-manager" {
         return (
             StatusCode::FORBIDDEN,
@@ -568,6 +579,7 @@ fn require_library_object_viewer_context(
     viewer: &str,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
     let viewer = clean_capsule_ref(viewer, "viewer")?;
+    refuse_removed_web_projection(&viewer)?;
     if !super::browser_capsules::is_viewer_capsule(data_dir, &viewer) {
         anyhow::bail!("viewer capsule not found");
     }
@@ -653,6 +665,7 @@ fn require_viewer_library_launch_context(
 ) -> anyhow::Result<(String, HomeLaunchTokenContext)> {
     let (selected_resource, context) =
         require_home_viewer_launch_token_context(data_dir, headers, viewer)?;
+    refuse_removed_web_projection(&selected_resource)?;
     if selected_resource != viewer
         && super::browser_capsules::resolve_viewer_bound_capsule(
             data_dir,
@@ -699,6 +712,8 @@ fn viewer_storage_target(
 ) -> anyhow::Result<ViewerStorageTarget> {
     let viewer = clean_capsule_ref(viewer, "viewer")?;
     let capsule = clean_capsule_ref(capsule, "capsule")?;
+    refuse_removed_web_projection(&viewer)?;
+    refuse_removed_web_projection(&capsule)?;
     if !super::browser_capsules::is_viewer_capsule(data_dir, &viewer) {
         anyhow::bail!("viewer capsule not found");
     }
@@ -1282,7 +1297,28 @@ fn encoded_path(path: &str) -> String {
     path.split('/').map(part).collect::<Vec<_>>().join("/")
 }
 
+#[derive(Debug)]
+struct RemovedWebProjection(&'static str);
+
+impl std::fmt::Display for RemovedWebProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "web_projection_removed: {}", self.0)
+    }
+}
+
+impl std::error::Error for RemovedWebProjection {}
+
+fn refuse_removed_web_projection(name: &str) -> anyhow::Result<()> {
+    if let Some(removed) = super::browser_capsules::removed_web_projection_name(name) {
+        return Err(RemovedWebProjection(removed).into());
+    }
+    Ok(())
+}
+
 pub(super) fn viewer_error_response(err: anyhow::Error) -> Response {
+    if let Some(removed) = err.downcast_ref::<RemovedWebProjection>() {
+        return super::browser_capsules::removed_web_projection_response(removed.0);
+    }
     if let Some(response) = super::gateway::protected_record_kept_elsewhere_response(&err) {
         return response;
     }

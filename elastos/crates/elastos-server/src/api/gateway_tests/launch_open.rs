@@ -1074,27 +1074,105 @@ async fn legacy_viewer_refuses_removed_web_projection_content_name() {
         "ordinary content capsule must appear in legacy viewer library: {library_json}"
     );
 
-    // Serving `documents` through the legacy viewer must fail under both the
-    // viewer-scoped library token and a direct content-bound token.
-    for (label, token, expected_status, expected_body) in [
+    // Legacy viewer routes must consistently return the named removal response
+    // when either the viewer or the requested content capsule is a removed web
+    // projection, under both viewer-scoped and direct content-bound tokens.
+    let expected_removed = (
+        StatusCode::NOT_FOUND,
+        b"web_projection_removed: documents".as_slice(),
+    );
+    for (label, method, uri, token) in [
         (
-            "viewer-token",
+            "content viewer-token",
+            "GET",
+            "/api/viewers/notes-viewer/content/documents",
             viewer_token.as_str(),
-            StatusCode::UNAUTHORIZED,
-            b"home launch token projection authority mismatch".as_slice(),
         ),
         (
-            "direct-token",
+            "content direct-token",
+            "GET",
+            "/api/viewers/notes-viewer/content/documents",
             docs_token.as_str(),
-            StatusCode::NOT_FOUND,
-            b"viewer content capsule not found".as_slice(),
+        ),
+        (
+            "content mixed-case",
+            "GET",
+            "/api/viewers/notes-viewer/content/Documents",
+            viewer_token.as_str(),
+        ),
+        (
+            "content upper-case",
+            "GET",
+            "/api/viewers/notes-viewer/content/DOCUMENTS",
+            docs_token.as_str(),
+        ),
+        (
+            "removed viewer library",
+            "GET",
+            "/api/viewers/documents/library",
+            viewer_token.as_str(),
+        ),
+        (
+            "removed viewer mixed-case library",
+            "GET",
+            "/api/viewers/Documents/library",
+            viewer_token.as_str(),
+        ),
+        (
+            "library with removed content token",
+            "GET",
+            "/api/viewers/notes-viewer/library",
+            docs_token.as_str(),
+        ),
+        (
+            "removed viewer content",
+            "GET",
+            "/api/viewers/documents/content/ordinary-note",
+            viewer_token.as_str(),
+        ),
+        (
+            "removed viewer library-object get",
+            "GET",
+            "/api/viewers/documents/library-object?uri=localhost://Users/self/note.md",
+            viewer_token.as_str(),
+        ),
+        (
+            "removed viewer library-roots",
+            "GET",
+            "/api/viewers/documents/library-roots",
+            viewer_token.as_str(),
+        ),
+        (
+            "removed content storage get",
+            "GET",
+            "/api/viewers/notes-viewer/storage/documents/save/note.md",
+            viewer_token.as_str(),
+        ),
+        (
+            "removed content storage put",
+            "PUT",
+            "/api/viewers/notes-viewer/storage/documents/save/note.md",
+            docs_token.as_str(),
+        ),
+        (
+            "removed viewer storage get",
+            "GET",
+            "/api/viewers/documents/storage/ordinary-note/save/note.md",
+            viewer_token.as_str(),
+        ),
+        (
+            "removed viewer storage put",
+            "PUT",
+            "/api/viewers/documents/storage/ordinary-note/save/note.md",
+            viewer_token.as_str(),
         ),
     ] {
         let refused = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/viewers/notes-viewer/content/documents")
+                    .method(method)
+                    .uri(uri)
                     .header(HOST, "localhost:61180")
                     .header("origin", "null")
                     .header("x-elastos-home-token", token)
@@ -1107,11 +1185,64 @@ async fn legacy_viewer_refuses_removed_web_projection_content_name() {
         let bytes = axum::body::to_bytes(refused.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert_eq!(
-            (status, bytes.as_ref()),
-            (expected_status, expected_body),
-            "{label}"
-        );
+        assert_eq!((status, bytes.as_ref()), expected_removed, "{label}");
+    }
+
+    // POST library-object on a removed viewer must also return the exact removal response.
+    let post_removed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/viewers/documents/library-object?uri=localhost://Users/self/note.md")
+                .header(HOST, "localhost:61180")
+                .header("origin", "null")
+                .header("content-type", "application/json")
+                .header("x-elastos-home-token", viewer_token.as_str())
+                .body(Body::from(
+                    r#"{"destination_uri":"localhost://Users/self","entries":[]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let post_status = post_removed.status();
+    let post_bytes = axum::body::to_bytes(post_removed.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        (post_status, post_bytes.as_ref()),
+        expected_removed,
+        "removed viewer library-object post"
+    );
+
+    // Malformed or suffixed segment names are refused and never serve content.
+    for (label, uri) in [
+        (
+            "encoded query",
+            "/api/viewers/notes-viewer/content/documents%3Fx",
+        ),
+        (
+            "encoded fragment",
+            "/api/viewers/notes-viewer/content/documents%23x",
+        ),
+        ("dot segment", "/api/viewers/notes-viewer/content/%2e"),
+        ("parent segment", "/api/viewers/notes-viewer/content/%2e%2e"),
+    ] {
+        let refused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(HOST, "localhost:61180")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", viewer_token.as_str())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(refused.status(), StatusCode::OK, "{label}");
     }
 
     // Positive control: the ordinary sibling HTML content serves under both
