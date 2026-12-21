@@ -506,14 +506,14 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_runtime.rs",
-        "enforce_managed_runtime_revocations",
+        "post_enforce_revocations",
         "bearer_auth",
         1,
         mark(
             "home-own",
             "Home bearer",
             "Home",
-            "Home holds the shell token it attached to the managed Runtime; the managed Runtime revocation sweep authenticates with that Home bearer",
+            "Home uses the shell token from the managed Home or agent Runtime to request its revocation sweep",
         ),
     ),
     row(
@@ -1546,7 +1546,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/runtime_control.rs",
-        "ensure_managed_runtime",
+        "stamp_managed_runtime",
         "load_or_create_did",
         1,
         mark("home-own", "device DID", "Home", "A managed runtime uses this device's DID"),

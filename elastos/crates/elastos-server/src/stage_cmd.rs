@@ -1194,9 +1194,9 @@ mod tests {
         // The CLI share regression fixture also computes the CID to sign.
         // That bounded walk is test setup, not a second walk at launch.
         // Publication naming walks once, with room for the transport file.
-        // Catalog publish and catalog refresh each walk once under the
-        // server budget.
-        assert_eq!(walks, 13, "the walks the server makes");
+        // Catalog publish and catalog refresh both reuse the staging name
+        // walk, so they add no site of their own.
+        assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
         // The same budget binds all twenty-one calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired

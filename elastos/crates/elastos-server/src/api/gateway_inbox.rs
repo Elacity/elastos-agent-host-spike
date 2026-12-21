@@ -813,33 +813,12 @@ fn parse_inbox_action_request(
     }
 }
 
-// Share the install writer's file lock. A stale denial cannot clear a replacement.
-#[cfg(unix)]
-fn deny_app_update(dir: &FsPath, cid: &str) -> anyhow::Result<()> {
-    use crate::auth_state_files as custody;
-    let path = dir.join("ElastOS/System/Auth/installed-apps.json");
-    custody::ensure_regular_auth_parent(dir, path.parent().unwrap())?;
-    let file =
-        custody::open_regular_lock_file(&path.with_extension("json.lock"), "installed apps")?;
-    let _lock = crate::host_lock::FileLock::exclusive(file)?;
-    let mut apps = crate::app_install::list_installed_apps(dir)?;
-    let app = apps
-        .iter_mut()
-        .find(|app| app.pending_update.as_ref().is_some_and(|p| p.cid == cid))
-        .context("This app update is no longer pending.")?;
-    app.pending_update = None;
-    custody::write_secret_json_atomic(
-        &path,
-        &serde_json::json!({"schema":"elastos.apps.installed-ledger/v1","apps":apps}),
-    )
-}
-
 fn app_update_approval_error(cid: &str, error: anyhow::Error) -> anyhow::Error {
     const CHANGED: &str =
         "Review the current app update. The request changed before Inbox approval.";
     if error
-        .downcast_ref::<crate::bundle_admission::BundleRefusal>()
-        .is_some()
+        .chain()
+        .any(|cause| cause.is::<crate::bundle_admission::BundleRefusal>())
     {
         tracing::warn!(%error, cid, "App update approval refused");
         return error;
@@ -866,9 +845,12 @@ async fn dispatch_inbox_action(
 ) -> anyhow::Result<String> {
     let action_id = action.action_id.as_str();
     // Each positive permission decision from a wallet session uses the account's
-    // passkey. Existing action-specific consumers keep their own exact intent.
+    // passkey. Denying an app update does too, so a wallet session alone cannot
+    // drop an update. Existing action-specific consumers keep their own exact
+    // intent.
     let positive = [
         "app-update-approve:",
+        "app-update-deny:",
         "community-presence-always:",
         "community-presence-open:",
         "contact-accept-request:",
@@ -927,12 +909,14 @@ async fn dispatch_inbox_action(
             .map_err(|error| app_update_approval_error(cid, error))?;
         return Ok("App updated.".into());
     }
-    #[cfg(unix)]
     if let Some(cid) = action_id.strip_prefix("app-update-deny:") {
         provider_install_owner(&state.data_dir, launch)?;
         let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
         let cid = cid.to_owned();
-        tokio::task::spawn_blocking(move || deny_app_update(&dir, &cid)).await??;
+        tokio::task::spawn_blocking(move || {
+            crate::app_install::clear_pending_app_update(&dir, &cid)
+        })
+        .await??;
         return Ok("Kept the current version.".into());
     }
     if let Some(cid) = action_id.strip_prefix("provider-install-approve:") {

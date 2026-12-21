@@ -248,9 +248,17 @@ async function runInboxAppUpdateSmoke() {
 
   const rail = await open("rail", true);
   await rail.click("Deny");
-  assert.deepEqual(rail.actions, [{ action_id: "app-update-deny:" + cid }]);
-  assert.deepEqual(rail.prompts(), []);
+  assert.deepEqual(rail.actions, [], "a wallet session confirms a denial with its passkey");
+  assert.equal(rail.prompts().length, 1);
+  assert.deepEqual(plainJson(rail.prompts()[0].message.request), { action_id: "app-update-deny:" + cid });
+  await rail.reply({ stepUpToken: "deny-proof" });
+  assert.deepEqual(rail.actions, [{ action_id: "app-update-deny:" + cid, step_up_token: "deny-proof" }]);
   assert.deepEqual(rail.buttons(), []);
+
+  const passkeyDeny = await open("window", false);
+  await passkeyDeny.click("Deny");
+  assert.deepEqual(passkeyDeny.actions, [{ action_id: "app-update-deny:" + cid }]);
+  assert.deepEqual(passkeyDeny.prompts(), []);
 
   const passkey = await open("window", false);
   await passkey.click("Approve");

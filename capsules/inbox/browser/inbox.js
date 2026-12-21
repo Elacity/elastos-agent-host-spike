@@ -539,7 +539,7 @@
 
     async function inboxAction(actionId, fields = {}) {
       const positive = [
-        "app-update-approve:",
+        "app-update-approve:", "app-update-deny:",
         "community-presence-always:", "community-presence-open:",
         "contact-accept-request:", "room-approve-request:",
         "capability-approve-request:", "service-approve-request:",

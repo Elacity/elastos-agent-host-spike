@@ -455,17 +455,7 @@
       "slice": 2
     },
     {
-      "file": "elastos/crates/elastos-server/src/bundle_start_tests.rs",
-      "name": "elacitylabs",
-      "slice": 2
-    },
-    {
       "file": "elastos/crates/elastos-server/src/browser_app_hosts.rs",
-      "name": "elacitylabs",
-      "slice": 2
-    },
-    {
-      "file": "elastos/crates/elastos-server/src/bundle_start_tests.rs",
       "name": "elacitylabs",
       "slice": 2
     },

@@ -196,10 +196,12 @@ async fn install(
 }
 
 #[cfg(unix)]
+static INSTALLED_APP_LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
+
+#[cfg(unix)]
 fn commit(dir: &Path, mut app: InstalledAppRecord, approve: bool) -> Result<InstalledAppRecord> {
     use crate::{auth_state_files as custody, host_lock::FileLock};
-    static LOCKS: custody::HomeMutexes = std::sync::OnceLock::new();
-    let _guard = custody::home_mutex(&LOCKS, dir)
+    let _guard = custody::home_mutex(&INSTALLED_APP_LOCKS, dir)
         .lock()
         .map_err(|_| anyhow::anyhow!("Installed app lock failed"))?;
     let path = dir.join(FILE);
@@ -254,6 +256,42 @@ fn commit(dir: &Path, mut app: InstalledAppRecord, approve: bool) -> Result<Inst
     );
     custody::write_secret_json_atomic(&path, &ledger)?;
     Ok(app)
+}
+
+#[cfg(unix)]
+pub fn clear_pending_app_update(dir: &Path, cid: &str) -> Result<()> {
+    use crate::{auth_state_files as custody, host_lock::FileLock};
+    let _guard = custody::home_mutex(&INSTALLED_APP_LOCKS, dir)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Installed app lock failed"))?;
+    let path = dir.join(FILE);
+    custody::ensure_regular_auth_parent(dir, path.parent().unwrap())?;
+    let lock =
+        custody::open_regular_lock_file(&path.with_extension("json.lock"), "installed apps")?;
+    let _lock = FileLock::exclusive(lock)?;
+    let mut ledger = read_ledger(dir)?;
+    {
+        let Some(app) = ledger.apps.iter_mut().find(|app| {
+            app.pending_update
+                .as_ref()
+                .is_some_and(|pending| pending.cid == cid)
+        }) else {
+            anyhow::bail!("This app update is no longer pending.");
+        };
+        app.pending_update = None;
+    }
+    ledger.validate()?;
+    ensure!(
+        serde_json::to_vec_pretty(&ledger)?.len() <= MAX_LEDGER_BYTES,
+        "Installed app ledger too large"
+    );
+    custody::write_secret_json_atomic(&path, &ledger)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn clear_pending_app_update(_: &Path, _: &str) -> Result<()> {
+    anyhow::bail!("Installed app storage unsupported")
 }
 
 #[cfg(not(unix))]

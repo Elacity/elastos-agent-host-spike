@@ -193,7 +193,7 @@ async fn trusted(runtime: &Runtime, did: &str) -> Result<()> {
     let key = crate::crypto::decode_did_key(did)?;
     let verifier = runtime.signature_verifier().await;
     ensure!(
-        !key.is_weak() && admission::publisher_key_is_accepted(&verifier, did, &key),
+        !key.is_weak() && admission::signer_fingerprint_is_approved(&verifier, did, &key),
         "Unapproved publisher"
     );
     Ok(())

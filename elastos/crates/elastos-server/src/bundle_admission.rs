@@ -559,8 +559,9 @@ static REFUSAL_KEY: LazyLock<VerifyingKey> =
 /// Every approved row is read. The fingerprint is the one `keys publisher`
 /// prints for `key`. The row's DID and that fingerprint both have to be the
 /// signer's, and the approval time has to be set. A weak key is not an
-/// approval.
-fn signer_fingerprint_is_approved(
+/// approval. Catalog refresh asks this before it reads from the publisher, so
+/// a base key alone does not update an app.
+pub(crate) fn signer_fingerprint_is_approved(
     verifier: &SignatureVerifier,
     signer_did: &str,
     key: &VerifyingKey,
@@ -580,7 +581,6 @@ fn signer_fingerprint_is_approved(
 ///
 /// Trust is read, and every approved row is read. A weak key is not an
 /// approval. The signature check calls this after the signature is verified.
-/// Catalog refresh calls it for the publisher before any Carrier read.
 pub(crate) fn publisher_key_is_accepted(
     verifier: &SignatureVerifier,
     signer_did: &str,

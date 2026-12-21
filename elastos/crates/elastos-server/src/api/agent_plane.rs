@@ -998,6 +998,10 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
     if crate::agents::build_allows() {
         capsules = capsules.route("/api/capsules/stop-agent", post(stop_and_settle));
     }
+    capsules = capsules.route(
+        "/api/capsules/enforce-revocations",
+        post(crate::api::routes::enforce_revocations),
+    );
     let capsules = capsules
         .layer(from_fn(shell_only_middleware))
         .layer(from_fn_with_state(api_state.clone(), auth_middleware))
@@ -1684,6 +1688,42 @@ fn read_owner_only(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     Some(data)
+}
+
+/// Another process's agent plane. A missing file, or a valid record whose pid
+/// is dead, is absent. This does not delete the file. A present file that is
+/// not an owner-only loopback agent record is an error.
+#[cfg(unix)]
+pub(crate) fn remote_plane_coords(
+    data_dir: &Path,
+) -> anyhow::Result<Option<crate::runtime_control::RuntimeCoords>> {
+    let path = coords_path(data_dir);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            anyhow::bail!("agent coordinates are not a regular file");
+        }
+        Ok(_) => {}
+    }
+    let bytes = read_owner_only(&path)
+        .ok_or_else(|| anyhow::anyhow!("agent coordinates are not owner-only"))?;
+    let coords: crate::runtime_control::RuntimeCoords = serde_json::from_slice(&bytes)
+        .map_err(|error| anyhow::anyhow!("agent coordinates are unreadable: {error}"))?;
+    anyhow::ensure!(
+        coords.runtime_kind == KIND,
+        "agent coordinates are not an agent runtime"
+    );
+    anyhow::ensure!(
+        !coords.attach_secret.is_empty()
+            && coords.api_url.starts_with("http://127.0.0.1:")
+            && crate::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url).is_ok(),
+        "agent coordinates are not a loopback runtime"
+    );
+    if !crate::runtime_control::pid_is_alive(coords.pid) {
+        return Ok(None);
+    }
+    Ok(Some(coords))
 }
 
 #[cfg(unix)]
