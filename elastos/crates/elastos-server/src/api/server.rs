@@ -1218,22 +1218,36 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn subordinate_serve_does_not_mount_home_security() {
+        #[cfg(not(unix))]
+        if std::env::var_os("ELASTOS_TEST_ISOLATED").is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env("ELASTOS_TEST_ISOLATED", "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
+        #[cfg(unix)]
+        if !crate::binaries::run_isolated(std::thread::current().name().unwrap()) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let _lock =
             crate::host_lock::acquire_host_process_lock(dir.path(), "serve", "fixture").unwrap();
-        struct RestoreKind(Option<std::ffi::OsString>);
-        impl Drop for RestoreKind {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(value) => std::env::set_var("ELASTOS_RUNTIME_KIND", value),
-                    None => std::env::remove_var("ELASTOS_RUNTIME_KIND"),
-                }
-            }
-        }
-        let _restore = RestoreKind(std::env::var_os("ELASTOS_RUNTIME_KIND"));
         use tower::ServiceExt;
-        for kind in ["managed-chat", "managed-identity"] {
+        const SUBORDINATE: &str = "ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST";
+        std::env::remove_var(SUBORDINATE);
+        for kind in ["managed-chat", "managed-identity", "managed-home"] {
             std::env::set_var("ELASTOS_RUNTIME_KIND", kind);
+            if kind == "managed-home" {
+                std::env::set_var(SUBORDINATE, "1");
+            }
             let storage = Arc::new(
                 elastos_storage::providers::LocalFSProvider::new(
                     dir.path().join(format!("storage-{kind}")),
@@ -1289,6 +1303,7 @@ pub(crate) mod tests {
                 "{kind} mounted Home security"
             );
         }
+        std::env::remove_var(SUBORDINATE);
         std::env::set_var("ELASTOS_RUNTIME_KIND", "managed-home");
         let storage = Arc::new(
             elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage-home"))

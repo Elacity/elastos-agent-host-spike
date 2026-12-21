@@ -693,7 +693,7 @@ pub(crate) fn configured_principal_roots_ready(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 pub(crate) struct ArchiveKeyState {
     pub(crate) locked: bool,
 }
@@ -709,8 +709,19 @@ pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeySta
     })
 }
 
+#[cfg(all(test, not(unix)))]
+pub(crate) fn archive_key_state(_: &Path) -> anyhow::Result<ArchiveKeyState> {
+    Err(unsupported_on_this_platform())
+}
+
+#[cfg(not(unix))]
+fn readiness_scan_mode(_: &Path) -> anyhow::Result<PrincipalRootScanMode> {
+    Err(unsupported_on_this_platform())
+}
+
 /// Validate the Home key once per snapshot, including Homes with no objects.
 /// Only startup readiness can defer opening a root's recovery archive.
+#[cfg(unix)]
 fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode> {
     use crate::home_key_custody::HomeKeyState;
     match crate::HomeKeyVault::inspect(data_dir)? {

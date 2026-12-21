@@ -1042,12 +1042,10 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<ObjectLine> {
     let roots = matches!(op, Op::Roots { .. });
     let browse = matches!(op, Op::List { .. } | Op::Stat { .. });
     let snapshot = || -> anyhow::Result<_> {
-        use crate::home_key_custody::HomeKeyState;
         let protection = auth::load_principal_root_protection(data_dir, principal, root)?;
         let locked = if protection.is_some() {
-            match crate::HomeKeyVault::inspect(data_dir) {
-                Ok(HomeKeyState::Unlocked(_) | HomeKeyState::FreshUninitialized) => false,
-                Ok(HomeKeyState::LockedWrapped(_) | HomeKeyState::LockedLegacyNeedsWrap) => true,
+            match auth::reads::archive_key_state(data_dir) {
+                Ok(state) => state.locked,
                 Err(error)
                     if browse
                         && error.to_string()
@@ -1064,7 +1062,7 @@ fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<ObjectLine> {
     };
     // Only metadata can use an unfenced snapshot. Content takes bridge I/O,
     // shared local lifecycle (0 ms), then shared parent lifecycle (0 ms).
-    // Inspect takes the Home mutex before the Auth directory lock.
+    // Inspection takes the Auth directory flock without waiting for a Home transition.
     let mut local = None;
     let mut parent_lifecycle = None;
     let mut read_locked = || {

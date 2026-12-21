@@ -253,11 +253,6 @@ pub(crate) fn is_exact_private_file_mode(mode: u32) -> bool {
     mode & 0o7777 == 0o600
 }
 
-#[cfg(not(unix))]
-pub(crate) fn is_exact_private_file_mode(_mode: u32) -> bool {
-    false
-}
-
 #[cfg(unix)]
 fn restrict_open_file_mode(file: &File, mode: u32) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -551,11 +546,6 @@ fn open_checked_key(path: &Path, repair: bool) -> anyhow::Result<File> {
 #[cfg(unix)]
 pub(crate) fn open_verified_private_file(path: &Path) -> anyhow::Result<File> {
     open_checked_key(path, false)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn open_verified_private_file(_path: &Path) -> anyhow::Result<File> {
-    Err(unsupported_on_this_platform())
 }
 
 #[cfg(unix)]

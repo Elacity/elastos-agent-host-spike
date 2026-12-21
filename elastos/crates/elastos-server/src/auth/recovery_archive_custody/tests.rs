@@ -10,6 +10,43 @@ fn unlock_home(dir: &Path) -> Result<()> {
     HomeKeyVault::unlock_with_kek(dir, Zeroizing::new(PHRASE.to_owned()))
 }
 
+#[cfg(feature = "passphrase-unlock")]
+fn inspect_during_transition(mutation: fn(&Path) -> &'static std::sync::Mutex<()>) -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    unlock_home(dir)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // The timeout returns the transition lock before joining a blocked reader.
+    let result = std::thread::scope(|scope| {
+        let (start, ready) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            ready.recv().unwrap();
+            let _mutation = mutation(dir).lock().unwrap();
+            let _ = tx.send(load_existing_recovery_archive_key(dir));
+        });
+        HomeKeyVault::run_startup(dir, StartupTask::PublishedCids, move |_| {
+            start.send(())?;
+            rx.recv_timeout(std::time::Duration::from_secs(3))??;
+            Ok(())
+        })
+    });
+    HomeKeyVault::lock(dir);
+    result
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn auth_mutation_inspects_archive_during_home_transition() -> Result<()> {
+    inspect_during_transition(auth_state_mutation_lock)
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn object_mutation_inspects_archive_during_home_transition() -> Result<()> {
+    inspect_during_transition(principal_root_object_mutation_lock)
+}
+
 #[cfg(not(feature = "passphrase-unlock"))]
 #[test]
 fn passphrase_unlock_refuses_before_derivation_without_zeroize() -> Result<()> {

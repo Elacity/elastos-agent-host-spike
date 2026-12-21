@@ -28,7 +28,7 @@ pub(crate) struct GatewayLocalControl {
     _browser_operators: Arc<super::gateway::BrowserOperatorService>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn start_gateway_local_control(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
@@ -107,7 +107,12 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
 }
 
 impl GatewayLocalControl {
+    #[cfg(all(test, unix))]
     pub(crate) async fn shutdown(mut self) -> anyhow::Result<()> {
+        self.drain().await
+    }
+
+    pub(crate) async fn drain(&mut self) -> anyhow::Result<()> {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -227,7 +232,9 @@ pub(crate) fn home_security_command(
     phrase: zeroize::Zeroizing<Vec<u8>>,
     cancel: Option<&crate::home_key_custody::CancellationFlag>,
 ) -> Result<bool, (StatusCode, String)> {
-    use crate::home_key_custody::{HomeKeyState, HomePassphrase, PASSPHRASE_UNLOCK_DISABLED};
+    #[cfg(unix)]
+    use crate::home_key_custody::HomeKeyState;
+    use crate::home_key_custody::{HomePassphrase, PASSPHRASE_UNLOCK_DISABLED};
     use crate::HomeKeyVault;
     match action.as_str() {
         "status" if phrase.is_empty() => {}
@@ -241,6 +248,12 @@ pub(crate) fn home_security_command(
             })?;
             let parsed = HomePassphrase::from_exact(text)
                 .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+            #[cfg(not(unix))]
+            let result = {
+                let _ = (parsed, cancel);
+                Err::<(), _>(anyhow::anyhow!("Home key custody runs on Unix"))
+            };
+            #[cfg(unix)]
             let result = if action == "unlock" {
                 HomeKeyVault::unlock_existing(&dir, parsed, cancel)
             } else {
@@ -264,6 +277,9 @@ pub(crate) fn home_security_command(
             ));
         }
     }
+    #[cfg(not(unix))]
+    return Err((StatusCode::CONFLICT, "unsupported on this platform".into()));
+    #[cfg(unix)]
     match HomeKeyVault::inspect(&dir) {
         Ok(HomeKeyState::Unlocked(_)) => Ok(true),
         Ok(HomeKeyState::LockedWrapped(summary)) => {
@@ -388,6 +404,25 @@ mod tests {
                 .to_string(),
             "Home passphrase is too long"
         );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn unsupported_custody_refuses_before_writing_home() {
+        let home = tempfile::tempdir().unwrap();
+        for action in ["unlock", "wrap-keys"] {
+            let error = home_security_command(
+                home.path().into(),
+                action.into(),
+                zeroize::Zeroizing::new(b"twelve chars".to_vec()),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(error.1, "Home key custody runs on Unix");
+        }
+        assert!(!crate::HomeKeyVault::is_unlocked(home.path()));
+        assert_eq!(home.path().read_dir().unwrap().count(), 0);
     }
 
     #[test]
@@ -838,6 +873,51 @@ mod tests {
             assert_eq!(error.0, StatusCode::BAD_REQUEST, "{action}");
             assert_eq!(error.1, "Unknown security command", "{action}");
         }
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[tokio::test]
+    async fn operator_unlock_survives_session_check_without_browser() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions
+            .create_session(elastos_runtime::session::SessionType::Shell, None)
+            .await;
+        let router = gateway_local_control_router(
+            dir,
+            Arc::new(ProviderRegistry::new()),
+            sessions,
+            "fixture-secret",
+        );
+        for action in ["wrap-keys", "lock", "unlock"] {
+            let request = Request::post(format!("/api/security/{action}"))
+                .header("Authorization", format!("Bearer {}", shell.token))
+                .body(Body::from(if action == "lock" {
+                    ""
+                } else {
+                    "twelve chars"
+                }))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{action}");
+            crate::home_key_custody::check_sessions(dir, None);
+            assert_eq!(
+                crate::HomeKeyVault::is_unlocked(dir),
+                action != "lock",
+                "{action}"
+            );
+        }
+        let watcher = tokio::spawn(crate::home_key_custody::watch_sessions(dir.into()));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        watcher.abort();
+        let _ = watcher.await;
+        let key = crate::auth::reads::load_existing_recovery_archive_key(dir);
+        crate::HomeKeyVault::lock(dir);
+        key.unwrap();
     }
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]

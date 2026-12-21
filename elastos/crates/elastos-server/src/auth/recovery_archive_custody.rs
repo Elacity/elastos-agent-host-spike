@@ -65,7 +65,8 @@ fn observe_key_file(path: &Path, purpose: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Caller holds `LOCKS`. This function takes the Auth directory flock.
+/// The Auth directory flock serializes the file snapshot with migration.
+/// Callers can already hold an Auth or principal-root mutation lock.
 pub(crate) fn inspect_locked(dir: &Path) -> Result<HomeKeyState> {
     ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
     let path = recovery_archive_key_path(dir)?;
