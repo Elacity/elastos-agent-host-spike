@@ -919,8 +919,6 @@ async fn refresh_home_catalog(
 #[serde(deny_unknown_fields)]
 struct AppInstallRequest {
     cid: String,
-    #[serde(default)]
-    approve_pending: bool,
 }
 
 async fn install_home_app(
@@ -935,14 +933,19 @@ async fn install_home_app(
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
     let result = async {
         let runtime = app_admission_runtime(&dir).await?;
-        if request.approve_pending {
-            app_install::approve_pending_app_update(&runtime, &dir, &request.cid).await
-        } else {
-            app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
-        }
+        app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
     }
     .await;
     match result {
+        // The ledger kept the active version. Only Inbox can approve the new asks.
+        Ok(record) if record.active_cid != request.cid => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "app_update_pending",
+                "error": "Review the new app permissions in Inbox."
+            })),
+        )
+            .into_response(),
         Ok(record) => Json(record).into_response(),
         Err(error) => {
             let reason = error
@@ -2275,11 +2278,40 @@ pub(super) fn inbox_audit_refusal(error: anyhow::Error, next: &'static str) -> a
     anyhow::anyhow!("Nothing ran. {next}")
 }
 
+fn bundle_refusal_inbox_response(err: &anyhow::Error) -> Option<Response> {
+    use crate::bundle_admission::BundleRefusal;
+    let mut chain = err.chain();
+    let refusal = chain.find_map(|cause| cause.downcast_ref::<BundleRefusal>())?;
+    let mut cause = refusal;
+    while let BundleRefusal::Requirement { refusal, .. } = cause {
+        cause = refusal;
+    }
+    let code = refusal.code();
+    let (status, message) = match cause {
+        BundleRefusal::Revoked { reason, .. } => (
+            StatusCode::FORBIDDEN,
+            format!("Revoked by publisher: {reason}"),
+        ),
+        BundleRefusal::Store(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "App update could not be verified; the Runtime log has the cause.".into(),
+        ),
+        _ => (
+            StatusCode::FORBIDDEN,
+            format!("This app update cannot be approved by this Home ({code})."),
+        ),
+    };
+    Some((status, message).into_response())
+}
+
 fn inbox_error_response(err: anyhow::Error) -> Response {
     if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
         return response;
     }
     if let Some(response) = protected_record_kept_elsewhere_response(&err) {
+        return response;
+    }
+    if let Some(response) = bundle_refusal_inbox_response(&err) {
         return response;
     }
     let profile_required = gateway_home_system::profile_required_message(&err);

@@ -14573,7 +14573,9 @@ fn after() {
             expected_counts(&[
                 ("elastos-server/src/api/auth_gateway.rs", 2),
                 ("elastos-server/src/api/gateway.rs", 1),
-                ("elastos-server/src/api/gateway_home_runtime.rs", 3),
+                // Installed third-party Home launch mints a bundle grant for
+                // the managed Runtime, beside the three existing Home sites.
+                ("elastos-server/src/api/gateway_home_runtime.rs", 4),
                 ("elastos-server/src/api/viewer_gateway.rs", 1),
             ]),
             "projection issuer callers"

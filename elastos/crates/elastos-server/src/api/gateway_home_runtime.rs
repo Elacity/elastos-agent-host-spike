@@ -133,8 +133,33 @@ pub(super) async fn home_launch(
         .await
     };
     let installed_target = state.data_dir.join("capsules").join(target).exists();
+    let mut active_cid = None;
+    if target_summary.is_none() && !installed_target {
+        let catalog = capsule_catalog_summary_async(&state.data_dir).await;
+        let mut apps = catalog
+            .capsules
+            .iter()
+            .filter(|row| row.active_cid.is_some() && row.name == target);
+        if let Some(row) = apps.next() {
+            if !row.launchable {
+                let body = if row.revoked == Some(true) && apps.next().is_none() {
+                    serde_json::json!({"code":"bundle_revoked", "error":row.description})
+                } else {
+                    serde_json::json!({
+                        "code": "app_name_conflict",
+                        "error": "More than one app has this name."
+                    })
+                };
+                return Err((StatusCode::FORBIDDEN, Json(body)));
+            }
+            active_cid = row.active_cid.clone();
+            target_summary = home_targets_from_catalog(&catalog)
+                .into_iter()
+                .find(|app| app.target == target);
+        }
+    }
     let mut local_frame = false;
-    if target_summary.is_none() || installed_target {
+    if active_cid.is_none() && (target_summary.is_none() || installed_target) {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
         let required = target_summary.is_none() && !installed_target;
@@ -242,10 +267,18 @@ pub(super) async fn home_launch(
             target_summary.target.as_str(),
             &context,
             input,
+            active_cid.as_deref(),
         )
         .await
         .map_err(home_package_error)?
     };
+    if let Some(refusal) = launch
+        .as_ref()
+        .filter(|outcome| outcome.status == "bundle_revoked")
+    {
+        let body = serde_json::json!({"code":refusal.status,"error":refusal.detail});
+        return Err((StatusCode::FORBIDDEN, Json(body)));
+    }
     let executable_actor = target_summary
         .viewer
         .as_deref()
@@ -317,6 +350,9 @@ pub(super) fn append_home_launch_token(
     query: &BTreeMap<String, String>,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<String> {
+    if route.is_empty() {
+        return Ok(String::new());
+    }
     let token = issue_home_projection_launch_token_with_context(
         data_dir,
         selected_resource,
@@ -685,7 +721,36 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
     target: &str,
     context: &HomeLaunchTokenContext,
     input: impl Into<HomeLaunchInput<'a>>,
+    active_cid: Option<&str>,
 ) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
+    if let Some(cid) = active_cid {
+        let result = async {
+            let actor = format!("bundle:{cid}");
+            let grant =
+                issue_home_projection_launch_token_with_context(data_dir, target, &actor, context)?;
+            let request = serde_json::json!({"bundle_cid":cid,"launch_grant":grant});
+            #[cfg(all(test, unix))]
+            if let Ok((app, token)) = crate::bundle_start_tests::APP_RUNTIME.try_with(Clone::clone)
+            {
+                use crate::bundle_start_tests::http;
+                let json = request.to_string();
+                let (status, body) =
+                    http(&app, &token, "POST", "/api/capsules", None, Some(&json)).await;
+                return runtime_launch_response(status, &body);
+            }
+            crate::runtime_control::ensure_runtime_for_home(data_dir).await?;
+            send_runtime_capsule_launch(data_dir, request).await
+        }
+        .await;
+        return Ok(Some(result.unwrap_or_else(|error| {
+            tracing::warn!(app = target, %error, "Runtime could not start the installed app");
+            GatewayRuntimeLaunchOutcome {
+                status: "failed".into(),
+                capsule_id: None,
+                detail: Some("Runtime could not start this app.".into()),
+            }
+        })));
+    }
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         if err.is::<crate::setup::CapsuleAdmissionRefused>() {
             return Err(err);
@@ -876,11 +941,29 @@ async fn send_runtime_capsule_launch(
         .send()
         .await?;
     let status = response.status();
+    runtime_launch_response(status, &response.text().await?)
+}
+
+fn runtime_launch_response(
+    status: StatusCode,
+    text: &str,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
+    if status == StatusCode::FORBIDDEN {
+        if let Some(error) = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .filter(|error| error["code"] == "bundle_revoked")
+        {
+            return Ok(GatewayRuntimeLaunchOutcome {
+                status: "bundle_revoked".into(),
+                capsule_id: None,
+                detail: error["error"].as_str().map(str::to_owned),
+            });
+        }
+    }
     if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
         anyhow::bail!("runtime launch failed ({}): {}", status, text.trim());
     }
-    let payload = response.json::<GatewayRuntimeLaunchResponse>().await?;
+    let payload: GatewayRuntimeLaunchResponse = serde_json::from_str(text)?;
     Ok(GatewayRuntimeLaunchOutcome {
         status: "launched".to_string(),
         capsule_id: Some(payload.id),
@@ -2770,6 +2853,51 @@ async fn home_list_runtime_capsules(
 mod tests {
     use super::*;
 
+    #[test]
+    fn plain_runtime_refusal_keeps_http_cause() {
+        let error = runtime_launch_response(StatusCode::FORBIDDEN, "Home is unavailable.")
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "runtime launch failed (403 Forbidden): Home is unavailable."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_app_launch_logs_runtime_refusal() {
+        use super::super::gateway_tests::r8d_passkey_rows::passkey_person;
+        let person = passkey_person(HOME_CAPSULE_ID);
+        let runtime = axum::Router::new().route(
+            "/api/capsules",
+            axum::routing::post(|| async {
+                (StatusCode::FORBIDDEN, "Select an active app in Home.")
+            }),
+        );
+        let (warnings, _guard) = capture_launch_warnings();
+        let result = crate::bundle_start_tests::APP_RUNTIME
+            .scope(
+                (runtime, "test".into()),
+                launch_runtime_backed_home_target(
+                    person.parent.path(),
+                    "notes-app",
+                    &person.ctx,
+                    None,
+                    Some("test-cid"),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, "failed");
+        let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("403 Forbidden") && log.contains("Select an active app in Home."),
+            "{log}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn agent_plane_post_dispatch_task_ended_keeps_transport_error() {
@@ -3035,9 +3163,10 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .unwrap();
         assert!(manifest.has_pinned_requirements());
-        let refusal = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None)
-            .await
-            .expect_err("Home must check the pinned dependency before starting Runtime");
+        let refusal =
+            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None, None)
+                .await
+                .expect_err("Home must check the pinned dependency before starting Runtime");
         assert!(refusal.is::<crate::setup::CapsuleAdmissionRefused>());
         let reason = format!("{refusal:#}");
         assert!(
@@ -3147,7 +3276,7 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
+        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None, None)
             .await
             .unwrap()
             .unwrap();

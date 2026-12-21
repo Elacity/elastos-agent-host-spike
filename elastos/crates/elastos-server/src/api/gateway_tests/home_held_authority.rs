@@ -532,6 +532,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_runtime.rs",
+        "launch_runtime_backed_home_target",
+        "issue_home_projection_launch_token_with_context",
+        1,
+        mark("home-own", "installed app launch", "Home page", "Home issues a launch grant for the active bundle and sends it to the managed Runtime"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_runtime.rs",
         "launch_runtime_capsule",
         "issue_home_projection_launch_token_with_context",
         1,

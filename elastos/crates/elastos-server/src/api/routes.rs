@@ -564,7 +564,9 @@ async fn resident_frame_body(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchRequest {
+    #[serde(default)]
     path: String,
+    bundle_cid: Option<String>,
     #[serde(default)]
     principal_id: Option<String>,
     #[serde(default)]
@@ -615,6 +617,60 @@ pub async fn launch_capsule(
     let path = std::path::Path::new(&req.path);
     reject_raw_launch_principal_id(req.principal_id.as_deref())?;
     let agents_only = agents_only.is_some_and(|Extension(AgentsOnly(enabled))| enabled);
+    if let Some(cid) = req.bundle_cid {
+        if agents_only || req.agent_id.is_some() || !req.path.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Expected only an app bundle and grant.".into(),
+            ));
+        }
+        let dir = data_dir
+            .as_deref()
+            .ok_or((StatusCode::FORBIDDEN, "Home is unavailable.".to_owned()))?;
+        let (principal, _) =
+            principal_from_capsule_name(Some(dir), &format!("bundle:{cid}"), req.launch_grant)?;
+        if principal.is_none()
+            || !crate::app_install::list_installed_apps(dir)
+                .is_ok_and(|apps| apps.iter().any(|app| app.active_cid == cid))
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Select an active app in Home.".into(),
+            ));
+        }
+        let (handle, signer) = runtime
+            .start_resident_by_bundle(dir, &cid, principal)
+            .await
+            .map_err(|error| {
+                use crate::bundle_admission::BundleRefusal;
+                let mut cause = &error;
+                while let BundleRefusal::Requirement { refusal, .. } = cause {
+                    cause = refusal;
+                }
+                match cause {
+                BundleRefusal::Revoked { reason, .. } => (StatusCode::FORBIDDEN, serde_json::json!({
+                    "code":"bundle_revoked", "error": format!("Revoked by publisher: {reason}")
+                }).to_string()),
+                _ => (StatusCode::BAD_REQUEST, error.code().to_owned()),
+            }
+            })?;
+        audit_log.capsule_launch(
+            &handle.id.0,
+            &handle.manifest.name,
+            Some(&cid),
+            TrustLevel::Untrusted,
+            Some(&signer.signer_did),
+        );
+        return Ok(Json(LaunchResponse {
+            id: handle.id.0.clone(),
+            name: handle.manifest.name,
+            status: crate::runtime::CAPSULE_STARTING.into(),
+            session_id: handle.id.0,
+        }));
+    }
+    if req.path.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Missing capsule path.".into()));
+    }
     let (launcher, admission, grant_name, document_uri, agent_audit) = match req.agent_id.as_deref()
     {
         None => {
@@ -2183,6 +2239,7 @@ pub(crate) mod tests {
                     Extension(Some(dir.path().to_path_buf())),
                     None,
                     Json(LaunchRequest {
+                        bundle_cid: None,
                         path: capsule_dir.to_str().unwrap().to_string(),
                         principal_id: None,
                         launch_grant: Some(grant),
@@ -2291,6 +2348,7 @@ pub(crate) mod tests {
             Extension(Some(temp.path().to_path_buf())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -2328,6 +2386,7 @@ pub(crate) mod tests {
             Extension(None::<std::path::PathBuf>),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
@@ -2386,6 +2445,7 @@ pub(crate) mod tests {
             Extension(None::<std::path::PathBuf>),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
@@ -2437,6 +2497,7 @@ pub(crate) mod tests {
             Extension(None::<std::path::PathBuf>),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
@@ -3577,6 +3638,7 @@ pub(crate) mod tests {
                     Extension(data_dir),
                     None,
                     Json(LaunchRequest {
+                        bundle_cid: None,
                         path,
                         principal_id: None,
                         launch_grant: Some(grant),
@@ -4402,6 +4464,7 @@ pub(crate) mod tests {
             Extension(Some(home.data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -8584,6 +8647,7 @@ pub(crate) mod tests {
             Extension(Some(data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: forged_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -8639,6 +8703,7 @@ pub(crate) mod tests {
             Extension(Some(home.data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: home.capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -8796,6 +8861,7 @@ pub(crate) mod tests {
                 Extension(Some(data_dir.clone())),
                 None,
                 Json(LaunchRequest {
+                    bundle_cid: None,
                     path: folder.to_string_lossy().into_owned(),
                     principal_id: None,
                     launch_grant: Some(grant.clone()),
@@ -9102,6 +9168,7 @@ pub(crate) mod tests {
                 Extension(Some(home.data_dir.clone())),
                 None,
                 Json(LaunchRequest {
+                    bundle_cid: None,
                     path: home.capsule_dir.to_string_lossy().into_owned(),
                     principal_id: None,
                     launch_grant: None,
@@ -11293,6 +11360,7 @@ pub(crate) mod tests {
             Extension(Some(std::path::PathBuf::from("unused-home"))),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: "unused".to_string(),
                 principal_id: None,
                 launch_grant: None,
@@ -11452,6 +11520,7 @@ pub(crate) mod tests {
             Extension(Some(std::path::PathBuf::from("unused-home"))),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: "unused".to_string(),
                 principal_id: None,
                 launch_grant: None,
@@ -11703,6 +11772,7 @@ pub(crate) mod tests {
             Extension(Some(home.data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant.to_string()),
