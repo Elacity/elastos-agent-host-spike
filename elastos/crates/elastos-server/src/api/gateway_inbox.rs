@@ -124,6 +124,30 @@ pub(super) async fn append_inbox_requests(
     if context.root().kind() == Some(crate::auth::PrincipalKind::Human)
         && ensure_admin_context(&state.data_dir, context).is_ok()
     {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if require_admin_principal(&home_launch_auth_data_dir(&state.data_dir), context).is_ok() {
+            for (host, reason, created_at) in crate::carrier_www::recent_refusals(&state.data_dir) {
+                use crate::carrier_www::WwwRefusal::*;
+                let why = match reason {
+                    WwwOff => format!("www is off. Home blocked {host}."),
+                    HostNotAllowed => format!("The host {host} is not allowed."),
+                    PolicyUnavailable => {
+                        format!("The www policy is unavailable. Home blocked {host}.")
+                    }
+                };
+                notifications.entries.push(HomeNotificationEntrySummary {
+                    id: format!("www:{reason:?}:{host}:{created_at}"),
+                    source_app: "system".into(),
+                    kind: "carrier_www_refusal".into(),
+                    title: "Web access refused".into(),
+                    body: format!("{why} Open System > Models > Web access."),
+                    severity: "info".into(),
+                    read: true,
+                    created_at,
+                    ..Default::default()
+                });
+            }
+        }
         let entries =
             crate::provider_install::pending_cards(&state.data_dir).unwrap_or_else(|error| {
                 tracing::warn!(%error, "install requests could not be read");

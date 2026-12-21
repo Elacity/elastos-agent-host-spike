@@ -280,16 +280,6 @@ allocate before that check. Size checks after reading do not bound memory use
 or an incomplete frame's lifetime. Add bounds while reading, with oversized
 and slow-frame tests.
 
-### Whole-object Carrier fetch replies are held in memory
-
-**Files:** `elastos/crates/elastos-server/src/carrier.rs`
-**Status:** Open ([#341](https://github.com/elastos/elastos-runtime/issues/341))
-
-A whole-object content fetch reply arrives as one line. It is refused while
-reading once it passes one 200 MiB file as base64 (about 268 MiB), the largest
-file Runtime downloads whole. Only two such fetches run at once, and one per
-peer.
-
 ### Contact requests by DID
 
 **Severity:** Low
@@ -311,6 +301,15 @@ stops all requests.
 ## Resolved Findings
 
 These findings are resolved in source but remain listed as security history because they shaped the runtime contract.
+
+### Whole-object content replies
+
+**Status:** Fixed in source ([#341](https://github.com/elastos/elastos-runtime/issues/341))
+
+Home stages a file in chunks of at most 64 KiB with a 30-second idle limit.
+It checks the size, end of stream and content ID before import. The sender
+checks access before reading and again before sending. Local providers
+still handle complete objects.
 
 ### I/O bridge parse-size check
 
@@ -334,8 +333,8 @@ requests, read before their signature is checked, allow 64 KiB within 10
 seconds. Replies are capped by what the request can return: a full gossip
 topic for a pull, one importable object for a provider call, update metadata
 for an operator answer. Provider replies share a 256 MiB in-flight budget.
-Whole-object content fetch replies allow one 200 MiB file as base64; the open
-item above tracks streaming them. Relays close after five minutes without bytes
+Single-line content replies have a 128 KiB limit.
+Relays close after five minutes without bytes
 in either direction, and stream acknowledgements have deadlines.
 
 ## Architecture

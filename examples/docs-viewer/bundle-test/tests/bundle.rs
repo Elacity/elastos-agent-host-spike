@@ -359,28 +359,45 @@ fn a_changed_closure_is_not_the_claimed_one() {
 }
 
 #[test]
-fn the_runtime_manifest_type_takes_the_core_but_not_a_core_named_by_cid() {
+fn the_runtime_manifest_preserves_a_valid_core_pin_and_refuses_invalid_cids() {
     let world = World::new();
     let core = world.core();
     let core_manifest: elastos_common::CapsuleManifest =
         serde_json::from_value(manifest_of(&core)).unwrap();
     core_manifest.validate().unwrap();
 
-    // The surface as shipped here names its core by CID. Today's Runtime
-    // manifest refuses that field: `requires` entries are `{name, kind}` with
-    // unknown fields refused (P4 design, section 1.4).
-    let surface = world.surface(Some(&closure_cid(&core).unwrap().0));
-    let parsed = serde_json::from_value::<elastos_common::CapsuleManifest>(manifest_of(&surface));
-    let err = parsed
-        .expect_err("Runtime takes requires[].cid today?")
-        .to_string();
-    println!("Runtime manifest: {err}");
-    assert!(err.contains("cid"), "{err}");
-    // Without the CID it parses: the page itself is a valid viewer manifest.
+    // Runtime pins a directory. This is the bundle-cid of capsule.json and
+    // the docs-viewer component from capsule-kit/repro/reference.
+    const CORE_ROOT: &str = "bafybeihipbrcgh4ds55ymbvaquzsgkriv2cup5xq6ystfyu5gmpdeqzcmi";
+    let surface = world.surface(Some(CORE_ROOT));
+    let pinned: elastos_common::CapsuleManifest =
+        serde_json::from_value(manifest_of(&surface)).unwrap();
+    pinned.validate().unwrap();
+    assert_eq!(pinned.requires.len(), 1);
+    assert_eq!(pinned.requires[0].name, "docs-viewer");
+    assert_eq!(pinned.requires[0].cid.as_deref(), Some(CORE_ROOT));
+
+    // The example bundle tool names a closure with a raw CID. Runtime
+    // parses that field but refuses a raw CID as a directory pin.
+    let (raw_cid, _) = closure_cid(&core).unwrap();
+    let raw: elastos_common::CapsuleManifest =
+        serde_json::from_value(manifest_of(&world.surface(Some(&raw_cid)))).unwrap();
+    assert_eq!(raw.requires[0].cid.as_deref(), Some(raw_cid.as_str()));
+    assert_eq!(raw.validate().unwrap_err(), "pin_form_invalid: docs-viewer");
+
+    let mut malformed = manifest_of(&surface);
+    malformed["requires"][0]["cid"] = json!("not-a-cid");
+    let invalid: elastos_common::CapsuleManifest = serde_json::from_value(malformed).unwrap();
+    assert_eq!(
+        invalid.validate().unwrap_err(),
+        "pin_form_invalid: docs-viewer"
+    );
+
     let unpinned = world.surface(None);
     let manifest: elastos_common::CapsuleManifest =
         serde_json::from_value(manifest_of(&unpinned)).unwrap();
     manifest.validate().unwrap();
+    assert_eq!(manifest.requires[0].cid, None);
 }
 
 /// Capsule kit item 5, decided: a policy that lists a publisher twice is

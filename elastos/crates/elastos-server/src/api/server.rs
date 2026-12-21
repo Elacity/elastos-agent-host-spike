@@ -701,6 +701,36 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     Ok(app)
 }
 
+/// SIGINT and SIGTERM. Registered before the caller is told the socket is ready.
+pub fn host_stop_signal() -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static>
+{
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+    }
+}
+
+fn server_stop_signal(
+    agents_only: bool,
+) -> anyhow::Result<Option<impl std::future::Future<Output = ()> + Send + 'static>> {
+    // AgentPlane::shutdown_held owns its listener while the gateway drains.
+    (!agents_only).then(host_stop_signal).transpose()
+}
+
 /// Start the HTTP API server on the router `build_router` makes from `config`.
 pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Result<()> {
     let _host_helpers = std::mem::take(&mut config.host_helpers);
@@ -710,39 +740,64 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
     if tls_config.is_some() && bound.is_some() {
         anyhow::bail!("a bound listener is served without TLS");
     }
+    let agents_only = config.agents_only;
     let app = build_router(config)?;
+    let shutdown = server_stop_signal(agents_only)?;
+    let connections = axum_server::Handle::new();
 
     // Start server with or without TLS
-    if let Some(tls_config) = tls_config {
-        let socket_addr: std::net::SocketAddr = addr.parse()?;
-        tracing::info!("API server listening on https://{} (TLS + sessions)", addr);
-        if has_capsule {
-            tracing::info!("Web capsule available at https://{}", addr);
+    let server = async {
+        if let Some(tls_config) = tls_config {
+            let socket_addr: std::net::SocketAddr = addr.parse()?;
+            tracing::info!("API server listening on https://{} (TLS + sessions)", addr);
+            if has_capsule {
+                tracing::info!("Web capsule available at https://{}", addr);
+            }
+            // Signal readiness before blocking on serve (TLS bind is implicit)
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(());
+            }
+            axum_server::bind_rustls(socket_addr, tls_config)
+                .handle(connections.clone())
+                .serve(app.into_make_service())
+                .await?;
+        } else {
+            let listener = match bound {
+                Some(listener) => listener,
+                None => TcpListener::bind(&addr).await?,
+            };
+            tracing::info!("API server listening on http://{} (sessions enabled)", addr);
+            if has_capsule {
+                tracing::info!("Web capsule available at http://{}", addr);
+            }
+            // Signal readiness after successful bind, before blocking on serve
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(());
+            }
+            axum_server::Server::<std::net::SocketAddr>::from_listener(listener)
+                .handle(connections.clone())
+                .serve(app.into_make_service())
+                .await?;
         }
-        // Signal readiness before blocking on serve (TLS bind is implicit)
-        if let Some(tx) = ready_tx {
-            let _ = tx.send(());
+        Ok(())
+    };
+    tokio::pin!(server);
+    let result = if let Some(shutdown) = shutdown {
+        tokio::select! {
+            result = &mut server => result,
+            _ = shutdown => {
+                connections.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
+                (&mut server).await
+            }
         }
-        axum_server::bind_rustls(socket_addr, tls_config)
-            .serve(app.into_make_service())
-            .await?;
     } else {
-        let listener = match bound {
-            Some(listener) => listener,
-            None => TcpListener::bind(&addr).await?,
-        };
-        tracing::info!("API server listening on http://{} (sessions enabled)", addr);
-        if has_capsule {
-            tracing::info!("Web capsule available at http://{}", addr);
-        }
-        // Signal readiness after successful bind, before blocking on serve
-        if let Some(tx) = ready_tx {
-            let _ = tx.send(());
-        }
-        axum::serve(listener, app).await?;
+        server.await
+    };
+    connections.shutdown();
+    while connections.connection_count() != 0 {
+        tokio::task::yield_now().await;
     }
-
-    Ok(())
+    result
 }
 
 fn runtime_api_origin_allowed(origin: &HeaderValue, control_origin: &str) -> bool {
@@ -830,11 +885,19 @@ pub(crate) mod tests {
         }
         for once in [
             "let app = build_router(config)?;",
-            ".serve(app.into_make_service())",
-            "axum::serve(listener, app)",
+            "axum_server::Server::<std::net::SocketAddr>::from_listener(listener)",
+            "axum_server::bind_rustls(socket_addr, tls_config)",
         ] {
             if serve.matches(once).count() != 1 {
                 wrong.push(format!("serve does not have {once} once"));
+            }
+        }
+        for twice in [
+            ".serve(app.into_make_service())",
+            ".handle(connections.clone())",
+        ] {
+            if serve.matches(twice).count() != 2 {
+                wrong.push(format!("both listeners must use {twice}"));
             }
         }
         let words = serve.split(|c: char| !c.is_alphanumeric() && c != '_');
@@ -851,6 +914,16 @@ pub(crate) mod tests {
             if got != want {
                 wrong.push(format!("{part} names {needle} {got} times, not {want}"));
             }
+        }
+        let grace = serve.find("connections.graceful_shutdown(");
+        let forced = serve.find("connections.shutdown()");
+        let drained = serve.find("connection_count()");
+        let ordered = grace
+            .zip(forced)
+            .zip(drained)
+            .is_some_and(|((grace, forced), drained)| grace < forced && forced < drained);
+        if !ordered {
+            wrong.push("timed-out request tasks must drop before serve returns".to_string());
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
@@ -934,6 +1007,259 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(status, 200, "health on the bound port {port} was {status}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_listener_stays_up_until_its_owner_stops_it() {
+        if std::env::var_os("ELASTOS_AGENT_LISTENER_CHILD").is_some() {
+            agent_listener_child().await;
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let port_path = dir.path().join("port");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "api::server::tests::agent_listener_stays_up_until_its_owner_stops_it",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("ELASTOS_AGENT_LISTENER_CHILD", "1")
+            .env("ELASTOS_AGENT_LISTENER_PORT", &port_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        drain_test_pipe(child.stdout.take().unwrap(), std::sync::Arc::clone(&logs));
+        drain_test_pipe(child.stderr.take().unwrap(), std::sync::Arc::clone(&logs));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut owned = KillChild(Some(child));
+        let port = wait_agent_port(&port_path, owned.0.as_mut().unwrap(), &logs);
+        let url = format!("http://127.0.0.1:{port}/api/health");
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        assert_eq!(
+            probe_health(&client, &url).await,
+            200,
+            "agent listener was down\n{}",
+            logs.lock().unwrap()
+        );
+        let child = owned.0.as_mut().unwrap();
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "agent listener process exited on the host signal\n{}",
+            logs.lock().unwrap()
+        );
+        assert_eq!(
+            probe_health(&client, &url).await,
+            200,
+            "agent listener stopped on the host signal\n{}",
+            logs.lock().unwrap()
+        );
+        use std::io::Write;
+        writeln!(stdin, "stop").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owner shutdown did not finish\n{}",
+                logs.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        owned.0.take();
+        assert!(
+            status.success(),
+            "owner shutdown failed {status}\n{}",
+            logs.lock().unwrap()
+        );
+        let mut down = false;
+        for _ in 0..50 {
+            if client.get(&url).send().await.is_err() {
+                down = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(down, "owner shutdown left the agent listener up");
+    }
+
+    #[cfg(unix)]
+    struct KillChild(Option<std::process::Child>);
+
+    #[cfg(unix)]
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.as_mut() {
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn drain_test_pipe(
+        mut pipe: impl std::io::Read + Send + 'static,
+        slot: std::sync::Arc<std::sync::Mutex<String>>,
+    ) {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            loop {
+                match std::io::Read::read(&mut pipe, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => slot
+                        .lock()
+                        .unwrap()
+                        .push_str(&String::from_utf8_lossy(&buf[..n])),
+                }
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    fn wait_agent_port(
+        path: &std::path::Path,
+        child: &mut std::process::Child,
+        logs: &std::sync::Mutex<String>,
+    ) -> u16 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(port) = text.trim().parse::<u16>() {
+                    return port;
+                }
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!(
+                    "agent listener exited {status} before it was ready\n{}",
+                    logs.lock().unwrap()
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent listener did not publish its port\n{}",
+                logs.lock().unwrap()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    async fn probe_health(client: &reqwest::Client, url: &str) -> u16 {
+        let mut status = 0;
+        for _ in 0..50 {
+            if let Ok(response) = client.get(url).send().await {
+                status = response.status().as_u16();
+                if status == 200 {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        status
+    }
+
+    #[cfg(unix)]
+    async fn agent_listener_child() {
+        assert!(
+            server_stop_signal(true).unwrap().is_none(),
+            "agents_only must leave host stop signals to its owner"
+        );
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("the host can watch SIGTERM");
+        tokio::spawn(async move {
+            loop {
+                if term.recv().await.is_none() {
+                    break;
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(start_server_with_sessions(ServerConfig {
+            runtime,
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            namespace_store: None,
+            provider_registry: None,
+            audit_log: None,
+            identity_state: None,
+            docs_dir: None,
+            addr: "127.0.0.1:1".to_string(),
+            capsule_dir: None,
+            data_dir: None,
+            local_apps_dir: None,
+            tls_config: None,
+            supervisor: None,
+            ready_tx: Some(ready_tx),
+            attach_secret: None,
+            host_helpers: Vec::new(),
+            agents_only: true,
+            listener: Some(listener),
+        }));
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await;
+        assert!(
+            ready.ok().and_then(Result::ok).is_some(),
+            "the agent listener did not become ready"
+        );
+        std::fs::write(
+            std::env::var_os("ELASTOS_AGENT_LISTENER_PORT").unwrap(),
+            port.to_string(),
+        )
+        .unwrap();
+        let owner = tokio::task::spawn_blocking(|| {
+            use std::io::BufRead;
+            let mut line = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut line);
+            line
+        });
+        tokio::pin!(task);
+        tokio::select! {
+            line = owner => {
+                assert!(
+                    line.expect("owner pipe").starts_with("stop"),
+                    "the owner did not stop the agent listener"
+                );
+            }
+            result = &mut task => panic!("agent listener stopped before its owner: {result:?}"),
+        }
+        task.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await;
+        drop(dir);
     }
 
     struct AbortOnDrop(tokio::task::AbortHandle);

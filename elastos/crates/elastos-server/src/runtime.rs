@@ -2810,6 +2810,8 @@ impl Runtime {
         pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
         data_dir: std::path::PathBuf,
     ) {
+        let gate = crate::provider_access_gate(registry.clone(), data_dir.clone()).await;
+        self.set_access_gate(gate).await;
         wire_home_runtime(&data_dir, &self.plan_book);
         #[cfg(test)]
         self.set_plant_dir_for_test(&data_dir);
@@ -2851,13 +2853,12 @@ impl Runtime {
             let bridge_call: BridgeHostcallAsync =
                 Arc::new(move |line, capsule_id, principal_id| {
                     let ctx = Self::component_bridge_context(&tables, capsule_id, principal_id);
-                    let line = line.to_string();
                     let launch_provider = launch_provider.clone();
                     Box::pin(async move {
                         let component = launch_provider.upgrade();
                         let response =
                             crate::resource_bridge::handle_component_resource_request_with_launch(
-                                &line,
+                                line,
                                 ctx,
                                 component.as_deref(),
                             )
@@ -2865,13 +2866,6 @@ impl Runtime {
                             .map_err(|err| err.to_string())?;
                         serde_json::to_string(&response).map_err(|err| err.to_string())
                     })
-                        as std::pin::Pin<
-                            Box<
-                                dyn std::future::Future<
-                                        Output = std::result::Result<String, String>,
-                                    > + Send,
-                            >,
-                        >
                 });
             let bridge_for_v1 = bridge_call.clone();
             component.set_bus_hostcall_async(bridge_call);

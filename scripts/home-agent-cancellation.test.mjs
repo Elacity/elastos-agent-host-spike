@@ -1200,6 +1200,25 @@ test("saved model_busy lastTurn shows Busy after restore", () => {
   assert.doesNotMatch(status.textContent, /Model run failed/);
 });
 
+test("www refusals point to Web access when only the saved error code remains", () => {
+  const sentence = "The Home owner turned off web access for this service. It can be turned back on in System > Models > Web access.";
+  assert.equal(controller.CARRIER_WWW_UNAVAILABLE_MESSAGE, sentence);
+  // Refused before sending (403 refusal) and cut off mid-reply (stream marker)
+  // both reach the page as carrier_www_unavailable and show one sentence.
+  for (const message of [undefined, sentence]) {
+    assert.equal(controller.formatStreamError({ code: "carrier_www_unavailable", message }), sentence);
+  }
+  const { ctx, status } = streamControllerFixture();
+  ctx.sessions[0] = recoverStalePersistedTurn({
+    id: "one", title: "Web access", group: "Today",
+    messages: [{ role: "user", text: "Hello", modelText: "Hello" }],
+    lastTurn: { state: "failed", error: "carrier_www_unavailable", providerRunId: "run-www", completedAt: 1 },
+  });
+  controller.renderActiveSession();
+  assert.equal(status.textContent, sentence);
+  assert.doesNotMatch(status.textContent, /Model run failed/);
+});
+
 test("a reply cut off by End says so live and after restore", () => {
   const message = "Hosted access ended during this reply. Approve the new request in Inbox to use it again.";
   assert.equal(controller.formatStreamError({
