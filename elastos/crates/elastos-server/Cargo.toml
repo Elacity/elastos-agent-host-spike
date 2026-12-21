@@ -24,7 +24,6 @@ elastos-storage = { path = "../elastos-storage" }
 elastos-compute = { path = "../elastos-compute" }
 elastos-tls = { path = "../elastos-tls" }
 elastos-identity = { path = "../elastos-identity" }
-elastos-module-record = { path = "../elastos-module-record" }
 elastos-wallet-contract = { path = "../elastos-wallet-contract" }
 elastos-protected-content-runtime = { path = "../elastos-protected-content-runtime" }
 elastos-protected-content-rights = { path = "../elastos-protected-content-rights" }

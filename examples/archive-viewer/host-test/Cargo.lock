@@ -1541,10 +1541,12 @@ dependencies = [
  "elastos-common",
  "elastos-frame-rules",
  "elastos-guest",
+ "elastos-module-record",
  "serde_json",
  "tokio",
  "tracing",
  "uuid",
+ "wasmparser 0.254.2",
  "wasmtime",
 ]
 
