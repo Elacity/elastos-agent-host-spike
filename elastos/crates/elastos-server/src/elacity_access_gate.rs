@@ -247,6 +247,7 @@ mod quantities {
 #[cfg(unix)]
 pub(crate) mod managed {
     use super::*;
+    use crate::api::viewer_gateway::CAPSULE_LAUNCH_TIMEOUT;
     use crate::runtime_control as control;
     use aes_gcm::{
         aead::{Aead, Payload},
@@ -430,17 +431,15 @@ pub(crate) mod managed {
                     .build()
                     .ok()
             });
-        // Budget 30s each for the chain and wallet lists, two sequential
-        // ownership reads (RIGHTS_READ_BUDGET, 20s each) and 5s overhead.
-        // All 16 wallets share one 105s HTTP deadline. Slow lists or later
-        // reads can still time out as Unavailable. This leaves 15s of the
-        // 120s startup budget (RUNTIME_READY_TIMEOUT) for other work.
+        // Resident and content launches wait 70s. Both lists and all wallet
+        // reads share 60s, leaving 10s for other launch work and the reply.
+        // A slow lookup returns Unavailable even if a later wallet would grant.
         Some(
             CLIENT
                 .as_ref()?
                 .post(url)
                 .body(request)
-                .timeout(Duration::from_secs(105)),
+                .timeout(CAPSULE_LAUNCH_TIMEOUT - Duration::from_secs(10)),
         )
     }
 
@@ -475,23 +474,35 @@ pub(crate) mod managed {
     async fn auditmed_gateway_leaves_time_for_start() {
         let url = format!("http://[::1]:1234{PATH}").parse().unwrap();
         let request = check_request(url, vec![1]).unwrap().build().unwrap();
-        assert_eq!(request.timeout(), Some(&Duration::from_secs(105)));
-        assert!(request.timeout().unwrap() < &control::RUNTIME_READY_TIMEOUT);
+        assert!(request.timeout().unwrap() < &CAPSULE_LAUNCH_TIMEOUT);
+        assert_eq!(request.timeout(), Some(&Duration::from_secs(60)));
         // Stall connection setup without opening a socket. Bound the test
-        // at 106s of virtual time, one second beyond the request deadline.
+        // at 61s of virtual time, one second beyond the request deadline.
         let stalled = tower::ServiceBuilder::new().map_future(|connect| async move {
             std::future::pending::<()>().await;
             connect.await
         });
         let client = crate::tls_provider::reqwest_client_builder()
             .no_proxy()
+            .connector_layer(stalled.clone())
+            .build()
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(61), client.execute(request)).await;
+        assert!(result.unwrap().unwrap_err().is_timeout());
+        assert_eq!(start.elapsed().as_secs(), 60);
+
+        // Exercise the shared outer client too. A missing timeout must fail by 71s.
+        let launch = crate::api::viewer_gateway::capsule_launch_client_builder()
+            .no_proxy()
             .connector_layer(stalled)
             .build()
             .unwrap();
         let start = tokio::time::Instant::now();
-        let result = tokio::time::timeout(Duration::from_secs(106), client.execute(request)).await;
+        let send = launch.post("http://[::1]:1234/api/launch/open").send();
+        let result = tokio::time::timeout(Duration::from_secs(71), send).await;
         assert!(result.unwrap().unwrap_err().is_timeout());
-        assert_eq!(start.elapsed().as_secs(), 105);
+        assert_eq!(start.elapsed().as_secs(), CAPSULE_LAUNCH_TIMEOUT.as_secs());
     }
 
     #[cfg(test)]
@@ -500,8 +511,18 @@ pub(crate) mod managed {
         use tokio::{io::AsyncReadExt, net::TcpListener, time};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}{PATH}", listener.local_addr().unwrap());
-        let send = post_check(url.parse().unwrap(), vec![1]);
+        let home = tempfile::tempdir().unwrap();
+        let coords = serde_json::from_value(json!({
+            "pid":std::process::id(), "runtime_kind":"gateway",
+            "api_url":format!("http://{}", listener.local_addr().unwrap()),
+            "attach_secret":hex::encode(rand::random::<[u8; 32]>()),
+        }))
+        .unwrap();
+        control::write_runtime_coords(&control::gateway_runtime_coord_path(home.path()), &coords)
+            .unwrap();
+        let gateway = Gateway(home.path().into());
+        let query = super::tests::paid_query();
+        let send = gateway.check_access(&query);
         tokio::pin!(send);
         // Wait up to 5 real seconds for the POST, then advance only Tokio time.
         let receive = async {
@@ -517,12 +538,12 @@ pub(crate) mod managed {
         };
         time::pause();
         let start = time::Instant::now();
-        // The 106s test deadline must outlast the 105s HTTP timeout.
-        assert!(time::timeout(Duration::from_secs(106), send)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(start.elapsed() >= Duration::from_secs(100));
+        // The 61s test deadline outlasts the 60s HTTP timeout.
+        assert_eq!(
+            time::timeout(Duration::from_secs(61), send).await.unwrap(),
+            Err(Unavailable("Home could not answer the rights check".into()))
+        );
+        assert!(start.elapsed() >= Duration::from_secs(55));
     }
 
     #[async_trait]
@@ -552,7 +573,7 @@ mod tests {
         chains: Value,
         accounts: Value,
         answers: Value,
-        slow: bool,
+        list_delay_secs: Option<u64>,
         calls: AtomicUsize,
         lists: AtomicUsize,
     }
@@ -564,7 +585,7 @@ mod tests {
                 "address":ADDRESS,"proof_type":"managed_evm","proof_binding_id":"proof:managed:1",
                 "revoked_at":null,"label":"Ada: wallet 🪙"}]),
             answers: json!([true]),
-            slow: false,
+            list_delay_secs: None,
             calls: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
         }
@@ -582,10 +603,9 @@ mod tests {
             unreachable!()
         }
         async fn send_raw(&self, q: &Value) -> Result<Value, ProviderError> {
-            if self.slow {
-                // Use 29s of each list allowance and 19s per ownership read.
+            if let Some(delay) = self.list_delay_secs {
                 let seconds = match q["op"].as_str().unwrap() {
-                    "networks" | WALLET_BUS_OPERATION => 29,
+                    "networks" | WALLET_BUS_OPERATION => delay,
                     _ => 19,
                 };
                 tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
@@ -729,7 +749,7 @@ mod tests {
         );
     }
 
-    fn paid_query() -> AccessQuery {
+    pub(super) fn paid_query() -> AccessQuery {
         AccessQuery {
             principal_id: PERSON.into(),
             session: None,
@@ -1076,12 +1096,23 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn auditmed_gateway_allows_later_wallet_grant() {
+        // Two 9s lists and two 19s ownership reads fit within 60s.
+        later_wallet(9, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auditmed_gateway_stops_waiting_for_a_late_grant() {
+        // Two 29s lists and two 19s reads need 96s, beyond launch.
+        later_wallet(29, true).await;
+    }
+
+    async fn later_wallet(list_delay_secs: u64, late: bool) {
         use tokio::time::{timeout, Duration, Instant};
 
         let home = home_with_profile();
         let did = load_runtime_custody_profile_did(home.path(), PERSON).unwrap();
         let mut providers = wallets(2);
-        providers.slow = true;
+        providers.list_delay_secs = Some(list_delay_secs);
         providers.answers = json!([false, true]);
         let pair = Arc::new(providers);
         let registry = registered_pair(&pair, BOTH).await;
@@ -1093,15 +1124,22 @@ mod tests {
             .unwrap();
         // Run the gateway's local check under the actual child request deadline.
         let start = Instant::now();
-        let result = timeout(
-            *request.timeout().unwrap(),
-            gate.check_access(&paid_query()),
-        )
-        .await;
-        assert_eq!(result.unwrap(), Ok(expected_grant(did)));
+        let query = paid_query();
+        let check = gate.check_access(&query);
+        tokio::pin!(check);
+        let result = timeout(*request.timeout().unwrap(), &mut check).await;
+        let grant = if late {
+            assert!(result.is_err());
+            assert_eq!(start.elapsed().as_secs(), 60);
+            // Finish the local check separately to prove the late grant was real.
+            timeout(Duration::from_secs(40), check).await.unwrap()
+        } else {
+            result.unwrap()
+        };
+        assert_eq!(grant, Ok(expected_grant(did)));
         assert_eq!(pair.lists.load(Ordering::SeqCst), 1);
         assert_eq!(pair.calls.load(Ordering::SeqCst), 2);
-        assert!(start.elapsed() >= Duration::from_secs(96));
+        assert!(start.elapsed() >= Duration::from_secs(if late { 96 } else { 56 }));
     }
 
     #[tokio::test]

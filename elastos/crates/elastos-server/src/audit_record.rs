@@ -237,8 +237,11 @@ fn closed(root: &Path) -> Result<(), AuditRecordError> {
         }
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             let end = trimmed.trim_start_matches(trimmed.as_bytes()[0] as char);
-            fence = Some(&trimmed[..trimmed.len() - end.len()]);
-            continue;
+            // A backtick in the info string rules out a backtick fence.
+            if trimmed.starts_with('~') || !end.contains('`') {
+                fence = Some(&trimmed[..trimmed.len() - end.len()]);
+                continue;
+            }
         }
         let words = line.split_whitespace().collect::<Vec<_>>();
         let line = words.join(" ").to_ascii_lowercase();
@@ -281,7 +284,11 @@ fn closed(root: &Path) -> Result<(), AuditRecordError> {
         });
         let urgent = unsafe_field
             || (clean.contains('|') && clean.split('|').any(|cell| serious(leading_word(cell))))
-            || clean.split(['[', ']', '(', ')']).any(serious)
+            || clean.split(['[', ']', '(', ')']).any(|field| {
+                // Allow status notes after a label, but keep "High throughput" as prose.
+                let severity = field.split([',', ':', ';', '—', '–']).next().unwrap_or("");
+                serious(severity.split(" - ").next().unwrap_or(""))
+            })
             || label
                 .split([':', ']', ')', '—', '–', '-'])
                 .next()
@@ -649,9 +656,41 @@ mod tests {
     }
 
     #[test]
+    fn auditmed_inline_backticks_do_not_hide_open_findings() {
+        let (dir, record) = setup();
+        let verify = |section: &str| {
+            fs::write(
+                dir.path().join("SECURITY.md"),
+                format!("## Open Findings\n{section}"),
+            )
+            .unwrap();
+            check(dir.path(), &record).err().map(|e| e.0)
+        };
+        // Only the last three lines form a code block.
+        assert_eq!(
+            verify("```foo```\nSeverity: High\n```\n```bar```\n```"),
+            Some("A required fix is still open")
+        );
+        assert_eq!(verify("```Ada: review 📋```\nSeverity: Low"), None);
+        assert_eq!(verify("~~~example `a`\nSeverity: Critical\n~~~"), None);
+        assert_eq!(verify("````md\n```\nSeverity: High\n````"), None);
+    }
+
+    #[test]
     fn auditmed_annotated_open_severity() {
         let (dir, record) = setup();
         for (finding, allowed) in [
+            ("### Issue (High, open)", false),
+            ("- Issue [**cRiTiCaL**: pending]", false),
+            ("### Issue (HIGH — open)", false),
+            ("### Issue (High; pending)", false),
+            ("### Issue (Critical - pending)", false),
+            ("### Issue (Highs, open)", true),
+            ("### Issue (highPriority, open)", true),
+            ("### Issue (High-speed read)", true),
+            ("### Issue (High throughput)", true),
+            ("### Issue [Highlighter: 📋]", true),
+            ("### Issue (Medium, formerly High)", true),
             ("- Issue 5: Severity: High (open)", false),
             ("- Issue 5: **Severity:** Critical, **Status:** Open", false),
             ("- Issue 5: Severity = hIgH: pending", false),
