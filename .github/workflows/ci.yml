@@ -3193,13 +3193,13 @@ jobs:
           fi
 
   # The released Linux binaries are static musl; the engine they start is not.
-  # This builds that exact shape and proves the box on both chip families. The
-  # cold static build is long, so it runs only after a merge.
+  # This builds that shape with the shipped release profile and proves the box on
+  # both chip families. The cold build is long, so it runs only after a merge.
   engine-box-static:
     name: engine-box-static (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    timeout-minutes: 120
+    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+    timeout-minutes: 200
     needs: [engine-llama-amd64, engine-llama-arm64]
     strategy:
       fail-fast: false
@@ -3210,8 +3210,6 @@ jobs:
     env:
       CI_APT_PACKAGES: musl-tools
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -3228,7 +3226,7 @@ jobs:
           name: llama-${{ matrix.arch }}-bundle
           path: ${{ runner.temp }}/llama-bundle
       - name: build the static release binaries
-        timeout-minutes: 80
+        timeout-minutes: 150
         env:
           TARGET: ${{ matrix.target }}
         run: |
