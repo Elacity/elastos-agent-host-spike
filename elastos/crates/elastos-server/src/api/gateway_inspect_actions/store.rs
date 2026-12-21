@@ -413,6 +413,7 @@ fn load_inspect_action_records_skipping_unreadable(
     Ok(records)
 }
 
+#[cfg(unix)]
 pub(super) fn load_agent_plan_records(
     data_dir: &Path,
 ) -> anyhow::Result<Vec<InspectActionRequestRecord>> {
@@ -477,6 +478,7 @@ pub(super) fn mark_plan_audit_recorded(data_dir: &Path, request_id: &str) -> any
     write_inspect_action_record_unlocked(data_dir, &record)
 }
 
+#[cfg(unix)]
 pub(super) fn set_agent_plan_status(
     data_dir: &Path,
     request_id: &str,

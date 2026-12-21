@@ -43,6 +43,7 @@ use url::form_urlencoded;
 
 #[path = "gateway_agents.rs"]
 mod gateway_agents;
+#[cfg(unix)]
 pub(in crate::api) use gateway_agents::finish_task_ended;
 pub(in crate::api) use gateway_agents::stop_agents_after_admin_lost;
 #[path = "gateway_assistant.rs"]
@@ -124,6 +125,7 @@ pub(crate) use gateway_inspect_actions::deny_agent_plan_request;
 #[cfg(all(test, unix))]
 pub(in crate::api) use gateway_inspect_actions::dispatch_approved_agent_plan;
 pub(crate) use gateway_inspect_actions::expire_pending_agent_plans;
+#[cfg(unix)]
 pub(crate) use gateway_inspect_actions::reconcile_lost_plan_receipts;
 pub(crate) use gateway_inspect_actions::submit_pending_agent_plan;
 #[cfg(all(test, unix))]
