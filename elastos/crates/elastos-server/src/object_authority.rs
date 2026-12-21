@@ -1,4 +1,4 @@
-//! Prepared object authority contract. Production retains its existing authority.
+//! Runtime supplies the stored root and access for each object request.
 //!
 //! Runtime owns principal/root resolution and supplies the envelope over its
 //! trusted channel. Parsing checks that assertion; it does not authenticate a
@@ -23,6 +23,8 @@ pub struct ObjectAuthorityV1 {
     principal_id: String,
     root: String,
     access: Access,
+    #[cfg(unix)]
+    pub(crate) bound_key: Option<zeroize::Zeroizing<[u8; 32]>>,
 }
 
 #[derive(Deserialize)]
@@ -58,8 +60,8 @@ pub enum ContentProtection<'a> {
 }
 
 /// Which access the envelope grants, so a store classifies without reading
-/// error text. Test-only until the protected store lands.
-#[cfg(all(test, unix))]
+/// error text.
+#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AuthorityAccess {
     Metadata,
@@ -128,6 +130,8 @@ impl ObjectAuthorityV1 {
             principal_id: wire.principal_id,
             root: wire.root,
             access: wire.access,
+            #[cfg(unix)]
+            bound_key: None,
         })
     }
 
@@ -139,12 +143,20 @@ impl ObjectAuthorityV1 {
         &self.root
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(unix)]
     pub(crate) fn access_kind(&self) -> AuthorityAccess {
         match self.access {
             Access::Metadata {} => AuthorityAccess::Metadata,
             Access::StoredUnprotected {} => AuthorityAccess::StoredUnprotected,
             Access::Protected { .. } => AuthorityAccess::Protected,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn key_id(&self) -> Option<&str> {
+        match &self.access {
+            Access::Protected { data_key_id } => Some(data_key_id),
+            _ => None,
         }
     }
 

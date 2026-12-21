@@ -261,6 +261,18 @@ struct PrincipalRootView<'a> {
     principals: PrincipalView,
 }
 
+/// Resolve both decisions from the same verified sign-in record.
+#[cfg(unix)]
+pub(crate) fn object_root(
+    dir: &Path,
+    id: &str,
+) -> anyhow::Result<(ResolvedPrincipalRoot, Option<PrincipalRootProtectionV1>)> {
+    let view = PrincipalRootView::read(dir)?;
+    let root = ResolvedPrincipalRoot::from_view(&view, id)?;
+    let protection = view.protection(id, root.localhost_root())?;
+    Ok((root, protection))
+}
+
 impl<'a> PrincipalRootView<'a> {
     fn read(data_dir: &'a Path) -> anyhow::Result<Self> {
         Self::read_from(data_dir, data_dir)

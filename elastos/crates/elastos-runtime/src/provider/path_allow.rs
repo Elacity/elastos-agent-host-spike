@@ -28,12 +28,11 @@ pub(crate) struct HelperConfinement {
 
 /// Object file roots. The seatbelt parameter is the first name. The directory
 /// is the second. Seatbelt parameter names cannot contain `/`, so
-/// `ElastOS_System` is the parameter for `ElastOS/System` and `LibraryIndex`
+/// `LibraryIndex`
 /// is the parameter for `ElastOS/SystemServices/Library`.
 ///
 /// `Users` and `UsersAI` hold caller-chosen object names and stay writable.
-/// `ElastOS/System` is read-only, including `ElastOS/System/Auth`: the helper
-/// reads auth state and the recovery key and does not write them. The
+/// Runtime owns System and supplies each request's authority. The
 /// published-CID index under `ElastOS/SystemServices/Library` is the one
 /// SystemServices directory this helper may write. Home creates it before
 /// the helper starts and leaves it owner-only.
@@ -43,7 +42,6 @@ pub(crate) struct HelperConfinement {
 /// that grant on Linux. macOS adds a Seatbelt deny for that wallet directory
 /// after the `ElastOS` allow. The object helper does not grant `ElastOS`.
 const OBJECT_ROOTS: &[(&str, &str)] = &[
-    ("ElastOS_System", "ElastOS/System"),
     ("Users", "Users"),
     ("UsersAI", "UsersAI"),
     ("LibraryIndex", "ElastOS/SystemServices/Library"),
@@ -308,11 +306,7 @@ pub(super) fn render_with_plan(
         metadata_literals(data_dir)?
     };
     if matches!(provider, RuntimeProviderId::Object) && storage {
-        // The auth-state walk stats `ElastOS` on the way to `ElastOS/System/Auth`.
-        // That directory is not a root. A metadata literal lets the walk reject
-        // a symlink there. It does not grant the other children of `ElastOS`.
-        // Linux Landlock does not mediate stat, so the Landlock plan stays
-        // `ElastOS/System` and still cannot exclude a child of a granted directory.
+        // The index walk checks the ElastOS ancestor for symlinks.
         let elast = data_dir.join("ElastOS");
         if !metadata.iter().any(|path| path == &elast) {
             metadata.push(elast);
@@ -484,10 +478,7 @@ mod tests {
                 "localhost-provider",
                 elastos_common::localhost::FILE_BACKED_ROOTS,
             ),
-            (
-                "object-provider",
-                &["ElastOS_System", "Users", "UsersAI", "LibraryIndex"],
-            ),
+            ("object-provider", &["Users", "UsersAI", "LibraryIndex"]),
             ("chain-provider", &["chain-provider"]),
         ];
         let did = super::super::landlock_plan::build(
@@ -631,25 +622,15 @@ mod tests {
                 );
             }
             if *component_key == "object-provider" {
-                assert!(
-                    rendered.landlock.iter().any(
-                        |rule| rule.0 == "ElastOS_System" && rule.1.ends_with("ElastOS/System")
-                    ),
-                    "object grants ElastOS/System"
-                );
-                assert!(rendered
-                    .seatbelt
-                    .contains("(allow file-read* (subpath (param \"ElastOS_System\")))"));
-                assert!(!rendered
-                    .seatbelt
-                    .contains("file-write* (subpath (param \"ElastOS_System\"))"));
+                let system = data_dir.join("ElastOS/System");
                 assert!(
                     !rendered
                         .landlock
                         .iter()
-                        .any(|rule| rule.1 == data_dir.join("ElastOS")),
-                    "object no longer grants all of ElastOS"
+                        .any(|rule| { system.starts_with(&rule.1) || rule.1.starts_with(&system) }),
+                    "object reaches System"
                 );
+                assert!(!rendered.seatbelt.contains("ElastOS_System"));
             }
             assert_eq!(subpaths, *expected, "{component_key} seatbelt roots");
             assert_eq!(literals.first().copied(), Some("PROVIDER_EXECUTABLE"));
@@ -800,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn object_system_root_is_created_when_the_home_has_no_elastos_directory() {
+    fn object_creates_only_its_index_in_a_fresh_home() {
         use std::os::unix::fs::PermissionsExt;
         let held = tempfile::tempdir().expect("data directory");
         let data = held.path();
@@ -808,17 +789,15 @@ mod tests {
         std::fs::create_dir(data.join("UsersAI")).unwrap();
         assert!(!data.join("ElastOS").exists());
         let rendered = render("object-provider", data, Path::new(EXE), 5)
-            .expect("a missing ElastOS/System is created");
+            .expect("a missing Library index is created");
         let system = data.join("ElastOS/System");
-        let meta = std::fs::symlink_metadata(&system).unwrap();
-        assert!(meta.is_dir());
-        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        assert!(!system.try_exists().unwrap());
         let library = data.join("ElastOS/SystemServices/Library");
         let library_meta = std::fs::symlink_metadata(&library).unwrap();
         assert!(library_meta.is_dir());
         assert_eq!(library_meta.permissions().mode() & 0o777, 0o700);
         assert!(!data.join("ElastOS/SystemServices/Wallet").exists());
-        assert!(rendered.landlock.iter().any(|rule| rule.1 == system));
+        assert!(!rendered.landlock.iter().any(|rule| rule.1 == system));
         assert!(rendered.landlock.iter().any(|rule| rule.1 == library));
     }
 
@@ -1051,8 +1030,9 @@ mod tests {
                 rendered
                     .landlock
                     .iter()
-                    .any(|rule| file.starts_with(&rule.1) && rule.1 != data),
-                "{key} plan does not cover {} in {:?}",
+                    .any(|rule| file.starts_with(&rule.1) && rule.1 != data)
+                    == (key != "object-provider"),
+                "{key} wrong access to {} in {:?}",
                 file.display(),
                 rendered.landlock
             );

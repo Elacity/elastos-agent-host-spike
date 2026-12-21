@@ -45,7 +45,7 @@ pub enum SecurityCommand {
     Unlock,
     /// Lock Home
     Lock,
-    /// Wrap the recovery key and retain the object provider's copy
+    /// Wrap the recovery key and erase its plaintext file
     WrapKeys,
 }
 

@@ -177,7 +177,10 @@ fn change_keys(
     anyhow::ensure!((12..=128).contains(&phrase.chars().count()), LENGTH);
     let key = Zeroizing::new(phrase.to_owned());
     if wrap {
-        anyhow::ensure!(regular_file_present(&plain)?, NO_PLAINTEXT);
+        anyhow::ensure!(
+            regular_file_present(&plain)? || regular_file_present(&enc)?,
+            NO_PLAINTEXT
+        );
         return custody::wrap(dir, key, || {
             owner_session(dir, headers, true)
                 .map(|session| session.principal_id().to_owned())

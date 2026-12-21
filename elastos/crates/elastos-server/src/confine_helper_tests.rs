@@ -27,6 +27,28 @@ use std::path::{Path, PathBuf};
         )
     )
 ))]
+mod fixture {
+
+    use elastos_runtime::provider::Provider;
+    use std::sync::Arc;
+    pub(super) struct TestProvider(pub Arc<dyn Provider>);
+    impl TestProvider {
+        pub fn bridge(&self) -> &Arc<dyn Provider> {
+            &self.0
+        }
+    }
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 async fn spawn_confined_for_test(
     heavy: &crate::test_support::HeavyTestPermit,
     holds: &[std::sync::Arc<tempfile::TempDir>],
@@ -35,7 +57,7 @@ async fn spawn_confined_for_test(
     binary: &elastos_runtime::provider::CheckedExecutable,
     data: &Path,
     config: elastos_runtime::provider::BridgeProviderConfig,
-) -> Result<elastos_runtime::provider::Confined, elastos_runtime::provider::bridge::BridgeError> {
+) -> Result<fixture::TestProvider, elastos_runtime::provider::bridge::BridgeError> {
     let confined = crate::test_support::on_provider_runtime(
         elastos_runtime::provider::ProviderBridge::spawn_path_allow(
             component, authority, binary, data, config,
@@ -47,7 +69,18 @@ async fn spawn_confined_for_test(
     heavy.on_release(async move {
         bridge.shutdown().await.expect("confined provider cleanup");
     });
-    Ok(confined)
+    let provider = elastos_runtime::provider::CapsuleProvider::from_confined(
+        confined,
+        component.trim_end_matches("-provider"),
+    );
+    Ok(fixture::TestProvider(if component == "object-provider" {
+        std::sync::Arc::new(crate::library::ConfinedObjectProvider(
+            data.to_owned(),
+            provider,
+        ))
+    } else {
+        std::sync::Arc::new(provider)
+    }))
 }
 
 /// The binary Cargo would hand an integration test of this package, or the
@@ -177,7 +210,7 @@ async fn localhost_and_object_providers_work_inside_their_fences() {
     }
 
     async fn exchange(
-        bridge: &elastos_runtime::provider::ProviderBridge,
+        bridge: &std::sync::Arc<dyn elastos_runtime::provider::Provider>,
         request: serde_json::Value,
     ) -> serde_json::Value {
         bridge
@@ -438,7 +471,7 @@ async fn an_updated_home_reads_existing_files_through_the_fence() {
     }
 
     async fn exchange(
-        bridge: &elastos_runtime::provider::ProviderBridge,
+        bridge: &std::sync::Arc<dyn elastos_runtime::provider::Provider>,
         request: serde_json::Value,
     ) -> serde_json::Value {
         bridge
@@ -1357,8 +1390,8 @@ async fn musl_release_helpers_start_under_the_fence() {
     .await
     .unwrap_or_else(|err| panic!("musl object init failed: {err}"));
     assert!(
-        data.join("ElastOS/System").is_dir(),
-        "object start creates ElastOS/System when the Home has none"
+        !data.join("ElastOS/System").exists(),
+        "object start leaves System to Runtime"
     );
     let principal = "person:local:ada";
     let record = crate::auth::store_test_human_principal(&data, principal);
@@ -1699,7 +1732,7 @@ fn auth_record_paths(data: &Path) -> (PathBuf, PathBuf) {
     )
 ))]
 async fn exchange_ok(
-    bridge: &elastos_runtime::provider::ProviderBridge,
+    bridge: &std::sync::Arc<dyn elastos_runtime::provider::Provider>,
     request: serde_json::Value,
 ) -> serde_json::Value {
     use std::time::Duration;
@@ -1729,7 +1762,7 @@ async fn spawn_object(
     binary: &Path,
     data: &Path,
     did: &str,
-) -> elastos_runtime::provider::Confined {
+) -> fixture::TestProvider {
     let extra = crate::library::object_helper_init_extra(data, did).unwrap();
     let key = recovery_key_path(data);
     if key.exists() {
@@ -1899,7 +1932,7 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
     }
 
     async fn stat(
-        bridge: &elastos_runtime::provider::ProviderBridge,
+        bridge: &std::sync::Arc<dyn elastos_runtime::provider::Provider>,
         principal: &str,
         uri: &str,
     ) -> serde_json::Value {

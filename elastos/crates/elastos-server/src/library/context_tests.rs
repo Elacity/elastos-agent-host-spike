@@ -501,6 +501,12 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
     let root = protection.localhost_root.clone();
     let documents = format!("{root}/Documents");
     let uri = format!("{documents}/plain.txt");
+    let request = json!({"op":"read", "principal_id":principal, "uri":uri});
+    let mut wire = object_wire_request(dir.path(), request).unwrap();
+    let protected = LibraryContext::from_envelope(&wire).unwrap();
+    assert!(object_wire_request(dir.path(), wire.clone()).is_err());
+    wire["_runtime_object_key"] = json!(vec![0u8; 32]);
+    assert!(LibraryContext::from_envelope(&wire).is_err());
     let path = seed(dir.path(), &uri, b"plain bytes");
     let auth = make_auth_unreadable(dir.path());
     let context = LibraryContext::from_envelope(&envelope_request(
@@ -565,6 +571,12 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
     // An encrypted object under a plaintext authority is refused, never served.
     let sealed_uri = format!("{documents}/sealed.txt");
     let sealed = seed(dir.path(), &sealed_uri, b"");
+    let home = dir.path();
+    protected
+        .write(home, &sealed_uri, &sealed, b"test", false)
+        .unwrap();
+    assert_ne!(std::fs::read(&sealed).unwrap(), b"test");
+    assert_eq!(protected.read(home, &sealed_uri, &sealed).unwrap(), b"test");
     let key = [7u8; 32];
     let key_id = crate::auth::principal_data_key_id(&key);
     ObjectStore {

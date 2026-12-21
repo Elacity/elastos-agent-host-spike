@@ -144,10 +144,17 @@ pub(crate) fn ensure_regular_auth_parent(_data_dir: &Path, _parent: &Path) -> an
     Err(unsupported_on_this_platform())
 }
 
+// Runtime reads on behalf of the object helper keep its read-only rules.
+tokio::task_local! { pub(crate) static OBJECT_READ: (); }
+
+fn object_read() -> bool {
+    elastos_identity::object_helper_process() || OBJECT_READ.try_with(|_| ()).is_ok()
+}
+
 #[cfg(unix)]
 #[rustfmt::skip]
 pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> anyhow::Result<File> {
-    if elastos_identity::object_helper_process() && path.file_name().is_some_and(|n| n == "audit-chain-required.json.lock") {
+    if object_read() && path.file_name().is_some_and(|n| n == "audit-chain-required.json.lock") {
         // Runtime holds this lock while it writes both records. Before Runtime
         // makes it, the helper locks the Auth folder and skips relocking it
         // when reading the archive key.
@@ -487,6 +494,11 @@ fn secret_key_uid() -> anyhow::Result<libc::uid_t> {
 
 #[cfg(unix)]
 pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
+    open_key_file(path, false)
+}
+
+#[cfg(unix)]
+fn open_key_file(path: &Path, erase: bool) -> anyhow::Result<File> {
     let remedy = || {
         format!(
             "Check ownership of {} and set permissions to 0600",
@@ -494,7 +506,7 @@ pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
         )
     };
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(true).write(erase);
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = options
         .open(path)
@@ -502,10 +514,7 @@ pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
     let uid = secret_key_uid()?;
     let inspect = || check_secret_key_metadata(&file.metadata()?, uid);
     let mode = inspect().with_context(remedy)?;
-    if mode == 0o644
-        && path.ends_with("recovery-archive.key")
-        && !elastos_identity::object_helper_process()
-    {
+    if mode == 0o644 && path.ends_with("recovery-archive.key") && !object_read() {
         set_open_secret_file_permissions(&file).with_context(remedy)?;
         anyhow::ensure!(inspect().with_context(remedy)? == 0o600, "{}", remedy());
         tracing::warn!("Runtime restored permissions 0600 on the recovery archive key");
@@ -517,20 +526,43 @@ pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
 
 #[cfg(unix)]
 pub(crate) fn verify_retained_archive_key(path: &Path, expected: &[u8; 32]) -> anyhow::Result<()> {
-    use subtle::ConstantTimeEq;
     let parent = open_auth_directory(path.parent().context("missing key directory")?)?;
-    let mut file = open_secret_key(path)?;
+    verify_archive_key(path, expected, &parent, false)
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_archive_key(
+    path: &Path,
+    expected: &[u8; 32],
+    parent: &File,
+    erase: bool,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt;
+    use subtle::ConstantTimeEq;
+    let mut file = open_key_file(path, erase)?;
     let m = nix::sys::stat::fstat(&file)?;
     anyhow::ensure!(m.st_size == 32, "invalid recovery archive key length");
     let mut bytes = zeroize::Zeroizing::new([0; 32]);
     file.read_exact(&mut *bytes)?;
     anyhow::ensure!(bool::from(expected.ct_eq(&*bytes)), "archive keys differ");
     let name = path.file_name().context("missing key name")?;
-    let entry = nix::sys::stat::fstatat(&parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    let entry = nix::sys::stat::fstatat(parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
     anyhow::ensure!(
         entry.st_dev == m.st_dev && entry.st_ino == m.st_ino,
         "the recovery archive key file changed during the check"
     );
+    if erase {
+        file.write_all_at(&[0; 32], 0)?;
+        file.sync_all()?;
+        let current =
+            nix::sys::stat::fstatat(parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        anyhow::ensure!(
+            current.st_dev == m.st_dev && current.st_ino == m.st_ino && current.st_nlink == 1,
+            "the recovery archive key file changed during the check"
+        );
+        nix::unistd::unlinkat(parent, name, nix::unistd::UnlinkatFlags::NoRemoveDir)?;
+        parent.sync_all()?;
+    }
     Ok(())
 }
 
@@ -574,7 +606,7 @@ pub(crate) fn write_secret_bytes_atomic(
     path: &Path,
     bytes: &[u8],
 ) -> anyhow::Result<Option<RegularFileIdentity>> {
-    if elastos_identity::object_helper_process() && auth_sign_in_family(path) {
+    if object_read() && auth_sign_in_family(path) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let checkpoint = name == "audit-chain-required.json"
             || (name.starts_with(".audit-chain-required.json.") && name.ends_with(".tmp"));

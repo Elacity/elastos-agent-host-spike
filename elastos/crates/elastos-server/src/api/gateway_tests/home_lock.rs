@@ -601,6 +601,7 @@ async fn signed_cli_grant_operates_the_gateway_vault() {
     let token = super::issue_home_cli_launch_grant_for_context(dir, &context).unwrap();
     let plain = plain_key(dir);
     crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    let mut original = std::fs::File::open(&plain).unwrap();
     for (action, grant, expected) in [
         ("wrap-keys", "unsigned", StatusCode::FORBIDDEN),
         ("wrap-keys", &token, StatusCode::OK),
@@ -621,8 +622,8 @@ async fn signed_cli_grant_operates_the_gateway_vault() {
             .unwrap();
         assert_eq!(response.status(), expected, "{action}");
         assert_eq!(crate::HomeKeyVault::is_unlocked(dir), action == "unlock");
-        assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
         if expected.is_success() {
+            assert!(!plain.try_exists().unwrap(), "{action} kept plaintext");
             let status = crate::api::home_lock_gateway::home_lock_status(dir).unwrap();
             if action == "wrap-keys" {
                 let auth = crate::auth::load_auth_state(dir).unwrap();
@@ -632,9 +633,14 @@ async fn signed_cli_grant_operates_the_gateway_vault() {
                 crate::auth::verify_auth_audit_chain_ready(dir).unwrap();
             }
             assert_eq!(status.kek_backend, "passphrase-argon2id");
-            assert!(status.legacy_plaintext_keys_present);
+            assert!(!status.legacy_plaintext_keys_present);
+        } else {
+            assert_eq!(std::fs::read(&plain).unwrap(), [9u8; 32]);
         }
     }
+    let mut bytes = [1; 32];
+    std::io::Read::read_exact(&mut original, &mut bytes).unwrap();
+    assert!(bytes == [0; 32], "the original key was only unlinked");
 }
 
 #[tokio::test]

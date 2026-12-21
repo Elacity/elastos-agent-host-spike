@@ -441,20 +441,16 @@ pub(crate) fn wrap(
     let _guard = home_mutex(&LOCKS, dir)
         .lock()
         .map_err(|_| HomeVaultPoisonedError)?;
-    // The fenced object provider still opens the original. Custody verifies
-    // both keys on each retry and keeps the newly wrapped Home locked.
+    // Lock order: Home, Auth directory, vault. Release the directory before audit.
     let owner = authorize()?;
     let check = || {
         ensure!(authorize()? == owner, "Home owner changed");
         Ok(())
     };
-    drop(crate::auth::recovery_archive_custody::unlock(
-        dir,
-        backend,
-        Some(&check),
-        false,
-    )?);
+    let (vault, directory) =
+        crate::auth::recovery_archive_custody::unlock(dir, backend, Some(&check), false)?;
     let was_open = HomeKeyVault::remove(&home_key(dir));
+    crate::auth::recovery_archive_custody::finish_wrap(dir, vault, directory)?;
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
     if was_open {
         record_home_audit(

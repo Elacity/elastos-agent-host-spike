@@ -794,6 +794,72 @@ struct LoadedRuntimeCustodyPublishInput {
     pool_did: Option<String>,
 }
 
+/// Build the assertion only after the closed request schema rejects caller
+/// authority. The private pipe receives one root key, never the archive key.
+#[cfg(unix)]
+fn object_wire_request(dir: &Path, mut request: Value) -> anyhow::Result<Value> {
+    use crate::auth::principal_root_data_key_from_protection as root_key;
+    let typed = ObjectProviderRequest::deserialize(&request)?;
+    let id = typed.principal_id();
+    let (root, protection) = crate::auth::reads::object_root(dir, id)?;
+    let access = if matches!(typed, ObjectProviderRequest::Roots { .. }) {
+        json!({"mode":"metadata"})
+    } else if let Some(protection) = protection {
+        let key = zeroize::Zeroizing::new(root_key(dir, &protection)?);
+        request["_runtime_object_key"] = json!(*key);
+        json!({"mode":"protected", "data_key_id":protection.data_key_id})
+    } else {
+        json!({"mode":"stored_unprotected"})
+    };
+    request["_runtime_object_authority"] = json!({
+        "schema":"elastos.object-authority/v1", "version":1,
+        "principal_id":id, "root":root.localhost_root(), "access":access
+    });
+    LibraryContext::from_envelope(&request)?;
+    Ok(request)
+}
+
+#[cfg(unix)]
+pub struct ConfinedObjectProvider(pub PathBuf, pub elastos_runtime::provider::CapsuleProvider);
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl Provider for ConfinedObjectProvider {
+    fn name(&self) -> &'static str {
+        self.1.name()
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        self.1.schemes()
+    }
+    async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.1.handle(request).await
+    }
+    async fn shutdown(&self) -> Result<(), ProviderError> {
+        self.1.shutdown().await
+    }
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        self.send_raw_fenced(request, None).await
+    }
+    async fn send_raw_fenced(
+        &self,
+        request: &Value,
+        fence: Option<elastos_runtime::provider::dispatch::DispatchFence>,
+    ) -> Result<Value, ProviderError> {
+        let dir = self.0.clone();
+        let request = request.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            crate::auth_state_files::OBJECT_READ
+                .sync_scope((), || object_wire_request(&dir, request))
+        })
+        .await
+        .map_err(|e| ProviderError::Provider(e.to_string()))?;
+        match prepared {
+            Ok(wire) => self.1.send_raw_fenced(&wire, fence).await,
+            Err(error) => Ok(provider_error_from("object_authority_refused", &error)),
+        }
+    }
+}
+
 pub struct ObjectProvider {
     data_dir: PathBuf,
     registry: Weak<ProviderRegistry>,
@@ -936,12 +1002,20 @@ impl Provider for ObjectProvider {
 /// because the current stdio provider ABI has no provider-to-provider
 /// invocation channel.
 pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> Value {
-    let request = match serde_json::from_value::<ObjectProviderRequest>(request.clone()) {
+    let helper = elastos_identity::object_helper_process();
+    let mut body = request.clone();
+    if helper {
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("_runtime_object_authority");
+            fields.remove("_runtime_object_key");
+        }
+    }
+    let parsed = match serde_json::from_value::<ObjectProviderRequest>(body) {
         Ok(request) => request,
         Err(err) => return provider_error("invalid_request", &err.to_string()),
     };
 
-    let result = match request {
+    let result = match parsed {
         ObjectProviderRequest::Publish { .. }
         | ObjectProviderRequest::Unpublish { .. }
         | ObjectProviderRequest::Repair { .. }
@@ -957,6 +1031,9 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> V
         | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
             "library content operation requires Runtime content coordinator"
         )),
+        #[cfg(unix)]
+        operation if helper => LibraryContext::from_envelope(request)
+            .and_then(|context| handle_library_request_in_context(data_dir, &context, operation)),
         request => handle_library_request(data_dir, request),
     };
 

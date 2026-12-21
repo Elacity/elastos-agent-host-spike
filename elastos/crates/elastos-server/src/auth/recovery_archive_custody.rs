@@ -1,6 +1,5 @@
 //! Runtime reads a wrapped Home's archive key from its unlocked vault.
-//! The fenced object-provider reads the existing plaintext key until Unit 9
-//! supplies its data key from Runtime. Unit 10 removes the plaintext file.
+//! Explicit wrapping removes the verified plaintext under the directory lock.
 
 use super::*;
 use crate::auth_state_files::*;
@@ -72,6 +71,9 @@ pub(crate) fn existing_archive_key(dir: &Path) -> Result<Key> {
     if envelope_present(dir, &path.with_extension("key.enc"))? && !object_helper_process() {
         return HomeKeyVault::archive_key(dir);
     }
+    if OBJECT_READ.try_with(|_| ()).is_ok() && !path.try_exists()? {
+        anyhow::bail!(OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
+    }
     read_legacy(&path)
 }
 
@@ -86,6 +88,14 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
         return HomeKeyVault::archive_key(dir);
     }
     legacy_or_new(&path, true)
+}
+
+pub(crate) fn finish_wrap(dir: &Path, vault: HomeKeyVault, guard: File) -> Result<()> {
+    let path = recovery_archive_key_path(dir)?;
+    if observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
+        verify_archive_key(&path, &vault.archive, &guard, true)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn unlock(
@@ -150,7 +160,7 @@ pub(crate) fn unlock(
         );
         key
     };
-    if wrap_check.is_some() || observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
+    if wrap_check.is_none() && observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
         verify_retained_archive_key(&path, &archive)?;
     }
     Ok((
