@@ -1,2 +1,2 @@
 delta = 18
-reason = "CORE-2 A2 wipes the provider Init key and wire buffer, including old buffers released during growth"
+reason = "CORE-2 A2 S08 includes the Runtime changes that wipe the provider Init key and wire buffer, including allocations released during buffer growth"
