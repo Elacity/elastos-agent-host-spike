@@ -613,18 +613,22 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused() {
-        use std::io::Read;
-        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
         use std::time::{Duration, Instant};
         let key = [0x54; 32];
         let dir = tempfile::tempdir().unwrap();
         let state = saved_state(dir.path(), &key).await;
         let (_, _, token) = seed(&state, "session-a").await;
-        // The store's save opens this name to write it; as a FIFO it holds
-        // the save there until it is opened to read.
-        let fifo = capability_store_dir(dir.path()).join("revoked_tokens.tmp");
-        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // The store's save locks the capability store directory before writing
+        // `revoked_tokens.tmp`; holding an exclusive lock on that directory
+        // holds the save after `keep_pending` writes `pending_revocations` and
+        // before `revoked_tokens` is saved.
+        let store_dir_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(capability_store_dir(dir.path()))
+            .unwrap();
+        store_dir_lock.lock().unwrap();
         let pending = state.pending_store.clone();
         let manager = state.capability_manager.clone();
         let home = dir.path().to_path_buf();
@@ -643,10 +647,15 @@ mod tests {
         });
         let start = Instant::now();
         while !pending_list(dir.path()).contains(token.id())
+            && !end.is_finished()
             && start.elapsed() < Duration::from_secs(5)
         {
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            pending_list(dir.path()).contains(token.id()),
+            "the pending list recorded the token before the store save"
+        );
         assert!(!end.is_finished(), "the end is held in the store save");
         let crashed = tempfile::tempdir().unwrap();
         let copy = capability_store_dir(crashed.path());
@@ -657,10 +666,9 @@ mod tests {
                 std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
             }
         }
-        let mut written = Vec::new();
-        let mut save = std::fs::File::open(&fifo).unwrap();
-        save.read_to_end(&mut written).unwrap();
+        drop(store_dir_lock);
         let settled = end.join().unwrap();
+        assert_eq!(settled, Ok(()), "the store save completes once unblocked");
 
         let saved_alone = store_only(crashed.path(), &key).await;
         let alone = validate(&saved_alone, "session-a", &token).await;
@@ -672,11 +680,11 @@ mod tests {
             Err(ValidationError::TokenRevoked),
             "refused after a crash between the list and the store save"
         );
-        let left = pending_list(dir.path());
-        match settled {
-            Ok(()) => assert_eq!(left, Vec::new(), "a saved revoke leaves the list"),
-            Err(_) => assert_eq!(left, vec![*token.id()], "an unsaved one stays"),
-        }
+        assert_eq!(
+            pending_list(dir.path()),
+            Vec::new(),
+            "a saved revoke leaves the list"
+        );
     }
     #[cfg(unix)]
     /// A3-R S3 fix 3 row 2. The pending list holds at most [`PENDING_CAP`]

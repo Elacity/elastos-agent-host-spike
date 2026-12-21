@@ -24,6 +24,9 @@ pub struct CapabilityStore {
     /// Revocation epoch — all tokens with epoch < this value are rejected.
     epoch: AtomicU64,
 
+    /// Per-store lock serializing epoch advance and persistence.
+    epoch_lock: Mutex<()>,
+
     /// Per-token use counts
     use_counts: RwLock<HashMap<TokenId, u32>>,
 
@@ -39,6 +42,7 @@ impl CapabilityStore {
     pub fn new() -> Self {
         Self {
             epoch: AtomicU64::new(0),
+            epoch_lock: Mutex::new(()),
             use_counts: RwLock::new(HashMap::new()),
             revoked_tokens: RwLock::new(HashSet::new()),
             storage_path: None,
@@ -53,10 +57,8 @@ impl CapabilityStore {
         fs::create_dir_all(&path)?;
 
         let store = Self {
-            epoch: AtomicU64::new(0),
-            use_counts: RwLock::new(HashMap::new()),
-            revoked_tokens: RwLock::new(HashSet::new()),
             storage_path: Some(path.clone()),
+            ..Self::new()
         };
 
         // Load persisted state
@@ -78,7 +80,7 @@ impl CapabilityStore {
     /// the next startup loads the higher epoch and tokens stay revoked.
     /// Returns new epoch, or prior epoch on error (keeps published epoch; Unit 2 returns Result).
     pub fn advance_epoch(&self) -> u64 {
-        let _g = EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = self.epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut new_epoch = self.epoch.load(Ordering::SeqCst).saturating_add(1);
 
         if let Some(path) = &self.storage_path {
@@ -156,7 +158,7 @@ impl CapabilityStore {
     /// Persist state to disk
     pub async fn persist(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
-            let g = EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let g = self.epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
             write_epoch(path, self.current_epoch(), false).map_err(|(_, e)| e)?;
             drop(g);
 
@@ -194,10 +196,7 @@ impl CapabilityStore {
             let mut options = fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             let mut file = options.open(&tmp_path)?;
             for id in revoked {
                 writeln!(file, "{}", hex::encode(id.0))?;
@@ -212,7 +211,8 @@ impl CapabilityStore {
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-static EPOCH_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+static WIN_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 const IS_SYMLINK: &str = "capability state path is a symlink";
 const NOT_REGULAR: &str = "capability state path is not a regular file";
 fn invalid(msg: impl Into<String>) -> Error {
@@ -224,8 +224,11 @@ fn unreadable(e: Error) -> Error {
 fn regular(ok: bool) -> IoResult<()> {
     ok.then_some(()).ok_or_else(|| invalid(NOT_REGULAR))
 }
-/// Lock order: EPOCH_LOCK -> Unix dir_fd.lock(). `Err((k, e))` carries highest published epoch `k`.
+/// Lock order: CapabilityStore::epoch_lock -> Unix dir_fd.lock() (or Windows WIN_EPOCH_LOCK).
+/// `Err((k, e))` carries highest published epoch `k`.
 fn write_epoch(dir: &Path, cur: u64, adv: bool) -> Result<u64, (u64, Error)> {
+    #[cfg(windows)]
+    let _wg = WIN_EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut k, ep, tmp) = (cur, dir.join("epoch"), dir.join("epoch.tmp"));
     let stage = |k: &mut u64| -> IoResult<(fs::File, u64)> {
         let fd = open_store_dir(dir)?;
@@ -531,5 +534,61 @@ mod tests {
         assert!(s.advance_epoch() == 0 && s.current_epoch() == 0 && !p.join("epoch").exists());
         assert!(s.persist().await.unwrap_err().kind() == u);
         assert!(s.revoke_token(TokenId::new()).await.unwrap_err().kind() == u);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoke_token_refuses_fifo_tmp_without_blocking() {
+        let d = tempdir().unwrap();
+        let store = open(d.path()).await;
+        let fifo = d.path().join("revoked_tokens.tmp");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let h = tokio::task::spawn_blocking(move || rt(store.revoke_token(TokenId::new())));
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), h)
+            .await
+            .expect("revoke_token must not block on a FIFO tmp path")
+            .unwrap()
+            .expect_err("revoke_token must refuse a FIFO tmp path");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains(NOT_REGULAR), "{err}");
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn independent_stores_do_not_serialize_epoch_advance() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let store_a = std::sync::Arc::new(open(dir_a.path()).await);
+        let store_b = open(dir_b.path()).await;
+        let mem = CapabilityStore::new();
+
+        let lock_a = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(dir_a.path())
+            .unwrap();
+        lock_a.lock().unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let store_a_bg = std::sync::Arc::clone(&store_a);
+        let handle = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            store_a_bg.advance_epoch()
+        });
+        entered_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!handle.is_finished(), "store_a should be blocked on dir_a");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let probe = std::thread::spawn(move || {
+            let m = mem.advance_epoch();
+            let b = store_b.advance_epoch();
+            let _ = done_tx.send((m, b));
+        });
+        let independent = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(lock_a);
+        assert_eq!(handle.join().unwrap(), 1);
+        probe.join().unwrap();
+        let result = independent.expect("independent stores must not wait on store_a's epoch lock");
+        assert_eq!(result, (1, 1));
     }
 }
