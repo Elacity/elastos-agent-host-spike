@@ -954,6 +954,7 @@ pub(crate) struct AdmittedFolder {
     pub(crate) cid: String,
     pub(crate) manifest: Vec<u8>,
     pub(crate) publisher: Option<String>,
+    pub(crate) members: SignedMembers,
 }
 
 /// Bind a root to its publisher and close requirements within the remaining
@@ -999,7 +1000,7 @@ pub(crate) async fn admit_capsule(
                 .bundle
                 .entry(MANIFEST_FILE)
                 .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
-            close_release(
+            let members = close_release(
                 (&cid.to_string(), walked.bundle.manifest_name(), manifest),
                 (trust, &revocations),
                 budget_after(budget, &walked.report),
@@ -1013,6 +1014,7 @@ pub(crate) async fn admit_capsule(
                 cid: cid.to_string(),
                 manifest: manifest.to_vec(),
                 publisher: Some(signature.signer_did),
+                members,
             });
         }
     };
@@ -1145,7 +1147,7 @@ pub(crate) async fn admit_capsule(
             (manifest, walked.report)
         }
     };
-    close_release(
+    let members = close_release(
         (&record.bundle_cid, name, &manifest),
         (&trust, &store_revocations(data_dir)?),
         budget_after(budget, &report),
@@ -1159,6 +1161,7 @@ pub(crate) async fn admit_capsule(
         cid: record.bundle_cid.clone(),
         manifest,
         publisher: None,
+        members,
     })
 }
 

@@ -569,6 +569,7 @@ pub struct FolderAdmission<'a> {
     cid: String,
     manifest: Vec<u8>,
     signer: Signer,
+    members: bundle_admission::SignedMembers,
 }
 
 impl std::fmt::Debug for FolderAdmission<'_> {
@@ -3351,6 +3352,7 @@ impl Runtime {
                 cid: admitted.cid,
                 manifest: admitted.manifest,
                 signer: Signer::InstalledRelease,
+                members: admitted.members,
             });
         }
         let trust = self.trust_now().await;
@@ -3374,6 +3376,7 @@ impl Runtime {
             cid: admitted.cid,
             manifest: admitted.manifest,
             signer: Signer::Key { did },
+            members: admitted.members,
         })
     }
 
@@ -4880,7 +4883,11 @@ impl Runtime {
             )
             .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
-        let mut members = Vec::new();
+        // Standalone WASM folders close their pins only at admission. Keep
+        // those signers for the last check after the component loads.
+        let mut members = serve_wasm
+            .map(|folder| folder.members.clone())
+            .unwrap_or_default();
         let (manifest, walked, mut manifest_bytes, admitted_model, live_run, admitted_cid) =
             match admitted {
                 Some(AdmittedComponentStart {

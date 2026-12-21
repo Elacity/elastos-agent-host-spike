@@ -12284,6 +12284,47 @@ async fn bounded_cid_refuses_a_pin_withdrawn_after_load() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn bounded_serve_wasm_refuses_a_pin_withdrawn_after_load() -> anyhow::Result<()> {
+    let (publisher, helper) = (key(138), key(139));
+    let home = Home::trusting(&[&publisher, &helper]).await;
+    let bytes = quiet_component();
+    let store = home.dir.path();
+    let dependency = home.bundle("helper", &manifest("helper"), &bytes);
+    let pin = bundle_cid(&dependency)?;
+    plant_slot(store, &dependency, &pin, &helper);
+    let root = home.bundle(
+        "root",
+        &manifest_pinning("root", &[("helper", &pin)]),
+        &bytes,
+    );
+    let cid = bundle_cid(&root)?;
+    plant_slot(store, &root, &cid, &publisher);
+    let admission = home.runtime.admit_folder_with_signer(&root, None).await?;
+
+    // A different publisher's notice for the same CID leaves the pin valid.
+    record_revocations(store, &[withdrawal(&publisher, &pin)])?;
+    let handle = home
+        .runtime
+        .run_admitted_wasm_folder(&root, &admission)
+        .await?;
+    assert_eq!(handle.manifest.name, "root");
+
+    let start = home.runtime.run_admitted_wasm_folder(&root, &admission);
+    let result = withdraw_before_entry(&home, &helper, &pin, start).await;
+    let refused = BundleRefusal::Revoked {
+        cid: pin,
+        reason: "Withdrawn".into(),
+    };
+    assert!(
+        matches!(result, Err(elastos_common::ElastosError::InvalidManifest(ref text)) if text == &refused.to_string()),
+        "{result:?}"
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn bounded_folder_refuses_a_root_withdrawn_after_load() -> anyhow::Result<()> {
     let publisher = key(138);
     let home = Home::trusting(&[&publisher]).await;
@@ -12753,6 +12794,128 @@ async fn an_unsettled_stop_aged_past_retention_does_not_report_success() -> anyh
             .contains(&"stop request"),
         "the stop is cleared only after the revocation is saved"
     );
+    Ok(())
+}
+
+/// End a real resident with a grant while the pending list is unwritable.
+#[cfg(unix)]
+async fn stop_with_unsaved_grant(home: &RealBridge, cid: &str) -> anyhow::Result<(String, String)> {
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let (handle, _) = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), cid, Some(person))
+        .await?;
+    let id = handle.id.0;
+    wait_capsule_running(&home.runtime, &id).await;
+    let resource = elastos_runtime::capability::ResourceId::new("elastos://content/resident");
+    let request = home
+        .pending
+        .create_request(
+            elastos_runtime::session::SessionId::from_string(id.as_str()),
+            resource.clone(),
+            Action::Read,
+        )
+        .await;
+    let token = home.capabilities.grant(
+        &id,
+        resource,
+        Action::Read,
+        TokenConstraints::default(),
+        None,
+    );
+    home.pending
+        .grant_request(request.id.as_str(), token.clone(), GrantDuration::Session)
+        .await
+        .expect("the resident holds a grant");
+    let row = home.runtime.stop_capsule_by_id(&id).await?.unwrap();
+    assert!(row.ended_at.is_some() && !row.authority_settled, "{row:?}");
+    assert!(
+        row.cause
+            .as_deref()
+            .unwrap()
+            .contains("pending revocations not saved"),
+        "{row:?}"
+    );
+    assert!(!home.capabilities.can_still_validate(&token).await);
+    Ok((id, token.id().to_string()))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unsettled_rows_and_orphan_stops_each_keep_the_newest_32() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = RealBridge::trusting(&[&publisher]).await;
+    let cid = stage_resident(&home, &publisher).await;
+    fs::create_dir_all(
+        home.dir
+            .path()
+            .join("runtime-data/capability_store/pending_revocations"),
+    )?;
+
+    // One past both limits. Stop each instance before starting the next so
+    // the order is the actual end order, independent of the generated IDs.
+    let mut ids = Vec::new();
+    for count in 1..=65 {
+        let (id, _) = stop_with_unsaved_grant(&home, &cid).await?;
+        ids.push(id);
+        if matches!(count, 32 | 33 | 64 | 65) {
+            let rows = home.runtime.list_capsules().await;
+            assert_eq!(rows.len(), 32);
+            for (i, id) in ids.iter().enumerate() {
+                let listed = rows
+                    .iter()
+                    .any(|row| row.id == *id && !row.authority_settled);
+                assert_eq!(
+                    listed,
+                    i + 32 >= count,
+                    "registry row {i} after {count} ends"
+                );
+                let left = home.runtime.context_left_for_test(id).await;
+                assert_eq!(
+                    left.contains(&"stop request"),
+                    i + 64 >= count,
+                    "stop {i} after {count} ends"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn revocation_sweep_retries_an_evicted_stop_until_its_token_is_saved() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = RealBridge::trusting(&[&publisher]).await;
+    let cid = stage_resident(&home, &publisher).await;
+    let dir = home.dir.path();
+    let pending = dir.join("runtime-data/capability_store/pending_revocations");
+    fs::create_dir_all(&pending)?;
+    let (id, token) = stop_with_unsaved_grant(&home, &cid).await?;
+    // Isolate the orphan so no listed row can cause the expected error.
+    home.runtime.unregister_capsule(&id).await;
+    assert!(home.runtime.list_capsules().await.is_empty());
+    record_revocations(dir, &[withdrawal(&publisher, &cid)])?;
+    let error = home.runtime.stop_revoked_bundles(dir).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "revocation not saved: pending revocations not saved: {}",
+            fs::read_to_string(&pending).unwrap_err()
+        )
+    );
+    assert_eq!(
+        home.runtime.context_left_for_test(&id).await,
+        ["stop request"]
+    );
+    fs::remove_dir(&pending)?;
+    assert_eq!(
+        home.runtime.stop_revoked_bundles(dir).await?,
+        std::slice::from_ref(&id)
+    );
+    assert_eq!(fs::read_to_string(&pending)?, format!("{token}\n"));
+    assert!(home.runtime.context_left_for_test(&id).await.is_empty());
+    assert!(home.runtime.stop_revoked_bundles(dir).await?.is_empty());
     Ok(())
 }
 
