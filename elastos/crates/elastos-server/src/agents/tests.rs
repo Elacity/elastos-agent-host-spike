@@ -259,7 +259,7 @@ pub(crate) fn set_dispatch_active(data_dir: &Path, owner_id: &str, agent_id: &st
     .unwrap();
 }
 
-/// Writes one agent's stored total and active flag. No audit event is appended.
+/// Sign the synthetic file floor without appending another spend event.
 pub(crate) fn plant_stored_total(data_dir: &Path, agent_id: &str, spent: u64, active: bool) {
     let opened = open(data_dir, true).unwrap();
     let mut after = opened.file.clone();
@@ -271,8 +271,20 @@ pub(crate) fn plant_stored_total(data_dir: &Path, agent_id: &str, spent: u64, ac
     agent.model_tokens_spent = spent;
     agent.active = active;
     after.sequence += 1;
+    let mut row = after.last_audit.clone().unwrap();
+    row.sequence = after.sequence;
+    row.confirmed = false;
+    row.operation = Operation::Heal.event_type().into();
+    row.pending_signature = None;
+    after.last_audit = Some(row.clone());
     let bytes = serde_json::to_vec_pretty(&after).unwrap();
-    crate::auth::atomic_write(&agent_file_path(data_dir).unwrap(), &bytes).unwrap();
+    crate::agent_record_audit::repair_recorded_audit(data_dir, &row, &bytes).unwrap();
+    after.last_audit.as_mut().unwrap().confirmed = true;
+    crate::auth::atomic_write(
+        &agent_file_path(data_dir).unwrap(),
+        &serde_json::to_vec_pretty(&after).unwrap(),
+    )
+    .unwrap();
 }
 
 pub(crate) fn stop_dispatch_agent(data_dir: &Path, owner_id: &str, agent_id: &str, disable: bool) {
@@ -391,6 +403,7 @@ impl Home {
         let row = file.last_audit.as_mut().unwrap();
         row.sequence = sequence;
         row.confirmed = false;
+        row.pending_signature = None;
         let bytes = serde_json::to_vec_pretty(&file).unwrap();
         crate::agent_record_audit::repair_recorded_audit(
             self.path(),
@@ -798,6 +811,116 @@ fn an_id_or_root_the_sign_in_file_holds_refuses_the_file() {
     assert_eq!(home.refusal(), HELD_BY_OWNER_FILE);
 }
 
+fn assert_floor_refusal(home: &Home) {
+    let before = kept_bytes(home.path());
+    for writing in [false, true] {
+        assert_eq!(
+            refusal_of(open(home.path(), writing)),
+            format!("agents are unavailable: {AGENT_FILE_FLOOR_MISMATCH}")
+        );
+        assert_eq!(kept_bytes(home.path()), before);
+    }
+}
+
+#[test]
+fn wire_u14_refuses_unsigned_advances_and_altered_pending_writes() {
+    let home = Home::new();
+    turn_on(&home);
+    let mut file = loaded(&home);
+    file.sequence += 1;
+    file.enabled = None;
+    home.plant(&as_json(&file));
+    assert_floor_refusal(&home);
+    let pending = file.last_audit.as_mut().unwrap();
+    pending.confirmed = false;
+    pending.sequence = file.sequence;
+    home.plant(&as_json(&file));
+    assert_floor_refusal(&home);
+    file.last_audit = None;
+    home.plant(&as_json(&file));
+    assert_floor_refusal(&home);
+
+    let home = Home::new();
+    turn_on(&home);
+    crate::api::gateway::seams::arm_record_audit(home.path());
+    assert!(set_enabled_in_any_build(home.path(), &home.caller(), false, 15).is_err());
+    let interrupted = home.agent_bytes();
+    let mut noncanonical = interrupted.clone();
+    noncanonical.push(b' ');
+    std::fs::write(home.agent_file(), noncanonical).unwrap();
+    assert_floor_refusal(&home);
+    let mut changed = loaded(&home);
+    changed.last_audit.as_mut().unwrap().at += 1;
+    std::fs::write(
+        home.agent_file(),
+        serde_json::to_vec_pretty(&changed).unwrap(),
+    )
+    .unwrap();
+    assert_floor_refusal(&home);
+    std::fs::write(home.agent_file(), interrupted).unwrap();
+    assert!(open(home.path(), true).unwrap().file.enabled.is_none());
+    assert_eq!(home.agent_events().len(), 2);
+}
+
+#[test]
+fn wire_u14_replays_signed_spend_before_stop_and_rename() {
+    for stopping in [true, false] {
+        let home = Home::new();
+        allow_dispatch_spend(home.path());
+        turn_on(&home);
+        let id = create_one(&home, "request-replay").agent_id;
+        set_dispatch_active(home.path(), OWNER_ID, &id, true);
+        let before = home.agent_bytes();
+        let fault = stop_before_spend_file();
+        charge_model_spend(home.path(), OWNER_ID, &id, (0, 0), 40, 100, None).unwrap();
+        drop(fault);
+        assert_eq!(home.agent_bytes(), before);
+        let floor = event_floor(home.path(), &id);
+        assert_eq!(
+            open(home.path(), false).unwrap().file.agents[0].model_tokens_spent,
+            floor
+        );
+        assert_eq!(home.agent_bytes(), before);
+        let mut changed = loaded(&home);
+        changed.agents[0].active = false;
+        home.plant(&as_json(&changed));
+        assert_floor_refusal(&home);
+        assert_eq!(
+            raise_spend_file_to_signed_floor(home.path()),
+            Err(AGENT_FILE_FLOOR_MISMATCH)
+        );
+        std::fs::write(home.agent_file(), &before).unwrap();
+        let fault = fail_spend_file_write();
+        assert_eq!(
+            refusal_of(open(home.path(), true)),
+            format!("agents are unavailable: {CANNOT_WRITE}")
+        );
+        drop(fault);
+        assert_eq!(home.agent_bytes(), before);
+        if stopping {
+            let row = stop_plant(&home, "replay", "agent.stopped", "stopping");
+            crate::api::gateway::seams::arm_grant_kind(home.path(), "heal-audit");
+            assert!(note_stop_rows(home.path(), std::slice::from_ref(&row)).is_err());
+            note_stop_rows(home.path(), &[row]).unwrap();
+            assert_eq!(
+                home.agent_events().last().unwrap().event_type,
+                "agent.record.heal"
+            );
+            let healed = home.agent_bytes();
+            std::fs::write(home.agent_file(), &before).unwrap();
+            assert_floor_refusal(&home);
+            std::fs::write(home.agent_file(), healed).unwrap();
+        } else {
+            rename_in_any_build(home.path(), &home.caller(), &id, "Scout: West", 40).unwrap();
+        }
+        let after = open(home.path(), false).unwrap().file;
+        assert_eq!(after.sequence, changed.sequence + 2);
+        assert_eq!(after.agents[0].model_tokens_spent, floor);
+        assert_eq!(spend_events(home.path()), 1);
+        assert_eq!(after.owed_stops.len(), usize::from(stopping));
+    }
+}
+
 #[test]
 fn the_sequence_rises_by_exactly_one() {
     let home = Home::new();
@@ -856,6 +979,7 @@ fn seq_ten_does_not_confirm_sequence_one() {
         session_id: "session".to_string(),
         at: 2,
         confirmed: false,
+        pending_signature: None,
     };
     let rows = || {
         crate::auth::load_auth_state(home.dir.path())
@@ -3338,6 +3462,7 @@ fn create_never_reuses_an_id_or_a_root_any_record_holds() {
     tombstone.record.retired_at = Some(7);
     let opened = Opened {
         lock: None,
+        needs_replay: false,
         owner_file: home.owner_file(),
         file: enabled_file(vec![tombstone.clone()]),
     };
@@ -3809,6 +3934,7 @@ fn a_reconcile_drops_a_stopping_row_whose_ok_rolled_off() {
     let home = Home::new();
     let stopping = stop_plant(&home, "rolled-open", "agent.stopped", "stopping");
     crate::agents::note_stop_rows(home.path(), std::slice::from_ref(&stopping)).unwrap();
+    let earlier = home.agent_bytes();
     let ok = stop_plant(&home, "rolled-ok", "agent.stopped", "ok");
     crate::api::gateway::seams::arm_grant_kind(home.path(), "after-signed-stop");
     assert!(crate::agent_record_audit::append_agent_row(home.path(), ok).is_err());
@@ -3835,6 +3961,10 @@ fn a_reconcile_drops_a_stopping_row_whose_ok_rolled_off() {
     }
     let state = crate::auth::load_auth_state(home.path()).unwrap();
     assert!(state.audit_chain_anchor.is_some(), "the chain did not roll");
+    let current = home.agent_bytes();
+    std::fs::write(home.agent_file(), earlier).unwrap();
+    assert_floor_refusal(&home);
+    std::fs::write(home.agent_file(), current).unwrap();
     assert_eq!(
         signed_rows(&home, "ok"),
         0,

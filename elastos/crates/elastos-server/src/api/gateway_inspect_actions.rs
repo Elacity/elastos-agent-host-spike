@@ -20,6 +20,7 @@ use store::{
 /// it is the owner's to read and decide; the agent is its requester. Every
 /// identity is the caller's Runtime context; the submitted plan cannot name
 /// one. Nothing here runs a step.
+// The store's restart tests use this directly on every platform.
 #[cfg(test)]
 pub(crate) fn submit_pending_agent_plan(
     data_dir: &FsPath,

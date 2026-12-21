@@ -129,7 +129,7 @@ pub(crate) use gateway_inspect_actions::deny_agent_plan_request;
 pub(in crate::api) use gateway_inspect_actions::dispatch_approved_agent_plan;
 pub(crate) use gateway_inspect_actions::expire_pending_agent_plans;
 pub(crate) use gateway_inspect_actions::reconcile_lost_plan_receipts;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use gateway_inspect_actions::submit_pending_agent_plan;
 pub(crate) use gateway_inspect_actions::submit_pending_agent_plan_signed;
 #[cfg(all(test, unix))]

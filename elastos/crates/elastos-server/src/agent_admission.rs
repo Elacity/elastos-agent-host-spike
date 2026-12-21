@@ -107,7 +107,7 @@ impl AdmissionContext {
         &self.actor
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn actor_did(&self) -> &str {
         &self.actor_did
     }

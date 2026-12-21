@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, any(feature = "agents", feature = "prototype-agents")))]
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -14,17 +14,23 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use elastos_common::localhost::{
     publisher_release_head_path, publisher_release_manifest_path, rooted_localhost_fs_path,
 };
+use elastos_identity::{IdentityStore, StoredCredential};
 use elastos_runtime::auth::{
     AuthSessionGrantV1, PasskeyWebAuthnBinding, PrincipalRootCryptoProfileV1,
     PrincipalRootProtectionV1, PrincipalRootProtectorEnvelopeV1, PrincipalRootProtectorKind,
     PrincipalRootProtectorV1, PrincipalRootRecoveryArchiveV1, ProofBinding, RecoveryKitV1,
     DEFAULT_PRINCIPAL_ROOT_CIPHER, PRINCIPAL_ROOT_PROTECTION_SCHEMA, RECOVERY_KIT_SCHEMA,
 };
+use elastos_runtime::capability::{Action, CapabilityToken};
 use elastos_server::auth::RuntimePrincipalRole;
+use elastos_server::signature_envelope::{verify_envelope, SignaturePolicy};
 use hkdf::Hkdf;
+use p256::ecdsa::signature::Signer;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const OWNER_ID: &str = "person:local:wire-u14-owner";
+const SUBMIT: &str = "elastos://inspect/submit_agent_plan";
+const RP: &str = "localhost";
 const AGENT_HOST_NAME: &str = "agent-host";
 
 struct GatewayChild {
@@ -42,7 +48,7 @@ impl Drop for GatewayChild {
 fn now_ts() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+        .expect("clock before Unix epoch")
         .as_secs()
 }
 
@@ -110,6 +116,43 @@ fn sign_capsule_manifest(
     serde_json::to_vec_pretty(&parsed).unwrap()
 }
 
+fn plan() -> Value {
+    json!({"steps": [{
+        "scheme": "localhost", "operation": "write",
+        "request": {"path": "localhost://UsersAI/self/Documents/plan.md", "content": [112,108,97,110]}
+    }]})
+}
+
+// Reuse the Bus v1 request/invoke guest. It passes the returned grant directly
+// to invoke. Place the URI and plan above both result areas and below the heap.
+fn plan_guest() -> Vec<u8> {
+    let body = plan().to_string();
+    assert!(1024 + SUBMIT.len() <= 1152 && 1152 + body.len() <= 4096);
+    let mut wat = include_str!("../../../tests/fixtures/components/non-agent-model.wat").to_owned();
+    let mut set = |from: &str, to: &str, count: usize| {
+        assert_eq!(wat.matches(from).count(), count, "guest operand {from}");
+        wat = wat.replace(from, to);
+    };
+    set("i32.const 256", "i32.const 1024", 3);
+    set("i32.const 22", &format!("i32.const {}", SUBMIT.len()), 2);
+    set("\"elastos://model/offers\"", &format!("\"{SUBMIT}\""), 1);
+    set("\"read\"", "\"write\"", 1);
+    set(r"\20\01\00\00\04", r"\20\01\00\00\05", 1);
+    set("\"offers_list\"", "\"submit_agent_plan\"", 1);
+    set("i32.const 11\n", "i32.const 17\n", 1);
+    set(
+        "i32.const 320) \"{}\"",
+        &format!("i32.const 1152) {body:?}"),
+        1,
+    );
+    set(
+        "i32.const 320\n      i32.const 2",
+        &format!("i32.const 1152\n      i32.const {}", body.len()),
+        1,
+    );
+    wat::parse_str(wat).expect("Agent Host plan component")
+}
+
 fn install_signed_agent_host_release(data_dir: &Path, runtime_bin: &Path) {
     let release_key = ed25519_dalek::SigningKey::from_bytes(&[91u8; 32]);
     let publisher_did = elastos_server::crypto::encode_signing_key_did(&release_key);
@@ -118,39 +161,19 @@ fn install_signed_agent_host_release(data_dir: &Path, runtime_bin: &Path) {
     let host_dir = data_dir.join(&host_rel);
     std::fs::create_dir_all(&host_dir).unwrap();
 
-    let wasm_bytes = wat::parse_str(include_str!(
-        "../../../tests/fixtures/components/v2-resident.wat"
-    ))
+    let trusted = hex::encode(release_key.verifying_key().to_bytes());
+    std::fs::write(
+        data_dir.join("config.toml"),
+        format!("dev_mode = false\ntrusted_keys = [\"{trusted}\"]\n"),
+    )
     .unwrap();
-    let entrypoint_name = "agent-host.component.wasm";
+    let wasm_bytes = plan_guest();
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../../../examples/agent-host/capsule.json")).unwrap();
+    assert_eq!(manifest["name"], AGENT_HOST_NAME);
+    let entrypoint_name = manifest["entrypoint"].as_str().unwrap();
+    assert_eq!(entrypoint_name, "agent-host.component.wasm");
     std::fs::write(host_dir.join(entrypoint_name), &wasm_bytes).unwrap();
-
-    let manifest = serde_json::json!({
-        "schema": "elastos.capsule/v1",
-        "version": "0.1.0",
-        "name": AGENT_HOST_NAME,
-        "description": "Wire-U14 live-binary agent host fixture",
-        "author": "ElastOS",
-        "role": "app",
-        "agent": { "kind": "agent" },
-        "type": "wasm",
-        "runtime_abi": "elastos.component/v1",
-        "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
-        "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
-        "execution": "component",
-        "projections": ["facts"],
-        "entrypoint": entrypoint_name,
-        "asks": [
-            {
-                "resource": "elastos://inspect/submit_agent_plan",
-                "actions": ["write"]
-            }
-        ],
-        "resources": {
-            "memory_mb": 16,
-            "cpu_shares": 10
-        }
-    });
     let signed_manifest = sign_capsule_manifest(&release_key, &manifest, &wasm_bytes);
     std::fs::write(host_dir.join("capsule.json"), &signed_manifest).unwrap();
 
@@ -183,7 +206,7 @@ fn install_signed_agent_host_release(data_dir: &Path, runtime_bin: &Path) {
     let components = serde_json::json!({
         "schema": "elastos.components/v1",
         "external": {
-            AGENT_HOST_NAME: {
+            (AGENT_HOST_NAME): {
                 "platforms": {
                     "*": {
                         "install_path": host_rel,
@@ -246,7 +269,7 @@ fn install_signed_agent_host_release(data_dir: &Path, runtime_bin: &Path) {
             "capsule_records": [record_v1],
             "capsule_records_v2": [record_v2],
             "platforms": {
-                platform: {
+                (platform): {
                     "binary": descriptor(&runtime_bytes),
                     "components": descriptor(&components_bytes),
                 }
@@ -403,6 +426,216 @@ fn setup_owner_protection(data_dir: &Path, principal_id: &str, localhost_root: &
     elastos_server::auth::store_principal_root_protection(data_dir, protection).unwrap();
 }
 
+fn add_passkey(
+    data_dir: &Path,
+    origin: &str,
+    now: u64,
+) -> (p256::ecdsa::SigningKey, PasskeyWebAuthnBinding) {
+    let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let point = key.verifying_key().to_encoded_point(false);
+    let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+    cose.extend_from_slice(point.x().unwrap());
+    cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+    cose.extend_from_slice(point.y().unwrap());
+    let credential_id = URL_SAFE_NO_PAD.encode("wire-u14-owner");
+    let public_key = URL_SAFE_NO_PAD.encode(cose);
+    let mut store = IdentityStore::new(data_dir).unwrap();
+    store.load().unwrap();
+    store.add_credential(StoredCredential {
+        credential_id: credential_id.clone(),
+        public_key: public_key.clone(),
+        sign_count: 0,
+        rp_id: RP.into(),
+    });
+    store.save().unwrap();
+    (
+        key,
+        PasskeyWebAuthnBinding {
+            credential_id,
+            public_key,
+            rp_id: RP.into(),
+            sign_count: 0,
+            user_verified: true,
+            origin: origin.into(),
+            created_at: now,
+            last_used_at: now,
+            revoked_at: None,
+        },
+    )
+}
+
+async fn checked(request: reqwest::RequestBuilder) -> Value {
+    request
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn step_up(
+    client: &reqwest::Client,
+    origin: &str,
+    home_token: &str,
+    system_token: &str,
+    key: &p256::ecdsa::SigningKey,
+    credential_id: &str,
+    agent_id: &str,
+) -> String {
+    let post = |step: &str| {
+        client
+            .post(format!("{origin}/api/auth/passkey-step-up/{step}"))
+            .header("x-elastos-home-token", home_token)
+            .header("origin", origin)
+            .header("sec-fetch-site", "same-origin")
+            .header("referer", format!("{origin}/home/"))
+    };
+    let begun = checked(post("begin").json(&json!({
+        "schema": "elastos.auth.passkey-step-up.begin.request/v1",
+        "app_token": system_token, "operation": "agent.start", "request": {"agent_id": agent_id}
+    })))
+    .await;
+    let challenge = begun["options"]["publicKey"]["challenge"].as_str().unwrap();
+    let client_data =
+        json!({"type": "webauthn.get", "challenge": challenge, "origin": origin}).to_string();
+    let mut auth = Sha256::digest(RP.as_bytes()).to_vec();
+    auth.push(0x05);
+    auth.extend_from_slice(&1u32.to_be_bytes());
+    let mut signed = auth.clone();
+    signed.extend_from_slice(&Sha256::digest(client_data.as_bytes()));
+    let signature: p256::ecdsa::Signature = key.sign(&signed);
+    let completed = checked(post("complete").json(&json!({
+        "schema": "elastos.auth.passkey-step-up.complete.request/v1",
+        "ceremony_id": begun["ceremony_id"],
+        "response": {"id": credential_id, "rawId": credential_id, "type": "public-key",
+          "response": {
+            "clientDataJson": URL_SAFE_NO_PAD.encode(client_data.as_bytes()),
+            "authenticatorData": URL_SAFE_NO_PAD.encode(auth),
+            "signature": URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),
+            "userHandle": null
+          }}
+    })))
+    .await;
+    completed["step_up_token"].as_str().unwrap().to_owned()
+}
+
+const START_PROBES: usize = 150;
+const PLAN_PROBES: usize = 200;
+
+fn next_probe(probes: &mut std::ops::Range<usize>) -> Result<(), &'static str> {
+    probes.next().map(|_| ()).ok_or("probe limit reached")
+}
+
+#[test]
+fn wire_u14_refuses_the_first_probe_past_each_limit() {
+    for limit in [START_PROBES, PLAN_PROBES] {
+        let mut probes = 0..limit;
+        for _ in 0..limit {
+            assert_eq!(next_probe(&mut probes), Ok(()));
+        }
+        assert_eq!(next_probe(&mut probes), Err("probe limit reached"));
+    }
+}
+
+async fn check_live_plan(
+    data_dir: &Path,
+    client: &reqwest::Client,
+    pid: u32,
+    launched: &Value,
+    owner: &str,
+    agent: &str,
+    did: &str,
+) {
+    let coords: Value =
+        serde_json::from_slice(&std::fs::read(data_dir.join("agent-runtime-coords.json")).unwrap())
+            .unwrap();
+    assert_eq!(coords["pid"], pid);
+    assert_eq!(coords["runtime_kind"], "agent");
+    let url = coords["api_url"].as_str().unwrap();
+    let shell = checked(client.post(format!("{url}/api/auth/attach")).json(&json!({
+        "secret": coords["attach_secret"], "scope": "shell"
+    })))
+    .await;
+    let shell = shell["token"].as_str().unwrap();
+    let session = launched["session_id"].as_str().unwrap();
+    assert_eq!(launched["agent_id"], agent);
+    assert_eq!(launched["capsule_id"], session);
+    // One request at a time. Each HTTP call has 10 s, the two poll phases
+    // together have 25 s (inside the bridge's 30 s approval window).
+    let mut asks = 0..PLAN_PROBES;
+    let request_id = loop {
+        next_probe(&mut asks).expect("Agent Host did not ask for plan access");
+        let pending = checked(
+            client
+                .get(format!("{url}/api/capability/pending"))
+                .bearer_auth(shell),
+        )
+        .await;
+        if let Some(ask) = pending["requests"].as_array().unwrap().first() {
+            assert_eq!(ask["agent_id"], agent);
+            assert_eq!(ask["session_id"], session);
+            assert_eq!(ask["resource"], SUBMIT);
+            break ask["request_id"].as_str().unwrap().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let granted = checked(
+        client
+            .post(format!("{url}/api/capability/grant"))
+            .bearer_auth(shell)
+            .json(&json!({"request_id": request_id, "duration": "session"})),
+    )
+    .await;
+    assert_eq!(granted["success"], true);
+    let token = CapabilityToken::from_base64(granted["token"].as_str().unwrap()).unwrap();
+    assert_eq!(token.principal_did(), Some(did));
+    assert_eq!(token.capsule(), session);
+    assert_eq!(token.resource().as_str(), SUBMIT);
+    assert_eq!(token.action(), Action::Write);
+
+    let store = data_dir.join("inspect-actions");
+    let mut submissions = 0..PLAN_PROBES;
+    loop {
+        next_probe(&mut submissions).expect("Agent Host did not store a signed plan");
+        if store.is_dir() {
+            if let Some(path) = std::fs::read_dir(&store)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            {
+                let record: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(record["principal_id"], owner);
+                assert_eq!(record["requester_id"], agent);
+                assert_eq!(record["session_id"], session);
+                assert_eq!(record["id"], session);
+                assert_eq!(record["request"], plan()["steps"][0]);
+                let (payload, signer) = verify_envelope(
+                    &serde_json::to_vec(&record["agent_envelope"]).unwrap(),
+                    "elastos.agent.plan.v1",
+                    &SignaturePolicy {
+                        required: &["ed25519"],
+                        optional: &[],
+                    },
+                )
+                .unwrap();
+                assert_eq!(signer, did);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&payload).unwrap(),
+                    json!({
+                        "owner_id": owner, "requester_id": agent, "session_id": session,
+                        "capsule_id": session, "plan": plan(), "submitted_at": record["created_at"]
+                    })
+                );
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces_audit_floor() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -410,23 +643,20 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     let data_dir = home_data_dir(&home_root);
     std::fs::create_dir_all(&data_dir).unwrap();
 
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let addr = free_loopback_addr();
+    let origin = format!("http://localhost:{}", addr.rsplit_once(':').unwrap().1);
     let (device_key, device_did) = elastos_identity::load_or_create_did(&data_dir).unwrap();
     let now = now_ts();
-    let binding = ProofBinding::passkey_webauthn(PasskeyWebAuthnBinding {
-        credential_id: "cred-wire-u14".to_string(),
-        rp_id: "localhost".to_string(),
-        public_key: "p256-test-cose".to_string(),
-        sign_count: 1,
-        user_verified: true,
-        origin: "http://localhost".to_string(),
-        created_at: now,
-        last_used_at: now,
-        revoked_at: None,
-    });
+    let (key, passkey) = add_passkey(&data_dir, &origin, now);
+    let credential_id = passkey.credential_id.clone();
+    let owner_id =
+        elastos_server::auth::passkey_credential_principal_id(RP, &credential_id).unwrap();
+    let binding = ProofBinding::passkey_webauthn(passkey);
     let principal = elastos_server::auth::upsert_principal_for_binding_as_role(
         &data_dir,
         binding,
-        OWNER_ID.to_string(),
+        owner_id.clone(),
         RuntimePrincipalRole::Admin,
         now,
     )
@@ -452,37 +682,39 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     let grant: AuthSessionGrantV1 = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(serde_json::to_value(&grant).unwrap(), legacy);
     elastos_server::auth::store_session_grant(&data_dir, grant.clone()).unwrap();
-    let launch_payload = serde_json::to_vec(&serde_json::json!({
-        "schema": "elastos.home.launch-token/v4",
-        "launch_id": "launch:0123456789abcdef0123456789abcdef",
-        "launch_context": {
-            "schema": "elastos.runtime.browser-launch/v1",
-            "selected_resource": "system",
-            "executable_actor": "system",
-            "authority_actor": "system"
-        },
-        "iat": now,
-        "exp": now + 300,
-        "principal_id": grant.principal_id,
-        "session_id": grant.session_id,
-        "proof_binding_id": grant.proof_binding_id,
-        "grant_id": grant.grant_id,
-        "non_delegatable": true
-    }))
-    .unwrap();
-    let signed_token = elastos_server::signature_envelope::sign_envelope(
-        &device_key,
-        &launch_payload,
-        "elastos.home.launch.v4",
-    )
-    .unwrap();
-    let system_token = URL_SAFE_NO_PAD.encode(signed_token);
+    let launch_token = |actor: &str, launch_id: &str| {
+        let launch_payload = serde_json::to_vec(&serde_json::json!({
+            "schema": "elastos.home.launch-token/v4",
+            "launch_id": launch_id,
+            "launch_context": {
+                "schema": "elastos.runtime.browser-launch/v1",
+                "selected_resource": actor,
+                "executable_actor": actor,
+                "authority_actor": "home"
+            },
+            "iat": now,
+            "exp": now + 300,
+            "principal_id": grant.principal_id,
+            "session_id": grant.session_id,
+            "proof_binding_id": grant.proof_binding_id,
+            "grant_id": grant.grant_id,
+            "non_delegatable": true
+        }))
+        .unwrap();
+        let signed_token = elastos_server::signature_envelope::sign_envelope(
+            &device_key,
+            &launch_payload,
+            "elastos.home.launch.v4",
+        )
+        .unwrap();
+        URL_SAFE_NO_PAD.encode(signed_token)
+    };
+    let home_token = launch_token("home", "launch:abcdef0123456789abcdef0123456789");
+    let system_token = launch_token("system", "launch:0123456789abcdef0123456789abcdef");
 
     let runtime_bin = PathBuf::from(env!("CARGO_BIN_EXE_elastos"));
     install_signed_agent_host_release(&data_dir, &runtime_bin);
 
-    let addr = free_loopback_addr();
-    let origin = format!("http://{addr}");
     let mut cmd = Command::new(&runtime_bin);
     cmd.process_group(0)
         .args(["gateway", "--addr", &addr])
@@ -496,6 +728,8 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     };
 
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve("localhost", addr.parse().unwrap())
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
@@ -503,7 +737,9 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     // One loopback probe at a time, at most 10 s per request and 30 s
     // overall. Dropping GatewayChild stops the whole group on every exit.
     tokio::time::timeout(Duration::from_secs(30), async {
-        for _ in 0..150 {
+        let mut startup = 0..START_PROBES;
+        loop {
+            next_probe(&mut startup).expect("gateway did not become ready");
             if let Some(status) = child.child.try_wait().unwrap() {
                 panic!("live elastos gateway exited early ({status})");
             }
@@ -517,7 +753,6 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("gateway did not become ready in 150 probes");
     })
     .await
     .expect("gateway startup exceeded 30 seconds");
@@ -537,7 +772,6 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     };
 
     // 1. Enable agents on the live default-build binary.
-    // Fails on the unmodified parent commit (409 "agents are not built into this Runtime").
     let enable_resp = authed_post("/api/apps/system/agents/enable", serde_json::json!({}))
         .send()
         .await
@@ -586,7 +820,7 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
         "agent DID must be distinct from device DID"
     );
     assert_ne!(
-        agent_did, OWNER_ID,
+        agent_did, owner_id,
         "agent DID must be distinct from owner id"
     );
 
@@ -614,6 +848,41 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
     );
     let seq3_snapshot = std::fs::read(&records_path).expect("read agent-records.json at seq 3");
 
+    let proof = step_up(
+        &client,
+        &origin,
+        &home_token,
+        &system_token,
+        &key,
+        &credential_id,
+        &agent_id,
+    )
+    .await;
+    // Runtime launch has a 60 s deadline. The gateway request allows 75 s.
+    let launched = checked(
+        authed_post(
+            "/api/apps/system/agents/launch",
+            json!({"agent_id": agent_id, "step_up_token": proof}),
+        )
+        .timeout(Duration::from_secs(75)),
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(25),
+        check_live_plan(
+            &data_dir,
+            &client,
+            child.child.id(),
+            &launched,
+            &owner_id,
+            &agent_id,
+            &agent_did,
+        ),
+    )
+    .await
+    .expect("Agent Host grant and signed submission exceeded 25 seconds");
+    assert_eq!(std::fs::read(&records_path).unwrap(), seq3_snapshot);
+
     // 4. Rolling back agent-records.json to seq 2 must cause Home to refuse closed.
     std::fs::write(&records_path, &seq2_snapshot).unwrap();
     std::fs::set_permissions(&records_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -630,6 +899,21 @@ async fn live_default_binary_enables_agents_creates_signed_identity_and_enforces
         "agents are unavailable: agent file does not match this Home's signed audit floor";
     assert_eq!(rollback_body, mismatch);
     assert_eq!(std::fs::read(&records_path).unwrap(), seq2_snapshot);
+
+    // A rollback with a forward sequence must also fail before an owner write.
+    let mut forged: Value = serde_json::from_slice(&seq2_snapshot).unwrap();
+    forged["sequence"] = json!(4);
+    let forged = serde_json::to_vec_pretty(&forged).unwrap();
+    std::fs::write(&records_path, &forged).unwrap();
+    for request in [
+        authed_get("/api/apps/system/agents"),
+        authed_post("/api/apps/system/agents/enable", json!({})),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(response.text().await.unwrap(), mismatch);
+        assert_eq!(std::fs::read(&records_path).unwrap(), forged);
+    }
 
     // 5. Truncating agent-records.json must cause Home to refuse closed.
     std::fs::write(&records_path, b"").unwrap();

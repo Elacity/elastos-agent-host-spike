@@ -8335,10 +8335,7 @@ fn ensure_recovered_root_reassignable_in_state(
 
 pub fn append_audit_event(data_dir: &Path, event: RuntimeAuditEventV1) -> anyhow::Result<()> {
     let event = sign_audit_event(data_dir, event)?;
-    mutate_auth_state(data_dir, |state| {
-        push_audit_event(data_dir, state, event)?;
-        Ok(())
-    })
+    mutate_auth_state(data_dir, |state| push_audit_event(data_dir, state, event))
 }
 
 pub fn append_signed_full_recovery_outcome_audit_event(
@@ -8367,8 +8364,7 @@ pub fn append_signed_full_recovery_outcome_audit_event(
             }
             anyhow::bail!("full recovery outcome audit id collision");
         }
-        push_audit_event(data_dir, state, event)?;
-        Ok(())
+        push_audit_event(data_dir, state, event)
     })
 }
 
@@ -8415,9 +8411,13 @@ fn push_audit_event(
     event: RuntimeAuditEventV1,
 ) -> anyhow::Result<()> {
     ensure_audit_chain_state(data_dir, state)?;
-    let link = sign_audit_chain_link(data_dir, state.audit_chain.last(), &event)?;
-    state.audit.push(event);
-    state.audit_chain.push(link);
+    let checkpoint =
+        crate::agents::floor_checkpoint(data_dir, &state.audit, AUDIT_RETENTION_LIMIT)?;
+    for row in checkpoint.into_iter().chain([event]) {
+        let link = sign_audit_chain_link(data_dir, state.audit_chain.last(), &row)?;
+        state.audit.push(row);
+        state.audit_chain.push(link);
+    }
     retain_audit_tail(data_dir, state, AUDIT_RETENTION_LIMIT)?;
     state.audit_chain_state = Some(sign_audit_chain_state(
         data_dir,
