@@ -10,7 +10,6 @@ use std::fs;
 use std::io::{Error, ErrorKind::*, Result as IoResult, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 use tokio::sync::RwLock;
 
 use super::token::TokenId;
@@ -23,7 +22,7 @@ use super::token::TokenId;
 pub struct CapabilityStore {
     /// Revocation epoch — all tokens with epoch < this value are rejected.
     epoch: AtomicU64,
-    epoch_lock: Mutex<()>,
+    epoch_lock: std::sync::Mutex<()>,
 
     /// Per-token use counts
     use_counts: RwLock<HashMap<TokenId, u32>>,
@@ -40,7 +39,7 @@ impl CapabilityStore {
     pub fn new() -> Self {
         Self {
             epoch: AtomicU64::new(0),
-            epoch_lock: Mutex::new(()),
+            epoch_lock: std::sync::Mutex::new(()),
             use_counts: RwLock::new(HashMap::new()),
             revoked_tokens: RwLock::new(HashSet::new()),
             storage_path: None,
@@ -159,7 +158,7 @@ impl CapabilityStore {
     /// Load state from disk
     async fn load_state(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
-            self.set_epoch(read_published_epoch(path)?);
+            self.set_epoch(epoch_of(path)?);
             if let Some((body, p)) = read_state_file(path.join("revoked_tokens"))? {
                 let mut revoked = self.revoked_tokens.write().await;
                 for s in body.lines().map(str::trim) {
@@ -193,9 +192,8 @@ impl CapabilityStore {
         Ok(())
     }
 }
-
 #[cfg(unix)]
-use {libc::O_NOFOLLOW as NF, libc::O_NONBLOCK as NB, std::os::unix::fs::OpenOptionsExt};
+use {libc::O_DIRECTORY as OD, libc::O_NOFOLLOW as NF, std::os::unix::fs::*};
 fn bad(p: &Path, w: impl std::fmt::Display) -> Error {
     let m = format!("capability {}: {w}; repair or restore", p.display());
     Error::new(InvalidData, m)
@@ -204,28 +202,25 @@ fn bad(p: &Path, w: impl std::fmt::Display) -> Error {
 fn write_epoch(d: &Path, cur: u64, adv: bool) -> Result<u64, (u64, Error)> {
     let (mut k, tmp, mut o) = (cur, d.join("epoch.tmp"), fs::OpenOptions::new());
     let mut stage = || -> IoResult<(_, u64)> {
-        let fd = (open_store_dir(d)?, k = cur.max(read_published_epoch(d)?)).0;
+        let fd = (open_store_dir(d)?, k = cur.max(epoch_of(d)?)).0;
         let e = || bad(&d.join("epoch"), if adv { "overflow" } else { "backwards" });
         let next = [(k <= cur).then_some(cur), k.checked_add(1)][adv as usize].ok_or_else(e)?;
-        #[cfg(unix)]
-        o.mode(0o600).custom_flags(NF | NB);
         let mut f = open_reg(&tmp, o.write(true).create(true).truncate(true))?;
         #[cfg(unix)]
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        f.set_permissions(PermissionsExt::from_mode(0o600))?;
         write!(f, "{next}").and_then(|()| f.sync_all())?;
         fs::rename(&tmp, d.join("epoch")).map(|()| (fd, next))
     };
     let (fd, next) = stage().map_err(|e| (k, e))?;
     fd.0.sync_all().map(|()| next).map_err(|e| (next, e))
 }
-fn read_published_epoch(d: &Path) -> IoResult<u64> {
+fn epoch_of(d: &Path) -> IoResult<u64> {
     let parse = |(s, p): (String, PathBuf)| s.trim().parse().map_err(|_| bad(&p, "malformed"));
     read_state_file(d.join("epoch"))?.map_or(Ok(0), parse)
 }
 #[cfg(unix)]
-fn open_store_dir(dir: &Path) -> IoResult<(fs::File, Option<fs::File>)> {
-    let mut o = fs::OpenOptions::new();
-    let f = o.read(true).custom_flags(libc::O_DIRECTORY).open(dir)?;
+fn open_store_dir(d: &Path) -> IoResult<(fs::File, Option<fs::File>)> {
+    let f = fs::OpenOptions::new().read(true).custom_flags(OD).open(d)?;
     f.lock().map(|()| (f, None))
 }
 #[cfg(windows)]
@@ -240,7 +235,9 @@ fn open_store_dir(dir: &Path) -> IoResult<(fs::File, Option<fs::File>)> {
 fn open_store_dir(_dir: &Path) -> IoResult<(fs::File, Option<fs::File>)> {
     Err(Error::new(Unsupported, "dir sync unsupported"))
 }
-fn open_reg(p: &Path, o: &fs::OpenOptions) -> IoResult<fs::File> {
+fn open_reg(p: &Path, o: &mut fs::OpenOptions) -> IoResult<fs::File> {
+    #[cfg(unix)]
+    o.mode(0o600).custom_flags(NF | libc::O_NONBLOCK);
     let f = check_state_path(p).and_then(|()| o.open(p))?;
     let e = || bad(p, "not a regular file");
     f.metadata()?.is_file().then_some(f).ok_or_else(e)
@@ -254,11 +251,8 @@ fn check_state_path(p: &Path) -> IoResult<()> {
     }
 }
 fn read_state_file(path: PathBuf) -> IoResult<Option<(String, PathBuf)>> {
-    let mut o = fs::OpenOptions::new();
-    #[cfg(unix)]
-    o.custom_flags(NF | NB);
     let err = |e| bad(&path, format_args!("unreadable: {e}"));
-    match open_reg(&path, o.read(true)) {
+    match open_reg(&path, fs::OpenOptions::new().read(true)) {
         Ok(f) => Ok(Some((std::io::read_to_string(f).map_err(err)?, path))),
         Err(e) if e.kind() == NotFound => Ok(None),
         #[cfg(unix)]
@@ -276,16 +270,15 @@ impl Default for CapabilityStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use {std::process::Command, std::thread::sleep, std::time::*, tempfile::tempdir};
+    use {super::CapabilityStore as S, std::io::ErrorKind::InvalidData as Id, tempfile::tempdir};
     fn rt<T>(f: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Runtime::new().unwrap().block_on(f)
     }
     fn open(d: &Path) -> CapabilityStore {
-        rt(CapabilityStore::with_persistence(d)).unwrap()
+        rt(S::with_persistence(d)).unwrap()
     }
     fn err_is(d: &Path, s: &str) -> bool {
-        let r = rt(CapabilityStore::with_persistence(d));
-        r.is_err_and(|e| e.kind() == InvalidData && e.to_string().contains(s))
+        rt(S::with_persistence(d)).is_err_and(|e| e.kind() == Id && e.to_string().contains(s))
     }
 
     #[test]
@@ -359,7 +352,6 @@ mod tests {
             assert!(store.is_token_revoked(&token_id).await);
         }
     }
-
     #[test]
     fn with_persistence_refuses_malformed_epoch() {
         let (d, m) = (tempdir().unwrap(), "epoch: malformed; repair or restore");
@@ -401,19 +393,23 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn advance_epoch_and_separate_stores_preserve_progression() {
+        use {std::process::Command, std::thread::sleep, std::time::*};
         if let Some(p) = std::env::var_os("E_EPOCH").map(PathBuf::from) {
             return assert!(fs::write(p.join("r"), "").is_ok() && open(&p).advance_epoch() == 1);
         }
         let (d, e) = (tempdir().unwrap(), std::env::current_exe().unwrap());
         let (p, a1, a2, t) = (d.path(), open(d.path()), open(d.path()), Instant::now());
-        let (mut c, lk) = (Command::new(e), open_store_dir(p).unwrap());
-        let mut ch = c.arg("separate_stores").env("E_EPOCH", p).spawn().unwrap();
-        let sl = || (sleep(Duration::from_millis(9)), t.elapsed().as_secs() > 14).1;
-        while !p.join("r").exists() && ch.try_wait().unwrap().is_none() && !sl() {}
-        let ok = (0..15).all(|_| !sl()) && p.join("r").exists() && !p.join("epoch").exists();
-        let _ = (drop(lk), while ch.try_wait().unwrap().is_none() && !sl() {});
-        let st = ch.try_wait().unwrap().is_some_and(|s| s.success());
-        assert!(ok && st && open(p).current_epoch() == 1 || (ch.kill(), ch.wait(), false).2);
+        let (mut m, l) = (Command::new(e), open_store_dir(p).unwrap());
+        let mut c = m.arg("separate_stores").env("E_EPOCH", p).spawn().unwrap();
+        let s = |d| (sleep(Duration::from_millis(9)), t.elapsed().as_secs() >= d).1;
+        while !p.join("r").exists() && c.try_wait().unwrap().is_none() && !s(15) {}
+        let g = (0..15).all(|_| !s(15)) && p.join("r").exists() && !p.join("epoch").exists();
+        let _ = (drop(l), while c.try_wait().unwrap().is_none() && !s(15) {});
+        if !g || c.try_wait().unwrap().is_none_or(|x| !x.success()) || epoch_of(p).ok() != Some(1) {
+            let (k, d) = (c.kill(), t.elapsed().as_secs() + 6);
+            while c.try_wait().is_ok_and(|x| x.is_none()) && !s(d) {}
+            panic!("epoch: g={g} k={k:?} w={:?}", c.try_wait());
+        }
         assert!(a1.advance_epoch() == 2 && a2.advance_epoch() == 3 && rt(a2.persist()).is_ok());
         assert!(fs::create_dir(p.join("revoked_tokens.tmp")).is_ok() && rt(a2.persist()).is_err());
         let b = rt(a1.persist()).is_err_and(|e| e.to_string().contains("backwards"));

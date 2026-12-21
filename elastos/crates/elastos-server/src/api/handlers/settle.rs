@@ -612,16 +612,15 @@ mod tests {
         // 30s supervisor (5s kill); 15s (<30s) bounds poll waits (dir lock blocks; outer guards).
         let (m, ms) = ("ELASTOS_SETTLE_W", std::time::Duration::from_millis);
         if std::env::var(m).ok() != Some(std::os::unix::process::parent_id().to_string()) {
-            let (d, p) = (tempfile::tempdir().unwrap(), std::process::id().to_string());
+            use {elastos_provider_fence::GroupChild as G, std::fs::*, tokio::time::timeout as t};
+            let (f, p) = (tempfile::NamedTempFile::new().unwrap(), std::process::id());
             let mut c = tokio::process::Command::new(std::env::current_exe().unwrap());
-            c.arg("list_and_the_store").env(m, p).process_group(0);
-            c.stdout(std::fs::File::create(d.path().join("o")).unwrap());
-            let mut ch = elastos_provider_fence::GroupChild::new(c.spawn().unwrap());
-            use {std::fs::read_to_string as r, tokio::time::timeout as t};
+            c.arg("list_and_the_store").stdout(f.reopen().unwrap());
+            let mut ch = G::new(c.env(m, p.to_string()).process_group(0).spawn().unwrap());
             let Ok(Ok(st)) = t(ms(30_000), ch.wait()).await else {
                 panic!("30s:{:?}", (ch.start_kill(), t(ms(5_000), ch.wait()).await));
             };
-            return assert!(st.success() && r(d.path().join("o")).unwrap().contains("1 passed"));
+            return assert!(st.success() && read_to_string(f.path()).unwrap().contains("1 passed"));
         }
         let key = [0x54; 32];
         let dir = tempfile::tempdir().unwrap();
