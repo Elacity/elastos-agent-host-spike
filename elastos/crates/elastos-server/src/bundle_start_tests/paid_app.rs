@@ -205,6 +205,16 @@ async fn a_real_paid_app_checks_its_own_proof_and_notices_a_lost_item() {
     assert!(shown.open(), "{}", shown.text);
     shown.stop().await;
 
+    // Another item written into the signed bundle is refused by its CID.
+    let mut other = paid.clone();
+    other["access"]["item_id"] = json!("8");
+    home.overwrite(&cid, "capsule.json", other.to_string().as_bytes());
+    let refusal = start_paid_resident(&home, &cid).await.unwrap_err();
+    assert!(
+        matches!(refusal, BundleRefusal::CidMismatch { .. }),
+        "{refusal}"
+    );
+
     // The same program without its policy is a free app. It cannot name the
     // proof interface, so it is refused before it is compiled.
     let mut free = paid;
