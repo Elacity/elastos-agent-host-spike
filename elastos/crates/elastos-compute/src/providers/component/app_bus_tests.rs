@@ -1,0 +1,369 @@
+//! Real guests, with the two ends joined by channels instead of a process.
+use super::super::worker::{run_v1_app, run_v2_app, WorkerStop};
+use super::*;
+use serde_json::json;
+use tokio::task::JoinSet;
+
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// The driver's part in one task: move messages, answer calls, pass Stop on.
+async fn join_ends(mut job: WorkerJob) -> WorkerEnd {
+    let (to_home, mut from_worker) = mpsc::unbounded_channel();
+    let start = job.bus.start_message().unwrap();
+    let port = AppPort::new(start, move |message| {
+        let _ = to_home.send(message);
+    })
+    .unwrap();
+    let stop = Arc::new(WorkerStop::default());
+    let v2 = job.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+    let (ready, bytes) = (job.ready, job.bytes);
+    let mut guest = tokio::task::spawn_blocking({
+        let (port, stop) = (port.clone(), stop.clone());
+        move || {
+            if v2 {
+                run_v2_app(bytes, &stop, &port, || {
+                    let _ = ready.send(());
+                    Ok(())
+                })
+            } else {
+                run_v1_app(bytes, &stop, &port, || {
+                    let _ = ready.send(());
+                })
+            }
+        }
+    });
+    let mut jobs = JoinSet::new();
+    let mut stopping = false;
+    loop {
+        tokio::select! {
+            end = &mut guest => return Ok(end.unwrap().unwrap()),
+            Some(message) = from_worker.recv() => {
+                if let Some(job) = job.bus.receive(message).unwrap() {
+                    jobs.spawn(job);
+                }
+            }
+            Some(reply) = jobs.join_next(), if !stopping => {
+                port.receive(reply.unwrap().message).unwrap();
+            }
+            event = job.bus.next_event(), if !stopping => port.receive(event).unwrap(),
+            _ = &mut job.stop, if !stopping => {
+                stopping = true;
+                for event in job.bus.queued_events() {
+                    port.receive(event).unwrap();
+                }
+                stop.request_stop().unwrap();
+            }
+        }
+    }
+}
+
+fn joined() -> ComponentProvider {
+    ComponentProvider::new().with_worker(Arc::new(|| {
+        Box::pin(async {
+            let start: WorkerStart = Box::new(|job| Box::pin(join_ends(job)));
+            Ok(start)
+        })
+    }))
+}
+
+fn manifest(v2: bool) -> CapsuleManifest {
+    let mut manifest: CapsuleManifest = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/components/bus-v1/capsule.json"
+    ))
+    .unwrap();
+    if v2 {
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    }
+    manifest
+}
+
+fn journey() -> Vec<u8> {
+    let text = include_str!("../../../../../tests/fixtures/components/v2-journey.wat");
+    wat::parse_str(text).unwrap()
+}
+
+/// A bridge that grants `g`, then answers each use of it with a picture.
+fn picture_bridge(seen: Arc<Mutex<Vec<serde_json::Value>>>) -> BridgeHostcallAsync {
+    Arc::new(move |line, capsule, principal| {
+        let request: serde_json::Value = serde_json::from_str(line).unwrap();
+        let kind = request["request"]["type"].clone();
+        seen.lock().unwrap().push(json!([capsule, principal, kind]));
+        let response = if kind == "request_capability" {
+            json!({"type": "capability_token", "token": "g"})
+        } else {
+            assert_eq!(request["request"]["token"], "g");
+            let picture = encode_b64(PNG);
+            json!({"type": "resource_result", "audit": "read", "use_spent": true,
+                   "result": {"status": "ok", "data": {"content": {"b64": picture}}}})
+        };
+        let answer = json!({"id": 1, "response": response}).to_string();
+        Box::pin(async move { Ok(answer) })
+    })
+}
+
+/// A lost message fails the test instead of holding it.
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    let bound = Duration::from_secs(20);
+    tokio::time::timeout(bound, future).await.expect("no hang")
+}
+
+async fn started(provider: &ComponentProvider, v2: bool, bytes: Vec<u8>) -> CapsuleHandle {
+    let handle = provider.load_admitted(bytes, manifest(v2)).await.unwrap();
+    provider
+        .set_bridge_principal(&handle.id, Some("person".into()))
+        .await;
+    provider
+        .set_activation_order(&handle.id, Arc::default())
+        .await;
+    handle
+}
+
+async fn frame(provider: &ComponentProvider, id: &CapsuleId) -> Frame {
+    for _ in 0..500 {
+        if let Some(frame) = provider.read_v2_frame(Some("person"), &id.0).await {
+            return frame;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no frame");
+}
+
+/// The guest asks, reads, shows the picture, hears of the revoke, and fails
+/// itself unless its next present is refused. Home answers and keeps each step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_uses_home_across_the_two_ends() {
+    let provider = joined();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    provider.set_bus_hostcall_async(picture_bridge(seen.clone()));
+    let handle = started(&provider, true, journey()).await;
+    let mut run = within(provider.start_resident(&handle)).await.unwrap();
+    let shown = tokio::select! {
+        shown = frame(&provider, &handle.id) => shown,
+        end = run.ended() => panic!("ended early: {end:?} after {:?}", seen.lock().unwrap()),
+    };
+    assert!(matches!(&shown.nodes[..], [Block::Image { grant, empty: false, .. }] if grant == "g"));
+    assert!(provider.guest_holds_grant(&handle.id, "g").await);
+    // The provider compiled and ran nothing itself.
+    assert_eq!(provider.threads_live.load(Ordering::Acquire), 0);
+    provider
+        .deliver_grant_revoked(&handle.id, "g")
+        .await
+        .unwrap();
+    // The picture is an empty place at once, and the guest hears of it. Its
+    // next present names the ended grant, so Home refuses that one.
+    let left = frame(&provider, &handle.id).await;
+    assert!(matches!(
+        &left.nodes[..],
+        [Block::Image { empty: true, .. }]
+    ));
+    within(provider.stop(&handle)).await.unwrap();
+    assert!(matches!(
+        within(run.ended()).await,
+        ActivationOutcome::Returned | ActivationOutcome::Stopped
+    ));
+    assert!(provider.status(&handle).await.is_err());
+    assert!(provider
+        .read_v2_frame(Some("person"), &handle.id.0)
+        .await
+        .is_none());
+    let seen = seen.lock().unwrap();
+    let kinds: Vec<_> = seen.iter().map(|call| call[2].as_str().unwrap()).collect();
+    assert_eq!(kinds[0], "request_capability");
+    assert!(seen
+        .iter()
+        .all(|call| call[0] == handle.id.0.as_str() && call[1] == "person"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_ends_a_guest_that_waits_for_an_answer() {
+    let provider = joined();
+    provider.set_bus_hostcall_async(Arc::new(|_, _, _| Box::pin(std::future::pending())));
+    let handle = started(&provider, true, journey()).await;
+    let mut run = within(provider.start_resident(&handle)).await.unwrap();
+    let asked = Instant::now();
+    within(provider.stop(&handle)).await.unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(2));
+    let end = within(run.ended()).await;
+    assert!(
+        matches!(
+            end,
+            ActivationOutcome::Stopped | ActivationOutcome::InterruptedAtStopDeadline
+        ),
+        "{end:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_v1_guest_uses_home_across_the_two_ends() {
+    for sealed in [false, true] {
+        let provider = joined();
+        let lines = Arc::new(AtomicUsize::new(0));
+        let count = lines.clone();
+        provider.set_bus_hostcall(Arc::new(move |line, _, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            let request: serde_json::Value = serde_json::from_str(line).unwrap();
+            Ok(
+                json!({"id": request["id"], "response": {"type": "error", "code": "denied",
+                "message": "refused by the test bridge"}})
+                .to_string(),
+            )
+        }));
+        let bytes = include_bytes!(
+            "../../../../../tests/fixtures/components/bus-v1/bus-v1-conformance.component.wasm"
+        );
+        let handle = provider
+            .load_checked(bytes.to_vec(), manifest(false), sealed)
+            .await
+            .unwrap();
+        let agent = format!("agent:v2:{}", "0".repeat(32));
+        provider.set_bridge_principal(&handle.id, Some(agent)).await;
+        let end = within(provider.start(&handle)).await;
+        // A sealed guest's calls stop before any bridge, as they always did.
+        assert_eq!(lines.load(Ordering::Relaxed) > 0, !sealed, "{end:?}");
+        assert!(provider.status(&handle).await.is_err());
+    }
+}
+
+fn home(state: ComponentState) -> (WorkerBus, mpsc::UnboundedSender<Event>, watch::Sender<u64>) {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let revoked = watch::Sender::new(0);
+    let bus = WorkerBus::new(state, receiver, revoked.subscribe());
+    (bus, sender, revoked)
+}
+
+fn state() -> ComponentState {
+    let mut state = ComponentState::new(None, "app".into(), Some("person".into()));
+    state.async_hostcall = Some(picture_bridge(Arc::default()));
+    state
+}
+
+async fn asked(bus: &mut WorkerBus, id: u64, ask: Ask<Block>, bytes: &[u8]) -> (Answer, Vec<u8>) {
+    let message = pack(&FromWorker::Ask { id, ask }, bytes).unwrap();
+    let reply = bus.receive(message).unwrap().expect("a call").await;
+    let (
+        FromHome::Answer {
+            id: answered,
+            answer,
+        },
+        bytes,
+    ) = unpack(reply.message).unwrap()
+    else {
+        panic!("not an answer");
+    };
+    assert_eq!(answered, id);
+    (answer, bytes)
+}
+
+fn why(answer: &Answer) -> Refusal {
+    match answer {
+        Answer::Refused { why, .. } => *why,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// A worker taken over by its guest can still only ask. Home refuses what the
+/// app was never given, whatever the worker claims.
+#[tokio::test]
+async fn home_refuses_what_a_hostile_worker_claims() {
+    let picture = || Ask::Present {
+        blocks: vec![Block::image("stolen", "localhost://Users/other/secret.png")],
+    };
+    let read = |grant: Option<&str>| Ask::Invoke {
+        resource: "localhost://Users/other/secret.png".into(),
+        operation: "read".into(),
+        grant: grant.map(str::to_owned),
+        streamed: false,
+    };
+    let (mut bus, _events, _revoked) = home(state());
+    let (answer, _) = asked(&mut bus, 1, picture(), &[]).await;
+    assert_eq!(why(&answer), Refusal::Denied);
+    let (answer, _) = asked(&mut bus, 2, read(None), br#"{"max_bytes":16}"#).await;
+    assert_eq!(why(&answer), Refusal::Denied);
+    let (answer, _) = asked(&mut bus, 3, Ask::Line {}, b"{}").await;
+    assert_eq!(why(&answer), Refusal::Unavailable);
+
+    let mut sealed = state();
+    sealed.sealed = true;
+    let (mut bus, _events, _revoked) = home(sealed);
+    for (id, ask) in [(1, picture()), (2, read(Some("g"))), (3, Ask::Line {})] {
+        let (answer, _) = asked(&mut bus, id, ask, br#"{"max_bytes":16}"#).await;
+        assert_eq!(why(&answer), Refusal::Denied);
+    }
+
+    // A protocol breach ends the process: a call id used twice, and a
+    // selector the app was never sent.
+    let (mut bus, _events, _revoked) = home(state());
+    let _ = asked(&mut bus, 5, picture(), &[]).await;
+    let again = pack(
+        &FromWorker::Ask {
+            id: 5,
+            ask: picture(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert!(bus.receive(again).is_err());
+    let read = pack(&FromWorker::<Block>::SelectorRead {}, &[]).unwrap();
+    assert!(bus.receive(read).is_err());
+    let unknown = br#"{"ask":{"id":6,"ask":{"line":{"extra":1}}}}"#;
+    let mut message = (unknown.len() as u32).to_be_bytes().to_vec();
+    message.extend(unknown);
+    assert!(bus.receive(message).is_err());
+}
+
+/// Home answers after its own deadline even when the guest has gone on. That
+/// late answer ends nothing, and an answer nobody asked for ends the worker.
+#[tokio::test]
+async fn a_late_answer_is_dropped_and_an_unknown_one_is_fatal() {
+    let start = home(state()).0.start_message().unwrap();
+    let port = AppPort::new(start, |_| {}).unwrap();
+    let answer = |id| {
+        let answer = Answer::Presented {};
+        pack(&FromHome::Answer { id, answer }, &[]).unwrap()
+    };
+    let waiting = port.begin(Ask::Line {}, b"{}").unwrap();
+    drop(waiting);
+    port.receive(answer(1)).unwrap();
+    assert!(port.receive(answer(1)).is_err());
+    assert!(port.receive(answer(9)).is_err());
+
+    let open: Vec<_> = (0..MAX_CALLS)
+        .map(|_| port.begin(Ask::Line {}, b"{}").unwrap())
+        .collect();
+    let (why, _) = port.begin(Ask::Line {}, b"{}").unwrap_err();
+    assert_eq!(why, Refusal::Unavailable);
+    // A call over the limit is refused to the guest. The worker lives on.
+    drop(open);
+    port.close();
+    let (why, _) = port.begin(Ask::Line {}, b"{}").unwrap_err();
+    assert_eq!(why, Refusal::Denied);
+
+    let start = home(state()).0.start_message().unwrap();
+    let port = AppPort::new(start, |_| panic!("an oversized call was sent")).unwrap();
+    let huge = vec![0; elastos_common::worker_load::app::MAX_MESSAGE];
+    let (why, _) = port.begin(Ask::Line {}, &huge).unwrap_err();
+    assert_eq!(why, Refusal::Invalid);
+}
+
+/// A revoke reaches the worker's own book before the guest polls its events,
+/// one at a time or all together.
+#[tokio::test]
+async fn a_revoke_ends_the_workers_hold_before_the_guest_polls() {
+    let (mut bus, events, revoked) = home(state());
+    let port = AppPort::new(bus.start_message().unwrap(), |_| {}).unwrap();
+    let held = |grant: &str| {
+        let book = port.grants.lock().unwrap();
+        !book.blocks_presented_image(grant)
+    };
+    for grant in ["one", "two", "three"] {
+        let mut book = port.grants.lock().unwrap();
+        assert!(book.hold(grant, "localhost://Users/self/a.png", "read"));
+    }
+    events.send(Event::GrantRevoked("one".into())).unwrap();
+    port.receive(bus.next_event().await).unwrap();
+    assert!(!held("one") && held("two") && held("three"));
+    revoked.send_modify(|count| *count += 1);
+    port.receive(bus.next_event().await).unwrap();
+    assert!(!held("two") && !held("three"));
+}

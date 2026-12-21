@@ -2828,6 +2828,22 @@ pub(crate) async fn create_folder_runtime(
     create_runtime_with_vm(storage_path.as_ref(), false).await
 }
 
+/// Every app runs in its own worker process, never in this one.
+fn app_component_provider(data_dir: &std::path::Path) -> ComponentProvider {
+    #[cfg(unix)]
+    return ComponentProvider::new().with_worker(elastos_server::worker_load_home::launcher(
+        data_dir.to_path_buf(),
+    ));
+    // No confined worker exists on this system, so an app is refused here.
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        ComponentProvider::new().with_worker(Arc::new(|| {
+            Box::pin(async { Err("it is not available on this system".into()) })
+        }))
+    }
+}
+
 async fn create_runtime_with_vm(
     path: &std::path::Path,
     _enable_vm: bool,
@@ -2866,7 +2882,7 @@ async fn create_runtime_with_vm(
     let runtime = Runtime::with_providers_and_component(
         storage,
         compute_providers,
-        Some(Arc::new(ComponentProvider::new())),
+        Some(Arc::new(app_component_provider(&data_dir))),
     );
     runtime
         .configure_home_capsule_admission(
