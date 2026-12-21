@@ -1,10 +1,21 @@
-//! Refusal-only bootstrap. Home keeps agent execution until lifetime supervision lands.
+//! Confined admitted-load worker. Home retains execution authority.
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(target_os = "macos", target_os = "linux"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn main() -> std::io::Result<()> {
+#[path = "load.rs"]
+mod load;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use elastos_compute::providers::run_v1;
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub fn main() -> std::io::Result<()> {
     use std::io::{Read, Write};
     let mut input = std::io::stdin().lock();
     let mut verified = [0; 25];
@@ -30,13 +41,11 @@ fn main() -> std::io::Result<()> {
         std::io::stdout().write_all(b"{\"ready\":false}\n")?;
         return Err(error);
     }
-    std::io::stdout().write_all(b"{\"ready\":true}\n")?;
-    // S1 accepts no Load, grant, code or application data.
-    let mut next = [0];
-    if input.read(&mut next)? != 0 {
-        return Err(std::io::ErrorKind::InvalidData.into());
-    }
-    Ok(())
+    load::set_stdin_nonblocking()?;
+    let mut output = std::io::stdout().lock();
+    output.write_all(b"{\"ready\":true}\n")?;
+    output.flush()?;
+    load::serve(input, output)
 }
 
 #[cfg(any(
@@ -46,6 +55,6 @@ fn main() -> std::io::Result<()> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))
 ))]
-fn main() {
+pub fn main() {
     std::process::exit(1);
 }

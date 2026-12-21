@@ -57,10 +57,10 @@ pub(crate) fn start_background_verification(
     None
 }
 
-pub(crate) fn verified_seed_identity(
+pub(crate) fn verified_launch_image(
     _rootfs: &Path,
     _platform: &str,
-) -> anyhow::Result<elastos_common::browser_vm_seed::BrowserVmSeedIdentity> {
+) -> anyhow::Result<super::VerifiedBrowserImage> {
     Err(unsupported())
 }
 

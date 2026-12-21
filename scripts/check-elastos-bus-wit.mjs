@@ -30,6 +30,39 @@ const includes = (text, value, message = `${value} missing`) => {
   assert.ok(text.includes(value), message);
 };
 
+// The removal paragraph must name the constant, the same calendar day, and
+// the init refusal. A bare date elsewhere in the file does not count.
+export function assertBusV1RemovalDateStated(doc, removalDate, label) {
+  assert.match(removalDate, /^\d{4}-\d{2}-\d{2}$/, `${label} date must be YYYY-MM-DD`);
+  const text = doc.replace(/\r\n/g, "\n");
+  const marker = "BUS_V1_REMOVAL_DATE";
+  const at = text.indexOf(marker);
+  assert.ok(at >= 0, `${label} must name ${marker} beside ${removalDate}`);
+  const before = text.lastIndexOf("\n\n", at);
+  const after = text.indexOf("\n\n", at);
+  const paragraph = text.slice(before < 0 ? 0 : before + 2, after < 0 ? text.length : after);
+  assert.ok(
+    paragraph.includes(removalDate),
+    `${label} must state ${marker} ${removalDate} in the removal paragraph`,
+  );
+  assert.match(
+    paragraph,
+    /remov/i,
+    `${label} must state removal in the same paragraph as ${marker}`,
+  );
+  const dates = paragraph.match(/\d{4}-\d{2}-\d{2}/g) ?? [];
+  assert.deepEqual(
+    dates,
+    [removalDate],
+    `${label} removal paragraph must name only ${removalDate}`,
+  );
+  const sentence = paragraph.replace(/\s+/g, " ");
+  assert.ok(
+    sentence.includes("`elastos init` refuses a Bus v1 scaffold"),
+    `${label} must say elastos init refuses a Bus v1 scaffold on or after ${removalDate}`,
+  );
+}
+
 // Parse the complete named Rust slice. Each entry owns one non-empty string
 // literal; identifiers, expressions and unparsed syntax fail with the table name.
 export const extractTable = (source, tableName) => {
@@ -70,6 +103,45 @@ export const extractTable = (source, tableName) => {
   assert.equal(source[cursor], ";", `${tableName} table must end with ];`);
   return entries.sort();
 };
+
+export function checkMessagingWit(messagingWit, proofMessagingWit) {
+  assert.equal(
+    messagingWit,
+    proofMessagingWit,
+    "messaging WIT copies must match",
+  );
+  // Compare all declarations in order. A comment cannot supply a missing case
+  // and a reserved name in a comment cannot authorize a new interface.
+  const declarations = (wit) => wit.replace(/\/\/[^\n]*/g, "").trim().replace(/\s+/g, " ");
+  assert.equal(declarations(messagingWit), declarations(`
+    package elastos:messaging@0.1.0;
+    interface types {
+      type person = string;
+      type message-id = string;
+      type webspace-ref = string;
+      variant messaging-error {
+        unreachable(string), busy(string), rejected(string), no-capability(string),
+        offline(string), timeout(string), payload-too-large(string),
+      }
+      variant inbox-event {
+        received(tuple<message-id, person, string, list<webspace-ref>>), delivered(message-id), read(message-id),
+      }
+    }
+    interface inbox {
+      use types.{person, message-id, webspace-ref, messaging-error, inbox-event};
+      send: async func(to: person, body: string, attachments: list<webspace-ref>) -> result<message-id, messaging-error>;
+      next-event: async func() -> result<inbox-event, messaging-error>;
+    }
+  `), "messaging declarations changed from the elastos:messaging@0.1.0 contract");
+  for (const reserved of ["voicecall", "videocall", "email", "streaming"]) {
+    includes(messagingWit, reserved, `messaging WIT must reserve ${reserved}`);
+  }
+  assert.ok(
+    !messagingWit.includes("elastos:carrier"),
+    "messaging WIT must not name a low-level call package",
+  );
+  assert.ok(!/\btarget-did\b/.test(messagingWit), "messaging WIT must address a person");
+}
 
 export function checkBusWit() {
   // The isolated proof host supplies test credentials. Product launch admission
@@ -211,10 +283,25 @@ export function checkBusWit() {
     for (const value of required) includes(body, value, `v2 ${interfaceName} must define ${value}`);
   }
 
+  const messagingWitPath = resolve(
+    repoRoot,
+    "elastos/wit-bus-v2/deps/elastos-messaging-0.1.0/package.wit",
+  );
+  const proofMessagingWitPath = resolve(
+    repoRoot,
+    "examples/bus2-proof/wit/deps/elastos-messaging-0.1.0/package.wit",
+  );
+  const messagingWit = readFileSync(messagingWitPath, "utf8");
+  checkMessagingWit(messagingWit, readFileSync(proofMessagingWitPath, "utf8"));
+
   // Guests import the seven world interfaces plus the types interface for the
-  // shared record and variant definitions, so all eight names form the authority
-  // table. The componentize tool and the runtime validator must both carry it.
-  const expectedV2Table = [...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`).sort();
+  // shared record and variant definitions, and the messaging service package.
+  // The componentize tool and the runtime validator must both carry that table.
+  const expectedV2Table = [
+    ...[...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`),
+    "elastos:messaging/types@0.1.0",
+    "elastos:messaging/inbox@0.1.0",
+  ].sort();
   // The componentize binary and `elastos build-capsule` both include this module.
   // The allowlist lives here, so the gate has to read this file.
   const encoderSource = readFileSync(
@@ -277,7 +364,30 @@ export function checkBusWit() {
   for (const forbidden of forbiddenAuthorityPatterns) {
     assert.ok(!forbidden.test(wit), `WIT must not expose ${forbidden}`);
     assert.ok(!forbidden.test(v2Wit), `v2 WIT must not expose ${forbidden}`);
+    assert.ok(!forbidden.test(messagingWit), `messaging WIT must not expose ${forbidden}`);
   }
+
+  // Bus v1 removal date: one constant in manifest.rs, the same calendar day in
+  // the removal paragraph of both capsule docs, next to BUS_V1_REMOVAL_DATE.
+  // The check fails closed when any of the three disagree.
+  const manifestSource = readFileSync(
+    resolve(repoRoot, "elastos/crates/elastos-common/src/manifest.rs"),
+    "utf8",
+  );
+  const removalDateMatch = manifestSource.match(
+    /\bpub const BUS_V1_REMOVAL_DATE\s*:\s*&str\s*=\s*"(\d{4}-\d{2}-\d{2})"\s*;/,
+  );
+  assert.ok(removalDateMatch, "BUS_V1_REMOVAL_DATE missing");
+  const removalDate = removalDateMatch[1];
+  const authoringDoc = readFileSync(
+    resolve(repoRoot, "docs/CAPSULE_AUTHORING.md"),
+    "utf8",
+  );
+  const modelDoc = readFileSync(resolve(repoRoot, "docs/CAPSULE_MODEL.md"), "utf8");
+  // The constant is the removal day. Both capsule docs must state that same
+  // day. This gate does not pin the wording of the Rust comment.
+  assertBusV1RemovalDateStated(authoringDoc, removalDate, "CAPSULE_AUTHORING.md");
+  assertBusV1RemovalDateStated(modelDoc, removalDate, "CAPSULE_MODEL.md");
 
   console.log(`PASS ElastOS Bus WIT sha256=${witSha256}`);
 }

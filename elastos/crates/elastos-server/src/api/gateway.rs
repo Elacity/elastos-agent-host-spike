@@ -61,7 +61,7 @@ pub(crate) use gateway_browser::gateway_browser_operator::{
 };
 pub(crate) use gateway_browser::gateway_browser_remote::invoke as invoke_remote_browser_engine;
 pub(crate) use gateway_browser::gateway_browser_remote::provider_transport_ready as browser_remote_provider_transport_ready;
-pub(crate) use gateway_browser_internet::BrowserInternetService;
+pub(crate) use gateway_browser_internet::{legacy_browser_exit_enabled, BrowserInternetService};
 #[path = "gateway_capsule_catalog.rs"]
 mod gateway_capsule_catalog;
 #[path = "gateway_collaboration_presence.rs"]
@@ -106,6 +106,7 @@ pub(in crate::api) use gateway_inbox::grant_answer_gate;
 #[cfg(unix)]
 #[cfg(test)]
 pub(crate) use gateway_inbox::inbox_request_entries_for_test;
+pub use gateway_inbox::preview_inbox;
 
 pub(crate) fn forget_plane_shell(api_url: &str) {
     gateway_inbox::forget_shell_url(api_url);
@@ -223,6 +224,7 @@ pub(crate) fn principal_root_protected_object_inventory(
     inventory
 }
 
+pub(in crate::api) use gateway_frontdoor::home_resident_owner_context;
 pub(in crate::api) use gateway_home_runtime::capsule_icon_variants;
 pub(super) use gateway_home_runtime::{gateway_attach_runtime_token, load_live_runtime_coords};
 pub(super) use gateway_home_runtime::{viewer_object_shell_description, viewer_object_shell_title};
@@ -245,22 +247,27 @@ pub(super) use gateway_home_token::home_session_cookie_name;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_agent_launch_token_at_for_test;
 pub(super) use gateway_home_token::issue_home_agent_launch_token_with_context;
+#[cfg(not(test))]
+pub(super) use gateway_home_token::issue_home_launch_token_for_auth_grant;
+#[cfg(test)]
+pub(crate) use gateway_home_token::issue_home_launch_token_for_auth_grant;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_launch_token_with_context;
 #[cfg(unix)]
 #[cfg(test)]
 pub(super) use gateway_home_token::launch_principal_root;
+pub(super) use gateway_home_token::retire_device_launch_grant;
+pub(super) use gateway_home_token::retire_device_launch_grant as remove_device_launch_grant;
 #[cfg(test)]
 pub(crate) use gateway_home_token::set_test_home_launch_auth_data_dir;
 #[cfg(all(test, unix))]
 pub(super) use gateway_home_token::sign_direct_launch_for_test;
+pub(super) use gateway_home_token::verify_frame_principal;
 pub(super) use gateway_home_token::HomeLaunchTokenContext;
-pub(crate) use gateway_home_token::RuntimeWalletAuthority;
-pub(crate) use gateway_home_token::VerifiedLaunchGrant;
 pub(super) use gateway_home_token::{
     home_browser_origin, home_launch_token_header, home_session_clear_cookie_header,
-    home_session_cookie_header, issue_home_launch_token_for_auth_grant,
-    issue_home_launch_token_for_verified_grant, issue_home_projection_launch_token_with_context,
+    home_session_cookie_header, issue_home_launch_token_for_verified_grant,
+    issue_home_projection_launch_token_with_context, issue_home_resident_launch_token,
     issue_launch_page_token, require_app_runtime_wallet_authority,
     require_carried_home_launch_token, require_home_launch_token,
     require_home_launch_token_binding, require_home_launch_token_context,
@@ -269,10 +276,12 @@ pub(super) use gateway_home_token::{
     require_home_runtime_wallet_authority, require_home_token, require_home_token_context,
     require_home_viewer_launch_token_context, require_internal_shell_agent_launch_grant,
     require_internal_shell_content_open_context, require_internal_shell_launch_grant_principal,
-    require_internal_shell_projection_context, require_internal_shell_runtime_wallet_authority,
-    require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
-    HomeLaunchContext, RequiredHomeLaunchToken,
+    require_internal_shell_projection_context, require_internal_shell_resident_principal,
+    require_internal_shell_runtime_wallet_authority, require_launch_bound_token,
+    require_runtime_wallet_authority, runtime_wallet_authority, HomeLaunchContext,
+    RequiredHomeLaunchToken,
 };
+pub(crate) use gateway_home_token::{RuntimeWalletAuthority, VerifiedLaunchGrant};
 use gateway_home_update::*;
 
 #[cfg(test)]
@@ -282,14 +291,20 @@ pub(super) use gateway_home_system_ai_provider::{
 };
 
 pub use gateway_home_cli_mint::run_exported_home_cli_launch_grant;
+
+#[cfg(unix)]
+pub async fn request_security_grant(url: &str) -> anyhow::Result<String> {
+    Ok(gateway_home_cli_mint::request_and_wait_for_exported_home_cli_grant(url).await?)
+}
 use gateway_home_cli_mint::{
     home_cli_mint_approve, home_cli_mint_begin, home_cli_mint_cancel, home_cli_mint_claim,
     home_cli_mint_request, home_cli_mint_waiting,
 };
 #[cfg(test)]
+pub(crate) use gateway_home_token::issue_home_launch_token;
+#[cfg(test)]
 pub(in crate::api) use gateway_home_token::{
-    decode_home_launch_token_payload_for_test, issue_home_launch_token,
-    local_home_launch_token_context, uuid_like_token,
+    decode_home_launch_token_payload_for_test, local_home_launch_token_context, uuid_like_token,
 };
 #[cfg(unix)]
 #[cfg(test)]
@@ -334,12 +349,12 @@ use gateway_room::*;
 pub(crate) use gateway_room::{
     cookie_value_from_headers, request_uses_tls, set_browser_session_cookie_header,
 };
-pub(crate) use gateway_server::advertised_gateway_urls;
 pub use gateway_server::start_gateway_server;
-#[cfg(unix)]
-pub(crate) use gateway_server::start_gateway_server_with_collaboration_context;
 pub(crate) use gateway_server::start_gateway_server_with_ready;
+#[cfg(unix)]
+pub(crate) use gateway_server::start_gateway_server_with_shutdown;
 pub use gateway_server::GatewayCollaborationContext;
+pub(crate) use gateway_server::{advertised_gateway_urls, shutdown_signal};
 use gateway_site::*;
 pub(super) use gateway_site::{content_type, validate_file_path};
 use gateway_transaction_effects::*;
@@ -852,6 +867,24 @@ fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
 }
 
 fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> Router {
+    gateway_routes(
+        state,
+        gateway_api_url,
+        #[cfg(unix)]
+        Default::default(),
+    )
+}
+
+fn gateway_routes(
+    mut state: GatewayState,
+    gateway_api_url: String,
+    #[cfg(unix)] key_tasks: super::home_lock_gateway::KeyTasks,
+) -> Router {
+    // Identity opens the Home root without following links. Resolve a linked
+    // root once for admission and all handlers, leaving Auth checks in place.
+    if state.data_dir.is_symlink() {
+        state.data_dir = crate::auth_state_files::home_key(&state.data_dir);
+    }
     let frontdoor = gateway_frontdoor::GatewayFrontDoor::load(&state.data_dir, &gateway_api_url)
         .unwrap_or_default();
     let admission_state = state.clone();
@@ -870,7 +903,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route("/*path", get(serve_public_site_path))
         .layer(axum::middleware::map_response(sandbox_content_response));
 
-    Router::new()
+    let routes = Router::new()
         .merge(user_content)
         .route(
             "/api/apps/browser/internet",
@@ -900,7 +933,25 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route(
             "/api/auth/sessions/sign-out",
             post(super::auth_gateway::sign_out_session),
+        );
+    #[cfg(unix)]
+    let key_routes = Router::new()
+        .route(
+            "/api/auth/home/lock-status",
+            get(super::home_lock_gateway::lock_status),
         )
+        .route(
+            "/api/auth/home/unlock",
+            post(super::home_lock_gateway::unlock).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/auth/home/wrap-keys",
+            post(super::home_lock_gateway::unlock).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route("/api/auth/home/lock", post(super::home_lock_gateway::lock));
+    #[cfg(unix)]
+    let routes = routes.merge(key_routes.layer(Extension(key_tasks)));
+    routes
         .route(
             "/api/auth/sessions/refresh",
             post(super::auth_gateway::refresh_session),
@@ -1427,8 +1478,24 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             post(home_wallet_connector_bitcoin_link_verify),
         )
         .route(
+            "/api/apps/wallet/wallet/approvals/:request_id/review",
+            get(wallet_app_approval_review),
+        )
+        .route(
+            "/api/apps/home/wallet-connector/approvals/:request_id/review",
+            post(home_tx_review::<false>),
+        )
+        .route(
+            "/api/apps/home/wallet-connector/approvals/:request_id/confirm",
+            post(home_tx_review::<true>),
+        )
+        .route(
+            "/api/apps/home/wallet-connector/approvals/:request_id/check",
+            post(home_wallet_connector_approval_handoff::<true>),
+        )
+        .route(
             "/api/apps/home/wallet-connector/approvals/:request_id/handoff",
-            post(home_wallet_connector_approval_handoff),
+            post(home_wallet_connector_approval_handoff::<false>),
         )
         .route(
             "/api/apps/home/wallet-connector/approvals/:request_id/complete",
@@ -1461,6 +1528,16 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route("/api/apps/home/summary", get(home_summary))
         .route("/api/apps/home/frame", get(home_v2_frame))
         .route("/api/apps/home/press", post(home_v2_press))
+        .route(
+            "/api/apps/home/frame/change",
+            post(home_v2_frame_change).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/apps/home/frame/submit",
+            post(home_v2_frame_submit).layer(axum::extract::DefaultBodyLimit::max(
+                crate::api::routes::FRAME_SUBMIT_BODY_LIMIT,
+            )),
+        )
         .route(
             "/api/apps/home/frame/press",
             post(home_v2_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
@@ -1779,6 +1856,14 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             get(super::viewer_gateway::viewer_launch_content),
         )
         .route(
+            "/api/apps/home/launch/resident",
+            post(super::viewer_gateway::home_launch_resident),
+        )
+        .route(
+            "/api/apps/home/launch/open",
+            post(super::viewer_gateway::home_launch_content),
+        )
+        .route(
             "/api/home/launch/content",
             post(super::viewer_gateway::home_launch_content),
         )
@@ -1839,6 +1924,18 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .layer(axum::middleware::from_fn_with_state(
             state.data_dir.clone(),
             home_cli_terminal_access,
+        ))
+        .layer(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let keys = request.uri().path().starts_with("/api/auth/home/");
+                let mut response = next.run(request).await;
+                if keys {
+                    response
+                        .headers_mut()
+                        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                }
+                response
+            },
         ))
 }
 
@@ -1930,11 +2027,15 @@ pub(super) fn gateway_error_text(what: &str, err: &anyhow::Error) -> String {
 /// local path, in which case the fixed sentence (and `err` goes to the log).
 pub(super) fn gateway_shown_text(what: &str, text: String, err: &anyhow::Error) -> String {
     if crate::library::hides_a_local_path(&text) || crate::library::is_raw_fault(err) {
-        tracing::warn!("{what} request failed: {err:#}");
-        format!("{what} {GATEWAY_INTERNAL_ERROR_TEXT}")
+        gateway_private_error_text(what, err)
     } else {
         text
     }
+}
+
+fn gateway_private_error_text(what: &str, err: &anyhow::Error) -> String {
+    tracing::warn!("{what} request failed: {err:#}");
+    format!("{what} {GATEWAY_INTERNAL_ERROR_TEXT}")
 }
 
 fn gateway_internal_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
@@ -2018,6 +2119,7 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         || text == crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL
         || text.contains("the asking session has ended")
         || text.contains("the grant was already given")
+        || text.contains("provider_scheme_held")
     {
         StatusCode::CONFLICT
     } else if text.contains("service access request delivery failed") {
@@ -2073,6 +2175,7 @@ fn system_error_response(err: anyhow::Error) -> Response {
     } else if text.contains("model retirement pending")
         || text.contains("model activation pending")
         || text.contains("selection_unavailable")
+        || text == CONFIRM_IN_HOME_FIRST
     {
         StatusCode::CONFLICT
     } else if text.contains("nickname must")
@@ -2149,6 +2252,16 @@ fn home_error_response(err: anyhow::Error) -> Response {
     };
     (status, shown).into_response()
 }
+
+// The joined Browser proof is an example the Apple Silicon gate runs.
+// `cargo test`, including `--all-features`, does not execute it.
+#[cfg(all(
+    feature = "browser-vm-joined-launch",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+#[path = "gateway_tests/browser_vm_joined_launch.rs"]
+pub mod browser_vm_joined_launch;
 
 // ---------------------------------------------------------------------------
 // Tests
