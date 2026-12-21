@@ -1,4 +1,5 @@
 import { chromium, jsonResponse, makeAppearanceRecord, makeSystemSummary, startSystemFixtureServer } from "./system-uiux-fixture.mjs";
+import { bindWebAccess } from "../capsules/system/browser/www-section.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -67,6 +68,7 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
         reads.push(_url);
         if (guest) throw new Error("request failed: 403 admin passkey required");
         if (failReads) throw new Error("request failed: 503 service unavailable");
+        if (_url === "/api/apps/system/www-policy") return { enabled: true, allowed_hosts: null };
         // Each read is a fresh reply, as over HTTP.
         return structuredClone({ can_change: true, ...status, connections, staged_connections: stagedConnections });
       }
@@ -91,6 +93,9 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
       return { connections: [] };
     },
   });
+  node("#www-open").hidden = true;
+  Object.assign(node("#www"), { hidden: true, querySelector: node, scrollIntoView() {} });
+  context.loadWebAccess = bindWebAccess(document, context.fetchJson, context.shellHeaders);
   vm.runInContext(`${keyCheckOutcomes}\n${homeRuntimeEvents}\n${controller}\nconfigureAiProvider();`, context);
   const runTimers = async () => {
     for (const [id, handler] of [...timers]) {
@@ -112,6 +117,30 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
     failReads: () => { failReads = true; },
     staged: () => stagedConnections };
 }
+
+test("Web access opens and focuses the owner switch, then hides both controls on read-only refresh", async () => {
+  const status = { can_change: true };
+  const f = fixture([], false, [], status);
+  const button = f.node("#www-open"), section = f.node("#www"), enabled = f.node("#www-enabled");
+  let focused = false;
+  enabled.focus = () => { focused = true; };
+  await new Promise(setImmediate);
+  assert.equal(button.hidden, false);
+  assert.equal(section.hidden, true);
+  assert.deepEqual(f.reads, ["/api/apps/system/ai-provider"]);
+
+  await button.handlers.click();
+  assert.deepEqual(f.reads, ["/api/apps/system/ai-provider", "/api/apps/system/www-policy"]);
+  assert.equal(section.hidden, false);
+  assert.equal(enabled.checked, true);
+  assert.equal(focused, true);
+
+  status.can_change = false;
+  f.shown();
+  await f.runTimers();
+  assert.equal(button.hidden, true);
+  assert.equal(section.hidden, true);
+});
 
 test("wallet admin sees hosted connections read-only and keeps Use in Assistant", async () => {
   const f = fixture([{

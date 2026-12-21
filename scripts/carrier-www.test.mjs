@@ -16,7 +16,7 @@ function panel() {
   };
   const document = { querySelector: key => key === "#www" ? section : null, querySelectorAll: () => [] };
   const approvals = [], posts = [];
-  const api = { policy: { enabled: true, allowed_hosts: null } };
+  const api = { reads: 0, policy: { enabled: true, allowed_hosts: null } };
   const load = bindWebAccess(document, async (path, init) => {
     assert.equal(path, "/api/apps/system/www-policy");
     assert.equal(init.headers["x-elastos-home-token"], "system");
@@ -25,6 +25,7 @@ function panel() {
       if (api.saveError) throw Object.assign(new Error(), { status: api.saveError });
       return posts.at(-1);
     }
+    api.reads++;
     if (api.readError) throw Object.assign(new Error(), { status: api.readError });
     return api.policy;
   }, extra => ({ ...extra, "x-elastos-home-token": "system" }), async (op, intent) => {
@@ -127,7 +128,7 @@ test("Inbox renders the host refusal as information and Open System focuses the 
   const system = source("system");
   const handlers = ["configureHomeRecoverySave", "activateSettingsTab", "normalizedRequestedSettingsTab",
     "readText", "hasExactKeys"].map(name => system.match(new RegExp(`^function ${name}\\([\\s\\S]*?^}`, "m"))[0]);
-  const { document, section, enabled, load } = panel();
+  const { document, section, enabled, load, api } = panel();
   const parent = { postMessage() {} }, events = {};
   vm.runInNewContext(handlers.join("\n") + "\nconfigureHomeRecoverySave()", {
     document, window: { parent, top, addEventListener(type, fn) { events[type] = fn; } },
@@ -140,4 +141,13 @@ test("Inbox renders the host refusal as information and Open System focuses the 
     action: "navigate", query: request.query } });
   assert.equal(section.scrolled, true);
   assert.equal(enabled.focused, true);
+  assert.equal(section.hidden, false);
+  assert.equal(api.reads, 1);
+
+  // Assistant's Manage models action reuses the same window without Inbox focus.
+  await events.message({ source: parent, origin: "null", data: { type: "elastos.system.window.request/v1",
+    homeToken: "system", requestId: "models", documentNonce: "nonce", sequence: 2,
+    action: "navigate", query: { settings: "models" } } });
+  assert.equal(section.hidden, true);
+  assert.equal(api.reads, 1, "ordinary Models navigation leaves the policy unread");
 });
