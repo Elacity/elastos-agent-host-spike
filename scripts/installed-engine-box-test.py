@@ -195,7 +195,8 @@ class LiveAnswers(unittest.TestCase):
             made = live.call("socket", socket.AF_INET, socket.SOCK_STREAM, 0)
             self.assertGreaterEqual(made, 0)
             self.assertEqual(live.call("close", made), 0)
-            self.assertEqual(live.call("execve", b"/nonexistent-box-probe", 0, 0), -2)
+            self.file.chmod(0o700)
+            self.assertEqual(live.call("execve", bytes(self.file), 0, 0), -8)  # ENOEXEC: not refused
             self.assertEqual(live.call("clone", 0x800, 0, 0, 0, 0), -22)
             self.assertEqual(live.call("kill", os.getpid(), 0), 0)
         time.sleep(.2)

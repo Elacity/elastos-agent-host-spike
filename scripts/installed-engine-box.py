@@ -268,12 +268,21 @@ def linux_probe(pid, role, allowed, refused, folder):
         target.unlink(missing_ok=True)
         require(written == -EACCES, f"{role} can write in the Home folder")
         results["write in the Home folder"] = "refused"
+        # A file that is no program: an open box answers ENOEXEC and runs nothing.
+        program = Path(folder) / f"box-program-{uuid.uuid4().hex}"
+        with open(program, "xb") as file:
+            file.write(b"not a program")
+            os.fchmod(file.fileno(), 0o700)
+        try:
+            require(live.call("execve", os.fsencode(str(program)), 0, 0) == -EACCES, f"{role} can run another program")
+        finally:
+            program.unlink()
+        results["run another program"] = "refused"
         # Arguments are chosen so that a missing filter answers with another
-        # error and changes nothing: a missing program, an invalid clone, no target.
+        # error and changes nothing: an invalid clone, no target.
         calls = {
             "open an IPv4 socket": ("socket", socket.AF_INET, socket.SOCK_STREAM, 0),
             "open an IPv6 datagram socket": ("socket", socket.AF_INET6, socket.SOCK_DGRAM, 0),
-            "run another program": ("execve", b"/nonexistent-box-probe", 0, 0),
             "start another process": ("clone", 0x800, 0, 0, 0, 0),
             "signal another process": ("kill", os.getpid(), 0),
             "trace another process": ("ptrace", 0x4206, 2 ** 30, 0, 0),
@@ -423,6 +432,7 @@ def refused_paths(data, weight, role):
         "the Home folder": data,
         "the owner's home folder": Path.home(),
         "the system account list": Path("/etc/passwd"),
+        "the system shell": Path("/bin/sh"),
         "a file beside the model": weight.with_name("box-neighbour"),
     }
     if role == PROVIDER:
@@ -898,10 +908,9 @@ def refuse_without_namespaces(server):
             "names_apparmor": "AppArmor" in json.dumps(terminal), "terminal": terminal}
 
 
-# A child user namespace whose own limit is zero: this process tree alone cannot
-# make another one. No setting of the machine changes.
-NO_NAMESPACES = ("unshare", "--user", "--map-current-user", "--keep-caps", "sh", "-c",
-                 'echo 0 > /proc/sys/user/max_user_namespaces && exec setpriv --ambient-caps -all --inh-caps -all "$@"', "sh")
+# Ubuntu's own profile for a program it does not trust with namespaces. The
+# machine setting moves programs into it; aa-exec does so for this Home alone.
+STOCK_PROFILE = ("aa-exec", "-p", "unprivileged_userns", "--")
 
 
 def main():
@@ -911,8 +920,8 @@ def main():
     parser.add_argument("--unpinned-engine", action="store_true", help="accept another build of the pinned version")
     parser.add_argument("--model", type=Path, required=True, help="GGUF file already on this machine")
     parser.add_argument("--home", type=Path, required=True, help="new folder for the throwaway Home; keep the path short")
-    parser.add_argument("--no-namespaces", choices=("limit", "machine"), help="Linux: prove the refusal instead: with a "
-                        "limit on this process tree, or as this machine's AppArmor setting already refuses")
+    parser.add_argument("--no-namespaces", choices=("profile", "machine"), help="Ubuntu: prove the refusal instead, "
+                        "for this Home under the stock AppArmor profile, or as this machine's setting already refuses")
     parser.add_argument("--require-static", action="store_true", help="the Runtime and provider must be static binaries")
     parser.add_argument("--remove-home", action="store_true", help="delete the throwaway Home this run created; the "
                         "default keeps it, so a shared machine loses nothing to a wrong path")
@@ -935,12 +944,12 @@ def main():
         environment["TMPDIR"] = str(scratch)
         # Two things the engine must never see, set on the Runtime itself.
         environment.update(ELASTOS_BOX_CANARY="secret-canary", OPENAI_API_KEY="secret-canary")
-        wrapper = NO_NAMESPACES if arguments.no_namespaces == "limit" else ()
+        wrapper = STOCK_PROFILE if arguments.no_namespaces == "profile" else ()
         server = Home(data, environment, home / "home.private.log", wrapper)
         provider_sha = record["installed"]["model_provider_sha256"]
         if arguments.no_namespaces:
             record["refusal"] = refuse_without_namespaces(server)
-            require(arguments.no_namespaces == "limit" or record["refusal"]["names_apparmor"],
+            require(arguments.no_namespaces == "profile" or record["refusal"]["names_apparmor"],
                     "the refusal does not name AppArmor")
         else:
             server.start()
