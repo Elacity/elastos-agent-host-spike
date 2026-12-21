@@ -29,6 +29,12 @@ Status values:
 | TIL-10 | Agents under shared authority | planned-v3.1 | No default-on agent product path in v3.0; the agents Cargo feature stays off the default feature list | Default-on agents under the shared authority model; child limits and product journeys | `elastos/crates/elastos-server/Cargo.toml` (`default` omits the agents feature); `elastos/crates/elastos-server/src/agents.rs`; `docs/AGENT_ARCHITECTURE.md`; `docs/DEFERRED_WORK.md` |
 | TIL-11 | Trusted-core budget and red-team gates | shipped-v3.0 | Core-size budget check; trusted-code allow-list; red-team source gate; product-data wording gate | Later budget moves only when a named v3.1 change lands with its own proof | `elastos/CORE-BUDGET`; `elastos/trusted-code.json`; `scripts/core-size.py --check`; `scripts/trusted-code.py`; `scripts/redteam-gate.py`; `scripts/check-product-data.mjs`; `docs/TRUSTED-CODE.md` |
 
+## Web gateway policy
+
+Protection is partial. Home checks an owner-only local policy file on macOS
+and Linux. The file is unsigned. These checks establish file ownership and
+permissions. A signed web-gateway policy remains open in [SECURITY.md](../SECURITY.md#signed-web-gateway-policy).
+
 ## How to read a row
 
 A `shipped-v3.0` row means the named proof paths exist on disk and the product

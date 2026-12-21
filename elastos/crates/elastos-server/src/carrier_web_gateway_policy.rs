@@ -1,4 +1,5 @@
-//! Signed web-gateway egress policy: https allow-list, PQ-TLS, SSRF guards.
+//! Web gateway egress uses an unsigned, owner-only local policy file.
+//! Home checks HTTPS origins at startup and the destination and hybrid TLS at dial time.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -58,7 +59,7 @@ pub(super) fn load_from_data_dir_for_fixture(data_dir: &Path) -> Result<Vec<Allo
 }
 
 fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<AllowlistEntry>> {
-    let table = crate::config_file::read(data_dir)?;
+    let table = crate::config_file::read_policy(data_dir, crate::config_file::PolicyRead::Gateway)?;
     let Some(web) = table
         .get("carrier")
         .and_then(|carrier| carrier.get("web_gateway"))
@@ -321,7 +322,7 @@ mod tests {
     use super::*;
 
     fn write_config(dir: &Path, body: &str) {
-        std::fs::write(dir.join("config.toml"), body).unwrap();
+        crate::auth::atomic_write(&dir.join("config.toml"), body.as_bytes()).unwrap();
     }
 
     fn sample_did(seed: u8) -> String {
@@ -363,6 +364,177 @@ mod tests {
             "[[carrier.web_gateway.allowlist]]\norigin = {origin:?}\ngateway_did = {:?}\n",
             sample_did(4)
         )
+    }
+
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        not(elastos_unsupported_os_check)
+    ))]
+    mod policy_file {
+        use super::*;
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        fn policy(mode: u32) -> tempfile::TempDir {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path(), &gateway("https://gateway.example"));
+            fs::set_permissions(dir.path().join("config.toml"), Permissions::from_mode(mode))
+                .unwrap();
+            dir
+        }
+
+        fn refused(dir: &Path, reason: &str) {
+            for load in [load_from_data_dir, load_from_data_dir_for_fixture] {
+                let result = load(dir);
+                assert!(result.is_err(), "egress admitted from {dir:?}");
+                assert_eq!(result.unwrap_err().to_string(), reason);
+            }
+        }
+
+        #[test]
+        fn symlink_disables_egress() {
+            let target = policy(0o600);
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("config.toml");
+            symlink(target.path().join("config.toml"), &file).unwrap();
+            refused(
+                dir.path(),
+                "Web gateway config.toml cannot be a symbolic link",
+            );
+            fs::remove_file(target.path().join("config.toml")).unwrap();
+            refused(
+                dir.path(),
+                "Web gateway config.toml cannot be a symbolic link",
+            );
+        }
+
+        #[test]
+        fn shared_write_disables_egress() {
+            for mode in [0o620, 0o602, 0o666] {
+                refused(
+                    policy(mode).path(),
+                    "Only the Home user can have access to web gateway config.toml",
+                );
+            }
+        }
+
+        #[test]
+        fn shared_read_disables_egress() {
+            for mode in [0o640, 0o604, 0o644] {
+                refused(
+                    policy(mode).path(),
+                    "Only the Home user can have access to web gateway config.toml",
+                );
+            }
+        }
+
+        #[test]
+        fn settings_update_cannot_make_a_shared_policy_private() {
+            let dir = policy(0o622);
+            let result = crate::config_file::update(dir.path(), |_| Ok(()));
+            assert!(result.is_err(), "a settings save admitted a shared policy");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Only the Home user can have access to web gateway config.toml"
+            );
+            assert_eq!(
+                fs::metadata(dir.path().join("config.toml"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o622
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+                gateway("https://gateway.example")
+            );
+            crate::config_file::update(dir.path(), |_| panic!("edit ran before refusal"))
+                .unwrap_err();
+        }
+
+        #[test]
+        fn settings_save_preserves_private_policy_and_unrelated_settings() {
+            let dir = policy(0o600);
+            let parent = tempfile::tempdir().unwrap();
+            let home = parent.path().join("My Home: 🔑");
+            symlink(dir.path(), &home).unwrap();
+            crate::config_file::update(&home, |_| Ok(())).unwrap();
+            assert_eq!(
+                load_from_data_dir(&home).unwrap()[0].host,
+                "gateway.example"
+            );
+            let file = home.join("config.toml");
+            write_config(
+                &home,
+                "label = 'My Home: 🔑'\n[other.nested.settings]\nkey = 'value'",
+            );
+            fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+            crate::config_file::update(&home, |_| Ok(())).unwrap();
+            let saved = crate::config_file::read(&home).unwrap();
+            assert_eq!(saved["label"].as_str(), Some("My Home: 🔑"));
+            assert_eq!(
+                saved["other"]["nested"]["settings"]["key"].as_str(),
+                Some("value")
+            );
+            assert!(load_from_data_dir(&home).unwrap().is_empty());
+        }
+
+        #[test]
+        fn original_policy_and_size_limit_still_apply() {
+            let dir = policy(0o400);
+            let path = dir.path().join("config.toml");
+            assert_eq!(load_from_data_dir(dir.path()).unwrap().len(), 1);
+            let mut body = gateway("https://gateway.example") + "#";
+            body.push_str(&"x".repeat(crate::config_file::MAX_CONFIG_BYTES as usize - body.len()));
+            crate::auth::atomic_write(&path, body.as_bytes()).unwrap();
+            assert_eq!(load_from_data_dir(dir.path()).unwrap().len(), 1);
+            body.push('x');
+            write_config(dir.path(), &body);
+            refused(dir.path(), "config.toml exceeds size limit");
+            assert_eq!(fs::read_to_string(path).unwrap(), body);
+        }
+
+        #[test]
+        fn open_and_parse_errors_disable_egress() {
+            let dir = policy(0o600);
+            let file = dir.path().join("config.toml");
+            let error = load_from_data_dir(&file).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotADirectory
+            );
+            write_config(dir.path(), "[bad");
+            assert!(load_from_data_dir(dir.path())
+                .unwrap_err()
+                .is::<toml::de::Error>());
+        }
+
+        #[test]
+        fn directory_disables_egress() {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("config.toml")).unwrap();
+            refused(dir.path(), "Web gateway config.toml must be a regular file");
+        }
+
+        #[tokio::test]
+        async fn shared_policy_stops_startup_before_identity_or_state() {
+            let dir = policy(0o602);
+            let key = ed25519_dalek::SigningKey::from_bytes(&[112; 32]);
+            let error = crate::carrier::start_carrier_node(&key, "invalid", dir.path().to_owned())
+                .await
+                .err()
+                .expect("startup must stop before bind");
+            assert_eq!(
+                error.to_string(),
+                "Only the Home user can have access to web gateway config.toml"
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+                gateway("https://gateway.example")
+            );
+        }
     }
 
     #[test]

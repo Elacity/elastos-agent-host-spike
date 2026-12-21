@@ -208,6 +208,16 @@ working copies, revisions, heads, keys, and replicas.
 
 The following security-relevant findings remain open in the current runtime and are documented here for transparency.
 
+### Signed web-gateway policy
+
+**Status** Open (partial protection)
+
+Home accepts an owner-only local policy file on macOS and Linux. It checks
+the type, owner and permissions of the open `config.toml` file. The policy is
+unsigned. Any process running as the Home user can change the allow-list.
+Signing needs a trusted policy signer and a way for Home to verify the
+owner's approval of each change.
+
 ### Capability state and key rotation are not restart safe
 
 **Severity:** Medium

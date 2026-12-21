@@ -25511,11 +25511,11 @@ pub(crate) mod tests {
         let gateway_did = crate::crypto::encode_signing_key_did(
             &ed25519_dalek::SigningKey::from_bytes(&[111u8; 32]),
         );
-        std::fs::write(
-            dir.path().join("config.toml"),
+        crate::auth::atomic_write(
+            &dir.path().join("config.toml"),
             format!(
                 "[[carrier.web_gateway.allowlist]]\norigin = \"{origin}\"\ngateway_did = \"{gateway_did}\"\npeer_dids = []\n"
-            ),
+            ).as_bytes(),
         )
         .unwrap();
         start_carrier_node_with_registry_bound(
@@ -25538,7 +25538,7 @@ pub(crate) mod tests {
         let body = format!(
             "[[carrier.web_gateway.allowlist]]\norigin = 'https://localhost'\ngateway_did = '{gateway}'\n"
         );
-        std::fs::write(dir.path().join("config.toml"), &body).unwrap();
+        crate::auth::atomic_write(&dir.path().join("config.toml"), body.as_bytes()).unwrap();
         let error = start_carrier_node(&key, "invalid", dir.path().to_path_buf())
             .await
             .err()

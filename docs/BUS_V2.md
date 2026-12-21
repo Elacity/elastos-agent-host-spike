@@ -20,6 +20,17 @@ enforces the v2 refusal before provider dispatch. Runtime-internal services reta
 their named local owner. New general provider calls, network locators, sockets and routing operations
 are outside the agreed capsule scope.
 
+## Web gateway egress
+
+Home reads the web gateway allow-list from an owner-only local policy file,
+`config.toml` in the Home data directory. The file is unsigned. On macOS and
+Linux, the Home user must own the regular file. Use mode `0600` or `0400`.
+Home refuses a symbolic link or access for the group or other users.
+
+A missing file or an absent or empty allow-list leaves web gateway egress off.
+If Home cannot verify the file or parse the policy, startup stops before the
+node opens a connection. Check the file contents and permissions before retrying.
+
 ## Addressing decision (8 December 2026)
 
 Sash and the CTO decided on 8 December 2026 how a Bus call is addressed.

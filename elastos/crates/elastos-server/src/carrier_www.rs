@@ -56,8 +56,27 @@ impl Policy {
 }
 
 fn private(file: &File) -> anyhow::Result<()> {
-    let meta = file.metadata()?;
-    ensure!(meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0);
+    require_private(
+        &file.metadata()?,
+        nix::unistd::geteuid().as_raw(),
+        "the web policy path",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn require_private(meta: &fs::Metadata, owner: u32, label: &str) -> io::Result<()> {
+    if meta.uid() != owner {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("The Home user must own {label}"),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Only the Home user can have access to {label}"),
+        ));
+    }
     Ok(())
 }
 
@@ -244,6 +263,19 @@ async fn carrier_www_private_policy_interrupts_lookup() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn web_gateway_refuses_a_different_owner() {
+        let file = tempfile::tempfile().unwrap();
+        let meta = file.metadata().unwrap();
+        let other = meta.uid() ^ 1;
+        let error = require_private(&meta, other, "web gateway config.toml").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            "The Home user must own web gateway config.toml"
+        );
+    }
 
     #[test]
     fn host_limits_and_labels() -> anyhow::Result<()> {
