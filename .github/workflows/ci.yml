@@ -637,7 +637,7 @@ jobs:
           python3 -I check.py
           python3 -I -m unittest discover -s tests
       - name: fetch agent-host dependencies for offline red-team probes
-        run: cargo fetch --locked --manifest-path examples/agent-host/Cargo.toml
+        run: cargo fetch --locked --manifest-path capsules/agent-host/Cargo.toml
       - name: hosted red-team suite
         working-directory: lab/redteam
         run: |
@@ -983,7 +983,7 @@ jobs:
       - name: Agent Host real guest and joined planner rows
         env:
           RUST_TEST_THREADS: '2'
-        run: ./examples/agent-host/run-e2e.sh
+        run: ./capsules/agent-host/run-e2e.sh
       # B4-R slice 4: the same named rows run here and in source-home-macos.
       # `--exact` plus the one-passed guard rejects a filter that selects nothing.
       - name: B4-R named localhost decision tests

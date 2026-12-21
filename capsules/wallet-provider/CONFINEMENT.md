@@ -308,7 +308,7 @@ CAUGHT falsifiers. Each entry is in `capsules/wallet-provider/falsifiers.json`
 at `16c4997d20b332d5e5f82999a10a035fcee6a3ab`. The gate logs of PR #561, PR
 #607, PR #643, PR #692 and PR #710 are not part of this tree, so this summary
 quotes no raw `CAUGHT` line for those runs. One hand run of
-`examples/agent-host/falsify.py --from
+`capsules/agent-host/falsify.py --from
 capsules/wallet-provider/falsifiers.json WP132 WP135 WP136 WP137` at
 `606956b3dded92b183c56472b447b96fe0204a61` printed `CAUGHT` for all four; the
 other entries were not rerun. The evidence read for each entry is its `expect`
@@ -1725,9 +1725,9 @@ Run `cargo test --locked --manifest-path capsules/wallet-provider/Cargo.toml`
 from the repository root. The existing 102 unit tests remain part of this gate.
 
 The one runner applies and restores each registered falsifier with
-`python3 -I examples/agent-host/falsify.py --from capsules/wallet-provider/falsifiers.json`
+`python3 -I capsules/agent-host/falsify.py --from capsules/wallet-provider/falsifiers.json`
 from the repository root; the list's edit paths are relative to
-`examples/agent-host`, and the sandbox entries need `/usr/bin/sandbox-exec`.
+`capsules/agent-host`, and the sandbox entries need `/usr/bin/sandbox-exec`.
 
 A run of the list is evidence only where the sandbox tests run: the runner runs
 every chosen named test once on the unmutated tree before its first edit, so on

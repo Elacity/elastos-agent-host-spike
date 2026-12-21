@@ -5282,12 +5282,12 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
-    /// `examples/agent-host/bridge-read-content.json` is what `read_content_value`
+    /// `capsules/agent-host/bridge-read-content.json` is what `read_content_value`
     /// returns. The guest decodes that file. A new reply shape fails here.
     #[test]
     fn read_content_value_matches_the_agent_host_fixture() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../examples/agent-host/bridge-read-content.json"
+            "../../../../capsules/agent-host/bridge-read-content.json"
         ))
         .expect("bridge read fixture");
         let rows = fixture.as_array().expect("bridge read rows");
@@ -11483,7 +11483,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     async fn the_agent_host_manifest_and_grants_cannot_delete_appdata_or_the_root() {
         let manifest: elastos_common::CapsuleManifest =
-            serde_json::from_str(include_str!("../../../../examples/agent-host/capsule.json"))
+            serde_json::from_str(include_str!("../../../../capsules/agent-host/capsule.json"))
                 .unwrap();
         manifest
             .validate()
@@ -12849,7 +12849,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn submit_plan_host_manifest() -> elastos_common::CapsuleManifest {
         let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/agent-host/capsule.json");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/agent-host/capsule.json");
         serde_json::from_slice(&std::fs::read(path).expect("Agent Host manifest")).unwrap()
     }
 
@@ -13141,7 +13141,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "reads Agent Host preview bytes; run examples/agent-host/run-e2e.sh"]
+    #[ignore = "reads Agent Host preview bytes; run capsules/agent-host/run-e2e.sh"]
     #[cfg(unix)]
     async fn a15r_june_plan_stores_and_shows_the_document_step_bytes() {
         let Some((home, ctx, provider, _requester, owner)) = submit_agent_plan_context().await

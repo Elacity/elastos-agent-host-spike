@@ -2,7 +2,7 @@ import {validateConnectionDisclosures} from './check-product-data.mjs';
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,6 +58,36 @@ for (const base of ["capsules", "elastos/capsules"]) {
   }
 }
 const components = json("components.json");
+
+test("Agent Host lives only in capsules", () => {
+  assert.ok(paths.includes("capsules/agent-host/capsule.json"));
+  assert.equal(existsSync(join(root, "examples/agent-host/capsule.json")), false);
+  assert.equal(existsSync(join(root, "examples/agent-host")), false);
+});
+
+test("only the Agent Host component at its capsule path can omit app interfaces", () => {
+  const path = "capsules/agent-host/capsule.json";
+  const host = json(path);
+  validateCapsule(host, path);
+  validateCapsule({ ...host, description: "Agent Host: 📄", resources: {
+    ...host.resources, metadata: { source: { revision: "a".repeat(40), sha256: "b".repeat(64) } },
+  } }, path);
+  const refuses = (value, label) => assert.throws(() => validateCapsule(value, label),
+    { message: `${label}: interfaces are missing` });
+  for (const name of ["AGENT-HOST", "Agent-Host", "agent-hosts", "agentHost", "agent-host?",
+    "agent-host#", "", ".", "..", "::1", "alias"]) {
+    refuses(host, `capsules/${name}/capsule.json`);
+    if (name) refuses({ ...host, name }, path);
+  }
+  refuses({ ...host, role: "viewer" }, path);
+  refuses({ ...host, execution: "other" }, path);
+  refuses({ ...host, agent: { kind: "other" } }, path);
+  refuses({ ...host, agent: { other: "agent" } }, path);
+  assert.throws(() => validateCapsule({ ...host, name: "" }, path),
+    { message: `${path}: name must be nonempty` });
+  assert.throws(() => validateCapsule({ ...host, interfaces: [] }, path),
+    { message: `${path}: interfaces are empty` });
+});
 
 // Frozen from v2.0.2 manifest.rs (deny_unknown_fields) and setup.rs:2007,4183.
 // Permissions, resource limits and MicroVmConfig allow extensions.

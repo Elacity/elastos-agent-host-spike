@@ -2,7 +2,7 @@
 
 This is a private copy of `Elacity/elastos-runtime` for one spike: the Agent Host.
 
-Before any work, read `examples/agent-host/handoff/HANDOFF.md` in full. It has the rules, the roadmap, the checklist, the slice queue, the test commands, the report format, the list of principles and docs to read, and where the DeepSeek Harness reference is (`handoff/DEEPSEEK.md`).
+Before any work, read `capsules/agent-host/handoff/HANDOFF.md` in full. It has the rules, the roadmap, the checklist, the slice queue, the test commands, the report format, the list of principles and docs to read, and where the DeepSeek Harness reference is (`handoff/DEEPSEEK.md`).
 
 Hard rules, short form:
 

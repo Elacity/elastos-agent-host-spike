@@ -20,9 +20,9 @@ const JOURNAL: &str = "localhost://Users/self/.AppData/Agents/agent-host/tasks/d
 
 fn build_agent_host(home: &ThrowawayHome) -> (Vec<u8>, Vec<u8>) {
     let tree = home.root().join("build-inputs");
-    fs::create_dir_all(tree.join("examples")).unwrap();
-    let copy = tree.join("examples/agent-host");
-    copy_agent_host(&repository().join("examples/agent-host"), &copy)
+    fs::create_dir_all(tree.join("capsules")).unwrap();
+    let copy = tree.join("capsules/agent-host");
+    copy_agent_host(&repository().join("capsules/agent-host"), &copy)
         .expect("copy the real capsule's listed inputs");
     // Preserve the guest's relative WIT lookup without editing its source or
     // writing into the repository contract. The contract is outside the copy.

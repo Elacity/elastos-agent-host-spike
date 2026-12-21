@@ -229,10 +229,10 @@ No lab tool sits in any admission or launch path. Checked at base `5751f887d`
 stays empty), `wasm-capsule-tools`, `wasm_capsule_tools`, `lab_name`,
 `name_bundle`, `lab-closure`, `lab/wasm-capsule` and `tools/bundle`. The hits:
 
-- `capsule-identity` in `examples/agent-host/falsify.py` (its
+- `capsule-identity` in `capsules/agent-host/falsify.py` (its
   `capsule-identity` command row and recovery targets),
   `capsules/model-provider/falsifiers.json` (the provider lane's falsifiers for
-  that row) and `examples/agent-host/handoff/LOG.md` (provider 018's log line).
+  that row) and `capsules/agent-host/handoff/LOG.md` (provider 018's log line).
   All are the canonical falsifier runner and its records, test tooling only.
 - `lab/wasm-capsule` in that same `handoff/LOG.md` line, a record.
 - `tools/bundle` in `elastos/crates/elastos-server/src/setup.rs:4919`, a path
@@ -435,7 +435,7 @@ Facts only; nothing here is proposed as a contract.
 
 ## Not yet wired
 
-The canonical falsifier runner (`examples/agent-host/falsify.py`) now has a
+The canonical falsifier runner (`capsules/agent-host/falsify.py`) now has a
 `lab` command for this workspace (`cargo test --workspace`). Its recovery
 targets (`PROVIDER_TARGETS`) still name the retired `tools/src/lab_name.rs` and
 not this lane's current edit files (`tools/src/lib.rs`, `tools/src/bundle.rs`,

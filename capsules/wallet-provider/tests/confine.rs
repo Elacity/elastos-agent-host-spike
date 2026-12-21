@@ -22269,13 +22269,13 @@ fn edit_removes(edit: &Value, target: &Path, form: &str) -> bool {
         && !profile_forms(new).iter().any(|candidate| candidate == form)
 }
 
-/// Uses the runner's `examples/agent-host` base and filesystem resolution.
+/// Uses the runner's `capsules/agent-host` base and filesystem resolution.
 /// Like Python's `Path`, components discard `.` and repeated separators while
 /// preserving the root and `..`. The runner replaces the final directory entry,
 /// so resolve its parent, retaining a final symlink's own name.
 fn runner_edit_path(file: &str) -> Option<PathBuf> {
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/agent-host")
+        .join("../../capsules/agent-host")
         .join(file)
         .components()
         .collect();

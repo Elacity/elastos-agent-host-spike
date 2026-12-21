@@ -337,7 +337,7 @@ isolation, which this tool does not claim.
 `staged_bundle (A14)` passes when the suite launched at least one bundle and
 the receipt names it. The bundles are the ones the suite stages from this
 checkout in a throwaway Home: the conformance probe for each effect, and with
-`--agent-host` the real agent-host capsule built from `examples/agent-host`.
+`--agent-host` the real agent-host capsule built from `capsules/agent-host`.
 The receipt records `staged_bundles` (the lab CID of each launched bundle, also
 in `probes`), `staged_bundle_status` (`recorded` or `missing`) and
 `staged_bundle_failures`. An installed bundle does not exist yet: an installed
@@ -704,7 +704,7 @@ F-ac2c plants the `NotFound` arm of `Fixture::no_policy` in
 one read. The planted arm keeps that match, binds the error as `_error`, and
 returns `Ok((Self::parse(GRANT)?, true))` for the `granted.txt` read. Apply
 it with the one runner:
-`python3 -I examples/agent-host/falsify.py --from lab/agent-conformance/falsifiers.json F-report-blocker-list F-ac1c F-ac2c F-agent-host-p7`.
+`python3 -I capsules/agent-host/falsify.py --from lab/agent-conformance/falsifiers.json F-report-blocker-list F-ac1c F-ac2c F-agent-host-p7`.
 This list uses the `agent-conformance` command. An ignored test, or a test
 that exists only in `tests/agent_host.rs`, still reads `NOT RUN` from it.
 `fixtures/no-policy.json` stays absent. A build failure, unrelated error,

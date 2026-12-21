@@ -55,8 +55,8 @@ Current proven total after tasks 005 to 018: **45 of 70** (`reports/grade-rescor
 
 - This repo is a **private** copy for the spike only. The real project is `Elacity/elastos-runtime`, which is **public**.
 - Main line here: branch `spike/agent-host`. It already contains `origin/develop` of Elacity at `3beb81643` (= 0.8.0-alpha.24 plus one CI commit), merged as `d465df3bc`.
-- Spike code: `examples/agent-host/src/lib.rs` (about 10,000 lines, 72 host tests), `examples/vm-smoke/`, `elastos/crates/elastos-compute/src/exec_vm.rs`, the ignored Wasmtime test in `elastos/crates/elastos-compute/src/providers/component.rs`, Home screens `capsules/home-gui/browser/shell-version-list.js`, `shell-approval.js`, `shell-demo-app.js`, `version-list.html`, `file-versions.json`, prompt packing in `capsules/assistant/browser/agent-context.js`, admission counting in `capsules/model-provider/src/local_memory.rs` and `adapters.rs`.
-- Guest hash is per machine type (S0 review). Cargo's symbol hashes depend on the build machine, and they change both the `name` section and the code bytes. Reference hashes for the 19 Oct source: Mac aarch64 `fe9bcaa48669b10c9e7633f9ba7f34db1fcc65fa0dcc41ea1517c2dfc10f60c5`, Linux x86_64 `e34772d1a03a24327eea7626ba4928e19dfb13d214d14c2b70a42d698bc489a1`. In a report, give the Linux hash from two builds and the output of `python3 examples/agent-host/handoff/tools/wasm_sections.py examples/agent-host/agent-host.component.wasm`. Cursor rebuilds on the Mac. Do not change the build to make hashes match.
+- Spike code: `capsules/agent-host/src/lib.rs` (about 10,000 lines, 72 host tests), `examples/vm-smoke/`, `elastos/crates/elastos-compute/src/exec_vm.rs`, the ignored Wasmtime test in `elastos/crates/elastos-compute/src/providers/component.rs`, Home screens `capsules/home-gui/browser/shell-version-list.js`, `shell-approval.js`, `shell-demo-app.js`, `version-list.html`, `file-versions.json`, prompt packing in `capsules/assistant/browser/agent-context.js`, admission counting in `capsules/model-provider/src/local_memory.rs` and `adapters.rs`.
+- Guest hash is per machine type (S0 review). Cargo's symbol hashes depend on the build machine, and they change both the `name` section and the code bytes. Reference hashes for the 19 Oct source: Mac aarch64 `fe9bcaa48669b10c9e7633f9ba7f34db1fcc65fa0dcc41ea1517c2dfc10f60c5`, Linux x86_64 `e34772d1a03a24327eea7626ba4928e19dfb13d214d14c2b70a42d698bc489a1`. In a report, give the Linux hash from two builds and the output of `python3 capsules/agent-host/handoff/tools/wasm_sections.py capsules/agent-host/agent-host.component.wasm`. Cursor rebuilds on the Mac. Do not change the build to make hashes match.
 - Checklist: 55 of 63 done (after S0, and after the S0b review reopened `prefix-phase-a-pack`).
 - Spike grade: 37 of 70, proven row by row in `reports/S0b-catch-up.md`. That is the baseline. A row goes up only with a named test and a falsifier.
 - Re-score after tasks 005 to 018 (25 Oct, `reports/grade-rescore-2.md`): **45 of 70** (rows 4, 8 and 13 each +1; row 9 stays 3, blocked on child limits #31). Target 62, DeepSeek Harness 46. Checklist 56 of 63. This is the baseline; the 22 Oct re-score at cee6d55 (42 of 70, `reports/grade-rescore.md`) is superseded.
@@ -81,7 +81,7 @@ Current proven total after tasks 005 to 018: **45 of 70** (`reports/grade-rescor
 - The guest records proposals. The Runtime authorizes. A provider performs the effect. Home only shows state; a Home screen is never a grant.
 - Fail closed: no grant, an empty grant, or an unknown settlement stops the effect and says why.
 - About nine tenths of a slice is the invariant, the refusals, and the test names. Write those first (in `SLICES.md` if missing), then the code.
-- `cargo fmt`, then `./examples/agent-host/verify.sh`, then `./examples/agent-host/run-local.sh`. A wasm32 warning is a failed slice.
+- `cargo fmt`, then `./capsules/agent-host/verify.sh`, then `./capsules/agent-host/run-local.sh`. A wasm32 warning is a failed slice.
 - Every claim in a report needs a **falsifier**: break the code on purpose, show which test fails, then revert. No falsifier, no claim.
 - The ignored Wasmtime test checks the guest's import list. Today it is only `elastos:bus/identity`, `runtime`, `types`. Changing that list is a security change: say so in the report and expect an adversarial review.
 - Do not edit the shipping Assistant prompt `DEFAULT_LIVE_SYSTEM_PROMPT`. It must keep saying there are no tools.
@@ -89,12 +89,12 @@ Current proven total after tasks 005 to 018: **45 of 70** (`reports/grade-rescor
 ## 5. How we work together
 
 1. Sasha starts a cloud session on this repo and names the slice.
-2. You do that one slice, commit, write `examples/agent-host/handoff/reports/S<n>-<slug>.md`, add one line to `handoff/LOG.md`, push the branch, open the PR in this repo, and stop. Your last message gives the branch, the PR link, and the full commit SHA.
+2. You do that one slice, commit, write `capsules/agent-host/handoff/reports/S<n>-<slug>.md`, add one line to `handoff/LOG.md`, push the branch, open the PR in this repo, and stop. Your last message gives the branch, the PR link, and the full commit SHA.
 3. Cursor reviews that exact commit: reads the diff, reruns the tests, runs its own tamper tests, and checks the principles. Because you wrote the code, the independent review is done by a GPT-family reviewer, not Claude. The verdict is `VERDICT: PASS` or `VERDICT: FIX`, with a short message for you.
 4. On FIX, Sasha pastes that message into the same session. You fix it in a new commit on the same branch, push, and add a "Fix" section to the report.
 5. On PASS, Sasha merges the PR into `spike/agent-host` and starts the next slice.
 
-### Report format (`examples/agent-host/handoff/reports/S<n>-<slug>.md`)
+### Report format (`capsules/agent-host/handoff/reports/S<n>-<slug>.md`)
 
 ```text
 Slice:        S<n> <checklist id>
@@ -155,7 +155,7 @@ S0 started before these were added, so they are their own slice. One report: `re
 
 ### S0c - pin the three untested guest rules (cloud, tests only)
 
-S0b found three rules in `examples/agent-host/src/lib.rs` that are right today but not pinned. S3 builds on them, so they get direct tests first.
+S0b found three rules in `capsules/agent-host/src/lib.rs` that are right today but not pinned. S3 builds on them, so they get direct tests first.
 
 - G1: `dispatch` refuses a step with no grant. Add a short direct test; today only one long test catches its removal.
 - G2: `narrower_resource`. A child must be strictly under the parent: refuse `.../demo2` under `.../demo`, refuse the parent itself, refuse `.../demo/` with nothing after it, accept `.../demo/x`. This is the child-grant boundary.
@@ -172,7 +172,7 @@ S0b found three rules in `examples/agent-host/src/lib.rs` that are right today b
 
 ### S2 - UsersAI journal format, guest only, no I/O (cloud)
 
-- `docs/AGENT_ARCHITECTURE.md` (around lines 330-350) says agent state lives under `UsersAI/...` and that the path layout needs a versioned object contract first. Write that contract as `examples/agent-host/handoff/USERSAI-JOURNAL.md`: resource name, object versions, append as compare-and-swap on the previous version, a hash link from each record to the last, a size cap, and what is model-visible. Check how the object provider names resources and versions today before you choose.
+- `docs/AGENT_ARCHITECTURE.md` (around lines 330-350) says agent state lives under `UsersAI/...` and that the path layout needs a versioned object contract first. Write that contract as `capsules/agent-host/handoff/USERSAI-JOURNAL.md`: resource name, object versions, append as compare-and-swap on the previous version, a hash link from each record to the last, a size cap, and what is model-visible. Check how the object provider names resources and versions today before you choose.
 - In the guest: `encode` and `decode` for the journal with a format version. Tests: decode(encode(j)) is without_grants(j), because grant strings are never stored (confirmed in the PR #3 review); replay bytes are unchanged; one flipped byte is refused; a wrong format version is refused; a truncated journal is refused; node 0 and the epoch survive the round trip.
 - No file, no Bus call, no import change.
 
@@ -218,9 +218,9 @@ Hosts the work needs: `static.rust-lang.org` (target), `crates.io` and `index.cr
 
 ```bash
 export RUST_TEST_THREADS=2
-./examples/agent-host/verify.sh                       # fmt, 72 host tests, clippy, component build
-./examples/agent-host/run-local.sh                    # guest inside the Runtime's Wasmtime
-sha256sum examples/agent-host/agent-host.component.wasm
+./capsules/agent-host/verify.sh                       # fmt, 72 host tests, clippy, component build
+./capsules/agent-host/run-local.sh                    # guest inside the Runtime's Wasmtime
+sha256sum capsules/agent-host/agent-host.component.wasm
 (cd elastos && cargo test -p elastos-compute --lib -- --include-ignored)            # 16 on Mac
 cargo test --manifest-path capsules/model-provider/Cargo.toml local_memory          # 7 tests
 node --test scripts/home-agent-prefix.test.mjs                                       # 2 tests

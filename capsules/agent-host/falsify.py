@@ -2,13 +2,13 @@
 """Break each agent-host check, see its named tests fail, restore it.
 
 Usage (from anywhere):
-  python3 -I examples/agent-host/falsify.py              # every falsifier
-  python3 -I examples/agent-host/falsify.py FS           # one prefix
-  python3 -I examples/agent-host/falsify.py FS01 FS03    # some ids
-  python3 -I examples/agent-host/falsify.py --list       # ids, commands, expectations
-  python3 -I examples/agent-host/falsify.py --self-test  # the runner checks itself
-  python3 -I examples/agent-host/falsify.py --self-test --with-repo  # and one real falsifier
-  python3 -I examples/agent-host/falsify.py --self-test-case NAME  # one named case
+  python3 -I capsules/agent-host/falsify.py              # every falsifier
+  python3 -I capsules/agent-host/falsify.py FS           # one prefix
+  python3 -I capsules/agent-host/falsify.py FS01 FS03    # some ids
+  python3 -I capsules/agent-host/falsify.py --list       # ids, commands, expectations
+  python3 -I capsules/agent-host/falsify.py --self-test  # the runner checks itself
+  python3 -I capsules/agent-host/falsify.py --self-test --with-repo  # and one real falsifier
+  python3 -I capsules/agent-host/falsify.py --self-test-case NAME  # one named case
 
 The falsifiers are data, in falsifiers.json next to this file. Each one
 replaces exact text (found exactly once) in a file and requires every named
@@ -283,7 +283,7 @@ def load(path=DATA):
 
 
 # The files the lists this runner loads mutate, relative to REPO. Each exact
-# target is restored on startup; a file under examples/agent-host is already
+# target is restored on startup; a file under capsules/agent-host is already
 # covered by this runner's own search. The lists and their targets:
 # - capsules/model-provider/falsifiers.json: the model provider's
 #   src/local_memory.rs, src/journal.rs, src/contract.rs, src/state.rs,
@@ -297,7 +297,7 @@ def load(path=DATA):
 #   authorise call so a grant for another session reaches the model. The model
 #   list's `selftest` entries
 #   edit falsify.py, which recovery
-#   finds under examples/agent-host.
+#   finds under capsules/agent-host.
 # - capsules/model-provider/confine-falsifiers.json: the model `confine.sb`
 #   and tests/confine/main.rs.
 # - capsules/did-provider/falsifiers.json: did's src/main.rs, did's
@@ -325,8 +325,8 @@ def load(path=DATA):
 #   in F-WC3-LANE-FILES-QUOTED. tools/src/lab_name.rs is gone
 #   from the tree and keeps its line because two entries of the model list
 #   anchor on it.
-# - examples/agent-host/falsifiers.json: capsule.json, falsify.py and src/lib.rs,
-#   all under examples/agent-host, which this runner's own search restores, so
+# - capsules/agent-host/falsifiers.json: capsule.json, falsify.py and src/lib.rs,
+#   all under capsules/agent-host, which this runner's own search restores, so
 #   the tuple needs no line for it.
 # - lab/agent-conformance/falsifiers.json: the 20 files its entries edit,
 #   named here relative to its own folder lab/agent-conformance:
@@ -338,7 +338,7 @@ def load(path=DATA):
 #   tests/common/grants.rs, tests/common/mod.rs, tests/common/probe.rs,
 #   tests/common/signed_bundle.rs, tests/effects.rs and tests/runtime.rs.
 #   Its values are `../../lab/agent-conformance/...`, relative to
-#   examples/agent-host, the folder the runner resolves every list's edit
+#   capsules/agent-host, the folder the runner resolves every list's edit
 #   against, so recovery finds each of these files under lab/agent-conformance.
 #   tests/common/signed_bundle.rs is the file F-ac-u10-s9 edits, so a killed
 #   run restores that plant. tests/common/operator.rs stays a recovery target;
@@ -508,7 +508,7 @@ class Mutation:
         texts = {}
         for name, edits in by_file.items():
             path = self.base / name
-            # One path rule: an edit names a file under examples/agent-host.
+            # One path rule: an edit names a file under capsules/agent-host.
             # A declaration edit names capsule.json, the signed manifest,
             # and this decides on the tree as it stands when the entry starts.
             # An absolute name, a folder that resolves outside REPO and a
@@ -519,13 +519,13 @@ class Mutation:
             if pathlib.Path(name).is_absolute():
                 raise LookupError(
                     f"{name}: the path is absolute; "
-                    "edit paths are relative to examples/agent-host")
+                    "edit paths are relative to capsules/agent-host")
             folder = path.parent.resolve()
             repository = REPO.resolve()
             if folder != repository and repository not in folder.parents:
                 raise LookupError(
                     f"{name}: the path leaves the repository; "
-                    "edit paths are relative to examples/agent-host")
+                    "edit paths are relative to capsules/agent-host")
             if path.is_symlink():
                 raise LookupError(
                     f"{name}: the file is a symbolic link; "
@@ -535,7 +535,7 @@ class Mutation:
             if not path.is_file():
                 raise LookupError(
                     f"{name}: the file does not exist; "
-                    "edit paths are relative to examples/agent-host")
+                    "edit paths are relative to capsules/agent-host")
             text = path.read_text(encoding="utf-8")
             for edit in edits:
                 count = text.count(edit["old"])
@@ -2091,7 +2091,7 @@ def another_lanes_backup_is_not_recovered():
     try:
         SELF_TEST_DIR.mkdir(parents=True, exist_ok=True)
         repo = SELF_TEST_DIR / "lanes"
-        here = repo / "examples" / "agent-host"
+        here = repo / "capsules" / "agent-host"
         here.mkdir(parents=True)
         data = here / "falsifiers.json"
         data.write_text('{"falsifiers": []}', encoding="utf-8")
@@ -2256,7 +2256,7 @@ os.kill(os.getpid(), signal.SIGKILL)
     try:
         for mode in ("provider", "default"):
             repo = SELF_TEST_DIR / mode
-            here = repo / "examples/agent-host"
+            here = repo / "capsules/agent-host"
             here.mkdir(parents=True)
             data = here / "falsifiers.json"
             data.write_text('{"falsifiers": []}', encoding="utf-8")
@@ -2395,7 +2395,7 @@ raise SystemExit(runner['main'](["--from", str(list_path), "MP01"]))
     try:
         for mode in ("provider", "default"):
             repo = SELF_TEST_DIR / mode
-            here = repo / "examples/agent-host"
+            here = repo / "capsules/agent-host"
             here.mkdir(parents=True)
             data = here / "falsifiers.json"
             data.write_text('{"falsifiers": []}', encoding="utf-8")
@@ -2457,7 +2457,7 @@ def an_edit_of_a_missing_file_is_refused():
                             "new": "mutated bytes"}],
                  "tests": ["tests::planted_check"]}
         reason = (f"{name}: the file does not exist; "
-                  "edit paths are relative to examples/agent-host")
+                  "edit paths are relative to capsules/agent-host")
         path = SELF_TEST_DIR / name
         backup = path.with_name(path.name + BACKUP_SUFFIX)
         real_mutation = Mutation
@@ -2546,7 +2546,7 @@ def an_absolute_edit_path_is_refused():
         for name, old in ((str(inside), "inside original"),
                           (str(SELF_TEST_DIR / "outside.txt"), "outside original")):
             want = (f"{name}: the path is absolute; "
-                    "edit paths are relative to examples/agent-host")
+                    "edit paths are relative to capsules/agent-host")
             results[name] = refused_edit(edit_entry(name, old), tree)
             if results[name] != (False, "NO MATCH", want):
                 ok = False
@@ -2572,7 +2572,7 @@ def an_edit_path_that_climbs_out_is_refused():
         results = {}
         for name in ("../outside.txt", "nested/../../outside.txt"):
             want = (f"{name}: the path leaves the repository; "
-                    "edit paths are relative to examples/agent-host")
+                    "edit paths are relative to capsules/agent-host")
             results[name] = refused_edit(edit_entry(name), tree)
             if results[name] != (False, "NO MATCH", want):
                 ok = False
@@ -2597,7 +2597,7 @@ def an_absent_outside_edit_path_gets_the_containment_reason():
         before = tree_state(SELF_TEST_DIR)
         name = "../absent.txt"
         want = (f"{name}: the path leaves the repository; "
-                "edit paths are relative to examples/agent-host")
+                "edit paths are relative to capsules/agent-host")
         got = refused_edit(edit_entry(name), tree)
         kept = tree_state(SELF_TEST_DIR) == before
         print(f"self-test: an absent outside edit path gets the containment "
@@ -2628,7 +2628,7 @@ def an_edit_through_a_symbolic_link_is_refused():
         edits = {
             "portal/victim.txt": ("outside original",
                                   "the path leaves the repository; "
-                                  "edit paths are relative to examples/agent-host"),
+                                  "edit paths are relative to capsules/agent-host"),
             "link.txt": ("outside original",
                          "the file is a symbolic link; an edit names the file itself"),
             "inside-link.txt": ("inside original",
@@ -2668,7 +2668,7 @@ def an_entry_with_one_outside_edit_changes_no_file():
         entry = edit_entry("inside.txt", "inside original")
         entry["edits"].extend(edit_entry(name)["edits"])
         want = (False, "NO MATCH", f"{name}: the path leaves the repository; "
-                "edit paths are relative to examples/agent-host")
+                "edit paths are relative to capsules/agent-host")
         real_write_text = pathlib.Path.write_text
         writes = []
 

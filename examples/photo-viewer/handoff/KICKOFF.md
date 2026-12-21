@@ -15,7 +15,7 @@ today's Bus v1 so that Phase 2 starts from working code. Read `examples/photo-vi
 - No ambient authority: the component imports only `elastos:bus` interfaces. No WASI files, sockets or clock.
 - Fail closed with a clear reason. Every refusal gets a test and a falsifier (break it, see the test fail,
   restore it).
-- Do not touch `examples/agent-host/`. That is a separate track.
+- Do not touch `capsules/agent-host/`. That is a separate track.
 - Cloud limits: no KVM, no running Home, no models.
 
 ## Slices
@@ -23,7 +23,7 @@ today's Bus v1 so that Phase 2 starts from working code. Read `examples/photo-vi
 | Slice | Goal | Exit |
 |---|---|---|
 | P0 Map (no code) | How a viewer is chosen for a Library object today (`interfaces`, `accepts`); how a component capsule is launched and returns output (`elastos-compute/src/providers/component.rs`, `elastos-guest`, `templates/capsules/component-app`, `examples/hello`); what path could hand component output to a render-only surface. | Report with file:line citations, the smallest design, and questions. |
-| P1 Core in WASM | Component that, given an album (list of `elastos://object` URIs), reads each through `providers.invoke` with a grant, checks magic bytes (PNG, JPEG, WebP), size and dimension caps, and returns a playlist (order, duration, width, height, object CID/hash). Host tests with fakes, like `examples/agent-host`. | Tests and falsifiers pass; refusals for no grant, wrong type, oversize, truncated header. Guest hash and import list reported. |
+| P1 Core in WASM | Component that, given an album (list of `elastos://object` URIs), reads each through `providers.invoke` with a grant, checks magic bytes (PNG, JPEG, WebP), size and dimension caps, and returns a playlist (order, duration, width, height, object CID/hash). Host tests with fakes, like `capsules/agent-host`. | Tests and falsifiers pass; refusals for no grant, wrong type, oversize, truncated header. Guest hash and import list reported. |
 | P2 Reproducible build | Build the guest in one pinned Linux container so Mac and cloud produce the same wasm hash. | Same sha256 from two machines; recipe in the report. |
 | P3 Render-only surface (design first) | Smallest surface that only displays the playlist output and holds no authority of its own. | Design note and Sasha's yes before code. |
 | P4 Signed bundle by CID (design only) | How the bundle would be named by CID and signed by a publisher DID, per roadmap 2.2. | Design note; no shipping change. |

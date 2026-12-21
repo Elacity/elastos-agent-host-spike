@@ -298,7 +298,7 @@ config says `dev_mode = true`. The command requires a live operator Runtime
 locally; on its first Bus call the Bus handler attaches to this Home's operator
 Runtime and uses the active manifest ceiling.
 Use a Runtime integration test for a Component that needs grants and a person
-principal, as [agent-host](../examples/agent-host/README.md) does.
+principal, as [agent-host](../capsules/agent-host/README.md) does.
 
 The normal `run` command starts only a staged, signed bundle. Package the
 manifest and declared entrypoint in a clean folder so build outputs do not

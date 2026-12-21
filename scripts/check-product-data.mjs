@@ -117,7 +117,10 @@ export function validateCapsule(manifest, label = manifest?.name) {
       }
     }
   } else {
-    assert(["shell", "localhost-provider"].includes(manifest.name), `${label}: interfaces are missing`);
+    // AgentPlane launches this guest directly. It exposes no app methods.
+    const agentHost = label === "capsules/agent-host/capsule.json" && manifest.name === "agent-host"
+      && manifest.role === "app" && manifest.execution === "component" && manifest.agent?.kind === "agent";
+    assert(agentHost || ["shell", "localhost-provider"].includes(manifest.name), `${label}: interfaces are missing`);
   }
 }
 

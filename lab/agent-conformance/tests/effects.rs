@@ -825,7 +825,7 @@ fn agent_memory_under_own_principal() {
 #[test]
 #[ignore = "blocked: UsersAI binding"]
 fn real_agent_host_journal_under_usersai_principal() {
-    let path = agent_conformance::build::repository().join("examples/agent-host/capsule.json");
+    let path = agent_conformance::build::repository().join("capsules/agent-host/capsule.json");
     assert!(
         std::fs::symlink_metadata(&path)
             .expect("agent-host manifest metadata")

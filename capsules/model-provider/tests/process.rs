@@ -2891,7 +2891,7 @@ fn hosted_run_with_no_grant_is_refused_before_any_send() {
 }
 
 /// The model id the Sparks engine serves and the agent-host opt-in tests pin
-/// (`examples/agent-host/src/lib.rs:10153`, `:10161`).
+/// (`capsules/agent-host/src/lib.rs:10153`, `:10161`).
 const REAL_TURN_MODEL: &str = "deepseek-v4-flash";
 
 /// The real turn's budget. A Sparks prefill and decode are slower than the
@@ -4195,7 +4195,7 @@ fn relay_reports_a_closed_provider_socket_as_unreachable() {
 /// carries one real model turn end to end. It is lab evidence only: the
 /// stand-in is not the Runtime, and a Sparks engine reached by URL is not
 /// Anders's A4 path
-/// (`examples/agent-host/handoff/reports/provider-a4-deepseek-turn-gaps.md`,
+/// (`capsules/agent-host/handoff/reports/provider-a4-deepseek-turn-gaps.md`,
 /// "The A4 path, as Anders states it"). The relay itself is checked on every
 /// gate by `hosted_relay_forwards_the_provider_body_unchanged_and_no_key`
 /// (`MP30`, `MP31`, `MP33`, `MP34`); this test is the real Sparks run only.

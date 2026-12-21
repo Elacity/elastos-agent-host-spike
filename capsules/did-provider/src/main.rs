@@ -772,7 +772,7 @@ mod tests {
     ];
 
     /// The repository root; this crate, its test targets and the one runner's
-    /// `examples/agent-host` folder all sit below it.
+    /// `capsules/agent-host` folder all sit below it.
     fn repo_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -931,10 +931,10 @@ mod tests {
             root.join("capsules/did-provider/src/main.rs").is_file(),
             "the repository root must own capsules/did-provider"
         );
-        // The one runner applies every edit relative to examples/agent-host, so
+        // The one runner applies every edit relative to capsules/agent-host, so
         // the list names files by that rule and this test resolves them by the
         // same rule (P10).
-        let edit_base = root.join("examples/agent-host");
+        let edit_base = root.join("capsules/agent-host");
 
         let mut ids: Vec<&str> = Vec::new();
         for entry in entries {
@@ -981,12 +981,12 @@ mod tests {
                 assert!(
                     !Path::new(file).is_absolute(),
                     "{id}: {file} must not be absolute; \
-                     edit paths are relative to examples/agent-host"
+                     edit paths are relative to capsules/agent-host"
                 );
                 let source_path = edit_base.join(file);
                 let source = fs::read_to_string(&source_path).unwrap_or_else(|err| {
                     panic!(
-                        "{id}: {file}: edit paths are relative to examples/agent-host; \
+                        "{id}: {file}: edit paths are relative to capsules/agent-host; \
                          the edit file must exist and be readable: {err}"
                     )
                 });
@@ -1120,7 +1120,7 @@ mod tests {
                     .as_str()
                     .unwrap_or_else(|| panic!("{id}: every edit needs a file"));
                 let repository_relative = file.strip_prefix("../../").unwrap_or_else(|| {
-                    panic!("{id}: {file} must start with ../../ (relative to examples/agent-host)")
+                    panic!("{id}: {file} must start with ../../ (relative to capsules/agent-host)")
                 });
                 edit["file"] = serde_json::Value::String(repository_relative.to_owned());
             }
@@ -1131,7 +1131,7 @@ mod tests {
             .downcast_ref::<String>()
             .unwrap_or_else(|| panic!("the refusal must be a formatted reason"));
         let expected = "DID01: capsules/did-provider/src/main.rs: \
-                        edit paths are relative to examples/agent-host";
+                        edit paths are relative to capsules/agent-host";
         assert!(
             message.contains(expected),
             "the refusal must name DID01, its file and the runner's path rule; got: {message}"

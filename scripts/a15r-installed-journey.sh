@@ -118,7 +118,7 @@ echo "building did-provider and shell"
   cd "$ROOT/elastos"
   cargo build --locked -p shell --release --bin shell
 ) >"$OUT/cargo-shell.log" 2>&1 || fail release_signed "shell build failed; see $OUT/cargo-shell.log"
-"$ROOT/scripts/build-component-capsule.sh" "$ROOT/examples/agent-host" \
+"$ROOT/scripts/build-component-capsule.sh" "$ROOT/capsules/agent-host" \
   >"$OUT/cargo-agent-host.log" 2>&1 || fail release_signed "agent-host component build failed; see $OUT/cargo-agent-host.log"
 
 MODEL_ARGS=()
@@ -132,7 +132,7 @@ RUNTIME="$CARGO_TARGET_DIR/release/elastos"
 PROVIDER="$CARGO_TARGET_DIR/release/localhost-provider"
 DID="$CARGO_TARGET_DIR/release/did-provider"
 SHELL_BIN="$CARGO_TARGET_DIR/release/shell"
-WASM="$ROOT/examples/agent-host/agent-host.component.wasm"
+WASM="$ROOT/capsules/agent-host/agent-host.component.wasm"
 [[ -f "$RUNTIME" && -f "$PROVIDER" && -f "$DID" && -f "$SHELL_BIN" && -f "$WASM" ]] || fail release_signed "built artifacts are missing"
 
 python3 "$ROOT/scripts/a15r-installed-journey.py" \
@@ -144,7 +144,7 @@ python3 "$ROOT/scripts/a15r-installed-journey.py" \
   --did "$DID" \
   --shell "$SHELL_BIN" \
   --wasm "$WASM" \
-  --manifest "$ROOT/examples/agent-host/capsule.json" \
+  --manifest "$ROOT/capsules/agent-host/capsule.json" \
   --out "$OUT/install.json" || fail release_signed "disposable release staging failed"
 [[ ! -e "$DATA/.a15r-publisher.key" ]] || fail signing_key_deleted "disposable signing key still exists"
 

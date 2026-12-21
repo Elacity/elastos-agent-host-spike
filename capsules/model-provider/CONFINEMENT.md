@@ -859,7 +859,7 @@ Run from the repository root:
 ```bash
 cargo test --locked --manifest-path capsules/model-provider/Cargo.toml --test confine
 cargo test --locked --manifest-path capsules/wallet-provider/Cargo.toml --test confine
-python3 -I examples/agent-host/falsify.py --from capsules/model-provider/confine-falsifiers.json
+python3 -I capsules/agent-host/falsify.py --from capsules/model-provider/confine-falsifiers.json
 ```
 
 ## Falsifiers

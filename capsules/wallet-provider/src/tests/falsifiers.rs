@@ -452,10 +452,10 @@ fn assert_falsifiers_list_is_honest(doc: &Value) {
     );
 
     let root = repo_root();
-    // The one runner applies every edit relative to examples/agent-host, so
+    // The one runner applies every edit relative to capsules/agent-host, so
     // the list names files by that rule and this test resolves them by the
     // same rule (P10).
-    let edit_base = root.join("examples/agent-host");
+    let edit_base = root.join("capsules/agent-host");
     let registered_tests = harness_tests();
     let mut ids: Vec<&str> = Vec::new();
     for entry in entries {
@@ -497,12 +497,12 @@ fn assert_falsifiers_list_is_honest(doc: &Value) {
             assert!(
                 !Path::new(file).is_absolute(),
                 "{id}: {file} must not be absolute; \
-                 edit paths are relative to examples/agent-host"
+                 edit paths are relative to capsules/agent-host"
             );
             let source_path = edit_base.join(file);
             let source = fs::read_to_string(&source_path).unwrap_or_else(|err| {
                 panic!(
-                    "{id}: {file}: edit paths are relative to examples/agent-host; \
+                    "{id}: {file}: edit paths are relative to capsules/agent-host; \
                      the edit file must exist and be readable: {err}"
                 )
             });
@@ -642,7 +642,7 @@ fn falsifiers_list_rejects_a_repository_relative_path() {
                 .as_str()
                 .unwrap_or_else(|| panic!("{id}: every edit needs a file"));
             let repository_relative = file.strip_prefix("../../").unwrap_or_else(|| {
-                panic!("{id}: {file} must start with ../../ (relative to examples/agent-host)")
+                panic!("{id}: {file} must start with ../../ (relative to capsules/agent-host)")
             });
             edit["file"] = Value::String(repository_relative.to_owned());
         }
@@ -653,7 +653,7 @@ fn falsifiers_list_rejects_a_repository_relative_path() {
         .downcast_ref::<String>()
         .unwrap_or_else(|| panic!("the refusal must be a formatted reason"));
     let expected = "WP01: capsules/wallet-provider/src/main.rs: \
-                    edit paths are relative to examples/agent-host";
+                    edit paths are relative to capsules/agent-host";
     assert!(
         message.contains(expected),
         "the refusal must name WP01, its file and the runner's path rule; got: {message}"

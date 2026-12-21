@@ -202,7 +202,7 @@ This file is the working plan. The short audit stays in [deepseek_harness_audit_
 
 Scale: 0 absent, 1 sketched, 3 real but incomplete, 5 production for that job. A+ is a 5 on every row. A path grade of 5 means the target is named. The spike has not built it yet.
 
-Working rule: nine tenths of a slice is the invariant, the refusals, and the tests in that grade's section. The remaining tenth is a proof in [examples/agent-host/src/lib.rs](/Users/sash/code/wt-agent-host/examples/agent-host/src/lib.rs) on `spike/agent-host`. Merge `origin/develop` before a coding session. No commit, push, or PR until you ask. Do not take the pre-push gate while #116 or #277 might need it. Principles that bind every section: 3 no ambient authority, 5 small trusted core, 7 one authority model, 10 one canonical path, 11 fail closed, 16 UI is not a grant, 18 isolated capsules, 19 consequences govern effects.
+Working rule: nine tenths of a slice is the invariant, the refusals, and the tests in that grade's section. The remaining tenth is a proof in [capsules/agent-host/src/lib.rs](../src/lib.rs) on `spike/agent-host`. Merge `origin/develop` before a coding session. No commit, push, or PR until you ask. Do not take the pre-push gate while #116 or #277 might need it. Principles that bind every section: 3 no ambient authority, 5 small trusted core, 7 one authority model, 10 one canonical path, 11 fail closed, 16 UI is not a grant, 18 isolated capsules, 19 consequences govern effects.
 
 ## Must do on every slice
 
@@ -248,9 +248,9 @@ This is the only diff when execution is requested. One commit if a commit is req
 
 Files:
 
-- [examples/agent-host/src/lib.rs](/Users/sash/code/wt-agent-host/examples/agent-host/src/lib.rs)
-- [examples/agent-host/README.md](/Users/sash/code/wt-agent-host/examples/agent-host/README.md)
-- [examples/agent-host/capsule.json](/Users/sash/code/wt-agent-host/examples/agent-host/capsule.json) description only. Leave `wit_world_sha256` at `7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2`.
+- [capsules/agent-host/src/lib.rs](../src/lib.rs)
+- [capsules/agent-host/README.md](../README.md)
+- [capsules/agent-host/capsule.json](../capsule.json) description only. Leave `wit_world_sha256` at `7a026e0a641c8c04214576dc85a677e0b52c9f02866d231119f9a3ba609d49e2`.
 
 Do not edit the WIT, `component.rs`, Assistant, `local_llama.rs`, #116, or #277.
 
@@ -379,7 +379,7 @@ export HOME=/Users/sash
 cd /Users/sash/code/wt-agent-host
 git fetch origin
 git merge origin/develop
-cd examples/agent-host
+cd capsules/agent-host
 cargo fmt --manifest-path Cargo.toml
 ./verify.sh
 ./run-local.sh
@@ -1216,7 +1216,7 @@ What we already took from them, in the guest journal: a durable log, a projectio
 
 Where the person uses it. Home's dock control `#assistant-toggle`, labeled Ask Assistant, calls `showAssistantFace()` in [capsules/home-gui/browser/shell-windows.js](/Users/sash/code/wt-agent-host/capsules/home-gui/browser/shell-windows.js). Home posts `home-agent:open` into the Assistant frame. That frame is [capsules/assistant/browser/home-agent.js](/Users/sash/code/wt-agent-host/capsules/assistant/browser/home-agent.js). The Elastos mark is in that room. The prompt in [capsules/assistant/browser/agent-live.js](/Users/sash/code/wt-agent-host/capsules/assistant/browser/agent-live.js) still says there are no tools. The spike guest is the journal behind that room. Home does not list it. Clicking the mark does not boot a VM.
 
-What the guest can already record, in [examples/agent-host/src/lib.rs](/Users/sash/code/wt-agent-host/examples/agent-host/src/lib.rs):
+What the guest can already record, in [capsules/agent-host/src/lib.rs](../src/lib.rs):
 
 ```rust
 step.kind = ProposalKind::Run;
@@ -1656,7 +1656,7 @@ Outcome. The spike stays local, uncommitted, and absent from the desktop Home wi
 
 No Node port. No host bash or host ripgrep. No default session upload. No `run_code` inside the guest. No edit to the shipping Assistant until phase A. No change to #116 or #277. Desktop Home at `http://localhost:61180/home/` stays the 2 October phone-layout runtime. This guest is not an icon there.
 
-Working rule: about nine tenths of a slice is the written invariant, the refusals, and the test names. The code in [examples/agent-host/src/lib.rs](/Users/sash/code/wt-agent-host/examples/agent-host/src/lib.rs) only proves that text. Stay on `spike/agent-host` in `/Users/sash/code/wt-agent-host`. Merge `origin/develop` at the start of a coding session. No commit, push, or PR until you ask. Do not take the pre-push gate while #116 or #277 might need it.
+Working rule: about nine tenths of a slice is the written invariant, the refusals, and the test names. The code in [capsules/agent-host/src/lib.rs](../src/lib.rs) only proves that text. Stay on `spike/agent-host`. Merge `origin/develop` at the start of a coding session. No commit, push, or PR until you ask. Do not take the pre-push gate while #116 or #277 might need it.
 
 ```mermaid
 flowchart TD
@@ -1683,7 +1683,7 @@ Uncommitted on the spike. Host tests and one Wasmtime load. The guest calls `run
 
 Outcome. One todo, one function from the target Rust above, `./verify.sh`, `./run-local.sh`, one task-doc line. Stop.
 
-Write the slice’s invariant and refusals into the plan section first if they are not already there. Then change only [examples/agent-host](/Users/sash/code/wt-agent-host/examples/agent-host). Run `./verify.sh` and `./run-local.sh`. Log one line in the task doc. Leave the Wasmtime test as the loader proof. Do not add a Home icon, a model call, or a real tool body.
+Write the slice’s invariant and refusals into the plan section first if they are not already there. Then change only [capsules/agent-host](../). Run `./verify.sh` and `./run-local.sh`. Log one line in the task doc. Leave the Wasmtime test as the loader proof. Do not add a Home icon, a model call, or a real tool body.
 
 DeepSeek pattern mapping stays the one in the audit: copy the log, the cache epoch, and the guarded pipeline. Land every effect on the Bus (`invoke-request` with an optional `grant-id` in [elastos-bus-v1.wit](/Users/sash/code/wt-agent-host/elastos/wit/elastos-bus-v1.wit)). Runtime authorizes. The guest records proposals.
 

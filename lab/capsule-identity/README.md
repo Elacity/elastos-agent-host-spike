@@ -964,7 +964,7 @@ restores after a killed run, so F-CI4z's edit cannot outlive its run.
 fixed bytes (such as a constant array) fails it. F-CI4h drops `*.seed` from this
 lane's `.gitignore`. F-CI4i appends a private-key header line to this file.
 Neither file is in the runner's recovery list
-(`examples/agent-host/falsify.py`, `PROVIDER_TARGETS`). The runner still runs
+(`capsules/agent-host/falsify.py`, `PROVIDER_TARGETS`). The runner still runs
 them. The provider lane adds those two recovery lines after this task merges.
 
 ## Verify is not admit (M1 check B1)
@@ -1893,7 +1893,7 @@ F-CI49a to F-CI49c (see
 Each has `"command": "capsule-identity"` and `expect: "caught"`, and counts
 only when every named test fails for its stated reason, never from a build
 error. Every entry edits a file the runner restores after a killed run. Its
-recovery list (`PROVIDER_TARGETS` in `examples/agent-host/falsify.py`) names
+recovery list (`PROVIDER_TARGETS` in `capsules/agent-host/falsify.py`) names
 five files of this lane: `src/lib.rs`, `tests/common/mod.rs`,
 `fixtures/wc001-core/capsule.json`, `.gitignore` and `README.md`, and a sixth
 outside it: `elastos/crates/elastos-bundle-identity/src/lib.rs`, where the
@@ -2068,7 +2068,7 @@ named without entries, `about`'s tasks must come in the order the list first
 holds each task's entries, or that is finding (d), which gives both orders.
 A task named twice in `about` is refused, not read as a mismatch. A repeated
 id is not this check's: the runner's loader refuses the whole list with "an
-id is used twice" (`examples/agent-host/falsify.py`), so the lane keeps no
+id is used twice" (`capsules/agent-host/falsify.py`), so the lane keeps no
 second check for it (P10). It does not check the per-task paragraph above or
 the tables row by row. Task 029's entries all edit `tests/common/mod.rs`, in
 that helper, each anchor found exactly once; no entry edits
@@ -2172,7 +2172,7 @@ tests `lab/capsule-identity/Cargo.toml`, runs each named test alone with
 `--exact`, and puts each file back byte for byte:
 
 ```bash
-python3 -I examples/agent-host/falsify.py --from lab/capsule-identity/falsifiers.json
+python3 -I capsules/agent-host/falsify.py --from lab/capsule-identity/falsifiers.json
 ```
 
 At task 009, on this Mac, it reported `summary: 56 CAUGHT of 56` (at task 003:

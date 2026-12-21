@@ -18,7 +18,7 @@ import {
 } from "../capsules/home-gui/browser/shell-version-list.js";
 
 const savedVersionsText = readFileSync(
-  new URL("../examples/agent-host/file-versions.json", import.meta.url),
+  new URL("../capsules/agent-host/file-versions.json", import.meta.url),
   "utf8",
 );
 assert.equal(

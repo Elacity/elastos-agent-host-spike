@@ -12475,10 +12475,10 @@ mod tests {
     /// Loads the local agent-host guest in this process. It does not start
     /// `elastos serve` and it does not open the Home data directory.
     #[tokio::test]
-    #[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-local.sh"]
+    #[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-local.sh"]
     async fn agent_host_example_keeps_the_head_across_a_compaction() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../examples/agent-host");
+            .join("../../../capsules/agent-host");
         let manifest: CapsuleManifest = serde_json::from_str(
             &std::fs::read_to_string(root.join("capsule.json")).expect("agent-host capsule.json"),
         )

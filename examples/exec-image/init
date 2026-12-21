@@ -6,7 +6,7 @@
 # /sbin/exec-supervisor. The supervisor holds vsock port 1022, runs the
 # command as uid 65534 with no capabilities, and reports the exit code on
 # that port. Nothing here prints an exit line on the console: the console is
-# log only (see examples/agent-host/handoff/EXEC-EXIT-CHANNEL.md).
+# log only (see capsules/agent-host/handoff/EXEC-EXIT-CHANNEL.md).
 
 /bin/busybox --install -s /bin
 export PATH=/bin:/sbin

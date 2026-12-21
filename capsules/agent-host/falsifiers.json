@@ -1,5 +1,5 @@
 {
- "about": "Agent host falsifiers: each entry breaks one check (exact text, replaced once), and every named test must then FAIL. Run with falsify.py. expect: caught (all named tests fail), compile_error (the mutation must not build), survives (known survivor, by design). Files are relative to examples/agent-host. command: host (cargo test of the guest), e2e (run-e2e.sh: the guest in a test Runtime), or selftest (this runner's own named self-test case, for a change to falsify.py).",
+ "about": "Agent host falsifiers: each entry breaks one check (exact text, replaced once), and every named test must then FAIL. Run with falsify.py. expect: caught (all named tests fail), compile_error (the mutation must not build), survives (known survivor, by design). Files are relative to capsules/agent-host. command: host (cargo test of the guest), e2e (run-e2e.sh: the guest in a test Runtime), or selftest (this runner's own named self-test case, for a change to falsify.py).",
  "retired": {},
  "falsifiers": [
   {

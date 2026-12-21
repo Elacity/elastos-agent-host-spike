@@ -1355,7 +1355,7 @@ fn real_planner_output() -> (serde_json::Value, Vec<u8>, String) {
     let submitted = temp.path().join("submitted.json");
     let journal = temp.path().join("journal.txt");
     let host_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../examples/agent-host/Cargo.toml");
+        .join("../../../capsules/agent-host/Cargo.toml");
     let host_target = host_manifest.parent().unwrap().join("target");
     let output = std::process::Command::new("cargo")
         .arg("test")
@@ -1394,7 +1394,7 @@ fn real_planner_output() -> (serde_json::Value, Vec<u8>, String) {
 
 fn real_submit(dir: &Path, owner: &str, agent: &str, now: u64) -> serde_json::Value {
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
-        "../../../../../../examples/agent-host/capsule.json"
+        "../../../../../../capsules/agent-host/capsule.json"
     ))
     .unwrap();
     assert_eq!(manifest.asks.len(), 8);

@@ -15,10 +15,10 @@ const RECORD_STALE: &str =
 const RECORD_PATH: &str = "lab/two-capsule-run/DISCOVERY.md";
 const LOG_PATH: &str = "lab/wasm-capsule/LOG.md";
 const BRIDGE_PATH: &str = "lab/agent-conformance/standin-runtime/mod.rs";
-const AGENT_HOST_SRC: &str = "examples/agent-host/src/lib.rs";
-const AGENT_HOST_MANIFEST: &str = "examples/agent-host/capsule.json";
-const AGENT_HOST_BUILD: &str = "examples/agent-host/build.sh";
-const FALSIFY_PATH: &str = "examples/agent-host/falsify.py";
+const AGENT_HOST_SRC: &str = "capsules/agent-host/src/lib.rs";
+const AGENT_HOST_MANIFEST: &str = "capsules/agent-host/capsule.json";
+const AGENT_HOST_BUILD: &str = "capsules/agent-host/build.sh";
+const FALSIFY_PATH: &str = "capsules/agent-host/falsify.py";
 
 const LIFECYCLE_MARKER: &str = "impl exports::elastos::bus::lifecycle::Guest for AgentHost";
 const RUN_MARKER: &str = "fn run() -> Result<(), elastos::bus::types::BusError>";
@@ -849,7 +849,7 @@ fn observe_sources(
 
     let entrypoint = json_string(&manifest, "entrypoint")
         .ok_or_else(|| format!("{AGENT_HOST_MANIFEST} has no entrypoint"))?;
-    let artifact = repo.join("examples/agent-host").join(&entrypoint);
+    let artifact = repo.join("capsules/agent-host").join(&entrypoint);
     let agent_host_component = if artifact.is_file() {
         let bytes = fs::read(&artifact).map_err(|err| format!("{}: {err}", artifact.display()))?;
         if component_bytes(&bytes) {

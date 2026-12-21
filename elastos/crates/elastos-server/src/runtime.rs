@@ -10486,7 +10486,7 @@ pub(crate) mod tests {
         use crate::bundle_admission::tests::key;
         use crate::stage_cmd::bundle_cid;
         let temp = tempfile::tempdir().unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/agent-host");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/agent-host");
         let folder = temp.path().join("agent-host");
         std::fs::create_dir_all(&folder).unwrap();
         let component = std::fs::read(source.join("agent-host.component.wasm")).unwrap();
@@ -10644,7 +10644,7 @@ pub(crate) mod tests {
     /// The guest journals its activation before asking to submit a plan.
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-e2e.sh"]
+    #[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
     async fn the_agent_host_writes_and_reads_its_journal_through_the_real_bridge() {
         let fx = agent_host_runtime().await;
         let (root, journal) = agent_host_journal(&fx);
@@ -10806,7 +10806,7 @@ pub(crate) mod tests {
     /// exactly the text the person sees, and the stored object is not touched.
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-e2e.sh"]
+    #[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
     async fn the_agent_host_refuses_a_format_1_journal_with_its_reason() {
         let fx = agent_host_runtime().await;
         let (root, journal) = agent_host_journal(&fx);
@@ -10879,7 +10879,7 @@ pub(crate) mod tests {
     /// submit ask, sends no resource call, and stores nothing.
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-e2e.sh"]
+    #[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
     async fn the_agent_host_stores_nothing_when_its_journal_grants_are_denied() {
         let fx = agent_host_runtime().await;
         let (_root, journal) = agent_host_journal(&fx);

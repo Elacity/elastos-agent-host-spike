@@ -49,7 +49,7 @@ ambiguous.
 
 ## Agent Host component
 
-`examples/agent-host/src/lib.rs` declares:
+`capsules/agent-host/src/lib.rs` declares:
 
 ```rust
 world: "product-capsule-v1"
@@ -58,7 +58,7 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost
 export!(AgentHost);
 ```
 
-`examples/agent-host/build.sh` calls
+`capsules/agent-host/build.sh` calls
 `scripts/build-component-capsule.sh`, and `capsule.json` declares the
 entrypoint `agent-host.component.wasm`. That file is absent on this tree, so
 the build output is unverified and no component bytes exist to hash. The
@@ -66,7 +66,7 @@ missing artifact is not the A3 target.
 
 ## Falsifier command
 
-The `PROVIDER_CRATES` table in `examples/agent-host/falsify.py` registers the
+The `PROVIDER_CRATES` table in `capsules/agent-host/falsify.py` registers the
 key `two-capsule-run` for the manifest `lab/two-capsule-run/Cargo.toml`, with no
 extra Cargo arguments. The shared runner's `two-capsule-run` command therefore
 covers this crate's tests. This crate adds no `falsifiers.json` and uses no

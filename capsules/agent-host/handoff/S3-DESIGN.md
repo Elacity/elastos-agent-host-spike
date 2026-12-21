@@ -66,7 +66,7 @@ Every line reference below is at branch `claude/overnight-1`, checked by reading
   - `RunStatus::SettlementUnknown` and `ErrorClass::SettlementUnknown` (`capsules/model-provider/src/contract.rs:127, 134, 153`)
   - The Runtime's run index: "settlement_unknown when this Runtime never saw the run settle" (`api/gateway_model_service.rs`, about line 141)
   - Test: `prepared_run_becomes_settlement_unknown_after_restart` (model-provider `state.rs`, about line 3210; read by a helper)
-- **In the guest:** `StepState::SettlementUnknown` (`examples/agent-host/src/lib.rs`, `note_crash`)
+- **In the guest:** `StepState::SettlementUnknown` (`capsules/agent-host/src/lib.rs`, `note_crash`)
 - Nothing in storage uses it yet.
 
 ### 1f. Size limits on the path

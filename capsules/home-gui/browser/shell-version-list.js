@@ -1,6 +1,6 @@
 /* Home shows versions the journal already recorded. This screen does not
    mint a grant, and choosing a row does not change the page. The saved
-   page is examples/agent-host/file-versions.json. */
+   page is capsules/agent-host/file-versions.json. */
 
 export function hostPath(text) {
   return (

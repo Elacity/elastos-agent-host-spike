@@ -22,7 +22,7 @@ Target areas (owner lane in brackets):
   profile `capsules/model-provider/confine.sb` [cc-model-confine].
 - provider: `capsules/model-provider` behaviour proofs and its
   `falsifiers.json` [provider].
-- agent-host: `examples/agent-host` falsifier and asks honesty [agent-host].
+- agent-host: `capsules/agent-host` falsifier and asks honesty [agent-host].
 - wasm-capsule lab: the build and receipt in `lab/wasm-capsule`
   [wasm-capsule-lab], and its import pre-check `lab/wasm-capsule/audit`
   [cx-wasm-audit].

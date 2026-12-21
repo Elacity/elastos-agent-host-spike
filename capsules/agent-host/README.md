@@ -242,7 +242,7 @@ starts an isolated test Runtime, supplies the two journal grants, runs the two
 turns, and checks the journal through the real Bus bridge:
 
 ```bash
-./examples/agent-host/run-e2e.sh
+./capsules/agent-host/run-e2e.sh
 ```
 
 The general `elastos run <folder>` command selects a staged, signed CID and

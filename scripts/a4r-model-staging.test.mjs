@@ -180,12 +180,12 @@ test('default model args expand under /bin/bash when the model URL is unset', as
     const data = path.join(tmp, 'data');
     fs.mkdirSync(binDir);
     fs.mkdirSync(path.join(cargoTarget, 'release'), { recursive: true });
-    fs.mkdirSync(path.join(root, 'examples', 'agent-host'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'capsules', 'agent-host'), { recursive: true });
     fs.mkdirSync(out);
     for (const name of ['elastos', 'localhost-provider', 'did-provider', 'shell']) {
       fs.writeFileSync(path.join(cargoTarget, 'release', name), name);
     }
-    fs.writeFileSync(path.join(root, 'examples', 'agent-host', 'agent-host.component.wasm'), 'wasm');
+    fs.writeFileSync(path.join(root, 'capsules', 'agent-host', 'agent-host.component.wasm'), 'wasm');
     fs.writeFileSync(path.join(binDir, 'python3'), `#!${python.stdout.trim()}
 import json, os, sys
 with open(os.environ["A4R_ARGV"], "w") as handle:
@@ -213,6 +213,8 @@ with open(os.environ["A4R_ARGV"], "w") as handle:
       assert.equal(result.status, 0, `${version}\n${result.stderr || result.stdout}`);
       assert.equal((result.stderr || '').includes('unbound variable'), false, result.stderr);
       const argv = JSON.parse(fs.readFileSync(argvFile, 'utf8'));
+      assert.equal(argv[argv.indexOf('--manifest') + 1], path.join(root, 'capsules', 'agent-host', 'capsule.json'));
+      assert.equal(argv[argv.indexOf('--wasm') + 1], path.join(root, 'capsules', 'agent-host', 'agent-host.component.wasm'));
       const providerAt = argv.indexOf('--provider');
       assert.ok(providerAt > 0, argv.join('\n'));
       assert.equal(argv[providerAt + 1], provider);

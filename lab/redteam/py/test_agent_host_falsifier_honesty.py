@@ -1,6 +1,6 @@
 """Static honesty probe over the merged agent-host falsifiers and asks.
 
-The agent-host re-score rests on examples/agent-host/falsifiers.json. This
+The agent-host re-score rests on capsules/agent-host/falsifiers.json. This
 probe reads that file, capsule.json and the files the edits name. It does not
 run cargo and it does not apply a mutation to the repository. It checks:
 
@@ -52,7 +52,7 @@ from unittest.mock import patch
 import falsifier_data
 
 REPO = Path(__file__).resolve().parents[3]
-AGENT_HOST = REPO / "examples" / "agent-host"
+AGENT_HOST = REPO / "capsules" / "agent-host"
 FINDINGS = REPO / "lab" / "redteam" / "findings"
 
 # The values falsifiers.json documents in its own `about` text.
@@ -82,7 +82,7 @@ MODEL_ASK_ACTIONS = {
         ("read",), "model runs ask requires read only"),
 }
 # Booking keeps the task read literal and the hosted offer exact. These are
-# the resources used by booking_run in examples/agent-host/src/lib.rs.
+# the resources used by booking_run in capsules/agent-host/src/lib.rs.
 BOOKING_TASK_RESOURCE = "localhost://UsersAI/self/Documents/task.txt"
 BOOKING_MODEL_DIGEST = hashlib.sha256(
     b"model:hosted-f574ed93bde0d6ba918744f8261a6d28").hexdigest()
@@ -129,13 +129,13 @@ PROBES = (
 
 
 class Snapshot(falsifier_data.Snapshot):
-    """The agent-host snapshot: names are relative to examples/agent-host."""
+    """The agent-host snapshot: names are relative to capsules/agent-host."""
 
     def __init__(self, run=None):
         super().__init__(REPO, run=run)
 
     def read(self, name):
-        """The bytes of examples/agent-host/<name>, or LookupError(reason)."""
+        """The bytes of capsules/agent-host/<name>, or LookupError(reason)."""
         return self.read_relative(AGENT_HOST, name)
 
 
@@ -664,7 +664,7 @@ class AgentHostFalsifierHonesty(unittest.TestCase):
     def test_source_pin_matches_snapshot(self):
         snapshot = merged_base()[0]
         for name in ("falsifiers.json", ASK_FILE):
-            self.assertIsNotNone(snapshot.files.get(f"examples/agent-host/{name}"),
+            self.assertIsNotNone(snapshot.files.get(f"capsules/agent-host/{name}"),
                                  f"{name} was not read")
         commit = snapshot.commit
         self.assertIsNotNone(commit, "the snapshot resolved no commit")
@@ -676,7 +676,7 @@ class AgentHostFalsifierHonesty(unittest.TestCase):
             self.fail("\n" + described(new, snapshot.files, snapshot))
         # A changed source under the same pin is caught, and the report names
         # the commit and the sha256 of the changed bytes.
-        path = "examples/agent-host/falsifiers.json"
+        path = "capsules/agent-host/falsifiers.json"
         changed = dict(snapshot.files)
         changed[path] += b"\n"
         problems = pin_problems(changed, commit, committed.get)
@@ -1200,7 +1200,7 @@ class ProbeControls(unittest.TestCase):
         def report_for(asks_bytes):
             """Probe one tree whose committed bytes match the bytes read."""
             planted_files = tree(asks=asks_bytes)
-            prefix = "examples/agent-host/"
+            prefix = "capsules/agent-host/"
             blobs = {prefix + name: data for name, data in planted_files.items()}
 
             def run(*args):
@@ -1217,7 +1217,7 @@ class ProbeControls(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve() / "repo"
-                base = root / "examples" / "agent-host"
+                base = root / "capsules" / "agent-host"
                 for name, data in planted_files.items():
                     path = base / name
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1315,7 +1315,7 @@ class ProbeControls(unittest.TestCase):
         A regular file is still read under its own name.
         """
         commit = "a" * 40
-        prefix = "examples/agent-host/"
+        prefix = "capsules/agent-host/"
         named = prefix + "src/lib.rs"
         target = prefix + "src/alternate.rs"
         missing = b"fn helper() { missing }\n"
@@ -1358,7 +1358,7 @@ class ProbeControls(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp).resolve()
                 root = work / "repo"
-                base = root / "examples" / "agent-host"
+                base = root / "capsules" / "agent-host"
                 for name, data in tree().items():
                     if name == "src/lib.rs":
                         continue
@@ -1470,7 +1470,7 @@ class ProbeControls(unittest.TestCase):
         """
         commit_a, commit_b = "a" * 40, "b" * 40
         head = commit_a
-        prefix = "examples/agent-host/"
+        prefix = "capsules/agent-host/"
         commits = {
             commit: {prefix + name: data for name, data in files.items()}
             for commit, files in ((commit_a, tree()), (commit_b, tree(asks=b"{}")))

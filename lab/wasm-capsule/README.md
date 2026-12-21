@@ -2886,7 +2886,7 @@ named test fails → revert method with `cargo test` in this workspace. Their
 labels stay until each is run by the canonical runner and its summary line is
 quoted.
 
-R1 is done: the canonical runner `examples/agent-host/falsify.py` has a `lab`
+R1 is done: the canonical runner `capsules/agent-host/falsify.py` has a `lab`
 command (`cargo test --workspace` on this workspace). Its recovery targets
 (`PROVIDER_TARGETS`, the provider lane's) name every lane file a falsifier
 edits, so a killed run can restore each one. Ask **R2** is done: provider 026
@@ -2971,7 +2971,7 @@ assertion with the bug in, and passed again after the revert):
   another module with a matching receipt; only the pinned sha256 catches it.
 
 Task 012's one, runner-caught (the canonical runner run
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC3-CREATE-NEW`
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC3-CREATE-NEW`
 reported `summary: 1 CAUGHT of 1` and restored `tools/src/bundle.rs`; by hand,
 the named test failed at its assertion with the bug in and passed after the
 revert). `tools/src/bundle.rs` was not a recovery target at that run; it is
@@ -3025,7 +3025,7 @@ updated `the_lane_keeps_no_bundle_name_rule_of_its_own`.
 wc-008's four, and one reused entry, each hand-proven, pending R1 (every named
 test failed at its assertion with the bug in, and passed again after the
 revert). They are not in the runner-caught count. A canonical runner run,
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC8 F-WC3-LABCID-PIN`,
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC8 F-WC3-LABCID-PIN`,
 reported `summary: 5 CAUGHT of 5`; it stays pending R1 (at that run the
 recovery targets named neither `capsule/capsule.json` nor `tools/src/lib.rs`;
 both are recovery targets now), not a PASS.
@@ -3053,7 +3053,7 @@ both are recovery targets now), not a PASS.
   entry for it (F-WC8-ONE-BYTE).
 
 wc-005a's 23 (task 014), runner-caught. The canonical runner run
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5 F-WC4`
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5 F-WC4`
 reported `summary: 44 CAUGHT of 44` (these 23 and wc-004's 21, re-run because
 `tools/src/verify.rs` changed), exit 0, and restored every file. Each named test
 passed unmutated first. `tools/src/run.rs` is not in the runner's recovery
@@ -3104,7 +3104,7 @@ the same bug as before: F-WC4-ENTRY-SUBSTITUTE, -ENTRY-HARDCODED,
 field) and -SECOND-AUDIT. All six are in the 44 above.
 
 wc-005b's 11 (task 015), runner-caught. The canonical runner run
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5 F-WC4`
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5 F-WC4`
 reported `summary: 55 CAUGHT of 55` (these 11, wc-005a's 21 F-WC5 entries and
 the 23 F-WC4 entries), exit 0, with every named test passing unmutated first
 (its baseline line) and no backup left. Both engines were found on PATH, so
@@ -3134,7 +3134,7 @@ NOT RUN. `tools/src/run.rs` is still not a recovery target (ask R2):
   not the verified value's (`run_returns_the_verified_name_and_both_outputs`).
 
 wc-005c's 20 (task 016), runner-caught. The canonical runner run
-`python3 -I examples/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5`
+`python3 -I capsules/agent-host/falsify.py --from lab/wasm-capsule/falsifiers.json F-WC5`
 reported `summary: 52 CAUGHT of 52` (these 20, wc-005a's 21 F-WC5 entries and
 wc-005b's 11, re-run because `tools/src/run.rs` changed), exit 0, with its
 baseline line `baseline: 22 named tests pass without an edit, 0 do not` and no

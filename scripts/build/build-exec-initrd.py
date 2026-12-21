@@ -3,7 +3,7 @@
 uid 0 and gid 0, with a fixed time, so the same inputs give the same bytes.
 
 The image runs one admitted command per boot through exec-supervisor, which
-reports the exit code on vsock port 1022 (examples/agent-host/handoff/
+reports the exit code on vsock port 1022 (capsules/agent-host/handoff/
 EXEC-EXIT-CHANNEL.md). Every input is a path argument; nothing is read from
 a fixed home directory.
 

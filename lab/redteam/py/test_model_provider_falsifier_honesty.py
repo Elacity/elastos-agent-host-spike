@@ -13,7 +13,7 @@ to accept the whole file. The ``about`` text is the runner's path rule
 for every list, and this probe leaves it alone. The deleted-id plant is a
 temporary repository, so this probe writes no checkout file.
 
-One snapshot. ``Snapshot.read`` is paths relative to ``examples/agent-host``,
+One snapshot. ``Snapshot.read`` is paths relative to ``capsules/agent-host``,
 which is ``Mutation.__enter__``'s base, and it collapses
 ``../../capsules/model-provider/...``. The model file itself is read with
 ``read_relative(snapshot.root, "capsules/model-provider/falsifiers.json")``.

@@ -231,7 +231,7 @@ test('installed hosted acceptance is explicitly macOS only', () => {
 test('booking offer and manifest use the hosted gate and the same digest', () => {
   assert.match(OFFER, /^model:hosted-[a-f0-9]{32}$/);
   assert.equal(RESOURCE, `elastos://model/offers/sha256/${hash(OFFER)}/runs`);
-  const manifest = JSON.parse(fs.readFileSync(new URL('../examples/agent-host/capsule.json', import.meta.url)));
+  const manifest = JSON.parse(fs.readFileSync(new URL('../capsules/agent-host/capsule.json', import.meta.url)));
   assert.deepEqual(manifest.asks[7], { resource: RESOURCE, actions: ['execute'] });
   assert.equal(manifest.resources.model_tokens, 100352, 'general ceiling stays unchanged');
 });

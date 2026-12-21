@@ -37,11 +37,11 @@ async fn host() -> Host {
     use crate::bundle_admission::tests::key;
     use crate::stage_cmd::bundle_cid;
     let temp = tempfile::tempdir().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/agent-host");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/agent-host");
     let folder = temp.path().join("agent-host");
     std::fs::create_dir_all(&folder).unwrap();
     let component = std::fs::read(source.join("agent-host.component.wasm")).expect(
-        "examples/agent-host/agent-host.component.wasm is missing; build the component first",
+        "capsules/agent-host/agent-host.component.wasm is missing; build the component first",
     );
     let mut manifest: elastos_common::CapsuleManifest =
         serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
@@ -233,7 +233,7 @@ async fn finish(
 /// Short clocks: 1ms is 1s of the 300s the owner has.
 /// The park itself stays long, so only the product notify ends it.
 #[tokio::test]
-#[ignore = "loads examples/agent-host/agent-host.component.wasm; run examples/agent-host/run-e2e.sh"]
+#[ignore = "loads capsules/agent-host/agent-host.component.wasm; run capsules/agent-host/run-e2e.sh"]
 async fn the_real_guest_waits_out_the_owner_approval_time() {
     for (owner_ms, status) in [(31, "completed"), (100, "completed"), (45, "denied")] {
         let host = host().await;

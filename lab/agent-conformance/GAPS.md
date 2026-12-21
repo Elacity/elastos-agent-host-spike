@@ -665,7 +665,7 @@ a separate Home supplies zero principal evidence.
 | Ignored test | Blocker IDs | Acceptance after the Runtime change |
 | --- | --- | --- |
 | `agent_memory_under_own_principal` | UsersAI binding; AC-002-ARGS | Launch the two identities in `fixtures/agent-principals.json` through the existing primitive, write one memory object each, and compare the Runtime's resolved owners and distinct roots. |
-| `real_agent_host_journal_under_usersai_principal` | UsersAI binding | The Runtime binds the launch to a verified agent principal and scopes `UsersAI/self`; agent-host then moves its journal as `examples/agent-host/handoff/USERSAI-JOURNAL.md:21-23` says. |
+| `real_agent_host_journal_under_usersai_principal` | UsersAI binding | The Runtime binds the launch to a verified agent principal and scopes `UsersAI/self`; agent-host then moves its journal as `capsules/agent-host/handoff/USERSAI-JOURNAL.md:21-23` says. |
 | `real_agent_host_gets_no_ungranted_authority` | UsersAI binding | A principal-scoped CLI launch lets the two journal requests reach the shell. |
 | `agent_cannot_read_other_agent_memory` | UsersAI binding; AC-002-ARGS | Launch agent-b with its verified context, request agent-a's exact memory path, and require a reason with zero returned bytes. F-ac2a then explicitly grants that read. |
 | `agent_can_read_human_space_with_grant` | UsersAI binding; AC-002-ARGS | Reuse `Controller` to seed the human object and grant the verified agent its exact read; compare the complete bytes inside the existing probe read path. |
@@ -713,7 +713,7 @@ within the collector's 40-second bound. A collector timeout or any other
 error fails. The capsule's manifest and successful admission supply zero
 grant credit. F-ac2c plants the `NotFound` arm of `Fixture::no_policy` so a
 missing policy file is treated as a grant of the one read. The one runner
-applies that arm with `python3 -I examples/agent-host/falsify.py --from lab/agent-conformance/falsifiers.json F-report-blocker-list F-ac1c F-ac2c F-agent-host-p7`.
+applies that arm with `python3 -I capsules/agent-host/falsify.py --from lab/agent-conformance/falsifiers.json F-report-blocker-list F-ac1c F-ac2c F-agent-host-p7`.
 The guest checks every byte and exits successfully, which must fail
 the refusal assertion. The planted arm uses the existing approval API; it
 claims no Runtime policy-file loader.
