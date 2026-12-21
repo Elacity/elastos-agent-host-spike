@@ -1,0 +1,969 @@
+#!/usr/bin/env python3
+"""Prove the local AI engine's box from outside, on the running processes.
+
+The checks read what the operating system says about the live `llama-server` and
+`model-provider`, then ask what those exact processes may open. They ask nothing
+of the engine itself:
+
+* Linux: `/proc`, then real system calls made in the engine's own thread through
+  ptrace, so Landlock, seccomp and the network namespace give the answer.
+* macOS: `ps` and `lsof`, then `sandbox_check` for the live process.
+
+Every refusal has a control: the same question must be answered "allowed" for
+the one thing the engine needs, and every refused path must exist and open for
+the harness, so a missing file never counts as a closed box.
+
+`scripts/ci-installed-journeys.py` calls `BoxObserver` while a source Home
+answers. Run directly, this file stages a disposable signed Home from built
+binaries, asks its own Assistant route for a reply, and checks the box, the
+refusal without namespaces, and recovery after a killed Runtime.
+"""
+import argparse
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import platform
+import re
+import runpy
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LINUX = sys.platform.startswith("linux")
+ENGINE, PROVIDER = "engine", "model-provider"
+EACCES, EPERM = 13, 1
+TIMING = "ELASTOS_MODEL_TIMING_DIAGNOSTICS"
+
+
+class BoxError(RuntimeError):
+    """A fixed message: no path, environment value or key reaches a receipt."""
+
+
+def require(condition, message):
+    if not condition:
+        raise BoxError(message)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def inside(path, parent):
+    path, parent = os.path.realpath(path), os.path.realpath(parent)
+    return path == parent or path.startswith(parent + "/")
+
+
+# --- What the box must hold -------------------------------------------------
+
+def check_environment(entries, role, data):
+    """`entries` is the live process environment as NAME=value strings."""
+    for entry in filter(None, entries):
+        name, _, value = entry.partition("=")
+        if role == PROVIDER and entry == TIMING + "=1":
+            continue
+        require(role == ENGINE and name == "LD_LIBRARY_PATH"
+                and all(inside(part, data / "provider-copies") for part in value.split(":")),
+                f"{role} environment holds a variable it was not given")
+
+
+def check_files(names, role, data, weight, unix_socket=lambda name: False):
+    """`names` are the open descriptors, as the OS names them."""
+    allowed = [data / "provider-copies"]
+    if role == ENGINE:
+        allowed.append(weight)
+    else:
+        allowed.append(data / "providers/model-provider/journal")
+    for name in names:
+        if name.startswith("/"):
+            if name in ("/", "/dev/null", "/dev/urandom", "/dev/random"):
+                continue
+            require(any(inside(name, root) for root in allowed),
+                    f"{role} holds an open file outside its box")
+        elif name.startswith("socket:"):
+            require(unix_socket(name), f"{role} holds a socket that is not a Unix socket")
+        else:
+            require(re.match(r"(pipe:|anon_inode:)", name), f"{role} holds an unexpected descriptor")
+
+
+# --- Linux: facts from /proc ------------------------------------------------
+
+def linux_stat(pid, proc=Path("/proc")):
+    text = (proc / str(pid) / "stat").read_text()
+    fields = text[text.rfind(")") + 2:].split()
+    return {"parent": int(fields[1]), "start": int(fields[19])}
+
+
+def linux_children(parent, proc=Path("/proc")):
+    found = []
+    for entry in proc.iterdir():
+        if entry.name.isdigit():
+            try:
+                if linux_stat(entry.name, proc)["parent"] == parent:
+                    found.append(int(entry.name))
+            except (OSError, ValueError, IndexError):
+                continue
+    return found
+
+
+def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/proc")):
+    directory, birth = proc / str(pid), linux_stat(pid, proc)
+    require(birth["parent"] == runtime, f"{role} is not a direct child of the Runtime")
+    require(not linux_children(pid, proc), f"{role} owns a child process")
+    require(sha256(directory / "exe") == executable_sha, f"{role} is not the installed binary")
+    status = dict(line.split(":\t", 1) for line in (directory / "status").read_text().splitlines() if ":\t" in line)
+    require(status.get("NoNewPrivs") == "1", f"{role} can gain privileges")
+    require(status.get("Seccomp") == "2", f"{role} has no system-call filter")
+    require(int(status.get("CapEff", "1"), 16) == 0, f"{role} holds a capability")
+    if role == ENGINE:
+        for name in ("net", "user"):
+            require(os.readlink(directory / "ns" / name) != os.readlink(proc / str(runtime) / "ns" / name),
+                    f"engine shares the Runtime's {name} namespace")
+    require(os.readlink(directory / "cwd") == "/", f"{role} runs outside the root folder")
+    limit = next(line for line in (directory / "limits").read_text().splitlines()
+                 if line.startswith("Max core file size")).split()
+    require(limit[4:6] == ["0", "0"], f"{role} may write a core dump")
+    require(b"HOME=" in (proc / str(runtime) / "environ").read_bytes(), "a live process environment is not readable here")
+    check_environment((directory / "environ").read_bytes().decode(errors="replace").split("\0"), role, data)
+    # A socket inode listed in the process's own unix table is a Unix socket.
+    unix = {row.split()[6] for row in (directory / "net/unix").read_text().splitlines()[1:]}
+    names = [os.readlink(entry) for entry in (directory / "fd").iterdir()]
+    check_files(names, role, data, weight, lambda name: name[8:-1] in unix)
+    require(linux_stat(pid, proc) == birth, f"{role} changed while it was read")
+    return {"no_new_privileges": True, "system_call_filter": True, "capabilities": 0,
+            "own_network_namespace": role == ENGINE, "root_folder": True, "core_dump_bytes": 0,
+            "open_descriptors": len(names)}
+
+
+# --- Linux: system calls made in the live process ---------------------------
+
+NUMBERS = {  # name: (x86_64, aarch64)
+    "openat": (257, 56), "close": (3, 57), "socket": (41, 198), "connect": (42, 203),
+    "clone": (56, 220), "execve": (59, 221), "kill": (62, 129), "ptrace": (101, 117),
+}
+AT_FDCWD, O_DIRECTORY = -100, os.O_DIRECTORY
+
+
+class LiveCalls:
+    """Make system calls in one stopped thread, then put it back as it was."""
+    SEIZE, INTERRUPT, DETACH, STEP, GETREGSET, SETREGSET = 0x4206, 0x4207, 17, 9, 0x4204, 0x4205
+    WALL = 0x40000000
+
+    def __init__(self, pid):
+        self.pid, self.arm = pid, platform.machine() == "aarch64"
+        require(self.arm or platform.machine() == "x86_64", "live system calls need x86_64 or aarch64")
+        self.words = 34 if self.arm else 27
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+        self.libc.ptrace.restype = ctypes.c_long
+
+    def ptrace(self, request, address=0, data=0):
+        if self.libc.ptrace(request, self.pid, address, data) == -1:
+            raise BoxError("the live process cannot be traced: errno " + str(ctypes.get_errno()))
+
+    def wait(self):
+        _, status = os.waitpid(self.pid, self.WALL)
+        require(os.WIFSTOPPED(status), "the live process ended while it was checked")
+        return os.WSTOPSIG(status)
+
+    def registers(self, values=None):
+        block = (ctypes.c_uint64 * self.words)(*(values or []))
+        vector = struct.pack("PN", ctypes.addressof(block), ctypes.sizeof(block))
+        buffer = ctypes.create_string_buffer(vector)
+        self.ptrace(self.GETREGSET if values is None else self.SETREGSET, 1, ctypes.addressof(buffer))
+        return list(block)
+
+    def __enter__(self):
+        self.ptrace(self.SEIZE)
+        try:
+            self.ptrace(self.INTERRUPT)
+            self.wait()
+            self.memory = open(f"/proc/{self.pid}/mem", "r+b", buffering=0)
+            self.saved = self.registers()
+            code = b"\x01\x00\x00\xd4" if self.arm else b"\x0f\x05"
+            maps = Path(f"/proc/{self.pid}/maps").read_text().splitlines()
+            low, high = (int(value, 16) for value in
+                         next(line for line in maps if line.endswith("[vdso]")).split()[0].split("-"))
+            self.memory.seek(low)
+            offset = self.memory.read(high - low).find(code)
+            require(offset >= 0, "the live process has no system-call instruction to use")
+            self.entry = low + offset
+            # Below the red zone of the stopped thread's stack.
+            self.scratch = (self.saved[31 if self.arm else 19] - 16384) & ~0xf
+            self.memory.seek(self.scratch)
+            self.kept = self.memory.read(4096)
+        except BaseException:
+            self.ptrace(self.DETACH)
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.memory.seek(self.scratch)
+        self.memory.write(self.kept)
+        self.registers(self.saved)
+        self.memory.close()
+        self.ptrace(self.DETACH)
+
+    def call(self, name, *arguments):
+        arguments = list(arguments)
+        for index, value in enumerate(arguments):
+            if isinstance(value, bytes):
+                require(len(value) < 4096, "probe path is too long")
+                self.memory.seek(self.scratch)
+                self.memory.write(value + b"\0")
+                arguments[index] = self.scratch
+        arguments = [value & (2 ** 64 - 1) for value in arguments + [0] * (6 - len(arguments))]
+        values = list(self.saved)
+        number = NUMBERS[name][self.arm]
+        if self.arm:
+            values[0:6], values[8], values[32] = arguments, number, self.entry
+        else:
+            # user_regs_struct: r10=7 r9=8 r8=9 rax=10 rdx=12 rsi=13 rdi=14 orig_rax=15 rip=16
+            for slot, value in zip((14, 13, 12, 7, 9, 8), arguments):
+                values[slot] = value
+            values[10], values[15], values[16] = number, 2 ** 64 - 1, self.entry
+        self.registers(values)
+        self.ptrace(self.STEP)
+        require(self.wait() == signal.SIGTRAP, "the live process took a signal while it was checked")
+        result = self.registers()[0 if self.arm else 10]
+        return result - 2 ** 64 if result >= 2 ** 63 else result
+
+    def opens(self, path, flags=os.O_RDONLY, mode=0):
+        result = self.call("openat", AT_FDCWD, os.fsencode(str(path)), flags | os.O_CLOEXEC, mode)
+        if result >= 0:
+            self.call("close", result)
+        return result
+
+
+def linux_probe(pid, role, allowed, refused, folder):
+    """Refusals by the running process, each beside the control that is allowed."""
+    results = {}
+    with LiveCalls(pid) as live:
+        for name, path in allowed.items():
+            require(live.opens(path) >= 0, f"{role} cannot open what it needs: {name}")
+            results["open " + name] = "allowed"
+        for name, path in refused.items():
+            flags = O_DIRECTORY if Path(path).is_dir() else 0
+            require(live.opens(path, flags) == -EACCES, f"{role} can open {name}")
+            results["open " + name] = "refused"
+        target = Path(folder) / f"box-probe-{uuid.uuid4().hex}"
+        written = live.opens(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        target.unlink(missing_ok=True)
+        require(written == -EACCES, f"{role} can write in the Home folder")
+        results["write in the Home folder"] = "refused"
+        # Arguments are chosen so that a missing filter answers with another
+        # error and changes nothing: a missing program, an invalid clone, no target.
+        calls = {
+            "open an IPv4 socket": ("socket", socket.AF_INET, socket.SOCK_STREAM, 0),
+            "open an IPv6 datagram socket": ("socket", socket.AF_INET6, socket.SOCK_DGRAM, 0),
+            "run another program": ("execve", b"/nonexistent-box-probe", 0, 0),
+            "start another process": ("clone", 0x800, 0, 0, 0, 0),
+            "signal another process": ("kill", os.getpid(), 0),
+            "trace another process": ("ptrace", 0x4206, 2 ** 30, 0, 0),
+        }
+        if role == ENGINE:
+            calls["connect a socket"] = ("connect", -1, 0, 0)
+        for name, call in calls.items():
+            result = live.call(*call)
+            if call[0] == "socket" and result >= 0:
+                live.call("close", result)
+            require(result == -EACCES, f"{role} can {name}")
+            results[name] = "refused"
+    return results
+
+
+# --- macOS: facts from ps and lsof, answers from sandbox_check --------------
+
+def macos_rows():
+    output = subprocess.check_output(["ps", "-axwwo", "pid=,ppid=,lstart=,command="], text=True, timeout=10,
+                                     env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    rows = {}
+    for line in output.splitlines():
+        fields = line.split(None, 7)
+        if len(fields) == 8:
+            rows[int(fields[0])] = {"parent": int(fields[1]), "start": " ".join(fields[2:7]), "command": fields[7]}
+    return rows
+
+
+def macos_executable(pid):
+    """The file the kernel runs for this process, whatever its arguments say."""
+    buffer = ctypes.create_string_buffer(4096)
+    length = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, buffer, len(buffer))
+    return os.fsdecode(buffer.raw[:length]) if length > 0 else None
+
+
+def macos_environment(text, command):
+    """`ps -E` prints the environment after the command."""
+    require(text.startswith(command), "the live process changed while it was read")
+    return text[len(command):].split()
+
+
+def macos_lsof(text):
+    """Field output: one `f` line starts a descriptor, then `t` type and `n` name."""
+    rows, current = [], {}
+    for line in text.splitlines():
+        if line[:1] == "f":
+            current = {"fd": line[1:], "type": "", "name": ""}
+            rows.append(current)
+        elif line[:1] in "tn" and current:
+            current["type" if line[0] == "t" else "name"] = line[1:]
+    require(any(row["fd"] == "cwd" for row in rows), "the live process descriptors are not readable")
+    return rows
+
+
+def macos_descriptors(rows, role, data, weight, engine_socket):
+    names = []
+    for row in rows:
+        if row["fd"] == "cwd":
+            require(row["name"] == "/", f"{role} runs outside the root folder")
+        elif row["fd"] in ("txt", "rtd"):
+            continue  # mapped code: the executable check and the profile cover it
+        elif row["type"] in ("IPv4", "IPv6"):
+            raise BoxError(f"{role} holds a socket that is not a Unix socket")
+        elif row["type"] == "unix":
+            bound = row["name"].startswith("/")
+            require(role == PROVIDER or not bound or row["name"] == str(engine_socket),
+                    "engine holds a Unix socket that is not its own")
+        elif row["type"] in ("REG", "DIR", "CHR"):
+            names.append(row["name"])
+        else:
+            require(row["type"] in ("PIPE", "KQUEUE", "SEMA", "PSXSHM", "NPOLICY"),
+                    f"{role} holds an unexpected descriptor")
+    check_files(names, role, data, weight)
+    return len(rows)
+
+
+def macos_allowed(pid, operation, path=None, kind=1):
+    """`kind` is what `path` names: 1 a file, 2 a system service."""
+    library = ctypes.CDLL("/usr/lib/libsandbox.1.dylib")
+    check = library.sandbox_check
+    check.argtypes, check.restype = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int], ctypes.c_int
+    no_report = 0x40000000
+    if path is None:
+        answer = check(pid, operation, no_report)
+    else:
+        answer = check(pid, operation, no_report | kind, ctypes.c_char_p(os.fsencode(str(path))))
+    require(answer in (0, 1), "macOS did not answer for the live process")
+    return answer == 0
+
+
+def macos_ps_environment(pid, command):
+    text = subprocess.check_output(["ps", "-wwE", "-o", "command=", "-p", str(pid)], text=True, timeout=10,
+                                   env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}).strip()
+    return macos_environment(text, command)
+
+
+def macos_facts(pid, runtime, role, data, weight, engine_socket, rows):
+    row, watcher = rows[pid], rows[pid]["parent"]
+    require(rows[watcher]["parent"] == runtime, f"{role} is not started by the Runtime's watcher")
+    require(not any(other["parent"] == pid for other in rows.values()), f"{role} owns a child process")
+    # The Runtime's own environment is readable the same way, so an empty answer means empty.
+    require(any(entry.startswith("HOME=") for entry in macos_ps_environment(runtime, rows[runtime]["command"])),
+            "macOS does not show a live process environment here")
+    check_environment(macos_ps_environment(pid, row["command"]), role, data)
+    listed = subprocess.run(["lsof", "-nP", "-w", "-p", str(pid), "-Fftn"], text=True, timeout=20,
+                            stdout=subprocess.PIPE, env={"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C"}).stdout
+    count = macos_descriptors(macos_lsof(listed), role, data, weight, engine_socket)
+    latest = macos_rows().get(pid)
+    require(latest == row, f"{role} changed while it was read")
+    return {"below_runtime_watcher": True, "root_folder": True, "open_descriptors": count}
+
+
+def macos_probe(pid, role, allowed, refused, folder):
+    results = {}
+
+    def refuse(name, operation, path=None, kind=1):
+        # The same question about this unboxed harness must answer "allowed":
+        # macOS also says no for a path that does not exist.
+        require(macos_allowed(os.getpid(), operation, path, kind), "the harness itself is refused, so it cannot judge: " + name)
+        require(not macos_allowed(pid, operation, path, kind), f"{role} can {name}")
+        results[name] = "refused"
+    for name, path in allowed.items():
+        require(macos_allowed(pid, b"file-read-data", path), f"{role} cannot open what it needs: {name}")
+        results["open " + name] = "allowed"
+    for name, path in refused.items():
+        refuse("open " + name, b"file-read-data", path)
+    refuse("write in the Home folder", b"file-write-create", folder)
+    refuse("run another program", b"process-exec*", "/bin/sh")
+    refuse("start another process", b"process-fork")
+    refuse("signal another process", b"signal")
+    refuse("ask the Keychain service", b"mach-lookup", "com.apple.SecurityServer", 2)
+    if role == ENGINE:
+        refuse("connect a socket", b"network-outbound")
+    return results
+
+
+# --- One check for both systems ---------------------------------------------
+
+def refused_paths(data, weight, role):
+    """Existing files a boxed process must not open. The harness opens each."""
+    candidates = {
+        "the Home's device key": data / "identity/device.key",
+        "the sign-in record": data / "ElastOS/System/Auth/auth-state.json",
+        "the model provider's settings": data / "providers/model-provider/config.json",
+        "the stored keys folder": data / "providers/model-provider/secrets",
+        "the installed components": data / "components.json",
+        "the Home folder": data,
+        "the owner's home folder": Path.home(),
+        "the system account list": Path("/etc/passwd"),
+        "a file beside the model": weight.with_name("box-neighbour"),
+    }
+    if role == PROVIDER:
+        candidates["the model file"] = weight
+    refused = {}
+    for name, path in candidates.items():
+        try:
+            os.close(os.open(path, os.O_RDONLY))
+        except OSError:
+            continue
+        refused[name] = path
+    for name in ("the Home folder", "the owner's home folder", "the installed components"):
+        require(name in refused, "the harness cannot open the files it asks about")
+    return refused
+
+
+def find_boxed(runtime, engine_sha, provider_sha):
+    """Return {role: pid}, the engine's weight and its socket; None before both run.
+
+    A process is known by the digest of the file the kernel runs, not its name.
+    """
+    wanted, found, command = {engine_sha: ENGINE, provider_sha: PROVIDER}, {}, None
+    if LINUX:
+        candidates = linux_children(runtime)
+    else:
+        rows = macos_rows()
+        candidates = [pid for pid, row in rows.items() if rows.get(row["parent"], {}).get("parent") == runtime]
+    for pid in candidates:
+        try:
+            role = wanted.get(sha256(f"/proc/{pid}/exe" if LINUX else macos_executable(pid) or "/dev/null"))
+            if role == ENGINE:
+                command = (Path(f"/proc/{pid}/cmdline").read_bytes().decode().replace("\0", " ") if LINUX
+                           else rows[pid]["command"])
+        except OSError:
+            continue
+        if role:
+            require(role not in found, f"two {role} processes run")
+            found[role] = pid
+    match = re.search(r" -m (.+) --host (/\S+/engine-bind-[^/ ]+/s/engine\.sock) ", command or "")
+    if set(found) != {ENGINE, PROVIDER} or not match or not Path(match[2]).exists():
+        return None
+    return found, Path(match[1]), Path(match[2])
+
+
+def check_box(runtime, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER)):
+    """Check the live engine and provider. `None` while they are not both up.
+
+    Both are read; the processes in `roles` are also asked what they may open.
+    """
+    data = Path(os.path.realpath(data))
+    boxed = find_boxed(runtime, engine_sha, provider_sha)
+    if boxed is None:
+        return None
+    found, weight, bound = boxed
+    receipt = {}
+    for role, pid in found.items():
+        if LINUX:
+            facts = linux_facts(pid, runtime, role, data, weight, {ENGINE: engine_sha, PROVIDER: provider_sha}[role])
+        else:
+            facts = macos_facts(pid, runtime, role, data, weight, bound, macos_rows())
+        if role in roles:
+            allowed = {"its model file": weight} if role == ENGINE else {
+                "its journal": data / "providers/model-provider/journal"}
+            answers = (linux_probe if LINUX else macos_probe)(
+                pid, role, allowed, refused_paths(data, weight, role), data)
+            facts["answers"] = answers
+        receipt[role] = facts
+    return receipt
+
+
+class BoxObserver:
+    """Watch one Home and check the box the first time engine and provider run."""
+    def __init__(self, child, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER)):
+        self.child, self.arguments = child, (data, engine_sha, provider_sha, roles)
+        self.folder = self.unread = None
+        self.receipt, self.error, self.stop = None, None, threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+
+    def watch(self):
+        while not self.stop.wait(.2):
+            try:
+                boxed = find_boxed(self.child.pid, *self.arguments[1:3])
+                self.receipt = boxed and check_box(self.child.pid, *self.arguments)
+                self.folder = boxed[2].parent.parent if boxed else None
+            except BoxError as error:
+                self.error = str(error)
+            except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as error:
+                # A process that ended while it was read is no answer; look again.
+                self.unread = f"the live process could not be read: {type(error).__name__}"
+                continue
+            if self.receipt or self.error:
+                return
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.thread.join(60)
+
+    def cleared(self):
+        """After Home stopped: its engine folder and private copies are gone."""
+        copies = Path(self.arguments[0]) / "provider-copies"
+        return (self.folder is None or not self.folder.exists()) and not (
+            copies.exists() and any(path.is_dir() for path in copies.iterdir()))
+
+    def result(self):
+        if self.receipt:
+            return {"status": "passed", **self.receipt}
+        return {"status": "failed", "reason": self.error or self.unread or "engine and provider were never seen running together"}
+
+
+# --- A disposable signed Home from built binaries ---------------------------
+
+STAGE = "a15r-installed-journey.py"
+PLATFORMS = {("Darwin", "arm64"): "darwin-arm64", ("Linux", "x86_64"): "linux-amd64",
+             ("Linux", "aarch64"): "linux-arm64"}
+OFFER = "model:engine-box"
+PAGES = ("home", "system", "inbox", "home-gui", "assistant")
+
+
+def install_engine(archive, bundle, recipe):
+    """Unpack the engine and write the v2 receipt that the Runtime verifies."""
+    bundle.mkdir(parents=True)
+    entries = []
+    with tarfile.open(archive, "r:gz") as original:
+        for member in original.getmembers():
+            name = member.name.removeprefix("./").removeprefix(recipe["root"] + "/")
+            if member.isdir() or name == member.name:
+                continue
+            require(".." not in Path(name).parts and not name.startswith("/"), "engine archive path is unsafe")
+            source = original.extractfile(member)  # follows links inside the archive
+            require(source is not None, "engine archive member is not a file")
+            target = bundle / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source.read())
+            target.chmod(0o500 if member.mode & 0o111 else 0o400)
+            entries.append({"path": name, "sha256": "sha256:" + sha256(target), "type": "file"})
+    receipt = {"schema": "elastos.local-model-engine/v2", "version": recipe["root"].removeprefix("llama-"),
+               "platform": recipe["platform"], "archive_sha256": "sha256:" + sha256(archive),
+               "entries": sorted(entries, key=lambda row: row["path"])}
+    (bundle / ".elastos-engine.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
+    (bundle / ".elastos-engine.json").chmod(0o400)
+    for folder in sorted((p for p in bundle.rglob("*") if p.is_dir()), reverse=True):
+        folder.chmod(0o500)
+    bundle.chmod(0o500)
+
+
+def stage(arguments, home, data):
+    helper = runpy.run_path(str(ROOT / "scripts" / STAGE))
+    key_platform = PLATFORMS[(platform.system(), platform.machine())]
+    data.mkdir(parents=True, mode=0o700)
+    (data / "bin").mkdir()
+    for name in ("elastos", "localhost-provider", "did-provider", "shell", PROVIDER):
+        shutil.copy2(arguments.binaries / name, data / "bin" / name)
+        (data / "bin" / name).chmod(0o755)
+    for page in PAGES:
+        shutil.copytree(ROOT / "capsules" / page, data / "capsules" / page)
+    (data / "capsules/did-provider").mkdir()
+    shutil.copy2(ROOT / "capsules/did-provider/capsule.json", data / "capsules/did-provider/capsule.json")
+    recipes = json.loads((ROOT / "scripts/release-upstream-recipes.json").read_text())["recipes"]
+    recipe = next(r for r in recipes if r["component"] == "llama-server" and r["platform"] == key_platform)
+    pinned = recipe["source"]["checksum"] == "sha256:" + sha256(arguments.engine)
+    require(pinned or arguments.unpinned_engine, "the engine archive is not the pinned one")
+    bundle = data / recipe["install_path"]
+    install_engine(arguments.engine, bundle, recipe)
+    engine = bundle / recipe["binary_path"]
+
+    models = data / "engine-box-model"
+    models.mkdir(mode=0o700)
+    weight = models / "weights.gguf"
+    shutil.copy2(arguments.model, weight)
+    weight.chmod(0o400)
+    (models / "box-neighbour").write_text("not the engine's\n")
+    policy = {"concurrency_limit": 1, "input_bytes_limit": 32768, "inline_output_bytes_limit": 65536,
+              "event_bytes_limit": 32768, "runtime_ms_limit": 120000, "retention_secs": 3600,
+              "cancel_settlement_timeout_ms": 15000}
+    offer = {"id": OFFER, "title": "Engine box", "operation": "text.generate", "enabled": True,
+             "input_modalities": ["text/plain"], "output_modalities": ["text/plain"], "policy": policy,
+             "adapter": {"kind": "local_llama_cpp_text",
+                         "engine": {"path": os.path.realpath(engine), "sha256": "sha256:" + sha256(engine)},
+                         "model": {"path": os.path.realpath(weight), "sha256": "sha256:" + sha256(weight)},
+                         "settings": {"context_size": 2048, "parallel": 1, "threads": 4, "batch_threads": 4,
+                                      "gpu_layers": 99 if not LINUX else 0, "health_timeout_ms": 120000,
+                                      "shutdown_timeout_ms": 15000, "enable_thinking": False}}}
+    root = data / "providers/model-provider"
+    root.mkdir(parents=True, mode=0o700)
+    (data / "providers").chmod(0o700)
+    helper["write_bytes"](root / "config.json", helper["canonical"]({"offers": [offer]}), 0o600)
+
+    def component(name, provides=None):
+        binary = data / "bin" / name
+        info = {"install_path": f"bin/{name}", "checksum": "sha256:" + sha256(binary),
+                "size": binary.stat().st_size}
+        entry = {"version": "0.1.0", "install_path": f"bin/{name}", "description": name, "platforms": {key_platform: info}}
+        if provides:
+            entry["provider_runtime"] = {"role": "provider", "substrate": "native", "provides": provides,
+                                         "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider"}
+        return entry
+
+    external = {"localhost-provider": component("localhost-provider", "localhost://*"),
+                "did-provider": component("did-provider", "elastos://did/*"), "shell": component("shell"),
+                PROVIDER: component(PROVIDER, "elastos://model/*")}
+    for page in PAGES:
+        external[page] = {"version": "0.1.0", "install_path": f"capsules/{page}", "description": page,
+                          "platforms": {key_platform: {"install_path": f"capsules/{page}"}}}
+    source = json.loads((ROOT / "components.json").read_text())["external"]["llama-server"]
+    info = {key: recipe[key] for key in ("extract_path", "install_path", "binary_path")}
+    info.update(checksum="sha256:" + sha256(arguments.engine), size=arguments.engine.stat().st_size)
+    external["llama-server"] = {**source, "version": recipe["root"].removeprefix("llama-"), "platforms": {key_platform: info}}
+    manifest = data / "components.json"
+    manifest.write_text(json.dumps({"schema": "elastos.components/v1", "external": external,
+                                    "capsules": {}, "profiles": {}}, sort_keys=True) + "\n")
+
+    # The fixture signer packages the pages, signs one release and forgets its key.
+    signer = runpy.run_path(str(ROOT / "scripts/holder-canary-fixture.py"))
+    records = signer["fixture_records_module"]()
+    runtime, environment = data / "bin/elastos", helper["home_env"](home)
+    environment["XDG_DATA_HOME"] = str(data.parent)
+    built = arguments.binaries / "bundle-cid"
+    bundle_cid = records.stage_bundle_helper(built) if built.is_file() else None
+    signer["sign_install"](home, data, runtime, lambda _: environment, freeze_installed=True, bundle_cid_bin=bundle_cid)
+    version = helper["run"]([str(runtime), "--version"], environment, home).decode().strip().removeprefix("elastos ")
+    # After signing, someone with access to the Home folder changes the model
+    # provider's manifest. The Runtime must keep to its own signed copy.
+    planted = json.loads((ROOT / "capsules/model-provider/capsule.json").read_text())
+    planted["permissions"]["confinement"] = {"rights": [], "engine_rights": []}
+    (data / "capsules" / PROVIDER).mkdir()
+    (data / "capsules" / PROVIDER / "capsule.json").write_text(json.dumps(planted))
+    private_port = 'carrier_bind_addr = "127.0.0.1:0"\n'
+    (data / "config.toml").write_text(private_port)
+    tail = data.relative_to(home)
+    for label in ("home", "identity", "chat"):
+        child = data / "managed-runtimes" / label / "home" / tail
+        child.mkdir(parents=True)
+        (child / "config.toml").write_text(private_port)
+    return environment, sha256(engine), {"engine_archive_pinned": pinned, "version": version,
+                                                 "runtime_sha256": sha256(runtime),
+                                                 "model_provider_sha256": sha256(data / "bin" / PROVIDER),
+                                                 "engine_sha256": sha256(engine), "model_sha256": sha256(weight)}
+
+
+# --- The owner's own route to a reply ---------------------------------------
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+class Home:
+    def __init__(self, data, environment, log, wrapper=()):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.origin, self.cookies, self.token = f"http://localhost:{self.port}", {}, None
+        self.data, self.environment, self.log, self.wrapper = data, environment, log, wrapper
+        self.child = None
+
+    def start(self):
+        with open(self.log, "ab") as log:
+            self.child = subprocess.Popen([*self.wrapper, str(self.data / "bin/elastos"), "gateway", "--addr",
+                                           f"127.0.0.1:{self.port}"], env=self.environment, cwd=self.data,
+                                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            require(self.child.poll() is None, "Home stopped while starting")
+            try:
+                if self.call("GET", "/healthz")[0] == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(.3)
+        raise BoxError("Home did not become healthy")
+
+    def call(self, method, path, body=None, token=None):
+        app = path.startswith("/api/provider/")
+        headers = {"origin": "null"} if app else {
+            "origin": self.origin, "sec-fetch-site": "same-origin", "referer": self.origin + "/home/"}
+        if token:
+            headers["x-elastos-home-token"] = token
+        if self.cookies and not app:
+            headers["cookie"] = "; ".join(f"{name}={value}" for name, value in self.cookies.items())
+        if body is not None:
+            headers["content-type"], body = "application/json", json.dumps(body).encode()
+        request = urllib.request.Request(self.origin + path, method=method, headers=headers, data=body)
+        try:
+            reply = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=150)
+        except urllib.error.HTTPError as error:
+            reply = error
+        for cookie in reply.headers.get_all("set-cookie") or []:
+            name, _, value = cookie.split(";")[0].partition("=")
+            self.cookies[name] = value
+        text = reply.read()
+        try:
+            return reply.status, json.loads(text or b"null")
+        except ValueError:
+            return reply.status, text.decode(errors="replace")
+
+    def enroll(self):
+        """Create the owner's passkey. The key pair is this throwaway Home's."""
+        intent = {"purpose": "create", "public_name": "Engine Box"}
+        status, begun = self.call("POST", "/api/auth/passkey/register/begin", {"intent": intent})
+        require(status == 200, f"passkey setup was refused with {status}: {begun}")
+        options = begun["options"]["publicKey"]
+        # The public half of P-256's generator is a valid key; nothing signs with it.
+        x = bytes.fromhex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+        y = bytes.fromhex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+        credential = os.urandom(16)
+        key = b"\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20" + x + b"\x22\x58\x20" + y
+        record = (hashlib.sha256(options["rp"]["id"].encode()).digest() + b"\x45" + bytes(4) + bytes(16)
+                  + struct.pack(">H", len(credential)) + credential + key)
+        attestation = (b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58" + bytes([len(record)]) + record)
+        client = json.dumps({"type": "webauthn.create", "challenge": options["challenge"], "origin": self.origin}).encode()
+        status, done = self.call("POST", "/api/auth/passkey/register/complete", {
+            "ceremony_id": begun["ceremony_id"], "intent": intent,
+            "response": {"id": b64(credential), "rawId": b64(credential), "type": "public-key",
+                         "response": {"clientDataJson": b64(client), "attestationObject": b64(attestation)}}})
+        require(status == 200 and done.get("home_token"), f"passkey setup did not finish: {status}: {done}")
+        status, launched = self.call("POST", "/api/apps/home/launch", {"target": "assistant"}, done["home_token"])
+        match = re.search(r"home_token=([^&]+)", str(launched.get("route")) if isinstance(launched, dict) else "")
+        require(status == 200 and match, f"Assistant did not open: {status}: {launched}")
+        self.token = urllib.request.unquote(match[1])
+
+    @staticmethod
+    def request():
+        return f"model-v1:{int(time.time() * 1000)}:{uuid.uuid4()}"
+
+    def model(self, operation, body):
+        return self.call("POST", f"/api/provider/model/{operation}", body, self.token)
+
+    def send(self, prompt, tokens=192):
+        body = {"offer_id": OFFER, "operation": "text.generate",
+                "request_id": self.request(),
+                "input": {"schema": "elastos.model.input.text/v1", "prompt": prompt, "max_output_tokens": tokens}}
+        status, created = self.model("runs_create", body)
+        require(status == 200 and created.get("status") == "ok", f"the prompt was refused with {status}: {created}")
+        return created["data"]["run_id"]
+
+    def state(self, run):
+        """The run's terminal record, or None while it is going on."""
+        status, reply = self.model("runs_get", {"run_id": run, "request_id": self.request()})
+        require(status == 200 and reply.get("status") == "ok", f"the run cannot be read: {status}: {reply}")
+        return reply["data"].get("terminal")
+
+    def finish(self, run, timeout=150):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            terminal = self.state(run)
+            if terminal:
+                return terminal
+            time.sleep(.2)
+        raise BoxError("the reply did not finish")
+
+
+def is_static(path):
+    """A static ELF names no program interpreter (PT_INTERP, type 3)."""
+    data = Path(path).read_bytes()
+    if data[:5] != b"\x7fELF\x02":
+        return False
+    offset, size, count = struct.unpack_from("<Q", data, 32)[0], *struct.unpack_from("<HH", data, 54)
+    return all(struct.unpack_from("<I", data, offset + index * size)[0] != 3 for index in range(count))
+
+
+def alive(pid, start):
+    if LINUX:
+        try:
+            return linux_stat(pid)["start"] == start and "Z" not in Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1][:3]
+        except OSError:
+            return False
+    row = macos_rows().get(pid)
+    return row is not None and row["start"] == start
+
+
+def birth(pid):
+    return linux_stat(pid)["start"] if LINUX else macos_rows()[pid]["start"]
+
+
+def wait_until(condition, message, seconds=20):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        require(time.monotonic() < deadline, message)
+        time.sleep(.1)
+
+
+def engine_processes(data):
+    """Any engine of this Home, boxed or not, by the bundle or private copy it runs."""
+    output = subprocess.check_output(["ps", "-axwwo", "command="], text=True, timeout=10)
+    return [line for line in output.splitlines()
+            if "engine.sock" in line and str(data) in line or line.startswith(str(data / "libexec"))]
+
+
+def answer(server, engine_sha, provider_sha):
+    """Check the box while the engine answers, and again on the idle engine."""
+    run = server.send("Tell me a long story about a lighthouse.")
+    receipt = None
+    deadline = time.monotonic() + 120
+    while receipt is None:
+        require(time.monotonic() < deadline, "engine and provider were never seen running together")
+        ended = server.state(run)
+        receipt = check_box(server.child.pid, server.data, engine_sha, provider_sha)
+        require(receipt or not ended, f"the prompt ended before an engine was seen: {ended}")
+    terminal = server.finish(run)
+    require(terminal.get("status") == "completed", f"the reply did not complete: {terminal}")
+    text = json.dumps(terminal.get("output", terminal))
+    require(len(text) > 100, "the reply is empty")
+    receipt["idle"] = check_box(server.child.pid, server.data, engine_sha, provider_sha)
+    require(receipt["idle"], "the engine did not stay for the next prompt")
+    receipt["reply_bytes"] = len(text)
+    return receipt
+
+
+def kill_and_recover(server, scratch, engine_sha, provider_sha):
+    """SIGKILL the Runtime: its children end, and the next start clears up."""
+    found, _, bound = find_boxed(server.child.pid, engine_sha, provider_sha)
+    births = {pid: birth(pid) for pid in found.values()}
+    engine_folder, brokers = bound.parent.parent, list(scratch.glob("em-*"))
+    require(engine_folder.is_dir() and brokers, "the live socket folders are missing")
+    import fcntl
+    with tempfile.TemporaryDirectory(prefix="engine-bind-", dir="/tmp") as sibling:
+        # Another Home's live folder: same shape, lock held here.
+        with open(Path(sibling) / ".copy-live.lock", "xb") as lock:
+            os.fchmod(lock.fileno(), 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            server.child.kill()
+            server.child.wait(20)
+            wait_until(lambda: not any(alive(pid, start) for pid, start in births.items()),
+                       "the engine or provider outlived a killed Runtime")
+            require(engine_folder.is_dir(), "the killed Runtime left no folder, so recovery proves nothing")
+            server.start()
+            wait_until(lambda: not engine_folder.exists() and not any(path.exists() for path in brokers),
+                       "the next start left a dead Runtime's socket folder")
+            require(Path(sibling).is_dir(), "the next start removed a live Home's socket folder")
+    return {"children_ended": True, "socket_folders_cleared": True, "live_sibling_kept": True}
+
+
+def stop_clean(server, scratch):
+    folders = {path for path in Path("/tmp").glob("engine-bind-*") if path.stat().st_uid == os.geteuid()}
+    before = engine_processes(server.data)
+    server.child.terminate()
+    server.child.wait(30)
+    wait_until(lambda: not engine_processes(server.data), "an engine outlived Home")
+    require(not list(scratch.glob("em-*")), "Home left a broker socket folder")
+    owned = [line for line in before if "engine-bind-" in line]
+    for line in owned:
+        folder = Path(re.search(r"(/\S*/engine-bind-[^/]+)/", line)[1])
+        require(not folder.exists(), "Home left an engine socket folder")
+    copies = server.data / "provider-copies"
+    require(not copies.exists() or not [p for p in copies.iterdir() if p.is_dir()], "Home left a private copy")
+    return {"engines_before": len(before), "engines_after": 0, "folders_after": 0, "folders_seen": len(folders)}
+
+
+def refuse_without_namespaces(server):
+    """Home works, the local model refuses by name, and no engine ever runs."""
+    server.start()
+    server.enroll()
+    seen, stop = [], threading.Event()
+
+    def watch():
+        while not stop.wait(.02):
+            seen.extend(engine_processes(server.data))
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        terminal = server.finish(server.send("Hello"))
+    finally:
+        stop.set()
+        watcher.join(10)
+    require(terminal.get("status") == "failed", "a prompt was answered without a private namespace")
+    require("namespaces" in json.dumps(terminal), f"the refusal does not name the cause: {terminal}")
+    require(not seen, "an engine ran without a private namespace")
+    require(server.call("GET", "/healthz")[0] == 200, "the refusal stopped Home")
+    return {"home_healthy": True, "engines_seen": 0,
+            "names_apparmor": "AppArmor" in json.dumps(terminal), "terminal": terminal}
+
+
+# A child user namespace whose own limit is zero: this process tree alone cannot
+# make another one. No setting of the machine changes.
+NO_NAMESPACES = ("unshare", "--user", "--map-current-user", "--keep-caps", "sh", "-c",
+                 'echo 0 > /proc/sys/user/max_user_namespaces && exec setpriv --ambient-caps -all --inh-caps -all "$@"', "sh")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--binaries", type=Path, required=True, help="folder with the five built release binaries")
+    parser.add_argument("--engine", type=Path, required=True, help="llama-server archive already on this machine")
+    parser.add_argument("--unpinned-engine", action="store_true", help="accept another build of the pinned version")
+    parser.add_argument("--model", type=Path, required=True, help="GGUF file already on this machine")
+    parser.add_argument("--home", type=Path, required=True, help="new folder for the throwaway Home; keep the path short")
+    parser.add_argument("--no-namespaces", choices=("limit", "machine"), help="Linux: prove the refusal instead: with a "
+                        "limit on this process tree, or as this machine's AppArmor setting already refuses")
+    parser.add_argument("--require-static", action="store_true", help="the Runtime and provider must be static binaries")
+    parser.add_argument("--keep", action="store_true", help="keep the throwaway Home")
+    parser.add_argument("--out", type=Path, required=True)
+    arguments = parser.parse_args()
+    home = arguments.home.absolute()
+    home.mkdir(mode=0o700)
+    home = home.resolve()
+    scratch = home / "t"
+    scratch.mkdir(mode=0o700)
+    require(len(str(scratch)) < 70, "the throwaway Home path is too long for a Unix socket")
+    data = home / (".local/share/elastos" if LINUX else "Library/Application Support/elastos")
+    record = {"schema": "elastos.installed-engine-box/v1", "platform": platform.platform(), "status": "failed",
+              "machine": platform.machine(), "started_at": int(time.time())}
+    server = None
+    try:
+        environment, engine_sha, record["installed"] = stage(arguments, home, data)
+        record["installed"]["static"] = all(is_static(data / "bin" / name) for name in ("elastos", PROVIDER))
+        require(record["installed"]["static"] or not arguments.require_static, "the release binaries are not static")
+        environment["TMPDIR"] = str(scratch)
+        # Two things the engine must never see, set on the Runtime itself.
+        environment.update(ELASTOS_BOX_CANARY="secret-canary", OPENAI_API_KEY="secret-canary")
+        wrapper = NO_NAMESPACES if arguments.no_namespaces == "limit" else ()
+        server = Home(data, environment, home / "home.private.log", wrapper)
+        provider_sha = record["installed"]["model_provider_sha256"]
+        if arguments.no_namespaces:
+            record["refusal"] = refuse_without_namespaces(server)
+            require(arguments.no_namespaces == "limit" or record["refusal"]["names_apparmor"],
+                    "the refusal does not name AppArmor")
+        else:
+            server.start()
+            server.enroll()
+            record["box"] = answer(server, engine_sha, provider_sha)
+            record["killed_runtime"] = kill_and_recover(server, scratch, engine_sha, provider_sha)
+            record["box_after_restart"] = answer(server, engine_sha, provider_sha)
+        record["stopped"] = stop_clean(server, scratch)
+        record["status"] = "passed"
+    except BoxError as error:
+        record["reason"] = str(error)
+    finally:
+        if server and server.child and server.child.poll() is None:
+            os.killpg(server.child.pid, signal.SIGKILL)
+            server.child.wait(20)
+        if not arguments.keep:
+            # The installed engine folders are read-only; this Home is ours.
+            for folder, _, _ in os.walk(home):
+                os.chmod(folder, 0o700)
+            shutil.rmtree(home)
+        arguments.out.write_text(json.dumps(record, indent=2) + "\n")
+        print(json.dumps(record, indent=2))
+    return 0 if record["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

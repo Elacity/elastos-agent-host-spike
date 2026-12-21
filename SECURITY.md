@@ -34,8 +34,10 @@ rights. The did provider and the wallet provider start through
 Seatbelt profile whose first lines are `(deny default)` and `(deny network*)`,
 using a verified copy of the binary. On Linux x86_64 and aarch64 the
 child installs the admitted rights rows between fork and exec. Every other
-operating system refuses that start. Runtime starts the model provider and its
-separate `llama-server` child through `child::start`, using `model_plan.rs` and
+operating system refuses that start. The localhost, object and chain providers
+start through `ProviderBridge::spawn_path_allow` with a list of the paths they
+may use. The other native providers have no such box yet. Runtime starts the
+model provider and its separate `llama-server` child through `child::start`, using `model_plan.rs` and
 `engine_plan.rs`. On macOS, both use Seatbelt profiles that begin with
 `(deny default)` and `(deny network*)`, through a pinned Runtime watcher.
 On Linux x86_64 and aarch64, both use Landlock and seccomp confinement.
@@ -52,7 +54,10 @@ restriction when applicable and points to the operator remedies in
 Runtime's `engine_owner` owns engine start, health, memory admission,
 idle and pressure release, and reap. Runtime brokers private engine sockets;
 the model provider owns journaling, token counting, protocol adaptation, and
-cancel/release signaling. The trusted shell helper
+cancel/release signaling. The rights of both come from the signed Runtime; a
+changed manifest in the Home folder is ignored.
+[What the engine's box holds](docs/MODEL_PROVIDER.md#what-the-engines-box-holds)
+lists each limit and how it is checked. The trusted shell helper
 also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.

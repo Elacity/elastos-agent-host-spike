@@ -1851,6 +1851,16 @@ jobs:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
           CI_MODEL_REPAIR_JOURNEY: ${{ matrix.os == 'ubuntu-24.04' }}
         run: scripts/ci-installed-journeys.sh prepare
+      # The box is read from outside the running engine. Ubuntu 24.04 first
+      # proves its stock refusal, then the documented remedy.
+      - name: local AI engine box on an installed Home
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 15
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+          ELASTOS_LLAMA_AMD64_BUNDLE: ${{ runner.temp }}/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz
+          ELASTOS_LLAMA_ARM64_BUNDLE: ${{ runner.temp }}/llama-arm64-bundle/llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz
+        run: scripts/ci-installed-journeys.sh engine-box
       # Only the x86-64 job proves one reply Get from a separate holder Home over Carrier.
       - name: installed Marketplace Get and Assistant reply
         if: matrix.shard == 'all' || matrix.shard == 'core'
@@ -2262,6 +2272,11 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
         run: scripts/ci-installed-journeys.sh prepare
+      - name: local AI engine box on an installed Home
+        timeout-minutes: 15
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh engine-box
       - name: installed Marketplace Get and Assistant reply
         timeout-minutes: 15
         env:
@@ -3177,6 +3192,65 @@ jobs:
             exit 1
           fi
 
+  # The released Linux binaries are static musl; the engine they start is not.
+  # This builds that exact shape and proves the box on both chip families. The
+  # cold static build is long, so it runs only after a merge.
+  engine-box-static:
+    name: engine-box-static (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 120
+    needs: [engine-llama-amd64, engine-llama-arm64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-musl, arch: amd64}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, arch: arm64}
+    env:
+      CI_APT_PACKAGES: musl-tools
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: ${{ matrix.target }}
+      - name: install the musl toolchain
+        timeout-minutes: 10
+        run: bash scripts/ci-apt-prerequisites.sh
+      - name: download the pinned engine input
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: llama-${{ matrix.arch }}-bundle
+          path: ${{ runner.temp }}/llama-bundle
+      - name: build the static release binaries
+        timeout-minutes: 80
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          (cd elastos && for package in elastos-server:elastos localhost-provider:localhost-provider shell:shell; do
+            cargo build --locked --release --target "$TARGET" -p "${package%%:*}" --bin "${package##*:}"
+          done)
+          export CARGO_TARGET_DIR="$PWD/elastos/target"
+          for name in did-provider model-provider; do
+            cargo build --locked --release --target "$TARGET" --manifest-path "capsules/$name/Cargo.toml" --bin "$name"
+          done
+      - name: fetch the pinned SmolLM2 fixture
+        timeout-minutes: 10
+        run: scripts/pinned-model-consumer-proof.sh "$RUNNER_TEMP/model-inputs" --fetch --check-inputs
+      - name: prove the box with the static binaries
+        timeout-minutes: 15
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash scripts/ci-engine-box.sh "elastos/target/$TARGET/release" "$RUNNER_TEMP"/llama-bundle/llama-*.tar.gz \
+            "$RUNNER_TEMP/model-inputs/inputs/SmolLM2-135M-Instruct-Q8_0.gguf" "$RUNNER_TEMP/engine-box" --require-static
+
   # The one check that sums up the run, for branch protection to require: it fails
   # unless every job succeeded or was skipped by its own guard for a reason pinned
   # here. A required job that is skipped otherwise, such as test-behaviour after a
@@ -3187,7 +3261,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]
+    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, engine-box-static]
     steps:
       - name: every job passed or was skipped by its own guard
         env:
@@ -3209,7 +3283,7 @@ jobs:
           if os.environ["PULL_REQUEST"] != "true":
               may_skip.add("pr-substance")
           if os.environ["POST_MERGE"] != "true":
-              may_skip.add("source-home-macos")
+              may_skip.update(("source-home-macos", "engine-box-static"))
           if os.environ["CUSTODY_EVENT"] != "true":
               may_skip.add("custody-harness-smoke")
           if needs.get("release-upstream-paths", {}).get("outputs", {}).get("run") != "true":
