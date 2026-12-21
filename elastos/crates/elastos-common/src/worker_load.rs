@@ -11,6 +11,11 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 pub const MAX_FRAME_BODY: usize = 64 * 1024;
+// A workspace put plus its envelope. A 16 MiB text read can expand to
+// six bytes per byte inside JSON. Binary reads use less space in base64.
+pub const MAX_CALL_BYTES: usize = 9 * 1024 * 1024;
+const MAX_REPLY_BYTES: usize = (16 * 6 + 1) * 1024 * 1024;
+const INLINE_BYTES: usize = 8 * 1024; // fits even with sixfold escaping
 pub const MAX_CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_ENCODED_CHUNK: usize = MAX_CHUNK_BYTES.div_ceil(3) * 4;
@@ -167,7 +172,8 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
     let specific: &[&str] = match op {
         "load" => &["index", "chunk", "admitted"],
         "loaded" | "stop" | "guest_ready" => &["digest"],
-        "run" | "run_proxied" => &["digest", "bus"],
+        "run" => &["digest", "bus"],
+        "run_proxied" => &["digest", "bus", "principal", "cid", "device"],
         "ended" => &["digest", "outcome"],
         _ => return Err(WireError::Field("op")),
     };
@@ -226,6 +232,11 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
             check_digest(fields)?;
             match op {
                 "run" | "run_proxied" => {
+                    for key in ["principal", "cid", "device"] {
+                        if fields.contains_key(key) && string(fields, key)?.is_empty() {
+                            return Err(WireError::Field(key));
+                        }
+                    }
                     let bus = number(fields, "bus")?;
                     if !(2..=total + 1).contains(&seq)
                         || !matches!(bus, 1 | 2)
@@ -343,10 +354,18 @@ impl Load {
     }
 }
 
-#[derive(Clone, Copy)]
 pub enum Run {
     Sealed(u64),
-    Proxied(u64),
+    Proxied(u64, WorkerLaunch),
+}
+
+/// Runtime uses the activation ID for both the capsule and its session.
+#[derive(serde::Deserialize)]
+pub struct WorkerLaunch {
+    pub activation: String,
+    pub principal: Option<String>,
+    pub cid: Option<String>,
+    pub device: Option<String>,
 }
 
 /// Only an explicit run_proxied switches the admitted stream to v2 framing.
@@ -361,6 +380,16 @@ pub enum Proxy {
     DeliverEvent { event: Input },
     RevokeGrant { grant: String },
     Stop {},
+}
+
+impl Proxy {
+    fn payload(&mut self) -> Option<(&mut String, usize)> {
+        match self {
+            Self::BridgeCall { line, .. } => Some((line, MAX_CALL_BYTES)),
+            Self::BridgeReply { response, .. } => Some((response, MAX_REPLY_BYTES)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -415,14 +444,28 @@ impl Loaded {
     pub fn run_mode(&self, body: &[u8], chunks: u64) -> Result<Run, WireError> {
         if let Ok(fields) = record(body, "run_proxied") {
             self.check(&fields, chunks.saturating_add(1))?;
-            return Ok(Run::Proxied(chunks + 2));
+            let launch = serde_json::from_value(Value::Object(fields))?;
+            return Ok(Run::Proxied(chunks + 2, launch));
         }
         self.run_bus(body, chunks).map(Run::Sealed)
     }
 
+    /// Hold the writer for the whole record. Large bridge strings follow
+    /// the bound JSON header as consecutive length-prefixed UTF-8 fragments.
     pub fn write_proxy(&self, out: &mut impl Write, seq: u64, msg: Proxy) -> Result<(), WireError> {
+        let mut msg = msg;
         let mut body = self.control("", seq);
         body["v"] = 2.into();
+        let mut payload = String::new();
+        if let Some((text, limit)) = msg.payload() {
+            if text.len() > limit {
+                return Err(WireError::Oversize);
+            }
+            if text.len() > INLINE_BYTES {
+                body["payload_bytes"] = text.len().into();
+                payload = std::mem::take(text);
+            }
+        }
         if let Value::Object(fields) = serde_json::to_value(msg)? {
             body.as_object_mut().unwrap().extend(fields);
         }
@@ -431,20 +474,69 @@ impl Loaded {
         screen_json(&bytes)?;
         out.write_all(&(bytes.len() as u32).to_be_bytes())?;
         out.write_all(&bytes)?;
+        for chunk in payload.as_bytes().chunks(MAX_FRAME_BODY) {
+            out.write_all(&(chunk.len() as u32).to_be_bytes())?;
+            out.write_all(chunk)?;
+        }
         Ok(())
     }
 
-    pub fn read_proxy(&self, body: &[u8], seq: u64) -> Result<Proxy, WireError> {
-        check_length(body.len())?;
-        screen_json(body)?;
-        let mut fields: Map<String, Value> = serde_json::from_slice(body)?;
+    pub fn read_from_host(&self, input: &mut impl Read, seq: u64) -> Result<Proxy, WireError> {
+        self.read_proxy(input, seq, true)
+    }
+
+    pub fn read_from_worker(&self, input: &mut impl Read, seq: u64) -> Result<Proxy, WireError> {
+        self.read_proxy(input, seq, false)
+    }
+
+    fn read_proxy(&self, input: &mut impl Read, seq: u64, host: bool) -> Result<Proxy, WireError> {
+        let body =
+            read_frame(input)?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        screen_json(&body)?;
+        let mut fields: Map<String, Value> = serde_json::from_slice(&body)?;
         check_digest(&fields)?;
         self.check(&fields, seq)?;
         if number(&fields, "v")? != 2 {
             return Err(WireError::Field("v"));
         }
         fields.retain(|k, _| k == "op" || (k != "digest" && !COMMON_FIELDS.contains(&k.as_str())));
-        Ok(serde_json::from_value(Value::Object(fields))?)
+        let length = fields.remove("payload_bytes");
+        let mut msg: Proxy = serde_json::from_value(Value::Object(fields))?;
+        let from_host = match &msg {
+            Proxy::BridgeReply { .. }
+            | Proxy::DeliverEvent { .. }
+            | Proxy::RevokeGrant { .. }
+            | Proxy::Stop {} => true,
+            Proxy::GuestReady {}
+            | Proxy::BridgeCall { .. }
+            | Proxy::PresentFrame { .. }
+            | Proxy::Ended { .. } => false,
+        };
+        if host != from_host {
+            return Err(WireError::Field("direction"));
+        }
+        if let Some(length) = length {
+            let bad = || WireError::Field("payload_bytes");
+            let (text, limit) = msg.payload().ok_or_else(bad)?;
+            let n = length.as_u64().ok_or_else(bad)?;
+            if !text.is_empty() || n <= INLINE_BYTES as u64 {
+                return Err(bad());
+            }
+            if n > limit as u64 {
+                return Err(WireError::Oversize);
+            }
+            let mut bytes = vec![0; n as usize];
+            for chunk in bytes.chunks_mut(MAX_FRAME_BODY) {
+                let mut header = [0; 4];
+                input.read_exact(&mut header)?;
+                if body_length(header)? != chunk.len() {
+                    return Err(WireError::Field("chunk"));
+                }
+                input.read_exact(chunk)?;
+            }
+            *text = String::from_utf8(bytes).map_err(|_| WireError::Field("UTF-8"))?;
+        }
+        Ok(msg)
     }
 
     pub fn run_bus(&self, body: &[u8], chunks: u64) -> Result<u64, WireError> {
@@ -602,6 +694,105 @@ mod tests {
             "../../../tests/fixtures/components/bus-v1/capsule.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn run_proxied_requires_bus_two() {
+        let mut run = ack().control("run_proxied", 2);
+        run["bus"] = json!(1);
+        assert!(matches!(screen(&run), Err(WireError::Field("run"))));
+        run["bus"] = json!(2);
+        assert_eq!(screen(&run).unwrap(), run);
+        let bytes = serde_json::to_vec(&run).unwrap();
+        let Run::Proxied(3, launch) = ack().run_mode(&bytes, 1).unwrap() else {
+            panic!()
+        };
+        assert_eq!(launch.activation, "bootstrap");
+        assert!(launch.cid.is_none() && launch.principal.is_none() && launch.device.is_none());
+        for key in ["cid", "device", "principal"] {
+            for bad in [json!(""), json!(1), Value::Null] {
+                let mut invalid = run.clone();
+                invalid[key] = bad;
+                assert!(matches!(screen(&invalid), Err(WireError::Field(k)) if k == key));
+            }
+        }
+        run["op"] = json!("run");
+        run["principal"] = json!("person");
+        assert!(matches!(screen(&run), Err(WireError::UnknownField)));
+    }
+
+    #[test]
+    fn bridge_payloads_cross_frame_boundaries() {
+        let mut wire = Vec::new();
+        let data = "\\\"".repeat((MAX_CALL_BYTES - 12) / 2);
+        let line = format!(r#"{{"value":"{data}"}}"#);
+        assert_eq!(line.len(), 9 * 1024 * 1024);
+        let data = json!({"A: 🦀":[[{"b64": STANDARD.encode(vec![7u8; 65536])}]]});
+        let response = json!({"id":1,"response":{"type":"ok","data":data}}).to_string();
+        let call = Proxy::BridgeCall {
+            call_id: 1,
+            line: line.clone(),
+        };
+        let reply = Proxy::BridgeReply {
+            call_id: 1,
+            response: response.clone(),
+        };
+        let loaded = ack();
+        loaded.write_proxy(&mut wire, 3, call).unwrap();
+        loaded.write_proxy(&mut wire, 4, reply).unwrap();
+        let mut input = wire.as_slice();
+        let wrong = loaded.read_from_host(&mut wire.as_slice(), 3);
+        assert!(matches!(wrong, Err(WireError::Field("direction"))));
+        let call = loaded.read_from_worker(&mut input, 3).unwrap();
+        assert!(matches!(call, Proxy::BridgeCall { line: s, call_id: 1 } if s == line));
+        let mut reversed = input;
+        let wrong = loaded.read_from_worker(&mut reversed, 4);
+        assert!(matches!(wrong, Err(WireError::Field("direction"))));
+        let reply = loaded.read_from_host(&mut input, 4).unwrap();
+        assert!(matches!(reply, Proxy::BridgeReply { response: s, call_id: 1 } if s == response));
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn bridge_payload_limits_and_corruption_fail_closed() {
+        let mut wire = Vec::new();
+        let call = |n| Proxy::BridgeCall {
+            call_id: 1,
+            line: "a".repeat(n),
+        };
+        let over = ack().write_proxy(&mut wire, 3, call(MAX_CALL_BYTES + 1));
+        assert!(matches!(over, Err(WireError::Oversize)));
+        assert!(wire.is_empty());
+        let read = |size: Value, inline: &str| {
+            let mut header = ack().control("bridge_reply", 3);
+            header["v"] = json!(2);
+            header["call_id"] = json!(1);
+            header["response"] = json!(inline);
+            header["payload_bytes"] = size;
+            let body = serde_json::to_vec(&header).unwrap();
+            let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+            bytes.extend(body);
+            ack().read_from_host(&mut bytes.as_slice(), 3)
+        };
+        let over = read(json!(MAX_REPLY_BYTES + 1), "");
+        assert!(matches!(over, Err(WireError::Oversize)));
+        for bad in [
+            read(json!("1"), ""),
+            read(json!(INLINE_BYTES), ""),
+            read(json!(65537), "two"),
+        ] {
+            assert!(matches!(bad, Err(WireError::Field("payload_bytes"))));
+        }
+        ack().write_proxy(&mut wire, 3, call(65537)).unwrap();
+        let last = wire.len() - 1;
+        let decode = |mut bytes: &[u8]| ack().read_from_worker(&mut bytes, 3);
+        assert!(
+            matches!(decode(&wire[..last]), Err(WireError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        wire[last] = 0xff;
+        assert!(matches!(decode(&wire), Err(WireError::Field("UTF-8"))));
+        wire[last - 1] = 2;
+        assert!(matches!(decode(&wire), Err(WireError::Field("chunk"))));
     }
 
     #[test]

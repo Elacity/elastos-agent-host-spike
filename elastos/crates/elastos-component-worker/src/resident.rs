@@ -1,5 +1,5 @@
 use super::{wire_error, PipeReader};
-use elastos_common::worker_load::{read_frame, Event, Loaded, Proxy, Run};
+use elastos_common::worker_load::{Event, Loaded, Proxy, Run};
 use elastos_compute::providers::{run_v2_proxied, Inbox};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{mpsc, Arc, Mutex};
@@ -12,22 +12,21 @@ const START_WAIT: Duration = Duration::from_secs(5);
 fn listen(
     mut pipe: PipeReader<'_>,
     loaded: &Loaded,
-    mode: Run,
+    first_seq: Option<u64>,
     ready: mpsc::Receiver<Inbox>,
 ) -> io::Result<()> {
     let mut first = [0];
     pipe.read_exact(&mut first)?;
-    let Run::Proxied(mut seq) = mode else {
+    let Some(mut seq) = first_seq else {
         return Err(io::ErrorKind::InvalidData.into());
     };
     let deliver = ready.try_recv().map_err(|_| io::ErrorKind::InvalidData)?;
     loop {
-        // Idle is unbounded. Once started, one 64 KiB frame has 5 seconds.
+        // Idle is unbounded. Header and all 64 KiB chunks share 5 seconds.
         pipe.deadline = Some(std::time::Instant::now() + super::FRAME_TIME);
-        let body = read_frame(&mut first.as_slice().chain(&mut pipe))
-            .map_err(wire_error)?
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
-        let message = loaded.read_proxy(&body, seq).map_err(wire_error)?;
+        let message = loaded
+            .read_from_host(&mut first.as_slice().chain(&mut pipe), seq)
+            .map_err(wire_error)?;
         let stop = matches!(message, Proxy::Stop {});
         deliver(message)?;
         if stop {
@@ -48,6 +47,10 @@ pub(super) fn run(
     // The watcher owns all read-ahead. Only a proxied run receives an inbox.
     let loaded = Arc::new(loaded);
     let binding = loaded.clone();
+    let first_seq = match &mode {
+        Run::Proxied(seq, _) => Some(*seq),
+        Run::Sealed(_) => None,
+    };
     let (open, inbox) = mpsc::sync_channel(1);
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     std::thread::Builder::new().spawn(move || {
@@ -61,7 +64,7 @@ pub(super) fn run(
                 input,
                 deadline: None,
             };
-            if listen(pipe, &binding, mode, inbox).is_ok() {
+            if listen(pipe, &binding, first_seq, inbox).is_ok() {
                 return;
             }
         }
@@ -78,9 +81,9 @@ pub(super) fn run(
         }
     }
 
-    let Run::Sealed(bus) = mode else {
+    if let Run::Proxied(_, launch) = mode {
         let stream = Mutex::new((2u64, output));
-        return run_v2_proxied(bytes, open, move |msg| {
+        return run_v2_proxied(bytes, launch, open, move |msg| {
             let mut stream = stream.lock().unwrap();
             let (seq, out) = &mut *stream;
             if loaded.write_proxy(out, *seq, msg).is_err() || out.flush().is_err() {
@@ -88,7 +91,7 @@ pub(super) fn run(
             }
             *seq += 1;
         });
-    };
+    }
     let mut send = |seq, event| {
         loaded
             .write_event(&mut output, seq, event)
@@ -101,13 +104,13 @@ pub(super) fn run(
         end_seq = 3;
         Ok::<_, io::Error>(())
     };
-    let outcome = match bus {
-        1 => crate::run_v1(bytes, || {
+    let outcome = match mode {
+        Run::Sealed(1) => crate::run_v1(bytes, || {
             if ready().is_err() {
                 std::process::exit(1);
             }
         })?,
-        2 => elastos_compute::providers::run_v2_guest(bytes, ready)?,
+        Run::Sealed(2) => elastos_compute::providers::run_v2_guest(bytes, ready)?,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
     send(end_seq, Event::Ended(outcome))

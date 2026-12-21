@@ -4,7 +4,7 @@ use super::{
     ActivationOutcome, ComponentProvider, ComponentState, EngineProfile, Linker, V2End,
     V2RunControl, V2_FUEL_SLICE,
 };
-use elastos_common::worker_load::{Input, Outcome, Proxy};
+use elastos_common::worker_load::{Input, Outcome, Proxy, WorkerLaunch, MAX_CALL_BYTES};
 use elastos_common::ElastosError;
 use std::collections::HashMap;
 use std::io;
@@ -102,11 +102,15 @@ impl Port {
     }
 
     async fn call(&self, line: &str) -> super::HostAnswer {
+        if line.len() > MAX_CALL_BYTES {
+            return Ok(r#"{"id":1,"response":{"type":"error","code":"invalid","message":"Worker call exceeds 9 MiB"}}"#.into());
+        }
         let (tx, rx) = oneshot::channel();
         let call_id = self.next.fetch_add(1, Ordering::Relaxed);
         {
             let mut pending = self.replies.lock().unwrap();
-            pending.retain(|_, tx| !tx.is_closed());
+            // Cancellation drops the receiver. The host still owns one reply
+            // for this ID, so keep its slot in the same eight-call budget.
             if pending.len() >= 8 {
                 return Ok(r#"{"id":1,"response":{"type":"error","code":"unavailable","message":"Eight worker calls are pending"}}"#.into());
             }
@@ -149,7 +153,9 @@ impl Port {
                     }
                     let reply = port.replies.lock().unwrap().remove(&call_id);
                     let tx = reply.ok_or(invalid)?;
-                    return tx.send(response).map_err(|_| invalid.into());
+                    // Removal consumes the ID even if the guest stopped waiting.
+                    let _ = tx.send(response);
+                    return Ok(());
                 }
                 Proxy::RevokeGrant { grant } => Event::GrantRevoked(grant),
                 Proxy::DeliverEvent { event } => match event {
@@ -178,13 +184,21 @@ impl Port {
     }
 }
 
+fn proxied_state(launch: WorkerLaunch) -> ComponentState {
+    let mut state = ComponentState::new(None, launch.activation, launch.principal);
+    state.launch.cid = launch.cid;
+    state.launch.device = launch.device;
+    state
+}
+
 pub fn run_v2_proxied(
     bytes: Vec<u8>,
+    launch: WorkerLaunch,
     ready: std::sync::mpsc::SyncSender<Inbox>,
     send: impl Fn(Proxy) + Send + Sync + 'static,
 ) -> io::Result<()> {
     let port = Port::new(send);
-    let outcome = run_v2(bytes, Some(port.clone()), |input| {
+    let outcome = run_v2(bytes, proxied_state(launch), Some(port.clone()), |input| {
         let closed = io::ErrorKind::BrokenPipe;
         ready.send(input.ok_or(closed)?).map_err(|_| closed)?;
         (port.send)(Proxy::GuestReady {});
@@ -195,11 +209,12 @@ pub fn run_v2_proxied(
 }
 
 pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> io::Result<Outcome> {
-    run_v2(bytes, None, |_| ready())
+    run_v2(bytes, sealed_state(), None, |_| ready())
 }
 
 fn run_v2(
     bytes: Vec<u8>,
+    mut state: ComponentState,
     port: Option<Arc<Port>>,
     ready: impl FnOnce(Option<Inbox>) -> io::Result<()>,
 ) -> io::Result<Outcome> {
@@ -235,7 +250,6 @@ fn run_v2(
     if linked.is_err() {
         return Ok(Outcome::Trapped);
     }
-    let mut state = sealed_state();
     let wake = state.wake.clone();
     let (events, receiver) = mpsc::unbounded_channel();
     let mut keep = Some(events);
@@ -407,14 +421,107 @@ fn cancellation(stop: bool, cancel: bool, deadline: bool) -> Option<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::V2End;
+    use super::super::{decode_bridge, v2_error, V2BusError, V2End};
     use super::{cancellation, guest_end};
     use elastos_common::worker_load::Outcome;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn proxied_context_uses_the_admitted_activation() {
+        use super::super::v2::elastos::bus::{identity, runtime};
+        use elastos_common::worker_load::{Loaded, Run};
+        let loaded = Loaded {
+            activation: "guest-7".into(),
+            generation: 1,
+            total: 2,
+            digest: [1; 32],
+        };
+        let run = serde_json::json!({
+            "op":"run_proxied","v":1,"bus":2,"seq":2,"total":2,"generation":1,
+            "activation":"guest-7","digest":"01".repeat(32),"cid":"bundle:01",
+            "principal":"person: A 🦀","device":"desktop"
+        });
+        let bytes = serde_json::to_vec(&run).unwrap();
+        let Run::Proxied(3, launch) = loaded.run_mode(&bytes, 1).unwrap() else {
+            panic!()
+        };
+        let mut state = super::proxied_state(launch);
+        let context = identity::Host::context(&mut state);
+        assert_eq!(context.capsule, "guest-7");
+        assert_eq!(context.session, "guest-7");
+        assert_eq!(context.principal.as_deref(), Some("person: A 🦀"));
+        assert_eq!(context.device.as_deref(), Some("desktop"));
+        let info = runtime::Host::info(&mut state);
+        assert_eq!(info.capsule_cid.as_deref(), Some("bundle:01"));
+    }
+
+    fn reply(call_id: u64) -> super::Proxy {
+        super::Proxy::BridgeReply {
+            call_id,
+            response: r#"{"id":1,"response":{"type":"pong"}}"#.into(),
+        }
+    }
+
+    #[test]
+    fn cancelled_call_accepts_one_late_reply_and_keeps_the_next_call_live() {
+        let port = super::Port::new(|_| {});
+        let (events, _unpolled) = super::mpsc::unbounded_channel();
+        let input = port.connect(&mut super::sealed_state(), events);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..8 {
+            let mut cancelled = Box::pin(port.call("ask"));
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        }
+        let Poll::Ready(Ok(raw)) = Box::pin(port.call("full")).as_mut().poll(&mut cx) else {
+            panic!()
+        };
+        let refusal: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(refusal["response"]["code"], "unavailable");
+        input(reply(8)).unwrap();
+        let mut live = Box::pin(port.call("live"));
+        assert!(live.as_mut().poll(&mut cx).is_pending());
+        input(reply(1)).unwrap();
+        for id in [1, 9] {
+            let err = input(reply(id)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+        assert!(live.as_mut().poll(&mut cx).is_pending());
+        input(reply(10)).unwrap();
+        assert!(matches!(live.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn revoke_before_reply_closes_the_unpolled_grant() {
+        let port = super::Port::new(|_| {});
+        let mut state = super::sealed_state();
+        let (events, _unpolled) = super::mpsc::unbounded_channel();
+        let input = port.connect(&mut state, events);
+        assert!(state.grants.lock().unwrap().hold("g", "photo", "read"));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut call = Box::pin(port.call("read"));
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        input(super::Proxy::RevokeGrant { grant: "g".into() }).unwrap();
+        input(reply(1)).unwrap();
+        assert!(matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+        assert!(state.grants.lock().unwrap().blocks_read("g"));
+    }
+
+    #[test]
+    fn oversized_call_is_invalid_before_registration() {
+        let port = super::Port::new(|_| panic!("oversize call reached the pipe"));
+        let mut cx = Context::from_waker(Waker::noop());
+        let line = "a".repeat(9 * 1024 * 1024 + 1);
+        let Poll::Ready(answer) = Box::pin(port.call(&line)).as_mut().poll(&mut cx) else {
+            panic!()
+        };
+        let error = v2_error(decode_bridge(answer).unwrap_err());
+        assert!(matches!(error, V2BusError::Invalid(why) if why == "Worker call exceeds 9 MiB"));
+        assert!(port.replies.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn ninth_pending_call_is_refused() {
-        use std::future::Future;
-        use std::task::{Context, Waker};
         let port = super::Port::new(|_| {});
         let mut cx = Context::from_waker(Waker::noop());
         let mut calls = [(); 9].map(|_| Box::pin(port.call("ask")));

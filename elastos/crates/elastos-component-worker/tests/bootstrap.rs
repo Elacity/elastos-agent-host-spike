@@ -3,6 +3,7 @@
     any(target_os = "macos", target_os = "linux"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+use elastos_common::worker_load::Loaded;
 use elastos_runtime::provider::{BridgeProviderConfig, CheckedExecutable, ProviderBridge};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -454,6 +455,13 @@ fn v2_bytes(case: &str) -> Vec<u8> {
             .replace("local.get $stream", "i32.const 0"),
         // The same callable clock import runs in v2_sleep_past_the_run_deadline_returns.
         "import" => include_str!("../../../tests/fixtures/components/v2-sleep.wat").to_owned(),
+        // Keep both ends of a private stream. Closing the host stream cannot
+        // wake this guest, even if Stop beats the first poll.
+        "stop_deadline" => source.replacen(
+            "local.get $stream global.set $events",
+            "call $new-stream global.set $other global.get $other i32.wrap_i64 global.set $events",
+            1,
+        ),
         "proxy" => include_str!("../../../tests/fixtures/components/v2-journey.wat").to_owned(),
         "parked" | "broken_pipe" => return wat::parse_str(source).unwrap(),
         _ => panic!("unknown v2 case {case}"),
@@ -671,7 +679,7 @@ async fn worker_v1_lifecycle() {
 
 /// Loaded is read, then `close` runs, then Run is written. The confined
 /// broken-pipe case closes stdout in `close` so Ready's write fails.
-async fn loaded_then<C, F>(channel: &mut C, bus: u64, case: &str, close: F)
+async fn loaded_then<C, F>(channel: &mut C, bus: u64, case: &str, close: F) -> Loaded
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: FnOnce(&mut C),
@@ -706,14 +714,16 @@ where
             "seq": seq, "total": total, "digest": hex::encode(digest),
         })
     };
-    assert_eq!(read_loaded(channel).await, record("loaded", 1));
+    let ack = read_loaded(channel).await;
+    assert_eq!(ack, record("loaded", 1));
     close(channel);
     let mut run = record("run", 2);
     run["bus"] = json!(bus);
-    if case == "proxy" {
+    if matches!(case, "proxy" | "stop_deadline") {
         run["op"] = json!("run_proxied");
     }
     write_load(channel, run).await;
+    Loaded::decode(&serde_json::to_vec(&ack).unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -796,12 +806,41 @@ async fn worker_v2_proxy() {
 }
 
 async fn proxy_case(case: &str) {
+    let (mut child, input, output) = ready_worker().await;
+    let channel = tokio::io::join(output, input);
+    proxy_exchange(channel, case).await;
+    let exit = child.wait().await.unwrap().code();
+    let success = matches!(case, "returned" | "stopped");
+    assert_eq!(exit, Some(i32::from(!success)), "{case}");
+}
+
+#[tokio::test]
+async fn confined_v2_proxy() {
+    for case in ["returned", "stopped", "stop_deadline"] {
+        // The 20 s case encloses 7 s reads and the worker's 200 ms grace.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (_data, worker) = confined_worker(Path::new(WORKER)).await;
+            let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
+            let mut channel = worker.into_worker_channel().unwrap();
+            proxy_exchange(&mut channel, case).await;
+            let status = *exit.wait_for(Option::is_some).await.unwrap();
+            assert_eq!(status, Some(0), "{case}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn proxy_exchange(
+    mut channel: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    case: &str,
+) {
     use serde_json::json;
     use tokio::io::AsyncReadExt;
     let success = matches!(case, "returned" | "stopped");
-    let (mut child, input, output) = ready_worker().await;
-    let mut channel = tokio::io::join(output, input);
-    loaded_then(&mut channel, 2, "proxy", |_| {}).await;
+    let deadline = case == "stop_deadline";
+    let guest = if deadline { case } else { "proxy" };
+    let loaded = loaded_then(&mut channel, 2, guest, |_| {}).await;
     let size = channel.read_u32().await.ok();
     assert!(size.is_some(), "expected GuestReady, got {size:?}");
     assert!((1..=1024).contains(&size.unwrap()));
@@ -817,13 +856,24 @@ async fn proxy_case(case: &str) {
         fields.extend(data.as_object().unwrap().clone());
         msg
     };
+    if deadline {
+        let start = Instant::now();
+        write_load(&mut channel, send("stop", json!({}))).await;
+        let end = read_loaded(&mut channel).await;
+        assert_eq!(end["op"], "ended");
+        assert_eq!(end["outcome"], "stop_deadline");
+        assert_eq!(end["seq"], 3);
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert_eq!(channel.read(&mut [0]).await.unwrap(), 0);
+        return;
+    }
     for id in 1..=4 {
         let call = read_loaded(&mut channel).await;
         assert_eq!(call["op"], "bridge_call", "{case} {id} {call}");
         assert_eq!(call["call_id"], id);
         assert_eq!(call["seq"], id + 2);
         let line: serde_json::Value = serde_json::from_str(call["line"].as_str().unwrap()).unwrap();
-        let response = if id == 1 {
+        let mut response = if id == 1 {
             json!({"type":"capability_token","token":"g"})
         } else {
             assert_eq!(line["request"]["token"], "g");
@@ -846,6 +896,22 @@ async fn proxy_case(case: &str) {
             break;
         }
         let call_id = if case == "wrong_id" { 9 } else { id };
+        if case == "returned" && id == 2 {
+            // The guest reads the same small image. Extra result data exercises
+            // the real multi-frame reply path without changing its read cap.
+            response["result"]["detail"] = json!("🦀".repeat(16384));
+            let seq = send("bridge_reply", json!({}))["seq"].as_u64().unwrap();
+            let msg = elastos_common::worker_load::Proxy::BridgeReply {
+                call_id: id,
+                response: json!({"id":1,"response":response}).to_string(),
+            };
+            let mut wire = Vec::new();
+            loaded.write_proxy(&mut wire, seq, msg).unwrap();
+            use tokio::io::AsyncWriteExt;
+            channel.write_all(&wire).await.unwrap();
+            channel.flush().await.unwrap();
+            continue;
+        }
         let raw = json!({"id":if case == "envelope" {2} else {1}, "response":response});
         let payload = json!({"call_id":call_id,"response":raw.to_string()});
         let mut reply = send("bridge_reply", payload);
@@ -881,7 +947,4 @@ async fn proxy_case(case: &str) {
     if case != "eof" {
         assert_eq!(channel.read(&mut [0]).await.unwrap(), 0);
     }
-    drop(channel);
-    let exit = child.wait().await.unwrap().code();
-    assert_eq!(exit, Some(i32::from(!success)), "{case}");
 }
