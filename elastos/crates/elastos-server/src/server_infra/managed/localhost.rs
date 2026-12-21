@@ -22,6 +22,11 @@ impl ManagedStartup {
         &self,
         first: Option<&StartupMarker>,
     ) -> Result<(StartupMarker, Zeroizing<[u8; 32]>)> {
+        // The host lock protects both checks. Only the first starts a new
+        // generation. The recheck can still need this generation's refusal.
+        if first.is_none() {
+            local_apps::set_local_apps_refusal(&self.root, None);
+        }
         self.prepare_localhost(first).inspect_err(|err| {
             local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()));
         })
@@ -37,13 +42,13 @@ impl ManagedStartup {
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
         );
-        let marker = prepare_managed_localhost_files(&self.root, &key)?;
+        let marker = prepare_managed_localhost_files(&self.root, &key, || self.create_roots())?;
         if matches!(marker, StartupMarker::Checked(MarkerPlan::Keep)) {
             // A matching read confirms our own write but cannot grant a new one.
+            self.require_roots()?;
             if matches!(first, Some(StartupMarker::Published)) {
                 return Ok((StartupMarker::Published, key));
             }
-            self.require_roots()?;
         }
         Ok((marker, key))
     }
@@ -61,18 +66,20 @@ impl ManagedStartup {
         Ok(())
     }
 
+    fn create_roots(&self) -> Result<()> {
+        elastos_common::localhost::ensure_file_backed_roots(&self.root)
+            .context("Runtime cannot prepare local app folders. Check permissions and restart.")?;
+        self.require_roots()
+    }
+
     pub(super) fn verify_roots(&self, marker: StartupMarker) -> Result<LocalRoots> {
         use StartupMarker::{Checked, Deferred, Published};
         let plan = match marker {
-            Published | Checked(MarkerPlan::Write) | Deferred(MarkerPlan::Write) => {
-                elastos_common::localhost::ensure_file_backed_roots(&self.root)
-                    .context(
-                        "Runtime cannot prepare local app folders. Check permissions and restart.",
-                    )
-                    .and_then(|_| self.require_roots())
-                    .inspect_err(|err| {
-                        local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()))
-                    })?;
+            Published => MarkerPlan::Write,
+            Checked(MarkerPlan::Write) | Deferred(MarkerPlan::Write) => {
+                self.create_roots().inspect_err(|err| {
+                    local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()))
+                })?;
                 MarkerPlan::Write
             }
             Checked(MarkerPlan::Keep) => MarkerPlan::Keep,
@@ -82,7 +89,6 @@ impl ManagedStartup {
             }
         };
         gateway_cmd::verify_ready_after_prepare(&self.root)?;
-        gateway_cmd::verify_auth_audit_after_prepare(&self.root)?;
         if matches!(plan, MarkerPlan::Keep) {
             local_apps::set_local_apps_refusal(&self.root, None);
         }

@@ -1,0 +1,2 @@
+delta = 76
+reason = "SEC-CON-1 unit 3 locks directories during marker creation, separates the engine socket from its marker and recovers idle engine and broker directories at startup"

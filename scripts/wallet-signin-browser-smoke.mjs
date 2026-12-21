@@ -18,6 +18,7 @@ const ADD_IN_LIST='#account-list .system-signin-wallets #wallet-signin-add';
 const ADD_READY=ADD_IN_LIST+':not([aria-busy])';
 const ADD_BUSY=ADD_IN_LIST+'[aria-busy="true"]';
 const ACCOUNTS_SETTLED='elastos-system-accounts-settled';
+const ACCOUNT_TIMEOUT=15_000;
 async function exercise(engine,width,theme) {
   const fixture=await signinFixture(),browser=await playwright[engine].launch({headless:true});fixture.state.theme=theme;
   browserVersions[engine]=browser.version();
@@ -81,12 +82,25 @@ async function exercise(engine,width,theme) {
   async function apps() {
     await page.evaluate(()=>window.showFixtureApps());
     // This frame is new. Its first Add control proves System installed its handlers.
-    await system.locator(ADD_READY).waitFor({timeout:5000});
+    await system.locator(ADD_READY).waitFor({timeout:ACCOUNT_TIMEOUT});
     await refreshSystem();
   }
-  const afterSystemRefresh=(act,selector=ADD_IN_LIST)=>{
-    const requestId=randomUUID();
-    return afterBrowserSignal(system,ACCOUNTS_SETTLED,selector,()=>act(requestId),{requestId});
+  const afterSystemRefresh=async(act,selector=ADD_IN_LIST)=>{
+    const refresh=()=>{
+      const requestId=randomUUID();
+      return afterBrowserSignal(system,ACCOUNTS_SETTLED,selector,()=>act(requestId),{requestId,timeout:ACCOUNT_TIMEOUT});
+    };
+    const prior=new Set(systemRequests);
+    try {await refresh();}
+    catch(error) {
+      // WebKit can drop the passkey read as the phone frame closes. System
+      // then settles on "Try again". Repeat only that read-only refresh once.
+      const dropped=systemRequests.some(row=>!prior.has(row)&&row.method==='GET'&&row.path==='/api/auth/passkeys'
+        &&row.state==='WebKit encountered an internal error');
+      if(error.message!==`Timed out waiting for ${ACCOUNTS_SETTLED}`||!dropped||
+        !await system.getByText('Home could not load sign-in methods.',{exact:true}).isVisible())throw error;
+      await refresh();
+    }
   };
   const showSystem=selector=>afterSystemRefresh(requestId=>
     page.locator('#show-system').evaluate((el,id)=>{
@@ -163,7 +177,13 @@ async function exercise(engine,width,theme) {
     const approveAdd=()=>chooser.getByRole('button',{name:'Approve with passkey',exact:true}).click();
     const addDone=()=>wallet.locator('.signin-dialog[data-state]').waitFor({state:'detached'});
     const startAdd=async()=>{await showSystem();await system.locator(ADD_READY).click({timeout:5000});await addState('options');};
-    const cancelAdd=async()=>{await wallet.getByRole('button',{name:'Cancel',exact:true}).click();await addDone();await page.locator('iframe[title=system]').waitFor({state:'visible'});};
+    const cancelAdd=async()=>{
+      await wallet.getByRole('button',{name:'Cancel',exact:true}).click();
+      await addDone();
+      await systemFrame.waitFor({state:'visible'});
+      // Home closes the dialog before System finishes the cancellation refresh.
+      await system.locator(ADD_BUSY).waitFor({state:'detached',timeout:ACCOUNT_TIMEOUT});
+    };
     await startAdd();await capture('08-wallet-chooser');
     assert.equal(await chooser.locator('.connection-option').count(),3);assert.equal(await dialog().count(),1);
     assert.doesNotMatch(await chooser.innerText(),/New wallet|Connect another|Built-in/);
@@ -210,8 +230,8 @@ async function exercise(engine,width,theme) {
     const phone=page.frameLocator('iframe[title=wallet-walletconnect]');await phone.locator('.connection-status').filter({hasText:/Continue in .*\./}).waitFor();await capture('17-existing-phone-session');
     await page.locator('iframe[title=wallet-walletconnect]').evaluate(f=>f.contentWindow.postMessage({type:'home:wallet-signin-effect',homeToken:'fixture-wallet-walletconnect',requestId:'fixture-stop',operation:'stop'},'*'));
     await addState('error');await capture('17b-phone-stopped');await cancelAdd();assert.equal(fixture.state.methods.length,0);
-    await showSystem();
     await page.locator('iframe[title=wallet-walletconnect]').waitFor({state:'detached'});
+    await showSystem();
     await startAdd();await choose('WalletConnect').click();await signAdd();
     await phone.getByRole('button',{name:'Stop waiting',exact:true}).click();await addState('error');await cancelAdd();assert.equal(fixture.state.methods.length,0);
     await page.locator('iframe[title=wallet-walletconnect]').waitFor({state:'detached'});fixture.state.holdSignature=false;

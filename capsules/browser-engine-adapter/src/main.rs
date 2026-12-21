@@ -70,6 +70,10 @@ enum Request {
     Launch {
         #[serde(default)]
         verified_rootfs: Option<Value>,
+        #[serde(default)]
+        kernel_sha256: Option<String>,
+        #[serde(default)]
+        initrd_sha256: Option<String>,
         url: String,
         stream_session: Box<StreamSessionReceipt>,
         lifecycle_generation: String,
@@ -696,7 +700,7 @@ fn engine_terminal_cleanup_result(
 }
 
 struct LaunchContext<'a> {
-    verified_rootfs: Option<Value>,
+    verified_rootfs: Option<(Value, [String; 2])>,
     url: &'a str,
     stream_session: &'a StreamSessionReceipt,
     profile: BrowserProfileDescriptor,
@@ -770,6 +774,8 @@ impl BrowserEngineAdapter {
             ),
             Request::Launch {
                 verified_rootfs,
+                kernel_sha256,
+                initrd_sha256,
                 url,
                 stream_session,
                 lifecycle_generation,
@@ -794,6 +800,37 @@ impl BrowserEngineAdapter {
                 ) {
                     Ok(transport) => transport,
                     Err(message) => return Response::error("invalid_request", message),
+                };
+                let verified_rootfs = match (verified_rootfs, kernel_sha256, initrd_sha256) {
+                    (None, None, None) if transport.is_none() => None,
+                    (Some(seed), Some(k), Some(i)) => {
+                        use elastos_common::browser_vm_seed::BrowserVmSeedIdentity;
+                        if serde_json::from_value::<BrowserVmSeedIdentity>(seed.clone()).is_err() {
+                            return Response::error("invalid_request", "Invalid verified_rootfs");
+                        }
+                        if !is_lower_hex_64(&k) {
+                            return Response::error("invalid_request", "Invalid kernel_sha256");
+                        }
+                        if !is_lower_hex_64(&i) {
+                            return Response::error("invalid_request", "Invalid initrd_sha256");
+                        }
+                        Some((seed, [k, i]))
+                    }
+                    (seed, k, i) => {
+                        let fields = [
+                            ("verified_rootfs", seed.is_none()),
+                            ("kernel_sha256", k.is_none()),
+                            ("initrd_sha256", i.is_none()),
+                        ];
+                        let missing: Vec<_> = fields
+                            .into_iter()
+                            .filter_map(|(f, absent)| absent.then_some(f))
+                            .collect();
+                        return Response::error(
+                            "invalid_request",
+                            format!("Missing {}", missing.join(", ")),
+                        );
+                    }
                 };
                 self.launch_with_generation(
                     LaunchContext {

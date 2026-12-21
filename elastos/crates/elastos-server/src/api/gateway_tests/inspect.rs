@@ -74,7 +74,7 @@ impl Provider for MockInspectWalletProvider {
 }
 
 async fn inspect_test_state(dir: &std::path::Path) -> GatewayState {
-    seed_test_browser_capsules(dir);
+    seed_source_browser_capsules(dir);
     let capsule_dir = dir.join("capsules").join("exit-provider");
     std::fs::create_dir_all(&capsule_dir).unwrap();
     std::fs::write(

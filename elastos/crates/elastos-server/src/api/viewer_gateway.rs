@@ -133,9 +133,19 @@ pub async fn viewer_content(
     else {
         return (StatusCode::NOT_FOUND, "viewer content file not found").into_response();
     };
-    let asset_path = capsule_dir.join(&capsule.entrypoint);
-    let Ok(bytes) = tokio::fs::read(&asset_path).await else {
-        return (StatusCode::NOT_FOUND, "viewer content file not found").into_response();
+    // The same gate as a browser page. A refusal is an empty 404, with no
+    // bytes of the content capsule.
+    let Ok(admission) =
+        crate::setup::admit_browser_capsule_folder(&state.data_dir, &capsule.name).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let asset_path = match tokio::fs::canonicalize(capsule_dir.join(&capsule.entrypoint)).await {
+        Ok(path) => path,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let Ok(bytes) = admission.read_asset(asset_path).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     (
         StatusCode::OK,
@@ -259,6 +269,9 @@ pub async fn viewer_storage_get(
             Ok(target) => target,
             Err(err) => return viewer_error_response(err),
         };
+    if let Err(response) = admit_bound_content_capsule(&state.data_dir, &viewer, &capsule).await {
+        return response;
+    }
     match std::fs::symlink_metadata(&target.path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return (StatusCode::NOT_FOUND, "viewer storage file not found").into_response();
@@ -300,6 +313,9 @@ pub async fn viewer_storage_put(
             Ok(target) => target,
             Err(err) => return viewer_error_response(err),
         };
+    if let Err(response) = admit_bound_content_capsule(&state.data_dir, &viewer, &capsule).await {
+        return response;
+    }
     let precondition = match viewer_storage_precondition(&headers) {
         Ok(precondition) => precondition,
         Err(status) => {
@@ -663,6 +679,33 @@ fn require_viewer_bound_launch_token_context(
     }
 }
 
+/// Storage for a content capsule uses the same admission as its bytes.
+/// The viewer's own storage is the viewer's grant, not a pinned dependency.
+async fn admit_bound_content_capsule(
+    data_dir: &FsPath,
+    viewer: &str,
+    capsule: &str,
+) -> Result<(), Response> {
+    let viewer = match clean_capsule_ref(viewer, "viewer") {
+        Ok(viewer) => viewer,
+        Err(err) => return Err(viewer_error_response(err)),
+    };
+    let capsule = match clean_capsule_ref(capsule, "capsule") {
+        Ok(capsule) => capsule,
+        Err(err) => return Err(viewer_error_response(err)),
+    };
+    if capsule == viewer {
+        return Ok(());
+    }
+    if crate::setup::admit_browser_capsule_folder(data_dir, &capsule)
+        .await
+        .is_err()
+    {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    Ok(())
+}
+
 fn viewer_storage_target(
     data_dir: &FsPath,
     headers: &HeaderMap,
@@ -707,6 +750,11 @@ fn viewer_storage_target_for_context(
         || crate::provider_resource::in_agents_area(&object_uri)
     {
         anyhow::bail!("viewer storage does not support .AppData/Agents/ (agent journals)");
+    }
+    if crate::provider_resource::in_agent_signing_custody(&root_uri)
+        || crate::provider_resource::in_agent_signing_custody(&object_uri)
+    {
+        anyhow::bail!("Viewer storage cannot open an agent's signing key");
     }
     let principal_id = context.principal_id().to_string();
     Ok(ViewerStorageTarget {
@@ -949,6 +997,69 @@ pub struct HomeLaunchContentRequest {
     cid: String,
 }
 
+/// Start one staged resident for the human Home owner.
+pub async fn home_launch_resident(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<HomeLaunchContentRequest>,
+) -> Response {
+    let context = match super::gateway::home_resident_owner_context(&state.data_dir, &headers) {
+        Ok(context) => context,
+        Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+    };
+    if request
+        .cid
+        .parse::<elastos_bundle_identity::LabCid>()
+        .is_err()
+    {
+        return (StatusCode::BAD_REQUEST, "cid_form_invalid").into_response();
+    }
+    let grant = match super::gateway::issue_home_resident_launch_token(
+        &state.data_dir,
+        &request.cid,
+        &context,
+    ) {
+        Ok(grant) => grant,
+        Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+    };
+    let result = async {
+        crate::runtime_control::ensure_runtime_for_home(&state.data_dir).await?;
+        let coords = load_live_runtime_coords(&state.data_dir)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
+        let client = crate::tls_provider::reqwest_client_builder()
+            .timeout(std::time::Duration::from_secs(70))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let shell =
+            gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
+                .await?;
+        let answer = client
+            .post(format!("{}/api/launch/resident", coords.api_url))
+            .bearer_auth(shell)
+            .header("x-elastos-home-token", grant)
+            .json(&json!({"cid": request.cid}))
+            .send()
+            .await?;
+        let status = answer.status();
+        let content_type = answer.headers().get("content-type").cloned();
+        let bytes = answer.bytes().await?;
+        let mut response = (status, bytes).into_response();
+        if let Some(content_type) = content_type {
+            response.headers_mut().insert("content-type", content_type);
+        }
+        Ok::<_, anyhow::Error>(response)
+    }
+    .await;
+    result.unwrap_or_else(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "runtime resident launch unavailable",
+        )
+            .into_response()
+    })
+}
+
 /// What the Runtime's open answers.
 #[derive(Debug, Deserialize)]
 struct RuntimeOpened {
@@ -1097,6 +1208,7 @@ pub(super) fn viewer_error_response(err: anyhow::Error) -> Response {
     } else if text.contains("does not support")
         || text.contains("not viewable")
         || text.contains("metadata only")
+        || text.contains("cannot open an agent's signing key")
     {
         StatusCode::FORBIDDEN
     } else if text.contains("invalid")
@@ -1310,6 +1422,94 @@ mod r4_root_tests {
             "R4 viewer target root"
         );
         assert_eq!(target.object_uri, format!("{AGENT_ROOT}/Documents/note.md"));
+    }
+
+    #[cfg(unix)]
+    fn viewer_with_storage(data_dir: &FsPath, name: &str, storage: &str) {
+        let capsule = data_dir.join("capsules").join(name);
+        std::fs::create_dir_all(capsule.join("browser")).unwrap();
+        std::fs::write(capsule.join("browser/index.html"), "viewer").unwrap();
+        std::fs::write(
+            capsule.join("capsule.json"),
+            serde_json::to_vec(&json!({
+                "schema": "elastos.capsule/v1", "name": name, "version": "0.1.0",
+                "author": "elastos", "role": "viewer", "type": "wasm",
+                "entrypoint": "browser/index.html",
+                "permissions": {"storage": [storage]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&json!({"external": {(name): {
+                "install_path": format!("capsules/{name}"), "platforms": {}
+            }}, "capsules": {}, "profiles": {}}))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r4_viewer_storage_refuses_agent_signing_custody_including_case_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        store(dir.path(), PrincipalKind::Agent);
+        let root =
+            crate::auth::ResolvedPrincipalRoot::resolve(dir.path(), dir.path(), AGENT_ID).unwrap();
+        let context =
+            HomeLaunchTokenContext::resolved(root, "session:custody".into(), None, "grant".into());
+
+        for (storage, file_name) in [
+            (
+                "localhost://Users/self/.AppData/ElastOS/Agent/*",
+                "signing-key.json",
+            ),
+            (
+                "localhost://Users/self/.appdata/ELASTOS/agent/*",
+                "signing-key.json",
+            ),
+            ("localhost://Users/self/.AppData/ElastOS/*", "Agent"),
+            ("localhost://Users/self/.appdata/elastos/*", "agent"),
+        ] {
+            viewer_with_storage(dir.path(), "custody-viewer", storage);
+            let err = viewer_storage_target_for_context(
+                dir.path(),
+                &context,
+                "custody-viewer",
+                "custody-viewer",
+                "save",
+                file_name,
+            )
+            .err()
+            .expect("viewer storage must refuse agent signing custody");
+            assert_eq!(
+                err.to_string(),
+                "Viewer storage cannot open an agent's signing key",
+                "{storage} / {file_name}"
+            );
+            assert_eq!(viewer_error_response(err).status(), StatusCode::FORBIDDEN);
+        }
+
+        // Ordinary viewer storage under the same agent root stays allowed.
+        viewer_with_storage(
+            dir.path(),
+            "custody-viewer",
+            "localhost://Users/self/Documents/*",
+        );
+        let allowed = viewer_storage_target_for_context(
+            dir.path(),
+            &context,
+            "custody-viewer",
+            "custody-viewer",
+            "save",
+            "note.md",
+        )
+        .expect("ordinary agent viewer storage stays allowed");
+        assert_eq!(
+            allowed.object_uri,
+            format!("{AGENT_ROOT}/Documents/note.md")
+        );
     }
 
     #[test]

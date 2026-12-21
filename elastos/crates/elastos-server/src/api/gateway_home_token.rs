@@ -467,6 +467,36 @@ fn lock_device_launch_grant(dir: &std::path::Path) -> anyhow::Result<crate::host
         .map_err(|err| anyhow::anyhow!("failed to lock device launch grant: {err}"))
 }
 
+fn with_device_grant_lock<T>(
+    dir: &std::path::Path,
+    operation: impl FnOnce(&std::path::Path) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _held = DEVICE_LAUNCH_GRANT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let auth_dir = home_launch_auth_data_dir(dir);
+    // The mutex separates threads in this process. The file lock separates processes.
+    #[cfg(unix)]
+    let _grant_file_lock = lock_device_launch_grant(&auth_dir)?;
+    operation(&auth_dir)
+}
+
+/// Setup has committed. Verification checks the permanent setup marker
+/// independently of whether the retired file could be removed. The setup
+/// marker also closes verification if unlink fails.
+pub(in crate::api) fn retire_device_launch_grant(data_dir: &std::path::Path) {
+    let result = with_device_grant_lock(data_dir, |dir| {
+        match std::fs::remove_file(device_launch_grant_path(dir)?) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    });
+    if result.is_err() {
+        tracing::warn!("Could not remove the retired device launch grant");
+    }
+}
+
 fn load_or_create_device_launch_grant(
     dir: &std::path::Path,
     principal_id: &str,
@@ -479,6 +509,9 @@ fn load_or_create_device_launch_grant(
     // The mutex separates threads in this process. The file lock separates processes.
     #[cfg(unix)]
     let _grant_file_lock = lock_device_launch_grant(&auth_dir)?;
+    if crate::api::auth_gateway::owner_setup_completed(&auth_dir)? {
+        anyhow::bail!("This Home has an owner. Run `elastos home --cli-launch-token` and approve the request with your passkey.");
+    }
     if let Some(stored) = read_device_launch_grant(&auth_dir)? {
         if !device_grant_is_for(&stored, principal_id) {
             return Err(device_grant_reason("foreign"));
@@ -503,15 +536,21 @@ fn load_or_create_device_launch_grant(
     Ok(grant)
 }
 
-pub(in crate::api) fn local_home_launch_token_context(
+fn local_device_root(
     data_dir: &std::path::Path,
-) -> anyhow::Result<HomeLaunchTokenContext> {
+) -> anyhow::Result<crate::auth::ResolvedPrincipalRoot> {
     let (_signing_key, did) = elastos_identity::load_or_create_did(data_dir)?;
     let principal_id = elastos_runtime::auth::PrincipalId::device_did(&did)
         .as_str()
         .to_string();
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, &principal_id)?;
-    let grant = load_or_create_device_launch_grant(data_dir, &principal_id, now_ts())?;
+    crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, &principal_id)
+}
+
+pub(in crate::api) fn local_home_launch_token_context(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<HomeLaunchTokenContext> {
+    let root = local_device_root(data_dir)?;
+    let grant = load_or_create_device_launch_grant(data_dir, root.principal_id(), now_ts())?;
     Ok(HomeLaunchTokenContext::resolved(
         root,
         grant.session_id,
@@ -561,7 +600,7 @@ pub(crate) fn bind_device_session_grant(
     data_dir: &std::path::Path,
     apps: &[&str],
 ) -> anyhow::Result<HomeLaunchTokenContext> {
-    let context = local_home_launch_token_context(data_dir)?;
+    let root = local_device_root(data_dir)?;
     let now = crate::auth::now_ts();
     let proof_binding_id = format!("proof:device-test:{}", uuid_like_token());
     let session_id = format!("local:{}", uuid_like_token());
@@ -572,7 +611,7 @@ pub(crate) fn bind_device_session_grant(
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: grant_id.clone(),
             session_id: session_id.clone(),
-            principal_id: context.principal_id().to_string(),
+            principal_id: root.principal_id().to_string(),
             proof_binding_id: proof_binding_id.clone(),
             issued_at: now,
             expires_at: now.saturating_add(HOME_LAUNCH_TOKEN_TTL_SECS),
@@ -580,7 +619,7 @@ pub(crate) fn bind_device_session_grant(
         },
     )?;
     Ok(HomeLaunchTokenContext::resolved(
-        context.root().clone(),
+        root,
         session_id,
         Some(proof_binding_id),
         grant_id,
@@ -701,15 +740,11 @@ pub(in crate::api) fn issue_home_agent_launch_token_with_context(
     executable_actor: &str,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<String> {
-    let issued_at = now_ts();
-    let expiry = grant_bound_token_expiry(data_dir, context, HOME_CAPSULE_ID, issued_at, 60)
-        .map_err(GrantLookup::into_error)?;
-    let token = issue_home_launch_token_at(
+    let token = issue_short_home_projection_launch_token_with_context(
         data_dir,
-        &HomeLaunchContext::projection(&format!("elastos://agent/{agent_id}"), executable_actor),
+        &format!("elastos://agent/{agent_id}"),
+        executable_actor,
         context,
-        issued_at,
-        LaunchExpiry::Cap(expiry),
     )?;
     #[cfg(test)]
     note_agent_launch_grant_minted(data_dir);
@@ -955,6 +990,9 @@ pub(super) fn grant_bound_expiry(
     let now = now_ts();
     let auth_dir = home_launch_auth_data_dir(data_dir);
     let (proof_matches, grant) = if proof_binding_id.is_none() {
+        if crate::api::auth_gateway::owner_setup_completed(&auth_dir).unwrap_or(true) {
+            return Err(GrantLookup::NotActive);
+        }
         let grant = match read_device_launch_grant(&auth_dir) {
             Ok(Some(grant)) => grant,
             Ok(None) => return Err(GrantLookup::NotActive),
@@ -1087,6 +1125,70 @@ pub(crate) fn require_home_viewer_launch_token_context(
     Ok((required.launch_context.selected_resource, required.context))
 }
 
+/// Internal, CID-bound owner grant. Its lifetime is capped at one minute.
+pub(in crate::api) fn issue_home_resident_launch_token(
+    data_dir: &std::path::Path,
+    cid: &str,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<String> {
+    require_resident_owner(data_dir, context)?;
+    issue_short_home_projection_launch_token_with_context(
+        data_dir,
+        &format!("elastos://bundle/{cid}"),
+        "home-shell",
+        context,
+    )
+}
+
+/// Agent starts and resident starts share the same grant-bound, one-minute signer.
+fn issue_short_home_projection_launch_token_with_context(
+    data_dir: &std::path::Path,
+    selected_resource: &str,
+    executable_actor: &str,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<String> {
+    let issued_at = now_ts();
+    let expiry = grant_bound_token_expiry(data_dir, context, HOME_CAPSULE_ID, issued_at, 60)
+        .map_err(GrantLookup::into_error)?;
+    issue_home_launch_token_at(
+        data_dir,
+        &HomeLaunchContext::projection(selected_resource, executable_actor),
+        context,
+        issued_at,
+        LaunchExpiry::Cap(expiry),
+    )
+}
+
+pub(in crate::api) fn require_resident_owner(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<()> {
+    if context.root().kind() != Some(crate::auth::PrincipalKind::Human) {
+        anyhow::bail!("a human Home owner is required");
+    }
+    require_admin_principal(&home_launch_auth_data_dir(data_dir), context)
+}
+
+pub(crate) fn require_internal_shell_resident_principal(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    cid: &str,
+) -> anyhow::Result<crate::resource_bridge::BridgePrincipal> {
+    internal_shell_launch_grant_principal(data_dir, headers, &["home-shell"], |required| {
+        if required.launch_context
+            != HomeLaunchContext::projection(&format!("elastos://bundle/{cid}"), "home-shell")
+        {
+            anyhow::bail!("home_shell_resident_grant_mismatch");
+        }
+        require_resident_owner(data_dir, &required.context)?;
+        if required.expires_at.saturating_sub(required.issued_at) > 60 {
+            anyhow::bail!("home_shell_resident_grant_mismatch");
+        }
+        Ok(())
+    })
+    .map(|(principal, ())| principal)
+}
+
 pub(crate) fn require_internal_shell_content_open_context(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
@@ -1107,15 +1209,36 @@ pub(crate) fn require_internal_shell_content_open_context(
     Ok(required.context)
 }
 
-/// The same signed grant check as its sibling, but it hands back the typed
-/// principal a bridge may run as and the owner-checked document selection.
-/// Agent launches use the same constructor
-/// after their narrower grant check.
+/// Return the bridge principal and the owner-checked document selection, if any.
 pub(crate) fn require_internal_shell_launch_grant_principal(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
     allowed_apps: &[&str],
 ) -> anyhow::Result<(crate::resource_bridge::BridgePrincipal, Option<String>)> {
+    internal_shell_launch_grant_principal(data_dir, headers, allowed_apps, |required| {
+        let selected = &required.launch_context.selected_resource;
+        if !selected.contains("://") {
+            return Ok(None);
+        }
+        if required.launch_context.executable_actor != "documents" {
+            anyhow::bail!("document_launch_actor_mismatch");
+        }
+        // The guest receives the readable object after the owner check.
+        let auth_dir = home_launch_auth_data_dir(data_dir);
+        let principal = required.context.principal_id();
+        let launch = crate::documents::authorize_launch_uri(&auth_dir, principal, selected)?;
+        Ok(Some(launch.selection(&auth_dir, principal)?.to_string()))
+    })
+}
+
+/// Verify the grant once and apply the launch-specific checks before constructing
+/// the bridge principal.
+fn internal_shell_launch_grant_principal<T>(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    allowed_apps: &[&str],
+    check: impl FnOnce(&RequiredHomeLaunchToken) -> anyhow::Result<T>,
+) -> anyhow::Result<(crate::resource_bridge::BridgePrincipal, T)> {
     let required = require_home_launch_token_for_any_from_with_origin(
         data_dir,
         headers,
@@ -1123,30 +1246,10 @@ pub(crate) fn require_internal_shell_launch_grant_principal(
         None,
         HomeLaunchOriginPolicy::InternalShell,
     )?;
-    let selected = required.launch_context.selected_resource;
-    let document = if selected.contains("://") {
-        if required.launch_context.executable_actor != "documents" {
-            anyhow::bail!("document_launch_actor_mismatch");
-        }
-        // Admission checks current object eligibility after the single grant verification.
-        // The guest receives the readable object, never a managed name it cannot read.
-        let auth_dir = home_launch_auth_data_dir(data_dir);
-        let launch = crate::documents::authorize_launch_uri(
-            &auth_dir,
-            required.context.principal_id(),
-            &selected,
-        )?;
-        Some(
-            launch
-                .selection(&auth_dir, required.context.principal_id())?
-                .to_string(),
-        )
-    } else {
-        None
-    };
+    let selection = check(&required)?;
     Ok((
         crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
-        document,
+        selection,
     ))
 }
 
@@ -1254,6 +1357,37 @@ pub(crate) fn require_home_token(
     headers: &HeaderMap,
 ) -> anyhow::Result<()> {
     require_home_token_context(data_dir, headers).map(|_| ())
+}
+
+/// Runtime reads the principal from the carried Home credential and checks
+/// that credential against its own trusted Home.
+pub(in crate::api) fn verify_frame_principal(
+    data_dir: &std::path::Path,
+    token: &str,
+) -> anyhow::Result<String> {
+    let launch = require_carried_home_launch_token(data_dir, token, &[HOME_CAPSULE_ID])?;
+    refuse_agent_principal(&launch.context)?;
+    if let Some(reason) = home_frame_binding_refusal(data_dir, &launch.context) {
+        anyhow::bail!(reason);
+    }
+    Ok(launch.context.principal_id().to_owned())
+}
+
+/// Forward only the Home token selected by browser admission. If both
+/// credentials are present, admission verifies both and prefers the cookie.
+/// After that admission the cookie wins over an older header from the same
+/// session.
+pub(super) fn require_frame_launch(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+) -> anyhow::Result<(HomeLaunchTokenContext, String)> {
+    let context = require_home_token_context(data_dir, headers)?;
+    let (header, cookie) =
+        home_launch_token_candidates(headers, Some(&home_session_cookie_name(headers)?))?;
+    let token = cookie
+        .or(header)
+        .ok_or_else(|| anyhow::anyhow!("missing home launch token"))?;
+    Ok((context, token))
 }
 
 pub(crate) fn require_home_token_context(
@@ -1422,7 +1556,13 @@ pub(super) fn require_gateway_launch_for(
     headers: &HeaderMap,
     path: &str,
 ) -> anyhow::Result<()> {
-    if matches!(path, "/api/apps/home/launch" | "/api/home/launch/content") {
+    if matches!(
+        path,
+        "/api/apps/home/launch"
+            | "/api/home/launch/content"
+            | "/api/apps/home/launch/open"
+            | "/api/apps/home/launch/resident"
+    ) {
         return require_home_page_or_cli_launch_context(data_dir, headers).map(|_| ());
     }
     match launch_read_page(path) {

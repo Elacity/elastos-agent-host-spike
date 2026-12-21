@@ -242,19 +242,24 @@ fn admission_inventory() -> Vec<Vec<String>> {
             "1.0.0",
             &["types", "runtime", "identity", "capabilities", "providers"],
         ),
-        expected_bus_imports(
-            "2.0.0",
-            &[
-                "types",
-                "runtime",
-                "identity",
-                "capabilities",
-                "providers",
-                "clock",
-                "random",
-                "ui",
-            ],
-        ),
+        {
+            let mut v2 = expected_bus_imports(
+                "2.0.0",
+                &[
+                    "types",
+                    "runtime",
+                    "identity",
+                    "capabilities",
+                    "providers",
+                    "clock",
+                    "random",
+                    "ui",
+                ],
+            );
+            v2.push("elastos:messaging/types@0.1.0".to_string());
+            v2.push("elastos:messaging/inbox@0.1.0".to_string());
+            v2
+        },
         expected_core_builtins(),
         expected_core_markers(),
     ];
@@ -264,7 +269,7 @@ fn admission_inventory() -> Vec<Vec<String>> {
         "ALLOWED_V2_CORE_BUILTINS",
         "FORBIDDEN_AUTHORITY_MARKERS",
     ];
-    let counts = [5, 8, 42, 15];
+    let counts = [5, 10, 42, 15];
     let mut actual = Vec::new();
     for ((name, pinned), count) in names.into_iter().zip(expected).zip(counts) {
         let list = source_list(&source, name);
@@ -376,12 +381,47 @@ fn check_wit(text: &str, world_name: &str, expected: &[&str]) -> Result<usize, S
         .map(str::trim)
         .collect();
     assert_eq!(imports, expected, "{world_name} imports changed");
+    check_wit_names(&code)?;
+    Ok(imports.len())
+}
+
+fn check_wit_names(code: &str) -> Result<(), String> {
     for part in code.split(|c: char| !c.is_ascii_alphanumeric()) {
         if forbidden_wit_name_part(part) {
             return Err(format!("forbidden WIT name part: {part}"));
         }
     }
-    Ok(imports.len())
+    Ok(())
+}
+
+#[test]
+fn messaging_locator_names_are_refused() {
+    for name in [
+        "host",
+        "port",
+        "address",
+        "addr",
+        "localhost",
+        "ip",
+        "socket",
+        "ticket",
+        "dns",
+        "tcp",
+        "udp",
+        "srcIP",
+        "dstIp",
+        "peerIp",
+        "remoteIP",
+        "IP",
+        "TiCkEt",
+    ] {
+        let field = format!("record route {{ {name}: string }}");
+        assert_eq!(
+            check_wit_names(&field).unwrap_err(),
+            format!("forbidden WIT name part: {name}")
+        );
+    }
+    check_wit_names("record receipt { person: string, message-id: string }").unwrap();
 }
 
 #[test]
@@ -408,6 +448,10 @@ fn row_3_wit_world() {
         ],
     )
     .unwrap();
+    for root in ["elastos/wit-bus-v2", "examples/bus2-proof/wit"] {
+        let package = read(&format!("{root}/deps/elastos-messaging-0.1.0/package.wit"));
+        check_wit_names(&package).unwrap();
+    }
     println!("world imports: Bus v1={v1_count}, Bus v2={v2_count}");
 }
 
