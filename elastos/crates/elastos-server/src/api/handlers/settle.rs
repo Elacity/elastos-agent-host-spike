@@ -613,50 +613,25 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused() {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::time::{Duration, Instant};
         let key = [0x54; 32];
         let dir = tempfile::tempdir().unwrap();
         let state = saved_state(dir.path(), &key).await;
         let (_, _, token) = seed(&state, "session-a").await;
-        // The store's save locks the capability store directory before writing
-        // `revoked_tokens.tmp`; holding an exclusive lock on that directory
-        // holds the save after `keep_pending` writes `pending_revocations` and
-        // before `revoked_tokens` is saved.
-        let store_dir_lock = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY)
-            .open(capability_store_dir(dir.path()))
-            .unwrap();
+        let store_dir_lock = std::fs::File::open(capability_store_dir(dir.path())).unwrap();
         store_dir_lock.lock().unwrap();
         let pending = state.pending_store.clone();
         let manager = state.capability_manager.clone();
         let home = dir.path().to_path_buf();
         let end = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(settle_and_revoke(
-                &pending,
-                &manager,
-                Some(&home),
-                "session-a",
-                "trapped",
-            ))
+            let f = settle_and_revoke(&pending, &manager, Some(&home), "session-a", "trapped");
+            tokio::runtime::Runtime::new().unwrap().block_on(f)
         });
-        let start = Instant::now();
-        while !pending_list(dir.path()).contains(token.id())
-            && !end.is_finished()
-            && start.elapsed() < Duration::from_secs(5)
-        {
-            std::thread::sleep(Duration::from_millis(10));
+        let start = std::time::Instant::now();
+        while !pending_list(dir.path()).contains(token.id()) && !end.is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(
-            pending_list(dir.path()).contains(token.id()),
-            "the pending list recorded the token before the store save"
-        );
-        assert!(!end.is_finished(), "the end is held in the store save");
+        assert!(pending_list(dir.path()).contains(token.id()) && !end.is_finished());
         let crashed = tempfile::tempdir().unwrap();
         let copy = capability_store_dir(crashed.path());
         std::fs::create_dir_all(&copy).unwrap();
