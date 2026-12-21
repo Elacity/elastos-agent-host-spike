@@ -10,11 +10,14 @@ shift 4
 mkdir -p "$evidence"
 # Unix socket paths are short, so the throwaway Homes live directly in /tmp.
 root="$(mktemp -d /tmp/ebox.XXXXXX)"
+# Only a CI runner deletes the throwaway Homes; anywhere else they stay.
+remove=()
+[[ "${CI:-}" != true ]] || remove=(--remove-home)
 prove() {
     local name="$1"
     shift
     python3 scripts/installed-engine-box.py --binaries "$binaries" --engine "$engine" --model "$model" \
-        --home "$root/$name" --out "$evidence/$name.json" "$@"
+        --home "$root/$name" --out "$evidence/$name.json" ${remove[@]+"${remove[@]}"} "$@"
 }
 setting=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
 if [[ "$(uname -s)" == Linux && -e "$setting" && "${CI:-}" == true ]]; then
@@ -23,4 +26,4 @@ if [[ "$(uname -s)" == Linux && -e "$setting" && "${CI:-}" == true ]]; then
     sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 fi
 prove box "$@"
-rmdir "$root"
+[[ "${CI:-}" != true ]] || rmdir "$root"

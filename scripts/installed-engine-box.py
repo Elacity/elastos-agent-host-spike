@@ -914,7 +914,8 @@ def main():
     parser.add_argument("--no-namespaces", choices=("limit", "machine"), help="Linux: prove the refusal instead: with a "
                         "limit on this process tree, or as this machine's AppArmor setting already refuses")
     parser.add_argument("--require-static", action="store_true", help="the Runtime and provider must be static binaries")
-    parser.add_argument("--keep", action="store_true", help="keep the throwaway Home")
+    parser.add_argument("--remove-home", action="store_true", help="delete the throwaway Home this run created; the "
+                        "default keeps it, so a shared machine loses nothing to a wrong path")
     parser.add_argument("--out", type=Path, required=True)
     arguments = parser.parse_args()
     home = arguments.home.absolute()
@@ -955,13 +956,16 @@ def main():
         if server and server.child and server.child.poll() is None:
             os.killpg(server.child.pid, signal.SIGKILL)
             server.child.wait(20)
-        if not arguments.keep:
-            # The installed engine folders are read-only; this Home is ours.
+        if arguments.remove_home:
+            # mkdir above refuses an existing folder, so this one is ours. The
+            # installed engine folders are read-only.
             for folder, _, _ in os.walk(home):
                 os.chmod(folder, 0o700)
             shutil.rmtree(home)
         arguments.out.write_text(json.dumps(record, indent=2) + "\n")
         print(json.dumps(record, indent=2))
+        if home.exists():
+            print(f"The throwaway Home stays in {home}", file=sys.stderr)
     return 0 if record["status"] == "passed" else 1
 
 
