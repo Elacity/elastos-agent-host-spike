@@ -210,6 +210,12 @@
         </div>
       </section>
 
+      <dialog id="home-transaction" class="home-prompt-card" aria-labelledby="transaction-title">
+        <h1 id="transaction-title">Continue to MetaMask?</h1>
+        <p id="transaction-fields"></p>
+        <button class="home-prompt-button home-prompt-button-secondary" id="transaction-cancel" autofocus>Cancel</button>
+        <button class="home-prompt-button" id="transaction-confirm">Confirm</button>
+      </dialog>
       <section
         id="home-link-prompt"
         class="home-prompt"
@@ -260,6 +266,6 @@
       <p id="home-v2-frame-status" role="status"></p>
     </div>
 
-    <script type="module" src="./home-shell-host.js?v=home-frame-press-documents-1"></script>
+    <script type="module" src="./home-shell-host.js?v=home-frame-press-documents-submit-choice-1"></script>
   </body>
 </html>

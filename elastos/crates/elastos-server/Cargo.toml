@@ -9,6 +9,11 @@ description = "ElastOS Server - HTTP API, CLI, and orchestration"
 name = "elastos"
 path = "src/main.rs"
 
+[[example]]
+name = "joined_browser_vm_launch"
+path = "examples/joined_browser_vm_launch.rs"
+required-features = ["browser-vm-joined-launch"]
+
 [dependencies]
 exit-provider = { path = "../../../capsules/exit-provider", default-features = false }
 elastos-runtime = { path = "../elastos-runtime" }
@@ -91,7 +96,7 @@ hex = "0.4"
 memchr = "2"
 rand = "0.8"
 subtle = "2.6"
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 zeroize = "1"
 hkdf = "0.12"
 argon2 = "0.5"
@@ -148,6 +153,9 @@ custody-provider = { path = "../../../capsules/custody-provider", optional = tru
 url = "2.5"
 
 [dev-dependencies]
+# Match elastos-module-record's serde_json features so workspace tests reuse
+# the server lib-test that CI builds separately to limit peak memory.
+serde_json = { version = "1.0", features = ["alloc"] }
 # Match workspace test features when Cargo builds the linked startup example.
 regex-automata = "0.4.18"
 elastos-compute = { path = "../elastos-compute", features = ["test-fixtures", "test-hooks"] }
@@ -194,14 +202,17 @@ elastos-crosvm = { path = "../elastos-crosvm" }
 localhost-provider = { path = "../../capsules/localhost-provider" }
 # Safe process, signal and lock calls (ADV-04); exact pin at the locked version (rust-dkms rule 4).
 # Unix only, like every other nix dependency in the workspace (P2-11 Windows build).
-nix = { version = "=0.31.3", default-features = false, features = ["fs", "signal", "user"] }
+nix = { version = "=0.31.3", default-features = false, features = ["dir", "fs", "signal", "user"] }
 
 [features]
-default = ["product-bundle"]
+default = ["product-bundle", "passphrase-unlock"]
+# Passphrase unlock requires Argon2 to clear its internal digest.
+passphrase-unlock = ["argon2/zeroize"]
 product-bundle = ["dep:custody-provider"]
 # Agents that belong to one person: an owner turns them on for a Home, then
 # creates, lists, renames and retires them. Off by default.
 prototype-agents = []
+browser-vm-joined-launch = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [

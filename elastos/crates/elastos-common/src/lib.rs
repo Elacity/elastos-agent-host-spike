@@ -34,6 +34,7 @@ mod pinned_manifest;
 pub mod process_identity;
 #[cfg(unix)]
 pub mod process_lifetime;
+pub mod wit_pins;
 #[cfg(unix)]
 #[rustfmt::skip]
 pub mod resolv;
@@ -41,29 +42,36 @@ pub mod resolv;
 pub mod test_fixtures;
 pub mod timestamp;
 mod types;
+pub mod worker_load;
 
-pub use access_proof::{AccessProof, AccessProofError};
+pub use access_proof::{AccessProof, AccessProofChallenge, AccessProofError};
 pub use cid_form::cid_form;
 pub use did_shape::{parse_did_shape, DidShape, DidShapeError, MAX_DID_LEN};
 pub use error::{ElastosError, Result};
 pub use free_space::{require_free_space, NotEnoughFreeSpace, FREE_SPACE_RESERVE_BYTES};
 pub use manifest::{
-    elastos_bus_v1_wit_sha256, elastos_bus_v2_wit_sha256, validate_model_content_path,
-    AccessPolicy, AffordanceApprovalMode, AffordanceAuditMode, AffordanceRisk, AgentDeclaration,
-    AgentKind, AskAction, AuthorityBound, CapsuleAffordanceDescriptor, CapsuleExecution,
-    CapsuleInterfaceDescriptor, CapsuleManifest, CapsuleProjection, CapsuleRequirement,
-    CapsuleRole, CapsuleRuntimeAbi, CapsuleType, CapsuleWindowPolicy, ManifestAsk, MicroVmConfig,
-    ModelContentMetadata, Permissions, ProviderAuthority, ProviderCapabilitySchema,
-    RequirementKind, ResourceLimits, APPROVED_RIGHT_IDS, ELASTOS_BUS_V1_CONTRACT,
-    ELASTOS_BUS_V1_WORLD, ELASTOS_BUS_V2_CONTRACT, ELASTOS_BUS_V2_WORLD, MAX_MODEL_TOKENS,
-    SCHEMA_V1,
+    bus_v1_deprecation_notice, elastos_bus_v1_wit_sha256, elastos_bus_v2_wit_sha256,
+    enforce_bus_v1_sunset_for_today, validate_bus_v1_sunset, validate_bus_v1_sunset_for_today,
+    validate_model_content_path, AccessPolicy, AffordanceApprovalMode, AffordanceAuditMode,
+    AffordanceRisk, AgentDeclaration, AgentKind, AskAction, AuthorityBound,
+    CapsuleAffordanceDescriptor, CapsuleExecution, CapsuleInterfaceDescriptor, CapsuleManifest,
+    CapsuleProjection, CapsuleRequirement, CapsuleRole, CapsuleRuntimeAbi, CapsuleType,
+    CapsuleWindowPolicy, ManifestAsk, MicroVmConfig, ModelContentMetadata, Permissions,
+    ProviderAuthority, ProviderCapabilitySchema, RequirementKind, ResourceLimits,
+    APPROVED_RIGHT_IDS, BUS_V1_REMOVAL_DATE, ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V1_WORLD,
+    ELASTOS_BUS_V2_CONTRACT, ELASTOS_BUS_V2_WORLD, MAX_MODEL_TOKENS, SCHEMA_V1,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use manifest::{with_system_time_override, with_utc_ymd_override};
 pub use pinned_manifest::{
     PinnedManifest, PinnedManifestError, PIN_FORM_INVALID, REQUIREMENT_DUPLICATE,
 };
 use sha2::{Digest, Sha256};
 pub use timestamp::{SecureTimestamp, CLOCK_SKEW_TOLERANCE_SECS};
 pub use types::{CapsuleId, CapsuleStatus};
+pub use wit_pins::{
+    pinned_wit_package, wit_interface_sha256, PinnedWitPackage, PINNED_WIT_PACKAGES,
+};
 
 /// Largest single file moved whole through memory: one ipfs-provider whole
 /// read, one Carrier `content_fetch` download (release components, binaries and
@@ -74,6 +82,11 @@ pub use types::{CapsuleId, CapsuleStatus};
 /// input admission refuses any larger than this. Callers that serve less, such
 /// as the gateway, pass their own smaller limit.
 pub const MAX_WHOLE_CONTENT_BYTES: usize = 200 * 1024 * 1024;
+
+/// Largest rootfs, kernel, or initrd in a signed Browser VM image.
+/// The release signer admits this size, the installer installs it, and
+/// launch accepts it. A unit test keeps the signer's decimal equal to it.
+pub const MAX_SIGNED_BROWSER_VM_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Starts every refusal of content past a whole read's limit. The IPFS
 /// provider writes it; Runtime recognises it to report a typed "too large".
@@ -121,5 +134,38 @@ mod browser_profile_tests {
         assert_eq!(browser_profile_key_from_value(" \n "), None);
         assert!(is_safe_browser_profile_key("profile-a_1.ext4"));
         assert!(!is_safe_browser_profile_key("../profile"));
+    }
+}
+
+#[cfg(test)]
+mod signed_browser_vm_file_bound_tests {
+    use super::MAX_SIGNED_BROWSER_VM_FILE_BYTES;
+
+    #[test]
+    fn release_signer_uses_the_signed_browser_vm_file_bound() {
+        let signer = include_str!("../../../../scripts/release-signer.py");
+        let assignment =
+            format!("MAX_SIGNED_BROWSER_VM_FILE_BYTES = {MAX_SIGNED_BROWSER_VM_FILE_BYTES}\n");
+        assert!(
+            signer.contains(&assignment),
+            "release-signer.py must assign {assignment}"
+        );
+        assert_eq!(
+            signer
+                .matches("<= MAX_SIGNED_BROWSER_VM_FILE_BYTES")
+                .count(),
+            2
+        );
+        assert_eq!(signer.matches("64 * 1024**3").count(), 0);
+        let package = include_str!("../../../../scripts/package-browser-vm-image.py");
+        assert!(
+            package.contains("MAX_ARCHIVE_SIZE = 64 * 1024 * 1024 * 1024\n"),
+            "package-browser-vm-image.py must keep the signed Browser VM file bound"
+        );
+        let platform = include_str!("../../../../scripts/release-platform-input.py");
+        assert!(
+            platform.contains("member.size > 64 * 1024**3"),
+            "release-platform-input.py must keep the signed Browser VM file bound"
+        );
     }
 }

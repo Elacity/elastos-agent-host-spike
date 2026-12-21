@@ -374,7 +374,13 @@ fn kill_checkpoint(point: &str) {
         return;
     }
     if let Ok(root) = std::env::var("ELASTOS_LOCALHOST_MIGRATION_CHILD_ROOT") {
-        let _ = std::fs::write(Path::new(&root).join("kill-probe"), point);
+        use std::io::Write;
+
+        // The parent sends SIGKILL as soon as the probe appears.
+        let mut probe = tempfile::NamedTempFile::new_in(&root).unwrap();
+        probe.write_all(point.as_bytes()).unwrap();
+        probe.as_file().sync_all().unwrap();
+        probe.persist(Path::new(&root).join("kill-probe")).unwrap();
     }
     loop {
         std::thread::sleep(std::time::Duration::from_secs(30));
@@ -718,8 +724,6 @@ fn replace_file_fsync_rename(
             return Err(err);
         }
     };
-    #[cfg(test)]
-    kill_checkpoint("temp-created");
     if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
         discard_temp(&dir, &tmp);
         return Err(err);
@@ -740,6 +744,8 @@ fn replace_file_fsync_rename(
         discard_temp(&dir, &tmp);
         return Err(err);
     }
+    #[cfg(test)]
+    kill_checkpoint("temp-created");
     drop(file);
     run_before_rename(path);
     // The check and rename are not one operation. After this check returns
@@ -1808,11 +1814,17 @@ impl Drop for ClearHeld {
     }
 }
 
+#[cfg(all(test, unix))]
+enum ManagedRoots<'a> {
+    Startup(&'a dyn Fn() -> anyhow::Result<()>),
+    Tick(&'a dyn Fn() -> anyhow::Result<()>),
+}
+
 #[cfg(unix)]
 fn migrate_localhost_files_to_file_key(
     data_dir: &Path,
     device_key: &[u8; 32],
-    prepare_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
+    #[cfg(test)] managed_roots: Option<ManagedRoots<'_>>,
 ) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
     let _clear_held = ClearHeld;
@@ -1832,7 +1844,6 @@ fn migrate_localhost_files_to_file_key(
     if matches!(plan, MarkerPlan::Keep) {
         return Ok(plan);
     }
-    let replacing_foreign = matches!(plan, MarkerPlan::Mismatch);
     // The lock is held. Recheck after pass 1, before any rewrite, and again
     // immediately before the marker. An update that starts in those gaps
     // defers, including when pass 1 held no old file.
@@ -1901,17 +1912,40 @@ fn migrate_localhost_files_to_file_key(
     }
     #[cfg(test)]
     run_before_marker();
-    if let Some(prepare) = prepare_roots {
-        // A foreign marker beside even one newly created root would block
-        // a retry. Retire it while the empty store is still provable.
-        if replacing_foreign {
-            if !encrypted_roots_absent(data_dir)? {
-                return Err(localhost_refused(&marker, "mismatch"));
+    #[cfg(test)]
+    if let Some(roots) = managed_roots {
+        // Host -> migration lock -> file-move claim. Keep the claim
+        // through folder creation and the final rename. Auth runs later.
+        let prepare = match roots {
+            ManagedRoots::Startup(create_roots) => {
+                if !encrypted_roots_absent(data_dir)? {
+                    anyhow::bail!("Local app folders changed during startup. Restart Home.");
+                }
+                match read_marker_plan(&marker, &file_key)? {
+                    // Once any folder exists a foreign marker would block retry.
+                    // The old, unfingerprinted record already means Write.
+                    MarkerPlan::Mismatch => {
+                        write_localhost_marker(&marker, LOCALHOST_MIGRATION_RECORD)?
+                    }
+                    MarkerPlan::Keep => return Err(localhost_refused(&marker, "changed")),
+                    MarkerPlan::Write => {}
+                }
+                create_roots
             }
-            std::fs::remove_file(&marker)
-                .and_then(|_| sync_dir(&identity))
-                .map_err(|err| migration_io(&marker, "cannot be replaced", err))?;
-        }
+            ManagedRoots::Tick(prepare) => {
+                // A pending tick can also finish a walk over existing roots.
+                // Retire a foreign marker only while the store is still empty.
+                if matches!(plan, MarkerPlan::Mismatch) {
+                    if !encrypted_roots_absent(data_dir)? {
+                        return Err(localhost_refused(&marker, "mismatch"));
+                    }
+                    std::fs::remove_file(&marker)
+                        .and_then(|_| sync_dir(&identity))
+                        .map_err(|err| migration_io(&marker, "cannot be replaced", err))?;
+                }
+                prepare
+            }
+        };
         prepare()?;
         sync_dir(data_dir)
             .context("Runtime cannot save local app folders. Check permissions and restart.")?;
@@ -1939,7 +1973,12 @@ pub(crate) fn localhost_provider_bridge_config(
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
     #[cfg(unix)]
     let config = {
-        migrate_localhost_files_to_file_key(data_dir, device_key, None)?;
+        migrate_localhost_files_to_file_key(
+            data_dir,
+            device_key,
+            #[cfg(test)]
+            None,
+        )?;
         file_key_config(data_dir, device_key)?
     };
     #[cfg(not(unix))]
@@ -1973,7 +2012,11 @@ pub(crate) fn migrated_localhost_config(
 ) -> anyhow::Result<(MarkerPlan, provider::BridgeProviderConfig)> {
     let plan = match prepare_roots {
         None => confirm_completed_marker(data_dir, device_key)?,
-        Some(_) => migrate_localhost_files_to_file_key(data_dir, device_key, prepare_roots)?,
+        Some(prepare) => migrate_localhost_files_to_file_key(
+            data_dir,
+            device_key,
+            Some(ManagedRoots::Tick(prepare)),
+        )?,
     };
     Ok((plan, file_key_config(data_dir, device_key)?))
 }
@@ -2054,16 +2097,34 @@ impl StartupMarker {
 
 #[cfg(all(test, unix))]
 fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
-    let marker = data_dir.join("identity").join(LOCALHOST_MIGRATION_MARKER);
+    let identity = data_dir.join("identity");
+    identity_is_directory_or_absent(&identity)?;
+    let marker = identity.join(LOCALHOST_MIGRATION_MARKER);
     let file_key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
-    plan_for_this_home(data_dir, &marker, &file_key)
+    let plan = read_marker_plan(&marker, &file_key)?;
+    if matches!(plan, MarkerPlan::Mismatch) && !encrypted_roots_absent(data_dir)? {
+        return Err(localhost_refused(&marker, "mismatch"));
+    }
+    // Agent recovery can create ElastOS between the two prepares. Confirm
+    // a matching marker under the lock without starting a file walk.
+    if matches!(plan, MarkerPlan::Keep) {
+        let _lock = acquire_migration_lock(data_dir)?;
+        if !matches!(read_marker_plan(&marker, &file_key)?, MarkerPlan::Keep) {
+            return Err(localhost_refused(&marker, "changed"));
+        }
+    }
+    Ok(plan)
 }
 
 #[cfg(all(test, unix))]
 fn confirm_completed_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
+    let identity = data_dir.join("identity");
+    identity_is_directory_or_absent(&identity)?;
+    let marker = identity.join(LOCALHOST_MIGRATION_MARKER);
+    let file_key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
     let _lock = acquire_migration_lock(data_dir)?;
-    let plan = startup_marker(data_dir, device_key)?;
+    let plan = plan_for_this_home(data_dir, &marker, &file_key)?;
     anyhow::ensure!(
         matches!(plan, MarkerPlan::Keep),
         "Local app files changed during startup. Restart Home."
@@ -2086,14 +2147,38 @@ pub(crate) fn prepare_managed_localhost_files(
 
     set_migration_root(data_dir);
     // Existing roots leave the walk to bringup. A deferred walk publishes
-    // only the pending refusal. Neither case reports a completed marker.
-    let result = match encrypted_roots_absent(data_dir) {
-        Ok(false) => return startup_marker(data_dir, device_key).map(StartupMarker::Checked),
-        Ok(true) => migrate_localhost_files_to_file_key(data_dir, device_key, Some(&prepare_roots)),
-        Err(err) => Err(err),
-    };
+    // only the pending refusal. A root that is present does not by itself
+    // report a completed marker.
+    let result = encrypted_roots_absent(data_dir).and_then(|absent| {
+        if absent {
+            return migrate_localhost_files_to_file_key(
+                data_dir,
+                device_key,
+                Some(ManagedRoots::Startup(&prepare_roots)),
+            )
+            .map(Some);
+        }
+
+        // Agent recovery can create ElastOS between the two prepares. Confirm
+        // a completed marker under the lock, leaving any walk to bringup.
+        let identity = data_dir.join("identity");
+        identity_is_directory_or_absent(&identity)?;
+        let marker = identity.join(LOCALHOST_MIGRATION_MARKER);
+        let file_key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
+        let check = || plan_for_this_home(data_dir, &marker, &file_key);
+        if !matches!(check()?, MarkerPlan::Keep) {
+            return Ok(None);
+        }
+        let _lock = acquire_migration_lock(data_dir)?;
+        let plan = check()?;
+        if !matches!(plan, MarkerPlan::Keep) {
+            return Err(localhost_refused(&marker, "changed"));
+        }
+        Ok(Some(plan))
+    });
     match result {
-        Ok(plan) => {
+        Ok(None) => startup_marker(data_dir, device_key).map(StartupMarker::Checked),
+        Ok(Some(plan)) => {
             elastos_server::local_apps::set_local_apps_refusal(data_dir, None);
             Ok(StartupMarker::after_migration(plan))
         }

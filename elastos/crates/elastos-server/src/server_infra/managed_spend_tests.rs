@@ -1,4 +1,11 @@
 //! Use the real managed recheck with the library's per-Home agent fixture.
+#[cfg(feature = "passphrase-unlock")]
+use super::{collaboration_startup, library, local_apps};
+#[cfg(feature = "passphrase-unlock")]
+mod home_startup;
+#[cfg(feature = "passphrase-unlock")]
+pub(crate) use home_startup::setup_home_services;
+
 #[expect(
     dead_code,
     reason = "the identity check uses only the startup half of the channel"

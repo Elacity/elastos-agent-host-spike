@@ -450,14 +450,26 @@ fn object_operation_action(op: &str) -> Option<Action> {
         | "list_runtime_custody"
         | "open_viewer"
         | "read_viewer"
-        | "close_viewer" => Some(Action::Read),
+        | "close_viewer"
+        | "archive_entries"
+        | "archive_preview_entry" => Some(Action::Read),
         "import_runtime_custody" => Some(Action::Write),
         // Rebuilding an owned copy writes a file and spends nothing. What
         // makes it safe is the chain read at its door, not the authority it
         // asks for here.
         "download_owned_copy" => Some(Action::Write),
-        "write" | "mkdir" | "rename" | "move" | "copy" | "trash" | "restore" | "publish"
-        | "unpublish" | "repair" | "share" => Some(Action::Write),
+        "write"
+        | "mkdir"
+        | "rename"
+        | "move"
+        | "copy"
+        | "trash"
+        | "restore"
+        | "publish"
+        | "unpublish"
+        | "repair"
+        | "share"
+        | "archive_extract_entries" => Some(Action::Write),
         // Keep the previous Stable's object authority contract until a Stable
         // updater accepts the Buy declaration. Wallet approval and exact
         // purchase settlement remain separate requirements in the coordinator.
@@ -551,6 +563,10 @@ fn simple_elastos_resource(provider: &str, op: &str, supported: &[&str]) -> Resu
     Ok(format!("elastos://{provider}/{op}"))
 }
 
+fn folds_to_segment(segment: &str, target: &str) -> bool {
+    segment.to_uppercase().to_lowercase() == target
+}
+
 /// Agent Host journals live under `.AppData/Agents/` in a person's root. The
 /// data directory may sit on a filesystem that folds case and Unicode (APFS)
 /// and drops empty and `.` segments, so the area is found that way: under
@@ -572,8 +588,84 @@ pub(crate) fn in_agents_area(path: &str) -> bool {
         .split('/')
         .filter(|segment| !matches!(*segment, "" | "."))
         .collect();
-    let folds_to = |segment: &str, target: &str| segment.to_uppercase().to_lowercase() == target;
-    named.len() >= 3 && folds_to(named[1], ".appdata") && folds_to(named[2], "agents")
+    named.len() >= 3
+        && folds_to_segment(named[1], ".appdata")
+        && folds_to_segment(named[2], "agents")
+}
+
+/// Named segments under `localhost://UsersAI/`. Empty and `.` segments are
+/// dropped, matching the Agents journal area. `None` when the path is not a
+/// UsersAI child.
+fn usersai_named_segments(rooted: &str) -> Option<Vec<&str>> {
+    let rest = rooted.strip_prefix("localhost://UsersAI/")?;
+    Some(
+        rest.split('/')
+            .filter(|segment| !matches!(*segment, "" | "."))
+            .collect(),
+    )
+}
+
+/// An agent's signing key lives at `UsersAI/<root>/.AppData/ElastOS/Agent`.
+/// The directory is found the same way as the Agents journal area: empty and
+/// `.` segments are ignored, and each name is compared after
+/// `to_uppercase().to_lowercase()`, because the data directory may sit on a
+/// filesystem that folds case. The rule does not depend on which agent root
+/// it is. A person's `Users` root is a different tree.
+pub(crate) fn in_agent_signing_custody(path: &str) -> bool {
+    let Some(rooted) = rooted_localhost_uri(path) else {
+        return false;
+    };
+    let Some(named) = usersai_named_segments(&rooted) else {
+        return false;
+    };
+    named.len() >= 4
+        && folds_to_segment(named[1], ".appdata")
+        && folds_to_segment(named[2], "elastos")
+        && folds_to_segment(named[3], "agent")
+}
+
+/// `UsersAI/<root>`, that root's `.AppData`, and `.AppData/ElastOS` hold the
+/// signing-key directory. A recursive delete, replace, move, rename or
+/// overwrite of any of those names can remove or damage the key. The same
+/// empty-segment and case fold as the directory rule apply.
+pub(crate) fn is_agent_signing_custody_ancestor(path: &str) -> bool {
+    let Some(rooted) = rooted_localhost_uri(path) else {
+        return false;
+    };
+    let Some(named) = usersai_named_segments(&rooted) else {
+        return false;
+    };
+    match named.as_slice() {
+        [_root] => true,
+        [_root, appdata] => folds_to_segment(appdata, ".appdata"),
+        [_root, appdata, elastos] => {
+            folds_to_segment(appdata, ".appdata") && folds_to_segment(elastos, "elastos")
+        }
+        _ => false,
+    }
+}
+
+/// Every localhost operation under the signing-key directory is refused.
+/// Delete of a UsersAI ancestor of that directory is refused too: a recursive
+/// delete of the root, `.AppData`, or `.AppData/ElastOS` would remove the key.
+/// Read, list and stat of those ancestors stay allowed.
+pub(crate) fn agent_signing_custody_refusal(
+    rooted: &str,
+    operation: &str,
+) -> Option<(&'static str, &'static str)> {
+    if in_agent_signing_custody(rooted) {
+        return Some((
+            "operation_not_allowed",
+            "Runtime protects this agent's signing key",
+        ));
+    }
+    if operation.eq_ignore_ascii_case("delete") && is_agent_signing_custody_ancestor(rooted) {
+        return Some((
+            "operation_not_allowed",
+            "This folder holds an agent's signing key and cannot be deleted",
+        ));
+    }
+    None
 }
 
 /// The one Agents rule, for every route a capsule can use to reach localhost
@@ -717,6 +809,9 @@ fn object_resource(op: &str) -> Result<String, String> {
             "open_viewer",
             "read_viewer",
             "close_viewer",
+            "archive_entries",
+            "archive_preview_entry",
+            "archive_extract_entries",
         ],
     )
 }
@@ -2412,5 +2507,36 @@ mod tests {
             object_operation_action("download_owned_copy"),
             Some(Action::Write)
         );
+    }
+
+    #[test]
+    fn object_archive_operations_map_to_least_privilege_actions() {
+        let empty = serde_json::json!({});
+        for (op, action) in [
+            ("archive_entries", Action::Read),
+            ("archive_preview_entry", Action::Read),
+            ("archive_extract_entries", Action::Write),
+        ] {
+            assert_eq!(
+                build_capability_resource("object", op, &empty).unwrap(),
+                format!("elastos://object/{op}"),
+                "{op}"
+            );
+            assert_eq!(
+                provider_operation_action("object", op),
+                Some(action),
+                "{op}"
+            );
+        }
+        assert!(
+            build_capability_resource("object", "extract_archive", &empty).is_err(),
+            "legacy extract_archive stays off the capsule map"
+        );
+        assert!(
+            build_capability_resource("object", "compress_archive", &empty).is_err(),
+            "legacy compress_archive stays off the capsule map"
+        );
+        assert!(provider_operation_action("object", "extract_archive").is_none());
+        assert!(provider_operation_action("object", "compress_archive").is_none());
     }
 }

@@ -103,7 +103,6 @@ const LAUNCH_ENVIRONMENT: &[&str] = &[
     "ELASTOS_CAPSULE_BIN_DIR",
     "ELASTOS_IPFS_KUBO_PATH",
     "ELASTOS_IPFS_PROVIDER_BIN",
-    "ELASTOS_POLICY_FILE",
     "ELASTOS_CARRIER_NETWORK",
     "ELASTOS_CARRIER_MDNS",
     "ELASTOS_RELAY_URL",
@@ -135,13 +134,48 @@ fn installed_runtime(install_path: &str, current: std::io::Result<PathBuf>) -> O
     (installed == current).then_some(current)
 }
 
+// The installer owns this marker. The trusted source and the device key may
+// both be missing, so neither can determine whether a root is managed.
+#[cfg(unix)]
+fn managed_install(data: &Path) -> Result<bool> {
+    path_present(&data.join("managed-install")).context(
+        "Cannot check the managed installation marker. Check the data directory and retry setup.",
+    )
+}
+
+#[cfg(unix)]
+fn require_legacy_home_launch(data: &Path) -> Result<()> {
+    if !managed_install(data)? {
+        return Ok(());
+    }
+    let setup = "Managed Home needs its trusted source. Ask your administrator to restore it and retry setup.";
+    let sources = load_trusted_sources(data).context(setup)?;
+    sources.default_source().context(setup)?;
+
+    // The managed service client is introduced separately. A legacy controller
+    // child flag cannot grant access to a managed root.
+    bail!("Managed Home requires the ElastOS system service. Ask your administrator to set up the service before opening Home.");
+}
+
+/// Standalone Runtime commands use a separate root and identity.
+#[cfg(unix)]
+pub fn refuse_standalone_on_managed_install(data: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !managed_install(data)?,
+        "This data directory belongs to managed Home. Use a separate data root for standalone serve or gateway."
+    );
+    Ok(())
+}
+
 /// `elastos home --browser` hands a pending Home restart recovery to the retained
 /// update controller, which proves the old generation gone before starting Home.
 pub fn resume_restart_recovery() -> Result<()> {
+    let data = crate::sources::default_data_dir();
+    #[cfg(unix)]
+    require_legacy_home_launch(&data)?;
     if std::env::var(HOST_ENV).as_deref() == Ok("1") {
         return Ok(());
     }
-    let data = crate::sources::default_data_dir();
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
@@ -167,11 +201,13 @@ struct RecoveryHandoff {
 }
 
 fn restart_recovery_handoff(data: &Path, binary: &Path) -> Result<Option<RecoveryHandoff>> {
-    if !crate::install_transaction::pending_restart_recovery(data, binary)? {
+    let directory = data.join(DIRECTORY);
+    if !crate::install_transaction::pending_restart_recovery(data, binary, || {
+        path_present(&directory.join(ACTIVE_REQUEST))
+    })? {
         return Ok(None);
     }
     let kept = "Home restart recovery needs its retained update controller. Recovery files are kept for operator repair.";
-    let directory = data.join(DIRECTORY);
     check_controller_directory(&directory).context(kept)?;
     let lease = acquire_lease(&directory)?;
     let receipt_path = directory.join(RECEIPT);
@@ -894,10 +930,12 @@ fn injected_home_low_space_fault(_step: &str) -> Result<()> {
 
 /// Used by the existing Home browser entry. Source Homes keep their current launcher.
 pub async fn enter_browser_home(no_open: bool) -> Result<()> {
+    let data = crate::sources::default_data_dir();
+    #[cfg(unix)]
+    require_legacy_home_launch(&data)?;
     if std::env::var(HOST_ENV).as_deref() == Ok("1") {
         return Ok(());
     }
-    let data = crate::sources::default_data_dir();
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
@@ -2405,6 +2443,32 @@ pub(crate) fn installed_writer_binary(data_dir: &Path) -> Result<Option<PathBuf>
     );
     validate_retained_receipt(&receipt)?;
     Ok(Some(receipt.binary))
+}
+
+/// Controllers through 2.0.2 freeze capsules without their archives. A controller
+/// can own several updates in one session, so use its signed receipt for the version.
+#[cfg(unix)]
+pub(crate) fn needs_restart_archives(data: &Path) -> Result<bool> {
+    let path = data.join(DIRECTORY).join(RECEIPT);
+    if !path_present(&path)? {
+        return Ok(false);
+    }
+    let receipt: Receipt = read_private_json(&path)?;
+    let freezes_without_archives =
+        semver::Version::parse(&receipt.trusted_source.installed_version).is_ok_and(|version| {
+            version
+                .cmp_precedence(&semver::Version::new(2, 0, 2))
+                .is_le()
+        });
+    if !freezes_without_archives || !InstallTransaction::has_pending_recovery(&receipt.binary) {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        receipt.data_dir == fs::canonicalize(data)?,
+        "Controller receipt belongs to another Home"
+    );
+    validate_retained_receipt(&receipt)?;
+    Ok(true)
 }
 
 /// Host preflight keeps the prior receipt's installation while a signed controller repair is pending.

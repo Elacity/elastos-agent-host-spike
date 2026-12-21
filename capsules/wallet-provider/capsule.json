@@ -32,22 +32,26 @@
       "wallet.approval_reject",
       "wallet.approval_approve",
       "wallet.approval_complete"
-    ],
-    "rights": [
-      {
-        "id": "storage",
-        "rules": [
-          "(allow file-read* (literal (param \"STORAGE_PARENT\")))",
-          "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))"
-        ]
-      },
-      {
-        "id": "bound-executable",
-        "rules": [
-          "(allow process-exec (literal (param \"PROVIDER_EXECUTABLE\")))"
-        ]
-      }
     ]
+  },
+  "permissions": {
+    "confinement": {
+      "rights": [
+        {
+          "id": "storage",
+          "rules": [
+            "(allow file-read* (literal (param \"STORAGE_PARENT\")))",
+            "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))"
+          ]
+        },
+        {
+          "id": "bound-executable",
+          "rules": [
+            "(allow process-exec (literal (param \"PROVIDER_EXECUTABLE\")))"
+          ]
+        }
+      ]
+    }
   },
   "interfaces": [
     {
@@ -71,6 +75,5 @@
   "resources": {
     "memory_mb": 64,
     "gpu": false
-  },
-  "permissions": {}
+  }
 }
