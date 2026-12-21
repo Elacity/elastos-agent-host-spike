@@ -565,9 +565,14 @@ jobs:
         working-directory: elastos
         run: |
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo check -p elastos-runtime --lib --tests
-          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal 2>&1 | tee unsupported-os-refusal.log
+          # The local AI engine and every provider refuse to start without a box; each named row must run.
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-runtime --lib --target-dir target-unsupported -- unsupported_os 2>&1 | tee unsupported-os-runtime.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-runtime.log
+          grep -Eq '^test provider::engine_owner::tests::unsupported_os_engine_ensure_refuses_and_starts_nothing \.\.\. ok$' unsupported-os-runtime.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal model_provider_confinement_refuses_unsupported_os 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
+          grep -Eq '^test .*model_provider_confinement_refuses_unsupported_os \.\.\. ok$' unsupported-os-refusal.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported enclave::key::imp::unsupported_platform_refuses_key_creation -- --exact 2>&1 | tee unsupported-os-enclave-key.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-enclave-key.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --test os_launch_refusal --features prototype-agents --target-dir target-unsupported an_agent_launch_with_requirements_is_an_os_refusal -- --exact 2>&1 | tee unsupported-os-agent-launch.log

@@ -763,7 +763,7 @@ class Home:
     def model(self, operation, body):
         return self.call("POST", f"/api/provider/model/{operation}", body, self.token)
 
-    def send(self, prompt, tokens=192):
+    def send(self, prompt, tokens=1024):
         body = {"offer_id": OFFER, "operation": "text.generate",
                 "request_id": self.request(),
                 "input": {"schema": "elastos.model.input.text/v1", "prompt": prompt, "max_output_tokens": tokens}}
@@ -824,23 +824,39 @@ def engine_processes(data):
             if "engine.sock" in line and str(data) in line or line.startswith(str(data / "libexec"))]
 
 
-def answer(server, engine_sha, provider_sha):
-    """Check the box while the engine answers, and again on the idle engine."""
-    run = server.send("Tell me a long story about a lighthouse.")
-    receipt = None
-    deadline = time.monotonic() + 120
-    while receipt is None:
-        require(time.monotonic() < deadline, "engine and provider were never seen running together")
-        ended = server.state(run)
-        receipt = check_box(server.child.pid, server.data, engine_sha, provider_sha)
-        require(receipt or not ended, f"the prompt ended before an engine was seen: {ended}")
-    terminal = server.finish(run)
+PROMPTS = 8
+
+
+def reply_text(terminal):
+    """The completed reply's own words, by the rule the Assistant uses."""
+    output = terminal.get("output")
     require(terminal.get("status") == "completed", f"the reply did not complete: {terminal}")
-    text = json.dumps(terminal.get("output", terminal))
-    require(len(text) > 100, "the reply is empty")
+    text = output.get("text") if isinstance(output, dict) and output.get("schema") == "elastos.model.output.text/v1" else ""
+    require(isinstance(text, str) and text.strip(), "the reply is empty")
+    return text.strip()
+
+
+def answer(server, engine_sha, provider_sha):
+    """Check the box while the engine answers, and again on the idle engine.
+
+    An answer counts only if the prompt is still going on after the check. A
+    fast reply can end first; then the next prompt is watched instead.
+    """
+    for attempt in range(1, PROMPTS + 1):
+        run = server.send("Tell me a long story about a lighthouse.")
+        receipt, active = None, True
+        while active and receipt is None:
+            receipt = check_box(server.child.pid, server.data, engine_sha, provider_sha)
+            active = server.state(run) is None
+        text = reply_text(server.finish(run))
+        if receipt and active:
+            break
+    else:
+        raise BoxError("the engine was never read while a prompt was going on")
+    receipt["prompts"] = attempt
     receipt["idle"] = check_box(server.child.pid, server.data, engine_sha, provider_sha)
     require(receipt["idle"], "the engine did not stay for the next prompt")
-    receipt["reply_bytes"] = len(text)
+    receipt["reply_characters"] = len(text)
     return receipt
 
 

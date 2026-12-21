@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 BOX = runpy.run_path(str(ROOT / "scripts/installed-engine-box.py"))
@@ -201,6 +202,35 @@ class LiveAnswers(unittest.TestCase):
             self.assertEqual(live.call("kill", os.getpid(), 0), 0)
         time.sleep(.2)
         self.assertIsNone(self.child.poll())
+
+
+class Answer(unittest.TestCase):
+    """The box counts only when it was read during a prompt with a real reply."""
+    DONE = {"status": "completed", "output": {"schema": "elastos.model.output.text/v1", "text": "OK"}}
+
+    def answer(self, states, terminal=None):
+        states = iter(states)
+        server = mock.Mock(child=mock.Mock(pid=1), data=Path("/x"))
+        server.state.side_effect = lambda _: next(states)
+        server.finish.return_value = terminal or self.DONE
+        with mock.patch.dict(BOX["answer"].__globals__, {"check_box": lambda *_: {"engine": {}}}):
+            return BOX["answer"](server, "a", "b")
+
+    def test_a_check_during_the_prompt_counts(self):
+        self.assertEqual(self.answer([None])["prompts"], 1)
+        self.assertEqual(self.answer([self.DONE, None])["prompts"], 2)
+
+    def test_a_check_after_the_prompt_never_counts(self):
+        with self.assertRaisesRegex(BoxError, "while a prompt was going on"):
+            self.answer([self.DONE] * BOX["PROMPTS"])
+
+    def test_the_reply_must_have_words(self):
+        for output in ({}, {"schema": "elastos.model.output.text/v1", "text": " " * 200},
+                       {"schema": "other/v1", "text": "words"}, None):
+            with self.subTest(output=output), self.assertRaisesRegex(BoxError, "the reply is empty"):
+                self.answer([None], {"status": "completed", "output": output})
+        with self.assertRaisesRegex(BoxError, "did not complete"):
+            self.answer([None], {"status": "failed"})
 
 
 class Wiring(unittest.TestCase):

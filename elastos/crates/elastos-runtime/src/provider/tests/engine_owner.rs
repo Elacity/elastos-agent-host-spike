@@ -1415,6 +1415,21 @@ async fn s3_l_provider_exit_revokes_queued_ensures_and_reaps_within_50ms_and_5s(
     assert_eq!(local_model_broker::process_birth(generation.1 .0), None);
 }
 
+/// The unsupported-OS build has no box, so Runtime starts no engine at all.
+/// CI runs this under the cfg; a supported build does not compile it.
+#[cfg(elastos_unsupported_os_check)]
+#[tokio::test]
+async fn unsupported_os_engine_ensure_refuses_and_starts_nothing() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    let refusal = owner.ensure("slot-a").await.unwrap_err().refusal;
+    assert!(
+        refusal.contains("this operating system has no confinement"),
+        "{refusal}"
+    );
+    assert!(owner.network_isolation().await.is_none(), "no engine runs");
+}
+
 #[tokio::test]
 async fn s3_l_provider_sigkill_uses_reaper_hook_without_broker_monitor() {
     let fixture = Fixture::new();
