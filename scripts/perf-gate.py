@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Measure an installed release Home against elastos/perf-budgets.json.
+
+  perf-gate.py <Home folder> <Home data folder> <evidence folder> --helper <elastos-component-worker>
+
+Four numbers, each a plain reading of the running programs:
+  package  the files of each installed standard component app;
+  idle     Home and every program it started, signed in once, browser closed;
+  open     click to first visible frame of Documents, never opened before;
+  helper   the app helper Home runs Documents in. While Home starts none, the
+           helper program alone, holding Documents but not running it.
+Every round uses a fresh copy of the Home. A number that cannot be read fails
+the gate. Exit 0 means all four limits hold; the receipt is perf.json.
+"""
+import argparse
+import base64
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+from runpy import run_path
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+MIB = 1024 * 1024
+SETTLE_SECONDS = 5
+HELPER = "elastos-component-worker"
+
+
+def limits():
+    table = json.loads((ROOT / "elastos/perf-budgets.json").read_text())
+    return {"package": table["standard_app_package_mib"] * MIB, "open": table["first_app_open_ms"],
+            "helper": table["app_helper_memory_mib"] * MIB, "idle": table["home_idle_memory_mib"] * MIB}
+
+
+def load():
+    """How busy the machine is; it stands beside every reading."""
+    return round(os.getloadavg()[0], 1)
+
+
+def judge(measured, limit):
+    """Each limit's verdict. The worst reading counts, except for time, where
+    one slow round on a shared machine says nothing: there the median counts."""
+    rows = {}
+    for name, ceiling in limit.items():
+        values = measured.get(name) or []
+        counted = None if not values else statistics.median(values) if name == "open" else max(values)
+        rows[name] = {"values": values, "counted": counted, "limit": ceiling,
+                      "holds": counted is not None and 0 < counted <= ceiling}
+    return rows
+
+
+def packages(data):
+    """Size of every installed standard component app: all files, as installed."""
+    sizes = {}
+    for manifest in sorted((data / "capsules").glob("*/capsule.json")):
+        if json.loads(manifest.read_text()).get("execution") == "component":
+            sizes[manifest.parent.name] = sum(
+                path.lstat().st_size for path in manifest.parent.rglob("*") if not path.is_dir())
+    return sizes
+
+
+def memory(pid):
+    """Bytes one program holds: macOS physical footprint; Linux proportional
+    set, or resident set (never smaller) where a program hides its page map."""
+    if sys.platform == "darwin":
+        usage = (ctypes.c_uint64 * 12)()  # struct rusage_info_v0
+        if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 0, ctypes.byref(usage)) != 0:
+            raise RuntimeError(f"memory of process {pid} is unreadable")
+        return usage[9]  # ri_phys_footprint
+    try:
+        text, field = Path(f"/proc/{pid}/smaps_rollup").read_text(), "Pss:"
+    except PermissionError:
+        text, field = Path(f"/proc/{pid}/status").read_text(), "VmRSS:"
+    return next(int(line.split()[1]) * 1024 for line in text.splitlines() if line.startswith(field))
+
+
+def family(root):
+    """Home and everything below it: process number and program file."""
+    # Linux cuts comm to 15 letters, so read the command there and its first word.
+    column = "comm=" if sys.platform == "darwin" else "args="
+    listed = subprocess.run(["ps", "-axo", "pid=,ppid=," + column], capture_output=True, text=True, check=True).stdout
+    rows = {}
+    for line in listed.splitlines():
+        pid, parent, name = (line.split(None, 2) + ["?"])[:3]
+        program = name if sys.platform == "darwin" else name.split(" ", 1)[0]
+        rows[int(pid)] = (int(parent), Path(program.strip()))
+    found = {root}
+    while True:
+        more = {pid for pid, (parent, _) in rows.items() if parent in found} - found
+        if not more:
+            return {pid: rows[pid][1] for pid in found}
+        found |= more
+
+
+def home_memory(root, names=None):
+    """Home runs its helpers from private copies all called "provider", so
+    names (file digest to installed name) says which program each copy is."""
+    programs = []
+    for pid, path in family(root).items():
+        try:
+            held = memory(pid)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest() if names and path.is_file() else None
+            programs.append({"program": (names or {}).get(digest, path.name), "bytes": held})
+        except (RuntimeError, OSError):
+            if pid == root or pid in family(root):
+                raise  # still running, so its memory must be counted
+    return {"total": sum(row["bytes"] for row in programs),
+            "programs": sorted(programs, key=lambda row: -row["bytes"])}
+
+
+def installed_providers(data):
+    """The helpers an ordinary Home keeps running. One that failed to start
+    would make Home look smaller than it is."""
+    manifest = json.loads((data / "components.json").read_text())
+    return {name for name in manifest["profiles"]["home"]["components"]
+            if name.endswith("-provider") and (data / "bin" / name).is_file()}
+
+
+def home_round(journey, home, data, scratch):
+    fixture = scratch / "home"
+    copied = journey["prepare_documents_fixture"](home, data, fixture)
+    port = journey["free_port"]()
+    environment = dict(os.environ, HOME=str(fixture), XDG_DATA_HOME=str(copied.parent))
+    names = {hashlib.sha256(path.read_bytes()).hexdigest(): path.name
+             for path in (copied / "bin").iterdir() if path.is_file()}
+    browser = None
+    with (scratch / "home.private.log").open("wb") as log:
+        child = subprocess.Popen([str(copied / "bin/elastos"), "gateway", "--addr", f"127.0.0.1:{port}"],
+                                 env=environment, stdout=log, stderr=log, start_new_session=True)
+        try:
+            journey["wait_healthy"](child, f"localhost:{port}", "Home")
+            browser = subprocess.Popen(["node", str(ROOT / "scripts/perf-gate-home.mjs"), f"http://localhost:{port}"],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+            def step(name):
+                for line in browser.stdout:
+                    if line.startswith('{"step":"' + name):
+                        return json.loads(line)
+                raise RuntimeError(f"the browser stopped before '{name}'")
+            step("idle")
+            time.sleep(SETTLE_SECONDS)
+            idle = []
+            for _ in range(3):
+                idle.append(home_memory(child.pid, names))
+                time.sleep(1)
+            idle_load = load()
+            missing = installed_providers(copied) - {row["program"] for row in idle[-1]["programs"]}
+            browser.stdin.write("\n")
+            browser.stdin.flush()
+            opened = step("opened")
+            open_load = load()
+            if browser.wait(30):
+                raise RuntimeError("the browser failed")
+            time.sleep(SETTLE_SECONDS)
+            used = home_memory(child.pid, names)
+            return {"idle": max(idle, key=lambda row: row["total"]), "not_running": sorted(missing),
+                    "open_ms": opened["visible_ms"], "launch_answer_ms": opened["launch_answer_ms"],
+                    "idle_after_first_app": used,
+                    "load": {"idle": idle_load, "open": open_load, "after_first_app": load()}}
+        finally:
+            if browser and browser.poll() is None:
+                browser.kill()
+            cleanup = journey["cleanup_runtime"](child, copied)
+            if cleanup["status"] == "passed":
+                shutil.rmtree(fixture)
+
+
+def helper_alone(helper, component):
+    """The helper program with Documents handed over as Home would, not started."""
+    data = component.read_bytes()
+    child = subprocess.Popen([str(helper)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        child.stdin.write(b'{"op":"launch_verified"}\n')
+        for index, at in enumerate(range(0, len(data), 32768)):
+            load = {"v": 1, "op": "load", "activation": "perf-gate", "generation": 1, "total": len(data),
+                    "seq": index + 1, "index": index, "chunk": base64.b64encode(data[at:at + 32768]).decode()}
+            if index == 0:
+                load["admitted"] = {"digest": hashlib.sha256(data).hexdigest()}
+            body = json.dumps(load).encode()
+            child.stdin.write(len(body).to_bytes(4, "big") + body)
+        child.stdin.flush()
+        ready = child.stdout.readline()
+        answer = child.stdout.read(int.from_bytes(child.stdout.read(4), "big"))
+        if ready != b'{"ready":true}\n' or json.loads(answer or b"{}").get("op") != "loaded":
+            raise RuntimeError("the app helper did not accept Documents")
+        return memory(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("home", type=Path)
+    parser.add_argument("data", type=Path)
+    parser.add_argument("evidence", type=Path)
+    parser.add_argument("--helper", type=Path, required=True)
+    parser.add_argument("--rounds", type=int, default=5)
+    args = parser.parse_args()
+    journey = run_path(str(ROOT / "scripts/ci-installed-journeys.py"))
+    home, data = args.home.resolve(), args.data.resolve()
+    args.evidence.mkdir(parents=True, exist_ok=True)
+    installed = json.loads((data / "receipts/source-home-installation.json").read_text())
+    runtime = "sha256:" + journey["digest"](data / "bin/elastos")
+    if installed["runtime"]["installed_sha256"] != runtime:
+        raise SystemExit("this Home's program is not the one its installation recorded")
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    if installed["source"]["commit"] != head.strip():
+        raise SystemExit("this Home was built from another version of the source")
+    sizes = packages(data)
+    rounds = []
+    for number in range(args.rounds):
+        scratch = args.evidence.resolve().parent / f"perf-round-{number}"
+        scratch.mkdir(mode=0o700)
+        row = home_round(journey, home, data, scratch)
+        rounds.append(row)
+        print(f"round {number + 1}: idle {row['idle']['total'] / MIB:.0f} MiB at load {row['load']['idle']}, "
+              f"first open {row['open_ms']:.0f} ms at load {row['load']['open']}", flush=True)
+    helpers = [program["bytes"] for row in rounds for program in row["idle_after_first_app"]["programs"]
+               if program["program"] == HELPER]
+    basis = "started by Home, running Documents"
+    if not helpers and (data / "bin" / HELPER).exists():
+        basis = "installed, but Home ran Documents without it"  # no reading, so the limit breaks
+    elif not helpers:
+        basis = "the program alone, holding Documents; Home does not run apps in it yet"
+        helpers = [helper_alone(args.helper.resolve(), data / "capsules/documents/documents.component.wasm")
+                   for _ in range(args.rounds)]
+    helper_loads = [row["load"]["after_first_app"] for row in rounds] if "started by Home" in basis else [load()]
+    broken = sorted({name for row in rounds for name in row["not_running"]})
+    rows = judge({"package": list(sizes.values()), "open": [row["open_ms"] for row in rounds],
+                  "helper": helpers,
+                  "idle": [row["idle"]["total"] for row in rounds]}, limits())
+    loads = {"package": [], "open": [row["load"]["open"] for row in rounds], "helper": helper_loads,
+             "idle": [row["load"]["idle"] for row in rounds]}
+    receipt = {"source": installed["source"], "runtime_sha256": runtime,
+               "machine": f"{platform.system()} {platform.machine()}, {os.cpu_count()} cores",
+               "helper_basis": basis, "loads": loads, "results": rows, "packages": sizes, "rounds": rounds, "not_running": broken}
+    (args.evidence / "perf.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    for name, row in rows.items():
+        unit, scale = ("ms", 1) if name == "open" else ("MiB", MIB)
+        spread = ", ".join(f"{value / scale:.2f}" for value in row["values"])
+        busy = f"; machine load {', '.join(map(str, loads[name]))}" if loads[name] else ""
+        print(f"{'ok  ' if row['holds'] else 'OVER'} {name}: {spread} {unit}; limit {row['limit'] / scale:g} {unit}{busy}")
+    print("helper: " + basis)
+    if broken:
+        print("Home is not whole, so its idle memory is too low to count. Not running: " + ", ".join(broken))
+    raise SystemExit(0 if all(row["holds"] for row in rows.values()) and not broken else 1)
+
+
+if __name__ == "__main__":
+    main()

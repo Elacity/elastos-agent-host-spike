@@ -1937,6 +1937,13 @@ jobs:
           CI_FINITE_MEMORY: ${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}
           CI_MODEL_REPAIR_JOURNEY: ${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}
         run: scripts/ci-installed-journeys.sh summary
+      # After the journeys, so a broken limit hides none of their results.
+      - name: installed Home stays inside its four performance limits
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 25
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+        run: scripts/ci-installed-journeys.sh performance
       - name: upload installed model journey
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
@@ -2278,6 +2285,12 @@ jobs:
           CI_TWO_HOME_MESSAGES: 'true'
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
         run: scripts/ci-installed-journeys.sh summary
+      # After the journeys, so a broken limit hides none of their results.
+      - name: installed Home stays inside its four performance limits
+        timeout-minutes: 25
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh performance
       - name: upload installed model journey
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
