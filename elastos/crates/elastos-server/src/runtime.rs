@@ -87,12 +87,6 @@ pub const CAPSULE_FAILED: &str = "failed";
 pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
     "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
-/// A capsule whose signed manifest names a paid item (`access`) does not
-/// start: nothing yet checks that the holder owns the item before the
-/// entrypoint compiles (P2-8 slice P8-c). Until that check exists the start
-/// fails closed.
-pub(crate) const ACCESS_NOT_ENFORCED: &str =
-    "access_policy_not_enforced: this Runtime does not yet check that the holder owns the paid item, so a capsule that declares `access` does not start";
 
 fn is_human_principal_id(principal_id: &str) -> bool {
     principal_id
@@ -2666,6 +2660,63 @@ impl Runtime {
         gate.check_access(&query).await
     }
 
+    async fn verify_paid_launch_access(
+        &self,
+        principal: Option<&str>,
+        manifest: &CapsuleManifest,
+    ) -> std::result::Result<Option<AccessGrant>, AccessDenial> {
+        let Some(policy) = &manifest.access else {
+            return Ok(None);
+        };
+        let person = principal
+            .filter(|id| is_human_principal_id(id))
+            .ok_or(AccessDenial::PrincipalRequired)?;
+        // The provider allocates the session only after compilation. Keep the
+        // grant on this start's stack until the provider returns that id.
+        self.check_capsule_access(person, policy, None)
+            .await
+            .map(Some)
+    }
+
+    // A paid Bus v2 activation owns its grant until ActivationContextHeld::release.
+    fn bind_paid_launch(&self, handle: &CapsuleHandle, grant: Option<AccessGrant>) {
+        if let (Some(policy), Some(grant)) = (&handle.manifest.access, grant) {
+            let launch = LaunchContent::paid(handle.id.as_str(), policy.canonical_item_id(), grant);
+            self.launch_contents
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle.id.0.clone(), Arc::new(launch));
+        }
+    }
+
+    pub(crate) fn mint_access_proof(
+        home: PathBuf,
+        session: String,
+        item_id: String,
+        grant: AccessGrant,
+        nonce: Vec<u8>,
+    ) -> Option<serde_json::Value> {
+        use ed25519_dalek::Signer;
+        let (key, signer_did) = elastos_identity::load_existing_did(&home).ok()?;
+        // The challenge cannot extend the original ownership decision.
+        let expires_at = grant.checked_at.checked_add(60)?;
+        let now = std::time::UNIX_EPOCH.elapsed().ok()?.as_secs();
+        if now < grant.checked_at || now >= expires_at {
+            return None;
+        }
+        let proof = elastos_common::AccessProof {
+            item_id,
+            session,
+            holder_did: grant.holder_did,
+            block: grant.block,
+            signer_did,
+            nonce,
+            expires_at,
+        };
+        let signature = key.sign(&proof.canonical_bytes().ok()?).to_bytes();
+        Some(serde_json::json!({"proof":proof, "signature":signature.as_slice()}))
+    }
+
     /// Runs one bridge future on `handle`, on this thread. A `spawn_blocking`
     /// worker whose runtime handle is entered stays on that thread too.
     pub(crate) fn block_on_component_bridge<T>(
@@ -5123,14 +5174,13 @@ impl Runtime {
             ));
         }
 
-        // A paid capsule does not start until the holder's ownership of its
-        // item is checked here, before the entrypoint compiles (P8-c). Until
-        // that check exists, every start that names `access` fails closed.
-        if manifest.access.is_some() {
-            return Err(ElastosError::InvalidManifest(
-                ACCESS_NOT_ENFORCED.to_string(),
-            ));
-        }
+        let paid = self
+            .verify_paid_launch_access(
+                principal_id.as_ref().map(BridgePrincipal::principal_str),
+                &manifest,
+            )
+            .await
+            .map_err(|why| ElastosError::PermissionDenied(why.to_string()))?;
 
         // Find a compute provider that supports this capsule type
         let provider = self.get_provider_for_manifest(&manifest).ok_or_else(|| {
@@ -5214,6 +5264,7 @@ impl Runtime {
                     .await?;
             }
         }
+        self.bind_paid_launch(&handle, paid);
         self.start_loaded(
             provider,
             &mut handle,
@@ -5686,6 +5737,9 @@ impl Runtime {
         let resident = |it: &VerifiedBundle| {
             it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         };
+        self.verify_paid_launch_access(principal_id.as_deref(), VerifiedBundle::manifest(&starts))
+            .await
+            .map_err(|why| BundleRefusal::StartFailed(why.to_string()))?;
         if resident(&starts) {
             return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
         }
@@ -5799,6 +5853,10 @@ impl Runtime {
                 "No component compute provider is configured".to_string(),
             ));
         };
+        let paid = self
+            .verify_paid_launch_access(Some(principal_id), starts.manifest())
+            .await
+            .map_err(|why| BundleRefusal::StartFailed(why.to_string()))?;
         let capsule_cid = starts.cid().to_string();
         let (manifest, bytes) = starts.into_component();
         let loaded = component.load_admitted(bytes, manifest).await;
@@ -5806,6 +5864,7 @@ impl Runtime {
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
             .await
             .map_err(failed)?;
+        self.bind_paid_launch(&handle, paid);
         let started = self.start_loaded(
             component,
             &mut handle,
@@ -11828,12 +11887,10 @@ pub(crate) mod tests {
         wat::parse_str(source).expect("v2 home guest")
     }
 
-    /// P2-8: a paid Bus v2 component, signed by a trusted publisher and
-    /// installed, does not start on the launch route while nothing checks
-    /// that the holder owns its item. It is refused by name before any load.
+    /// The installed folder checks the signed item before a component load.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
+    async fn paid_folder_requires_a_person_and_ownership_before_load() {
         let (runtime, temp) = component_runtime().await;
         let key = elastos_runtime::signature::SigningKey::from_bytes(&[73; 32]);
         runtime
@@ -11844,10 +11901,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let bytes = wat::parse_str(include_str!(
-            "../../../tests/fixtures/components/v2-context.wat"
-        ))
-        .unwrap();
+        let bytes = wat::parse_str("(component (core module (func (result i32))))").unwrap();
         let folder = temp.path().join("paid");
         std::fs::create_dir_all(&folder).unwrap();
         let mut manifest: CapsuleManifest =
@@ -11875,10 +11929,19 @@ pub(crate) mod tests {
             .await
             .map(|_| ())
             .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            format!("Invalid manifest: {ACCESS_NOT_ENFORCED}")
+        assert!(matches!(error, ElastosError::PermissionDenied(why)
+            if why == "a paid app starts only for a signed-in person"));
+        use crate::bundle_start_tests::PaidGate;
+        let person = || Some(BridgePrincipal::for_test("person:local:bus-conformance"));
+        let launch = || runtime.run_local_with_principal(&folder, vec![], person());
+        runtime.set_access_gate(Arc::new(PaidGate(false))).await;
+        assert!(
+            matches!(launch().await.unwrap_err(), ElastosError::PermissionDenied(why)
+            if why == "this person does not hold the paid item")
         );
+        runtime.set_access_gate(Arc::new(PaidGate(true))).await;
+        let failure = launch().await.unwrap_err().to_string();
+        assert!(failure.contains("Failed to compile component capsule"));
         assert!(runtime.list_capsules().await.is_empty(), "nothing started");
     }
 

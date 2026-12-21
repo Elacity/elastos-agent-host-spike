@@ -1782,14 +1782,13 @@ fn release_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 /// [`admit_bundle_manifest`]; what starts has its asks as its ceiling, or an
 /// empty one.
 ///
-/// `access`, a paid item's policy, is not on it either: nothing yet checks
-/// that the holder owns the item before the entrypoint compiles, so a bundle
-/// that names one is refused by name until that check exists.
+/// `access` restricts launch. It grants no resource authority.
 ///
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
 /// `asks` among them, but for its one requirement; and a page may not ask.
-pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
+pub const BUNDLE_MANIFEST_KEYS: [&str; 19] = [
+    "access",
     // What it is called.
     "schema",
     "name",
@@ -2069,6 +2068,11 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
             manifest.bus_contract
         )));
     };
+    if keys.contains_key("access")
+        && (!matches!(kind, BundleKind::Program | BundleKind::Content) || manifest.access.is_none())
+    {
+        return Err(BundleRefusal::ManifestFieldRefused("access".into()));
+    }
     let component = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
         invalid(format!(
             "entrypoint {:?} is not a file of the bundle",
