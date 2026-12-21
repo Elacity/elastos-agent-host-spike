@@ -979,7 +979,7 @@ impl InstallTransaction {
         for (relative, source) in paths {
             if support::is_capsule_folder(relative, source) {
                 if let Err(error) = crate::setup::walk_install_bundle(source) {
-                    support::verify_archive(source, admission, error.into())?;
+                    support::verify_archive(&self.data_dir, source, admission, error.into())?;
                 }
             }
         }

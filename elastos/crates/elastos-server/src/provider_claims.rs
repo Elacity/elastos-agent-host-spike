@@ -534,4 +534,40 @@ mod tests {
             ClaimOwner::Builtin("a").key().unwrap()
         );
     }
+    #[tokio::test]
+    async fn capsule_holder_handoff_transfers_owner_atomically() {
+        let registry = ProviderRegistry::new();
+        let old = capsule("cid-old", Some("1"));
+        let new = capsule("cid-new", Some("2"));
+        let other = capsule("cid-other", Some("3"));
+        let first = provider(vec!["fresh"]);
+        register_capsule(&registry, &old, first.clone())
+            .await
+            .unwrap();
+        for bad_prior in [
+            &other,
+            &ClaimOwner::Builtin("app"),
+            &capsule("bad:name", None),
+        ] {
+            assert!(
+                transfer_capsule(&registry, bad_prior, &new, provider(vec!["fresh"]))
+                    .await
+                    .is_err()
+            );
+        }
+        let (held_owner, held_provider) = registry.get_with_owner("fresh").await.unwrap();
+        assert_eq!(held_owner, old.key().unwrap());
+        assert!(Arc::ptr_eq(&held_provider, &first));
+
+        let second = provider(vec!["fresh"]);
+        transfer_capsule(&registry, &old, &new, second.clone())
+            .await
+            .unwrap();
+        let (held_owner, held_provider) = registry.get_with_owner("fresh").await.unwrap();
+        assert_eq!(held_owner, new.key().unwrap());
+        assert!(Arc::ptr_eq(&held_provider, &second));
+        assert!(unregister(&registry, &old, "fresh").await.is_err());
+        unregister(&registry, &new, "fresh").await.unwrap();
+        assert!(registry.get("fresh").await.is_none());
+    }
 }

@@ -18,6 +18,8 @@ use crate::bundle_admission::{
     bundle_signature_path, bundle_slot, BundleRefusal, BUNDLE_MANIFEST_KEYS,
     BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET, PROVIDER_BUNDLE_MANIFEST_KEYS,
 };
+#[cfg(unix)]
+use crate::bundle_revocation::record_revocations;
 use crate::runtime::tests::{
     component_manifest_json, component_with_extra_import, quiet_component, BusConformanceProvider,
 };
@@ -2281,7 +2283,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert!(!resident.contains("signature_verifier"));
     assert_eq!(
         closure
-            .matches(", &trust, &mut left, &mut after_walk)")
+            .matches(", view, &mut left, &mut after_walk)")
             .count(),
         2
     );
@@ -6750,7 +6752,6 @@ async fn provider_admission_refuses_unsafe_surfaces() {
     }
     for provides in [
         "elastos://*",
-        "localhost://foo/*",
         "elastos://",
         "elastos:///",
         "elastos://.",
@@ -6909,6 +6910,12 @@ async fn provider_admission_refuses_unsafe_surfaces() {
     // The guards refuse the spellings above and still admit a scoped
     // provider: one legitimate wildcard provides, one legitimate bare-name
     // provides, and one legitimate ask.
+    let mut local = provider_manifest();
+    local["provides"] = "localhost://foo/*".into();
+    local["authority"]["capabilities"][0]["resource"] = "localhost://foo/*".into();
+    let folder = home.bundle("localhost-foo", &local.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
     let mut scoped = provider_manifest();
     scoped["provides"] = "elastos://example-sub/*".into();
     scoped["asks"][0]["resource"] = "elastos://network/photos/*".into();
@@ -7818,6 +7825,7 @@ int main(void) {
         install::with_store(&home.data(), false, |s| {
             let mut filler = s.grants[&old].clone();
             filler.request.bundle_cid = "filler".into();
+            filler.request.scheme = "filler1".into();
             filler.signed_approval = None;
             filler.granted_by_principal_id.clear();
             s.grants.insert("filler".into(), filler);
@@ -7832,10 +7840,11 @@ int main(void) {
             serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
         let mut pending_authority: elastos_common::ProviderAuthority =
             serde_json::from_value(manifest["authority"].clone()).unwrap();
+        pending_authority.capabilities[0].resource = "elastos://pending/*".into();
         pending_authority.capabilities[0].operations = vec!["get".into()];
         let pending_surface = crate::bundle_admission::BundleAuthoritySurface {
             needs: serde_json::from_value(manifest["asks"].clone()).unwrap(),
-            provides: Some("elastos://example/*".into()),
+            provides: Some("elastos://pending/*".into()),
             authority: Some(pending_authority),
         };
         install::record_staged_provider(
@@ -8165,6 +8174,12 @@ int main(void) {
         ))
         .await;
         assert_ne!(probe(&registry).await, pid);
+        assert!(registry
+            .get_with_owner("example")
+            .await
+            .unwrap()
+            .0
+            .starts_with(&format!("capsule:{new}:")));
         stop(&home.runtime, &registry, &new).await.unwrap();
     }
     // This also runs without OS confinement: refusal must preserve the signed
@@ -8541,6 +8556,12 @@ int main(void) {
             }
             wait_replacement_settled(&home, &new).await;
             assert_ne!(probe(&registry).await, pid);
+            assert!(registry
+                .get_with_owner("example")
+                .await
+                .unwrap()
+                .0
+                .starts_with(&format!("capsule:{new}:")));
             install::with_store(&home.data(), false, |s| {
                 assert!(!s.grants.contains_key(&old));
                 assert!(s.grants.contains_key(&new));
@@ -8763,6 +8784,14 @@ int main(void) {
                 *bytes.last_mut().unwrap() ^= 1;
                 home.overwrite(&dependency, ENTRYPOINT, &bytes);
             }
+            "revoked" | "root-revoked" => {
+                let target = if fault == "revoked" {
+                    &dependency
+                } else {
+                    &provider
+                };
+                record_revocations(&home.data(), &[withdrawal(&key(144), target)]).unwrap();
+            }
             "unsigned" => fs::remove_file(bundle_signature_path(&home.data(), &cid)).unwrap(),
             "untrusted" => {
                 let path = bundle_signature_path(&home.data(), &cid);
@@ -8815,6 +8844,8 @@ int main(void) {
         let member = manifest("member");
         for (name, fault, code) in [
             ("other", "", "bundle_requirement_mismatch"),
+            ("member", "revoked", "bundle_revoked"),
+            ("member", "root-revoked", "bundle_revoked"),
             ("member", "unsigned", "bundle_unsigned"),
             ("member", "untrusted", "bundle_signature_not_accepted"),
             ("member", "broken-link", "bundle_walk_unreadable"),
@@ -8904,7 +8935,7 @@ int main(void) {
             &parsed,
             manifest["name"].as_str().unwrap(),
             manifest.to_string().as_bytes(),
-            &trust,
+            (&trust, &Default::default()),
             BUNDLE_WALK_BUDGET,
             &home.data(),
         )
@@ -9472,14 +9503,25 @@ int main(void) {
         match install::grant_for_scheme(&home.data(), "example").unwrap() {
             install::SchemeGrantLookup::Unique(grant) => {
                 assert_eq!(grant.request.bundle_cid, new);
+                assert_eq!(grant.replaced_bundle_cid.as_ref(), Some(&old));
             }
             other => panic!("updated provider must have one grant, got {other:?}"),
         }
+        // The approved predecessor serves the scheme until the registry hands it over.
         let (status, body) = post_example_provider(&app, "get", &owner_token).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["code"], "provider_bundle_mismatch");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(provider_child_pid(&body), old_pid);
         assert_eq!(probe(&registry).await, old_pid);
 
+        // Older stores can contain a successor dated at update time. Settlement
+        // must recover the original claim before it removes the predecessor.
+        let original_age = install::with_store(&home.data(), false, |store| {
+            let age = store.grants[&old].granted_at;
+            store.grants.get_mut(&new).unwrap().granted_at = age + 1;
+            Ok((age, true))
+        })
+        .unwrap();
         crate::test_support::on_provider_runtime(install::start_all_approved_providers(
             &home.runtime,
             &registry,
@@ -9487,6 +9529,12 @@ int main(void) {
         ))
         .await;
         wait_replacement_settled(&home, &new).await;
+        install::with_store(&home.data(), false, |store| {
+            assert!(!store.grants.contains_key(&old));
+            assert_eq!(store.grants[&new].granted_at, original_age);
+            Ok(((), false))
+        })
+        .unwrap();
         let (owner, _) = registry.get_with_owner("example").await.unwrap();
         assert!(owner.starts_with(&format!("capsule:{new}:")), "{owner}");
         let new_pid = probe(&registry).await;
@@ -9784,11 +9832,42 @@ int main(void) {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn plant_legacy_signed_grant(home: &Home, holder_cid: &str, legacy_cid: &str) {
+        install::with_store(&home.data(), false, |store| {
+            let request = store
+                .pending
+                .remove(legacy_cid)
+                .expect("pending legacy bundle");
+            let mut legacy = store.grants[holder_cid].clone();
+            legacy.request = request;
+            legacy.granted_at = legacy.granted_at.saturating_add(10);
+            let mut event = legacy.signed_approval.take().expect("holder approval");
+            event.challenge_id = Some(legacy_cid.to_string());
+            event.reason = serde_json::to_string(&legacy.request)?;
+            legacy.signed_approval = Some(install::sign_decision(&home.data(), event)?);
+            store.grants.insert(legacy_cid.to_string(), legacy);
+            Ok(((), true))
+        })
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_start_routes_confined_and_withdraws_on_stop_crash_and_restart() {
         let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
+        let mut foreign = provider_manifest();
+        foreign["name"] = "foreign-provider".into();
+        foreign["description"] = "A distinct signed bundle with the same scheme".into();
+        foreign["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let bytes =
+            fs::read(bundle_slot(&home.data(), &cid.parse().unwrap()).join(ENTRYPOINT)).unwrap();
+        let source = home.bundle("foreign", &foreign.to_string(), &bytes);
+        let other_cid = home.stage(&source, &key(144)).await;
         approve(&home, &cid).await;
+        plant_legacy_signed_grant(&home, &cid, &other_cid);
         let registry = Arc::new(ProviderRegistry::new());
         register_bundle_cleanup(&heavy, &home, &registry);
         let data = home.data();
@@ -9819,17 +9898,6 @@ int main(void) {
             .registration_for_uri("example://probe")
             .await
             .is_none());
-        let mut foreign = provider_manifest();
-        foreign["name"] = "foreign-provider".into();
-        foreign["description"] = "A distinct signed bundle with the same scheme".into();
-        foreign["authority"]["rights"] = serde_json::json!([{
-            "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
-        }]);
-        let bytes =
-            fs::read(bundle_slot(&home.data(), &cid.parse().unwrap()).join(ENTRYPOINT)).unwrap();
-        let source = home.bundle("foreign", &foreign.to_string(), &bytes);
-        let other_cid = home.stage(&source, &key(144)).await;
-        approve(&home, &other_cid).await;
         let error = crate::test_support::on_provider_runtime(start(
             &home.runtime,
             &registry,
@@ -10452,6 +10520,228 @@ int main(void) {
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
         assert!(!registry.has_provider("example").await);
     }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn second_scheme_claim_refused_at_start_while_older_holder_serves() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid_a) = fixture(true).await;
+        let publisher_a = key(144);
+        let publisher_b = key(145);
+        trust(&home, &[&publisher_a, &publisher_b]).await;
+
+        let mut contender = provider_manifest();
+        contender["name"] = "legacy-contender".into();
+        contender["description"] = "A second publisher claiming the same scheme".into();
+        contender["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable",
+            "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let bytes =
+            fs::read(bundle_slot(&home.data(), &cid_a.parse().unwrap()).join(ENTRYPOINT)).unwrap();
+        let source_b = home.bundle("legacy-contender", &contender.to_string(), &bytes);
+        let cid_b = home.stage(&source_b, &publisher_b).await;
+
+        approve(&home, &cid_a).await;
+
+        // Once A holds the scheme, a fresh third claim is refused at staging before persist.
+        let mut late = contender.clone();
+        late["name"] = "late-contender".into();
+        let source_c = home.bundle("late-contender", &late.to_string(), &bytes);
+        let cid_c = bundle_cid(&source_c).unwrap();
+        let sig_c = home.dir.path().join("late-contender.sig.json");
+        fs::write(&sig_c, signed(&cid_c, &publisher_b)).unwrap();
+        let stage_err = stage_bundle(&home.runtime, &home.data(), &source_c, &sig_c)
+            .await
+            .unwrap_err();
+        assert!(
+            stage_err.to_string().contains("provider_scheme_held"),
+            "{stage_err}"
+        );
+        assert!(!bundle_slot(&home.data(), &cid_c.parse().unwrap()).exists());
+        assert!(!bundle_signature_path(&home.data(), &cid_c.parse().unwrap()).exists());
+
+        plant_legacy_signed_grant(&home, &cid_a, &cid_b);
+
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        refused(&home, &registry, &cid_b, "provider_scheme_held").await;
+
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid_a,
+        ))
+        .await
+        .unwrap();
+        let pid = probe(&registry).await;
+
+        let again = crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid_b,
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{again:#}").contains("provider_scheme_already_running"),
+            "{again:#}"
+        );
+        assert_eq!(probe(&registry).await, pid);
+        stop(&home.runtime, &registry, &cid_a).await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn same_publisher_update_still_allowed() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid_a) = fixture(true).await;
+        approve(&home, &cid_a).await;
+        // Make the original claim distinct even if both approvals share a second.
+        install::with_store(&home.data(), false, |store| {
+            store.grants.get_mut(&cid_a).unwrap().granted_at = 1;
+            Ok(((), true))
+        })
+        .unwrap();
+
+        let cid_a2 = update(&home, &cid_a, "example", true).await;
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update example");
+        approve(&home, &cid_a2).await;
+
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.contains_key(&cid_a));
+            assert!(store.grants.contains_key(&cid_a2));
+            assert_eq!(store.replacements.get(&cid_a2), Some(&cid_a));
+            assert_eq!(store.grants[&cid_a2].granted_at, 1);
+            Ok(((), false))
+        })
+        .unwrap();
+        let install::SchemeGrantLookup::Unique(grant) =
+            install::grant_for_scheme(&home.data(), "example").unwrap()
+        else {
+            panic!("approved update pair must count as one claim");
+        };
+        assert_eq!(grant.request.bundle_cid, cid_a2);
+        assert_eq!(grant.request.operations, ["get", "put"]);
+
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid_a2,
+        ))
+        .await
+        .unwrap();
+        let pid = probe(&registry).await;
+
+        let app_name = "update-claim-app";
+        let components_path = home.data().join("components.json");
+        let mut components = fs::read(&components_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or_else(|| serde_json::json!({"external": {}, "capsules": {}, "profiles": {}}));
+        components["external"][app_name] = serde_json::json!({
+            "install_path": format!("capsules/{app_name}"),
+            "platforms": {}
+        });
+        fs::write(
+            &components_path,
+            serde_json::to_vec_pretty(&components).unwrap(),
+        )
+        .unwrap();
+        let app_dir = home.data().join("capsules").join(app_name);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": app_name,
+                "version": "0.1.0",
+                "description": "App exercising an approved provider update pair",
+                "author": "lab",
+                "role": "app",
+                "type": "wasm",
+                "entrypoint": format!("{app_name}.wasm"),
+                "asks": [{"resource": "elastos://example/put", "actions": ["write"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(app_dir.join(format!("{app_name}.wasm")), b"\0asm").unwrap();
+
+        let owner = &crate::auth::load_auth_state(&home.data())
+            .unwrap()
+            .principals[0];
+        let now = crate::auth::now_ts();
+        let session_grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: "grant:fedcba9876543210fedcba9876543210".to_string(),
+            session_id: "auth:fedcba9876543210fedcba9876543210".to_string(),
+            principal_id: owner.principal_id.clone(),
+            proof_binding_id: owner.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + 3600,
+            apps: vec![app_name.to_string()],
+        };
+        crate::auth::store_session_grant(&home.data(), session_grant.clone()).unwrap();
+        let owner_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+            &home.data(),
+            app_name,
+            &session_grant,
+        )
+        .unwrap();
+        let app = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
+            provider_registry: Some(Arc::clone(&registry)),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(std::sync::OnceLock::new()),
+            cache_dir: home.data().join("cache"),
+            data_dir: home.data(),
+        });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/provider/example/put")
+                    .header("host", "localhost")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", owner_token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"key":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["status"], "ok");
+        let content: Vec<u8> = body["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| u8::try_from(item.as_u64().unwrap()).unwrap())
+            .collect();
+        let child_pid: libc::pid_t = u32::from_le_bytes(content[2..].try_into().unwrap())
+            .try_into()
+            .unwrap();
+        assert_eq!(child_pid, pid);
+
+        stop(&home.runtime, &registry, &cid_a2).await.unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -10901,6 +11191,49 @@ async fn trust_now_reloads_live_approve_revoke_and_oversize_config_across_parent
             .name,
         "folder-live"
     );
+
+    #[cfg(unix)]
+    {
+        use crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV as parent_env;
+        let revoked = [&folder_cid, &v2_cid].map(|cid| withdrawal(&publisher, cid));
+        record_revocations(child.path(), &revoked).unwrap();
+        let written = parent
+            .path()
+            .join("ElastOS/System/Auth/bundle-revocations.json");
+        assert!(
+            written.is_file(),
+            "a write through the child data directory lands where admission reads"
+        );
+        assert!(
+            !child.path().join("ElastOS").exists(),
+            "the child data directory keeps no revocation store of its own"
+        );
+        let resident = runtime
+            .start_resident_by_bundle(child.path(), &v2_cid, person())
+            .await
+            .unwrap_err();
+        assert_eq!(resident.code(), "bundle_revoked", "{resident}");
+        let error = runtime
+            .run_local(&signed_folder, Vec::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("bundle_revoked") && error.contains(&folder_cid),
+            "{error}"
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bundle_start_tests::signed_revocation_blocks_resident",
+            ])
+            .env(parent_env, parent.path())
+            .env("TEST_REVOKED_CID", &v2_cid)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
 
     // Live revoke in parent/config.toml: publisher refused again, base key still works.
     write_approved_publishers_config(parent.path(), &[]);
@@ -11640,6 +11973,218 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
         .unwrap()
         .unwrap();
     assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+}
+
+#[cfg(unix)]
+pub(crate) fn withdrawal(
+    publisher: &SigningKey,
+    cid: &str,
+) -> crate::signature_envelope::EnvelopeV1 {
+    use crate::signature_envelope::sign_envelope;
+    let payload = serde_json::json!({
+        "schema": "elastos.capsule.revocation/v1", "publisher_did": did(&publisher.verifying_key()),
+        "revoked_cid": cid, "sequence": 1, "revoked_at": 123, "reason": "Withdrawn"
+    });
+    let domain = "elastos.capsule.revocation.v1";
+    let bytes = sign_envelope(publisher, payload.to_string().as_bytes(), domain).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staging_refuses_a_revoked_root_before_writing_its_slot() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder = home.bundle("root", &component_manifest_json("root"), &quiet_component());
+    let cid = bundle_cid(&folder)?;
+    let sig = home.dir.path().join("root.sig.json");
+    fs::write(&sig, signed(&cid, &publisher))?;
+    record_revocations(home.dir.path(), &[withdrawal(&publisher, &cid)])?;
+    let error = stage_bundle(&home.runtime, &home.data(), &folder, &sig)
+        .await
+        .unwrap_err();
+    let pin = cid.parse()?;
+    assert_eq!(
+        error,
+        BundleRefusal::Revoked {
+            cid,
+            reason: "Withdrawn".into()
+        }
+    );
+    assert!(!bundle_slot(&home.data(), &pin).try_exists()?);
+    assert!(!bundle_signature_path(&home.data(), &pin).try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signed_revocation_blocks_resident() -> anyhow::Result<()> {
+    use BundleRefusal::{Revoked, Store};
+    let revoked = |cid| Revoked {
+        cid,
+        reason: "Withdrawn".into(),
+    };
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+    if let Ok(cid) = std::env::var("TEST_REVOKED_CID") {
+        let home = Home::trusting(&[]).await;
+        let start = home
+            .runtime
+            .start_resident_by_bundle(&home.data(), &cid, person())
+            .await;
+        assert_eq!(start.unwrap_err(), revoked(cid));
+        return Ok(());
+    }
+    let (publisher, other) = (key(138), key(139));
+    let home = Home::trusting(&[&publisher, &other]).await;
+    let (dir, data) = (home.dir.path(), home.data());
+    let wat = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+    let bytes = wat::parse_str(wat)?;
+    let manifest = v2_manifest("resident", serde_json::json!([]));
+    let cid = home.staged("resident", &manifest, &bytes, &publisher).await;
+    let root = manifest_pinning("root", &[("resident", &cid)]);
+    let folder = home.bundle("root", &root, &quiet_component());
+    let root = home.stage(&folder, &other).await;
+    let pin = cid.parse()?;
+    let sig = bundle_signature_path(&data, &pin);
+    record_revocations(dir, &[withdrawal(&other, &cid)])?;
+    home.runtime.check_bundle_signature(&sig, &pin).await?;
+    // The merged resident start reads this file and refuses when it is absent.
+    // An empty inventory is present, and this resident's name is not in it.
+    fs::create_dir_all(&data)?;
+    fs::write(
+        data.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )?;
+    let (handle, accepted) = home
+        .runtime
+        .start_resident_by_bundle(&data, &cid, person())
+        .await?;
+    assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
+    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+    let stopped = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await?
+        .expect("the resident started under another publisher's revocation");
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+
+    let path = dir.join("ElastOS/System/Auth/bundle-revocations.json");
+    let store = serde_json::json!({
+        "schema": "elastos.capsule.revocation-store/v1",
+        "revocations": [withdrawal(&publisher, &cid), withdrawal(&other, &cid)]
+    });
+    fs::write(&path, store.to_string())?;
+    let result = home
+        .runtime
+        .start_resident_by_bundle(&data, &cid, person())
+        .await;
+    assert!(result.is_err());
+    let refused = result.unwrap_err();
+    assert_eq!(refused, revoked(cid));
+    assert_eq!(refused.code(), "bundle_revoked");
+    let direct = home.runtime.check_bundle_signature(&sig, &pin).await;
+    assert_eq!(direct.unwrap_err(), refused);
+    let dependency = under("resident", refused);
+    assert_eq!(home.run(&root, None).await.unwrap_err(), dependency);
+    let staged = admit_staged(&home, &folder, &other).await;
+    assert_eq!(staged.unwrap_err(), dependency);
+    fs::write(path, "{")?;
+    assert!(matches!(home.run(&root, None).await, Err(Store(_))));
+    Ok(())
+}
+
+/// The revocation file is written by hand, with no revocation-store type.
+/// On the merge base this start is accepted, so the assertion fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn hand_written_revocation_store_refuses_the_resident_start() {
+    let publisher = key(138);
+    let home = Home::trusting(&[&publisher]).await;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let cid = home
+        .staged(
+            "revoked-resident",
+            &v2_manifest("revoked-resident", serde_json::json!([])),
+            &bytes,
+            &publisher,
+        )
+        .await;
+    let payload = serde_json::json!({
+        "schema": "elastos.capsule.revocation/v1",
+        "publisher_did": did(&publisher.verifying_key()),
+        "revoked_cid": cid,
+        "sequence": 1,
+        "revoked_at": 123,
+        "reason": "Withdrawn"
+    });
+    let signed_notice = crate::signature_envelope::sign_envelope(
+        &publisher,
+        payload.to_string().as_bytes(),
+        "elastos.capsule.revocation.v1",
+    )
+    .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&signed_notice).unwrap();
+    let store = serde_json::json!({
+        "schema": "elastos.capsule.revocation-store/v1",
+        "revocations": [envelope]
+    });
+    let directory = home.dir.path().join("ElastOS/System/Auth");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("bundle-revocations.json"),
+        serde_json::to_vec(&store).unwrap(),
+    )
+    .unwrap();
+    let data = home.data();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )
+    .unwrap();
+    let started = home
+        .runtime
+        .start_resident_by_bundle(
+            &data,
+            &cid,
+            Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
+        )
+        .await;
+    if let Ok((handle, _)) = &started {
+        let _ = home.runtime.stop_capsule_by_id(handle.id.as_str()).await;
+    }
+    let message = started.as_ref().err().map(ToString::to_string);
+    assert!(
+        message
+            .as_deref()
+            .is_some_and(|text| { text.contains("bundle_revoked") && text.contains(cid.as_str()) }),
+        "revoked resident start must be refused, got {message:?}"
+    );
+}
+
+/// A Runtime that was never given a Home checks the signature on the default
+/// verifier and does not refuse for a missing revocation store.
+#[tokio::test]
+async fn an_unconfigured_runtime_checks_the_default_verifier_and_no_revocation_set() {
+    use crate::bundle_admission::tests::CID_A;
+    let (runtime, dir) = crate::runtime::tests::test_runtime().await;
+    let file = dir.path().join("plain.sig.json");
+    fs::write(&file, signed(CID_A, &key(7))).unwrap();
+    let pin = CID_A.parse().unwrap();
+    let store = dir.path().join("ElastOS/System/Auth");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join("bundle-revocations.json"), b"{").unwrap();
+    let direct = crate::bundle_admission::check_bundle_signature(
+        &file,
+        &pin,
+        &elastos_runtime::signature::SignatureVerifier::new(),
+    );
+    let via = runtime.check_bundle_signature(&file, &pin).await;
+    assert_eq!(via, direct);
+    assert_eq!(via.unwrap_err(), BundleRefusal::TrustSetEmpty);
 }
 
 #[cfg(unix)]

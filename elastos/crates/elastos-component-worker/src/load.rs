@@ -14,10 +14,36 @@ const FRAME_TIME: Duration = Duration::from_secs(5);
 pub fn set_stdin_nonblocking() -> io::Result<()> {
     // The launcher gives the worker its own stdin pipe read end. There are no
     // mutable file status flags to preserve on that end.
-    if unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+    if set_stdin_nonblocking_fd() == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_stdin_nonblocking_fd() -> i64 {
+    // Musl's fcntl ORs O_LARGEFILE into an F_SETFL argument. The worker
+    // filter admits only descriptor 0, F_SETFL, and O_NONBLOCK. This is
+    // that call, with no extra flag bit.
+    unsafe {
+        libc::syscall(
+            libc::SYS_fcntl,
+            libc::STDIN_FILENO as libc::c_long,
+            libc::F_SETFL as libc::c_long,
+            libc::O_NONBLOCK as libc::c_long,
+        ) as i64
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_stdin_nonblocking_fd() -> i64 {
+    unsafe {
+        i64::from(libc::fcntl(
+            libc::STDIN_FILENO,
+            libc::F_SETFL,
+            libc::O_NONBLOCK,
+        ))
+    }
 }
 
 pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
@@ -54,11 +80,11 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
     let body = worker_load::read_frame(&mut first.as_slice().chain(input))
         .map_err(wire_error)?
         .ok_or(io::ErrorKind::UnexpectedEof)?;
-    let run = custody.loaded.run_bus(&body, custody.next_index);
-    if run.map_err(wire_error)? != 1 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    resident::run(custody.bytes, custody.loaded, output)
+    let bus = custody
+        .loaded
+        .run_bus(&body, custody.next_index)
+        .map_err(wire_error)?;
+    resident::run(custody.bytes, custody.loaded, bus, output)
 }
 
 fn read_load(input: &mut impl Read) -> io::Result<Option<Load>> {
