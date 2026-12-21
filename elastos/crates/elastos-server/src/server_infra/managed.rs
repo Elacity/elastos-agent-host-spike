@@ -92,6 +92,16 @@ pub(super) struct PreparedStartup {
 }
 
 impl ManagedStartup {
+    pub(super) fn serve_credentials(self) -> Result<()> {
+        elastos_server::managed::credentials::serve(
+            &self.root,
+            &self.did,
+            self.runtime,
+            self.endpoint.peer,
+            self.endpoint.stream,
+        )
+    }
+
     /// Complete the first read before the launcher can start a child.
     pub(super) fn admit(
         install: VerifiedInstall<'_>,
@@ -154,6 +164,20 @@ impl ManagedStartup {
             marker,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn credential_startup_rechecks_the_admitted_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, did) = elastos_identity::load_or_create_did(root.path()).unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
+    let startup = super::managed_tests::admit(root.path(), &did, server).unwrap();
+    drop(client);
+    let key = root.path().join("identity/device.key");
+    std::fs::remove_file(&key).unwrap();
+    assert!(startup.serve_credentials().is_err());
+    assert!(!key.exists());
 }
 
 impl PreparedStartup {

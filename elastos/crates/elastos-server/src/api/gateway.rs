@@ -806,6 +806,12 @@ struct WalletPricePolicy {
     approved_at: u64,
 }
 
+pub enum GatewayIdentity {
+    Local(Arc<tokio::sync::Mutex<IdentityManager>>),
+    #[cfg(unix)]
+    Managed(crate::managed::credentials::Client),
+}
+
 #[derive(Clone)]
 pub struct GatewayState {
     pub(crate) browser_internet: Arc<BrowserInternetService>,
@@ -818,7 +824,7 @@ pub struct GatewayState {
         Option<crate::collaboration_presence::CollaborationPresenceProductPort>,
     pub(crate) collaboration_discovery_service:
         Option<crate::collaboration_discovery_runtime::CollaborationDiscoveryService>,
-    pub identity_manager: Arc<OnceLock<Arc<tokio::sync::Mutex<IdentityManager>>>>,
+    pub identity_manager: Arc<OnceLock<GatewayIdentity>>,
     pub cache_dir: PathBuf,
     /// Runtime data directory backing rooted Publisher/Edge/MyWebSite state.
     pub data_dir: PathBuf,
@@ -832,23 +838,26 @@ pub(crate) fn is_trusted_home_shell_id(name: &str) -> bool {
 }
 
 impl GatewayState {
+    #[cfg(unix)]
+    pub(super) fn credential_client(&self) -> Option<&crate::managed::credentials::Client> {
+        match self.identity_manager.get() {
+            Some(GatewayIdentity::Managed(client)) => Some(client),
+            _ => None,
+        }
+    }
+
     pub(crate) fn identity_manager(
         &self,
     ) -> anyhow::Result<Arc<tokio::sync::Mutex<IdentityManager>>> {
-        if let Some(manager) = self.identity_manager.get() {
-            return Ok(manager.clone());
+        if self.identity_manager.get().is_none() {
+            let manager = IdentityManager::new(self.data_dir.clone())?;
+            let local = GatewayIdentity::Local(Arc::new(tokio::sync::Mutex::new(manager)));
+            let _ = self.identity_manager.set(local);
         }
-
-        let manager = Arc::new(tokio::sync::Mutex::new(IdentityManager::new(
-            self.data_dir.clone(),
-        )?));
-        if self.identity_manager.set(manager.clone()).is_ok() {
-            return Ok(manager);
+        match self.identity_manager.get() {
+            Some(GatewayIdentity::Local(manager)) => Ok(manager.clone()),
+            _ => anyhow::bail!("local identity manager unavailable"),
         }
-        self.identity_manager
-            .get()
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("passkey identity manager unavailable"))
     }
 }
 
