@@ -5201,6 +5201,90 @@ async fn a_kept_launch_serves_the_page_its_content_pins() {
     );
 }
 
+/// Independent falsifier for `routes::kept_launch_page_file`'s removal check:
+/// even if a kept launch already holds a removed web projection page name in
+/// the real Runtime table, `GET /api/launch/:id/page/*path` refuses it with
+/// 404 `web_projection_removed: documents`, omits `x-elastos-launch-page`, and
+/// serves none of the kept page bytes, while ordinary page names still serve.
+#[tokio::test]
+async fn kept_launch_page_file_refuses_removed_web_projection_page_independently() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    let publisher = key(106);
+    let home = Home::trusting(&[&publisher]).await;
+    let (cid, _) = staged_quiet_set(&home, &publisher, b"a picture").await;
+    let runtime = &home.runtime;
+    let opened = runtime
+        .open_for_page(&home.data(), &cid, PERSON)
+        .await
+        .unwrap();
+    let id = opened.id;
+
+    let app = axum::Router::new()
+        .route(
+            "/api/launch/:id/page/*path",
+            get(crate::api::routes::kept_launch_page_file),
+        )
+        .layer(axum::Extension(home.runtime.clone()));
+
+    for page_name in ["documents", "Documents", "DOCUMENTS"] {
+        runtime.set_kept_launch_page_for_test(&id, page_name);
+        let served = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/launch/{id}/page/{ENTRYPOINT}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(served.status(), StatusCode::NOT_FOUND, "{page_name}");
+        assert!(
+            served.headers().get("x-elastos-launch-page").is_none(),
+            "{page_name}: refused response must not emit launch page header"
+        );
+        let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            b"web_projection_removed: documents",
+            "{page_name}"
+        );
+    }
+
+    for ordinary in ["document", "image-viewer"] {
+        runtime.set_kept_launch_page_for_test(&id, ordinary);
+        let served = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/launch/{id}/page/{ENTRYPOINT}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(served.status(), StatusCode::OK, "{ordinary}");
+        assert_eq!(
+            served
+                .headers()
+                .get("x-elastos-launch-page")
+                .and_then(|value| value.to_str().ok()),
+            Some(ordinary),
+            "{ordinary}"
+        );
+        let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"a page", "{ordinary}");
+    }
+}
+
 /// B2-edit. An ask is inside the bytes the CID names, so an edit to the asks
 /// is an edit to the signed bundle. One more action in the ask gives the
 /// folder another CID; the slot staged under the old CID holds that edited

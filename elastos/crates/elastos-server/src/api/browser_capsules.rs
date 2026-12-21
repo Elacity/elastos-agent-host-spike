@@ -658,7 +658,8 @@ fn viewer_bound_capsule(
     viewer_manifest: &CapsuleManifest,
 ) -> Option<ViewerBoundCapsule> {
     let viewer_typed_frame = viewer_manifest.is_component_capsule();
-    if manifest.role != CapsuleRole::Content
+    if removed_web_projection_name(&manifest.name).is_some()
+        || manifest.role != CapsuleRole::Content
         || manifest.capsule_type != CapsuleType::Data
         || manifest.viewer.as_deref() != Some(viewer)
         || !dir.join(&manifest.entrypoint).is_file()
@@ -892,7 +893,7 @@ fn is_launchable_viewer_capsule(data_dir: &Path, viewer: &str) -> bool {
 }
 
 fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsule> {
-    if REMOVED_WEB_PROJECTIONS.contains(&expected_name) {
+    if removed_web_projection_name(expected_name).is_some() {
         return None;
     }
     let manifest = load_capsule_manifest(dir, expected_name)?;
@@ -1204,6 +1205,73 @@ mod tests {
                 .iter()
                 .any(|capsule| capsule.name == "notes-viewer"),
             "equivalent unlisted web-projection viewer must appear in discovery"
+        );
+    }
+
+    #[test]
+    fn removed_web_projection_content_is_excluded_from_legacy_viewer_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        write_test_wasm_browser_capsule(data, "notes-viewer", "Legacy notes viewer", "viewer");
+        write_test_viewer_capsule(
+            data,
+            "documents",
+            "notes-viewer",
+            "index.html",
+            "Legacy documents content",
+        );
+        write_test_viewer_capsule(
+            data,
+            "ordinary-note",
+            "notes-viewer",
+            "index.html",
+            "Ordinary note content",
+        );
+        fs::write(
+            data.join("capsules/documents/index.html"),
+            "<!doctype html><title>Legacy Docs Content</title>",
+        )
+        .unwrap();
+        fs::write(
+            data.join("capsules/ordinary-note/index.html"),
+            "<!doctype html><title>Ordinary Note</title>",
+        )
+        .unwrap();
+        assert!(
+            load_capsule_manifest(&data.join("capsules/documents"), "documents").is_some(),
+            "documents content fixture must pass manifest validation"
+        );
+
+        let listed = list_viewer_bound_capsules(data, "notes-viewer");
+        assert!(
+            !listed.iter().any(|capsule| capsule.name == "documents"),
+            "removed web projection name must not be listed as legacy viewer content"
+        );
+        assert!(
+            listed.iter().any(|capsule| capsule.name == "ordinary-note"),
+            "ordinary content capsule must still be listed"
+        );
+        assert!(
+            !list_all_viewer_bound_capsules(data)
+                .iter()
+                .any(|capsule| capsule.name == "documents"),
+            "removed web projection name must stay out of combined viewer discovery"
+        );
+        assert!(
+            resolve_viewer_bound_capsule(data, "documents", "notes-viewer").is_none(),
+            "removed web projection name must not resolve as legacy viewer content"
+        );
+        assert!(
+            resolve_viewer_bound_capsule(data, "ordinary-note", "notes-viewer").is_some(),
+            "ordinary content capsule must still resolve"
+        );
+        assert!(
+            viewer_launch_content_name(data, "notes-viewer", "documents").is_none(),
+            "removed web projection name must not resolve as launch content"
+        );
+        assert_eq!(
+            viewer_launch_content_name(data, "notes-viewer", "ordinary-note").as_deref(),
+            Some("ordinary-note")
         );
     }
 
@@ -3309,32 +3377,46 @@ mod tests {
         assert!(resolve_viewer_bound_capsule(data, "bus-content", "bus-viewer").is_none());
 
         fs::write(data.join("config.toml"), "dev_mode = true").unwrap();
-        let listed = list_launchable_browser_capsules_for(data, "darwin-arm64");
-        assert!(["bus-shell", "bus-viewer", "documents"]
-            .iter()
-            .all(|n| listed.iter().any(|c| c.name == *n && c.typed_frame)));
-        assert!(!is_viewer_capsule(data, "bus-viewer"));
-        assert!(resolve_viewer_bound_capsule(data, "bus-content", "bus-viewer").is_some());
-        assert!(list_viewer_bound_capsules(data, "bus-viewer")
-            .iter()
-            .any(|c| c.name == "bus-content"));
-        // Documents requires a selected library URI, never bound content.
-        assert!(resolve_viewer_bound_capsule(data, "doc-content", "documents").is_none());
-        assert!(list_viewer_bound_capsules(data, "documents").is_empty());
+        #[cfg(not(unix))]
+        {
+            // Non-Unix refuses source developer mode, so unadmitted Bus v2 components stay hidden.
+            let hidden = list_launchable_browser_capsules_for(data, "darwin-arm64");
+            assert!(["bus-shell", "bus-viewer", "documents"]
+                .iter()
+                .all(|n| !hidden.iter().any(|c| c.name == *n)));
+            assert!(resolve_viewer_bound_capsule(data, "bus-content", "bus-viewer").is_none());
+            assert!(list_viewer_bound_capsules(data, "bus-viewer").is_empty());
+        }
+        #[cfg(unix)]
+        {
+            let listed = list_launchable_browser_capsules_for(data, "darwin-arm64");
+            assert!(["bus-shell", "bus-viewer", "documents"]
+                .iter()
+                .all(|n| listed.iter().any(|c| c.name == *n && c.typed_frame)));
+            assert!(!is_viewer_capsule(data, "bus-viewer"));
+            assert!(resolve_viewer_bound_capsule(data, "bus-content", "bus-viewer").is_some());
+            assert!(list_viewer_bound_capsules(data, "bus-viewer")
+                .iter()
+                .any(|c| c.name == "bus-content"));
+            // Documents requires a selected library URI, never bound content.
+            assert!(resolve_viewer_bound_capsule(data, "doc-content", "documents").is_none());
+            assert!(list_viewer_bound_capsules(data, "documents").is_empty());
 
-        fs::remove_file(data.join("capsules/bus-shell/bus-shell.component.wasm")).unwrap();
-        assert!(!list_launchable_browser_capsules_for(data, "darwin-arm64")
-            .iter()
-            .any(|c| c.name == "bus-shell"));
-        fs::remove_file(data.join("capsules/bus-viewer/bus-viewer.component.wasm")).unwrap();
-        assert!(resolve_viewer_bound_capsule(data, "bus-content", "bus-viewer").is_none());
+            fs::remove_file(data.join("capsules/bus-shell/bus-shell.component.wasm")).unwrap();
+            assert!(!list_launchable_browser_capsules_for(data, "darwin-arm64")
+                .iter()
+                .any(|c| c.name == "bus-shell"));
+            fs::remove_file(data.join("capsules/bus-viewer/bus-viewer.component.wasm")).unwrap();
+            assert!(resolve_viewer_bound_capsule(data, "bus-content", "bus-viewer").is_none());
 
-        write_test_bus_v2_component(data, "bus-viewer", "viewer");
-        let path = data.join("capsules/bus-viewer/capsule.json");
-        let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        m["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V1_CONTRACT);
-        m["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v1_wit_sha256());
-        fs::write(path, m.to_string()).unwrap();
-        assert!(list_viewer_bound_capsules(data, "bus-viewer").is_empty());
+            write_test_bus_v2_component(data, "bus-viewer", "viewer");
+            let path = data.join("capsules/bus-viewer/capsule.json");
+            let mut m: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            m["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V1_CONTRACT);
+            m["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v1_wit_sha256());
+            fs::write(path, m.to_string()).unwrap();
+            assert!(list_viewer_bound_capsules(data, "bus-viewer").is_empty());
+        }
     }
 }

@@ -11970,10 +11970,15 @@ async fn bus_v2_content_and_capsule_open_launch_through_real_runtime() {
     write_test_viewer_capsule(data, "sample-note", "bus-viewer", "note.md", "Sample note");
     write_test_viewer_capsule(data, "doc-note", "documents", "note.md", "Doc note");
     for targets in [home_launch_targets(data), home_targets(data)] {
-        let note = targets.iter().find(|t| t.target == "sample-note").unwrap();
-        assert_eq!(note.viewer.as_deref(), Some("bus-viewer"));
-        assert_eq!(note.attach_kind, "component");
-        assert!(note.route.is_empty());
+        #[cfg(unix)]
+        {
+            let note = targets.iter().find(|t| t.target == "sample-note").unwrap();
+            assert_eq!(note.viewer.as_deref(), Some("bus-viewer"));
+            assert_eq!(note.attach_kind, "component");
+            assert!(note.route.is_empty());
+        }
+        #[cfg(not(unix))]
+        assert!(!targets.iter().any(|t| t.target == "sample-note"));
         assert!(!targets.iter().any(|t| t.target == "doc-note"));
         let game = targets.iter().find(|t| t.target == "gba-ucity").unwrap();
         assert_eq!(game.attach_kind, "iframe");

@@ -747,3 +747,179 @@ async fn gateway_refuses_a_runtime_page_that_names_a_removed_projection() {
     }
     let _ = runtime;
 }
+
+/// A data capsule named after a removed web projection (`documents`) with an
+/// HTML entrypoint and a legacy viewer must stay out of that viewer's library
+/// and content serving endpoints, while an ordinary sibling content capsule
+/// still lists and serves.
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_viewer_refuses_removed_web_projection_content_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let app = gateway_router(test_state(data));
+
+    // Install a legacy browser viewer plus two HTML content capsules bound to it:
+    // one using the removed name `documents`, and an ordinary sibling control.
+    activate_test_capsule(data, "notes-viewer");
+    let viewer_dir = data.join("capsules/notes-viewer");
+    std::fs::create_dir_all(viewer_dir.join("browser")).unwrap();
+    std::fs::write(
+        viewer_dir.join("browser/index.html"),
+        "<!doctype html><title>Notes Viewer</title>",
+    )
+    .unwrap();
+    std::fs::write(
+        viewer_dir.join("capsule.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema": "elastos.capsule/v1",
+            "name": "notes-viewer",
+            "version": "0.1.0",
+            "description": "Legacy notes viewer",
+            "author": "elastos",
+            "role": "viewer",
+            "type": "wasm",
+            "entrypoint": "notes-viewer.wasm"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    for (name, html) in [
+        (
+            "documents",
+            "<!doctype html><title>Legacy Docs Content</title>",
+        ),
+        (
+            "ordinary-note",
+            "<!doctype html><title>Ordinary Note</title>",
+        ),
+    ] {
+        write_test_viewer_capsule(data, name, "notes-viewer", "index.html", name);
+        std::fs::write(data.join("capsules").join(name).join("index.html"), html).unwrap();
+    }
+
+    let context = bind_device_session_grant(data, &["home", "notes-viewer"]).unwrap();
+    let viewer_token = issue_home_projection_launch_token_with_context(
+        data,
+        "notes-viewer",
+        "notes-viewer",
+        &context,
+    )
+    .unwrap();
+    let docs_token = issue_home_projection_launch_token_with_context(
+        data,
+        "documents",
+        "notes-viewer",
+        &context,
+    )
+    .unwrap();
+    let note_token = issue_home_projection_launch_token_with_context(
+        data,
+        "ordinary-note",
+        "notes-viewer",
+        &context,
+    )
+    .unwrap();
+
+    // Viewer library summary must exclude `documents` and keep `ordinary-note`.
+    let library = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/viewers/notes-viewer/library")
+                .header(HOST, "localhost:61180")
+                .header("origin", "null")
+                .header("x-elastos-home-token", viewer_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(library.status(), StatusCode::OK);
+    let library_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(library.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let items = library_json["items"].as_array().unwrap();
+    assert!(
+        !items.iter().any(|item| item["capsule"] == "documents"),
+        "removed name must not appear in legacy viewer library: {library_json}"
+    );
+    assert!(
+        items.iter().any(|item| item["capsule"] == "ordinary-note"),
+        "ordinary content capsule must appear in legacy viewer library: {library_json}"
+    );
+
+    // Serving `documents` through the legacy viewer must fail under both the
+    // viewer-scoped library token and a direct content-bound token.
+    for (label, token, expected_status, expected_body) in [
+        (
+            "viewer-token",
+            viewer_token.as_str(),
+            StatusCode::UNAUTHORIZED,
+            b"home launch token projection authority mismatch".as_slice(),
+        ),
+        (
+            "direct-token",
+            docs_token.as_str(),
+            StatusCode::NOT_FOUND,
+            b"viewer content capsule not found".as_slice(),
+        ),
+    ] {
+        let refused = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/viewers/notes-viewer/content/documents")
+                    .header(HOST, "localhost:61180")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = refused.status();
+        let bytes = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            (status, bytes.as_ref()),
+            (expected_status, expected_body),
+            "{label}"
+        );
+    }
+
+    // Positive control: the ordinary sibling HTML content serves under both
+    // the viewer-scoped library token and its direct content-bound token.
+    for (label, token) in [
+        ("viewer-token", viewer_token.as_str()),
+        ("direct-token", note_token.as_str()),
+    ] {
+        let served = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/viewers/notes-viewer/content/ordinary-note")
+                    .header(HOST, "localhost:61180")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(served.status(), StatusCode::OK, "{label}");
+        let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            b"<!doctype html><title>Ordinary Note</title>",
+            "{label}"
+        );
+    }
+}
