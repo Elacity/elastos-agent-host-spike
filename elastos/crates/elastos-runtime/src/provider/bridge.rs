@@ -704,6 +704,17 @@ impl AsyncWrite for WorkerChannel {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+impl WorkerChannel {
+    /// Close the worker's stdout pipe and leave stdin open.
+    ///
+    /// The worker's next write on that pipe fails. A split read half does not
+    /// close this pipe while the write half still owns the channel.
+    pub fn close_stdout(&mut self) {
+        self.io.reader = Box::new(tokio::io::empty());
+    }
+}
+
 /// A storage root this start created. Drop removes that directory through the
 /// descriptor opened at creation. A root that already existed stays. A later
 /// name at the same path is a different file, so it is left in place.

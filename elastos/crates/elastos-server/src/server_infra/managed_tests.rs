@@ -1727,6 +1727,10 @@ async fn check_pending_root_failure(close_home: bool) {
     assert_eq!(fs::read(&marker).unwrap(), foreign);
     // Public comes after Local and before Users in ensure_file_backed_roots.
     fs::write(root.join("Public"), b"kept").unwrap();
+    // A concurrent child can retain the descriptor until exec. Like FileLock,
+    // unlock explicitly so the first tick reaches Public instead of sending Pending.
+    let _inherited = lease.try_clone().unwrap();
+    lease.unlock().unwrap();
     drop(lease);
     let (stream, peer) = UnixStream::pair().unwrap();
     if close_home {
