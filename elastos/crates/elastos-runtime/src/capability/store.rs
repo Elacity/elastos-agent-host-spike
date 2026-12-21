@@ -371,8 +371,48 @@ mod tests {
     #[test]
     fn persist_refuses_epoch_symlink_and_leaves_target() {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-        let (d, a) = (tempdir().unwrap(), fs::Permissions::from_mode(0o644));
-        let (p, s, u) = (d.path(), open(d.path()), d.path().join("o"));
+        // 15s supervisor wait; 5s process-group kill+reap cleanup on timeout.
+        const WORKER_ENV: &str = "ELASTOS_STORE_FIFO_W";
+        const WORKER_DIR_ENV: &str = "ELASTOS_STORE_FIFO_DIR";
+        if std::env::var(WORKER_ENV).ok() != Some(std::os::unix::process::parent_id().to_string()) {
+            use {elastos_provider_fence::GroupChild, std::time::Duration, tokio::time::timeout};
+            let dir = tempdir().unwrap();
+            let out = tempfile::NamedTempFile::new().unwrap();
+            let stdout_file = out.reopen().unwrap();
+            let stderr_file = stdout_file.try_clone().unwrap();
+            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "capability::store::tests::persist_refuses_epoch_symlink_and_leaves_target",
+            ])
+            .env(WORKER_ENV, std::process::id().to_string())
+            .env(WORKER_DIR_ENV, dir.path())
+            .stdout(stdout_file)
+            .stderr(stderr_file)
+            .process_group(0);
+            rt(async {
+                let mut child = GroupChild::new(cmd.spawn().unwrap());
+                let wait = timeout(Duration::from_secs(15), child.wait()).await;
+                let Ok(Ok(status)) = wait else {
+                    let kill = child.start_kill();
+                    let reap = timeout(Duration::from_secs(5), child.wait()).await;
+                    let log = fs::read_to_string(out.path()).unwrap_or_default();
+                    panic!(
+                        "fifo worker timed out or failed (wait={wait:?}, kill={kill:?}, reap={reap:?}):\n{log}"
+                    );
+                };
+                let log = fs::read_to_string(out.path()).unwrap_or_default();
+                assert!(
+                    status.success() && log.contains("1 passed"),
+                    "fifo worker failed (status={status:?}):\n{log}"
+                );
+            });
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(WORKER_DIR_ENV).unwrap());
+        let p = dir.as_path();
+        let a = fs::Permissions::from_mode(0o644);
+        let (s, u) = (open(p), p.join("o"));
         let (w, e, t) = (fs::write(&u, "7"), p.join("epoch"), p.join("epoch.tmp"));
         let m = || e.metadata().unwrap().mode() & 0o777 == 0o600 && fs::read(&u).unwrap() == b"7";
         for n in ["epoch", "epoch.tmp", "revoked_tokens"] {
@@ -388,7 +428,15 @@ mod tests {
         }
         assert!(err_is(p, "regular file") && s.advance_epoch() == 1 && fs::remove_file(&e).is_ok());
         assert!(fs::remove_file(p.join("revoked_tokens")).is_ok() && fs::create_dir(&e).is_ok());
-        assert!(rt(s.revoke_token(TokenId::new())).is_err() && err_is(p, "epoch: not a regular"));
+        assert!(
+            rt(s.revoke_token(TokenId::new())).is_err_and(|e| {
+                e.kind() == Id
+                    && e.to_string()
+                        .contains("revoked_tokens.tmp: not a regular file")
+            }),
+            "revoke_token must refuse FIFO temp file"
+        );
+        assert!(err_is(p, "epoch: not a regular"));
     }
     #[cfg(any(unix, windows))]
     #[test]
