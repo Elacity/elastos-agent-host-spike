@@ -91,6 +91,7 @@ use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
 use peer_route::{MAX_REMEMBERED_PEER_TICKETS, REMEMBERED_PEER_TICKET_TTL};
 #[path = "carrier_peer_wire.rs"]
 mod peer_wire;
+pub(crate) use peer_wire::fetch_peer_content;
 #[path = "carrier_topic.rs"]
 mod topic_store;
 pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
@@ -185,19 +186,6 @@ const CARRIER_PEER_SMALL_REPLY_MAX_BYTES: u64 = 1024 * 1024;
 const CARRIER_PROVIDER_REPLY_MAX_BYTES: u64 =
     (64 * 1024 * 1024_u64).div_ceil(3) * 4 + CARRIER_PEER_ENVELOPE_BYTES;
 const _: () = assert!(CARRIER_PROVIDER_REPLY_MAX_BYTES >= GOSSIP_PEEK_MAX_BATCH_BYTES as u64);
-/// Largest whole-content answer: one file of the shared whole-content limit as
-/// base64 stream chunks, plus room for the chunk fields (under 100 bytes per
-/// 64 KiB chunk) and the reply envelope.
-const CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES: u64 =
-    whole_content_reply_bound(elastos_common::MAX_WHOLE_CONTENT_BYTES as u64);
-
-/// The answer bound for one whole file of at most `max_bytes`, as above.
-const fn whole_content_reply_bound(max_bytes: u64) -> u64 {
-    max_bytes
-        .div_ceil(3)
-        .saturating_mul(4)
-        .saturating_add(1024 * 1024)
-}
 /// How long a peer may take to send one complete request line.
 const CARRIER_PEER_LINE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long Runtime waits for an open-ended provider answer. Long model runs
@@ -295,10 +283,10 @@ where
 /// would go past it is refused rather than queued.
 static CARRIER_REPLY_BUDGET: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(256 * 1024 * 1024);
-/// Whole-object content replies running at once, across all peers.
-static CARRIER_CONTENT_REPLY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-/// One whole-object content reply per peer at a time.
-static CARRIER_CONTENT_REPLY_PEERS: std::sync::LazyLock<
+/// Bound simultaneous staging writes to two files, one per peer.
+/// Acquire the peer permit before global capacity, without holding the map lock.
+static STAGING_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static STAGING_PEERS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<[u8; 32], Arc<tokio::sync::Semaphore>>>,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -306,7 +294,7 @@ async fn acquire_content_reply_peer_slot(
     peer: [u8; 32],
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
     let peer_slot = {
-        let mut peers = CARRIER_CONTENT_REPLY_PEERS
+        let mut peers = STAGING_PEERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         peers.retain(|_, slot| Arc::strong_count(slot) > 1);
@@ -318,14 +306,14 @@ async fn acquire_content_reply_peer_slot(
     Ok(peer_slot.acquire_owned().await?)
 }
 
-async fn acquire_content_reply_slots(
+async fn acquire_staging_slots(
     peer: [u8; 32],
 ) -> Result<(
     tokio::sync::OwnedSemaphorePermit,
     tokio::sync::SemaphorePermit<'static>,
 )> {
     let peer_permit = acquire_content_reply_peer_slot(peer).await?;
-    let global = CARRIER_CONTENT_REPLY_SLOTS.acquire().await?;
+    let global = STAGING_SLOTS.acquire().await?;
     Ok((peer_permit, global))
 }
 
@@ -406,7 +394,11 @@ where
     if read as u64 > max {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("Carrier peer line exceeds {max} bytes"),
+            if max == CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES {
+                format!("The reply exceeds {max} bytes.")
+            } else {
+                format!("Carrier peer line exceeds {max} bytes")
+            },
         ));
     }
     Ok(line)
@@ -2639,6 +2631,89 @@ async fn handle_file_connection(
     Ok(())
 }
 
+// Add paths, receipts and typed decisions at the common provider boundary.
+// The primitive retains its read permits through the last payload write.
+struct FileReply<'a, H> {
+    hooks: &'a H,
+    path: String,
+    nonce: Option<&'a str>,
+    decision: std::sync::OnceLock<CarrierProviderDecision>,
+    receipt: std::sync::OnceLock<serde_json::Value>,
+}
+
+#[async_trait::async_trait]
+impl<'s, K, S, R, H> peer_receive::CarrierPeerRequestHooks<K, peer_wire::FileWriter<'s, S>, R>
+    for FileReply<'_, H>
+where
+    K: Copy + Ord + Send + Sync + 'static,
+    S: tokio::io::AsyncWrite + Unpin + Send,
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    H: peer_receive::CarrierPeerRequestHooks<K, S, R>,
+{
+    async fn invoke(
+        &self,
+        registry: Arc<ProviderRegistry>,
+        dir: &Path,
+        source: K,
+        data: &serde_json::Value,
+        transport: &CarrierTransportObservation,
+    ) -> Result<serde_json::Value> {
+        let mut fetch = data.clone();
+        if !self.path.is_empty() {
+            if validate_carrier_content_path(&self.path).is_err() {
+                let _ = self.decision.set(CarrierProviderDecision {
+                    code: "invalid_provider_invocation",
+                });
+                anyhow::bail!("Invalid folder path.");
+            }
+            fetch["request"]["path"] = self.path.clone().into();
+        } else if let Some(nonce) = self.nonce {
+            fetch["request"]["serve_nonce"] = nonce.into();
+        }
+        let mut answer = self
+            .hooks
+            .invoke(registry, dir, source, &fetch, transport)
+            .await?;
+        if answer["ok"] != true || answer["result"]["status"] != "ok" {
+            if let Some(decision) = CarrierProviderDecision::from_response(&answer)
+                .or_else(|| CarrierProviderDecision::from_response(&answer["result"]))
+            {
+                let _ = self.decision.set(decision);
+            }
+        } else if self.nonce.is_some() {
+            if let Some(receipt) = answer.pointer_mut("/result/_runtime_serve_receipt") {
+                let _ = self.receipt.set(receipt.take());
+            }
+        }
+        Ok(answer)
+    }
+
+    async fn finish(&self, send: &mut peer_wire::FileWriter<'s, S>, ack: bool) -> Result<()> {
+        use file_transfer::IDLE_TIMEOUT;
+        if let (false, Some(decision)) = (ack, self.decision.get()) {
+            // The primitive owns the 30 s refusal deadline.
+            let refusal = serde_json::json!({"ok":false,"code":decision.code,
+                "error":"This Home cannot send the content."});
+            write_json_line(send.inner, &refusal).await?;
+        } else if let (true, Some(receipt)) = (ack, self.receipt.get()) {
+            tokio::time::timeout(IDLE_TIMEOUT, write_json_line(send.inner, receipt)).await??;
+        }
+        self.hooks.finish(send.inner, ack).await
+    }
+
+    async fn serve(
+        &self,
+        _: &peer_receive::CarrierPeerRequestContext<'_, Self>,
+        _: K,
+        _: CarrierMessage,
+        _: &mut peer_wire::FileWriter<'s, S>,
+        _: R,
+        _: Vec<u8>,
+    ) -> Result<()> {
+        unreachable!("content stream only")
+    }
+}
+
 async fn handle_file_stream<K, S, R, H>(
     send: &mut S,
     recv: R,
@@ -2646,9 +2721,9 @@ async fn handle_file_stream<K, S, R, H>(
     context: peer_receive::CarrierPeerRequestContext<'_, H>,
 ) -> Result<()>
 where
-    K: Copy + Ord + Send + Sync,
+    K: Copy + Ord + Send + Sync + 'static,
     S: tokio::io::AsyncWrite + Unpin + Send,
-    R: tokio::io::AsyncRead + Unpin + Send,
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
     H: peer_receive::CarrierPeerRequestHooks<K, S, R>,
 {
     let data_dir = context.data_dir;
@@ -2723,7 +2798,23 @@ where
         }
         "content_stream" => {
             anyhow::ensure!(line.ends_with('\n'), "Incomplete request");
-            content_stream::serve::<K, S, R, H>(send, source_endpoint_id, &context, &msg).await?;
+            let mut msg = msg;
+            let reply = FileReply {
+                hooks: context.hooks,
+                path: std::mem::take(&mut msg.path),
+                nonce: msg.data["serve_nonce"].as_str(),
+                decision: Default::default(),
+                receipt: Default::default(),
+            };
+            let wrapped = peer_receive::CarrierPeerRequestContext {
+                data_dir,
+                provider_registry,
+                transport,
+                hooks: &reply,
+            };
+            let mut writer = peer_wire::FileWriter::new(send, Some(&reply.decision));
+            content_stream::serve::<K, _, R, _>(&mut writer, source_endpoint_id, &wrapped, &msg)
+                .await?;
         }
         "content_fetch" => {
             // Only nodes that serve publisher content answer this unscoped read.
@@ -2802,10 +2893,27 @@ where
                 .await?;
                 return Ok(());
             };
+            let mut data = msg.data;
+            let legacy = data["target"] == "content" && data["operation"] == "fetch";
+            if legacy && !limit_legacy_content_read(&mut data["request"]) {
+                let refusal = serde_json::json!({
+                    "ok":false,"code":"invalid_provider_invocation","error":"Invalid file read limit."
+                });
+                return peer_receive::reply::<K, S, R, H>(send, &refusal, context.hooks).await;
+            }
             let response = context
                 .hooks
-                .invoke(registry, data_dir, source_endpoint_id, &msg.data, transport)
+                .invoke(registry, data_dir, source_endpoint_id, &data, transport)
                 .await?;
+            if legacy {
+                let response = if data["request"]["bounded_read"] == true {
+                    peer_wire::bounded_content_line(&response)
+                } else {
+                    peer_wire::legacy_content_line(&response)
+                };
+                send.write_all(&response).await?;
+                return context.hooks.finish(send, false).await;
+            }
             peer_receive::reply::<K, S, R, H>(send, &response, context.hooks).await?;
         }
         "browser_engine_media" | "browser_exit_stream" => {
@@ -3962,8 +4070,10 @@ async fn stage_member_copy(
     let fetch = |path: String| async move {
         // No serve receipt: a member copy is not a counted holder serve.
         fetch_content_via_carrier_provider_invocation(registry, owner, "", cid, &path, None, None)
+            .await?
+            .0
+            .into_bytes()
             .await
-            .map(|(bytes, _, _)| bytes)
     };
     let manifest_bytes = match fetch(crate::content::CONTENT_OBJECT_MANIFEST_PATH.to_string()).await
     {
@@ -4469,12 +4579,20 @@ pub(crate) async fn carrier_provider_invoke_registry(
                         serve_nonce,
                         request.get("cid").and_then(|value| value.as_str()),
                     ) {
-                        if let Ok(bytes) = remote_content_provider_response_bytes(&result) {
+                        let length = result["data"]["data"]
+                            .as_str()
+                            .map(|data| data.trim_end_matches('=').len() * 6 / 8)
+                            .or_else(|| {
+                                remote_content_provider_response_bytes(&result)
+                                    .ok()
+                                    .map(|bytes| bytes.len())
+                            });
+                        if let Some(length) = length {
                             if let Ok(signed) = crate::content::sign_holder_serve_receipt(
                                 signing_key,
                                 cid,
                                 source_endpoint_did,
-                                bytes.len() as u64,
+                                length as u64,
                                 nonce,
                                 now_secs(),
                             ) {
@@ -6371,8 +6489,7 @@ impl CarrierAvailabilityProvider {
         // hands back again. The distinct-DID set alone does not bound that.
         let mut fetch_attempts = 0usize;
         let mut errors = Vec::new();
-        // Every holder failed in transit (deadline, connect, lost stream) and
-        // none refused or answered badly: the caller may try the read again.
+        // A busy holder or a lost connection leaves the read retryable.
         let mut only_transit_failures = true;
         // Every holder asked refused outright and none was left unasked.
         let mut each_holder_refused = true;
@@ -6491,7 +6608,7 @@ impl CarrierAvailabilityProvider {
                             cid,
                             &replica.node_did,
                             FetchResult::Ok,
-                            bytes.len() as u64,
+                            bytes.size(),
                             attempt,
                             serve_nonce.as_deref(),
                             countersignature,
@@ -6512,14 +6629,15 @@ impl CarrierAvailabilityProvider {
                         if !enough {
                             continue;
                         }
-                        return Ok(carrier_fetch_success_response(
-                            &bytes,
+                        return carrier_fetch_success_response(
+                            bytes,
                             &replica.node_did,
                             remote_transfer,
                             cid_verified,
                             &holder_receipts,
                             required_distinct,
-                        ));
+                        )
+                        .await;
                     }
                     Err(err) => {
                         warn!(
@@ -6551,9 +6669,12 @@ impl CarrierAvailabilityProvider {
                         }
                         let mut final_err = err.to_string();
                         let mut in_transit = carrier_read_failed_in_transit(&err);
+                        let mut busy = carrier_read_busy(&err);
                         let mut refused = carrier_read_refused(&err);
                         no_such_file |= carrier_read_not_found(&err);
-                        if let Some(data_dir) = self.data_dir.as_deref() {
+                        // The holder answered on this route. Refreshing its
+                        // ticket cannot free a send slot.
+                        if let Some(data_dir) = self.data_dir.as_deref().filter(|_| !busy) {
                             match refresh_trusted_source_replica_ticket(
                                 data_dir,
                                 &replica.node_did,
@@ -6591,7 +6712,7 @@ impl CarrierAvailabilityProvider {
                                                 cid,
                                                 &replica.node_did,
                                                 FetchResult::Ok,
-                                                bytes.len() as u64,
+                                                bytes.size(),
                                                 attempt,
                                                 serve_nonce.as_deref(),
                                                 countersignature,
@@ -6621,14 +6742,15 @@ impl CarrierAvailabilityProvider {
                                             if !enough {
                                                 continue;
                                             }
-                                            return Ok(carrier_fetch_success_response(
-                                                &bytes,
+                                            return carrier_fetch_success_response(
+                                                bytes,
                                                 &replica.node_did,
                                                 remote_transfer,
                                                 cid_verified,
                                                 &holder_receipts,
                                                 required_distinct,
-                                            ));
+                                            )
+                                            .await;
                                         }
                                         Err(retry_err) => {
                                             warn!(
@@ -6664,6 +6786,7 @@ impl CarrierAvailabilityProvider {
                                             }
                                             final_err = retry_err.to_string();
                                             // Any refusal for this holder keeps it permanent.
+                                            busy = in_transit && carrier_read_busy(&retry_err);
                                             in_transit &=
                                                 carrier_read_failed_in_transit(&retry_err);
                                             refused |= carrier_read_refused(&retry_err);
@@ -6681,7 +6804,9 @@ impl CarrierAvailabilityProvider {
                                 | TrustedSourceBootstrapRefresh::NotConfigured => {}
                             }
                         }
-                        self.record_peer_reputation(&replica.node_did, false).await;
+                        if !busy {
+                            self.record_peer_reputation(&replica.node_did, false).await;
+                        }
                         only_transit_failures &= in_transit;
                         each_holder_refused &= refused;
                         errors.push(final_err);
@@ -6812,23 +6937,50 @@ fn fetch_walk_should_stop(
     candidate_already_tried && tokio::time::Instant::now() >= deadline
 }
 
+#[derive(Debug)]
+enum HolderContent {
+    Inline(Vec<u8>),
+    File(tokio::fs::File, u64),
+}
+
+impl HolderContent {
+    fn size(&self) -> u64 {
+        match self {
+            Self::File(_, size) => *size,
+            Self::Inline(bytes) => bytes.len() as u64,
+        }
+    }
+
+    // Only folder consumers that require an owned slice use this conversion.
+    async fn into_bytes(self) -> Result<Vec<u8>> {
+        match self {
+            Self::Inline(bytes) => Ok(bytes),
+            Self::File(mut file, size) => {
+                let mut bytes = vec![0; size as usize];
+                for piece in bytes.chunks_mut(65536) {
+                    file.read_exact(piece).await?;
+                }
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+type HolderAnswer = (
+    HolderContent,
+    Option<serde_json::Value>,
+    Option<SignedHolderServeReceipt>,
+);
+
 /// A verified empty answer cannot be recorded: `FetchReceipt::Ok` requires
 /// bytes, and a failed receipt cannot say the bytes were verified. Fail the
 /// holder instead. Mode off keeps the empty answer as an ordinary success.
 fn holder_answer_or_empty_failure(
     required_distinct: u8,
-    result: Result<(
-        Vec<u8>,
-        Option<serde_json::Value>,
-        Option<SignedHolderServeReceipt>,
-    )>,
-) -> Result<(
-    Vec<u8>,
-    Option<serde_json::Value>,
-    Option<SignedHolderServeReceipt>,
-)> {
+    result: Result<HolderAnswer>,
+) -> Result<HolderAnswer> {
     match result {
-        Ok((bytes, _, _)) if required_distinct > 0 && bytes.is_empty() => {
+        Ok((bytes, _, _)) if required_distinct > 0 && bytes.size() == 0 => {
             Err(anyhow::anyhow!("holder returned an empty answer"))
         }
         other => other,
@@ -6917,14 +7069,14 @@ fn record_holder_answer(
     Ok(distinct_holder_count(receipts) >= usize::from(required))
 }
 
-fn carrier_fetch_success_response(
-    bytes: &[u8],
+async fn carrier_fetch_success_response(
+    bytes: HolderContent,
     node_did: &str,
     remote_transfer: Option<serde_json::Value>,
     cid_verified: bool,
     receipts: &[FetchReceipt],
     required: u8,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, ProviderError> {
     let mut availability = serde_json::json!({
         "status": "network_available",
         "provider": "carrier-availability",
@@ -6946,13 +7098,21 @@ fn carrier_fetch_success_response(
         availability["receipts"] =
             serde_json::to_value(receipts).unwrap_or(serde_json::Value::Null);
     }
-    serde_json::json!({
-        "status": "ok",
-        "data": {
-            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-            "availability": availability,
+    let mut answer = serde_json::json!({"status":"ok","data":{"availability":availability}});
+    match bytes {
+        HolderContent::File(file, _) => {
+            if let Some(file) = crate::content::hand_off_file(file) {
+                // A direct JSON caller owns the final encoded result.
+                answer["data"]["data"] = crate::content::encode_file(file).await?.into();
+            }
         }
-    })
+        HolderContent::Inline(bytes) => {
+            answer["data"]["data"] = base64::engine::general_purpose::STANDARD
+                .encode(bytes)
+                .into();
+        }
+    }
+    Ok(answer)
 }
 
 /// A refusal that keeps the receipts: the caller sees which peer DIDs served
@@ -6973,6 +7133,30 @@ fn carrier_distinct_holder_error(receipts: &[FetchReceipt], required: u8) -> ser
             "receipts": serde_json::to_value(receipts).unwrap_or(serde_json::Value::Null),
         },
     })
+}
+
+// A 128 KiB line can hold at most 96 KiB of raw bytes before framing.
+// Bound the local read first. The encoder counts the actual envelope.
+fn limit_legacy_content_read(request: &mut serde_json::Value) -> bool {
+    match BoundedContentRead::from_request(request) {
+        Ok(Some(_)) => return true,
+        Err(_) => return false,
+        Ok(None) => {}
+    }
+    let Some(fields) = request.as_object_mut() else {
+        return false;
+    };
+    let cap = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES / 4 * 3;
+    let limit = match fields.get("whole_max_bytes") {
+        None => cap,
+        Some(value) => match value.as_u64() {
+            Some(n @ 1..) => n.min(cap),
+            _ => return false,
+        },
+    };
+    fields.remove("bounded_read");
+    fields.insert("whole_max_bytes".into(), limit.into());
+    true
 }
 
 /// Bound one Content read forwarded to a holder: a closed file range or a
@@ -7047,8 +7231,8 @@ impl BoundedContentRead {
     }
 }
 
-/// The availability error code for a read that every holder failed only in
-/// transit; Content reports it as a typed I/O error the caller may repeat.
+/// The availability error code when every holder was busy or failed in
+/// transit. Content reports a typed I/O error the caller may repeat.
 /// A read of the holders known now answers it unless each holder it asked
 /// refused outright and none was left unasked.
 pub(crate) const CARRIER_FETCH_IN_TRANSIT_CODE: &str = "carrier_fetch_in_transit";
@@ -7059,13 +7243,25 @@ pub(crate) const CARRIER_FETCH_FAILED_CODE: &str = "carrier_fetch_failed";
 /// The availability error code for a read that found no holder to ask.
 pub(crate) const CARRIER_FETCH_NO_HOLDER_CODE: &str = "carrier_fetch_unavailable";
 
-/// A holder read failed on the way (answer deadline, connect failure, lost
-/// stream), not because the holder refused it or answered badly.
-fn carrier_read_failed_in_transit(error: &anyhow::Error) -> bool {
+/// A holder at capacity keeps its reputation and can serve a later read.
+fn carrier_read_busy(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<ProviderError>(),
-        Some(ProviderError::Io(_))
+        Some(ProviderError::Provider(message))
+            if message.rsplit(' ').next() == Some(CARRIER_CONTENT_BUSY)
     )
+}
+
+/// The caller can repeat the read after a transport failure or a busy reply.
+fn carrier_read_failed_in_transit(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<ProviderError>() {
+        Some(ProviderError::Io(_)) => true,
+        Some(ProviderError::Provider(message)) => matches!(
+            message.rsplit(' ').next(),
+            Some(PEER_ROUTE_IN_TRANSIT | CARRIER_CONTENT_BUSY)
+        ),
+        _ => false,
+    }
 }
 
 /// The decisions with which a reachable holder answers a read finally: it
@@ -7111,11 +7307,7 @@ async fn fetch_content_via_carrier_provider_invocation(
     path: &str,
     bound: Option<BoundedContentRead>,
     serve: Option<(&str, &str)>,
-) -> Result<(
-    Vec<u8>,
-    Option<serde_json::Value>,
-    Option<SignedHolderServeReceipt>,
-)> {
+) -> Result<HolderAnswer> {
     validate_content_cid(cid).map_err(anyhow::Error::msg)?;
     validate_carrier_content_path(path).map_err(anyhow::Error::msg)?;
 
@@ -7123,7 +7315,6 @@ async fn fetch_content_via_carrier_provider_invocation(
         "op": "fetch",
         "cid": cid,
         "local_only": true,
-        "transfer": "stream",
     });
     if !path.is_empty() {
         request["path"] = serde_json::Value::String(path.to_string());
@@ -7143,13 +7334,20 @@ async fn fetch_content_via_carrier_provider_invocation(
             .remember_carrier_peer_ticket(holder_did, ticket)
             .await?;
     }
-    let response = registry
-        .invoke_provider(ProviderInvocation {
+    let whole = path.is_empty() && bound.is_none();
+    let transfer = if bound.is_none() {
+        ProviderTransfer::Bytes
+    } else {
+        ProviderTransfer::Stream
+    };
+    request["transfer"] = transfer.as_str().into();
+    let (response, staged) = fetch_peer_content({
+        registry.invoke_provider(ProviderInvocation {
             source: "carrier-availability".to_string(),
             target: "content".to_string(),
             op: "fetch".to_string(),
             request,
-            transfer: ProviderTransfer::Stream,
+            transfer,
             range: None,
             progress: None,
             transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
@@ -7158,13 +7356,19 @@ async fn fetch_content_via_carrier_provider_invocation(
                 reply_wait_ms: None,
             }),
         })
-        .await
-        // Keep the typed cause so availability can tell transit from refusal.
-        .map_err(|err| {
-            let message = format!("Carrier provider invocation failed: {err}");
-            anyhow::Error::new(err).context(message)
-        })?;
+    })
+    .await
+    // Keep the typed cause so availability can tell transit from refusal.
+    .map_err(|err| {
+        let message = format!("Carrier provider invocation failed: {err}");
+        anyhow::Error::new(err).context(message)
+    })?;
 
+    if response["code"] == "cid_mismatch" {
+        return Err(anyhow::Error::new(CarrierHolderCorruptBytes {
+            bytes_received: response["bytes"].as_u64().unwrap_or_default(),
+        }));
+    }
     if response.get("status").and_then(|status| status.as_str()) == Some("error") {
         let message = response
             .get("message")
@@ -7173,22 +7377,25 @@ async fn fetch_content_via_carrier_provider_invocation(
         anyhow::bail!("remote content provider fetch failed: {message}");
     }
     let remote_transfer = response.get("_runtime_transfer").cloned();
-    let bytes = remote_content_provider_response_bytes(&response)?;
+    let bytes = if let Some(file) = staged {
+        let size = file.metadata().await?.len();
+        HolderContent::File(file, size)
+    } else {
+        let bytes = remote_content_provider_response_bytes(&response)?;
+        if whole && !crate::content::verify_carrier_content_cid(cid, &bytes)? {
+            return Err(anyhow::Error::new(CarrierHolderCorruptBytes {
+                bytes_received: bytes.len() as u64,
+            })
+            .context("holder returned bytes for a different CID"));
+        }
+        HolderContent::Inline(bytes)
+    };
     if let Some(bound) = bound {
         anyhow::ensure!(
-            bound.accepts(bytes.len() as u64),
+            bound.accepts(bytes.size()),
             "holder returned {} bytes for a bounded read of {bound:?}",
-            bytes.len()
+            bytes.size()
         );
-    }
-    if path.is_empty()
-        && bound.is_none()
-        && !crate::content::verify_carrier_content_cid(cid, &bytes)?
-    {
-        return Err(anyhow::Error::new(CarrierHolderCorruptBytes {
-            bytes_received: bytes.len() as u64,
-        })
-        .context("holder returned bytes for a different CID"));
     }
     let countersignature = if let Some((requester_did, nonce)) = serve {
         let signed = response.get("_runtime_serve_receipt").and_then(|value| {
@@ -7200,14 +7407,14 @@ async fn fetch_content_via_carrier_provider_invocation(
                 holder_did,
                 cid,
                 requester_did,
-                bytes.len() as u64,
+                bytes.size(),
                 nonce,
             )
             .is_ok()
         });
         if !valid {
             return Err(anyhow::Error::new(CarrierHolderUnsignedServe {
-                bytes_received: bytes.len() as u64,
+                bytes_received: bytes.size(),
             }));
         }
         signed
@@ -10092,6 +10299,9 @@ fn carrier_provider_public_invoke_error(index: usize, err: &anyhow::Error) -> St
     }
     match err.downcast_ref::<CarrierProviderDecision>() {
         Some(decision) => format!("ticket[{index}] {}", decision.code),
+        None if err.is::<CarrierTransportFailure>() => {
+            format!("ticket[{index}] {PEER_ROUTE_IN_TRANSIT}")
+        }
         None => format!("ticket[{index}] invoke failed"),
     }
 }
@@ -10447,10 +10657,12 @@ pub(crate) const CARRIER_PEER_REFUSED: &str = "unauthorized_provider_peer";
 pub(crate) const CARRIER_CONTENT_TOO_LARGE: &str = "content_too_large";
 /// The holder holds the folder and it has no file at the asked path.
 pub(crate) const CARRIER_CONTENT_NOT_FOUND: &str = "content_not_found";
+/// The holder has no free send slot for this request.
+pub(crate) const CARRIER_CONTENT_BUSY: &str = "busy";
 /// A peer-DID call whose stream broke in transit, after the connect.
 pub(crate) const PEER_ROUTE_IN_TRANSIT: &str = "in_transit";
 
-const CARRIER_PROVIDER_DECISION_CODES: [&str; 14] = [
+const CARRIER_PROVIDER_DECISION_CODES: [&str; 15] = [
     "denied",
     "rate_limited",
     "offer_unavailable",
@@ -10461,6 +10673,7 @@ const CARRIER_PROVIDER_DECISION_CODES: [&str; 14] = [
     "provider_registry_unavailable",
     CARRIER_CONTENT_TOO_LARGE,
     CARRIER_CONTENT_NOT_FOUND,
+    CARRIER_CONTENT_BUSY,
     crate::api::gateway::MODEL_AUTHORITY_TIMEOUT_CODE,
     DID_MESSAGE_INBOX_FULL,
     DID_MESSAGE_TOO_LARGE,
@@ -11039,8 +11252,10 @@ pub(crate) mod tests {
         super::fetch_content_via_carrier_provider_invocation(
             registry, holder_did, ticket, cid, path, None, None,
         )
+        .await?
+        .0
+        .into_bytes()
         .await
-        .map(|(bytes, _, _)| bytes)
     }
     use super::*;
     use std::sync::Mutex as StdMutex;
@@ -11285,7 +11500,7 @@ pub(crate) mod tests {
     async fn whole_content_reply_past_the_shared_limit_is_refused_while_reading() {
         #[cfg(unix)]
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let limit = CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES;
+        let limit = CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES;
         let server = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .alpns(vec![CARRIER_ALPN.to_vec()])
             .bind()
@@ -11297,7 +11512,7 @@ pub(crate) mod tests {
             .unwrap();
         let address = wait_for_direct_endpoint_addr(&server).await;
         let server_endpoint = server.clone();
-        // The peer offers one unterminated line of three times the limit and
+        // The peer offers one unterminated line of 64 times the limit and
         // stops when Runtime stops reading.
         let serving = tokio::spawn(async move {
             let connection = server_endpoint.accept().await.unwrap().await.unwrap();
@@ -11306,7 +11521,7 @@ pub(crate) mod tests {
             BufReader::new(recv).read_line(&mut request).await.unwrap();
             let piece = vec![b'a'; 1024 * 1024];
             let mut sent = 0u64;
-            while sent < 3 * limit {
+            while sent < 64 * limit {
                 if send.write_all(&piece).await.is_err() {
                     break;
                 }
@@ -11349,7 +11564,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            sent < 2 * limit,
+            sent < 64 * limit,
             "Runtime stopped reading near the limit, not at the offered size ({sent} bytes sent)"
         );
         server.close().await;
@@ -11382,6 +11597,14 @@ pub(crate) mod tests {
             request: &serde_json::Value,
         ) -> std::result::Result<serde_json::Value, ProviderError> {
             assert_eq!(request["op"], "cat");
+            if request["whole_max_bytes"]
+                .as_u64()
+                .is_some_and(|max| self.bytes.len() as u64 > max)
+            {
+                return Ok(
+                    serde_json::json!({"status":"error","code":"cat_failed","message":elastos_common::WHOLE_CONTENT_TOO_LARGE}),
+                );
+            }
             Ok(serde_json::json!({"status": "ok", "data": {
                 "data": base64::engine::general_purpose::STANDARD.encode(&self.bytes),
             }}))
@@ -12075,7 +12298,7 @@ pub(crate) mod tests {
                 "op": invocation.op.as_str(),
                 "request": request,
             }));
-            if invocation.transfer == ProviderTransfer::Stream {
+            if invocation.op == "fetch" {
                 if let Some((_, delay)) = self
                     .delay_tickets
                     .iter()
@@ -15384,7 +15607,7 @@ pub(crate) mod tests {
                         "data": { "data": base64::engine::general_purpose::STANDARD.encode(file) }
                     }),
                     Some(_) => serde_json::json!({"status":"error","code":"too_large",
-                        "message":"fixture file exceeds whole_max_bytes"}),
+                        "message":elastos_common::WHOLE_CONTENT_TOO_LARGE}),
                     None => serde_json::json!({"status":"error","code":"not_found",
                         "message":"fixture path missing"}),
                 });
@@ -17517,7 +17740,7 @@ pub(crate) mod tests {
                     data_dir,
                     network: None,
                 },
-                None,
+                Some(&elastos_identity::derive_did(&[42; 32]).0),
             )
             .await
         }
@@ -17710,6 +17933,160 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn folder_file_stream_keeps_path_and_size() {
+        let _serial = STREAM_TEST.lock().await;
+        let fixture = peer_did_route_fixture(171, 172).await;
+        let path = "Covers/largePhoto 1:2 🌎.png";
+        let bytes = vec![42; 2 * 1024 * 1024];
+        let reads = Arc::new(StdMutex::new(Vec::new()));
+        let holder = start_content_holder_runtime(
+            173,
+            std::collections::BTreeMap::from([(path.to_string(), bytes.clone())]),
+            reads.clone(),
+        )
+        .await;
+        holder.publish(FIXTURE_CID);
+        let result = fetch_over_real_carrier_for_test(
+            &fixture.local_registry,
+            &holder.did,
+            &holder.ticket,
+            FIXTURE_CID,
+            path,
+        )
+        .await;
+        shutdown_test_carrier_node(holder.node).await;
+        shutdown_test_carrier_node(fixture.remote_node).await;
+        shutdown_test_carrier_node(fixture.local_node).await;
+        let result = result.unwrap();
+        assert_eq!(result.len(), bytes.len());
+        assert_eq!(result, bytes);
+        assert_eq!(reads.lock().unwrap()[0]["path"], path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_folder_and_receipt_over_duplex() {
+        let _serial = STREAM_TEST.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::library::publish_cid_for_test(home.path(), FIXTURE_CID);
+        let bytes = vec![7; 131073];
+        registry
+            .register_sub_provider(
+                "content",
+                Arc::new(crate::content::ContentProvider::new(
+                    home.path().to_owned(),
+                    Arc::downgrade(&registry),
+                )),
+            )
+            .await
+            .unwrap();
+        registry
+            .register_sub_provider(
+                "ipfs",
+                Arc::new(WholeFileIpfsBackend {
+                    bytes: bytes.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        let mut msg =
+            serde_json::json!({"op":"content_stream","cid":FIXTURE_CID,"path":"covers/large.png"});
+        let reply = content_stream_reply(home.path(), &registry, msg.clone()).await;
+        assert_eq!(reply.len(), bytes.len() + 8);
+        assert_eq!(&reply[8..], bytes);
+        msg["path"] = "a/../b".into();
+        let refused = content_stream_reply(home.path(), &registry, msg.clone()).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refused).unwrap()["code"],
+            "invalid_provider_invocation"
+        );
+        msg["path"] = "".into();
+        msg["serve_nonce"] = "1234567890abcdef1234567890abcdef".into();
+        let reply = content_stream_reply(home.path(), &registry, msg).await;
+        let signed: SignedHolderServeReceipt =
+            serde_json::from_slice(&reply[8 + bytes.len()..]).unwrap();
+        assert_eq!(signed.signer_did, elastos_identity::derive_did(&[42; 32]).1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_refusal_keeps_peer_decision() {
+        let _serial = STREAM_TEST.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let reply = content_stream_reply(
+            home.path(),
+            &registry,
+            serde_json::json!({"op":"content_stream","cid":FIXTURE_CID}),
+        )
+        .await;
+        let error: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(error["code"], CARRIER_PEER_REFUSED);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_fetch_limits_provider_read() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::library::publish_cid_for_test(home.path(), FIXTURE_CID);
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        registry
+            .register_sub_provider(
+                "content",
+                Arc::new(RecordingCarrierContentProvider {
+                    requests: requests.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        for mut invalid in [
+            serde_json::Value::Null,
+            serde_json::json!({"whole_max_bytes":0}),
+            serde_json::json!({"whole_max_bytes":"bad"}),
+        ] {
+            assert!(!limit_legacy_content_read(&mut invalid));
+        }
+        let mut range = serde_json::json!({"bounded_read":true,"range":{"start":0,"end":65535}});
+        let original = range.clone();
+        assert!(limit_legacy_content_read(&mut range));
+        assert_eq!(range, original);
+        for (asked, expected) in [(None, 98304), (Some(5), 5), (Some(98305), 98304)] {
+            let mut msg = serde_json::json!({"op":"provider_invoke","source":"content-stream",
+                "target":"content","operation":"fetch","transfer":"bytes",
+                "request":{"cid":FIXTURE_CID,"op":"fetch","transfer":"bytes",
+                 "_runtime_invocation":{"schema":"elastos.provider.invocation/v1","source":"content-stream",
+                 "target":"content","op":"fetch","transfer":"bytes","capability":"provider:content-stream->content:fetch",
+                 "transport":"carrier-provider-plane","carrier":null}}});
+            if asked.is_none() {
+                msg["request"]["bounded_read"] = false.into();
+                let mut bad = msg.clone();
+                bad["request"]["bounded_read"] = true.into();
+                bad["request"]["range"] = serde_json::json!({"start":0,"end":65536});
+                let reply = content_stream_reply(home.path(), &registry, bad).await;
+                let error: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+                assert_eq!(error["code"], "invalid_provider_invocation");
+                assert_eq!(error["error"], "Invalid file read limit.");
+                assert!(requests.lock().unwrap().is_empty());
+            }
+            if let Some(limit) = asked {
+                msg["request"]["whole_max_bytes"] = limit.into();
+            }
+            let reply = content_stream_reply(home.path(), &registry, msg).await;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["ok"],
+                true
+            );
+            assert_eq!(
+                requests.lock().unwrap().last().unwrap()["whole_max_bytes"],
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn content_stream_request_round_trips_over_iroh() {
         let _serial = STREAM_TEST.lock().await;
         let bytes = vec![7; 65537];
@@ -17783,7 +18160,7 @@ pub(crate) mod tests {
         assert_eq!(&reply[8..], bytes);
         let (client, server) = tokio::io::duplex(256);
         let (mut recv, mut send) = tokio::io::split(client);
-        let mut sink = Vec::new();
+        let mut sink = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
         let (_, (length, digest)) = tokio::try_join!(
             serve_duplex(server, home.path(), &registry, 42, StreamHooks::Registry),
             request_content_stream(&mut send, &mut recv, &mut sink, &cid, bytes.len() as u64)
@@ -17791,10 +18168,22 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(length, bytes.len() as u64);
         assert_eq!(digest.as_slice(), Sha256::digest(bytes).as_slice());
+        use crate::content::verified_peer_file;
+        let verified = verified_peer_file(&cid, sink, digest).await.unwrap();
+        let mut file = verified.unwrap();
+        let mut sink = Vec::new();
+        file.read_to_end(&mut sink).await.unwrap();
         assert_eq!(sink, bytes);
+        let wrong = verified_peer_file(&cid, file, [0; 32]).await.unwrap();
+        assert!(wrong.is_none());
         let mut limited = request;
         limited["max_bytes"] = 3.into();
-        assert_stream_refusal(&content_stream_reply(home.path(), &registry, limited).await);
+        let refusal = content_stream_reply(home.path(), &registry, limited).await;
+        assert_stream_refusal(&refusal);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refusal).unwrap()["code"],
+            CARRIER_CONTENT_TOO_LARGE
+        );
     }
 
     fn assert_stream_refusal(reply: &[u8]) {
@@ -18032,12 +18421,13 @@ pub(crate) mod tests {
         shutdown_test_carrier_node(fixture.local_node).await;
     }
 
-    /// A receiving Home's kubo stand-in: `add_bytes` derives the CID from the
+    /// A receiving Home's kubo stand-in: `add_path` derives the CID from the
     /// bytes it is given (CIDv1, raw, sha2-256); `pin` pins only an added CID.
     #[derive(Default)]
     pub(crate) struct ReceiverIpfs {
         pub(crate) added: StdMutex<std::collections::BTreeMap<String, Vec<u8>>>,
         pub(crate) pinned: StdMutex<std::collections::BTreeSet<String>>,
+        pub(crate) imports: StdMutex<Vec<std::path::PathBuf>>,
     }
 
     pub(crate) fn raw_bytes_cid(bytes: &[u8]) -> String {
@@ -18068,11 +18458,12 @@ pub(crate) mod tests {
         ) -> Result<serde_json::Value, ProviderError> {
             let cid = request["cid"].as_str().unwrap_or_default().to_string();
             Ok(match request["op"].as_str() {
-                Some("add_bytes") => {
+                Some("add_path") => {
                     assert_eq!(request["pin"], false, "an import adds unpinned first");
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(request["data"].as_str().unwrap())
-                        .unwrap();
+                    assert!(request.get("data").is_none());
+                    let path = std::path::PathBuf::from(request["path"].as_str().unwrap());
+                    let bytes = std::fs::read(&path).unwrap();
+                    self.imports.lock().unwrap().push(path);
                     let cid = raw_bytes_cid(&bytes);
                     self.added.lock().unwrap().insert(cid.clone(), bytes);
                     serde_json::json!({ "status": "ok", "data": { "cid": cid } })
@@ -18179,7 +18570,7 @@ pub(crate) mod tests {
         let served = served.lock().unwrap().clone();
         assert_eq!(served.len(), 1, "one whole read: {served:?}");
         assert_eq!(served[0]["op"], "cat");
-        assert_eq!(served[0]["_runtime_invocation"]["transfer"], "stream");
+        assert_eq!(served[0]["_runtime_invocation"]["transfer"], "bytes");
         assert_eq!(
             served[0]["whole_max_bytes"],
             crate::content::HOME_SHARED_CONTENT_MAX_BYTES
@@ -19644,18 +20035,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        assert_eq!(bytes, b"carrier provider bytes");
+        assert_eq!(bytes.into_bytes().await.unwrap(), b"carrier provider bytes");
         assert!(countersignature.is_none());
         let remote_transfer = remote_transfer.expect("Carrier invocation must emit transfer");
         assert_eq!(remote_transfer["transport"], "carrier-provider-plane");
         assert_eq!(remote_transfer["source"], "carrier-availability");
         assert_eq!(remote_transfer["target"], "content");
         assert_eq!(remote_transfer["op"], "fetch");
-        assert_eq!(remote_transfer["transfer"], "stream");
-        assert_eq!(
-            remote_transfer["stream"]["schema"],
-            "elastos.provider.stream/v1"
-        );
+        assert_eq!(remote_transfer["transfer"], "bytes");
+        assert!(remote_transfer.get("stream").is_none());
         assert!(!remote_transfer
             .to_string()
             .contains("ticket:internal-secret"));
@@ -19665,7 +20053,7 @@ pub(crate) mod tests {
         assert_eq!(requests[0]["ticket"], "ticket:internal-secret");
         assert_eq!(requests[0]["target"], "content");
         assert_eq!(requests[0]["request"]["local_only"], true);
-        assert_eq!(requests[0]["request"]["transfer"], "stream");
+        assert_eq!(requests[0]["request"]["transfer"], "bytes");
         assert!(requests[0]["request"].get("path").is_none());
         assert!(requests[0]["request"].get("serve_nonce").is_none());
         assert_eq!(
@@ -19674,7 +20062,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             requests[0]["request"]["_runtime_invocation"]["transfer"],
-            "stream"
+            "bytes"
         );
     }
 
@@ -19695,7 +20083,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(bytes, b"carrier provider bytes");
+        assert_eq!(bytes.into_bytes().await.unwrap(), b"carrier provider bytes");
     }
 
     #[tokio::test]
@@ -20532,7 +20920,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(bytes, b"carrier provider bytes");
+        assert_eq!(bytes.into_bytes().await.unwrap(), b"carrier provider bytes");
         assert_eq!(signed.unwrap().signer_did, holder_did);
         let requests = invoker.requests.lock().await;
         assert_eq!(requests[0]["request"]["serve_nonce"], nonce);
@@ -24295,6 +24683,79 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn busy_holder_keeps_reputation_and_read_is_retryable() {
+        let (local, did) = elastos_identity::derive_did(&[151; 32]);
+        let (holder, publisher, stale, live) = holder_tickets_for_secret([77; 32]);
+        let node = iroh::SecretKey::from_bytes(&holder.to_bytes())
+            .public()
+            .to_string();
+        let (gateway, server) = serve_publisher_bootstrap(publisher_bootstrap_document(
+            &live,
+            &node,
+            "publisher",
+            "elastos.carrier.bootstrap/v1",
+        ))
+        .await;
+        let (provider, _, registry, root, cid) = availability_provider_with_trusted_source(
+            stale.clone(),
+            node,
+            publisher,
+            gateway,
+            local,
+            did,
+            vec![],
+        )
+        .await;
+        let invoker = Arc::new(ScriptedHolderInvoker::default());
+        registry.set_carrier_invoker(invoker.clone()).await;
+        let provider = provider.with_discovery_wait(Duration::ZERO);
+        let request = serde_json::json!({"op":"fetch","cid":cid});
+        invoker.failures.lock().unwrap().extend([
+            peer_did_route_failure("busy"),
+            peer_did_route_failure(PEER_ROUTE_IN_TRANSIT),
+            peer_did_route_failure("busy"),
+        ]);
+
+        // A busy reply ends this attempt on the original ticket.
+        let result = provider.send_raw(&request).await.unwrap();
+        assert_eq!(result["code"], "carrier_fetch_in_transit");
+        assert_eq!(invoker.asked.lock().unwrap().len(), 1);
+        assert!(provider.peer_reputation.lock().await.is_empty());
+        assert!(!carrier_peer_reputation_path(root.path()).exists());
+
+        // A later broken stream does refresh. The new route is busy too.
+        let result = provider.send_raw(&request).await.unwrap();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(result["code"], "carrier_fetch_in_transit");
+        assert_eq!(*invoker.asked.lock().unwrap(), [stale.clone(), stale, live]);
+        assert!(provider.peer_reputation.lock().await.is_empty());
+        assert!(!carrier_peer_reputation_path(root.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn busy_holder_leaves_shared_get_retryable() {
+        let registry = ProviderRegistry::new();
+        let invoker = ScriptedHolderInvoker::default();
+        invoker
+            .failures
+            .lock()
+            .unwrap()
+            .push_back(peer_did_route_failure("busy"));
+        registry.set_carrier_invoker(Arc::new(invoker)).await;
+        let result = crate::content::get_shared_content_from_peer(
+            &registry,
+            "peer",
+            &raw_bytes_cid(b"shared"),
+            "File: 🌎",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.as_str(), "sender_offline");
     }
 
     /// GUARD (MARKET C): a read of the holders known now is final only when
