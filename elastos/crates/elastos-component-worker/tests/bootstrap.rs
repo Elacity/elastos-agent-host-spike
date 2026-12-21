@@ -454,6 +454,7 @@ fn v2_bytes(case: &str) -> Vec<u8> {
             .replace("local.get $stream", "i32.const 0"),
         // The same callable clock import runs in v2_sleep_past_the_run_deadline_returns.
         "import" => include_str!("../../../tests/fixtures/components/v2-sleep.wat").to_owned(),
+        "proxy" => include_str!("../../../tests/fixtures/components/v2-journey.wat").to_owned(),
         "parked" | "broken_pipe" => return wat::parse_str(source).unwrap(),
         _ => panic!("unknown v2 case {case}"),
     };
@@ -709,6 +710,9 @@ where
     close(channel);
     let mut run = record("run", 2);
     run["bus"] = json!(bus);
+    if case == "proxy" {
+        run["op"] = json!("run_proxied");
+    }
     write_load(channel, run).await;
 }
 
@@ -778,4 +782,106 @@ async fn worker_v2_lifecycle() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn worker_v2_proxy() {
+    let wire = ["binding", "direction", "version", "extra", "replay"];
+    let limits = ["overflow", "oversize"];
+    let calls = ["returned", "stopped", "wrong_id", "envelope", "eof"];
+    for case in calls.into_iter().chain(wire).chain(limits) {
+        let bound = Duration::from_secs(20);
+        tokio::time::timeout(bound, proxy_case(case)).await.unwrap();
+    }
+}
+
+async fn proxy_case(case: &str) {
+    use serde_json::json;
+    use tokio::io::AsyncReadExt;
+    let success = matches!(case, "returned" | "stopped");
+    let (mut child, input, output) = ready_worker().await;
+    let mut channel = tokio::io::join(output, input);
+    loaded_then(&mut channel, 2, "proxy", |_| {}).await;
+    let size = channel.read_u32().await.ok();
+    assert!(size.is_some(), "expected GuestReady, got {size:?}");
+    assert!((1..=1024).contains(&size.unwrap()));
+    let mut body = vec![0; size.unwrap() as usize];
+    channel.read_exact(&mut body).await.unwrap();
+    let mut ready: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ready["op"], "guest_ready");
+    let mut send = |op: &str, data: serde_json::Value| {
+        ready["seq"] = json!(ready["seq"].as_u64().unwrap() + 1);
+        ready["op"] = json!(op);
+        let mut msg = ready.clone();
+        let fields = msg.as_object_mut().unwrap();
+        fields.extend(data.as_object().unwrap().clone());
+        msg
+    };
+    for id in 1..=4 {
+        let call = read_loaded(&mut channel).await;
+        assert_eq!(call["op"], "bridge_call", "{case} {id} {call}");
+        assert_eq!(call["call_id"], id);
+        assert_eq!(call["seq"], id + 2);
+        let line: serde_json::Value = serde_json::from_str(call["line"].as_str().unwrap()).unwrap();
+        let response = if id == 1 {
+            json!({"type":"capability_token","token":"g"})
+        } else {
+            assert_eq!(line["request"]["token"], "g");
+            json!({"type":"resource_result","audit":"read","use_spent":true,
+                        "result":{"status":"ok","data":{"content":{"b64":"iVBORw0KGgo="}}}})
+        };
+        if case == "eof" {
+            break;
+        }
+        if case == "overflow" {
+            for _ in 0..33 {
+                let event = send("deliver_event", json!({"event":"opened"}));
+                write_load(&mut channel, event).await;
+            }
+            break;
+        }
+        if case == "oversize" {
+            use tokio::io::AsyncWriteExt;
+            channel.write_u32(65537).await.unwrap();
+            break;
+        }
+        let call_id = if case == "wrong_id" { 9 } else { id };
+        let raw = json!({"id":if case == "envelope" {2} else {1}, "response":response});
+        let payload = json!({"call_id":call_id,"response":raw.to_string()});
+        let mut reply = send("bridge_reply", payload);
+        match case {
+            "direction" => reply = call,
+            "replay" => reply["seq"] = json!(2),
+            "binding" => reply["generation"] = json!(2),
+            "version" => reply["v"] = json!(1),
+            "extra" => reply["other"] = json!(true),
+            _ => {}
+        }
+        write_load(&mut channel, reply).await;
+        if !success {
+            break;
+        }
+    }
+    if success {
+        let frame = read_loaded(&mut channel).await;
+        assert_eq!(frame["op"], "present_frame", "{frame}");
+        assert_eq!(frame["frame"]["revision"], frame["revision"]);
+        assert_eq!(frame["frame"]["nodes"][0]["empty"], false);
+        write_load(&mut channel, send("revoke_grant", json!({"grant":"g"}))).await;
+        let last = if case == "stopped" {
+            send("stop", json!({}))
+        } else {
+            send("deliver_event", json!({"event":{"pressed":"A: 🦀"}}))
+        };
+        write_load(&mut channel, last).await;
+        let end = read_loaded(&mut channel).await;
+        assert_eq!(end["outcome"], case, "{end}");
+        assert_eq!(end["seq"], 8);
+    }
+    if case != "eof" {
+        assert_eq!(channel.read(&mut [0]).await.unwrap(), 0);
+    }
+    drop(channel);
+    let exit = child.wait().await.unwrap().code();
+    assert_eq!(exit, Some(i32::from(!success)), "{case}");
 }

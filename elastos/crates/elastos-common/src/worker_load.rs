@@ -167,7 +167,7 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
     let specific: &[&str] = match op {
         "load" => &["index", "chunk", "admitted"],
         "loaded" | "stop" | "guest_ready" => &["digest"],
-        "run" => &["digest", "bus"],
+        "run" | "run_proxied" => &["digest", "bus"],
         "ended" => &["digest", "outcome"],
         _ => return Err(WireError::Field("op")),
     };
@@ -225,9 +225,12 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
             }
             check_digest(fields)?;
             match op {
-                "run" => {
+                "run" | "run_proxied" => {
                     let bus = number(fields, "bus")?;
-                    if !(2..=total + 1).contains(&seq) || !matches!(bus, 1 | 2) {
+                    if !(2..=total + 1).contains(&seq)
+                        || !matches!(bus, 1 | 2)
+                        || (op == "run_proxied" && bus != 2)
+                    {
                         return Err(WireError::Field("run"));
                     }
                 }
@@ -340,6 +343,41 @@ impl Load {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Run {
+    Sealed(u64),
+    Proxied(u64),
+}
+
+/// Only an explicit run_proxied switches the admitted stream to v2 framing.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Proxy {
+    GuestReady {},
+    BridgeCall { call_id: u64, line: String },
+    PresentFrame { revision: u64, frame: Value },
+    Ended { outcome: Outcome },
+    BridgeReply { call_id: u64, response: String },
+    DeliverEvent { event: Input },
+    RevokeGrant { grant: String },
+    Stop {},
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Input {
+    Opened,
+    Closed,
+    Pressed(String),
+    TextSubmitted((String, String)),
+    TabSelected(String),
+    Confirmed(String),
+    ToggleChanged((String, bool)),
+    SelectChanged((String, String)),
+    UserInput(Vec<u8>),
+    Message(Vec<u8>),
+}
+
 impl Loaded {
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
         let record = record(body, "loaded")?;
@@ -372,6 +410,41 @@ impl Loaded {
             return Err(WireError::Field("lifecycle binding"));
         }
         Ok(())
+    }
+
+    pub fn run_mode(&self, body: &[u8], chunks: u64) -> Result<Run, WireError> {
+        if let Ok(fields) = record(body, "run_proxied") {
+            self.check(&fields, chunks.saturating_add(1))?;
+            return Ok(Run::Proxied(chunks + 2));
+        }
+        self.run_bus(body, chunks).map(Run::Sealed)
+    }
+
+    pub fn write_proxy(&self, out: &mut impl Write, seq: u64, msg: Proxy) -> Result<(), WireError> {
+        let mut body = self.control("", seq);
+        body["v"] = 2.into();
+        if let Value::Object(fields) = serde_json::to_value(msg)? {
+            body.as_object_mut().unwrap().extend(fields);
+        }
+        let bytes = serde_json::to_vec(&body)?;
+        check_length(bytes.len())?;
+        screen_json(&bytes)?;
+        out.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        out.write_all(&bytes)?;
+        Ok(())
+    }
+
+    pub fn read_proxy(&self, body: &[u8], seq: u64) -> Result<Proxy, WireError> {
+        check_length(body.len())?;
+        screen_json(body)?;
+        let mut fields: Map<String, Value> = serde_json::from_slice(body)?;
+        check_digest(&fields)?;
+        self.check(&fields, seq)?;
+        if number(&fields, "v")? != 2 {
+            return Err(WireError::Field("v"));
+        }
+        fields.retain(|k, _| k == "op" || (k != "digest" && !COMMON_FIELDS.contains(&k.as_str())));
+        Ok(serde_json::from_value(Value::Object(fields))?)
     }
 
     pub fn run_bus(&self, body: &[u8], chunks: u64) -> Result<u64, WireError> {

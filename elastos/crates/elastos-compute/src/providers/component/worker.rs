@@ -1,14 +1,16 @@
 //! Single-use engine entry for the confined worker.
+use super::v2::elastos::bus::types::Event;
 use super::{
     ActivationOutcome, ComponentProvider, ComponentState, EngineProfile, Linker, V2End,
     V2RunControl, V2_FUEL_SLICE,
 };
-use elastos_common::worker_load::Outcome;
+use elastos_common::worker_load::{Input, Outcome, Proxy};
 use elastos_common::ElastosError;
+use std::collections::HashMap;
 use std::io;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::component::Component;
@@ -80,7 +82,127 @@ fn run_with_state(
     )
 }
 
+pub type Inbox = Box<dyn Fn(Proxy) -> io::Result<()> + Send>;
+
+pub(super) struct Port {
+    pub(super) send: Box<dyn Fn(Proxy) + Send + Sync>,
+    replies: Mutex<HashMap<u64, oneshot::Sender<String>>>,
+    next: AtomicU64,
+    pub(super) queued: AtomicUsize,
+}
+
+impl Port {
+    fn new(send: impl Fn(Proxy) + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            send: Box::new(send),
+            replies: Mutex::default(),
+            next: AtomicU64::new(1),
+            queued: AtomicUsize::new(0),
+        })
+    }
+
+    async fn call(&self, line: &str) -> super::HostAnswer {
+        let (tx, rx) = oneshot::channel();
+        let call_id = self.next.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pending = self.replies.lock().unwrap();
+            pending.retain(|_, tx| !tx.is_closed());
+            if pending.len() >= 8 {
+                return Ok(r#"{"id":1,"response":{"type":"error","code":"unavailable","message":"Eight worker calls are pending"}}"#.into());
+            }
+            pending.insert(call_id, tx);
+        }
+        let line = line.to_owned();
+        (self.send)(Proxy::BridgeCall { call_id, line });
+        rx.await.map_err(|_| "stopped".into())
+    }
+
+    fn connect(
+        self: &Arc<Self>,
+        state: &mut ComponentState,
+        events: mpsc::UnboundedSender<Event>,
+    ) -> Inbox {
+        state.port = Some(self.clone());
+        state.sealed = false;
+        let bridge = self.clone();
+        state.async_hostcall = Some(Arc::new(move |line, _, _| {
+            let port = bridge.clone();
+            Box::pin(async move { port.call(line).await })
+        }));
+        let port = self.clone();
+        let stop = state.stop_requested.clone();
+        let wake = state.wake.clone();
+        let grants = state.grants.clone();
+        let frames = state.frames.clone();
+        let id = state.capsule_id.clone();
+        Box::new(move |msg| {
+            let invalid = io::ErrorKind::InvalidData;
+            let event = match msg {
+                Proxy::Stop {} => {
+                    super::raise_flag(&stop, &wake);
+                    return Ok(());
+                }
+                Proxy::BridgeReply { call_id, response } => {
+                    let answer = serde_json::from_str::<super::ResponseEnvelope>(&response);
+                    if !answer.is_ok_and(|answer| answer.id == 1) {
+                        return Err(invalid.into());
+                    }
+                    let reply = port.replies.lock().unwrap().remove(&call_id);
+                    let tx = reply.ok_or(invalid)?;
+                    return tx.send(response).map_err(|_| invalid.into());
+                }
+                Proxy::RevokeGrant { grant } => Event::GrantRevoked(grant),
+                Proxy::DeliverEvent { event } => match event {
+                    Input::Opened => Event::Opened,
+                    Input::Closed => Event::Closed,
+                    Input::Pressed(v) => Event::Pressed(v),
+                    Input::TextSubmitted(v) => Event::TextSubmitted(v),
+                    Input::TabSelected(v) => Event::TabSelected(v),
+                    Input::Confirmed(v) => Event::Confirmed(v),
+                    Input::ToggleChanged(v) => Event::ToggleChanged(v),
+                    Input::SelectChanged(v) => Event::SelectChanged(v),
+                    Input::UserInput(v) => Event::UserInput(v),
+                    Input::Message(v) => Event::Message(v),
+                },
+                _ => return Err(invalid.into()),
+            };
+            // One stdin producer. Apply revocation before the next reply, even
+            // if the guest never polls. The stream releases one slot per read.
+            if port.queued.load(Ordering::Acquire) >= 32 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            super::note_delivered_event(&grants, &frames, &id, &event);
+            port.queued.fetch_add(1, Ordering::Release);
+            events.send(event).map_err(|_| invalid.into())
+        })
+    }
+}
+
+pub fn run_v2_proxied(
+    bytes: Vec<u8>,
+    ready: std::sync::mpsc::SyncSender<Inbox>,
+    send: impl Fn(Proxy) + Send + Sync + 'static,
+) -> io::Result<()> {
+    let port = Port::new(send);
+    let outcome = run_v2(bytes, Some(port.clone()), |input| {
+        let closed = io::ErrorKind::BrokenPipe;
+        ready.send(input.ok_or(closed)?).map_err(|_| closed)?;
+        (port.send)(Proxy::GuestReady {});
+        Ok(())
+    })?;
+    (port.send)(Proxy::Ended { outcome });
+    Ok(())
+}
+
 pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> io::Result<Outcome> {
+    run_v2(bytes, None, |_| ready())
+}
+
+fn run_v2(
+    bytes: Vec<u8>,
+    port: Option<Arc<Port>>,
+    ready: impl FnOnce(Option<Inbox>) -> io::Result<()>,
+) -> io::Result<Outcome> {
     #[cfg(feature = "test-hooks")]
     let prove_stop_grace = bytes
         .windows(STOP_GRACE_MARKER.len())
@@ -104,10 +226,20 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut linker = Linker::new(&engine);
-    if linker.instance("elastos:bus/types@2.0.0").is_err() {
+    let linked = if port.is_some() {
+        use super::{v2::ProductCapsuleV2, HasSelf};
+        ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)
+    } else {
+        linker.instance("elastos:bus/types@2.0.0").map(|_| ())
+    };
+    if linked.is_err() {
         return Ok(Outcome::Trapped);
     }
-    let state = sealed_state();
+    let mut state = sealed_state();
+    let wake = state.wake.clone();
+    let (events, receiver) = mpsc::unbounded_channel();
+    let mut keep = Some(events);
+    let input = port.map(|port| port.connect(&mut state, keep.take().unwrap()));
     let limited = Arc::new(AtomicBool::new(false));
     let control = V2RunControl {
         exit_order: None,
@@ -136,13 +268,11 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
     let stop = control.stop_requested.clone();
     let cancel = control.cancel_requested.clone();
     let deadline = control.stop_deadline_elapsed.clone();
-    // Dropping the sender would close the stream under a parked guest.
-    let (_events, receiver) = mpsc::unbounded_channel();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
     let (started, start) = oneshot::channel();
-    let task = rt.spawn(ComponentProvider::run_v2_linked(
+    let mut task = rt.spawn(ComponentProvider::run_v2_linked(
         engine,
         component,
         state,
@@ -158,9 +288,9 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         },
     ));
     rt.block_on(async {
-        // The caller owns the locked stdout. Keep run suspended until the flush succeeds.
+        // Keep run suspended until the GuestReady flush succeeds.
         if let Ok(flushed) = start.await {
-            ready()?;
+            ready(input)?;
             // GuestReady is already flushed. The first sleep lets the test
             // start its clock. The second sleep is the stop grace, in full.
             #[cfg(feature = "test-hooks")]
@@ -170,7 +300,20 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
             }
             flushed.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
         }
-        let result = task.await;
+        let result = tokio::select! {
+            result = &mut task => result,
+            _ = super::wait_for_flag(&stop, &cancel, &wake) => {
+                // The 200 ms grace is shorter than the 2 s host deadline.
+                if let Ok(result) = tokio::time::timeout(super::V2_STOP_GRACE, &mut task).await {
+                    result
+                } else {
+                    deadline.store(true, Ordering::Release);
+                    super::raise_flag(&cancel, &wake);
+                    task.abort();
+                    task.await
+                }
+            }
+        };
         let stop_armed = stop.load(Ordering::Acquire);
         let cancel_armed = cancel.load(Ordering::Acquire);
         let deadline_armed = deadline.load(Ordering::Acquire);
@@ -267,6 +410,23 @@ mod tests {
     use super::super::V2End;
     use super::{cancellation, guest_end};
     use elastos_common::worker_load::Outcome;
+
+    #[test]
+    fn ninth_pending_call_is_refused() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let port = super::Port::new(|_| {});
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut calls = [(); 9].map(|_| Box::pin(port.call("ask")));
+        for call in &mut calls[..8] {
+            assert!(call.as_mut().poll(&mut cx).is_pending());
+        }
+        let std::task::Poll::Ready(Ok(raw)) = calls[8].as_mut().poll(&mut cx) else {
+            panic!()
+        };
+        let reply: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["response"]["code"], "unavailable");
+    }
 
     #[test]
     fn only_linux_workers_copy_static_memory() {

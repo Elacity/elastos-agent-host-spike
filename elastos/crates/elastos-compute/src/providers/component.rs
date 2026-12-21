@@ -471,6 +471,7 @@ const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
 const BOOK_CLOSED: &str = "the grant book is closed";
 
 struct ComponentState {
+    port: Option<Arc<worker::Port>>,
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
@@ -2408,6 +2409,9 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                 close_wait_loan(&self.4, &mut store);
                 // Epochs that passed while the guest was parked are not ticks.
                 store.set_epoch_deadline(1);
+                if let Some(port) = &store.data().port {
+                    port.queued.fetch_sub(1, Ordering::Release);
+                }
                 let (event, selector) = guest_selector(event);
                 if selector {
                     let queued = &store.data().queued_selectors;
@@ -3610,6 +3614,7 @@ impl ComponentState {
         principal_id: Option<String>,
     ) -> Self {
         Self {
+            port: None,
             sealed: false,
             hostcall,
             launch: LaunchContext {
@@ -3947,6 +3952,10 @@ impl ComponentState {
             .map_err(|_| V2BusError::Unavailable("frame revisions exhausted".into()))?;
         let mut frame = frame;
         frame.revision = revision;
+        let update = self.port.as_ref().map(|port| {
+            let bytes = crate::providers::bus2_ui::encode_frame(&frame);
+            (port, serde_json::from_slice(&bytes).expect("encoded frame"))
+        });
         let first = frames
             .insert(
                 self.capsule_id.clone(),
@@ -3959,6 +3968,11 @@ impl ComponentState {
             )
             .is_none();
         drop(frames);
+        drop(book);
+        if let Some((port, frame)) = update {
+            use elastos_common::worker_load::Proxy;
+            (port.send)(Proxy::PresentFrame { revision, frame });
+        }
         // The first stored frame tells the guest the surface opened.
         if let Some(events) = self.ui_events.as_ref().and_then(|weak| weak.upgrade()) {
             if first {

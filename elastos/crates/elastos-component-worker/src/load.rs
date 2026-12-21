@@ -46,7 +46,7 @@ fn set_stdin_nonblocking_fd() -> i64 {
     }
 }
 
-pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
+pub fn serve(input: StdinLock<'_>, mut output: impl Write + Send + 'static) -> io::Result<()> {
     let mut input = PipeReader {
         input,
         deadline: Some(Instant::now() + FRAME_TIME),
@@ -82,7 +82,7 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
         .ok_or(io::ErrorKind::UnexpectedEof)?;
     let bus = custody
         .loaded
-        .run_bus(&body, custody.next_index)
+        .run_mode(&body, custody.next_index)
         .map_err(wire_error)?;
     resident::run(custody.bytes, custody.loaded, bus, output)
 }

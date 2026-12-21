@@ -10,7 +10,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-pub use component::worker::{run_v1, run_v2_guest};
+pub use component::worker::{run_v1, run_v2_guest, run_v2_proxied, Inbox};
 #[cfg(feature = "test-hooks")]
 pub use component::worker::{run_v1_epoch_test, STOP_GRACE_MARKER};
 #[cfg(test)]

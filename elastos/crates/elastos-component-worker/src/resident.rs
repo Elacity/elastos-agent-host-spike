@@ -1,20 +1,54 @@
 use super::{wire_error, PipeReader};
-use elastos_common::worker_load::{Event, Loaded};
+use elastos_common::worker_load::{read_frame, Event, Loaded, Proxy, Run};
+use elastos_compute::providers::{run_v2_proxied, Inbox};
 use std::io::{self, BufRead, Read, Write};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 // The watcher must answer before GuestReady. A blocked read never does, and
 // `recv` with no deadline then waits until the process is killed.
 const START_WAIT: Duration = Duration::from_secs(5);
 
+fn listen(
+    mut pipe: PipeReader<'_>,
+    loaded: &Loaded,
+    mode: Run,
+    ready: mpsc::Receiver<Inbox>,
+) -> io::Result<()> {
+    let mut first = [0];
+    pipe.read_exact(&mut first)?;
+    let Run::Proxied(mut seq) = mode else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    let deliver = ready.try_recv().map_err(|_| io::ErrorKind::InvalidData)?;
+    loop {
+        // Idle is unbounded. Once started, one 64 KiB frame has 5 seconds.
+        pipe.deadline = Some(std::time::Instant::now() + super::FRAME_TIME);
+        let body = read_frame(&mut first.as_slice().chain(&mut pipe))
+            .map_err(wire_error)?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        let message = loaded.read_proxy(&body, seq).map_err(wire_error)?;
+        let stop = matches!(message, Proxy::Stop {});
+        deliver(message)?;
+        if stop {
+            return Ok(());
+        }
+        seq = seq.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+        pipe.deadline = None;
+        pipe.read_exact(&mut first)?;
+    }
+}
+
 pub(super) fn run(
     bytes: Vec<u8>,
     loaded: Loaded,
-    bus: u64,
-    mut output: impl Write,
+    mode: Run,
+    mut output: impl Write + Send + 'static,
 ) -> io::Result<()> {
-    // Take over stdin (including any buffered bytes) before compiling. Until
-    // Stop is supported, either a byte or loss of Home terminates the worker.
+    // The watcher owns all read-ahead. Only a proxied run receives an inbox.
+    let loaded = Arc::new(loaded);
+    let binding = loaded.clone();
+    let (open, inbox) = mpsc::sync_channel(1);
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     std::thread::Builder::new().spawn(move || {
         let mut input = std::io::stdin().lock();
@@ -23,11 +57,13 @@ pub(super) fn run(
         // A dropped receiver means the start already failed closed. Do not
         // block on the pipe after that, or this thread keeps the process up.
         if tx.send(probed).is_ok() && idle {
-            let _ = PipeReader {
+            let pipe = PipeReader {
                 input,
                 deadline: None,
+            };
+            if listen(pipe, &binding, mode, inbox).is_ok() {
+                return;
             }
-            .read(&mut [0]);
         }
         std::process::exit(1);
     })?;
@@ -42,6 +78,17 @@ pub(super) fn run(
         }
     }
 
+    let Run::Sealed(bus) = mode else {
+        let stream = Mutex::new((2u64, output));
+        return run_v2_proxied(bytes, open, move |msg| {
+            let mut stream = stream.lock().unwrap();
+            let (seq, out) = &mut *stream;
+            if loaded.write_proxy(out, *seq, msg).is_err() || out.flush().is_err() {
+                std::process::exit(1);
+            }
+            *seq += 1;
+        });
+    };
     let mut send = |seq, event| {
         loaded
             .write_event(&mut output, seq, event)
