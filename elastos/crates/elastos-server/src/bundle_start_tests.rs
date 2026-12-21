@@ -7616,6 +7616,20 @@ int main(void) {
         legacy_slot: bool,
         adjust: impl FnOnce(&mut serde_json::Value),
     ) -> (Home, String) {
+        let (home, source) = fixture_source(executable, shutdown, adjust).await;
+        let cid = if legacy_slot {
+            legacy_provider_slot(&home, source)
+        } else {
+            home.stage(&source, &key(144)).await
+        };
+        (home, cid)
+    }
+
+    async fn fixture_source(
+        executable: bool,
+        shutdown: &str,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (Home, PathBuf) {
         let publisher = key(144);
         let home = Home::trusting(&[&publisher]).await;
         trust(&home, &[&publisher]).await;
@@ -7736,31 +7750,31 @@ int main(void) {
         } else {
             b"invalid executable: refusal must precede spawn".to_vec()
         };
-        let manifest = manifest.to_string();
-        let cid = if legacy_slot {
-            // This provider was stored before staging checked its dependency
-            // closure. Give it the same pending request as ordinary staging.
-            use crate::bundle_admission::{admit_bundle_manifest, walk_folder};
-            let cid = home.plant_slot("approved", &manifest, &binary, &publisher);
-            let slot = bundle_slot(&home.data(), &cid.parse().unwrap());
-            let walked = walk_folder(&slot, BUNDLE_WALK_BUDGET).unwrap();
-            let admitted = admit_bundle_manifest(&walked.bundle).unwrap();
-            install::stage_provider(
-                &home.data(),
-                &cid,
-                &did(&publisher.verifying_key()),
-                &admitted.surface,
-                Some(&admitted.manifest.name),
-                admitted.kind,
-                || Ok(()),
-            )
-            .unwrap();
-            cid
-        } else {
-            let source = home.bundle("approved", &manifest, &binary);
-            home.stage(&source, &publisher).await
-        };
-        (home, cid)
+        let source = home.bundle("approved", &manifest.to_string(), &binary);
+        (home, source)
+    }
+
+    // Restore a signed slot from before staging checked records and pinned dependencies.
+    fn legacy_provider_slot(home: &Home, source: PathBuf) -> String {
+        use crate::bundle_admission::{admit_bundle_manifest, walk_folder};
+        let publisher = key(144);
+        let cid = bundle_cid(&source).unwrap();
+        let slot = bundle_slot(&home.data(), &cid.parse().unwrap());
+        plant_signature(&home.data(), &cid, &publisher);
+        fs::rename(source, &slot).unwrap();
+        let walked = walk_folder(&slot, BUNDLE_WALK_BUDGET).unwrap();
+        let admitted = admit_bundle_manifest(&walked.bundle).unwrap();
+        install::stage_provider(
+            &home.data(),
+            &cid,
+            &did(&publisher.verifying_key()),
+            &admitted.surface,
+            Some(&admitted.manifest.name),
+            admitted.kind,
+            || Ok(()),
+        )
+        .unwrap();
+        cid
     }
 
     async fn approve(home: &Home, cid: &str) {
@@ -8846,6 +8860,112 @@ int main(void) {
             before,
             "a refused update re-signed or stored a successor grant"
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn approved_record_fixture(
+        scheme: &str,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (Home, String) {
+        let (home, source) = fixture_source(true, "clean", |manifest| {
+            manifest["provides"] = format!("elastos://{scheme}/*").into();
+            manifest["authority"]["capabilities"][0]["resource"] =
+                format!("elastos://{scheme}/*").into();
+        })
+        .await;
+        let binary = fs::read(source.join(ENTRYPOINT)).unwrap();
+        let publisher = key(144);
+        let mut record = serde_json::json!({
+            "schema": "elastos.module.v1", "name": "example-provider",
+            "creator_did": did(&publisher.verifying_key()),
+            "module_sha256": sha256_hex(&binary), "dependencies": [],
+        });
+        adjust(&mut record);
+        if record.get("signature").is_none() {
+            record["signature"] =
+                sign_by_hand(&publisher, "elastos.module.v1", &record.to_string()).into();
+        }
+        fs::write(source.join("record.json"), record.to_string()).unwrap();
+        let cid = legacy_provider_slot(&home, source);
+        approve(&home, &cid).await;
+        (home, cid)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn approved_provider_rechecks_the_root_record_before_spawn() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let scheme = "root-record-refusal";
+        for (field, value, reason) in [
+            ("signature", "00".repeat(64).into(), "bad signature"),
+            (
+                "dependencies",
+                serde_json::json!([{"name":"other","sha256":"0".repeat(64)}]),
+                "dependency list mismatch",
+            ),
+        ] {
+            let (home, cid) = approved_record_fixture(scheme, |record| record[field] = value).await;
+            let data = home.data();
+            let grants = data.join("ElastOS/System/Auth/provider-install-grants.json");
+            let before = fs::read(&grants).unwrap();
+            let _host =
+                crate::host_lock::acquire_host_process_lock(&data, "serve", "fixture").unwrap();
+            let registry = Arc::new(ProviderRegistry::new());
+            register_bundle_cleanup(&heavy, &home, &registry);
+            let result = crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &data,
+                &cid,
+            ))
+            .await;
+            if result.is_ok() {
+                stop(&home.runtime, &registry, &cid).await.unwrap();
+            }
+            let error = result.expect_err("accepted an invalid root record");
+            assert_eq!(
+                error.to_string(),
+                format!("bundle_record_unparsed: {reason} in record.json")
+            );
+            assert!(error.is::<BundleRefusal>());
+            crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+                &home.runtime,
+                &registry,
+                &data,
+            ))
+            .await;
+            assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
+            assert!(!data.join(format!("provider-{cid}")).exists());
+            assert!(registry.schemes().await.is_empty());
+            assert!(home
+                .runtime
+                .running_bundle_providers
+                .lock()
+                .await
+                .is_empty());
+            assert_eq!(fs::read(&grants).unwrap(), before);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn approved_provider_starts_with_a_valid_root_record() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = approved_record_fixture("example", |_| {}).await;
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture").unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
+        let pid = probe(&registry).await;
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
     }
 
     #[tokio::test]

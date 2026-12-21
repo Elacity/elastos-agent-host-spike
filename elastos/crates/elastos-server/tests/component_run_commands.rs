@@ -451,6 +451,75 @@ fn installed_start_refuses_a_pinned_member_changed_between_stage_and_launch() {
 
 #[cfg(unix)]
 #[test]
+fn run_bundle_rechecks_an_older_stdio_provider_record() {
+    let key = SigningKey::from_bytes(&[94; 32]);
+    let (home, data) = trusted_home(&key);
+    let source = home.path().join("provider");
+    let manifest = serde_json::json!({
+        "schema":"elastos.capsule/v1", "name":"example-provider", "version":"0.1.0",
+        "role":"provider", "type":"native-provider", "execution":"native-provider",
+        "runtime_abi":"elastos.provider-stdio/v1", "entrypoint":"probe",
+        "provides":"elastos://example/*",
+        "authority":{"reason":"Serve the fixture", "audit_events":["example.read"],
+            "capabilities":[{"resource":"elastos://example/*","actions":["read"],"operations":["get"]}]}
+    });
+    let binary = b"refuse before spawn";
+    let did = [vec![0xed, 1], key.verifying_key().to_bytes().to_vec()].concat();
+    let mut record = serde_json::json!({
+        "schema":"elastos.module.v1", "name":"example-provider", "dependencies":[],
+        "creator_did":format!("did:key:z{}", bs58::encode(did).into_string()),
+        "module_sha256":hex::encode(Sha256::digest(binary))
+    });
+    let digest = Sha256::new()
+        .chain_update(b"elastos.module.v1\0")
+        .chain_update(record.to_string());
+    let write_source = |record: &serde_json::Value| {
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("capsule.json"), manifest.to_string()).unwrap();
+        fs::write(source.join("probe"), binary).unwrap();
+        fs::write(source.join("record.json"), record.to_string()).unwrap();
+    };
+    record["signature"] = "00".into();
+    write_source(&record);
+    let (cid, staged) = try_stage_signed(home.path(), &source, &key);
+    let reason = "bundle_record_unparsed: noncanonical hex in record.json";
+    assert!(
+        !staged.status.success() && text(&staged).contains(reason),
+        "{}",
+        text(&staged)
+    );
+    // Restore the exact slot and detached signature an earlier build could store.
+    let store = data.join("capsules/by-cid");
+    fs::create_dir_all(&store).unwrap();
+    let sig = format!("{cid}.sig.json");
+    assert!(!store.join(&cid).exists() && !store.join(&sig).exists());
+    fs::rename(&source, store.join(&cid)).unwrap();
+    fs::rename(home.path().join(&sig), store.join(sig)).unwrap();
+    let ran = command(home.path(), &["run", "--bundle", &cid]);
+    assert!(
+        !ran.status.success() && text(&ran).contains(reason),
+        "{}",
+        text(&ran)
+    );
+    assert!(!data.join(format!("provider-{cid}")).exists());
+    println!("{}", text(&ran));
+
+    // A valid record passes both checks. The owner still has to approve the grant.
+    record["signature"] = hex::encode(key.sign(&digest.finalize()).to_bytes()).into();
+    write_source(&record);
+    let receipt = stage_signed(home.path(), &source, &key);
+    let valid = receipt["cid"].as_str().unwrap();
+    let pending = command(home.path(), &["run", "--bundle", valid]);
+    assert!(
+        !pending.status.success() && text(&pending).contains("provider_install_grant_missing"),
+        "{}",
+        text(&pending)
+    );
+    assert!(!data.join(format!("provider-{valid}")).exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn modular_stage_checks_each_record_before_writing() {
     use wasm_encoder::Encode;
     let key = SigningKey::from_bytes(&[93; 32]);
