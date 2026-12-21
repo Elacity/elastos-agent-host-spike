@@ -196,7 +196,11 @@ async fn main() {
         return;
     }
     init_tracing();
-    if let Err(error) = run().await {
+    if let Err(error) = run(
+        read_open_request, host_supported, preflight_vz_launch,
+        #[cfg(test)]
+        |_| {},
+    ).await {
         emit_stderr_line(&error);
         process::exit(1);
     }
@@ -782,7 +786,12 @@ fn emit_stderr_line(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
-async fn run() -> Result<(), String> {
+async fn run(
+    read_open_request: impl FnOnce() -> Result<(Value, bool), String>,
+    host_supported: fn() -> bool,
+    preflight_vz_launch: impl FnOnce(&LaunchPaths, &VzTransportLaunch, bool) -> Result<(), String>,
+    #[cfg(test)] inspect_boot: impl FnOnce(&VmConfig),
+) -> Result<(), String> {
     trace_stage("read_request", "");
     let (request, request_from_stdin) = read_open_request().map_err(unbound_launch_error)?;
     let launch = request
@@ -807,8 +816,13 @@ async fn run() -> Result<(), String> {
         ),
     );
 
-    let paths =
-        LaunchPaths::from_env(launch).map_err(|error| did_not_act_settlement(&identity, error))?;
+    let refuse = |error: String| did_not_act_settlement(&identity, error);
+    let signals = Arc::new(install_shutdown_signal_reporter().map_err(refuse)?);
+    let cancel = signals.clone();
+    let image = launch.clone();
+    let paths = tokio::task::spawn_blocking(move || {
+        LaunchPaths::from_env_with_cancel(&image, || cancel.cancellation_requested())
+    }).await.map_err(|e| refuse(e.to_string()))?.map_err(refuse)?;
     trace_stage(
         "resolved_paths",
         format!(
@@ -852,9 +866,18 @@ async fn run() -> Result<(), String> {
         .map_err(|error| did_not_act_settlement(&identity, error))?;
     let step_timeouts = StartupStepTimeouts::from_env()
         .map_err(|error| did_not_act_settlement(&identity, error))?;
-    let signals = install_shutdown_signal_reporter()
-        .map_err(|error| did_not_act_settlement(&identity, error))?;
+    if signals.cancellation_requested() {
+        return Err(did_not_act_settlement(&identity, "Browser VZ startup cancelled"));
+    }
     let mut owner = VzLaunchOwner::new(identity, paths, transport);
+    owner.session_directory = true;
+    if let Err(error) = create_owned_launch_paths(
+        &owner.paths,
+        &owner.transport,
+        &mut owner.acquired_paths,
+    ) {
+        return Err(owner.finish_cleanup(error, None).await);
+    }
     macro_rules! checkpoint {
         () => {
             if signals.cancellation_requested() {
@@ -873,19 +896,45 @@ async fn run() -> Result<(), String> {
             }
         }};
     }
-    checkpoint!();
-    owner.session_directory = true;
-    post_effect_try!(create_owned_launch_paths(
-        &owner.paths,
-        &owner.transport,
-        &mut owner.acquired_paths,
-    ));
+    let staged = owner.paths.clone();
+    let cancel = signals.clone();
+    owner.paths = post_effect_try!(tokio::task::spawn_blocking(move || {
+        let cancelled = || cancel.cancellation_requested();
+        #[cfg(target_os = "linux")]
+        {
+            staged.stage_linux_boot_files(linux::available_bytes, cancelled)
+        }
+        #[cfg(not(target_os = "linux"))]
+        staged.stage_boot_files(cancelled)
+    }).await.unwrap_or_else(|e| Err(e.to_string())));
+    #[cfg(test)]
+    trace_stage("build_vm_config", "");
+    let mut vm_config = VmConfig {
+        vm_id: post_effect_try!(browser_vm_id(&owner.transport)),
+        kernel_path: owner.paths.kernel_path.clone(),
+        boot_args,
+        // Attach the writable rootfs and profile only after their leases are held.
+        rootfs_path: PathBuf::new(),
+        rootfs_readonly: false,
+        mem_size_mib: owner.paths.memory_mib,
+        vcpu_count: owner.paths.vcpu_count,
+        http_port: None,
+        data_disk_path: None,
+        vsock_cid: 3,
+        network: None,
+        network_disabled: true,
+        interactive_stdio: false,
+        carrier_socket_path: None,
+        initramfs_path: owner.paths.initramfs_path.clone(),
+    };
+    #[cfg(test)]
+    inspect_boot(&vm_config);
     post_effect_try!(fs::create_dir_all(&owner.paths.state_dir));
     keep_launch_trace(&owner.paths.state_dir);
     post_effect_try!(prepare_socket_path(&owner.paths.control_socket_path));
     owner.profile_disk = Some(post_effect_try!(prepare_browser_profile_disk(&request)));
     append_browser_profile_boot_arg(
-        &mut boot_args,
+        &mut vm_config.boot_args,
         &owner
             .profile_disk
             .as_ref()
@@ -955,28 +1004,12 @@ async fn run() -> Result<(), String> {
     );
     trace_stage("provider_init_done", "");
 
-    let mut vm_config = VmConfig {
-        vm_id: post_effect_try!(browser_vm_id(&owner.transport)),
-        kernel_path: owner.paths.kernel_path.clone(),
-        boot_args,
-        rootfs_path: owner
-            .launch_rootfs
-            .as_ref()
-            .expect("Browser VZ launch rootfs owner")
-            .path
-            .clone(),
-        rootfs_readonly: false,
-        mem_size_mib: owner.paths.memory_mib,
-        vcpu_count: owner.paths.vcpu_count,
-        http_port: None,
-        data_disk_path: None,
-        vsock_cid: 3,
-        network: None,
-        network_disabled: true,
-        interactive_stdio: false,
-        carrier_socket_path: None,
-        initramfs_path: owner.paths.initramfs_path.clone(),
-    };
+    vm_config.rootfs_path = owner
+        .launch_rootfs
+        .as_ref()
+        .expect("Browser VZ launch rootfs owner")
+        .path
+        .clone();
     vm_config.data_disk_path = Some(
         owner
             .profile_disk
@@ -1942,6 +1975,7 @@ fn validate_absolute_path(label: &str, value: &str) -> Result<(), String> {
 
 #[derive(Debug, Clone)]
 struct LaunchPaths {
+    boot_hashes: [String; 2],
     verified_rootfs: Option<elastos_common::browser_vm_seed::BrowserVmSeedIdentity>,
     kernel_path: PathBuf,
     rootfs_path: PathBuf,
@@ -2359,15 +2393,121 @@ fn remove_file_if_present(path: &Path) -> Result<(), String> {
     }
 }
 
+// One boot file, kernel or initrd. A larger claim is refused before the hash
+// read, including the preflight pass that copies nothing. This is the signed
+// image bound, so a file the release signer and the installer accept is
+// accepted here.
+const MAX_BOOT_ARTIFACT_BYTES: u64 = elastos_common::MAX_SIGNED_BROWSER_VM_FILE_BYTES;
+
+// Hash the same stream we copy so a replacement after preflight cannot reach the VM.
+fn check_boot_file(
+    source: &Path, expected: &str, destination: Option<&Path>, cancelled: &impl Fn() -> bool,
+) -> std::io::Result<()> {
+    use std::io::Error;
+    let input = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(source)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(Error::other("expected a nonempty regular file"));
+    }
+    if meta.len() > MAX_BOOT_ARTIFACT_BYTES {
+        return Err(Error::other(format!(
+            "boot artifact exceeds {MAX_BOOT_ARTIFACT_BYTES} bytes"
+        )));
+    }
+    let mut output = destination.map(|path| {
+        let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        let mut stats = std::mem::MaybeUninit::uninit();
+        // SAFETY: fstatvfs initializes stats on success for the open session file.
+        if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        let stats = unsafe { stats.assume_init() };
+        let available = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
+        require_boot_space(available, meta.len())?;
+        Ok(file)
+    }).transpose()?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    let mut reader = input.take(meta.len());
+    while reader.limit() > 0 {
+        if cancelled() { return Err(Error::other("Browser VZ startup cancelled")); }
+        let n = reader.limit().min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..n])?;
+        if let Some(file) = &mut output { file.write_all(&buffer[..n])?; }
+        hash.update(&buffer[..n]);
+    }
+    if hex_encode(&hash.finalize()) != expected {
+        return Err(Error::other("digest mismatch"));
+    }
+    Ok(())
+}
+
+fn require_boot_space(available: u128, bytes: u64) -> std::io::Result<()> {
+    elastos_common::require_free_space(available, bytes.into()).map_err(|_| {
+        let required = bytes.saturating_add(elastos_common::FREE_SPACE_RESERVE_BYTES);
+        std::io::Error::new(
+            ErrorKind::StorageFull,
+            insufficient_space(required, u64::try_from(available).unwrap_or(u64::MAX)),
+        )
+    })
+}
+
+// The control service parses the whole message as a launch refusal.
+fn boot_stage_error(field: &str, error: std::io::Error) -> String {
+    match error.kind() {
+        ErrorKind::StorageFull if error.raw_os_error().is_none() => error.to_string(),
+        _ => format!("{field}: {error}"),
+    }
+}
+
 impl LaunchPaths {
+    #[cfg(test)]
     fn from_env(launch: &Value) -> Result<Self, String> {
+        Self::from_env_with_cancel(launch, || false)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn stage_linux_boot_files(
+        self,
+        available_bytes: impl FnOnce(&Path) -> Result<u64, String>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        if let Some(session_root) = self.session_dir.parent() {
+            remove_stale_rootfs_overlays(session_root);
+        }
+        // Budget both copies before writing either. Each open file still checks
+        // the current space, and overlay creation checks again after staging.
+        let ram = self.initramfs_path.as_ref().ok_or("missing initrd_sha256 input")?;
+        let size = |path: &Path, field: &str| {
+            fs::metadata(path).map(|m| m.len()).map_err(|e| format!("{field}: {e}"))
+        };
+        let bytes = size(&self.kernel_path, "kernel_sha256")?
+            .saturating_add(size(ram, "initrd_sha256")?);
+        check_overlay_space(&self, available_bytes(&self.session_dir)?, bytes)?;
+        self.stage_boot_files(cancelled)
+    }
+
+    fn stage_boot_files(mut self, cancelled: impl Fn() -> bool) -> Result<Self, String> {
+        let kernel = self.session_dir.join("vmlinux");
+        let initrd = self.session_dir.join("initrd");
+        let ram = self.initramfs_path.as_ref().ok_or("missing initrd_sha256 input")?;
+        check_boot_file(&self.kernel_path, &self.boot_hashes[0], Some(&kernel), &cancelled)
+            .map_err(|e| boot_stage_error("kernel_sha256", e))?;
+        check_boot_file(ram, &self.boot_hashes[1], Some(&initrd), &cancelled)
+            .map_err(|e| boot_stage_error("initrd_sha256", e))?;
+        self.kernel_path = kernel;
+        self.initramfs_path = Some(initrd);
+        Ok(self)
+    }
+
+    fn from_env_with_cancel(launch: &Value, cancelled: impl Fn() -> bool) -> Result<Self, String> {
         let data_dir = browser_data_dir();
-        let kernel_path =
-            env_path("ELASTOS_BROWSER_VM_KERNEL").unwrap_or_else(|| data_dir.join("bin/vmlinux"));
+        let boot = |file| elastos_common::browser_vm_seed::boot_path(&data_dir, std::env::consts::OS, file);
+        let kernel_path = env_path("ELASTOS_BROWSER_VM_KERNEL").unwrap_or_else(|| boot("vmlinux"));
         let rootfs_path = env_path("ELASTOS_BROWSER_VM_ROOTFS")
             .unwrap_or_else(|| data_dir.join("browser-vm/rootfs.ext4"));
         let initramfs_path = env_path("ELASTOS_BROWSER_VM_INITRAMFS").or_else(|| {
-            let default_initrd = data_dir.join("bin/initrd");
+            let default_initrd = boot("initrd");
             default_initrd.is_file().then_some(default_initrd)
         });
         let state_dir =
@@ -2391,7 +2531,7 @@ impl LaunchPaths {
         validate_unix_socket_path_budget("control_socket_path", &control_socket_path)?;
         validate_unix_socket_path_budget("adapter_ipc.runtime_stream_path", &runtime_stream_path)?;
         for (label, path) in [
-            ("kernel", &kernel_path),
+            ("kernel_sha256 input", &kernel_path),
             ("rootfs", &rootfs_path),
             ("adapter_ipc.runtime_stream_path", &runtime_stream_path),
         ] {
@@ -2403,12 +2543,20 @@ impl LaunchPaths {
         if let Some(initramfs_path) = initramfs_path.as_ref() {
             if !initramfs_path.exists() {
                 return Err(format!(
-                    "initramfs does not exist: {}",
+                    "initrd_sha256 input does not exist: {}",
                     initramfs_path.display()
                 ));
             }
         }
+        let verify = |field: &str, path: &Path| {
+            let hash = launch[field].as_str().filter(|s| s.len() == 64 && s.bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).ok_or_else(|| format!("missing or invalid {field}"))?;
+            check_boot_file(path, hash, None, &cancelled).map_err(|e| format!("{field}: {e}"))?;
+            Ok::<_, String>(hash.to_owned())
+        };
+        let ram = initramfs_path.as_deref().ok_or("missing initrd_sha256 input")?;
         Ok(Self {
+            boot_hashes: [verify("kernel_sha256", &kernel_path)?, verify("initrd_sha256", ram)?],
             verified_rootfs: Some(
                 serde_json::from_value(
                     launch
@@ -2916,6 +3064,8 @@ fn turn_relay_ports_absent(transport: &VzTransportLaunch) -> bool {
 
 #[derive(Default)]
 struct AcquiredLaunchPaths {
+    #[cfg(any(target_os = "linux", test))]
+    _session_lock: Option<LockFile>,
     socket_directory: bool,
     session_directory: bool,
 }
@@ -2946,9 +3096,22 @@ fn create_owned_launch_paths(
     acquired.socket_directory = true;
     fs::set_permissions(&paths.socket_dir, fs::Permissions::from_mode(0o700))
         .map_err(|err| format!("Browser VZ binding socket permissions failed: {err}"))?;
+    // Exclude a sweep between mkdir and acquiring the session's own lock.
+    #[cfg(any(target_os = "linux", test))]
+    let _creation = {
+        let root = open_session_directory(session_root).map_err(|e| e.to_string())?;
+        root.lock_shared().map_err(|e| e.to_string())?;
+        root
+    };
     fs::create_dir(&paths.session_dir)
         .map_err(|err| format!("Browser VZ session directory creation failed: {err}"))?;
     acquired.session_directory = true;
+    #[cfg(any(target_os = "linux", test))]
+    {
+        let dir = open_session_directory(&paths.session_dir).map_err(|e| e.to_string())?;
+        dir.try_lock().map_err(|e| e.to_string())?;
+        acquired._session_lock = Some(dir);
+    }
     fs::set_permissions(&paths.session_dir, fs::Permissions::from_mode(0o700))
         .map_err(|err| format!("Browser VZ session permissions failed: {err}"))?;
     let owner = json!({
@@ -3302,7 +3465,7 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
 }
 
 /// The per-launch qcow2 overlay in the launch's session directory.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const ROOTFS_OVERLAY_NAME: &str = "rootfs.qcow2";
 
 /// Free space a launch keeps beyond its overlay's worst case (every block of
@@ -3315,17 +3478,30 @@ const ROOTFS_OVERLAY_FREE_FLOOR: u64 = 4 * 1024 * 1024 * 1024;
 #[cfg(any(target_os = "linux", test))]
 fn rootfs_overlay_space_refusal(seed_bytes: u64, available: u64) -> Option<String> {
     let required = seed_bytes.saturating_add(ROOTFS_OVERLAY_FREE_FLOOR);
-    (available < required).then(|| {
-        json!({
-            "schema": "elastos.browser.engine.launch-error/v1",
-            "code": "launch_refused",
-            "message": "Browser cannot open.",
-            "refusal": elastos_common::browser_protocol::BrowserLaunchRefusal::InsufficientFreeSpace {
-                required_bytes: required,
-                available_bytes: available,
-            },
-        }).to_string()
-    })
+    (available < required).then(|| insufficient_space(required, available))
+}
+
+fn insufficient_space(required: u64, available: u64) -> String {
+    json!({
+        "schema": "elastos.browser.engine.launch-error/v1",
+        "code": "launch_refused",
+        "message": "Browser cannot open.",
+        "refusal": elastos_common::browser_protocol::BrowserLaunchRefusal::InsufficientFreeSpace {
+            required_bytes: required,
+            available_bytes: available,
+        },
+    }).to_string()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_overlay_space(paths: &LaunchPaths, available: u64, boot_bytes: u64) -> Result<(), String> {
+    let seed_bytes = fs::metadata(&paths.rootfs_path)
+        .map_err(|error| format!("Browser VM rootfs seed: {error}"))?
+        .len();
+    if let Some(refusal) = rootfs_overlay_space_refusal(seed_bytes.saturating_add(boot_bytes), available) {
+        return Err(refusal);
+    }
+    Ok(())
 }
 
 /// Linux boots a per-launch qcow2 overlay whose backing file is the
@@ -3342,17 +3518,7 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
                 .to_string(),
         );
     }
-    if let Some(session_root) = paths.session_dir.parent() {
-        remove_stale_rootfs_overlays(session_root);
-    }
-    let seed_bytes = fs::metadata(&paths.rootfs_path)
-        .map_err(|error| format!("Browser VM rootfs seed: {error}"))?
-        .len();
-    if let Some(refusal) =
-        rootfs_overlay_space_refusal(seed_bytes, linux::available_bytes(&paths.session_dir)?)
-    {
-        return Err(refusal);
-    }
+    check_overlay_space(paths, linux::available_bytes(&paths.session_dir)?, 0)?;
     let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
     let lock = LifetimeFileLock::acquire_disk_sidecar(&overlay, "Browser VM rootfs overlay")?;
     let prepared = PreparedLaunchRootfs {
@@ -3366,30 +3532,47 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
     Ok(prepared)
 }
 
-/// Removes the overlays that crashed launches left in other session
-/// directories. A live launch holds its overlay's lease; a launch that ended
-/// removed its overlay before releasing the lease.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+fn open_session_directory(path: &Path) -> std::io::Result<LockFile> {
+    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path).map(LockFile::new)
+}
+
+/// A supervisor owns its session directory. A surviving VM can independently
+/// hold the overlay lease after its supervisor exits.
+#[cfg(any(target_os = "linux", test))]
 fn remove_stale_rootfs_overlays(session_root: &Path) {
+    let Ok(root) = open_session_directory(session_root) else { return };
+    if root.try_lock().is_err() { return; }
     let Ok(entries) = fs::read_dir(session_root) else {
         return;
     };
     for entry in entries.flatten() {
         let is_session = entry.file_name().to_string_lossy().starts_with("vz-")
             && entry.file_type().is_ok_and(|kind| kind.is_dir());
-        let overlay = entry.path().join(ROOTFS_OVERLAY_NAME);
-        if !is_session || fs::symlink_metadata(&overlay).is_err() {
-            continue;
-        }
-        let Ok(lease) = open_lifetime_lock(&disk_lifetime_lock_path(&overlay), false) else {
-            continue;
+        if !is_session { continue; }
+        let dir = entry.path();
+        let Ok(session) = open_session_directory(&dir) else { continue };
+        if session.try_lock().is_err() { continue; }
+        let overlay = dir.join(ROOTFS_OVERLAY_NAME);
+        let sidecar = disk_lifetime_lock_path(&overlay);
+        let absent = |path: &Path| {
+            matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
         };
-        if try_lock_exclusive(&lease) == Ok(true) && fs::remove_file(&overlay).is_ok() {
-            trace_stage(
-                "stale_rootfs_overlay_removed",
-                overlay.display().to_string(),
-            );
+        if !absent(&sidecar) || !absent(&overlay) {
+            let Ok(lease) = open_lifetime_lock(&sidecar, false) else { continue };
+            if try_lock_exclusive(&lease) != Ok(true) { continue; }
+            match fs::remove_file(&overlay) {
+                Ok(()) => trace_stage("stale_rootfs_overlay_removed", overlay.display().to_string()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => continue,
+            }
+            let _ = fs::remove_file(sidecar);
         }
+        for name in ["vmlinux", "initrd"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -3968,6 +4151,7 @@ fn browser_vm_manifest(memory_mib: u32, vcpu_count: u8) -> CapsuleManifest {
 	        runtime_abi: None,
 	        bus_contract: None,
 	        wit_world_sha256: None,
+	        wit_interfaces: Default::default(),
 	        execution: None,
 	        projections: Vec::new(),
 	        entrypoint: "rootfs.ext4".to_string(),
@@ -5881,6 +6065,7 @@ mod tests {
         std::env::set_var("ELASTOS_BROWSER_VM_HIBERNATION_MAX_ENTRIES", "4");
         let root = tempfile::tempdir().unwrap();
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
                 &root.path().join("missing-rootfs"),
             )
@@ -5943,6 +6128,7 @@ mod tests {
         let launch = launch_for_transport(&transport);
         let root = tempfile::tempdir().unwrap();
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
                 &root.path().join("rootfs"),
             )
@@ -5996,6 +6182,7 @@ mod tests {
         let launch = launch_for_transport(&transport);
         let root = tempfile::tempdir().unwrap();
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
                 &root.path().join("rootfs"),
             )
@@ -6047,6 +6234,7 @@ mod tests {
         let launch = launch_for_transport(&transport);
         let root = tempfile::tempdir().unwrap();
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
                 &root.path().join("rootfs"),
             )
@@ -6131,6 +6319,7 @@ mod tests {
         let transport = transport_fixture('k');
         let launch = launch_for_transport(&transport);
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
                 &root.join("rootfs"),
             )
@@ -6149,6 +6338,259 @@ mod tests {
             vcpu_count: 2,
         };
         VzLaunchOwner::new(VzLaunchIdentity::from_launch(&launch), paths, transport)
+    }
+
+    fn with_boot_files(test: impl FnOnce(&Path, Value)) {
+        if std::env::var_os("G4_BOOT_CHILD").is_none() {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let out = Command::new(std::env::current_exe().unwrap()).env_clear().env("G4_BOOT_CHILD", "1")
+                .args(["--exact", thread::current().name().unwrap()]).output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        for (key, file) in [("DATA_DIR", ""), ("ROOT", "s"), ("SOCKET_ROOT", "c"),
+            ("KERNEL", "kernel"), ("INITRAMFS", "ram"), ("ROOTFS", "seed")] {
+            std::env::set_var(format!("ELASTOS_BROWSER_VM_{key}"), root.join(file));
+        }
+        let mut socket = root.join("ipc");
+        let listener = UnixListener::bind(&socket);
+        let pair;
+        if let Err(e) = &listener {
+            assert!(cfg!(target_os = "macos") && e.kind() == ErrorKind::PermissionDenied, "{e}");
+            pair = UnixStream::pair().unwrap();
+            socket = PathBuf::from(format!("/dev/fd/{}", pair.0.as_raw_fd()));
+        }
+        let mut transport = transport_fixture('a');
+        let authority = &mut transport.authority;
+        authority["egress"]["runtime_socket_path"] = json!(socket);
+        authority.as_object_mut().unwrap().remove("binding_hash");
+        authority["binding_hash"] = json!(sha256_label(&canonical_json_bytes(authority).unwrap()));
+        transport.secret["binding_hash"] = authority["binding_hash"].clone();
+        let mut launch = launch_for_transport(&transport);
+        for (file, field) in [("kernel", "kernel_sha256"), ("ram", "initrd_sha256")] {
+            fs::write(root.join(file), file).unwrap();
+            launch[field] = json!(format!("{:x}", Sha256::digest(file)));
+        }
+        let seed = root.join("seed");
+        fs::write(&seed, "seed").unwrap();
+        launch["verified_rootfs"] = json!(elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed).unwrap());
+        test(root, launch);
+    }
+
+    #[test]
+    fn forwarded_boot_digests_match_admitted_image() {
+        let Ok(mode) = std::env::var("ELASTOS_TEST_VM_LAUNCH_STDIN") else {
+            return;
+        };
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw).unwrap();
+        let request: Value = serde_json::from_str(raw.trim()).unwrap();
+        let launch = request.get("launch_request").unwrap_or(&request);
+        match mode.as_str() {
+            "admitted" => {
+                let paths = LaunchPaths::from_env(launch).expect("admitted launch");
+                recheck_verified_rootfs(&paths).expect("admitted rootfs");
+            }
+            "swapped" => {
+                let error = LaunchPaths::from_env(launch).expect_err("swapped initrd");
+                assert!(error.contains("initrd_sha256"), "{error}");
+            }
+            other => panic!("unknown stdin mode {other}"),
+        }
+        println!("checked forwarded image");
+    }
+
+    #[test]
+    fn boot_files_require_matching_launch_digests() {
+        with_boot_files(|_, launch| {
+            LaunchPaths::from_env(&launch).expect("valid boot fixture");
+            let reject = |bad: &Value, field: &str| {
+                assert!(LaunchPaths::from_env(bad).err().is_some_and(|e| e.contains(field)), "{field}");
+            };
+            let mut neither = launch.clone();
+            for field in ["kernel_sha256", "initrd_sha256"] {
+                let mut bad = launch.clone();
+                for value in [json!("0".repeat(64)), Value::Null, json!("A".repeat(64)), json!("0".repeat(63))] {
+                    bad[field] = value;
+                    reject(&bad, field);
+                }
+                bad.as_object_mut().unwrap().remove(field);
+                reject(&bad, field);
+                neither.as_object_mut().unwrap().remove(field);
+            }
+            reject(&neither, "kernel_sha256");
+            std::env::remove_var("ELASTOS_BROWSER_VM_INITRAMFS");
+            reject(&launch, "initrd_sha256");
+        });
+    }
+
+    #[test]
+    fn boot_file_rejects_an_artifact_above_the_ceiling() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("over");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_BOOT_ARTIFACT_BYTES + 1).unwrap();
+        let error = check_boot_file(&path, &"ab".repeat(32), None, &|| false).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&MAX_BOOT_ARTIFACT_BYTES.to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn boot_files_cancel_after_preflight_did_not_act() {
+        with_boot_files(|_, launch| {
+            let paths = LaunchPaths::from_env(&launch).unwrap();
+            let request = || Ok((json!({"launch_request": launch}), true));
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let result = runtime.block_on(run(request, || true, |_, _, _| {
+                // with_boot_files runs this launch in its own process.
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                Ok(())
+            }, |_| {}));
+            let report: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+            assert_eq!(report["state"], "did_not_act");
+            assert_eq!(report["message"], "Browser VZ startup cancelled");
+            assert_eq!(report["binding_hash"], launch["transport_authority"]["binding_hash"]);
+            assert!(report["effects"].as_object().unwrap().values().all(|v| v == false));
+            assert!(absence_is_complete(&report["absence"]));
+            assert!(!paths.session_dir.exists() && !paths.socket_dir.exists());
+        });
+    }
+
+    #[test]
+    fn boot_files_in_run_reach_vm_config_as_session_copies() {
+        with_boot_files(|_, launch| {
+            let session = LaunchPaths::from_env(&launch).unwrap().session_dir;
+            let request = || Ok((json!({"launch_request": launch}), true));
+            let mut inspected = false;
+            let inspect = |config: &VmConfig| {
+                assert_eq!(config.kernel_path, session.join("vmlinux"));
+                assert_eq!(config.initramfs_path, Some(session.join("initrd")));
+                assert_eq!(fs::read(&config.kernel_path).unwrap(), b"kernel");
+                assert_eq!(fs::read(config.initramfs_path.as_ref().unwrap()).unwrap(), b"ram");
+                inspected = true;
+            };
+            // Omit the profile to stop before starting TURN or the VM.
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let result = runtime.block_on(run(request, || true, |_, _, _| Ok(()), inspect));
+            let report: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+            assert!(inspected, "{report}");
+            assert_eq!(report["message"], "Browser profile descriptor is required");
+            assert!(!session.exists());
+        });
+    }
+
+    #[test]
+    fn boot_files_reclaim_only_abandoned_sessions() {
+        with_boot_files(|root, launch| {
+            let paths = LaunchPaths::from_env(&launch).unwrap();
+            let session = &paths.session_dir;
+            let parent = session.parent().unwrap();
+            let mut owned = AcquiredLaunchPaths::default();
+            create_owned_launch_paths(&paths, &transport_fixture('a'), &mut owned).unwrap();
+            remove_stale_rootfs_overlays(parent);
+            assert!(session.is_dir(), "live session before staging");
+            paths.clone().stage_boot_files(|| false).unwrap();
+            let empty = parent.join("vz-empty");
+            let creating = open_session_directory(parent).unwrap();
+            creating.lock_shared().unwrap();
+            fs::create_dir(&empty).unwrap();
+            remove_stale_rootfs_overlays(parent);
+            assert!(empty.is_dir(), "the creator has not locked the new directory yet");
+            drop(creating);
+            let other = parent.join("vz-partial");
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("vmlinux"), "partial").unwrap();
+            fs::write(other.join("keep"), "unrelated").unwrap();
+            std::os::unix::fs::symlink(root, parent.join("vz-link")).unwrap();
+            fs::write(root.join("initrd"), "outside").unwrap();
+            remove_stale_rootfs_overlays(parent);
+            assert_eq!(fs::read(session.join("vmlinux")).unwrap(), b"kernel");
+            assert_eq!(fs::read(session.join("initrd")).unwrap(), b"ram");
+            assert!(!empty.exists() && !other.join("vmlinux").exists());
+            assert!(other.join("keep").exists() && root.join("initrd").exists());
+
+            // Simulate supervisor death before overlay creation.
+            drop(owned);
+            remove_stale_rootfs_overlays(parent);
+            assert!(!session.exists());
+        });
+    }
+
+    #[test]
+    fn boot_files_linux_reclaims_then_refuses_before_copying() {
+        with_boot_files(|_, launch| {
+            let paths = LaunchPaths::from_env(&launch).unwrap();
+            let session = paths.session_dir.clone();
+            let mut owned = AcquiredLaunchPaths::default();
+            create_owned_launch_paths(&paths, &transport_fixture('a'), &mut owned).unwrap();
+            let stale = session.parent().unwrap().join("vz-crashed/rootfs.qcow2");
+            drop(LifetimeFileLock::acquire_disk_sidecar(&stale, "crashed overlay").unwrap());
+            fs::write(&stale, b"stale").unwrap();
+            let available = |dir: &Path| {
+                assert_eq!(dir, session);
+                assert!(!stale.exists());
+                Ok(0)
+            };
+            let result = paths.stage_linux_boot_files(available, || false);
+            assert_eq!(fs::read_dir(&session).unwrap().count(), 0);
+            let error: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+            assert_eq!(error["refusal"]["code"], "insufficient_free_space");
+            assert_eq!(error["refusal"]["available_bytes"], 0);
+            let bytes = (b"seed".len() + b"kernel".len() + b"ram".len()) as u64;
+            assert_eq!(error["refusal"]["required_bytes"], ROOTFS_OVERLAY_FREE_FLOOR + bytes);
+        });
+    }
+
+    #[test]
+    fn boot_files_space_loss_during_staging_keeps_typed_refusal() {
+        let reserve = elastos_common::FREE_SPACE_RESERVE_BYTES;
+        require_boot_space((reserve + 1).into(), 1).unwrap();
+        let error = require_boot_space(reserve.into(), 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        let typed: Value = serde_json::from_str(&boot_stage_error("initrd_sha256", error)).unwrap();
+        assert_eq!(typed["refusal"]["code"], "insufficient_free_space");
+        assert_eq!(typed["refusal"]["required_bytes"], reserve + 1);
+        assert_eq!(typed["refusal"]["available_bytes"], reserve);
+    }
+
+    #[test]
+    fn boot_files_are_checked_before_and_during_staging() {
+        with_boot_files(|root, launch| {
+            let error = LaunchPaths::from_env_with_cancel(&launch, || true).unwrap_err();
+            assert!(error.contains("cancelled"), "{error}");
+            let paths = LaunchPaths::from_env(&launch).unwrap();
+            for (file, field) in [("kernel", "kernel_sha256"), ("ram", "initrd_sha256")] {
+                fs::write(root.join("replacement"), "changed").unwrap();
+                let swap = |_: &LaunchPaths, _: &VzTransportLaunch, _|
+                    fs::rename(root.join("replacement"), root.join(file)).map_err(|e| e.to_string());
+                let request = || Ok((json!({"launch_request":launch}), true));
+                let result = tokio::runtime::Runtime::new().unwrap().block_on(run(request, || true, swap, |_| {}));
+                let report: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+                assert_eq!(report["message"], format!("{field}: digest mismatch"));
+                assert_eq!(report["state"], "terminal_post_effect_cleanup");
+                assert_eq!(report["effects"]["vm"], false);
+                assert!(!paths.session_dir.exists() && !paths.state_dir.exists());
+                let trace = LAUNCH_TRACE.lock().unwrap().pending.join("\n");
+                assert!(!trace.contains("build_vm_config") && !trace.contains("load_vm_start"));
+                fs::write(root.join(file), file).unwrap();
+            }
+            let mut owned = AcquiredLaunchPaths::default();
+            create_owned_launch_paths(&paths, &transport_fixture('a'), &mut owned).unwrap();
+            let paths = paths.stage_boot_files(|| false).unwrap();
+            let ram = paths.initramfs_path.as_ref().unwrap();
+            for (file, copy) in [("kernel", &paths.kernel_path), ("ram", ram)] {
+                fs::write(root.join(file), "changed").unwrap();
+                assert_eq!(fs::read_to_string(copy).unwrap(), file);
+                assert_eq!(fs::metadata(copy).unwrap().mode() & 0o777, 0o600);
+            }
+            assert!(remove_owned_launch_paths(&paths, &owned).session_directory);
+        });
     }
 
     #[tokio::test]
@@ -6677,6 +7119,7 @@ mod tests {
     fn exact_vm_state_is_retired_only_after_vm_absence() {
         let root = tempfile::tempdir().unwrap();
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
                 &root.path().join("rootfs"),
             )
@@ -7012,6 +7455,7 @@ mod tests {
         let session_dir = root.path().join("session");
         fs::create_dir_all(&session_dir).unwrap();
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
                 &root.path().join("rootfs"),
             )
@@ -8133,6 +8577,7 @@ mod tests {
         fs::write(root.join("kernel"), b"fixture").unwrap();
         fs::write(root.join("rootfs"), b"fixture").unwrap();
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: None,
             kernel_path: root.join("kernel"),
             rootfs_path: root.join("rootfs"),
@@ -8418,6 +8863,7 @@ mod tests {
             let seed = tmp.path().join("rootfs.ext4");
             fs::write(&seed, vec![0x5a; 64 * 1024]).unwrap();
             let paths = LaunchPaths {
+                boot_hashes: Default::default(),
                 verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
                     &seed,
                 )
@@ -8470,6 +8916,7 @@ mod tests {
         let seed = tmp.path().join("rootfs.ext4");
         fs::write(&seed, vec![0x5a; 64 * 1024]).unwrap();
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed)
                 .ok(),
             kernel_path: tmp.path().join("kernel"),
@@ -8541,6 +8988,7 @@ mod tests {
         };
         let before = seed_identity(fs::metadata(&seed).unwrap());
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed)
                 .ok(),
             kernel_path: tmp.path().join("kernel"),
@@ -8604,7 +9052,6 @@ mod tests {
         assert!(!overlay.exists());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_crashed_launch_overlay_is_removed_and_a_live_one_kept() {
         let root = tempfile::tempdir().unwrap();
@@ -8624,7 +9071,13 @@ mod tests {
         let other = overlay_in("other");
         fs::write(&other, b"QFI\xfb").unwrap();
 
+        for path in [&crashed, &live, &other] {
+            fs::write(path.with_file_name("initrd"), b"ram").unwrap();
+        }
         remove_stale_rootfs_overlays(root.path());
+        assert!(!crashed.parent().unwrap().exists());
+        assert!(live.with_file_name("initrd").exists());
+        assert!(other.with_file_name("initrd").exists());
         assert!(!crashed.exists());
         assert!(live.exists());
         assert!(other.exists());
@@ -8654,6 +9107,7 @@ mod tests {
         let rootfs_path = tmp.path().join("rootfs.ext4");
         fs::write(&rootfs_path, b"rootfs").unwrap();
         let paths = LaunchPaths {
+            boot_hashes: Default::default(),
             verified_rootfs: elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(
                 &rootfs_path,
             )

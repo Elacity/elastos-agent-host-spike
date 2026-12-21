@@ -26,10 +26,11 @@ use elastos_server::carrier::configured_carrier_bind_addr;
 use elastos_server::content::ContentProvider;
 use elastos_server::documents::DocumentsProvider;
 use elastos_server::sources::{default_data_dir, local_session_owner};
-use elastos_server::{api, fetcher, ownership};
+use elastos_server::{api, collaboration_startup, fetcher, library, local_apps, ownership};
 use elastos_wallet_contract::WALLET_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
+mod home_startup;
 mod object;
 use object::object_provider_bridge_config;
 
@@ -44,14 +45,15 @@ pub(crate) struct ServerInfrastructure {
     pub(crate) identity_state: Option<api::handlers::identity::IdentityState>,
     pub(crate) tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
     pub(crate) provider_cid: String,
-    pub(crate) shell_cid: Option<String>,
     pub(crate) host_helpers: Vec<api::server::HostHelperProcess>,
     pub(crate) carrier_service: Option<elastos_server::carrier::CarrierRuntimeService>,
     pub(crate) collaboration_context: api::gateway::GatewayCollaborationContext,
     pub(crate) collaboration_service:
         Option<elastos_server::collaboration_startup::CollaborationRuntimeService>,
-    /// The Runtime Home created so approved providers can be shut down.
-    /// `elastos serve` keeps its own Runtime and leaves this empty.
+    /// Runtime that starts approved providers and shuts them down with Home.
+    /// Always built on the gateway Home path (even with no grant file yet) so
+    /// the first Inbox approval can start while Home is running. `elastos
+    /// serve` keeps its own Runtime and leaves this empty.
     pub(crate) approved_provider_runtime: Option<Arc<elastos_server::runtime::Runtime>>,
 }
 
@@ -2280,29 +2282,40 @@ async fn setup_server_infrastructure_impl(
         Ok(Some(path)) => {
             let existing_exit =
                 exit_provider_config_from_env(&data_dir).unwrap_or(serde_json::Value::Null);
-            let extra = elastos_server::setup::walletconnect::exit_config(
+            match elastos_server::setup::walletconnect::runtime_exit_config(
+                &data_dir,
                 existing_exit,
                 walletconnect_exit.as_ref().map(|(_, provider)| provider),
                 browser_exit_running,
-            );
-            let exit_config = provider::BridgeProviderConfig {
-                extra,
-                ..Default::default()
-            };
-            match provider::ProviderBridge::spawn(&path, exit_config).await {
-                Ok(bridge) => {
-                    let exit_provider: Arc<dyn provider::Provider> = Arc::new(
-                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "exit"),
-                    );
-                    if let Err(e) = provider_registry
-                        .register_sub_provider("exit", exit_provider)
-                        .await
-                    {
-                        tracing::warn!("Failed to register elastos://exit sub-provider: {}", e);
+            ) {
+                Ok(extra) => {
+                    let exit_config = provider::BridgeProviderConfig {
+                        extra,
+                        ..Default::default()
+                    };
+                    match provider::ProviderBridge::spawn(&path, exit_config).await {
+                        Ok(bridge) => {
+                            let exit_provider: Arc<dyn provider::Provider> = Arc::new(
+                                provider::CapsuleProvider::with_scheme(Arc::new(bridge), "exit"),
+                            );
+                            if let Err(e) = provider_registry
+                                .register_sub_provider("exit", exit_provider)
+                                .await
+                            {
+                                tracing::warn!(
+                                    "Failed to register elastos://exit sub-provider: {}",
+                                    e
+                                );
+                            }
+                            tracing::info!("exit-provider capsule from {}", path.display());
+                        }
+                        Err(e) => tracing::warn!("Failed to spawn exit-provider: {}", e),
                     }
-                    tracing::info!("exit-provider capsule from {}", path.display());
                 }
-                Err(e) => tracing::warn!("Failed to spawn exit-provider: {}", e),
+                Err(error) => tracing::warn!(
+                    "Skipping exit-provider because its configuration was refused: {}",
+                    error
+                ),
             }
         }
         Ok(None) => {}
@@ -2480,30 +2493,13 @@ async fn setup_server_infrastructure_impl(
         }
     }
 
-    // Peers are served only CIDs an active publication lists: bring that
-    // index in line with the publish records before Carrier answers anyone.
-    // The reconcile loads auth state, which creates ElastOS/System/Auth.
-    if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
-        tracing::info!(
-            "published CID reconcile stays stopped while a refused prepare left ElastOS unmade"
-        );
-    } else {
-        let data_dir = data_dir.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || {
-            elastos_server::library::reconcile_published_cids(&data_dir)
-        })
-        .await
-        {
-            tracing::warn!("Published CID index reconcile failed: {}", e);
-        }
-    }
-
     // Built-in Carrier node — ALWAYS starts, not conditional on spawn_host_providers.
     // Carrier is fundamental infrastructure: gossip, content, identity.
     // Identity is DID (derived from device_key), not raw device_key.
-    let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
-    let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
-    {
+    let bootstrap_node_ids = collaboration_configuration.community_bootstrap_node_ids();
+    let start_carrier = async {
+        let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
+        let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
         tracing::info!("collaboration startup: starting Carrier");
         match start_carrier_plane(
             &provider_registry,
@@ -2511,7 +2507,7 @@ async fn setup_server_infrastructure_impl(
             &carrier_did,
             &data_dir,
             carrier_bind_addr,
-            &collaboration_configuration.community_bootstrap_node_ids(),
+            &bootstrap_node_ids,
         )
         .await
         {
@@ -2562,19 +2558,16 @@ async fn setup_server_infrastructure_impl(
                 tracing::warn!("Carrier node failed: {:#}", e);
             }
         }
-    }
-
-    tracing::info!("collaboration startup: entering configured collaboration setup");
-    let collaboration_service =
-        elastos_server::collaboration_startup::start_collaboration_runtime_service(
-            &data_dir,
-            carrier_signing_key,
-            collaboration_configuration,
-            collaboration_carrier_provider,
-            provider_registry.clone(),
-            Some(capability_manager.clone()),
-        )
-        .await?;
+        Ok((carrier_signing_key, collaboration_carrier_provider))
+    };
+    let collaboration_service = home_startup::setup_home_services(
+        &data_dir,
+        collaboration_configuration,
+        start_carrier,
+        provider_registry.clone(),
+        Some(capability_manager.clone()),
+    )
+    .await?;
     if let (Some(collaboration), Some(carrier)) =
         (collaboration_service.as_ref(), carrier_service.as_ref())
     {
@@ -2625,17 +2618,6 @@ async fn setup_server_infrastructure_impl(
         }
     };
 
-    let shell_cid = crate::find_installed_provider_binary("shell").and_then(|path| {
-        std::fs::read(&path).ok().map(|bytes| {
-            let cid = format!(
-                "sha256:{}",
-                hex::encode(elastos_runtime::signature::hash_content(&bytes))
-            );
-            tracing::info!("shell capsule {} from {}", cid, path.display());
-            cid
-        })
-    });
-
     let approved_provider_runtime = if let Some(runtime) = runtime {
         elastos_server::provider_install::start_all_approved_providers(
             runtime,
@@ -2644,7 +2626,9 @@ async fn setup_server_infrastructure_impl(
         )
         .await;
         None
-    } else if elastos_server::provider_install::approved_providers_present(&data_dir) {
+    } else {
+        // Build this even when the grant file is empty. The watcher is what
+        // starts the first approval; it cannot run without a runtime.
         match crate::create_runtime(data_dir.join("storage")).await {
             Ok(runtime) => {
                 let runtime = Arc::new(runtime);
@@ -2661,8 +2645,6 @@ async fn setup_server_infrastructure_impl(
                 None
             }
         }
-    } else {
-        None
     };
     Ok(ServerInfrastructure {
         audit_log,
@@ -2675,7 +2657,6 @@ async fn setup_server_infrastructure_impl(
         identity_state,
         tls_config,
         provider_cid,
-        shell_cid,
         host_helpers: managed_host_processes,
         carrier_service,
         collaboration_context,
@@ -3486,6 +3467,287 @@ mod tests {
                 "{facts}"
             );
         }
+    }
+
+    /// The provider file names a binding the owner did not put in config.toml.
+    /// Home still starts, and exit-provider is not spawned.
+    #[test]
+    fn refused_exit_provider_config_leaves_home_running() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
+        let (scratch, home, xdg, data, localhost) = fence_home_with_localhost_probe();
+        let exit_bin = data.join("bin/exit-provider");
+        fs::write(&exit_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&exit_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        use sha2::Digest as _;
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(fs::read(&exit_bin).unwrap()))
+        );
+        let exit_row = serde_json::json!({
+            "version": "test",
+            "install_path": "bin/exit-provider",
+            "provider_runtime": {
+                "role": "provider",
+                "substrate": "native",
+                "runtime_abi": "elastos.provider-stdio/v1",
+                "execution": "native-provider",
+                "provides": "elastos://exit/*",
+            },
+            "platforms": {elastos_server::setup::detect_platform(): {
+                "checksum": checksum,
+                "source": exit_bin.to_string_lossy(),
+                "strategy": "local-copy",
+            }},
+        });
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "external": {
+                    "localhost-provider": localhost,
+                    "exit-provider": exit_row,
+                },
+                "capsules": {},
+                "profiles": {"home": {"components": ["localhost-provider", "exit-provider"]}},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(data.join("config")).unwrap();
+        fs::write(
+            data.join("config/exit-provider.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "browser_exit_number": "99-99",
+                "exit_config": {"backends": []}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        sign_test_home(&data);
+        let (stdout, log) = run_refused_exit_probe(&scratch, &home, &xdg, &data);
+        assert!(
+            log.contains("Skipping exit-provider because its configuration was refused"),
+            "{log}"
+        );
+        assert!(
+            log.contains("Set browser_exit_number in config.toml"),
+            "{log}"
+        );
+        assert!(!log.contains("Failed to spawn exit-provider"), "{log}");
+        assert!(!log.contains("exit-provider capsule from"), "{log}");
+        let facts = probe_facts(&stdout, &log);
+        assert_eq!(facts["started"], true, "{facts}");
+        assert!(
+            facts["exit"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no provider for scheme: exit"),
+            "{facts}"
+        );
+    }
+
+    fn run_refused_exit_probe(
+        scratch: &TempDir,
+        home: &Path,
+        xdg: &Path,
+        data: &Path,
+    ) -> (String, String) {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "server_infra::tests::refused_exit_provider_config_home_probe",
+            ])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg)
+            .env("TMPDIR", scratch.path())
+            .env("RUST_LOG", "elastos=warn")
+            .env("ELASTOS_FENCE_HOME_ROOT", data)
+            .env("ELASTOS_REFUSED_EXIT_PROBE", "1")
+            .env_remove("ELASTOS_CAPSULE_BIN_DIR")
+            .env_remove("ELASTOS_EXIT_PROVIDER_CONFIG")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let log = format!("{stderr}\n{stdout}");
+        assert!(
+            output.status.success() && !log.contains("FAILED") && !log.contains("panicked"),
+            "home probe failed ({}): {log}",
+            output.status
+        );
+        (stdout, log)
+    }
+
+    #[tokio::test]
+    async fn refused_exit_provider_config_home_probe() {
+        if std::env::var_os("ELASTOS_REFUSED_EXIT_PROBE").is_none() {
+            return;
+        }
+        elastos_server::tls_provider::install_process_provider().unwrap();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .try_init()
+            .expect("tracing subscriber");
+        let expected = PathBuf::from(
+            std::env::var_os("ELASTOS_FENCE_HOME_ROOT").expect("ELASTOS_FENCE_HOME_ROOT"),
+        );
+        let data_dir = crate::sources::default_data_dir();
+        assert_eq!(data_dir, expected);
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let exit = match infrastructure
+            .provider_registry
+            .send_raw("exit", &serde_json::json!({"op": "status"}))
+            .await
+        {
+            Ok(value) => value.to_string(),
+            Err(error) => error.to_string(),
+        };
+        if let Some(carrier) = infrastructure.carrier_service.as_mut() {
+            carrier.shutdown().await.unwrap();
+        }
+        drop(infrastructure);
+        println!("{}", serde_json::json!({"started": true, "exit": exit}));
+    }
+
+    /// A Home with no provider grant file still returns a provider runtime.
+    /// The first approval starts only when that runtime exists. `create_runtime`
+    /// reads this process's data directory, so the check runs in a fenced process.
+    #[test]
+    fn a_grant_free_home_builds_the_approved_provider_runtime() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
+        let (scratch, home, xdg, data) = fence_grant_free_home();
+        let grants = provider_grant_file(&data);
+        assert!(
+            !grants.exists(),
+            "the fresh Home already stored a provider grant"
+        );
+        let (stdout, log) = run_grant_free_runtime_probe(&scratch, &home, &xdg, &data);
+        let facts = probe_facts(&stdout, &log);
+        assert_eq!(facts["grant_file_before"], false, "{facts}");
+        assert_eq!(facts["grant_file_after"], false, "{facts}");
+        assert_eq!(
+            facts["approved_provider_runtime"], true,
+            "a grant-free Home started without the provider runtime: {facts}\n{log}"
+        );
+        assert!(
+            !log.contains("Approved provider Runtime setup refused"),
+            "{log}"
+        );
+    }
+
+    fn provider_grant_file(data: &Path) -> PathBuf {
+        data.join("ElastOS/System/Auth/provider-install-grants.json")
+    }
+
+    fn fence_grant_free_home() -> (TempDir, PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = TempDir::new().unwrap();
+        fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let home = scratch.path().join("home");
+        let xdg = scratch.path().join("xdg");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&xdg).unwrap();
+        for directory in [&home, &xdg] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let data = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/elastos")
+        } else {
+            xdg.join("elastos")
+        };
+        fs::create_dir_all(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        if cfg!(target_os = "macos") {
+            for part in ["Library", "Library/Application Support"] {
+                fs::set_permissions(home.join(part), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        (scratch, home, xdg, data)
+    }
+
+    fn run_grant_free_runtime_probe(
+        scratch: &TempDir,
+        home: &Path,
+        xdg: &Path,
+        data: &Path,
+    ) -> (String, String) {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "server_infra::tests::grant_free_home_approved_provider_runtime_probe",
+            ])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg)
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .env("XDG_STATE_HOME", scratch.path().join("state"))
+            .env("XDG_CACHE_HOME", scratch.path().join("cache"))
+            .env("TMPDIR", scratch.path())
+            .env("RUST_LOG", "elastos=warn")
+            .env("ELASTOS_FENCE_HOME_ROOT", data)
+            .env("ELASTOS_GRANT_FREE_RUNTIME_PROBE", "1")
+            .env_remove("ELASTOS_CAPSULE_BIN_DIR")
+            .env_remove("ELASTOS_UPDATE_RESTART")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let log = format!("{stderr}\n{stdout}");
+        assert!(
+            output.status.success() && !log.contains("FAILED") && !log.contains("panicked"),
+            "home probe failed ({}): {log}",
+            output.status
+        );
+        (stdout, log)
+    }
+
+    #[tokio::test]
+    async fn grant_free_home_approved_provider_runtime_probe() {
+        if std::env::var_os("ELASTOS_GRANT_FREE_RUNTIME_PROBE").is_none() {
+            return;
+        }
+        elastos_server::tls_provider::install_process_provider().unwrap();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .try_init()
+            .expect("tracing subscriber");
+        let expected = PathBuf::from(
+            std::env::var_os("ELASTOS_FENCE_HOME_ROOT").expect("ELASTOS_FENCE_HOME_ROOT"),
+        );
+        let data_dir = crate::sources::default_data_dir();
+        assert_eq!(
+            data_dir,
+            expected,
+            "Home data dir {} is not the prepared root {}",
+            data_dir.display(),
+            expected.display()
+        );
+        let grants = provider_grant_file(&data_dir);
+        let grant_file_before = grants.exists();
+        let mut infrastructure = setup_control_plane_infrastructure()
+            .await
+            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let approved = infrastructure.approved_provider_runtime.is_some();
+        let grant_file_after = grants.exists();
+        if let Some(carrier) = infrastructure.carrier_service.as_mut() {
+            carrier.shutdown().await.unwrap();
+        }
+        drop(infrastructure);
+        println!(
+            "{}",
+            serde_json::json!({
+                "grant_file_before": grant_file_before,
+                "grant_file_after": grant_file_after,
+                "approved_provider_runtime": approved,
+            })
+        );
     }
 
     /// A fresh data directory: no Auth folder before Home starts. Home starts

@@ -68,7 +68,19 @@ def disk_summary(rows):
             for category in (*CATEGORIES, "total")}
 
 
-def process_rows(receipt, coverage):
+def provider_state(role, result):
+    require(isinstance(result, dict), f"missing_provider_result: {role}")
+    state = result.get("state")
+    if state == "failed":
+        reason = result.get("reason")
+        detail = reason if isinstance(reason, str) and reason else "missing_failure_reason"
+        raise Failure(f"provider_start_failed: {role}: {detail}")
+    require(state in ("started", "not_started_by_profile", "lazy_not_running"),
+            f"unknown_provider_state: {role}")
+    return state
+
+
+def process_rows(receipt, coverage, confirmed_providers_only=False):
     startup = receipt["startup"]
     results = startup["provider_results"]
     processes = receipt["rss"]["processes"]
@@ -79,8 +91,7 @@ def process_rows(receipt, coverage):
     roles = set(trial.PROCESS_ROLES) | profile_roles | set(results)
     for role in sorted(roles):
         result = results.get(role)
-        require(isinstance(result, dict), f"missing_provider_result: {role}")
-        state = result.get("state")
+        state = provider_state(role, result)
         reason = result.get("reason")
         row = coverage[role]
         if state == "started":
@@ -99,7 +110,7 @@ def process_rows(receipt, coverage):
                         and number(sample[2]) and sample in identities[key]["samples"], error)
                 roles_by_identity[key] = role
             row["sampled_trials"] += 1
-        elif state in ("not_started_by_profile", "lazy_not_running"):
+        else:
             exclusion = trial.provider_skip(
                 role, startup["default_profile"], receipt["host"]["architecture"],
                 startup.get("browser_local_exit_config_present") is not False,
@@ -107,16 +118,19 @@ def process_rows(receipt, coverage):
             require((state, reason) == exclusion and "processes" not in result,
                     f"invalid_provider_exclusion: {role}")
             row["skips"][reason] += 1
-        elif state == "failed":
-            detail = reason if isinstance(reason, str) and reason else "missing_failure_reason"
-            raise Failure(f"provider_start_failed: {role}: {detail}")
-        else:
-            raise Failure(f"unknown_provider_state: {role}")
     # Pair recurring process roles across trials, never OS PIDs. Same-role
     # siblings get separate slots in first-observed order.
     slots = Counter()
     for p in sorted(sampled, key=lambda p: p["samples"][0][0]):
         role = p.get("role") or roles_by_identity.get((p["pid"], p.get("start_identity")))
+        if confirmed_providers_only and (role is None or role in roles):
+            # Only verified identities contribute per-provider metrics.
+            # The independent simultaneous totals still include every process.
+            candidates = {name.removesuffix(" (deleted)") for name in p["names"]}
+            candidates.update(p.get("component_candidates", []))
+            if (role in roles or candidates & roles) and (
+                    p["pid"], p.get("start_identity")) not in roles_by_identity:
+                continue
         if not role:
             role = "unattributed: " + " / ".join(p["names"] or ["unknown"])
         phase = p["phase"]
@@ -130,7 +144,7 @@ def receipt_object(receipt, key, error):
     return value
 
 
-def merge(receipts, lane, pin=None):
+def merge(receipts, lane, pin=None, *, confirmed_providers_only=False):
     require(bool(receipts), "no_trial_receipts")
     identity = host = fixture = cache = None
     process_metrics = defaultdict(list)
@@ -189,7 +203,7 @@ def merge(receipts, lane, pin=None):
         require(startup.get("default_profile") == home and
                 isinstance(startup.get("provider_results"), dict),
             "mismatched_provider_profile")
-        for key, p in process_rows(receipt, coverage):
+        for key, p in process_rows(receipt, coverage, confirmed_providers_only):
             require(number(p.get("peak_rss")) and all(
                 p.get(k) is None or number(p[k]) for k in RSS_PROCESS), "invalid_process_rss")
             process_metrics[key].append(p)

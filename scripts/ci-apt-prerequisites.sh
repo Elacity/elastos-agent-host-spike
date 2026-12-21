@@ -3,6 +3,7 @@
 set -euo pipefail
 
 started=$SECONDS
+deadline=$((started + 600))
 mirror_used=none
 as_root() {
     if (( EUID == 0 )); then "$@"; else sudo "$@"; fi
@@ -158,13 +159,22 @@ archive_manifest() {
     done | sort -u
 }
 
+# Bound each APT command by both its usual limit and the remaining job budget.
+timed_apt() {
+    local limit=$1 remaining=$((deadline - SECONDS))
+    shift
+    (( remaining > 0 )) || return 1
+    if (( limit > remaining )); then limit=$remaining; fi
+    as_root timeout --kill-after=5s "${limit}s" "$@"
+}
+
 install_offline() {
     local source_dir=$1
     local apt_options=("${options[@]}" -o "Dir::Etc::sourceparts=$source_dir")
     # --download-only --no-download checks the full dependency plan before
     # installation. A partial archive cache fails without a network request.
-    as_root apt-get "${apt_options[@]}" install --download-only --no-download -y --no-install-recommends "${packages[@]}" &&
-        as_root env DEBIAN_FRONTEND=noninteractive timeout --kill-after=5s 180s \
+    timed_apt 180 apt-get "${apt_options[@]}" install --download-only --no-download -y --no-install-recommends "${packages[@]}" &&
+        timed_apt 180 env DEBIAN_FRONTEND=noninteractive \
             apt-get "${apt_options[@]}" install --no-download -y --no-install-recommends "${packages[@]}"
 }
 
@@ -212,47 +222,60 @@ if grep -qR 'mirror+file:/etc/apt/apt-mirrors.txt' "$sources/default" &&
     echo 'apt: runner mirror list:'
     cat /etc/apt/apt-mirrors.txt
 fi
-for mirror in default fallback; do
-    if [[ "$mirror" == fallback ]]; then echo "apt: trying fallback mirror $fallback_url"; fi
-    mirror_used=$mirror
-    source_dir="$sources/$mirror"
-    apt_options=("${options[@]}" -o "Dir::Etc::sourceparts=$source_dir")
-    # A failed update can leave incomplete lists. The next mirror starts clean.
-    as_root find "$lists" -maxdepth 1 -type f -delete
-    if ! as_root timeout --kill-after=5s 135s apt-get "${apt_options[@]}" update; then
-        echo "apt: $mirror update failed" >&2
-        continue
-    fi
-    verify_archives restore "${apt_options[@]}"
-    if ! as_root timeout --kill-after=5s 135s apt-get "${apt_options[@]}" install \
-        --download-only -y --no-install-recommends "${packages[@]}"; then
-        echo "apt: $mirror download failed" >&2
-        continue
-    fi
-    verify_archives strict "${apt_options[@]}"
-    archives_to_save=$(find "$archives" -maxdepth 1 -type f -name '*.deb' -print | sort)
-    if ! install_offline "$source_dir"; then
-        echo "apt: $mirror offline install failed" >&2
-        exit 1
-    fi
-    if [[ "$(find "$archives" -maxdepth 1 -type f -name '*.deb' -print | sort)" != "$archives_to_save" ]]; then
-        echo 'apt: install removed a downloaded archive; refusing an incomplete cache' >&2
-        exit 1
-    fi
-    printf '%s\n' "$mirror" | as_root tee "$marker" >/dev/null
-    current_manifest=$(archive_manifest)
-    printf '%s\n' "$current_manifest" | as_root tee "$manifest" >/dev/null
-    if [[ "$cache_valid" == false || "$current_manifest" != "$previous_manifest" ]]; then
-        [[ -z "${GITHUB_OUTPUT:-}" ]] || echo 'changed=true' >> "$GITHUB_OUTPUT"
-    else
-        echo 'apt: package versions unchanged; retaining existing cache'
-    fi
-    echo "apt: downloaded missing packages from $mirror"
-    as_root chown -R "$(id -u):$(id -g)" "$archives" "$lists" "$marker" "$manifest"
-    as_root install -d -o _apt -g root -m 700 "$archives/partial" "$lists/partial"
-    # The cache action runs as the runner user and traverses the list directory.
-    as_root chmod 755 "$lists/partial"
-    exit 0
+round=1
+backoff=15
+while (( SECONDS < deadline )); do
+    for mirror in default fallback; do
+        (( SECONDS < deadline )) || break
+        echo "apt: round $round, trying $mirror mirror (elapsed=$((SECONDS - started))s)"
+        if [[ "$mirror" == fallback ]]; then echo "apt: fallback mirror $fallback_url"; fi
+        mirror_used=$mirror
+        source_dir="$sources/$mirror"
+        apt_options=("${options[@]}" -o "Dir::Etc::sourceparts=$source_dir")
+        # A failed update can leave incomplete lists. The next mirror starts clean.
+        as_root find "$lists" -maxdepth 1 -type f -delete
+        if ! timed_apt 135 apt-get "${apt_options[@]}" update; then
+            echo "apt: $mirror update failed" >&2
+            continue
+        fi
+        verify_archives restore "${apt_options[@]}"
+        if ! timed_apt 135 apt-get "${apt_options[@]}" install \
+            --download-only -y --no-install-recommends "${packages[@]}"; then
+            echo "apt: $mirror download failed" >&2
+            continue
+        fi
+        # Verification and offline installation are local failures, not mirror errors.
+        verify_archives strict "${apt_options[@]}"
+        archives_to_save=$(find "$archives" -maxdepth 1 -type f -name '*.deb' -print | sort)
+        if ! install_offline "$source_dir"; then
+            echo "apt: $mirror offline install failed" >&2
+            exit 1
+        fi
+        if [[ "$(find "$archives" -maxdepth 1 -type f -name '*.deb' -print | sort)" != "$archives_to_save" ]]; then
+            echo 'apt: install removed a downloaded archive; refusing an incomplete cache' >&2
+            exit 1
+        fi
+        printf '%s\n' "$mirror" | as_root tee "$marker" >/dev/null
+        current_manifest=$(archive_manifest)
+        printf '%s\n' "$current_manifest" | as_root tee "$manifest" >/dev/null
+        if [[ "$cache_valid" == false || "$current_manifest" != "$previous_manifest" ]]; then
+            [[ -z "${GITHUB_OUTPUT:-}" ]] || echo 'changed=true' >> "$GITHUB_OUTPUT"
+        else
+            echo 'apt: package versions unchanged; retaining existing cache'
+        fi
+        echo "apt: downloaded missing packages from $mirror"
+        as_root chown -R "$(id -u):$(id -g)" "$archives" "$lists" "$marker" "$manifest"
+        as_root install -d -o _apt -g root -m 700 "$archives/partial" "$lists/partial"
+        # The cache action runs as the runner user and traverses the list directory.
+        as_root chmod 755 "$lists/partial"
+        exit 0
+    done
+    # Leave time for the next attempt instead of sleeping through the deadline.
+    (( SECONDS + backoff < deadline )) || break
+    echo "apt: round $round failed, retrying both mirrors in ${backoff}s"
+    sleep "$backoff"
+    round=$((round + 1))
+    if (( backoff < 60 )); then backoff=$((backoff * 2)); fi
 done
 echo 'apt: both Ubuntu mirrors failed' >&2
 exit 1

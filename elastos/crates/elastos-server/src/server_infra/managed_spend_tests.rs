@@ -1,4 +1,6 @@
 //! Library tests for managed startup and per-Home spend recovery.
+#[cfg(feature = "passphrase-unlock")]
+pub(crate) use crate::home_startup::setup_home_services;
 use crate::sources::{default_data_dir, local_session_owner};
 use elastos_runtime::{primitives, provider, session};
 use managed_tests::derive_protected_content_runtime_issuer;

@@ -30,8 +30,9 @@ it when it starts. A command must not silently start a competing host.
 | --- | --- | --- |
 | `elastos`, `elastos home` | Managed user lane | Opens Home. `elastos home` starts or reuses the managed Home runtime. It does not attach to an operator runtime that already owns the same home. |
 | `elastos home --browser [--no-open]` | Service | Starts the local browser Home in the foreground. `--no-open` keeps the default browser closed; the installed controller retains this choice for update and restart recovery. The starter stays open while Home runs. See [app-window startup](INSTALL.md#install-from-the-publisher) for readiness and Undo. |
+| `elastos security status`, `lock`, `unlock`, `wrap-keys` | Managed user lane | Uses the running Home gateway. Start Home and sign in as an owner. For each change, match the request code in Home and approve it with your passkey. Enter the passphrase in the terminal for `wrap-keys` and `unlock`. |
 | `elastos home --status`, `elastos home --json` | Self-contained | Reads runtime coordinates to see whether a runtime is live, and prints that Home-state probe. A coordinate file that fails the live check is removed. It does not start Home. |
-| `elastos run <path>` or `elastos run --cid <cid>`, `type=data` | Self-contained | Materializes the capsule, creates an in-process Runtime and preview server, opens the browser, and remains active until stopped. It does not attach to `elastos serve`. |
+| `elastos run <path>` or `elastos run --cid <cid>`, `type=data` | Self-contained | Admits the signed passive capsule and its installed or signed viewer. For Documents, the preview server renders the declared document as a read-only page. The server remains active until stopped. |
 | `elastos run <path>` or `elastos run --cid <cid>`, Component | Self-contained start; operator Bus | Accepts only `type=wasm` with `runtime_abi="elastos.component/v1"`. The folder selects a CID; Runtime starts the checked bundle from this Home's staged store after CID, publisher signature, and pinned closure checks. A missing bundle requires `elastos stage-bundle <folder> --signature <file>`. It captures terminal size and raw input while the guest runs. A guest Bus call attaches to this Home's operator Runtime and uses the admitted manifest ceiling; it fails if that Runtime is unavailable. |
 | `elastos run --dev-unsigned-component <path>` | Operator lane | Requires a live operator runtime started with `elastos serve`, checked first. Starts an unsigned local Component only in a source or CI Home with `dev_mode=true`. An installed signed release refuses this path even when its config enables dev mode. A guest Bus call attaches to this Home's operator Runtime and uses the active manifest ceiling. |
 | `elastos run <path>` or `elastos run --cid <cid>`, microVM | Operator lane | Uses the operator runtime supervisor to launch and stop the microVM. |
@@ -41,6 +42,27 @@ it when it starts. A command must not silently start a competing host.
 | `elastos capsule <name>` without an interactive option, other supported types | Operator lane | Resolves, installs, launches, and waits through the operator supervisor. |
 | `elastos serve` | Service | Starts the operator runtime and writes operator runtime coordinates. `--capsule` and `--cid` add an initial capsule launch. |
 | `elastos gateway` | Service | Starts the direct gateway host. It does not reuse `elastos serve`; it fails if another host owns the same home. `--public` also starts the public tunnel path. |
+
+### Home key custody
+
+Run `elastos security status` to check the running Home. For a legacy key,
+run `elastos security wrap-keys`, then `elastos security unlock`. Wrapping
+keeps the original key for the object provider. Status continues to report
+`legacy_plaintext_keys_present` while that file exists. Each unlock checks
+that the original and wrapped keys match.
+
+This build uses a passphrase of 12 to 128 characters. Passkey sign-in
+authorizes the owner. Automatic unlock with the macOS Keychain depends on
+the platform key backend and is deferred.
+
+Home locks when the last owner session ends. Set `ELASTOS_HOME_LOCK_IDLE_SECS`
+on the gateway to lock Home sooner when all owners are idle. A successful
+unlock restarts the idle timer for the approving session. The session keeps
+its original expiry time.
+
+All devices share one limit for `unlock` and `wrap-keys` on the same Home.
+The gateway accepts up to four attempts in one minute and eight in five
+minutes. If you reach either limit, wait for the time shown before you retry.
 
 ## Local administration and release
 
@@ -95,10 +117,10 @@ bootstrap omits the Runtime DID. The default bootstrap requires caller authority
 | `elastos sign-payload` | Self-contained | Reads bytes from stdin and writes a domain-separated Ed25519 signature and signer DID as JSON. |
 | `elastos publish <path>` | Self-contained | Validates the manifest, checks that the resolved entrypoint path exists, then publishes through the content provider. A microVM uses the explicitly installed local `ipfs-provider`. [Capsule authoring](CAPSULE_AUTHORING.md#publish-with-the-right-gate) owns the exact validation limits. |
 | `elastos publish-release` | Self-contained | Prepares unsigned native inputs or imports a frozen signed set against an operator-approved public DID. The separate custodian tool owns signing. Dry-run and preflight modes keep publication unchanged. |
-| `elastos share <path>` | Self-contained | Publishes a file or directory, provenance, and a signed channel head unless disabled by flags. |
+| `elastos share <path>` | Self-contained | Publishes a file or directory, provenance, and a signed channel head unless disabled by flags. Records a signed preview for the publishing Home. |
 | `elastos share <path> --public` | Self-contained | Adds an immediate tunnel and remains active until interrupted. It is not a Runtime host. |
 | `elastos content publish-object`, `elastos content repair-worker`, `elastos content status` | Self-contained | Each command starts the installed content and IPFS provider path directly. |
-| `elastos open <uri>` | Self-contained | Materializes shared content. A release object prints a verified summary; launchable content starts an embedded local server and remains active until stopped. |
+| `elastos open <uri>` | Self-contained | Materializes shared content. The publishing Home checks its signed preview against the local share record. Other launchable content still requires normal bundle admission. A release object prints a verified summary. An open preview remains active until stopped. |
 | `elastos attest` | Self-contained | Creates provenance for a CID and may fetch the share digest through the content provider. |
 | `elastos shares list`, `elastos shares history`, `elastos shares delete-local`, `elastos shares archive`, `elastos shares unarchive`, `elastos shares revoke`, `elastos shares set-did`, `elastos shares head` | Self-contained | Manages the local share catalog and signed channel heads. |
 
