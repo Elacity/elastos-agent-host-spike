@@ -114,6 +114,7 @@ dependencies = [
  "ed25519-dalek",
  "elastos-module-record",
  "libc",
+ "memchr",
  "serde_json",
  "wasm-encoder",
  "wit-component",

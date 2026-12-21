@@ -129,64 +129,22 @@ if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
     COMPONENTIZE_ARGS+=("$BUS_CONTRACT")
 fi
 if [[ -n "$sign_file" ]]; then
-    # Sign a bounded snapshot. Only validated names enter the argument list.
-    module_names="$(python3 - "$MANIFEST" "$BUILD_ROOT" "$ROOT" "$HOME" "$RUST_SYSROOT" "${CARGO_HOME:-$HOME/.cargo}" <<'PY'
-import json, os, pathlib, re, stat, sys
+    # The componentizer reads and signs the same bounded snapshot as capsule build.
+    module_name="$(python3 - "$MANIFEST" <<'PYNAME'
+import json, pathlib, re, sys
 
-manifest = pathlib.Path(sys.argv[1])
-stage = pathlib.Path(sys.argv[2]) / "modules"
-root = manifest.parent / "modules"
-def valid(name):
-    return isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name) and name.strip(".") == name and ".." not in name
-
-name = json.loads(manifest.read_bytes()).get("name")
-if not valid(name):
+name = json.loads(pathlib.Path(sys.argv[1]).read_bytes()).get("name")
+if not (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name)
+        and name.strip(".") == name and ".." not in name):
     raise SystemExit("invalid capsule module name")
 print(name)
-try:
-    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
-except FileNotFoundError:
-    sys.exit(0)
-except OSError:
-    raise SystemExit("modules must be a directory without links")
-stage.mkdir()
-forbidden = {os.fsencode(alias) for path in (manifest.parent, *sys.argv[2:]) if path
-             for alias in (path, os.path.realpath(path))}
-left = 64 * 1024 * 1024
-names = []
-with os.scandir(fd) as entries:
-    for entry in entries:
-        leaf = entry.name
-        if not leaf.endswith(".wasm") or not valid(leaf[:-5]):
-            raise SystemExit(f"invalid module file name: {leaf}")
-        if len(names) == 32:
-            raise SystemExit("too many module dependencies")
-        if not entry.is_file(follow_symlinks=False):
-            raise SystemExit(f"modules/{leaf} must be a regular file")
-        with os.fdopen(os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                raise SystemExit(f"modules/{leaf} must be a regular file")
-            data = f.read(left + 1)
-        left -= len(data)
-        if left < 0:
-            raise SystemExit("bundle exceeds byte budget")
-        if any(path in data for path in forbidden):
-            raise SystemExit(f"module {leaf[:-5]} contains an unremapped host path")
-        (stage / leaf).write_bytes(data)
-        names.append(leaf[:-5])
-for dep in sorted(names):
-    print(dep)
-PY
+PYNAME
 )"
-    {
-        read -r module_name
-        COMPONENTIZE_ARGS+=("--sign-key-file=$sign_file" "--module-name=$module_name")
-        while read -r dep; do
-            COMPONENTIZE_ARGS+=("--module-dep=$dep=$BUILD_ROOT/modules/$dep.wasm")
-        done
-    } <<< "$module_names"
+    COMPONENTIZE_ARGS+=("--sign-key-file=$sign_file" "--module-name=$module_name"
+        --capsule-modules "$CAPSULE_DIR" "$ROOT" "$RUST_SYSROOT" "$CAPSULE_TARGET_DIR" "$BUILD_ROOT")
+else
+    mkdir -p "$OUT_DIR/$(dirname "$ENTRYPOINT")"
 fi
-mkdir -p "$OUT_DIR/$(dirname "$ENTRYPOINT")"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" run \
     --quiet \
     --locked \

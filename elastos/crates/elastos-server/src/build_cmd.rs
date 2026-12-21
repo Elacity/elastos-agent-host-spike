@@ -6,10 +6,18 @@ use std::process::{Command, Stdio};
 use elastos_common::{
     CapsuleExecution, CapsuleManifest, CapsuleRuntimeAbi, ELASTOS_BUS_V2_CONTRACT,
 };
-use elastos_module_record::{ModuleDependency, MAX_DEPENDENCIES};
+use elastos_module_record::ModuleDependency;
+#[cfg(all(test, unix))]
+use elastos_module_record::MAX_DEPENDENCIES;
 use sha2::{Digest, Sha256};
 
 mod encode;
+mod modules;
+#[cfg(all(test, unix))]
+use modules::module_name;
+use modules::{scan_forbidden_host_paths, Modules};
+
+// Both binaries compile the same signer beside the same Bus encoder.
 #[path = "../../../tools/componentize/src/sign.rs"]
 mod sign;
 
@@ -98,10 +106,7 @@ fn build_component(dir: &Path, modules: &Modules) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("the build directory must stay outside the capsule");
     }
     let remaps = remap_rustflags(dir, &target_dir, home_folder)?;
-    for (name, bytes) in modules {
-        scan_forbidden_host_paths(bytes, &remaps.forbidden_paths)
-            .map_err(|_| anyhow::anyhow!("module {name} contains an unremapped host path"))?;
-    }
+    modules::check_paths(modules, &remaps.forbidden_paths)?;
     let built = cargo(dir)
         .args([
             "build",
@@ -133,15 +138,6 @@ fn build_component(dir: &Path, modules: &Modules) -> anyhow::Result<Vec<u8>> {
     let component = encode::componentize_core(&core, Some(ELASTOS_BUS_V2_CONTRACT))?;
     scan_forbidden_host_paths(&component, &remaps.forbidden_paths)?;
     Ok(component)
-}
-
-fn scan_forbidden_host_paths(component: &[u8], forbidden_paths: &[String]) -> anyhow::Result<()> {
-    for path in forbidden_paths {
-        if memchr::memmem::find(component, path.as_bytes()).is_some() {
-            anyhow::bail!("emitted component contains an unremapped host path");
-        }
-    }
-    Ok(())
 }
 
 /// Open each relative directory through its parent's handle. A source icon
@@ -721,57 +717,24 @@ struct Remaps {
     forbidden_paths: Vec<String>,
 }
 
-fn path_text(path: &Path) -> anyhow::Result<String> {
-    path.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("cannot remap a non-UTF-8 build path"))
-}
-
 fn remap_rustflags(
     dir: &Path,
     target_dir: &Path,
     resolve_home: impl FnOnce() -> anyhow::Result<String>,
 ) -> anyhow::Result<Remaps> {
-    let home = PathBuf::from(resolve_home()?);
-    let host_dir = |key, default| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or(default)
-    };
-    // rustc uses the last matching prefix. Put the specific build paths last.
-    let mut flags = Vec::new();
-    // Even a partially remapped path such as /scratch/.tmpXYZ retains this name.
-    let scratch_name = target_dir
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("missing scratch directory name"))?;
-    let mut forbidden_paths = vec![path_text(Path::new(scratch_name))?];
-    for (path, to) in [
-        (home.clone(), "/home/builder"),
-        (host_dir("TMPDIR", std::env::temp_dir()), "/scratch"),
-        (host_dir("RUSTUP_HOME", home.join(".rustup")), "/rustup"),
-        (host_dir("CARGO_HOME", home.join(".cargo")), "/cargo"),
-        (PathBuf::from(source_root()?), "/src/elastos-runtime"),
-        (PathBuf::from(rustc_sysroot(dir)?), "/rust"),
-        (dir.to_owned(), "/workspace"),
-        // Cargo also puts dependency OUT_DIRs under this directory.
-        (target_dir.to_owned(), "/target"),
-    ] {
-        // A lexical prefix can still be embedded when the directory is absent.
-        let canonical = dir.join(&path).canonicalize().ok();
-        for alias in std::iter::once(&path).chain(canonical.as_ref()) {
-            let text = path_text(alias)?;
-            let from = text.trim_end_matches(std::path::is_separator);
-            let flag = remap_prefix(from, to)?;
-            if flags.last() != Some(&flag) {
-                flags.push(flag);
-                forbidden_paths.push(from.to_owned());
-            }
-        }
-    }
-    flags.extend(["-Cdebuginfo=0".into(), "-Cstrip=symbols".into()]);
+    let (encoded, forbidden_paths) = modules::remaps(
+        PathBuf::from(resolve_home()?),
+        dir,
+        [
+            dir,
+            Path::new(&source_root()?),
+            Path::new(&rustc_sysroot(dir)?),
+            target_dir,
+            target_dir,
+        ],
+    )?;
     Ok(Remaps {
-        encoded: flags.join("\u{1f}"),
+        encoded,
         forbidden_paths,
     })
 }
@@ -807,17 +770,6 @@ fn account_home() -> Option<String> {
     let path = dirs::home_dir()?;
     let text = path.into_os_string().into_string().ok()?;
     (!text.is_empty()).then_some(text)
-}
-
-fn remap_prefix(from: &str, to: &str) -> anyhow::Result<String> {
-    if from.is_empty()
-        || to.is_empty()
-        || from.contains(['=', '\u{1f}'])
-        || to.contains(['=', '\u{1f}'])
-    {
-        anyhow::bail!("remap path for {to} cannot be encoded");
-    }
-    Ok(format!("--remap-path-prefix={from}={to}"))
 }
 
 /// Lexical repository root of this binary. The path does not have to exist:
@@ -870,67 +822,14 @@ fn rustc_sysroot(dir: &Path) -> anyhow::Result<String> {
     Ok(sysroot.to_string())
 }
 
-type Modules = std::collections::BTreeMap<String, Vec<u8>>;
-
-fn module_name(leaf: &std::ffi::OsStr) -> anyhow::Result<&str> {
-    use anyhow::Context;
-    let leaf = leaf.to_str().context("module file name must be UTF-8")?;
-    let name = leaf.strip_suffix(".wasm").unwrap_or_default();
-    anyhow::ensure!(
-        (1..=128).contains(&name.len())
-            && !name.starts_with('.')
-            && !name.ends_with('.')
-            && !name.contains("..")
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-        "invalid module file name: {leaf}"
-    );
-    Ok(name)
-}
+// The standalone componentizer has no server dependency. Pin the shared
+// snapshot ceiling to the admission budget at compile time.
+const _: () = assert!(
+    modules::MAX_BYTES == elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes
+);
 
 fn collect_modules(dir: &Path) -> anyhow::Result<Modules> {
-    use anyhow::Context;
-    use elastos_server::bundle_admission::BUNDLE_WALK_BUDGET;
-    use std::io::Read;
-
-    let root = dir.join("modules");
-    let mut modules = Modules::new();
-    match std::fs::symlink_metadata(&root) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(modules),
-        Err(e) => return Err(e.into()),
-        Ok(meta) => anyhow::ensure!(meta.is_dir(), "modules must be a directory without links"),
-    }
-    let mut left = BUNDLE_WALK_BUDGET.max_total_bytes;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let leaf = entry.file_name();
-        let name = module_name(&leaf)?;
-        anyhow::ensure!(
-            modules.len() < MAX_DEPENDENCIES,
-            "too many module dependencies"
-        );
-        let path = Path::new("modules").join(&leaf);
-        let regular = || format!("modules/{name}.wasm must be a regular file");
-        anyhow::ensure!(entry.file_type()?.is_file(), regular());
-        let file = bundle_file(dir, &path, false)?;
-        let meta = file.metadata()?;
-        anyhow::ensure!(meta.is_file(), regular());
-        left = left
-            .checked_sub(meta.len())
-            .context("bundle exceeds byte budget")?;
-        let mut bytes = Vec::new();
-        file.take(meta.len() + 1).read_to_end(&mut bytes)?;
-        anyhow::ensure!(
-            bytes.len() as u64 == meta.len(),
-            "modules/{name}.wasm changed during build"
-        );
-        anyhow::ensure!(
-            modules.insert(name.to_owned(), bytes).is_none(),
-            "duplicate module: {name}"
-        );
-    }
-    Ok(modules)
+    modules::collect(dir, |path| bundle_file(dir, path, false))
 }
 
 fn cargo_failed(verb: &str, output: &std::process::Output) -> anyhow::Error {

@@ -91,6 +91,8 @@ def build(error=None, key="seed", **extra):
     if error:
         assert p.returncode == 1 and error in log.splitlines(), (error, log)
         assert not out.exists()
+        if "COMPONENT_CAPSULE_OUT_DIR" in extra:
+            assert not Path(extra["COMPONENT_CAPSULE_OUT_DIR"]).exists(), "created output before validation"
     else:
         assert p.returncode == 0 and out.is_file(), log
         print(stdout.decode().strip(), file=sys.stderr)
@@ -116,29 +118,39 @@ build()
 single = out.read_bytes()
 out.unlink()
 modules.symlink_to("src")
-build("modules must be a directory without links")
+build("Error: modules must be a directory without links")
 modules.unlink()
 modules.mkdir()
 leaf = modules / "first.wasm"
 leaf.symlink_to("../capsule.json")
-build("modules/first.wasm must be a regular file")
+build("Error: modules/first.wasm must be a regular file")
 leaf.unlink()
 for name in ("a..b", ".bad", "a?", "a#", "[::1]", ""):
     bad = modules / (name + ".wasm")
     bad.touch()
-    build("invalid module file name: " + bad.name)
+    build("Error: invalid module file name: " + bad.name)
     bad.unlink()
 for i in range(33):
     (modules / f"dep{i}.wasm").touch()
-build("too many module dependencies")
+build("Error: too many module dependencies")
 for dep in modules.iterdir():
     dep.unlink()
 with leaf.open("wb") as f:
     f.truncate(64 * 1024 * 1024 + 1)
-build("bundle exceeds byte budget")
-for path in (alias.absolute(), alias.resolve(), cargo_home, cargo_home.resolve()):
+build("Error: bundle exceeds byte budget")
+sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+os.environ["RUSTC_BIN"] = os.environ["RUSTC"] = str(sysroot / "bin/rustc")
+paths = [alias.absolute(), alias.resolve(), cargo_home, cargo_home.resolve()]
+for key in ("TMPDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR"):
+    real = Path("real-" + key).absolute()
+    real.mkdir()
+    link = Path("Build paths: 🔧 " + key).absolute()
+    link.symlink_to(real)
+    os.environ[key] = str(link) + "/"
+    paths.extend((link, real))
+for path in paths:
     leaf.write_bytes(os.fsencode(path))
-    build("module first contains an unremapped host path")
+    build("Error: module first contains an unremapped host path", COMPONENT_CAPSULE_OUT_DIR="refused/nested")
 leaf.unlink()
 (modules / "zHelpers.wasm").write_bytes(b"second")
 (modules / "A.wasm").write_bytes(b"first")
@@ -146,6 +158,8 @@ for kind in ("link", "fifo"):
     build("Error: " + regular, SWAP=kind)
     Path("original").replace(seed)
 seed.rename(secret)
+out = Path("published/nested/hello.component.wasm")
+os.environ["COMPONENT_CAPSULE_OUT_DIR"] = str(out.parent)
 build(key=secret)
 sys.stdout.buffer.write(len(single).to_bytes(4, "little"))
 sys.stdout.buffer.write(single)

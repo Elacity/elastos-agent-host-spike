@@ -7,6 +7,9 @@ use elastos_module_record::{module_record_sections, ModuleDependency, ModuleReco
 
 #[path = "../../../crates/elastos-server/src/build_cmd/encode.rs"]
 mod encode;
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+#[path = "../../../crates/elastos-server/src/build_cmd/modules.rs"]
+mod modules;
 
 fn main() -> anyhow::Result<()> {
     run(&parse_command(env::args().skip(1))?)
@@ -25,6 +28,7 @@ struct SignOptions {
     key_file: String,
     module_name: String,
     dependencies: Vec<(String, String)>,
+    capsule_modules: Option<[String; 5]>,
     record_out: Option<String>,
 }
 
@@ -38,7 +42,10 @@ fn run(command: &Command) -> anyhow::Result<()> {
     if let Some(sign) = &command.sign {
         let signed = {
             let seed = sign::read_seed_file(Path::new(&sign.key_file))?;
-            let loaded = load_dependencies(&sign.dependencies)?;
+            let loaded = match &sign.capsule_modules {
+                Some(paths) => load_capsule_modules(paths)?,
+                None => load_dependencies(&sign.dependencies)?,
+            };
             let dependencies: Vec<ModuleDependency<'_>> = loaded
                 .iter()
                 .map(|(name, bytes)| ModuleDependency { name, bytes })
@@ -53,6 +60,13 @@ fn run(command: &Command) -> anyhow::Result<()> {
             drop(seed);
             signed
         };
+        // The signed script build creates its output directory only after
+        // the key, every module and the signed record have passed validation.
+        if let (Some(_), Some(parent)) =
+            (&sign.capsule_modules, Path::new(&command.output).parent())
+        {
+            fs::create_dir_all(parent)?;
+        }
         if let Some(path) = &sign.record_out {
             fs::write(path, &signed.record)?;
         }
@@ -60,6 +74,53 @@ fn run(command: &Command) -> anyhow::Result<()> {
     }
     fs::write(&command.output, component)?;
     Ok(())
+}
+
+// The Bash builder supplies the capsule, repository, sysroot, target and
+// scratch paths. Sign the checked bytes directly, without reopening the files.
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+fn load_capsule_modules(paths: &[String; 5]) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    let paths = paths.each_ref().map(Path::new);
+    let dir = paths[0];
+    let (_, forbidden) = modules::remaps(
+        env::var_os("HOME").unwrap_or_default().into(),
+        &env::current_dir()?,
+        paths,
+    )?;
+    let snapshot = modules::collect(dir, |path| open_module(dir, path))?;
+    modules::check_paths(&snapshot, &forbidden)?;
+    Ok(snapshot.into_iter().collect())
+}
+
+#[cfg(any(not(unix), elastos_unsupported_os_check))]
+fn load_capsule_modules(_: &[String; 5]) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    anyhow::bail!("this platform cannot open capsule modules without following links")
+}
+
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+fn open_module(dir: &Path, path: &Path) -> anyhow::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let parent = fs::File::options()
+        .read(true)
+        .custom_flags(flags | libc::O_DIRECTORY)
+        .open(dir.join("modules"))?;
+    let leaf = CString::new(
+        path.file_name()
+            .expect("validated module leaf")
+            .as_encoded_bytes(),
+    )?;
+    // SAFETY: parent and the NUL-terminated leaf live through openat. No
+    // create flag is set. A successful call returns a new descriptor we own.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), leaf.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: the fresh descriptor has exactly one owner from here on.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
 fn load_dependencies(specs: &[(String, String)]) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
@@ -109,6 +170,7 @@ fn parse_command<I: Iterator<Item = String>>(args: I) -> anyhow::Result<Command>
     let mut key_file = None;
     let mut module_name = None;
     let mut dependencies = Vec::new();
+    let mut capsule_modules = None;
     let mut record_out = None;
     let mut signing = false;
     let mut index = 0usize;
@@ -132,6 +194,16 @@ fn parse_command<I: Iterator<Item = String>>(args: I) -> anyhow::Result<Command>
                 anyhow::bail!("duplicate --module-name");
             }
             module_name = Some(value);
+        } else if arg == "--capsule-modules" {
+            signing = true;
+            anyhow::ensure!(capsule_modules.is_none(), "duplicate --capsule-modules");
+            let paths: &[String; 5] = args
+                .get(index + 1..index + 6)
+                .filter(|paths| paths.iter().all(|p| !p.is_empty() && !p.starts_with("--")))
+                .and_then(|paths| paths.try_into().ok())
+                .ok_or_else(|| anyhow::anyhow!("missing capsule build paths"))?;
+            capsule_modules = Some(paths.clone());
+            index += paths.len();
         } else if is_flag(arg, "--module-dep") {
             signing = true;
             let value = flag_value(&args, &mut index, "--module-dep")?;
@@ -163,6 +235,10 @@ fn parse_command<I: Iterator<Item = String>>(args: I) -> anyhow::Result<Command>
 
     let input = input.ok_or_else(|| anyhow::anyhow!("missing input core wasm path"))?;
     let output = output.ok_or_else(|| anyhow::anyhow!("missing output component path"))?;
+    anyhow::ensure!(
+        capsule_modules.is_none() || dependencies.is_empty(),
+        "choose either --capsule-modules or --module-dep"
+    );
     let sign = if signing {
         Some(SignOptions {
             key_file: key_file
@@ -170,6 +246,7 @@ fn parse_command<I: Iterator<Item = String>>(args: I) -> anyhow::Result<Command>
             module_name: module_name
                 .ok_or_else(|| anyhow::anyhow!("--module-name is required to sign"))?,
             dependencies,
+            capsule_modules,
             record_out,
         })
     } else {
@@ -319,6 +396,81 @@ mod tests {
                 "the refusal must not repeat the key, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn capsule_modules_require_one_complete_build_context_and_no_explicit_pins() {
+        let base = ["in", "out", "--sign-key-file=k", "--module-name=m"];
+        let context = [
+            "--capsule-modules",
+            "project",
+            "root",
+            "rust",
+            "target",
+            "scratch",
+        ];
+        let refuse = |args: Vec<&str>, expected: &str| {
+            let err = parse_command(args.into_iter().map(str::to_owned)).unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        };
+        refuse(
+            [&base[..], &context[..5]].concat(),
+            "missing capsule build paths",
+        );
+        for invalid in ["", "--key=secret", "--record-out=x"] {
+            refuse(
+                [&base[..], &context[..5], &[invalid]].concat(),
+                "missing capsule build paths",
+            );
+        }
+        refuse(
+            [&base[..], &context, &context].concat(),
+            "duplicate --capsule-modules",
+        );
+        let dep = ["--module-dep=a=a.wasm"];
+        for args in [
+            [&base[..], &context, &dep].concat(),
+            [&base[..], &dep, &context].concat(),
+        ] {
+            refuse(args, "choose either --capsule-modules or --module-dep");
+        }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[test]
+    fn capsule_module_open_refuses_replaced_leaf_and_parent() {
+        use std::os::unix::fs::symlink;
+        let scratch = sign::seed_dir();
+        let dir = scratch.as_ref();
+        let root = dir.join("modules");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("real.wasm"), b"real").unwrap();
+        symlink("real.wasm", root.join("link.wasm")).unwrap();
+        let errno = |name: &str| {
+            open_module(dir, Path::new(name))
+                .unwrap_err()
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .raw_os_error()
+                .unwrap()
+        };
+        assert_eq!(errno("modules/link.wasm"), libc::ELOOP);
+        fs::rename(&root, dir.join("saved")).unwrap();
+        symlink("saved", root).unwrap();
+        assert!(matches!(
+            errno("modules/real.wasm"),
+            libc::ENOTDIR | libc::ELOOP
+        ));
+    }
+
+    #[cfg(any(not(unix), elastos_unsupported_os_check))]
+    #[test]
+    fn os_refusal_identifies_capsule_module_open() {
+        let err = load_capsule_modules(&Default::default()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "this platform cannot open capsule modules without following links"
+        );
     }
 
     #[test]
