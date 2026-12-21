@@ -1209,7 +1209,7 @@ fn manifest_bytes_are_carrier(bytes: &[u8]) -> bool {
         .is_some_and(|provides| provides_is_carrier(&provides))
 }
 
-/// Staging and folder admission use only the accepted bundle signer.
+/// Staging, folder admission and start use only the accepted bundle signer.
 /// Both records cover the entrypoint without its own record section.
 pub(crate) fn admit_module_record(
     bundle: &CheckedBundle,
@@ -1241,27 +1241,34 @@ pub(crate) fn admit_module_record(
     };
     let embedded = manifest.is_component_capsule()
         && elastos_module_record::module_record_sections(binary).map_err(record_refusal)? != 0;
-    if embedded {
-        elastos_module_record::verify_signed_wasm(binary, &[], &[signer_did])
-            .map_err(record_refusal)?;
-    }
-    if let Some(record) = external {
-        // Split only for a dual record. The walk bounds the temporary module
-        // by the entrypoint size. Compare the exact canonical bytes, signature included.
-        let split = embedded
-            .then(|| elastos_module_record::split_module_record(binary))
-            .transpose()
-            .map_err(record_refusal)?;
-        let module = split
-            .as_ref()
-            .map_or(binary, |(module, _)| module.as_slice());
+    let verify = |record: &[u8], module: &[u8]| {
+        record_work("verify record");
         elastos_module_record::verify_module_record(record, module, &[], &[signer_did])
-            .map_err(record_refusal)?;
-        if split.is_some_and(|(_, section)| section != record) {
-            return Err(BundleRefusal::RecordUnparsed(
-                "record.json differs from the embedded module record".into(),
-            ));
+            .map_err(record_refusal)
+    };
+    match (embedded, external) {
+        (true, Some(record)) => {
+            record_work("split module");
+            let (module, section) =
+                elastos_module_record::split_module_record(binary).map_err(record_refusal)?;
+            verify(section, &module)?;
+            // Identical bytes share the verified signature. For a different
+            // record, report its own error before reporting disagreement.
+            if section != record {
+                verify(record, &module)?;
+                return Err(BundleRefusal::RecordUnparsed(
+                    "record.json differs from the embedded module record".into(),
+                ));
+            }
         }
+        (true, None) => {
+            elastos_module_record::verify_signed_wasm(binary, &[], &[signer_did])
+                .map_err(record_refusal)?;
+        }
+        (false, Some(record)) => {
+            verify(record, binary)?;
+        }
+        (false, None) => {}
     }
     Ok(())
 }
@@ -1396,7 +1403,9 @@ async fn close_release(
                         computed: walked.bundle.cid().to_string(),
                     });
                 }
-                check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+                let accepted =
+                    check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+                admit_module_record(&walked.bundle, &accepted.signer_did)?;
                 // A store bundle is not a release member. An unpinned name
                 // inside it is refused even when the root has no records.
                 (walked, RequirementRelease::UnpinnedRefused)
@@ -2716,7 +2725,7 @@ pub(crate) mod tests {
         serde_json::to_vec(&record).unwrap()
     }
 
-    fn embed_record(mut component: Vec<u8>, record: &[u8]) -> Vec<u8> {
+    pub(crate) fn embed_record(mut component: Vec<u8>, record: &[u8]) -> Vec<u8> {
         use wasm_encoder::Encode;
         component.push(0);
         wasm_encoder::CustomSection {
@@ -2799,6 +2808,30 @@ pub(crate) mod tests {
         let result = check_records(&embed_record(component, &embedded), Some(&other));
         let reason = "record.json differs from the embedded module record";
         assert_eq!(result, Err(BundleRefusal::RecordUnparsed(reason.into())));
+    }
+
+    #[test]
+    fn admit_module_record_verifies_matching_records_once() {
+        let component = record_component();
+        let record = signed_record(&component, "demo", &key(27));
+        let embedded = embed_record(component, &record);
+        take_signature_check_work();
+        assert_eq!(check_records(&embedded, Some(&record)), Ok(()));
+        assert_eq!(
+            take_signature_check_work(),
+            ["split module", "verify record"]
+        );
+    }
+
+    #[test]
+    fn admit_module_record_refuses_matching_forged_records() {
+        let component = record_component();
+        let forged = forged_record(&component);
+        let embedded = embed_record(component, &forged);
+        assert_eq!(
+            check_records(&embedded, Some(&forged)),
+            Err(BundleRefusal::RecordUnparsed("bad signature".into()))
+        );
     }
 
     #[test]
