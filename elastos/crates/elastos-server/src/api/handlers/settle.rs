@@ -609,12 +609,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused() {
-        if std::env::var_os("SETTLE_CRASH_SUB").is_none() {
+        if std::env::var_os("EL_S").is_none() {
             let (d, s) = (tempfile::tempdir().unwrap(), std::time::Duration::from_secs);
             let f = std::fs::File::create(d.path().join("o")).unwrap();
             let mut c = tokio::process::Command::new(std::env::current_exe().unwrap());
-            c.arg("a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused");
-            c.env("SETTLE_CRASH_SUB", "1").process_group(0);
+            c.arg("save_leaves_the").env("EL_S", "1").process_group(0);
             let mut ch = elastos_provider_fence::GroupChild::new(c.stdout(f).spawn().unwrap());
             let Ok(st) = tokio::time::timeout(s(30), ch.wait()).await else {
                 let (k, w) = (ch.start_kill(), tokio::time::timeout(s(5), ch.wait()).await);

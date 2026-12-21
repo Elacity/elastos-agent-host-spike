@@ -161,11 +161,11 @@ impl CapabilityStore {
     async fn load_state(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
             self.set_epoch(read_published_epoch(path)?);
-            if let Some(body) = read_state_file(&path.join("revoked_tokens"))? {
+            if let Some((body, p)) = read_state_file(path.join("revoked_tokens"))? {
                 let mut revoked = self.revoked_tokens.write().await;
                 for s in body.lines().map(str::trim) {
-                    let e = if s.is_empty() { "blank" } else { "malformed" };
-                    revoked.insert(TokenId::from_hex(s).map_err(|_| invalid(e))?);
+                    let e = ["malformed token id", "blank line"][s.is_empty() as usize];
+                    revoked.insert(TokenId::from_hex(s).map_err(|_| bad(&p, e))?);
                 }
             }
         }
@@ -199,39 +199,37 @@ impl CapabilityStore {
 use {libc::O_NOFOLLOW as NF, libc::O_NONBLOCK as NB, std::os::unix::fs::OpenOptionsExt};
 #[cfg(windows)]
 static WIN_EPOCH_LOCK: Mutex<()> = Mutex::new(());
-fn invalid(msg: impl Into<String>) -> Error {
-    Error::new(ErrorKind::InvalidData, msg.into())
-}
-fn regular(ok: bool) -> IoResult<()> {
-    ok.then_some(()).ok_or_else(|| invalid("not regular file"))
+fn bad(p: &Path, w: impl std::fmt::Display) -> Error {
+    let m = format!("capability {}: {w}; repair or restore", p.display());
+    Error::new(ErrorKind::InvalidData, m)
 }
 /// Lock order: epoch_lock -> dir_fd.lock() (Unix) / WIN_EPOCH_LOCK (Windows).
-fn write_epoch(dir: &Path, cur: u64, adv: bool) -> Result<u64, (u64, Error)> {
+fn write_epoch(d: &Path, cur: u64, adv: bool) -> Result<u64, (u64, Error)> {
     #[cfg(windows)]
     let _wg = WIN_EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut k, tmp, mut o) = (cur, dir.join("epoch.tmp"), fs::OpenOptions::new());
+    let (mut k, tmp, mut o) = (cur, d.join("epoch.tmp"), fs::OpenOptions::new());
     let mut stage = || -> IoResult<(fs::File, u64)> {
-        let fd = open_store_dir(dir)?;
-        k = cur.max(read_published_epoch(dir)?);
-        let e = || invalid(if adv { "overflow" } else { "backwards" });
-        let c = (k <= cur).then_some(cur);
-        let next = if adv { k.checked_add(1) } else { c }.ok_or_else(e)?;
+        let fd = open_store_dir(d)?;
+        k = cur.max(read_published_epoch(d)?);
+        let e = || bad(&d.join("epoch"), if adv { "overflow" } else { "backwards" });
+        let next = [(k <= cur).then_some(cur), k.checked_add(1)][adv as usize].ok_or_else(e)?;
         o.write(true).create(true).truncate(true);
         #[cfg(unix)]
         o.mode(0o600).custom_flags(NF | NB);
         let mut f = check_state_path(&tmp).and_then(|()| o.open(&tmp))?;
-        regular(f.metadata()?.is_file())?;
+        let e = || bad(&tmp, "not a regular file");
+        f.metadata()?.is_file().then_some(()).ok_or_else(e)?;
         #[cfg(unix)]
         f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         write!(f, "{next}").and_then(|()| f.sync_all())?;
-        fs::rename(&tmp, dir.join("epoch")).map(|()| (fd, next))
+        fs::rename(&tmp, d.join("epoch")).map(|()| (fd, next))
     };
     let (fd, next) = stage().map_err(|e| (k, e))?;
     fd.sync_all().map(|()| next).map_err(|e| (next, e))
 }
-fn read_published_epoch(dir: &Path) -> IoResult<u64> {
-    let e = |_| invalid("capability epoch is malformed");
-    read_state_file(&dir.join("epoch"))?.map_or(Ok(0), |s| s.trim().parse().map_err(e))
+fn read_published_epoch(d: &Path) -> IoResult<u64> {
+    let parse = |(s, p): (String, PathBuf)| s.trim().parse().map_err(|_| bad(&p, "malformed"));
+    read_state_file(d.join("epoch"))?.map_or(Ok(0), parse)
 }
 #[cfg(unix)]
 fn open_store_dir(dir: &Path) -> IoResult<fs::File> {
@@ -249,27 +247,27 @@ fn open_store_dir(dir: &Path) -> IoResult<fs::File> {
 fn open_store_dir(_dir: &Path) -> IoResult<fs::File> {
     Err(Error::new(ErrorKind::Unsupported, "dir sync unsupported"))
 }
-fn check_state_path(path: &Path) -> IoResult<()> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(invalid("state path is a symlink")),
-        Ok(m) => regular(m.is_file()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(invalid(format!("capability state unreadable: {e}"))),
+fn check_state_path(p: &Path) -> IoResult<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_symlink() => Err(bad(p, "is a symlink")),
+        Ok(m) if !m.is_file() => Err(bad(p, "not a regular file")),
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(bad(p, format_args!("unreadable: {e}"))),
+        _ => Ok(()),
     }
 }
-fn read_state_file(path: &Path) -> IoResult<Option<String>> {
-    check_state_path(path)?;
+fn read_state_file(path: PathBuf) -> IoResult<Option<(String, PathBuf)>> {
+    check_state_path(&path)?;
     let mut o = fs::OpenOptions::new();
     #[cfg(unix)]
     o.custom_flags(NF | NB);
-    let bad = |e| invalid(format!("capability state unreadable: {e}"));
-    match o.read(true).open(path) {
-        Ok(f) => regular(f.metadata().map_err(bad)?.is_file())
-            .and_then(|()| std::io::read_to_string(f).map_err(bad).map(Some)),
+    let err = |e| bad(&path, format_args!("unreadable: {e}"));
+    match o.read(true).open(&path) {
+        Ok(f) if !f.metadata().map_err(err)?.is_file() => Err(bad(&path, "not a regular file")),
+        Ok(f) => Ok(Some((std::io::read_to_string(f).map_err(err)?, path))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(invalid("state path is a symlink")),
-        Err(e) => Err(bad(e)),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(bad(&path, "is a symlink")),
+        Err(e) => Err(err(e)),
     }
 }
 
@@ -290,8 +288,8 @@ mod tests {
         rt(CapabilityStore::with_persistence(d)).unwrap()
     }
     fn err_is(d: &Path, s: &str) -> bool {
-        let e = rt(CapabilityStore::with_persistence(d)).err().unwrap();
-        e.kind() == std::io::ErrorKind::InvalidData && e.to_string().contains(s)
+        let r = rt(CapabilityStore::with_persistence(d));
+        r.is_err_and(|e| e.kind() == ErrorKind::InvalidData && e.to_string().contains(s))
     }
 
     #[test]
@@ -368,16 +366,16 @@ mod tests {
 
     #[test]
     fn with_persistence_refuses_malformed_epoch() {
-        let (d, s) = (tempdir().unwrap(), "not-a-number");
-        assert!(fs::write(d.path().join("epoch"), s).is_ok() && err_is(d.path(), "malformed"));
+        let (d, m) = (tempdir().unwrap(), "epoch: malformed; repair or restore");
+        assert!(fs::write(d.path().join("epoch"), "not-a-number").is_ok() && err_is(d.path(), m));
     }
     #[test]
     fn with_persistence_refuses_malformed_revoked_tokens() {
         let (d, h, id) = (tempdir().unwrap(), "aa".repeat(16), TokenId([0xaa; 16]));
         let (p, q) = (d.path(), d.path().join("revoked_tokens"));
-        let b = |v: &str, s| fs::write(&q, v).is_ok() && err_is(p, s);
+        let b = |v: &str, s| fs::write(&q, v).is_ok() && err_is(p, &format!("revoked_tokens: {s}"));
         assert!(b("not-valid-hex", "malformed") && b("aa\n", "malformed") && b("\n", "blank"));
-        assert!(b(&format!("{h}00\n"), "malformed") && b(&format!("{h}\n \n"), "blank"));
+        assert!(b(&format!("{h}00\n"), "malformed") && b(&format!("{h}\n \n"), "blank line"));
         assert!(fs::write(&q, "").is_ok() && !rt(open(p).is_token_revoked(&id)));
         assert!(fs::write(&q, h.to_uppercase()).is_ok() && rt(open(p).is_token_revoked(&id)));
     }
@@ -385,25 +383,24 @@ mod tests {
     #[test]
     fn persist_refuses_epoch_symlink_and_leaves_target() {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-        let m = |q: &Path| fs::metadata(q).unwrap().mode() & 0o777;
-        let d = tempdir().unwrap();
+        let (d, a) = (tempdir().unwrap(), fs::Permissions::from_mode(0o644));
         let (p, s, u) = (d.path(), open(d.path()), d.path().join("o"));
         let (w, e, t) = (fs::write(&u, "7"), p.join("epoch"), p.join("epoch.tmp"));
+        let m = || e.metadata().unwrap().mode() & 0o777 == 0o600 && fs::read(&u).unwrap() == b"7";
         for n in ["epoch", "epoch.tmp", "revoked_tokens"] {
             let l = (p.join(n), symlink(&u, p.join(n)).unwrap()).0;
             assert!(n == "revoked_tokens" || rt(s.persist()).is_err() && s.advance_epoch() == 0);
-            assert!((n == "epoch.tmp" || err_is(p, "symlink")) && fs::remove_file(&l).is_ok());
+            assert!((n == "epoch.tmp" || err_is(p, "is a symlink")) && fs::remove_file(&l).is_ok());
         }
-        assert!(w.is_ok() && s.advance_epoch() == 1 && m(&e) == 0o600 && fs::write(&t, "").is_ok());
-        fs::set_permissions(&t, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(open(p).advance_epoch() == 2 && m(&e) == 0o600 && fs::read(&u).unwrap() == b"7");
+        assert!(w.is_ok() && s.advance_epoch() == 1 && m() && fs::write(&t, "").is_ok());
+        assert!(fs::set_permissions(&t, a).is_ok() && open(p).advance_epoch() == 2 && m());
         for n in ["revoked_tokens", "epoch.tmp", "revoked_tokens.tmp"] {
             let c = std::ffi::CString::new(p.join(n).as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         }
-        assert!(err_is(p, "regular") && s.advance_epoch() == 1 && fs::remove_file(&e).is_ok());
+        assert!(err_is(p, "regular file") && s.advance_epoch() == 1 && fs::remove_file(&e).is_ok());
         assert!(fs::remove_file(p.join("revoked_tokens")).is_ok() && fs::create_dir(&e).is_ok());
-        assert!(rt(s.revoke_token(TokenId::new())).is_err() && err_is(p, "regular"));
+        assert!(rt(s.revoke_token(TokenId::new())).is_err() && err_is(p, "epoch: not a regular"));
     }
     #[cfg(any(unix, windows))]
     #[test]
@@ -418,24 +415,23 @@ mod tests {
         assert!((a + b, a * b, hi.advance_epoch(), lo.advance_epoch()) == (3, 2, 3, 4));
         assert!(rt(lo.persist()).is_ok() && open(p).current_epoch() == 4);
         assert!(fs::create_dir(p.join("revoked_tokens.tmp")).is_ok() && rt(lo.persist()).is_err());
-        let e = rt(hi.persist()).unwrap_err();
-        assert!(e.to_string().contains("backwards") && fs::create_dir(p.join("epoch.tmp")).is_ok());
+        let ok = rt(hi.persist()).is_err_and(|e| e.to_string().contains("backwards"));
+        assert!(ok && fs::create_dir(p.join("epoch.tmp")).is_ok());
         assert!(hi.advance_epoch() == 3 && hi.current_epoch() == 4);
         #[cfg(windows)]
         {
             let (o, w) = (p.join("o"), p.join("w"));
             assert!(fs::create_dir(&w).is_ok() && fs::write(&o, "7").is_ok());
             assert!(std::os::windows::fs::symlink_file(&o, w.join("epoch")).is_ok());
-            assert!(err_is(&w, "symlink") && fs::read(&o).unwrap() == b"7");
+            assert!(err_is(&w, "epoch: is a symlink") && fs::read(&o).unwrap() == b"7");
         }
     }
     #[cfg(not(any(unix, windows)))]
     #[test]
     fn unsupported_platform_refuses_store_directory_sync() {
-        let (d, u) = (tempdir().unwrap(), std::io::ErrorKind::Unsupported);
-        let (p, s) = (d.path(), open(d.path()));
-        assert!(s.advance_epoch() == 0 && s.current_epoch() == 0 && !p.join("epoch").exists());
-        assert!(rt(s.persist()).unwrap_err().kind() == u);
-        assert!(rt(s.revoke_token(TokenId::new())).unwrap_err().kind() == u);
+        let (d, u) = (tempdir().unwrap(), ErrorKind::Unsupported);
+        let (s, k) = (open(d.path()), |e: Error| e.kind() == u);
+        assert!((s.advance_epoch() | s.current_epoch()) == 0 && !d.path().join("epoch").exists());
+        assert!(rt(s.persist()).is_err_and(k) && rt(s.revoke_token(TokenId::new())).is_err_and(k));
     }
 }
