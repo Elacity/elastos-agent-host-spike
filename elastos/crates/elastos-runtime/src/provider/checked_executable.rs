@@ -95,30 +95,80 @@ fn private_copy_root(data_dir: &Path, create: bool) -> Result<Option<PathBuf>, S
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn create_copy_lock(directory: &Path) -> Result<std::fs::File, String> {
-    let file = std::fs::OpenOptions::new()
+    create_liveness_lock(directory, "provider copy")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn create_ipc_liveness_lock(directory: &Path) -> Result<std::fs::File, String> {
+    create_liveness_lock(directory, "IPC")
+}
+
+// Launch takes IPC before copy, recovery takes the host lock first. Within
+// each entry both take directory then marker (0 ms each, no retries).
+// The directory protects the gap between open and flock. A crash in that
+// gap releases it and leaves a normal 0600 marker for the next sweep.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct DirectoryLock(std::fs::File);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // Release even when a concurrent fork inherited the descriptor.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!("directory lock cannot be released: {error}");
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn lock_directory(path: &Path) -> std::io::Result<DirectoryLock> {
+    let dir = std::fs::File::options()
         .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(directory.join(COPY_LOCK))
-        .map_err(|e| format!("provider copy lock cannot be created: {e}"))?;
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    dir.try_lock()?;
+    Ok(DirectoryLock(dir))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn create_liveness_lock(directory: &Path, kind: &str) -> Result<std::fs::File, String> {
+    let guard =
+        lock_directory(directory).map_err(|e| format!("{kind} directory cannot be locked: {e}"))?;
+    // Linux mkdir can inherit setgid even with 0700. Use the locked descriptor.
+    guard
+        .0
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("{kind} directory permissions cannot be set: {e}"))?;
+    let file = open_marker(directory).map_err(|e| format!("{kind} lock cannot be created: {e}"))?;
     // A provider's standard streams can replace descriptors below three.
     let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
     if fd < 0 {
         return Err(format!(
-            "provider copy lock descriptor cannot be held: {}",
+            "{kind} lock descriptor cannot be held: {}",
             std::io::Error::last_os_error()
         ));
     }
     let held = unsafe { std::fs::File::from_raw_fd(fd) };
     if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
         return Err(format!(
-            "provider copy lock cannot be held: {}",
+            "{kind} lock cannot be held: {}",
             std::io::Error::last_os_error()
         ));
     }
+    held.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("{kind} lock permissions cannot be set: {e}"))?;
     Ok(held)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_marker(directory: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory.join(COPY_LOCK))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -140,28 +190,41 @@ fn remove_copy_contents(
     Ok(())
 }
 
-/// Recover only copies whose own lock is free. Commands that start providers
-/// without the Home host lock can still own copies in this directory.
+/// Sweep both shared roots even for a new Home or an unavailable copy root.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
-    let Some(root) = private_copy_root(data_dir, false)? else {
-        return Ok(());
-    };
-    let entries = std::fs::read_dir(&root)
-        .map_err(|e| format!("provider copy directory cannot be listed: {e}"))?;
+    recover_ipc(Path::new("/tmp"), "engine-bind-");
+    recover_ipc(&std::env::temp_dir(), "em-");
+    if let Some(root) = private_copy_root(data_dir, false)? {
+        recover_directories(&root, COPY_PREFIX)
+            .map_err(|e| format!("provider copy directory cannot be listed: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn recover_ipc(root: &Path, prefix: &str) {
+    if let Err(error) = root
+        .canonicalize()
+        .and_then(|root| recover_directories(&root, prefix))
+    {
+        tracing::warn!(prefix, "IPC directory recovery skipped: {error}");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn recover_directories(root: &Path, prefix: &str) -> std::io::Result<()> {
+    let entries = std::fs::read_dir(root)?;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                tracing::warn!("provider copy entry cannot be read: {error}");
+                tracing::warn!("recovery entry cannot be read: {error}");
                 continue;
             }
         };
         let name = entry.file_name();
-        let Some(suffix) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(COPY_PREFIX))
-        else {
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(prefix)) else {
             continue;
         };
         if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -171,13 +234,13 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
-                tracing::warn!(path = %path.display(), "provider copy cannot be inspected: {error}");
+                tracing::warn!(path = %path.display(), "recovery directory cannot be inspected: {error}");
                 continue;
             }
         };
         if !metadata.is_dir()
             || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.permissions().mode() & 0o777 != 0o700
+            || metadata.permissions().mode() & 0o7777 != 0o700
         {
             continue;
         }
@@ -186,14 +249,23 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
             Ok(meta)
                 if meta.is_file()
                     && meta.uid() == unsafe { libc::geteuid() }
-                    && meta.permissions().mode() & 0o777 == 0o600 =>
+                    && meta.permissions().mode() & 0o7777 == 0o600 =>
             {
                 meta
             }
             Ok(_) => continue,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                tracing::warn!(path = %lock_path.display(), "provider copy lock cannot be inspected: {error}");
+                tracing::warn!(path = %lock_path.display(), "liveness lock cannot be inspected: {error}");
+                continue;
+            }
+        };
+        // Inspect the marker first so recovery cannot get ahead of its creator.
+        let _guard = match lock_directory(&path) {
+            Ok(guard) => guard,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), "recovery directory cannot be locked: {error}");
                 continue;
             }
         };
@@ -205,53 +277,56 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
         {
             Ok(file) => file,
             Err(error) => {
-                tracing::warn!(path = %lock_path.display(), "provider copy lock cannot be opened: {error}");
+                tracing::warn!(path = %lock_path.display(), "liveness lock cannot be opened: {error}");
                 continue;
             }
         };
-        let opened = match lock.metadata() {
-            Ok(meta) if (meta.dev(), meta.ino()) == (lock_meta.dev(), lock_meta.ino()) => meta,
+        match lock.metadata() {
+            Ok(meta) if (meta.dev(), meta.ino()) == (lock_meta.dev(), lock_meta.ino()) => {}
             Ok(_) => continue,
             Err(error) => {
-                tracing::warn!(path = %lock_path.display(), "provider copy lock changed: {error}");
+                tracing::warn!(path = %lock_path.display(), "liveness lock changed: {error}");
                 continue;
             }
         };
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::WouldBlock {
-                tracing::warn!(path = %lock_path.display(), "provider copy lock cannot be taken: {error}");
+                tracing::warn!(path = %lock_path.display(), "liveness lock cannot be taken: {error}");
             }
             continue;
         }
-        if !matches!(std::fs::symlink_metadata(&lock_path), Ok(current)
-            if (current.dev(), current.ino()) == (opened.dev(), opened.ino()))
-        {
-            continue;
-        }
-        match std::fs::symlink_metadata(&path) {
-            Ok(current) if (metadata.dev(), metadata.ino()) == (current.dev(), current.ino()) => {}
-            Ok(_) => continue,
-            Err(error) => {
-                tracing::warn!(path = %path.display(), "provider copy changed during recovery: {error}");
-                continue;
-            }
-        }
-        let removed = (|| {
-            remove_copy_contents(std::fs::read_dir(&path)?)?;
-            std::fs::remove_file(&lock_path)?;
-            std::fs::remove_dir(&path)
-        })();
+        let removed = remove_if_unchanged(&path, &metadata, &lock_meta);
         if let Err(error) = removed {
-            tracing::warn!(path = %path.display(), "provider copy cannot be removed: {error}");
+            tracing::warn!(path = %path.display(), "recovery directory cannot be removed: {error}");
         }
         // A concurrent fork can inherit this descriptor before exec. Release
         // its shared lock now so a failed removal can be retried immediately.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) } < 0 {
-            tracing::warn!(path = %lock_path.display(), "provider copy lock cannot be released: {}", std::io::Error::last_os_error());
+            tracing::warn!(path = %lock_path.display(), "liveness lock cannot be released: {}", std::io::Error::last_os_error());
         }
     }
     Ok(())
+}
+
+// Recheck both names under the lock. Even a skipped candidate returns to
+// LOCK_UN in the caller if another thread forked in the meantime.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn remove_if_unchanged(
+    path: &Path,
+    directory: &std::fs::Metadata,
+    marker: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    let identity = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.uid(), m.mode());
+    let lock_path = path.join(COPY_LOCK);
+    if identity(&std::fs::symlink_metadata(&lock_path)?) != identity(marker)
+        || identity(&std::fs::symlink_metadata(path)?) != identity(directory)
+    {
+        return Ok(());
+    }
+    remove_copy_contents(std::fs::read_dir(path)?)?;
+    std::fs::remove_file(lock_path)?;
+    std::fs::remove_dir(path)
 }
 
 impl PreparedExecutable {
@@ -605,6 +680,130 @@ impl CheckedExecutable {
 mod macos_recovery_tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ipc_permission_failure_leaves_no_marker_and_releases_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = std::fs::File::open(dir.path()).unwrap();
+        let flags = |bits| unsafe { libc::fchflags(handle.as_raw_fd(), bits) };
+        assert_eq!(flags(libc::UF_IMMUTABLE), 0);
+        let result = create_ipc_liveness_lock(dir.path());
+        assert_eq!(flags(0), 0);
+        let denied = std::io::Error::from_raw_os_error(libc::EPERM);
+        assert_eq!(
+            result.unwrap_err(),
+            format!("IPC directory permissions cannot be set: {denied}")
+        );
+        assert!(!dir.path().join(COPY_LOCK).exists());
+        create_ipc_liveness_lock(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn ipc_lock_clears_inherited_directory_bits() {
+        use std::fs::{set_permissions, Permissions};
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        set_permissions(root.path(), Permissions::from_mode(0o2770)).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("em-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(root.path())
+            .unwrap();
+        // macOS can clear setgid on chmod. Use its sticky bit instead.
+        #[cfg(target_os = "macos")]
+        set_permissions(dir.path(), Permissions::from_mode(0o1700)).unwrap();
+        let mode = dir.path().metadata().unwrap().mode() & 0o7777;
+        assert_eq!(
+            mode,
+            if cfg!(target_os = "linux") {
+                0o2700
+            } else {
+                0o1700
+            }
+        );
+        let _owner = create_ipc_liveness_lock(dir.path()).unwrap();
+        assert_eq!(dir.path().metadata().unwrap().mode() & 0o7777, 0o700);
+    }
+
+    #[test]
+    fn interrupted_marker_creation_is_recoverable_before_first_flock() {
+        let root = tempfile::tempdir().unwrap();
+        for prefix in ["em-", "engine-bind-", COPY_PREFIX] {
+            let dir = root.path().join(format!("{prefix}Ab1234"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let marker = open_marker(&dir).unwrap();
+            assert_eq!(marker.metadata().unwrap().mode() & 0o7777, 0o600);
+            drop(marker);
+            recover_directories(root.path(), prefix).unwrap();
+            assert!(!dir.exists(), "interrupted creation left {prefix} behind");
+        }
+    }
+
+    #[test]
+    fn recovery_skips_a_marker_while_its_creator_holds_the_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("em-a1B2c3");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        create_stale_copy_lock(&dir);
+        let guard = std::fs::File::open(&dir).unwrap();
+        guard.try_lock().unwrap();
+        recover_directories(root.path(), "em-").unwrap();
+        assert!(dir.join(COPY_LOCK).exists());
+        guard.unlock().unwrap();
+        recover_directories(root.path(), "em-").unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn ipc_lock_leaves_busy_and_symlinked_directories_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("em-Ab1234");
+        let alias = root.path().join("em-9AbC12");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let guard = std::fs::File::open(&dir).unwrap();
+        guard.try_lock().unwrap();
+        for path in [&dir, &alias] {
+            guard
+                .set_permissions(std::fs::Permissions::from_mode(0o1700))
+                .unwrap();
+            let expected = lock_directory(path).err().unwrap();
+            if path == &alias {
+                assert!(matches!(
+                    expected.raw_os_error(),
+                    Some(libc::ELOOP | libc::ENOTDIR)
+                ));
+            }
+            assert_eq!(
+                create_ipc_liveness_lock(path).unwrap_err(),
+                format!("IPC directory cannot be locked: {expected}")
+            );
+            assert_eq!(guard.metadata().unwrap().mode() & 0o7777, 0o1700);
+            assert!(!dir.join(COPY_LOCK).exists());
+        }
+        guard.unlock().unwrap();
+    }
+
+    #[test]
+    fn busy_directory_refuses_creation_before_writing_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = std::fs::File::open(dir.path()).unwrap();
+        guard.try_lock().unwrap();
+        for kind in ["IPC", "provider copy"] {
+            assert_eq!(
+                create_liveness_lock(dir.path(), kind).unwrap_err(),
+                format!(
+                    "{kind} directory cannot be locked: {}",
+                    std::io::Error::from(std::fs::TryLockError::WouldBlock)
+                )
+            );
+            assert!(!dir.path().join(COPY_LOCK).exists());
+        }
+        guard.unlock().unwrap();
+    }
+
     fn create_stale_copy_lock(directory: &Path) {
         let lock = create_copy_lock(directory).unwrap();
         // Forking sibling tests can inherit the descriptor before it closes.
@@ -730,6 +929,113 @@ int main(void) {
             !exec_path.parent().unwrap().exists(),
             "the stale directory goes"
         );
+    }
+
+    #[test]
+    fn ipc_recovery_keeps_replaced_directory_or_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("em-AbC123");
+        std::fs::create_dir(&path).unwrap();
+        let held = create_ipc_liveness_lock(&path).unwrap();
+        let directory = path.metadata().unwrap();
+        let marker = held.metadata().unwrap();
+        let old = root.path().join("old");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::rename(old.join(COPY_LOCK), path.join(COPY_LOCK)).unwrap();
+        remove_if_unchanged(&path, &directory, &marker).unwrap();
+        assert!(path.join(COPY_LOCK).exists());
+        std::fs::remove_file(path.join(COPY_LOCK)).unwrap();
+        create_stale_copy_lock(&path);
+        remove_if_unchanged(&path, &path.metadata().unwrap(), &marker).unwrap();
+        assert!(path.join(COPY_LOCK).exists());
+    }
+
+    #[test]
+    fn ipc_recovery_requires_exact_names_modes_and_real_files() {
+        use std::fs::{set_permissions, Permissions};
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("Home: 🌱");
+        std::fs::create_dir(&root).unwrap();
+        let make = |name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir(&path).unwrap();
+            set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+            create_stale_copy_lock(&path);
+            path
+        };
+        let keep = [
+            "EM-ABC123",
+            "eM-aBc456",
+            "ems-abc123",
+            "emDir-Ab1234",
+            "em-",
+            "em-.",
+            "em-..",
+            "em-abcde",
+            "em-1234567",
+            "em-abc#12",
+            "em-?12345",
+            "em-a::123",
+            "em-ä1234",
+            "engine-bind-Ab1234",
+        ]
+        .map(make);
+        let public = make("em-Ab1234");
+        set_permissions(&public, Permissions::from_mode(0o750)).unwrap();
+        let sticky = make("em-Ab1235");
+        set_permissions(&sticky, Permissions::from_mode(0o1700)).unwrap();
+        let loose = make("em-Ab1236");
+        set_permissions(loose.join(COPY_LOCK), Permissions::from_mode(0o640)).unwrap();
+        let special = make("em-Ab1237");
+        set_permissions(special.join(COPY_LOCK), Permissions::from_mode(0o1600)).unwrap();
+        let missing = make("em-Ab1238");
+        std::fs::remove_file(missing.join(COPY_LOCK)).unwrap();
+        let linked = make("em-Ab1239");
+        std::fs::remove_file(linked.join(COPY_LOCK)).unwrap();
+        symlink(public.join(COPY_LOCK), linked.join(COPY_LOCK)).unwrap();
+        let target = make("target");
+        let alias = root.join("em-Link12");
+        symlink(&target, &alias).unwrap();
+        let orphan = make("em-aB9Z01");
+        symlink(&target, orphan.join("socket")).unwrap();
+        let root_link = home.path().join("alias");
+        symlink(&root, &root_link).unwrap();
+        recover_ipc(&root_link, "em-");
+        assert!(!orphan.exists());
+        assert!(alias.is_symlink() && target.join(COPY_LOCK).exists());
+        assert!(linked.join(COPY_LOCK).is_symlink() && missing.is_dir());
+        for path in keep.into_iter().chain([public, sticky, loose, special]) {
+            assert!(path.join(COPY_LOCK).exists(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn ipc_recovery_is_independent_of_an_unsafe_copy_root() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(home.path(), copy_root(home.path())).unwrap();
+        let bind = tempfile::Builder::new()
+            .prefix("engine-bind-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let broker = tempfile::Builder::new()
+            .prefix("em-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        for dir in [&bind, &broker] {
+            let held = create_ipc_liveness_lock(dir.path()).unwrap();
+            held.unlock().unwrap();
+        }
+        assert_eq!(
+            recover_verified_copies(home.path()).unwrap_err(),
+            "provider copy directory has unsafe ownership or permissions"
+        );
+        assert!(!bind.path().exists(), "orphan engine directory survived");
+        assert!(!broker.path().exists(), "orphan broker directory survived");
     }
 
     #[test]

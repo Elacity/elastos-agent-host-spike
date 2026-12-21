@@ -1,4 +1,4 @@
-//! Capsule scaffolding commands (`elastos init`).
+//! Capsule scaffolding commands (`elastos init` and `elastos capsule init`).
 
 use std::path::Path;
 
@@ -71,6 +71,11 @@ pub fn init_bus2_capsule(name: &str) -> anyhow::Result<()> {
     init_component_capsule(name, true)
 }
 
+/// Create a Bus v2 project under the selected parent directory.
+pub fn init_bus2_capsule_in(parent: &Path, name: &str) -> anyhow::Result<()> {
+    init_component_capsule_in(parent, name, true)
+}
+
 fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
     init_component_capsule_in(Path::new("."), name, bus2)
 }
@@ -116,7 +121,12 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     }
     println!("Created capsule '{}'", name);
     println!();
-    println!("  cd {}", name);
+    if parent == Path::new(".") {
+        println!("  cd {name}");
+    } else {
+        let path = crate::install_transaction::shell_quote(&dir.to_string_lossy());
+        println!("  cd -- {path}");
+    }
     if bus2 {
         println!("{}", bus2_launch_instructions());
     } else {
@@ -132,9 +142,39 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     Ok(())
 }
 
-fn bus2_launch_instructions() -> String {
+fn bus2_build_instructions() -> String {
     // `capsule sign` and `capsule dev` join this line once those subcommands exist.
     "  elastos capsule build".to_string()
+}
+
+pub(crate) fn bus2_launch_instructions() -> String {
+    let build = bus2_build_instructions();
+    let body = serde_json::json!({ "cid": "<staged-cid>" });
+    format!(
+        "{build}\n\
+         Sign the built capsule, then approve its publisher in Home with your owner passkey.\n\
+           cd dist/bundle\n\
+           elastos sign-bundle . --out ../capsule.sig.json\n\
+         Set HOME_URL to the bare Home origin, for example http://localhost:61883 (without /home/).\n\
+         Open $HOME_URL/home/ and sign in as owner with your passkey.\n\
+         Use the signer's DID and a random 43-128 character URL-safe [A-Za-z0-9_-] requester secret:\n\
+           curl --fail-with-body \"$HOME_URL/api/home/publisher-trust/request\" -H \"Origin: $HOME_URL\" \\\n\
+             -H 'Content-Type: application/json' --data '{{\"did\":\"<signer-did>\",\"app_name\":\"<app-name>\",\"requester_secret\":\"<requester-secret>\"}}'\n\
+         Approve the request in Home with your passkey after comparing the DID and fingerprint.\n\
+           elastos stage-bundle . --signature ../capsule.sig.json\n\
+         Set HOME_OWNER_TOKEN to the Home-page token bound to your human admin passkey\n\
+         (copy x-elastos-home-token from a signed-in Home browser request, not --cli-launch-token).\n\
+         Replace <staged-cid> with the CID printed by stage-bundle.\n\
+           curl --fail-with-body -X POST \"$HOME_URL/api/apps/home/launch/resident\" \\\n\
+             -H \"x-elastos-home-token: $HOME_OWNER_TOKEN\" \\\n\
+             -H \"Referer: $HOME_URL/home/\" -H 'Sec-Fetch-Site: same-origin' \\\n\
+             -H \"Origin: $HOME_URL\" -H 'Content-Type: application/json' \\\n\
+             --data-raw '{body}'\n\
+         Replace <id> with the launch response's id. Read its frame through HTTP:\n\
+           curl --fail-with-body \"$HOME_URL/api/apps/home/frame?app=<id>\" \\\n\
+             -H \"x-elastos-home-token: $HOME_OWNER_TOKEN\" -H \"Origin: $HOME_URL\"\n\
+         Publisher revocation applies to future launches; the running resident continues."
+    )
 }
 
 fn wasm_target_hint(sysroot: Option<&str>, rustup_present: bool) -> Option<&'static str> {
@@ -466,8 +506,50 @@ mod tests {
     }
 
     #[test]
-    fn printed_bus2_instructions_name_only_the_implemented_build_command() {
+    fn printed_bus2_launch_body_matches_runtime_request() {
         let instructions = bus2_launch_instructions();
+        assert!(instructions.starts_with("  elastos capsule build\nSign the built capsule"));
+        assert!(instructions
+            .contains("\ncd dist/bundle\nelastos sign-bundle . --out ../capsule.sig.json\n"));
+        assert!(instructions.contains("\nelastos stage-bundle . --signature ../capsule.sig.json\n"));
+        assert!(!instructions.contains("capsule sign"), "{instructions}");
+        assert!(!instructions.contains(" dev"), "{instructions}");
+        assert!(
+            !instructions.contains("ELASTOS_SOURCE")
+                && !instructions.contains("RUNTIME_API_URL")
+                && !instructions.contains("api/capsules"),
+            "{instructions}"
+        );
+        for command in ["sign-bundle", "stage-bundle", "publisher-trust/request"] {
+            assert!(instructions.contains(command));
+        }
+        assert!(instructions.contains("/api/apps/home/launch/resident"));
+        assert!(instructions.contains("/api/apps/home/frame?app=<id>"));
+        assert!(instructions.contains("owner passkey"));
+        assert!(instructions.contains("bare Home origin"));
+        assert!(instructions.contains("Open $HOME_URL/home/"));
+        assert!(instructions.contains("Referer: $HOME_URL/home/"));
+        assert!(instructions.contains("Sec-Fetch-Site: same-origin"));
+        assert!(instructions.contains("human admin passkey"));
+        assert!(instructions.contains("URL-safe [A-Za-z0-9_-]"));
+        assert!(instructions.contains("copy x-elastos-home-token"));
+        assert!(instructions.contains("signed-in Home browser request"));
+        assert!(instructions.contains("not --cli-launch-token"));
+        assert!(instructions.contains("x-elastos-home-token: $HOME_OWNER_TOKEN"));
+        let body = instructions
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("--data-raw '"))
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap();
+        assert_eq!(body, r#"{"cid":"<staged-cid>"}"#);
+        serde_json::from_str::<crate::api::viewer_gateway::HomeLaunchContentRequest>(body).unwrap();
+        serde_json::from_str::<crate::api::routes::ResidentLaunchRequest>(body).unwrap();
+    }
+
+    #[test]
+    fn printed_bus2_instructions_name_only_the_implemented_build_command() {
+        let instructions = bus2_build_instructions();
         assert_eq!(instructions, "  elastos capsule build");
         assert!(!instructions.contains("sign"), "{instructions}");
         assert!(!instructions.contains(" dev"), "{instructions}");

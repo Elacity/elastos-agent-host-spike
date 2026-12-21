@@ -3940,12 +3940,12 @@ pub(crate) mod tests {
 
     /// A5 row 2, on disk. The same launch as row 1, then the Home's whole
     /// `UsersAI` area is walked: each of two stored agents' format-2 journal
-    /// entry and `memory/notes.md` sits under the writing agent's own root,
-    /// and the area holds nothing else. No copy sits under the other agent's
-    /// root, and no stray file sits at the area root. Each file is the sealed
-    /// object its own agent wrote: its envelope names that agent, that root
-    /// and that URI, so the bytes under one root cannot be the other agent's
-    /// object.
+    /// entry, `memory/notes.md`, and sealed `signing-key.json` sits under the
+    /// writing agent's own root, and the area holds nothing else. No copy
+    /// sits under the other agent's root, and no stray file sits at the area
+    /// root. Each file is the sealed object its own agent wrote: its envelope
+    /// names that agent, that root and that URI, so the bytes under one root
+    /// cannot be the other agent's object.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_agents_journal_and_memory_sit_only_under_its_own_root_on_disk() {
@@ -3972,6 +3972,7 @@ pub(crate) mod tests {
         let suffixes = [
             "/.AppData/Agents/agent-host/tasks/t1/journal",
             "/memory/notes.md",
+            "/.AppData/ElastOS/Agent/signing-key.json",
         ];
         let mut expected: Vec<(String, String, String, String)> = Vec::new();
         for agent in &agents {
@@ -3999,6 +4000,12 @@ pub(crate) mod tests {
                 .unwrap_or_else(|err| panic!("{name} is not on disk under its own root: {err}"));
             let envelope: serde_json::Value = serde_json::from_slice(&bytes)
                 .unwrap_or_else(|err| panic!("{name} is not a sealed object: {err}"));
+            assert!(
+                !bytes
+                    .windows(b"signing_seed_hex".len())
+                    .any(|window| window == b"signing_seed_hex"),
+                "{name} holds a plaintext signing seed"
+            );
             for (field, want) in [
                 ("principal_id", agent.as_str()),
                 ("localhost_root", root.as_str()),
@@ -4020,7 +4027,7 @@ pub(crate) mod tests {
         wanted.sort();
         assert_eq!(
             names, wanted,
-            "the UsersAI area holds each agent's own journal and notes, and nothing else"
+            "the UsersAI area holds each agent's own journal, notes, and signing key, and nothing else"
         );
     }
 
@@ -8931,6 +8938,67 @@ pub(crate) mod tests {
         .unwrap_err();
         assert_eq!(error.0, StatusCode::BAD_REQUEST);
         assert_eq!(error.1, "an agent launch needs this Home's data directory");
+    }
+
+    /// Admission verifies the sealed key. Launch does not open the key again.
+    /// A missing bundle still refuses the launch. With agents off the launch
+    /// is refused by name before any record is read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn admit_agent_launch_refuses_a_missing_signing_key() {
+        if !crate::agents::build_allows() {
+            let dir = tempfile::tempdir().unwrap();
+            let capsule_dir = write_test_capsule(dir.path(), "missing-signing-key");
+            let walked =
+                crate::agent_admission::walk_launch(&capsule_dir).expect("the capsule walks");
+            let error = admit_agent_launch(
+                Some(dir.path()),
+                walked,
+                Some("person:local:a5-owner"),
+                "agent:v2:cccccccccccccccccccccccccccccccc",
+            )
+            .unwrap_err();
+            assert_eq!(error.0, StatusCode::BAD_REQUEST);
+            assert_eq!(error.1, crate::agents::FEATURE_OFF);
+            return;
+        }
+        let home = ProbeLaunch::new(&["a"]).await;
+        let agent = home.agents.first().expect("one agent").clone();
+        let walked = crate::agent_admission::walk_launch(&home.capsule_dir).unwrap();
+        let admission = admit_agent_launch(
+            Some(home.data_dir.as_path()),
+            walked,
+            Some(&home.owner),
+            &agent,
+        )
+        .expect("the stored agent is admitted");
+        assert!(
+            admission.actor_did().starts_with("did:key:z6Mk"),
+            "admission binds the verified agent DID"
+        );
+
+        let root =
+            crate::auth::principal_kind_localhost_root(&agent, crate::auth::PrincipalKind::Agent);
+        let key_path = elastos_common::localhost::rooted_localhost_fs_path(
+            &home.data_dir,
+            &crate::agent_signing_key::agent_signing_key_uri(&root),
+        )
+        .unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+        let walked = crate::agent_admission::walk_launch(&home.capsule_dir).unwrap();
+        let error = admit_agent_launch(
+            Some(home.data_dir.as_path()),
+            walked,
+            Some(&home.owner),
+            &agent,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(
+            error.1.contains("signing key"),
+            "missing key must refuse launch: {}",
+            error.1
+        );
     }
 
     /// Row 8: the record of a real bridge call from an admitted agent is the
