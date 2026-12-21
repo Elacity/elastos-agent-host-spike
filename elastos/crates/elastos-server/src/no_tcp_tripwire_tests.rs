@@ -2650,29 +2650,76 @@ fn canonical_inspected_path(path: &Path, absent_unusable: bool) -> Option<PathBu
     }
 }
 
+/// Normalize `.` and `..` segments lexically without touching the filesystem.
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    normalized.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => {
+                normalized.push(part);
+                normal_depth += 1;
+            }
+        }
+    }
+    normalized
+}
+
+/// True when `candidate` stays inside the census base lexically, so arbitrary
+/// absolute or escaping host paths (such as Linux `/proc/self/ns/net`) are not
+/// probed or canonicalized outside the source tree. Deleting this guard fails
+/// `census_reference_collector_skips_paths_outside_census_base`.
+fn candidate_within_base(candidate: &Path, canonical_base: &Path, lexical_base: &Path) -> bool {
+    let normalized = lexical_normalize_path(candidate);
+    normalized.starts_with(canonical_base)
+        || (lexical_base.is_absolute() && normalized.starts_with(lexical_base))
+}
+
 /// Canonical paths named by decoded string literals in reached production
 /// files. Each candidate is resolved beside the file that quotes it and
-/// against the owning crate root.
+/// against the owning crate root, staying within `base`.
 fn production_referenced_paths(
     base: &Path,
     reached: &BTreeMap<String, String>,
 ) -> BTreeSet<PathBuf> {
+    let canonical_base = fs::canonicalize(base)
+        .unwrap_or_else(|err| panic!("canonicalize {}: {err}", base.display()));
+    let lexical_base = lexical_normalize_path(base);
     let mut found = BTreeSet::new();
     for (from, production) in reached {
-        let from_path = base.join(from);
-        let parent = from_path.parent().unwrap_or(base);
+        let from_path = canonical_base.join(from);
+        let parent = from_path.parent().unwrap_or(canonical_base.as_path());
         let crate_root = from
             .split('/')
             .next()
-            .map(|name| base.join(name))
-            .unwrap_or_else(|| base.to_path_buf());
+            .map(|name| canonical_base.join(name))
+            .unwrap_or_else(|| canonical_base.clone());
         for value in decoded_strings(production) {
             let normalized = value.replace('\\', "/");
             if normalized.is_empty() {
                 continue;
             }
-            for root in [parent, crate_root.as_path(), base] {
+            for root in [parent, crate_root.as_path(), canonical_base.as_path()] {
                 let candidate = root.join(&normalized);
+                if !candidate_within_base(&candidate, &canonical_base, &lexical_base) {
+                    continue;
+                }
                 if let Some(canonical) = canonical_referenced_path(&candidate) {
                     found.insert(canonical);
                 }
@@ -2707,6 +2754,7 @@ fn assert_census_complete(
     declared: &BTreeMap<String, String>,
     pinned: &[(&str, &str)],
 ) {
+    let raw_base = base;
     let base = fs::canonicalize(base).expect("census base");
     let mut on_disk = BTreeSet::new();
     for tree in trees {
@@ -2722,7 +2770,7 @@ fn assert_census_complete(
         })
         .collect();
     let pins: BTreeSet<&str> = pinned.iter().map(|(file, _)| *file).collect();
-    let referenced = production_referenced_paths(&base, reached);
+    let referenced = production_referenced_paths(raw_base, reached);
     let mut gaps = Vec::new();
     for file in &on_disk {
         let in_production = reached.contains_key(file);
@@ -3846,6 +3894,81 @@ fn census_reference_collector_skips_unusable_path_spellings() {
     );
 }
 
+/// Decoded strings pointing outside the census base — including Linux procfs
+/// namespace links such as `/proc/self/ns/net` whose symlink targets are not
+/// real paths — must not fail canonicalization, while paths inside the base
+/// (both relative and absolute) are still collected.
+/// Failing-first: `census_reference_collector_skips_paths_outside_census_base`.
+#[cfg(unix)]
+#[test]
+fn census_reference_collector_skips_paths_outside_census_base() {
+    let outer = tempfile::tempdir().expect("tempdir");
+    let base = outer.path().join("workspace");
+    let src = base.join("src");
+    let outside = outer.path().join("outside");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+
+    // Same shape as Linux `/proc/self/ns/net`: symlink exists, target is a
+    // namespace identifier so `canonicalize` fails with `ENOENT`.
+    let outside_ns = outside.join("ns_net");
+    std::os::unix::fs::symlink("net:[4026531992]", &outside_ns).expect("symlink outside ns_net");
+    fs::write(src.join("kept.rs"), "pub fn quiet() {}\n").expect("write kept.rs");
+    fs::write(src.join("abs_kept.rs"), "pub fn quiet() {}\n").expect("write abs_kept.rs");
+    fs::write(src.join("tests.rs"), planted_tcp_child()).expect("write tests.rs");
+
+    let abs_inside_raw = src.join("abs_kept.rs");
+    let abs_inside_canon = fs::canonicalize(&abs_inside_raw).expect("canonical abs_kept.rs");
+    fs::write(
+        src.join("lib.rs"),
+        format!(
+            concat!(
+                "const LINUX_NS: &str = \"/proc/self/ns/net\";\n",
+                "const OUTSIDE_ABS: &str = \"{}\";\n",
+                "const OUTSIDE_REL: &str = \"../../outside/ns_net\";\n",
+                "const INSIDE_REL: &str = \"kept.rs\";\n",
+                "const INSIDE_ABS_RAW: &str = \"{}\";\n",
+                "const INSIDE_ABS_CANON: &str = \"{}\";\n",
+                "#[cfg(test)]\n",
+                "mod tests;\n",
+            ),
+            outside_ns.display(),
+            abs_inside_raw.display(),
+            abs_inside_canon.display(),
+        ),
+    )
+    .expect("write lib.rs");
+
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(&base, roots.clone());
+    let declared = declared_sources_from(&base, roots);
+    let referenced = production_referenced_paths(&base, &reached);
+    let kept = fs::canonicalize(src.join("kept.rs")).expect("canonical kept.rs");
+    let tests = fs::canonicalize(src.join("tests.rs")).expect("canonical tests.rs");
+    assert!(
+        referenced.contains(&kept),
+        "relative inside-base path must still be collected, got {referenced:?}"
+    );
+    assert!(
+        referenced.contains(&abs_inside_canon),
+        "absolute inside-base path must still be collected, got {referenced:?}"
+    );
+    assert!(
+        !referenced.contains(&tests),
+        "unreferenced test-only file must not be in referenced, got {referenced:?}"
+    );
+    assert_census_complete(
+        &base,
+        &[src],
+        &reached,
+        &declared,
+        &[
+            ("src/kept.rs", "referenced relative fixture"),
+            ("src/abs_kept.rs", "referenced absolute fixture"),
+        ],
+    );
+}
+
 /// Every reached production file must have a scanning owner; a canonical file
 /// outside every declared crate prefix must fail closed instead of being
 /// silently skipped.
@@ -4525,8 +4648,11 @@ fn census_excludes_test_only_generics_and_verbatim_items() {
         );
     }
 
-    // A `#[cfg(test)]` grouped absolute include alias must not rewrite an
-    // unrelated production macro with the same name.
+    // A `#[cfg(test)]` grouped absolute include alias — and an include alias
+    // declared inside a test-only module — must not rewrite an unrelated
+    // production macro with the same name in either the production walk or the
+    // declared completeness walk, while still following includes inside
+    // `#[cfg(test)]` code.
     let dir = tempfile::tempdir().expect("tempdir");
     let src = dir.path().join("src");
     fs::create_dir_all(&src).expect("mkdir src");
@@ -4535,13 +4661,50 @@ fn census_excludes_test_only_generics_and_verbatim_items() {
         concat!(
             "#[cfg(test)]\n",
             "use {::std::include as pull};\n",
+            "#[cfg(test)]\n",
+            "pull!(\"test_fixture.rs\");\n",
+            "#[cfg(test)]\n",
+            "mod tests;\n",
             "macro_rules! pull { ($x:expr) => { $x }; }\n",
-            "pub fn ok() -> &'static str { pull!(concat!(\"not\", \"_a_file\")) }\n",
+            "macro_rules! wrap_pull { () => { pull!(\"not_a_file\") }; }\n",
+            "macro_rules! grab { ($x:expr) => { $x }; }\n",
+            "pub fn ok() -> (&'static str, &'static str, &'static str) {\n",
+            "    (pull!(concat!(\"not\", \"_a_file\")), wrap_pull!(), grab!(concat!(\"not\", \"_a_file\")))\n",
+            "}\n",
         ),
     )
     .expect("write lib.rs");
-    let reached = production_sources_from(dir.path(), vec![src.join("lib.rs")]);
+    fs::write(src.join("test_fixture.rs"), planted_tcp_child()).expect("write test_fixture.rs");
+    fs::write(
+        src.join("tests.rs"),
+        "use std::include as grab;\ngrab!(\"test_helper.rs\");\n",
+    )
+    .expect("write tests.rs");
+    fs::write(src.join("test_helper.rs"), planted_tcp_child()).expect("write test_helper.rs");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
     assert!(reached.contains_key("src/lib.rs"), "{reached:?}");
+    assert!(
+        !reached.contains_key("src/test_fixture.rs")
+            && !reached.contains_key("src/tests.rs")
+            && !reached.contains_key("src/test_helper.rs"),
+        "test-only files must stay out of production walk, got {reached:?}"
+    );
+    let declared = declared_sources_from(dir.path(), roots);
+    assert!(
+        declared.contains_key("src/lib.rs")
+            && declared.contains_key("src/test_fixture.rs")
+            && declared.contains_key("src/tests.rs")
+            && declared.contains_key("src/test_helper.rs"),
+        "declared walk must follow test-only aliased includes without misreading production macros, got {:?}",
+        declared.keys().collect::<Vec<_>>()
+    );
+    let prod_hits = scan_production_sources(&reached, &needles);
+    assert!(
+        prod_hits.is_empty(),
+        "test-only TcpStream fixtures must not trip production scan, got {prod_hits:?}"
+    );
+    assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
 }
 
 /// Include-alias resolution must stay inside each compiling crate: an include
@@ -4590,12 +4753,16 @@ fn census_keeps_include_aliases_isolated_per_crate() {
             "#[cfg(test)]\n",
             "mod test_only;\n",
             "#[cfg(test)]\n",
+            "mod pure_test;\n",
+            "#[cfg(test)]\n",
             "mod b_hidden;\n",
         ),
     )
     .expect("write crate-b/src/lib.rs");
     fs::write(crate_b.join("src/test_only.rs"), planted_tcp_child())
         .expect("write crate-b/src/test_only.rs");
+    fs::write(crate_b.join("src/pure_test.rs"), planted_tcp_child())
+        .expect("write crate-b/src/pure_test.rs");
     fs::write(crate_b.join("src/b_hidden.rs"), planted_tcp_child())
         .expect("write crate-b/src/b_hidden.rs");
 
@@ -4615,15 +4782,17 @@ fn census_keeps_include_aliases_isolated_per_crate() {
         reached.keys().collect::<Vec<_>>()
     );
     assert!(
-        !reached.contains_key("crate-b/src/test_only.rs"),
-        "crate-a's include alias must not pull crate-b's test_only.rs into production, got {:?}",
+        !reached.contains_key("crate-b/src/test_only.rs")
+            && !reached.contains_key("crate-b/src/pure_test.rs"),
+        "crate-a's include alias must not pull crate-b's test-only files into production, got {:?}",
         reached.keys().collect::<Vec<_>>()
     );
 
     let declared = declared_sources_from_crates(dir.path(), &crate_roots);
     assert!(
-        declared.contains_key("crate-b/src/test_only.rs"),
-        "declared walk must still find crate-b's test_only.rs without misreading pull!"
+        declared.contains_key("crate-b/src/test_only.rs")
+            && declared.contains_key("crate-b/src/pure_test.rs"),
+        "declared walk must still find crate-b's test-only files without misreading pull!"
     );
 
     let hits = scan_tripwire_crate_roots(
@@ -4644,20 +4813,63 @@ fn census_keeps_include_aliases_isolated_per_crate() {
         "crate-b/src/b_hidden.rs must report TcpStream, got {hits:?}"
     );
     assert!(
-        !hits.contains_key("crate-b/src/lib.rs") && !hits.contains_key("crate-b/src/test_only.rs"),
+        !hits.contains_key("crate-b/src/lib.rs")
+            && !hits.contains_key("crate-b/src/test_only.rs")
+            && !hits.contains_key("crate-b/src/pure_test.rs"),
         "crate-b's unrelated pull! macro must not trigger false positives, got {hits:?}"
+    );
+
+    // Exercise the full completeness check across both crates:
+    // - `crate-b/src/test_only.rs` is named by a production string literal in
+    //   `pull!("test_only.rs")`, so completeness must report it unreached
+    //   unless explicitly pinned;
+    // - `a_hidden.rs` and `b_hidden.rs` are reached in production, and
+    //   `pure_test.rs` is accounted for as test-only with no pin.
+    let mut trees = crate_completeness_trees(&crate_a);
+    trees.extend(crate_completeness_trees(&crate_b));
+    let unpinned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_census_complete(dir.path(), &trees, &reached, &declared, &[]);
+    }));
+    let unpinned_msg = expect_panic_with(
+        unpinned,
+        &["unreached source file crate-b/src/test_only.rs"],
+        "production string literal naming test_only.rs must require a pin in completeness",
+    );
+    assert!(
+        !unpinned_msg.contains("a_hidden.rs")
+            && !unpinned_msg.contains("b_hidden.rs")
+            && !unpinned_msg.contains("pure_test.rs"),
+        "only crate-b/src/test_only.rs should require a pin, got {unpinned_msg}"
+    );
+    assert_census_complete(
+        dir.path(),
+        &trees,
+        &reached,
+        &declared,
+        &[(
+            "crate-b/src/test_only.rs",
+            "named by ordinary production macro argument, not an include",
+        )],
     );
 
     // Passing roots from two distinct Cargo crates to the single-crate walker
     // must fail closed instead of silently sharing include aliases.
     let mut mixed = roots_a;
     mixed.extend(roots_b);
-    let failed = std::panic::catch_unwind(|| {
-        let _ = production_sources_from(dir.path(), mixed);
+    let failed_prod = std::panic::catch_unwind(|| {
+        let _ = production_sources_from(dir.path(), mixed.clone());
     });
     let _ = expect_panic_with(
-        failed,
+        failed_prod,
         &["multiple crates"],
-        "single-crate walk must reject roots from multiple crates",
+        "single-crate production walk must reject roots from multiple crates",
+    );
+    let failed_decl = std::panic::catch_unwind(|| {
+        let _ = declared_sources_from(dir.path(), mixed);
+    });
+    let _ = expect_panic_with(
+        failed_decl,
+        &["multiple crates"],
+        "single-crate declared walk must reject roots from multiple crates",
     );
 }

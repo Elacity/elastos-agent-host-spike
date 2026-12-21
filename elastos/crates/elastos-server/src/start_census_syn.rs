@@ -975,6 +975,191 @@ pub(super) fn include_children(
     found
 }
 
+/// Scan only `#[cfg(test)]`-gated subtrees of a production file for `include!`
+/// and macro-generated `mod`/`include!` declarations, using `include_bindings`
+/// (which may include test-only aliases). Production items outside `#[cfg(test)]`
+/// are skipped so a test-only include alias cannot misinterpret an unrelated
+/// production macro with the same name. Deleting this isolation fails
+/// `census_excludes_test_only_generics_and_verbatim_items`.
+pub(super) fn test_only_include_children(
+    path: &Path,
+    file: &File,
+    include_bindings: &CensusBindings,
+) -> Vec<(PathBuf, ModDir)> {
+    if attrs_are_test_only(&file.attrs) {
+        return include_children(path, file, include_bindings);
+    }
+    let mut found = Vec::new();
+    TestOnlyIncludeWalk {
+        path,
+        bindings: include_bindings,
+        found: &mut found,
+    }
+    .visit_file(file);
+    found
+}
+
+struct TestOnlyIncludeWalk<'a> {
+    path: &'a Path,
+    bindings: &'a CensusBindings,
+    found: &'a mut Vec<(PathBuf, ModDir)>,
+}
+
+impl TestOnlyIncludeWalk<'_> {
+    fn scan_with<F>(&mut self, visit_refuse: impl FnOnce(&mut MacroRefuse<'_>), visit_inc: F)
+    where
+        F: FnOnce(&mut IncludeWalk<'_>),
+    {
+        let mut refuse = MacroRefuse {
+            path: self.path,
+            bindings: self.bindings,
+        };
+        visit_refuse(&mut refuse);
+        let mut inc = IncludeWalk {
+            path: self.path,
+            bindings: self.bindings,
+            found: self.found,
+        };
+        visit_inc(&mut inc);
+    }
+}
+
+impl Visit<'_> for TestOnlyIncludeWalk<'_> {
+    fn visit_item(&mut self, item: &Item) {
+        if attrs_are_test_only(&item_attrs(item)) {
+            self.scan_with(|r| r.visit_item(item), |i| i.visit_item(item));
+            return;
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &ImplItem) {
+        if attrs_are_test_only(&impl_item_attrs(item)) {
+            self.scan_with(|r| r.visit_impl_item(item), |i| i.visit_impl_item(item));
+            return;
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &TraitItem) {
+        if attrs_are_test_only(&trait_item_attrs(item)) {
+            self.scan_with(|r| r.visit_trait_item(item), |i| i.visit_trait_item(item));
+            return;
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &ForeignItem) {
+        if attrs_are_test_only(&foreign_item_attrs(item)) {
+            self.scan_with(
+                |r| r.visit_foreign_item(item),
+                |i| i.visit_foreign_item(item),
+            );
+            return;
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_generic_param(&mut self, param: &syn::GenericParam) {
+        if attrs_are_test_only(generic_param_attrs(param)) {
+            self.scan_with(
+                |r| r.visit_generic_param(param),
+                |i| i.visit_generic_param(param),
+            );
+            return;
+        }
+        visit::visit_generic_param(self, param);
+    }
+
+    fn visit_field(&mut self, field: &Field) {
+        if attrs_are_test_only(&field.attrs) {
+            self.scan_with(|r| r.visit_field(field), |i| i.visit_field(field));
+            return;
+        }
+        visit::visit_field(self, field);
+    }
+
+    fn visit_variant(&mut self, variant: &Variant) {
+        if attrs_are_test_only(&variant.attrs) {
+            self.scan_with(|r| r.visit_variant(variant), |i| i.visit_variant(variant));
+            return;
+        }
+        visit::visit_variant(self, variant);
+    }
+
+    fn visit_fn_arg(&mut self, arg: &FnArg) {
+        if attrs_are_test_only(fn_arg_attrs(arg)) {
+            self.scan_with(|r| r.visit_fn_arg(arg), |i| i.visit_fn_arg(arg));
+            return;
+        }
+        visit::visit_fn_arg(self, arg);
+    }
+
+    fn visit_local(&mut self, local: &Local) {
+        if attrs_are_test_only(&local.attrs) {
+            self.scan_with(|r| r.visit_local(local), |i| i.visit_local(local));
+            return;
+        }
+        visit::visit_local(self, local);
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        let is_test = match stmt {
+            Stmt::Macro(mac) => attrs_are_test_only(&mac.attrs),
+            Stmt::Expr(expr, _) => attrs_are_test_only(&expr_attrs(expr)),
+            _ => false,
+        };
+        if is_test {
+            self.scan_with(|r| r.visit_stmt(stmt), |i| i.visit_stmt(stmt));
+            return;
+        }
+        visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_arm(&mut self, arm: &Arm) {
+        if attrs_are_test_only(&arm.attrs) {
+            self.scan_with(|r| r.visit_arm(arm), |i| i.visit_arm(arm));
+            return;
+        }
+        visit::visit_arm(self, arm);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if attrs_are_test_only(&expr_attrs(expr)) {
+            self.scan_with(|r| r.visit_expr(expr), |i| i.visit_expr(expr));
+            return;
+        }
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_pat(&mut self, pat: &Pat) {
+        if attrs_are_test_only(&pat_attrs(pat)) {
+            self.scan_with(|r| r.visit_pat(pat), |i| i.visit_pat(pat));
+            return;
+        }
+        visit::visit_pat(self, pat);
+    }
+
+    fn visit_field_value(&mut self, field: &FieldValue) {
+        if attrs_are_test_only(&field.attrs) {
+            self.scan_with(
+                |r| r.visit_field_value(field),
+                |i| i.visit_field_value(field),
+            );
+            return;
+        }
+        visit::visit_field_value(self, field);
+    }
+
+    fn visit_field_pat(&mut self, field: &FieldPat) {
+        if attrs_are_test_only(&field.attrs) {
+            self.scan_with(|r| r.visit_field_pat(field), |i| i.visit_field_pat(field));
+            return;
+        }
+        visit::visit_field_pat(self, field);
+    }
+}
+
 fn refuse_macro_include_or_mod(path: &Path, file: &File, bindings: &CensusBindings) {
     MacroRefuse { path, bindings }.visit_file(file);
 }
