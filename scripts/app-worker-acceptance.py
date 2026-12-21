@@ -28,7 +28,7 @@ WORKER = "elastos-component-worker"
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "elastos/target")).resolve()
 BIN = Path(os.environ.get("ELASTOS_ACCEPTANCE_BIN", TARGET / "release"))
 APP = ROOT / "elastos/tests/fixtures/components/bus-v2"
-ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+NAME = "bus-v2-conformance"
 
 
 def load(name):
@@ -36,15 +36,6 @@ def load(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def did_key_hex(did):
-    number = 0
-    for letter in did.removeprefix("did:key:z"):
-        number = number * 58 + ALPHABET.index(letter)
-    raw = number.to_bytes(34, "big")
-    assert raw[:2] == b"\xed\x01"
-    return raw[2:].hex()
 
 
 def until(what, check, seconds=60):
@@ -68,16 +59,18 @@ class InstalledHome(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix="app worker ")
         self.addCleanup(scratch.cleanup)
         self.home = Path(scratch.name).resolve()
-        self.data = self.home / ".local/share/elastos"
+        share = "Library/Application Support" if sys.platform == "darwin" else ".local/share"
+        self.data = self.home / share / "elastos"
         (self.data / "bin").mkdir(mode=0o700, parents=True)
         self.runtime = self.home / ".local/bin/elastos"
-        self.runtime.parent.mkdir(mode=0o700)
+        self.runtime.parent.mkdir(mode=0o700, parents=True)
         shutil.copyfile(BIN / "elastos", self.runtime)
         self.runtime.chmod(0o700)
         self.assertNotIn(b"injected v2 task panic", self.runtime.read_bytes(),
                          "this program was built with test features")
         fixture = load("holder-canary-fixture")
         platform = fixture.component_platform()
+        self.worker_digest = hashlib.sha256((BIN / WORKER).read_bytes()).hexdigest()
         template = json.loads((ROOT / "components.json").read_text())
         manifest = {"external": {}, "profiles": {}, "capsules": {}}
         for name in (WORKER, "localhost-provider"):
@@ -89,18 +82,27 @@ class InstalledHome(unittest.TestCase):
                                 "checksum": "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest(),
                                 "size": target.stat().st_size}}
             manifest["external"][name] = row
+        # The app is part of the signed release, as every shipped app is.
+        self.folder = self.data / "capsules" / NAME
+        self.folder.mkdir(mode=0o700, parents=True)
+        for name in ("capsule.json", f"{NAME}.component.wasm"):
+            shutil.copyfile(APP / name, self.folder / name)
+        installed = {"install_path": f"capsules/{NAME}"}
+        manifest["external"][NAME] = {**installed, "platforms": {platform: dict(installed)}}
         (self.data / "components.json").write_text(json.dumps(manifest))
-        self.key = self.home / "publisher.key"
-        self.key.write_text(os.urandom(32).hex())
-        self.key.chmod(0o600)
-        signer = json.loads(self.cli("sign-payload", "--domain", "elastos.capsule.bundle.v1",
-                                     "--key", self.key, stdin=b"probe"))["signer_did"]
-        (self.data / "config.toml").write_text(
-            f'dev_mode = false\ntrusted_keys = ["{did_key_hex(signer)}"]\n'
-            'carrier_bind_addr = "127.0.0.1:0"\n')
+        (self.data / "config.toml").write_text('dev_mode = false\ncarrier_bind_addr = "127.0.0.1:0"\n')
         (self.data / "config.toml").chmod(0o600)
+        # The release's throwaway publisher signs the app's content as well.
+        self.key, prepare = self.home / "publisher.key", fixture.prepare_installed_components
+
+        def keep_key(data, **options):
+            shutil.copyfile(data / ".ci-publisher.key", self.key)
+            self.key.chmod(0o600)
+            return prepare(data, **options)
+
+        fixture.prepare_installed_components = keep_key
         fixture.sign_install(self.home, self.data, self.runtime, lambda _home: self.environment())
-        self.folder = self.stage_app()
+        self.accept_app()
 
     def environment(self):
         return {"PATH": os.environ["PATH"], "HOME": str(self.home), "TMPDIR": str(self.home),
@@ -112,18 +114,17 @@ class InstalledHome(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr.decode(errors="replace"))
         return done.stdout
 
-    def stage_app(self):
-        folder = self.home / "bus-v2-app"
-        folder.mkdir()
-        for name in ("capsule.json", "bus-v2-conformance.component.wasm"):
-            shutil.copyfile(APP / name, folder / name)
-        cid = json.loads(self.cli("stage-bundle", folder))["cid"]
-        signed = json.loads(self.cli("sign-payload", "--domain", "elastos.capsule.bundle.v1",
-                                     "--key", self.key, stdin=cid.encode()))
+    def sign(self, payload):
+        return json.loads(self.cli("sign-payload", "--domain", "elastos.capsule.bundle.v1",
+                                   "--key", self.key, stdin=payload))
+
+    def accept_app(self):
+        """This Home accepts the app's exact content, by its own command."""
+        cid = json.loads(self.cli("stage-bundle", self.folder))["cid"]
         proof = self.home / "app.sig.json"
-        proof.write_text(json.dumps({"schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signed}))
-        self.cli("stage-bundle", folder, "--signature", proof)
-        return folder
+        proof.write_text(json.dumps({"schema": "elastos.capsule.bundle-signature/v1", "cid": cid,
+                                     **self.sign(cid.encode())}))
+        self.cli("stage-bundle", self.folder, "--signature", proof)
 
     def serve(self):
         with socket.socket() as probe:
@@ -195,8 +196,8 @@ class InstalledHome(unittest.TestCase):
             return row and row["status"] == "running"
         until("the app to run", check)
 
-    def workers(self):
-        """Every worker below this Home, however the launcher nests it."""
+    def family(self):
+        """Every process below this Home, however the launcher nests it."""
         rows = processes()
         family = {self.host.pid}
         while True:
@@ -204,10 +205,22 @@ class InstalledHome(unittest.TestCase):
             if not more:
                 break
             family |= more
-        return {pid: command for pid, _, command in rows
-                if pid in family - {self.host.pid} and WORKER in command}
+        return {pid: command for pid, _, command in rows if pid in family - {self.host.pid}}
 
-    def assert_key_free(self, pid):
+    def workers(self):
+        """The processes that run the installed worker's exact bytes. A Mac
+        starts a private checked copy, so its name says nothing."""
+        found = {}
+        for pid, command in self.family().items():
+            program = Path(f"/proc/{pid}/exe" if sys.platform == "linux" else command)
+            try:
+                if hashlib.sha256(program.read_bytes()).hexdigest() == self.worker_digest:
+                    found[pid] = command
+            except OSError:
+                pass  # It ended, or it is another program's child.
+        return found
+
+    def assert_key_free(self, pid, command):
         """The worker process holds three pipes and nothing of this Home."""
         if sys.platform == "linux":
             opened = {int(fd.name): os.readlink(fd) for fd in Path(f"/proc/{pid}/fd").iterdir()}
@@ -221,8 +234,9 @@ class InstalledHome(unittest.TestCase):
             self.assertNotIn(str(self.data / "identity"), rows)
             environment = subprocess.run(["ps", "-Eww", "-o", "command=", "-p", str(pid)],
                                          capture_output=True).stdout
-        for secret in (str(self.data), "ELASTOS_", "HOME="):
-            self.assertNotIn(secret.encode(), environment.replace(str(self.data / "bin").encode(), b""))
+        environment = environment.replace(command.encode(), b"")
+        for secret in (str(self.home), "ELASTOS_", "HOME="):
+            self.assertNotIn(secret.encode(), environment)
 
     def assert_no_guest_here(self):
         """The Runtime has no app thread. Only a worker compiles or runs one."""
@@ -236,14 +250,15 @@ class InstalledHome(unittest.TestCase):
         self.assertFalse([name for name in names if "component-v2" in name or "component-deadline" in name])
 
     def test_an_app_runs_in_its_own_key_free_process(self):
-        self.assertTrue(list((self.data / "identity").glob("*.key")), "this Home has keys to protect")
         self.serve()
+        self.assertTrue((self.data / "identity/device.key").is_file(), "this Home has a key to protect")
         self.assertEqual(self.workers(), {})
         status, first = self.launch()
         self.assertEqual(status, 200, f"{first} {self.log()}")
         self.running(first["id"])
-        (pid,), = [tuple(self.workers())]
-        self.assert_key_free(pid)
+        self.assertEqual(len(self.workers()), 1, self.family())
+        pid, = self.workers()
+        self.assert_key_free(pid, self.workers()[pid])
         self.assert_no_guest_here()
 
         # The guest asked for its one resource. Home, not the worker, holds
@@ -281,7 +296,8 @@ class InstalledHome(unittest.TestCase):
         worker = self.data / "bin" / WORKER
         saved = worker.read_bytes()
         for damage in ("missing", "changed"):
-            worker.unlink()
+            if worker.exists():
+                worker.unlink()
             if damage == "changed":
                 worker.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
                 worker.chmod(0o700)
