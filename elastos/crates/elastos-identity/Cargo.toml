@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Identity management (WebAuthn/Passkey) for ElastOS"
 
+[features]
+test-hooks = []
+
 [dependencies]
 p256 = { version = "0.13", features = ["ecdsa"] }
 aws-lc-rs = "1"

@@ -1650,11 +1650,21 @@ async fn passkey_revoke_scoped_inner(
     );
     let actor = account_passkey_for_context(state, &context)?;
     let actor_proof_binding_id = actor.proof_binding_id.as_str();
-    // The identity lock serializes every credential-store change with the one
-    // auth write that checks and revokes.
-    let manager = state.identity_manager()?;
-    let manager = manager.lock().await;
-    let removed_credentials: Vec<_> = crate::auth::list_passkey_principals(&state.data_dir)?
+    // Only the legacy manager serializes additions through the Auth commit.
+    #[cfg(unix)]
+    let managed = state.credential_client().is_some();
+    #[cfg(not(unix))]
+    let managed = false;
+    let (manager, local_principals) = if managed {
+        (None, Vec::new())
+    } else {
+        let guard = state.identity_manager()?.lock_owned().await;
+        (
+            Some(guard),
+            crate::auth::list_passkey_principals(&state.data_dir)?,
+        )
+    };
+    let removed_credentials: Vec<_> = local_principals
         .into_iter()
         .filter(|p| {
             if request.remove_account {
@@ -1742,14 +1752,30 @@ async fn passkey_revoke_scoped_inner(
         }
         // The credential follows the committed revocation; when an earlier
         // attempt already removed it, there is nothing left to do.
-        let manager = state.identity_manager()?;
-        let mut manager = manager.lock().await;
-        for credential in manager.credentials() {
-            if removed_credentials.contains(&credential.credential_id) {
-                manager.revoke_credential(&credential.credential_id)?;
+        if !managed {
+            let manager = state.identity_manager()?;
+            let mut manager = manager.lock().await;
+            for credential in manager.credentials() {
+                if removed_credentials.contains(&credential.credential_id) {
+                    manager.revoke_credential(&credential.credential_id)?;
+                }
             }
         }
-        drop(manager);
+        #[cfg(unix)]
+        if let Some(client) = state.credential_client() {
+            client.remove_revoked(&proof_binding_id).await?;
+            if request.remove_account {
+                // Auth also revoked any passkeys added while approval was pending.
+                for p in crate::auth::list_passkey_principals(&state.data_dir)? {
+                    if p.principal_id == account_id
+                        && p.proof_binding_id != proof_binding_id
+                        && !crate::auth::active_passkey(&p)
+                    {
+                        client.remove_revoked(&p.proof_binding_id).await?;
+                    }
+                }
+            }
+        }
         let actor = context.principal_id().to_string();
         crate::auth::append_audit_event(
             &state.data_dir,
@@ -6114,6 +6140,22 @@ mod tests {
             credentials::serve(std::path::Path::new("."), &did, RUNTIME, HOME, stream).unwrap();
         }
 
+        #[test]
+        fn revoke_worker() {
+            let Ok(did) = std::env::var(DID) else { return };
+            let rp = std::env::var("ELASTOS_TEST_REVOKE_RP").unwrap();
+            let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+            credentials::serve_revoke_fixture(
+                std::path::Path::new("."),
+                &did,
+                RUNTIME,
+                HOME,
+                stream,
+                &rp,
+            )
+            .unwrap();
+        }
+
         pub(super) struct Worker(Child);
         impl Drop for Worker {
             fn drop(&mut self) {
@@ -6135,17 +6177,42 @@ mod tests {
             }
         }
 
+        pub(super) fn revoke_gateway(
+            root: &std::path::Path,
+            rp_id: &str,
+        ) -> (Worker, GatewayState) {
+            spawn_gateway(root, root, Some(rp_id))
+        }
+
+        pub(super) fn assert_challenge_cleared(worker: Worker, state: GatewayState) {
+            // EOF ends the request loop. Worker::drop checks the child's assertion.
+            drop(state);
+            drop(worker);
+        }
+
         pub(super) fn gateway(
             root: &std::path::Path,
             home: &std::path::Path,
         ) -> (Worker, GatewayState) {
+            spawn_gateway(root, home, None)
+        }
+
+        fn spawn_gateway(
+            root: &std::path::Path,
+            home: &std::path::Path,
+            revoke_rp: Option<&str>,
+        ) -> (Worker, GatewayState) {
             let did = elastos_identity::load_existing_did(root).unwrap().1;
             let (runtime, client) = UnixStream::pair().unwrap();
-            let child = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "api::auth_gateway::tests::credential_fixture::credential_worker",
-                ])
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            let test = if let Some(rp) = revoke_rp {
+                command.env("ELASTOS_TEST_REVOKE_RP", rp);
+                "api::auth_gateway::tests::credential_fixture::revoke_worker"
+            } else {
+                "api::auth_gateway::tests::credential_fixture::credential_worker"
+            };
+            let child = command
+                .args(["--exact", test])
                 .env(DID, did)
                 .current_dir(root)
                 .stdin(OwnedFd::from(runtime))
@@ -6450,6 +6517,201 @@ mod tests {
         serde_json::from_slice::<Value>(&bytes).unwrap()["registered"]
             .as_bool()
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoke_keeps_concurrent_add() {
+        use crate::auth::RuntimePrincipalRole::{Admin, Guest};
+        let root = tempfile::tempdir().unwrap();
+        let state = test_gateway_state(root.path());
+        let admin = test_credential();
+        let target = test_credential_2();
+        let origin = "https://elastos.elacitylabs.com";
+        for (key, role) in [(&admin, Admin), (&target, Guest)] {
+            seed_test_passkey_principal(&state, key, origin, role);
+            store_test_credential(root.path(), key.clone());
+        }
+        let grant = issue_passkey_session_grant(
+            &state,
+            "identity-test",
+            &admin,
+            origin,
+            true,
+            "test admin grant",
+        )
+        .unwrap();
+        let proof = passkey_proof_binding_id(&target);
+        let account = crate::auth::load_principal_for_proof_binding(root.path(), &proof)
+            .unwrap()
+            .principal_id;
+        let approval = super::super::gateway::issue_passkey_step_up_token_for_test(
+            root.path(),
+            &grant.home_token,
+            HOME_CAPSULE_ID,
+            "auth.account.remove",
+            &json!({"proof_binding_id":proof,"account_id":account,"remove_account":true}),
+        )
+        .unwrap();
+        let mut headers = home_token_headers(&grant.home_token);
+        headers.insert(
+            "x-elastos-step-up-token",
+            HeaderValue::from_str(&approval).unwrap(),
+        );
+
+        let (worker, state) = credential_fixture::revoke_gateway(root.path(), &target.rp_id);
+        // The manager has issued the challenge before it answers this request.
+        assert!(registered(&state).await);
+        let added = StoredCredential {
+            credential_id: "credential-3".into(),
+            public_key: "public-key-3".into(),
+            ..admin.clone()
+        };
+        store_test_credential(root.path(), added.clone());
+        let result = passkey_revoke_scoped_inner(
+            &state,
+            &headers,
+            proof.clone(),
+            PasskeyRevokeRequest {
+                remove_account: true,
+                account_id: Some(account),
+            },
+        )
+        .await;
+        let committed = crate::auth::load_principal_for_proof_binding(root.path(), &proof).unwrap();
+        assert!(committed
+            .proof_binding
+            .passkey
+            .unwrap()
+            .revoked_at
+            .is_some());
+        result.expect("remove the approved credential after Auth commits");
+        let reader = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        assert_eq!(reader.credentials(), [admin, added]);
+        credential_fixture::assert_challenge_cleared(worker, state);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_removal_includes_passkey_added_before_account_commit() {
+        use crate::auth::RuntimePrincipalRole::Admin;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let owner = passkey_add_account(data, "owner", Admin);
+        let target = passkey_add_account(data, "target", Admin);
+        let proof = records_for(data, &target.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        let writer = test_gateway_state(data);
+        let begin = begin_passkey_add_for(&writer, &target, passkey_add_approval(data, &target))
+            .await
+            .unwrap();
+        let (headers, request) =
+            explicit_account_removal_for_test(data, &owner.host_headers, &proof);
+        let (_worker, state) = credential_fixture::gateway(data, data);
+
+        // Pause the route at its first await, immediately before the Auth write.
+        // This holds the shared Inbox gate across complete_passkey_add_for.
+        // Passkey addition can finish here because it does not acquire that gate.
+        let gate = super::super::gateway::grant_answer_gate().lock().await;
+        let mut revoke = Box::pin(passkey_revoke_scoped_inner(
+            &state,
+            &headers,
+            proof,
+            serde_json::from_value(request).unwrap(),
+        ));
+        assert!(futures_util::poll!(&mut revoke).is_pending());
+        complete_passkey_add_for(&writer, &target, &begin, b"second-key")
+            .await
+            .unwrap();
+        drop(gate);
+        revoke.await.unwrap();
+        let records = records_for(data, &target.principal_id);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|p| !crate::auth::active_passkey(p)));
+        let remaining = elastos_identity::IdentityManager::new(data.into())
+            .unwrap()
+            .credentials();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].credential_id, "owner");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_removal_refuses_quarantined_passkey() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let account = passkey_add_account(data, "target", crate::auth::RuntimePrincipalRole::Admin);
+        let proof = records_for(data, &account.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        crate::auth::revoke_passkey_binding(data, &proof, crate::auth::now_ts()).unwrap();
+        let path = crate::auth::auth_state_path(data).unwrap();
+        let mut auth: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        auth["principals"][0]["kind"] = json!("agent");
+        std::fs::write(path, serde_json::to_vec(&auth).unwrap()).unwrap();
+        let error = crate::auth::load_principal_for_proof_binding(data, &proof).unwrap_err();
+        assert!(
+            error.to_string().contains("quarantined agent record"),
+            "{error}"
+        );
+        let (_worker, state) = credential_fixture::gateway(data, data);
+        assert!(state
+            .credential_client()
+            .unwrap()
+            .remove_revoked(&proof)
+            .await
+            .is_err());
+        assert!(registered(&state).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_removal_requires_the_revoked_key_and_preserves_history() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let key = test_credential();
+        let proof = passkey_proof_binding_id(&key);
+        seed_test_passkey_principal(
+            &test_gateway_state(root.path()),
+            &key,
+            "https://elastos.elacitylabs.com",
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        store_test_credential(root.path(), key.clone());
+        let (_worker, state) = credential_fixture::gateway(root.path(), home.path());
+        let client = state.credential_client().unwrap();
+        assert!(client.remove_revoked(&proof).await.is_err());
+        assert!(registered(&state).await);
+        crate::auth::revoke_passkey_binding(root.path(), &proof, crate::auth::now_ts()).unwrap();
+        client.remove_revoked(&proof).await.unwrap();
+        assert!(!registered(&state).await);
+        let path = root.path().join("identity/credentials.json");
+        let removed = std::fs::read(&path).unwrap();
+        client.remove_revoked(&proof).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), removed);
+        std::fs::remove_file(&path).unwrap();
+        assert!(client.remove_revoked(&proof).await.is_err());
+        assert!(!path.exists());
+        let wrong_rp = StoredCredential {
+            rp_id: "other.example".into(),
+            ..key.clone()
+        };
+        store_test_credential(root.path(), wrong_rp.clone());
+        assert!(client.remove_revoked(&proof).await.is_err());
+        let reader = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        assert_eq!(reader.credentials(), [wrong_rp]);
+        std::fs::write(&path, &removed).unwrap();
+        let replacement = StoredCredential {
+            public_key: "different".into(),
+            ..key
+        };
+        store_test_credential(root.path(), replacement.clone());
+        assert!(client.remove_revoked(&proof).await.is_err());
+        let reader = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        assert_eq!(reader.credentials(), [replacement]);
+        assert!(state.identity_manager().is_err());
+        assert!(!home.path().join("identity").exists());
     }
 
     #[cfg(unix)]

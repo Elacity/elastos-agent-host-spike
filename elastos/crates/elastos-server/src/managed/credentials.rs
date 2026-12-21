@@ -1,5 +1,5 @@
-//! A private stream for one admitted generation. Only public status and
-//! the caller's authorized list cross it. Storage errors stay in Runtime.
+//! A private stream for one admitted generation. Runtime verifies the
+//! authority for each list and committed removal. Storage errors stay here.
 use super::Peer;
 use crate::api::auth_gateway::{managed_passkey_list, CredentialReadError, PasskeyListResponse};
 use anyhow::{ensure, Context, Result};
@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 enum Query {
     Status,
     List { session: String, grant: String },
+    RemoveRevoked { proof: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -23,6 +24,7 @@ enum Query {
 enum Reply {
     Status(bool),
     List(PasskeyListResponse),
+    Removed,
     Denied,
     Failed,
 }
@@ -43,6 +45,16 @@ fn send(stream: &mut BufReader<UnixStream>, value: impl Serialize) -> Result<()>
 pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStream) -> Result<()> {
     Peer::check_pair(runtime, home)?;
     let mut store = ManagedCredentials::open(root, did)?;
+    serve_stream(root, runtime, home, stream, &mut store)
+}
+
+fn serve_stream(
+    root: &Path,
+    runtime: Peer,
+    home: Peer,
+    stream: UnixStream,
+    store: &mut ManagedCredentials,
+) -> Result<()> {
     let mut stream = BufReader::new(stream);
     while !stream.fill_buf()?.is_empty() {
         let (sender, query): (Peer, Query) = receive(&mut stream, 4096)?;
@@ -53,8 +65,11 @@ pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStre
                 .map(|s| Reply::Status(s.registered))
                 .map_err(|_| CredentialReadError::Failed("credential status")),
             Query::List { session, grant } => {
-                managed_passkey_list(root, &mut store, &session, &grant).map(Reply::List)
+                managed_passkey_list(root, store, &session, &grant).map(Reply::List)
             }
+            Query::RemoveRevoked { proof } => remove_revoked(root, store, &proof)
+                .map(|()| Reply::Removed)
+                .map_err(|_| CredentialReadError::Failed("credential removal")),
         };
         let reply = reply.unwrap_or_else(|error| match error {
             CredentialReadError::Denied => {
@@ -62,13 +77,42 @@ pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStre
                 Reply::Denied
             }
             CredentialReadError::Failed(operation) => {
-                tracing::warn!(operation, "Runtime credential read failed");
+                tracing::warn!(operation, "Runtime credential operation failed");
                 Reply::Failed
             }
         });
         send(&mut stream, (runtime, reply))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn serve_revoke_fixture(
+    root: &Path,
+    did: &str,
+    runtime: Peer,
+    home: Peer,
+    stream: UnixStream,
+    rp_id: &str,
+) -> Result<()> {
+    Peer::check_pair(runtime, home)?;
+    elastos_identity::webauthn::managed::check_revocation_challenge(root, did, rp_id, |store| {
+        serve_stream(root, runtime, home, stream, store)
+    })
+}
+
+fn remove_revoked(root: &Path, store: &mut ManagedCredentials, proof: &str) -> Result<()> {
+    let principal = crate::auth::load_principal_for_proof_binding(root, proof)?;
+    ensure!(
+        principal.kind == crate::auth::PrincipalKind::Human,
+        "expected a human passkey"
+    );
+    let key = principal
+        .proof_binding
+        .passkey
+        .filter(|key| key.revoked_at.is_some())
+        .context("expected committed passkey revocation")?;
+    store.remove_revoked(&key.credential_id, &key.rp_id, &key.public_key)
 }
 
 #[derive(Clone)]
@@ -101,15 +145,13 @@ impl Client {
             send(&mut stream, (home, &query))?;
             let (sender, reply): (Peer, Reply) = receive(&mut stream, 4 << 20)?;
             ensure!(sender == runtime, "wrong credential response");
-            ensure!(
-                matches!(
-                    (&query, &reply),
-                    (Query::Status, Reply::Status(_))
-                        | (Query::List { .. }, Reply::List(_) | Reply::Denied)
-                        | (_, Reply::Failed)
-                ),
-                "wrong credential operation"
-            );
+            match (&query, &reply) {
+                (Query::Status, Reply::Status(_))
+                | (Query::RemoveRevoked { .. }, Reply::Removed)
+                | (Query::List { .. }, Reply::List(_) | Reply::Denied)
+                | (_, Reply::Failed) => {}
+                _ => anyhow::bail!("wrong credential operation"),
+            }
             *slot = Some(stream);
             Ok(reply)
         })
@@ -120,6 +162,16 @@ impl Client {
         match self.request(Query::Status).await {
             Ok(Reply::Status(registered)) => Ok(registered),
             _ => anyhow::bail!("credential storage failure"),
+        }
+    }
+
+    pub(crate) async fn remove_revoked(&self, proof: &str) -> Result<()> {
+        let query = Query::RemoveRevoked {
+            proof: proof.into(),
+        };
+        match self.request(query).await {
+            Ok(Reply::Removed) => Ok(()),
+            _ => anyhow::bail!("credential removal failed"),
         }
     }
 
