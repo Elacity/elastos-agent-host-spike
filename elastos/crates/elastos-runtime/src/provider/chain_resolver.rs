@@ -28,6 +28,7 @@ pub(super) const CHAIN_IS_OFF: &str = "chain is off";
 /// Raw follow-up Inits a restart replays after the saved config, in order.
 /// One more than this and the next restart fails closed: chain is off.
 const MAX_REPLAYED_INITS: usize = 8;
+pub(super) const PROTECTED: &str = "protected_content_network";
 
 /// The saved config with the refresh `raw` folded in, when one Init gives a
 /// fresh helper exactly what the live helper holds after the saved Init and
@@ -43,7 +44,6 @@ fn refreshed_extra(
     raw: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     const ISSUER: &str = "protected_content_runtime_issuer";
-    const PROTECTED: &str = "protected_content_network";
     let named = raw.get("extra")?.as_object()?;
     if raw.get("networks").is_some() || named.keys().any(|key| key != ISSUER && key != PROTECTED) {
         return None;
@@ -103,7 +103,7 @@ impl InitLog {
 /// Sends each kept Init to a restarted helper, in order, each bounded like
 /// the start Init. A refused, failed or late one ends the restart: the caller
 /// shuts the helper down.
-async fn replay_inits(
+pub(super) async fn replay_inits(
     bridge: &ProviderBridge,
     inits: &[serde_json::Value],
 ) -> Result<(), BridgeError> {
@@ -1705,6 +1705,26 @@ mod tests {
                 extra,
                 ..ProviderConfig::default()
             }})
+        }
+
+        #[tokio::test]
+        async fn chain_route_checks_survive_restart() {
+            let _lock = tests_lock().lock().await;
+            let started = start(None).await;
+            let bridge = &started.bridge;
+            let saved = bridge.chain_restart_plan().unwrap();
+            let row = serde_json::json!({"id":"local", "kind":"bitcoin_rest", "rpc_url":"https://local.test",
+                "display_name":"Local BTC", "native_symbol":"BTC", "provider":"operator", "mainnet":false});
+            let duplicate = raw_init(serde_json::json!({"networks":[row,row]}));
+            let first = bridge.send_raw(&duplicate).await;
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.1\n");
+            let second = bridge.send_raw(&duplicate).await;
+            bridge.shutdown().await.unwrap();
+            let code = "www_chain_routes_refused";
+            assert!(matches!(first, Err(BridgeError::Refused(s)) if s == code));
+            assert!(matches!(second, Err(BridgeError::Refused(s)) if s == code));
+            assert_eq!(bridge.chain_resolver_restarts(), 1);
+            assert!(bridge.chain_restart_plan().unwrap() == saved); // Keep settings private.
         }
 
         fn other_issuer_hex() -> String {
