@@ -548,6 +548,30 @@ enum ObjectProviderRequest {
     },
 }
 impl ObjectProviderRequest {
+    // Check both ends of the pipe before looking up a root or admitting a key.
+    fn require_helper_operation(self) -> anyhow::Result<Self> {
+        match self {
+            Self::Sync { .. } => bail!("library sync is only supported for Spaces objects"),
+            Self::Publish { .. }
+            | Self::PublishProgress { .. }
+            | Self::Unpublish { .. }
+            | Self::Repair { .. }
+            | Self::DiscardProtection { .. }
+            | Self::UnfinishedProtections { .. }
+            | Self::ListRuntimeCustody { .. }
+            | Self::ImportRuntimeCustody { .. }
+            | Self::Buy { .. }
+            | Self::BuyOffer { .. }
+            | Self::DownloadOwnedCopy { .. }
+            | Self::OpenViewer { .. }
+            | Self::ReadViewer { .. }
+            | Self::CloseViewer { .. } => Err(anyhow!(
+                "library content operation requires Runtime content coordinator"
+            )),
+            request => Ok(request),
+        }
+    }
+
     fn principal_id(&self) -> &str {
         match self {
             Self::Roots { principal_id, .. }
@@ -799,7 +823,7 @@ struct LoadedRuntimeCustodyPublishInput {
 #[cfg(unix)]
 fn object_wire_request(dir: &Path, mut request: Value) -> anyhow::Result<Value> {
     use crate::auth::principal_root_data_key_from_protection as root_key;
-    let typed = ObjectProviderRequest::deserialize(&request)?;
+    let typed = ObjectProviderRequest::deserialize(&request)?.require_helper_operation()?;
     let id = typed.principal_id();
     let (root, protection) = crate::auth::reads::object_root(dir, id)?;
     let access = if matches!(typed, ObjectProviderRequest::Roots { .. }) {
@@ -1015,27 +1039,12 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> V
         Err(err) => return provider_error("invalid_request", &err.to_string()),
     };
 
-    let result = match parsed {
-        ObjectProviderRequest::Publish { .. }
-        | ObjectProviderRequest::PublishProgress { .. }
-        | ObjectProviderRequest::Unpublish { .. }
-        | ObjectProviderRequest::Repair { .. }
-        | ObjectProviderRequest::DiscardProtection { .. }
-        | ObjectProviderRequest::UnfinishedProtections { .. }
-        | ObjectProviderRequest::ListRuntimeCustody { .. }
-        | ObjectProviderRequest::ImportRuntimeCustody { .. }
-        | ObjectProviderRequest::Buy { .. }
-        | ObjectProviderRequest::BuyOffer { .. }
-        | ObjectProviderRequest::DownloadOwnedCopy { .. }
-        | ObjectProviderRequest::OpenViewer { .. }
-        | ObjectProviderRequest::ReadViewer { .. }
-        | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
-            "library content operation requires Runtime content coordinator"
-        )),
+    let result = match parsed.require_helper_operation() {
+        Err(error) => Err(error),
         #[cfg(unix)]
-        operation if helper => LibraryContext::from_envelope(request)
+        Ok(operation) if helper => LibraryContext::from_envelope(request)
             .and_then(|context| handle_library_request_in_context(data_dir, &context, operation)),
-        request => handle_library_request(data_dir, request),
+        Ok(request) => handle_library_request(data_dir, request),
     };
 
     match result {

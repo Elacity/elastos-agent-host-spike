@@ -1722,3 +1722,55 @@ fn raw_publish_progress_requires_runtime_coordinator() {
         "library content operation requires Runtime content coordinator"
     );
 }
+
+#[test]
+fn coordinator_requests_stop_before_object_authority() {
+    let empty = tempfile::tempdir().unwrap();
+    let protected = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let root = crate::auth::store_test_principal_root_protection(protected.path(), principal)
+        .localhost_root;
+    let uri = format!("{root}/Documents/Notes 1.txt");
+    let mut requests = vec![
+        json!({"op":"list_runtime_custody"}),
+        json!({"op":"import_runtime_custody","listing_uri":uri}),
+        json!({"op":"buy","mint_id":"mint:1"}),
+        json!({"op":"buy_offer","asset_uri":uri,"seller":"seller",
+            "item":{"chain_namespace":"eip155","network":"1","ledger":"asset","token_id":"1"},
+            "agreed":{"price":"1","pay_token":"token","quantity":"1"}}),
+        json!({"op":"download_owned_copy","mint_id":"mint:1"}),
+        json!({"op":"open_viewer","mint_id":"mint:1"}),
+    ];
+    for op in ["read_viewer", "close_viewer"] {
+        requests.push(json!({"op":op,"mint_id":"mint:1","viewer_session_handle":"viewer"}));
+    }
+    for op in [
+        "publish",
+        "publish_progress",
+        "unpublish",
+        "repair",
+        "discard_protection",
+        "unfinished_protections",
+        "sync",
+    ] {
+        requests.push(json!({"op":op,"uri":uri}));
+    }
+    for mut request in requests {
+        request["principal_id"] = json!(principal);
+        let expected = if request["op"] == "sync" {
+            "library sync is only supported for Spaces objects"
+        } else {
+            "library content operation requires Runtime content coordinator"
+        };
+        for dir in [empty.path(), protected.path()] {
+            let Err(error) = object_wire_request(dir, request.clone()) else {
+                panic!("{} received object authority", request["op"]);
+            };
+            assert_eq!(error.to_string(), expected, "{}", request["op"]);
+        }
+        let raw = handle_object_provider_raw_request(empty.path(), &request);
+        assert_eq!(raw["code"], "library_error");
+        assert_eq!(raw["message"], expected, "{}", request["op"]);
+    }
+    assert!(std::fs::read_dir(empty.path()).unwrap().next().is_none());
+}
