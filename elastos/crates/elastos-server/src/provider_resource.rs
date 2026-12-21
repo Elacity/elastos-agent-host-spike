@@ -32,37 +32,46 @@ pub fn refuse_direct_tcp_addressing(uri: &str) -> Result<(), String> {
     let Some(rest) = strip_elastos_scheme(uri) else {
         return Ok(());
     };
-    if remainder_names_peer_or_carrier(rest) && remainder_has_direct_addressing(rest) {
-        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
-    }
+    let resolved_raw = resolve_dot_segments(rest);
     let decoded = match percent_decode_until_stable(rest) {
         Ok(decoded) => decoded,
         Err(()) => {
             // A peer or carrier remainder that does not decode is refused
-            // rather than inspected in its raw form only. Deleting this
-            // branch fails `refuse_direct_tcp_addressing_refuses_encoded_and_unusual_schemes`.
-            if remainder_names_peer_or_carrier(rest) {
+            // rather than inspected in its raw form only. Check both the
+            // dot-resolved and lossy-decoded provider names so traversal or
+            // encoded provider spellings cannot slip past invalid UTF-8 or
+            // excessive percent nesting. Deleting this branch fails
+            // `refuse_direct_tcp_addressing_refuses_encoded_and_unusual_schemes`
+            // and `refuse_direct_tcp_addressing_preserves_delimiters_across_dot_segments`.
+            let lossy = percent_decode_lossy_bounded(rest);
+            let resolved_lossy = resolve_dot_segments(&lossy);
+            if remainder_names_peer_or_carrier(rest)
+                || remainder_names_peer_or_carrier(&resolved_raw)
+                || remainder_names_peer_or_carrier(&lossy)
+                || remainder_names_peer_or_carrier(&resolved_lossy)
+            {
                 return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
             }
-            rest.to_string()
+            return Ok(());
         }
     };
-    if decoded != rest
-        && remainder_names_peer_or_carrier(&decoded)
-        && remainder_has_direct_addressing(&decoded)
-    {
-        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
-    }
-    let resolved = resolve_dot_segments(rest);
-    if resolved != rest
-        && remainder_names_peer_or_carrier(&resolved)
-        && remainder_has_direct_addressing(&resolved)
-    {
-        return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
-    }
     let resolved_decoded = resolve_dot_segments(&decoded);
-    if remainder_names_peer_or_carrier(&resolved_decoded)
-        && remainder_has_direct_addressing(&resolved_decoded)
+    // Keep provider identification separate from inspection of the original
+    // and decoded addressing text. Dot-segment resolution discards empty
+    // segments, which can turn `http://` into `http:/`; checking `rest` and
+    // `decoded` directly preserves those delimiters. Deleting this separation
+    // fails `refuse_direct_tcp_addressing_preserves_delimiters_across_dot_segments`.
+    let targets_peer_or_carrier = remainder_names_peer_or_carrier(rest)
+        || remainder_names_peer_or_carrier(&resolved_raw)
+        || remainder_names_peer_or_carrier(&decoded)
+        || remainder_names_peer_or_carrier(&resolved_decoded);
+    if !targets_peer_or_carrier {
+        return Ok(());
+    }
+    if remainder_has_direct_addressing(rest)
+        || remainder_has_direct_addressing(&decoded)
+        || remainder_has_direct_addressing(&resolved_raw)
+        || remainder_has_direct_addressing(&resolved_decoded)
     {
         return Err(DIRECT_ADDRESSING_REFUSAL.to_string());
     }
@@ -121,7 +130,7 @@ fn percent_decode_until_stable(text: &str) -> Result<String, ()> {
     }
 }
 
-fn percent_decode_once(text: &str) -> Result<String, ()> {
+fn percent_decode_bytes(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -136,7 +145,23 @@ fn percent_decode_once(text: &str) -> Result<String, ()> {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).map_err(|_| ())
+    out
+}
+
+fn percent_decode_once(text: &str) -> Result<String, ()> {
+    String::from_utf8(percent_decode_bytes(text)).map_err(|_| ())
+}
+
+fn percent_decode_lossy_bounded(text: &str) -> String {
+    let mut current = text.to_string();
+    for _ in 0..8 {
+        let next = String::from_utf8_lossy(&percent_decode_bytes(&current)).into_owned();
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+    current
 }
 
 fn from_hex(byte: u8) -> Option<u8> {
@@ -2923,6 +2948,43 @@ mod tests {
             "elastos://peer/12:34:56",
             "elastos://peer/invite?at=12:34:56",
             "elastos://carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+        ] {
+            assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
+        }
+    }
+
+    /// Dot-segment normalization establishes the provider name without erasing
+    /// embedded `://` delimiters, trailing segments, or decode failures from
+    /// the original and decoded URI text.
+    /// Failing-first: `refuse_direct_tcp_addressing_preserves_delimiters_across_dot_segments`.
+    #[test]
+    fn refuse_direct_tcp_addressing_preserves_delimiters_across_dot_segments() {
+        for uri in [
+            "elastos://x/../peer/http://example.invalid/y",
+            "elastos://x/../peer/https://example.invalid",
+            "elastos://x/../carrier/ws://example.invalid/x",
+            "elastos://x/../peer/http%3A%2F%2Fexample.invalid/y",
+            "elastos://x/..%2Fpeer/https%3A%2F%2Fexample.invalid",
+            "elastos://x/../peer/127.0.0.1/..",
+            "elastos://x/../peer/http://example.invalid/..",
+            "elastos://x/../peer/%FF",
+            "elastos://%70eer/%FF",
+            "elastos://x/..%2Fpeer/%FF",
+            "elastos://%70eer/http://example.invalid/y",
+        ] {
+            assert_eq!(
+                refuse_direct_tcp_addressing(uri),
+                Err(DIRECT_ADDRESSING_REFUSAL.to_string()),
+                "{uri}"
+            );
+        }
+        for uri in [
+            "elastos://x/../peer/list_peers",
+            "elastos://x/../carrier/did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/echo",
+            "elastos://x/../carrier/did:web:example.com:443/echo",
+            "elastos://x/../peer/12:34:56",
+            "elastos://x/../object/read?http://127.0.0.1:8080",
+            "elastos://object/file%FF",
         ] {
             assert_eq!(refuse_direct_tcp_addressing(uri), Ok(()), "{uri}");
         }

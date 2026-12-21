@@ -42,6 +42,8 @@ pub(super) struct CensusUseItem {
     pub(super) glob: bool,
 }
 
+pub(super) use syn_census::{resolve_target_bindings, resolved_paths, CensusBindings};
+
 pub(super) fn census_use_items(text: &str) -> Vec<CensusUseItem> {
     syn_census::census_use_items(text)
 }
@@ -916,31 +918,73 @@ fn walk_sources(base: &Path, roots: Vec<PathBuf>, strip_tests: bool) -> BTreeMap
         })
         .collect();
     let mut sources = BTreeMap::new();
-    while let Some((path, kind)) = queue.pop() {
-        let path = fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
-        let Ok(relative) = path.strip_prefix(&base) else {
-            // Only test code may reach outside the census base: the
-            // completeness check needs nothing from there.
-            if strip_tests {
-                panic!("{} outside {}", path.display(), base.display());
+    let mut files: BTreeMap<String, (PathBuf, syn::File)> = BTreeMap::new();
+    let mut visited_paths = BTreeSet::new();
+    let mut bindings = CensusBindings::new();
+    let mut globs = BTreeSet::new();
+    let mut last_include_bindings: Option<CensusBindings> = None;
+    let mut checked_files = BTreeSet::new();
+    loop {
+        while let Some((path, kind)) = queue.pop() {
+            let path =
+                fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
+            if !visited_paths.insert(path.clone()) {
+                continue;
             }
-            continue;
-        };
-        let file = relative.to_string_lossy().replace('\\', "/");
-        if sources.contains_key(&file) {
-            continue;
+            let Ok(relative) = path.strip_prefix(&base) else {
+                // Only test code may reach outside the census base: the
+                // completeness check needs nothing from there.
+                if strip_tests {
+                    panic!("{} outside {}", path.display(), base.display());
+                }
+                continue;
+            };
+            let file = relative.to_string_lossy().replace('\\', "/");
+            if sources.contains_key(&file) {
+                continue;
+            }
+            // A Windows checkout may use CRLF line endings; the census needles are LF.
+            let raw = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+                .replace("\r\n", "\n");
+            let text = if strip_tests {
+                without_test_items(&raw)
+            } else {
+                raw
+            };
+            let parsed = syn_census::parse_census_file(&text);
+            queue.extend(syn_census::mod_children(&path, kind, &parsed));
+            syn_census::collect_file_bindings(&parsed, &mut bindings, &mut globs);
+            files.insert(file.clone(), (path, parsed));
+            sources.insert(file, text);
         }
-        // A Windows checkout may use CRLF line endings; the census needles are LF.
-        let raw = fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-            .replace("\r\n", "\n");
-        let text = if strip_tests {
-            without_test_items(&raw)
-        } else {
-            raw
-        };
-        queue.extend(children(&path, kind, &text));
-        sources.insert(file, text);
+        // Resolve include aliases across all discovered files using the same
+        // fixed-point resolver as the networking tripwire, then re-scan
+        // includes until both bindings and reached files settle. Deleting
+        // this crate-wide pass fails
+        // `production_sources_from_follows_qualified_and_reexported_include_aliases`.
+        let include_bindings = syn_census::resolve_include_bindings(&bindings, &globs);
+        if last_include_bindings.as_ref() != Some(&include_bindings) {
+            checked_files.clear();
+            last_include_bindings = Some(include_bindings.clone());
+        }
+        for (file, (path, parsed)) in &files {
+            if !checked_files.insert(file.clone()) {
+                continue;
+            }
+            for (inc_path, inc_kind) in
+                syn_census::include_children(path, parsed, &include_bindings)
+            {
+                let canon = fs::canonicalize(&inc_path)
+                    .unwrap_or_else(|_| panic!("missing {}", inc_path.display()));
+                if !visited_paths.contains(&canon) {
+                    queue.push((inc_path, inc_kind));
+                }
+            }
+        }
+        if queue.is_empty() {
+            break;
+        }
     }
     sources
 }
@@ -1285,16 +1329,6 @@ pub(super) enum ModDir {
     Either,
 }
 
-/// Every module file and included file one source names, read from its
-/// tokens.
-fn children(path: &Path, kind: ModDir, text: &str) -> Vec<(PathBuf, ModDir)> {
-    syn_census::children(path, kind, text)
-}
-
-pub(super) fn unparsed_module(path: &Path, line: usize) -> ! {
-    panic!("unparsed module declaration at {}:{line}", path.display())
-}
-
 /// Every file a `mod name;` declaration can load. A declared file that is
 /// not on disk panics, so a production module never drops out silently.
 pub(super) fn resolve_module_files(
@@ -1358,6 +1392,10 @@ pub(super) fn resolve_module_files(
         out.extend(default);
     }
     out
+}
+
+pub(super) fn unparsed_module(path: &Path, line: usize) -> ! {
+    panic!("unparsed module declaration at {}:{line}", path.display())
 }
 
 pub(super) fn unresolved_include(path: &Path, line: usize) -> ! {
@@ -1730,4 +1768,99 @@ fn test_item_filter_reparses_after_comment_before_trailing_comma() {
     assert!(sources.contains_key("lib.rs"), "{sources:?}");
     assert!(sources.contains_key("child.rs"), "{sources:?}");
     syn::parse_file(&sources["lib.rs"]).expect("walked lib.rs must parse as valid Rust");
+}
+
+/// UTF-8 BOM and shebang prefixes stripped by `syn::parse_file` must not shift
+/// byte ranges in `test_item_ranges` or `without_test_items`. Also exercises
+/// `test_item_ranges` unconditionally on every target OS.
+/// Failing-first: `test_item_filter_preserves_byte_offsets_with_bom_and_shebang`.
+#[test]
+fn test_item_filter_preserves_byte_offsets_with_bom_and_shebang() {
+    let cases = [
+        (
+            "utf8 bom prefix",
+            "\u{feff}fn prod() { component.start_resident(&handle); }\n#[cfg(test)]\nfn hidden_test() {}\n",
+        ),
+        (
+            "shebang prefix longer than production fn",
+            "#!/usr/bin/env -S cargo +nightly -Zscript --quiet-extra-long-prefix\nfn prod() { component.start_resident(&handle); }\n#[cfg(test)]\nfn hidden_test() {}\n",
+        ),
+        (
+            "bom plus shebang prefix",
+            "\u{feff}#!/usr/bin/env rust-script-prefix\nfn prod() { component.start_resident(&handle); }\n#[cfg(test)]\nfn hidden_test() {}\n",
+        ),
+        (
+            "shebang with crlf line endings",
+            "#!/usr/bin/env rust-script\r\nfn prod() { component.start_resident(&handle); }\r\n#[cfg(test)]\r\nfn hidden_test() {}\r\n",
+        ),
+        (
+            "bom plus inner attribute (not a shebang)",
+            "\u{feff}#! /* note */ [allow(dead_code)]\nfn prod() { component.start_resident(&handle); }\n#[cfg(test)]\nfn hidden_test() {}\n",
+        ),
+    ];
+
+    for (label, source) in cases {
+        let ranges = test_item_ranges(source);
+        assert_eq!(
+            ranges.len(),
+            1,
+            "{label}: expected one test range: {ranges:?}"
+        );
+        let stripped_slice = &source[ranges[0].clone()];
+        assert!(
+            stripped_slice.starts_with("#[cfg(test)]") && stripped_slice.contains("hidden_test"),
+            "{label}: test_item_ranges must slice the test item, got {stripped_slice:?}"
+        );
+        assert!(
+            !stripped_slice.contains("fn prod") && !stripped_slice.contains("start_resident"),
+            "{label}: test_item_ranges must not cover production source, got {stripped_slice:?}"
+        );
+
+        let filtered = without_test_items(source);
+        syn::parse_file(&filtered).unwrap_or_else(|err| {
+            panic!("{label}: filtered source must reparse cleanly: {err}\n{filtered}")
+        });
+        assert!(
+            filtered.contains("fn prod()")
+                && filtered.contains("component.start_resident(&handle)"),
+            "{label}: production item must survive stripping:\n{filtered}"
+        );
+        assert!(
+            !filtered.contains("hidden_test"),
+            "{label}: test item must be stripped:\n{filtered}"
+        );
+        assert_eq!(
+            sites("sample.rs", &filtered).len(),
+            1,
+            "{label}: production start site must remain:\n{filtered}"
+        );
+    }
+
+    let inner_cfg_test =
+        "\u{feff}#!/usr/bin/env rust-script\n#![cfg(test)]\nfn hidden_test() { component.start_resident(&handle); }\n";
+    assert_eq!(
+        test_item_ranges(inner_cfg_test),
+        vec![0..inner_cfg_test.len()]
+    );
+    let filtered_inner = without_test_items(inner_cfg_test);
+    assert!(
+        !filtered_inner.contains("hidden_test") && !filtered_inner.contains("start_resident"),
+        "inner cfg(test) with BOM and shebang must strip the whole file:\n{filtered_inner}"
+    );
+    syn::parse_file(&filtered_inner).expect("blanked inner cfg(test) file must parse");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        "\u{feff}#!/usr/bin/env -S cargo +nightly -Zscript --long-shebang\nfn prod() { component.start_resident(&handle); }\n#[cfg(test)]\nmod tests { fn hidden() {} }\n",
+    )
+    .expect("write lib.rs");
+    let sources = production_sources_from(dir.path(), vec![root]);
+    let walked = &sources["lib.rs"];
+    assert!(
+        walked.contains("component.start_resident(&handle)"),
+        "{walked}"
+    );
+    assert!(!walked.contains("fn hidden"), "{walked}");
 }

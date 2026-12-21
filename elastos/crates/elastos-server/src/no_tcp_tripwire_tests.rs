@@ -15,8 +15,8 @@ use crate::resource_bridge::{
 };
 use crate::start_census_tests::{
     census_extern_crates, census_idents_and_paths, census_use_items, code_only,
-    declared_sources_from, decoded_strings, production_sources_from, start_census_roots,
-    without_test_items, CensusUseItem,
+    declared_sources_from, decoded_strings, production_sources_from, resolve_target_bindings,
+    resolved_paths, start_census_roots, without_test_items, CensusBindings, CensusUseItem,
 };
 use elastos_runtime::capability::token::{ResourceId, TokenConstraints};
 use elastos_runtime::capability::Action;
@@ -373,6 +373,8 @@ fn direct_address_uris() -> &'static [&'static str] {
         "ELASTOS://peer/127.0.0.1:8080",
         "Elastos://carrier/10.0.0.2:9/echo",
         "ELASTOS://x/../peer/127.0.0.1:8080",
+        "elastos://x/../peer/http://example.invalid/y",
+        "elastos://x/../carrier/ws://example.invalid/x",
     ]
 }
 
@@ -2191,7 +2193,7 @@ fn extern_crate_bindings(code: &str) -> Vec<(String, String)> {
 
 /// Local names and the paths they stand for, from `use`, `extern crate`
 /// and Cargo dependency renames.
-type Bindings = BTreeMap<String, BTreeSet<String>>;
+type Bindings = CensusBindings;
 
 fn collect_bindings(code: &str, bindings: &mut Bindings) {
     for item in use_items(code) {
@@ -2227,107 +2229,10 @@ fn manifest_rename_bindings(manifest: &str, workspace: Option<&str>, bindings: &
     }
 }
 
-fn joined_path(head: &str, tail: &[&str]) -> String {
-    std::iter::once(head)
-        .chain(tail.iter().copied())
-        .collect::<Vec<_>>()
-        .join("::")
-}
-
-/// Alias passes before resolution must have settled. Each pass doubles the
-/// chain length it follows, so a real tree settles in a handful.
-const ALIAS_PASSES: usize = 64;
-
-/// Targets one name may resolve to before resolution counts as runaway.
-const ALIAS_TARGETS: usize = 1024;
-
-/// The bindings that can name a forbidden path: their target, after alias
-/// chains such as `use tokio as t; use t::net as n;` are followed to a fixed
-/// point, is a prefix of a path needle. Every other binding is dropped,
-/// which keeps the rewrite below small. A name never rewrites its own
-/// target (`use log::log;` names the crate), and resolution that has not
-/// settled after `ALIAS_PASSES` panics with the names still changing, so a
-/// cycle or an over-long chain fails instead of passing half-resolved.
-/// Stopping early fails `census_follows_long_alias_chains_to_a_fixed_point`
-/// and `census_panics_on_cyclic_aliases`.
+/// The bindings that can name a forbidden path, computed by the shared
+/// fixed-point resolver used for both networking and include aliases.
 fn networking_bindings(bindings: &Bindings, needles: &[String]) -> Bindings {
-    let names_a_needle = |target: &String| {
-        needles.iter().any(|needle| {
-            !needle.starts_with("wasi:")
-                && (needle == target || needle.starts_with(&format!("{target}::")))
-        })
-    };
-    let mut resolved = bindings.clone();
-    let mut changing = Vec::new();
-    for _ in 0..ALIAS_PASSES {
-        // A later segment is a name inside a module, so only a networking
-        // re-export (`pub use tokio::net as n;`) may stand for it there.
-        let networking: BTreeSet<String> = resolved
-            .iter()
-            .filter(|(_, targets)| targets.iter().any(names_a_needle))
-            .map(|(name, _)| name.clone())
-            .collect();
-        let mut next = resolved.clone();
-        for (name, targets) in next.iter_mut() {
-            let mut grown = targets.clone();
-            for target in targets.iter() {
-                let segments: Vec<&str> = target.split("::").collect();
-                for (k, segment) in segments.iter().enumerate() {
-                    if *segment == name.as_str() || (k > 0 && !networking.contains(*segment)) {
-                        continue;
-                    }
-                    for head in resolved.get(*segment).into_iter().flatten() {
-                        grown.insert(joined_path(head, &segments[k + 1..]));
-                    }
-                }
-            }
-            *targets = grown;
-        }
-        changing = next
-            .iter()
-            .filter(|(name, targets)| resolved.get(*name) != Some(*targets))
-            .map(|(name, _)| name.clone())
-            .collect();
-        resolved = next;
-        if changing.is_empty() {
-            break;
-        }
-        // A cycle grows its targets without end; stop it before it fills
-        // memory and report it the same way as a chain that never settles.
-        let runaway = resolved.values().any(|targets| {
-            targets.len() > ALIAS_TARGETS
-                || targets
-                    .iter()
-                    .any(|t| t.matches("::").count() >= ALIAS_PASSES)
-        });
-        if runaway {
-            break;
-        }
-    }
-    if !changing.is_empty() {
-        panic!(
-            "alias resolution did not settle within {ALIAS_PASSES} passes and {ALIAS_TARGETS} targets: {changing:?}"
-        );
-    }
-    resolved
-        .into_iter()
-        .filter_map(|(name, targets)| {
-            let kept: BTreeSet<String> = targets.into_iter().filter(names_a_needle).collect();
-            (!kept.is_empty()).then_some((name, kept))
-        })
-        .collect()
-}
-
-/// `segments` joined, plus each rewrite of a networking binding in it.
-fn resolved_paths(segments: &[String], bindings: &Bindings) -> Vec<String> {
-    let mut out = vec![segments.join("::")];
-    for (k, segment) in segments.iter().enumerate() {
-        for head in bindings.get(segment).into_iter().flatten() {
-            let tail: Vec<&str> = segments[k + 1..].iter().map(String::as_str).collect();
-            out.push(joined_path(head, &tail));
-        }
-    }
-    out
+    resolve_target_bindings(bindings, &BTreeSet::new(), needles)
 }
 
 /// Paths the code names once aliases are followed, one per line. A glob
@@ -4277,5 +4182,252 @@ fn census_crate_scan_covers_canonical_files_and_refuses_unowned() {
     assert!(
         message.contains("no scanning owner") && message.contains("crate-b/src/lib.rs"),
         "expected unowned-file panic naming crate-b/src/lib.rs, got {message}"
+    );
+}
+
+/// Qualified aliases (`use std as s; s::include!`), `extern crate` aliases,
+/// prelude aliases, cross-file re-exports, glob re-exports, and macro-wrapped
+/// includes must all share crate-wide fixed-point binding resolution.
+/// Failing-first: `production_sources_from_follows_qualified_and_reexported_include_aliases`.
+#[test]
+fn production_sources_from_follows_qualified_and_reexported_include_aliases() {
+    type IncludeAliasCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let tcp = planted_tcp_child();
+    let cases: &[IncludeAliasCase<'_>] = &[
+        (
+            "qualified std alias",
+            "use std as s;\ns::include!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+            &[("hidden.rs", tcp)],
+        ),
+        (
+            "extern crate core alias",
+            "extern crate core as c;\nc::include!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+            &[("hidden.rs", tcp)],
+        ),
+        (
+            "chained qualified std alias",
+            "use std as s;\nuse s::include as pull;\npull!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+            &[("hidden.rs", tcp)],
+        ),
+        (
+            "prelude module alias",
+            "use std::prelude::v1 as p;\np::include!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+            &[("hidden.rs", tcp)],
+        ),
+        (
+            "cross-file re-exported include",
+            "mod a;\na::pull!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+            &[
+                ("a.rs", "pub use std::include as pull;\n"),
+                ("hidden.rs", tcp),
+            ],
+        ),
+        (
+            "cross-file re-exported std alias",
+            "mod a;\ncrate::a::s::include!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+            &[("a.rs", "pub use std as s;\n"), ("hidden.rs", tcp)],
+        ),
+        (
+            "cross-file chained re-export",
+            "mod a;\nmod b;\nb::grab!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+            &[
+                ("a.rs", "pub use std::include as pull;\n"),
+                ("b.rs", "pub use crate::a::pull as grab;\n"),
+                ("hidden.rs", tcp),
+            ],
+        ),
+        (
+            "cross-file glob re-export",
+            "mod a;\na::include!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+            &[("a.rs", "pub use std::*;\n"), ("hidden.rs", tcp)],
+        ),
+        (
+            "qualified include inside macro invocation",
+            "mod a;\nwrap! { a::pull!(\"hidden.rs\"); }\n#[cfg(test)]\nmod hidden;\n",
+            &[
+                ("a.rs", "pub use std::include as pull;\n"),
+                ("hidden.rs", tcp),
+            ],
+        ),
+    ];
+
+    for (label, lib, files) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("lib.rs"), lib).expect("write lib.rs");
+        for (name, body) in *files {
+            fs::write(src.join(name), body).expect("write child");
+        }
+        let roots = vec![src.join("lib.rs")];
+        let reached = production_sources_from(dir.path(), roots.clone());
+        assert!(
+            reached.contains_key("src/hidden.rs"),
+            "{label}: hidden.rs must be reached, got {:?}",
+            reached.keys().collect::<Vec<_>>()
+        );
+        let hits = scan_production_sources(&reached, &forbidden_source_needles());
+        assert!(
+            hits.get("src/hidden.rs")
+                .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+            "{label}: hidden.rs must be scanned for TcpStream, got {hits:?}"
+        );
+        let declared = declared_sources_from(dir.path(), roots);
+        assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
+    }
+
+    // A computed include via a cross-file re-export must fail closed even when
+    // a `#[cfg(test)] mod hidden;` also exists, so completeness cannot classify
+    // `hidden.rs` as test-only.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(
+        src.join("lib.rs"),
+        "mod a;\na::pull!(concat!(\"hid\", \"den.rs\"));\n#[cfg(test)]\nmod hidden;\n",
+    )
+    .expect("write lib.rs");
+    fs::write(src.join("a.rs"), "pub use std::include as pull;\n").expect("write a.rs");
+    fs::write(src.join("hidden.rs"), tcp).expect("write hidden.rs");
+    let failed = std::panic::catch_unwind(|| {
+        let _ = production_sources_from(dir.path(), vec![src.join("lib.rs")]);
+    });
+    let _ = expect_panic_with(
+        failed,
+        &["unresolved include"],
+        "cross-file aliased computed include must panic",
+    );
+
+    // A `macro_rules!` body naming a cross-file re-exported include alias must
+    // also fail closed.
+    let dir2 = tempfile::tempdir().expect("tempdir");
+    let src2 = dir2.path().join("src");
+    fs::create_dir_all(&src2).expect("mkdir src");
+    fs::write(
+        src2.join("lib.rs"),
+        "mod a;\nmacro_rules! m { () => { a::pull!(\"hidden.rs\"); }; }\n",
+    )
+    .expect("write lib.rs");
+    fs::write(src2.join("a.rs"), "pub use std::include as pull;\n").expect("write a.rs");
+    fs::write(src2.join("hidden.rs"), tcp).expect("write hidden.rs");
+    let failed_mac = std::panic::catch_unwind(|| {
+        let _ = production_sources_from(dir2.path(), vec![src2.join("lib.rs")]);
+    });
+    let _ = expect_panic_with(
+        failed_mac,
+        &["unparsed module declaration"],
+        "macro_rules! naming cross-file include alias must panic",
+    );
+}
+
+/// Grouped imports with leading `::` parse as `syn::Item::Verbatim`, and
+/// `become` / macro 2.0 parse as `Expr::Verbatim` / `Item::Verbatim`. The
+/// binding, include, and path visitors must inspect those token streams rather
+/// than skipping them.
+/// Failing-first: `census_handles_verbatim_grouped_absolute_imports_and_paths`.
+#[test]
+fn census_handles_verbatim_grouped_absolute_imports_and_paths() {
+    // Prove the inputs actually hit `syn::Item::Verbatim` and `syn::Expr::Verbatim`.
+    let parsed_use = syn::parse_file("use {::tokio::net as n};\n").expect("grouped :: use parses");
+    assert!(
+        matches!(&parsed_use.items[0], syn::Item::Verbatim(_)),
+        "expected syn::Item::Verbatim for grouped absolute use"
+    );
+    let parsed_become = syn::parse_file("fn f() { become tokio::net::lookup_host(\"x\"); }\n")
+        .expect("become parses");
+    let syn::Item::Fn(item_fn) = &parsed_become.items[0] else {
+        panic!("expected fn item");
+    };
+    assert!(
+        matches!(
+            &item_fn.block.stmts[0],
+            syn::Stmt::Expr(syn::Expr::Verbatim(_), _)
+        ),
+        "expected syn::Expr::Verbatim for become"
+    );
+
+    let needles = forbidden_source_needles();
+    let tcp = needle(&["tokio", "::", "net", "::", "Tcp"]);
+    let lookup = needle(&["tokio", "::", "net", "::", "lookup_host"]);
+    let std_net = needle(&["std", "::", "net"]);
+    let socket = needle(&["Tcp", "Socket"]);
+
+    let cases = [
+        (
+            "grouped absolute alias",
+            format!("use {{::tokio::net as n}};\nfn f() {{ let _ = n::{socket}::new_v4(); }}\n"),
+            &tcp,
+        ),
+        (
+            "pub grouped nested absolute alias",
+            "pub use {::tokio::{net as n, sync::Mutex}};\nfn f() { let _ = n::lookup_host(\"x\"); }\n"
+                .to_string(),
+            &lookup,
+        ),
+        (
+            "grouped absolute glob",
+            format!("use {{::tokio::net::*}};\nfn f() {{ let _ = {socket}::new_v4(); }}\n"),
+            &tcp,
+        ),
+        (
+            "grouped absolute direct item",
+            "use {::std::net::TcpStream};\n".to_string(),
+            &std_net,
+        ),
+        (
+            "expr verbatim path",
+            "fn f() { become tokio::net::lookup_host(\"x\"); }\n".to_string(),
+            &lookup,
+        ),
+        (
+            "item verbatim macro2 path",
+            "pub macro m() { tokio::net::lookup_host(\"x\") }\n".to_string(),
+            &lookup,
+        ),
+        (
+            "expr verbatim with grouped absolute use",
+            format!("fn f() {{ become {{ use {{::tokio::net as n}}; n::{socket}::new_v4() }}; }}\n"),
+            &tcp,
+        ),
+    ];
+    for (label, snippet, expected) in &cases {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.contains(expected),
+            "{label}: {expected} must trip on {snippet:?}, got {hits:?}"
+        );
+    }
+
+    // Grouped absolute import of `include` must also feed include resolution.
+    let hits = plant_and_scan(
+        "use {::std::include as pull};\npull!(\"hidden.rs\");\n#[cfg(test)]\nmod hidden;\n",
+        &[("hidden.rs", planted_tcp_child())],
+    );
+    assert!(
+        hits.get("hidden.rs")
+            .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+        "grouped absolute include alias must follow hidden.rs, got {hits:?}"
+    );
+
+    // Ordinary non-networking grouped absolute import stays allowed.
+    let benign =
+        "use {::tokio::net as n};\nfn f() { let _ = n::UnixStream::connect(\"/tmp/x\"); }\n";
+    let benign_hits = source_hits(benign, &needles);
+    assert!(
+        benign_hits.is_empty(),
+        "benign grouped absolute import must stay allowed, got {benign_hits:?}"
+    );
+
+    // Unparseable grouped absolute use inside a macro fails closed.
+    let bad = std::panic::catch_unwind(|| {
+        let _ = source_hits(
+            "macro_rules! m { () => { use {::$crate::net as n}; }; }\n",
+            &needles,
+        );
+    });
+    let _ = expect_panic_with(
+        bad,
+        &["unparsed use tree"],
+        "invalid grouped absolute use must fail closed",
     );
 }

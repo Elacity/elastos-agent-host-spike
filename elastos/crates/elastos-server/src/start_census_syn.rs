@@ -5,7 +5,7 @@
 //! macro bodies from their token streams. A parse or include the visitor
 //! cannot read panics.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -18,7 +18,63 @@ use syn::{
     ItemMod, Lit, Local, Macro, Meta, Pat, Stmt, TraitItem, UseTree, Variant,
 };
 
-use super::{resolve_module_files, unparsed_module, unresolved_include, ModDir};
+use super::{resolve_module_files, unparsed_module, unresolved_include, CensusUseItem, ModDir};
+
+pub(crate) type CensusBindings = BTreeMap<String, BTreeSet<String>>;
+
+/// Alias passes before resolution must have settled. Each pass doubles the
+/// chain length it follows, so a real tree settles in a handful.
+const ALIAS_PASSES: usize = 64;
+
+/// Targets one name may resolve to before resolution counts as runaway.
+const ALIAS_TARGETS: usize = 1024;
+
+const INCLUDE_TARGETS: &[&str] = &[
+    "include",
+    "std::include",
+    "core::include",
+    "std::prelude::v1::include",
+    "std::prelude::rust_2015::include",
+    "std::prelude::rust_2018::include",
+    "std::prelude::rust_2021::include",
+    "std::prelude::rust_2024::include",
+    "core::prelude::v1::include",
+    "core::prelude::rust_2015::include",
+    "core::prelude::rust_2018::include",
+    "core::prelude::rust_2021::include",
+    "core::prelude::rust_2024::include",
+];
+
+/// Parse a Rust source file and return the byte offset of the slice that `syn`
+/// parsed, so every `Span::byte_range()` maps back to exact byte offsets in
+/// `text`. `syn::parse_file` strips a leading UTF-8 BOM and shebang line
+/// before tokenizing, which otherwise shifts byte spans backward. Deleting
+/// this offset adjustment fails
+/// `test_item_filter_preserves_byte_offsets_with_bom_and_shebang`.
+fn parse_census_file_with_offset(text: &str) -> (usize, File) {
+    let mut offset = if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let rest = &text[offset..];
+    let file = syn::parse_file(rest).unwrap_or_else(|err| panic!("unmatched delimiter: {err}"));
+    if let Some(shebang) = &file.shebang {
+        assert!(
+            rest.starts_with(shebang.as_str()),
+            "syn shebang prefix did not match source"
+        );
+        offset += shebang.len();
+        let reparsed = syn::parse_file(&text[offset..])
+            .unwrap_or_else(|err| panic!("unmatched delimiter: {err}"));
+        assert!(
+            reparsed.shebang.is_none(),
+            "stripped source unexpectedly retained a shebang"
+        );
+        return (offset, reparsed);
+    }
+    (offset, file)
+}
 
 pub(super) fn parse_census_file(text: &str) -> File {
     syn::parse_file(text).unwrap_or_else(|err| panic!("unmatched delimiter: {err}"))
@@ -217,18 +273,21 @@ fn collect_lits_in_tokens(tokens: TokenStream, found: &mut Vec<String>) {
 }
 
 pub(super) fn test_item_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
-    let file = parse_census_file(text);
+    let (offset, file) = parse_census_file_with_offset(text);
     if attrs_are_test_only(&file.attrs) {
         return std::iter::once(0..text.len()).collect();
     }
-    let mut ranges = TestRanges { ranges: Vec::new() };
+    let mut ranges = TestRanges {
+        offset,
+        ranges: Vec::new(),
+    };
     ranges.visit_file(&file);
+    ranges.ranges.sort_by_key(|range| range.start);
     ranges.ranges
 }
 
 pub(super) fn without_test_items(text: &str) -> String {
-    let mut ranges = test_item_ranges(text);
-    ranges.sort_by_key(|range| range.start);
+    let ranges = test_item_ranges(text);
     // Blank test ranges and keep newlines so the remaining production text
     // still parses. Deleting the bytes fails
     // `test_item_filter_uses_field_and_module_boundaries`.
@@ -249,12 +308,14 @@ pub(super) fn without_test_items(text: &str) -> String {
 }
 
 struct TestRanges {
+    offset: usize,
     ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl TestRanges {
     fn take(&mut self, span: proc_macro2::Span, attrs: &[Attribute]) {
-        self.ranges.push(span_with_attrs(span, attrs));
+        self.ranges
+            .push(shift_range(span_with_attrs(span, attrs), self.offset));
     }
 
     /// Extend a removed test-only element through its parsed trailing
@@ -271,7 +332,7 @@ impl TestRanges {
         if let Some(punct) = punct {
             extend_range(&mut range, punct.span());
         }
-        self.ranges.push(range);
+        self.ranges.push(shift_range(range, self.offset));
     }
 
     fn visit_punctuated<'ast, T, FAttrs, FVisit>(
@@ -609,6 +670,10 @@ fn span_with_attrs(span: proc_macro2::Span, attrs: &[Attribute]) -> std::ops::Ra
     range
 }
 
+fn shift_range(range: std::ops::Range<usize>, offset: usize) -> std::ops::Range<usize> {
+    (range.start + offset)..(range.end + offset)
+}
+
 fn extend_range(range: &mut std::ops::Range<usize>, span: proc_macro2::Span) {
     let extra = span.byte_range();
     if extra.start < range.start {
@@ -672,57 +737,282 @@ fn cfg_pred_is_test_only(meta: &Meta) -> bool {
     }
 }
 
-pub(super) fn children(path: &Path, kind: ModDir, text: &str) -> Vec<(PathBuf, ModDir)> {
-    let file = parse_census_file(text);
-    refuse_macro_include_or_mod(path, &file);
-    let aliases = include_aliases(&file);
+pub(super) fn mod_children(path: &Path, kind: ModDir, file: &File) -> Vec<(PathBuf, ModDir)> {
     let mut found = Vec::new();
     collect_mod_children(path, kind, &file.items, &[], &mut found);
-    collect_includes(path, &file, &aliases, &mut found);
     found
 }
 
-fn refuse_macro_include_or_mod(path: &Path, file: &File) {
-    let aliases = include_aliases(file);
-    MacroRefuse {
-        path,
-        aliases: &aliases,
+/// True when a `use` imports an item with the same name as its own leading
+/// crate/module (`use anyhow::anyhow;`, `use log::log;`,
+/// `pub use model_provider_config::model_provider_config;`). That names a
+/// value/macro inside `name`, not a module alias rewriting `name::*`.
+fn is_self_item_import(name: &str, path: &str) -> bool {
+    path == name || (path.starts_with(&format!("{name}::")) && path.ends_with(&format!("::{name}")))
+}
+
+pub(super) fn collect_file_bindings(
+    file: &File,
+    bindings: &mut CensusBindings,
+    globs: &mut BTreeSet<String>,
+) {
+    for item in census_use_items_from_file(file) {
+        if item.glob {
+            globs.insert(item.path);
+        } else if let Some(name) = item.binding {
+            if !is_self_item_import(&name, &item.path) {
+                bindings.entry(name).or_default().insert(item.path);
+            }
+        }
     }
-    .visit_file(file);
+    for (alias, target) in census_extern_crates_from_file(file) {
+        if !is_self_item_import(&alias, &target) {
+            bindings.entry(alias).or_default().insert(target);
+        }
+    }
+}
+
+fn joined_path(head: &str, tail: &[&str]) -> String {
+    std::iter::once(head)
+        .chain(tail.iter().copied())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+/// `segments` joined, plus each rewrite of a resolved binding in it.
+pub(crate) fn resolved_paths(segments: &[String], bindings: &CensusBindings) -> Vec<String> {
+    let mut out = vec![segments.join("::")];
+    for (k, segment) in segments.iter().enumerate() {
+        for head in bindings.get(segment).into_iter().flatten() {
+            let tail: Vec<&str> = segments[k + 1..].iter().map(String::as_str).collect();
+            out.push(joined_path(head, &tail));
+        }
+    }
+    out
+}
+
+fn resolved_paths_with_filter(
+    segments: &[String],
+    bindings: &CensusBindings,
+    matching: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut out = vec![segments.join("::")];
+    for (k, segment) in segments.iter().enumerate() {
+        if k > 0 && !matching.contains(segment) {
+            continue;
+        }
+        for head in bindings.get(segment).into_iter().flatten() {
+            let tail: Vec<&str> = segments[k + 1..].iter().map(String::as_str).collect();
+            out.push(joined_path(head, &tail));
+        }
+    }
+    out
+}
+
+/// The bindings that can name a target path: their target, after alias chains
+/// such as `use tokio as t; use t::net as n;` or `use std as s; use s::include
+/// as pull;` are followed to a fixed point, is a prefix of a target path. Both
+/// the networking tripwire and the module/include walker use this single
+/// fixed-point resolver. Stopping early fails
+/// `census_follows_long_alias_chains_to_a_fixed_point`,
+/// `census_panics_on_cyclic_aliases`, and
+/// `production_sources_from_follows_qualified_and_reexported_include_aliases`.
+pub(crate) fn resolve_target_bindings(
+    bindings: &CensusBindings,
+    globs: &BTreeSet<String>,
+    targets: &[String],
+) -> CensusBindings {
+    let names_a_target = |target: &String| {
+        targets.iter().any(|t| {
+            !t.starts_with("wasi:") && (t == target || t.starts_with(&format!("{target}::")))
+        })
+    };
+    let mut resolved: CensusBindings = bindings
+        .iter()
+        .map(|(name, target_set)| {
+            let filtered: BTreeSet<String> = target_set
+                .iter()
+                .filter(|target| !is_self_item_import(name, target))
+                .cloned()
+                .collect();
+            (name.clone(), filtered)
+        })
+        .filter(|(_, target_set)| !target_set.is_empty())
+        .collect();
+    let mut changing = Vec::new();
+    for _ in 0..ALIAS_PASSES {
+        let matching: BTreeSet<String> = resolved
+            .iter()
+            .filter(|(_, target_set)| target_set.iter().any(names_a_target))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut next = resolved.clone();
+        for (name, target_set) in next.iter_mut() {
+            let mut grown = target_set.clone();
+            for target in target_set.iter() {
+                let segments: Vec<&str> = target.split("::").collect();
+                for (k, segment) in segments.iter().enumerate() {
+                    if *segment == name.as_str() || (k > 0 && !matching.contains(*segment)) {
+                        continue;
+                    }
+                    for head in resolved.get(*segment).into_iter().flatten() {
+                        grown.insert(joined_path(head, &segments[k + 1..]));
+                    }
+                }
+            }
+            *target_set = grown;
+        }
+        for glob in globs {
+            let segments: Vec<String> = glob.split("::").map(str::to_string).collect();
+            for path in resolved_paths_with_filter(&segments, &resolved, &matching) {
+                let prefix = format!("{path}::");
+                for t in targets {
+                    if let Some(rest) = t.strip_prefix(&prefix) {
+                        if let Some(child) = rest.split("::").next() {
+                            if !child.is_empty() {
+                                next.entry(child.to_string())
+                                    .or_default()
+                                    .insert(format!("{path}::{child}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changing = next
+            .iter()
+            .filter(|(name, target_set)| resolved.get(*name) != Some(*target_set))
+            .map(|(name, _)| name.clone())
+            .collect();
+        resolved = next;
+        if changing.is_empty() {
+            break;
+        }
+        let runaway = resolved.values().any(|target_set| {
+            target_set.len() > ALIAS_TARGETS
+                || target_set
+                    .iter()
+                    .any(|t| t.matches("::").count() >= ALIAS_PASSES)
+        });
+        if runaway {
+            break;
+        }
+    }
+    if !changing.is_empty() {
+        panic!(
+            "alias resolution did not settle within {ALIAS_PASSES} passes and {ALIAS_TARGETS} targets: {changing:?}"
+        );
+    }
+    resolved
+        .into_iter()
+        .filter_map(|(name, target_set)| {
+            let kept: BTreeSet<String> = target_set.into_iter().filter(names_a_target).collect();
+            (!kept.is_empty()).then_some((name, kept))
+        })
+        .collect()
+}
+
+pub(super) fn resolve_include_bindings(
+    bindings: &CensusBindings,
+    globs: &BTreeSet<String>,
+) -> CensusBindings {
+    let targets: Vec<String> = INCLUDE_TARGETS.iter().map(|s| (*s).to_string()).collect();
+    resolve_target_bindings(bindings, globs, &targets)
+}
+
+pub(super) fn include_children(
+    path: &Path,
+    file: &File,
+    include_bindings: &CensusBindings,
+) -> Vec<(PathBuf, ModDir)> {
+    refuse_macro_include_or_mod(path, file, include_bindings);
+    let mut found = Vec::new();
+    collect_includes(path, file, include_bindings, &mut found);
+    found
+}
+
+fn refuse_macro_include_or_mod(path: &Path, file: &File, bindings: &CensusBindings) {
+    MacroRefuse { path, bindings }.visit_file(file);
 }
 
 struct MacroRefuse<'a> {
     path: &'a Path,
-    aliases: &'a BTreeSet<String>,
+    bindings: &'a CensusBindings,
 }
 
 impl Visit<'_> for MacroRefuse<'_> {
     fn visit_item_macro(&mut self, item: &syn::ItemMacro) {
         if path_is(&item.mac.path, "macro_rules")
-            && tokens_have_mod_or_include(item.mac.tokens.clone(), self.aliases)
+            && tokens_have_mod_or_include(item.mac.tokens.clone(), self.bindings)
         {
             unparsed_module(self.path, 0);
         }
         visit::visit_item_macro(self, item);
     }
+
+    fn visit_item(&mut self, item: &Item) {
+        if let Item::Verbatim(tokens) = item {
+            if tokens_define_macro2(tokens.clone())
+                && tokens_have_mod_or_include(tokens.clone(), self.bindings)
+            {
+                unparsed_module(self.path, 0);
+            }
+        }
+        visit::visit_item(self, item);
+    }
 }
 
-fn tokens_have_mod_or_include(tokens: TokenStream, aliases: &BTreeSet<String>) -> bool {
+fn tokens_define_macro2(tokens: TokenStream) -> bool {
+    tokens
+        .into_iter()
+        .any(|tree| matches!(tree, TokenTree::Ident(ident) if ident == "macro"))
+}
+
+fn macro_path_at(trees: &[TokenTree], i: usize) -> Option<(Vec<String>, usize)> {
+    let TokenTree::Ident(first) = &trees[i] else {
+        return None;
+    };
+    let mut segments = vec![unraw(first)];
+    let mut j = i + 1;
+    while matches!(trees.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+        && matches!(trees.get(j + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+    {
+        let TokenTree::Ident(next) = trees.get(j + 2)? else {
+            return None;
+        };
+        segments.push(unraw(next));
+        j += 3;
+    }
+    if matches!(trees.get(j), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+        && !matches!(trees.get(j + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=')
+    {
+        Some((segments, j))
+    } else {
+        None
+    }
+}
+
+fn path_is_include(segments: &[String], bindings: &CensusBindings) -> bool {
+    resolved_paths(segments, bindings)
+        .iter()
+        .any(|path| INCLUDE_TARGETS.contains(&path.as_str()))
+}
+
+fn tokens_have_mod_or_include(tokens: TokenStream, bindings: &CensusBindings) -> bool {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (i, tree) in trees.iter().enumerate() {
         match tree {
-            TokenTree::Group(group) if tokens_have_mod_or_include(group.stream(), aliases) => {
+            TokenTree::Group(group) if tokens_have_mod_or_include(group.stream(), bindings) => {
                 return true;
             }
             TokenTree::Ident(ident) => {
                 if ident_is(ident, "mod") {
                     return true;
                 }
-                let name = unraw(ident);
-                if (name == "include" || aliases.contains(&name))
-                    && matches!(trees.get(i + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
-                {
-                    return true;
+                if let Some((segments, _)) = macro_path_at(&trees, i) {
+                    if path_is_include(&segments, bindings) {
+                        return true;
+                    }
                 }
             }
             _ => {}
@@ -868,49 +1158,15 @@ fn attribute_paths(
     }
 }
 
-fn include_aliases(file: &File) -> BTreeSet<String> {
-    let mut aliases = BTreeSet::new();
-    aliases.insert("include".to_string());
-    let items = census_use_items_from_file(file);
-    loop {
-        let mut grew = false;
-        for item in &items {
-            if item.glob {
-                continue;
-            }
-            let Some(binding) = &item.binding else {
-                continue;
-            };
-            let binding = binding.strip_prefix("r#").unwrap_or(binding);
-            if aliases.contains(binding) {
-                continue;
-            }
-            if is_include_path(&item.path) || aliases.contains(&item.path) {
-                aliases.insert(binding.to_string());
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    aliases.remove("include");
-    aliases
-}
-
-fn is_include_path(path: &str) -> bool {
-    matches!(path, "include" | "std::include" | "core::include")
-}
-
 fn collect_includes(
     path: &Path,
     file: &File,
-    aliases: &BTreeSet<String>,
+    bindings: &CensusBindings,
     found: &mut Vec<(PathBuf, ModDir)>,
 ) {
     IncludeWalk {
         path,
-        aliases,
+        bindings,
         found,
     }
     .visit_file(file);
@@ -918,79 +1174,92 @@ fn collect_includes(
 
 struct IncludeWalk<'a> {
     path: &'a Path,
-    aliases: &'a BTreeSet<String>,
+    bindings: &'a CensusBindings,
     found: &'a mut Vec<(PathBuf, ModDir)>,
 }
 
 impl Visit<'_> for IncludeWalk<'_> {
     fn visit_macro(&mut self, mac: &Macro) {
-        if macro_is_include(mac, self.aliases) {
+        if macro_is_include(mac, self.bindings) {
             self.found
                 .push((resolve_include(self.path, mac), ModDir::Either));
         } else {
-            collect_includes_in_tokens(self.path, mac.tokens.clone(), self.aliases, self.found);
+            collect_includes_in_tokens(self.path, mac.tokens.clone(), self.bindings, self.found);
         }
         visit::visit_macro(self, mac);
+    }
+
+    fn visit_item(&mut self, item: &Item) {
+        if let Item::Verbatim(tokens) = item {
+            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &ImplItem) {
+        if let ImplItem::Verbatim(tokens) = item {
+            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &TraitItem) {
+        if let TraitItem::Verbatim(tokens) = item {
+            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &ForeignItem) {
+        if let ForeignItem::Verbatim(tokens) = item {
+            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Verbatim(tokens) = expr {
+            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
+        }
+        visit::visit_expr(self, expr);
     }
 }
 
 fn collect_includes_in_tokens(
     path: &Path,
     tokens: TokenStream,
-    aliases: &BTreeSet<String>,
+    bindings: &CensusBindings,
     found: &mut Vec<(PathBuf, ModDir)>,
 ) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     let mut i = 0;
     while i < trees.len() {
-        if let TokenTree::Group(group) = &trees[i] {
-            collect_includes_in_tokens(path, group.stream(), aliases, found);
+        if let Some((segments, bang)) = macro_path_at(&trees, i) {
+            if path_is_include(&segments, bindings) {
+                let relative = match trees.get(bang + 1) {
+                    Some(TokenTree::Group(group)) => literal_include_arg(group.stream(), path),
+                    _ => unresolved_include(path, 0),
+                };
+                found.push((existing_include(path, &relative), ModDir::Either));
+                i = bang + 2;
+                continue;
+            }
         }
-        if include_bang_at(&trees, i, aliases) {
-            let relative = include_literal_from_tokens(&trees, i, path);
-            found.push((existing_include(path, &relative), ModDir::Either));
+        if let TokenTree::Group(group) = &trees[i] {
+            collect_includes_in_tokens(path, group.stream(), bindings, found);
         }
         i += 1;
     }
 }
 
-fn include_bang_at(trees: &[TokenTree], i: usize, aliases: &BTreeSet<String>) -> bool {
-    let TokenTree::Ident(ident) = &trees[i] else {
-        return false;
-    };
-    let name = unraw(ident);
-    let bare = name == "include" || aliases.contains(&name);
-    if bare {
-        return matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-            && !matches!(trees.get(i + 2), Some(TokenTree::Punct(p)) if p.as_char() == '=');
-    }
-    false
-}
-
-fn include_literal_from_tokens(trees: &[TokenTree], i: usize, path: &Path) -> String {
-    let bang = if matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
-        i + 1
-    } else {
-        unresolved_include(path, 0);
-    };
-    match trees.get(bang + 1) {
-        Some(TokenTree::Group(group)) => literal_include_arg(group.stream(), path),
-        _ => unresolved_include(path, 0),
-    }
-}
-
-fn macro_is_include(mac: &Macro, aliases: &BTreeSet<String>) -> bool {
+fn macro_is_include(mac: &Macro, bindings: &CensusBindings) -> bool {
     let segs: Vec<String> = mac
         .path
         .segments
         .iter()
         .map(|seg| unraw(&seg.ident))
         .collect();
-    match segs.as_slice() {
-        [name] => name == "include" || aliases.contains(name),
-        [root, name] if (root == "std" || root == "core") && name == "include" => true,
-        _ => false,
-    }
+    path_is_include(&segs, bindings)
 }
 
 fn resolve_include(path: &Path, mac: &Macro) -> PathBuf {
@@ -1020,8 +1289,6 @@ fn existing_include(path: &Path, relative: &str) -> PathBuf {
     candidate
 }
 
-use super::CensusUseItem;
-
 pub(super) fn census_use_items(text: &str) -> Vec<CensusUseItem> {
     census_use_items_from_file(&parse_census_file(text))
 }
@@ -1045,6 +1312,41 @@ impl Visit<'_> for UseWalk<'_> {
     fn visit_macro(&mut self, mac: &Macro) {
         collect_uses_in_tokens(mac.tokens.clone(), self.out);
         visit::visit_macro(self, mac);
+    }
+
+    fn visit_item(&mut self, item: &Item) {
+        if let Item::Verbatim(tokens) = item {
+            collect_uses_in_tokens(tokens.clone(), self.out);
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &ImplItem) {
+        if let ImplItem::Verbatim(tokens) = item {
+            collect_uses_in_tokens(tokens.clone(), self.out);
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &TraitItem) {
+        if let TraitItem::Verbatim(tokens) = item {
+            collect_uses_in_tokens(tokens.clone(), self.out);
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &ForeignItem) {
+        if let ForeignItem::Verbatim(tokens) = item {
+            collect_uses_in_tokens(tokens.clone(), self.out);
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Verbatim(tokens) = expr {
+            collect_uses_in_tokens(tokens.clone(), self.out);
+        }
+        visit::visit_expr(self, expr);
     }
 }
 
@@ -1106,47 +1408,146 @@ fn join_use_path(prefix: &str, name: &str) -> String {
     }
 }
 
-fn collect_uses_in_tokens(tokens: TokenStream, out: &mut Vec<CensusUseItem>) {
-    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    for tree in &trees {
-        if let TokenTree::Group(group) = tree {
-            collect_uses_in_tokens(group.stream(), out);
-        }
+fn strip_leading_colons(trees: &[TokenTree]) -> (&[TokenTree], bool) {
+    if matches!(trees.first(), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+        && matches!(trees.get(1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+    {
+        (&trees[2..], true)
+    } else {
+        (trees, false)
     }
+}
+
+/// Parse a Rust `use` tree directly from tokens, including grouped absolute
+/// paths (`use {::tokio::net as n};`) that `syn` emits as `Item::Verbatim`.
+/// Any syntax this parser cannot prove fails closed (`Err(())`). Deleting the
+/// `Verbatim` / absolute-group handling fails
+/// `census_handles_verbatim_grouped_absolute_imports_and_paths`.
+fn parse_use_tree_tokens(
+    trees: &[TokenTree],
+    prefix: &str,
+    out: &mut Vec<CensusUseItem>,
+) -> Result<(), ()> {
+    let (trees, had_leading_colon) = strip_leading_colons(trees);
+    if (had_leading_colon && !prefix.is_empty()) || trees.is_empty() {
+        return Err(());
+    }
+    if matches!(&trees[0], TokenTree::Punct(p) if p.as_char() == '*') {
+        if trees.len() != 1 || prefix.is_empty() {
+            return Err(());
+        }
+        out.push(CensusUseItem {
+            path: prefix.to_string(),
+            binding: None,
+            glob: true,
+        });
+        return Ok(());
+    }
+    if let TokenTree::Group(group) = &trees[0] {
+        if group.delimiter() != proc_macro2::Delimiter::Brace || trees.len() != 1 {
+            return Err(());
+        }
+        let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+        let mut start = 0;
+        for i in 0..=inner.len() {
+            let is_comma =
+                i < inner.len() && matches!(&inner[i], TokenTree::Punct(p) if p.as_char() == ',');
+            if is_comma || i == inner.len() {
+                let slice = &inner[start..i];
+                if !slice.is_empty() {
+                    parse_use_tree_tokens(slice, prefix, out)?;
+                } else if is_comma {
+                    return Err(());
+                }
+                start = i + 1;
+            }
+        }
+        return Ok(());
+    }
+    let TokenTree::Ident(ident) = &trees[0] else {
+        return Err(());
+    };
+    let ident_str = unraw(ident);
+    match trees.get(1) {
+        None => {
+            let path = join_use_path(prefix, &ident_str);
+            let binding = if ident_str == "self" && !prefix.is_empty() {
+                prefix.rsplit("::").next().map(str::to_string)
+            } else {
+                Some(ident_str)
+            };
+            out.push(CensusUseItem {
+                path,
+                binding,
+                glob: false,
+            });
+            Ok(())
+        }
+        Some(TokenTree::Punct(p)) if p.as_char() == ':' => {
+            if !matches!(trees.get(2), Some(TokenTree::Punct(p2)) if p2.as_char() == ':') {
+                return Err(());
+            }
+            let next = join_use_path(prefix, &ident_str);
+            parse_use_tree_tokens(&trees[3..], &next, out)
+        }
+        Some(TokenTree::Ident(kw)) if kw == "as" => {
+            if trees.len() != 3 {
+                return Err(());
+            }
+            let TokenTree::Ident(rename) = &trees[2] else {
+                return Err(());
+            };
+            let path = join_use_path(prefix, &ident_str);
+            let alias = unraw(rename);
+            out.push(CensusUseItem {
+                path,
+                binding: (alias != "_").then_some(alias),
+                glob: false,
+            });
+            Ok(())
+        }
+        _ => Err(()),
+    }
+}
+
+fn collect_uses_in_tokens(tokens: TokenStream, out: &mut Vec<CensusUseItem>) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
     let mut i = 0;
     while i < trees.len() {
-        if matches!(&trees[i], TokenTree::Ident(ident) if ident_is(ident, "use")) {
+        if matches!(&trees[i], TokenTree::Ident(ident) if ident == "use") {
             if matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
                 i += 1;
                 continue;
             }
-            let mut rest = TokenStream::new();
             let mut j = i + 1;
             while j < trees.len() {
                 if matches!(&trees[j], TokenTree::Punct(p) if p.as_char() == ';') {
                     break;
                 }
-                rest.extend(std::iter::once(trees[j].clone()));
                 j += 1;
             }
             if j >= trees.len() {
                 panic!("unparsed use tree");
             }
-            let parsed =
-                syn::parse2::<UseTree>(rest).unwrap_or_else(|_| panic!("unparsed use tree"));
-            collect_use_tree(&parsed, "", out);
+            parse_use_tree_tokens(&trees[i + 1..j], "", out)
+                .unwrap_or_else(|()| panic!("unparsed use tree"));
             i = j + 1;
             continue;
+        }
+        if let TokenTree::Group(group) = &trees[i] {
+            collect_uses_in_tokens(group.stream(), out);
         }
         i += 1;
     }
 }
 
 pub(super) fn census_extern_crates(text: &str) -> Vec<(String, String)> {
-    let file = parse_census_file(text);
+    census_extern_crates_from_file(&parse_census_file(text))
+}
+
+fn census_extern_crates_from_file(file: &File) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    ExternWalk { out: &mut out }.visit_file(&file);
-    collect_extern_in_file_macros(&file, &mut out);
+    ExternWalk { out: &mut out }.visit_file(file);
     out
 }
 
@@ -1172,19 +1573,46 @@ impl Visit<'_> for ExternWalk<'_> {
         }
         visit::visit_item_extern_crate(self, item);
     }
-}
 
-fn collect_extern_in_file_macros(file: &File, out: &mut Vec<(String, String)>) {
-    struct MacroExtern<'a> {
-        out: &'a mut Vec<(String, String)>,
+    fn visit_macro(&mut self, mac: &Macro) {
+        collect_extern_in_tokens(mac.tokens.clone(), self.out);
+        visit::visit_macro(self, mac);
     }
-    impl Visit<'_> for MacroExtern<'_> {
-        fn visit_macro(&mut self, mac: &Macro) {
-            collect_extern_in_tokens(mac.tokens.clone(), self.out);
-            visit::visit_macro(self, mac);
+
+    fn visit_item(&mut self, item: &Item) {
+        if let Item::Verbatim(tokens) = item {
+            collect_extern_in_tokens(tokens.clone(), self.out);
         }
+        visit::visit_item(self, item);
     }
-    MacroExtern { out }.visit_file(file);
+
+    fn visit_impl_item(&mut self, item: &ImplItem) {
+        if let ImplItem::Verbatim(tokens) = item {
+            collect_extern_in_tokens(tokens.clone(), self.out);
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &TraitItem) {
+        if let TraitItem::Verbatim(tokens) = item {
+            collect_extern_in_tokens(tokens.clone(), self.out);
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &ForeignItem) {
+        if let ForeignItem::Verbatim(tokens) = item {
+            collect_extern_in_tokens(tokens.clone(), self.out);
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Verbatim(tokens) = expr {
+            collect_extern_in_tokens(tokens.clone(), self.out);
+        }
+        visit::visit_expr(self, expr);
+    }
 }
 
 fn collect_extern_in_tokens(tokens: TokenStream, out: &mut Vec<(String, String)>) {
@@ -1194,15 +1622,15 @@ fn collect_extern_in_tokens(tokens: TokenStream, out: &mut Vec<(String, String)>
         if let TokenTree::Group(group) = &trees[i] {
             collect_extern_in_tokens(group.stream(), out);
         }
-        if matches!(&trees[i], TokenTree::Ident(ident) if ident_is(ident, "extern"))
-            && matches!(trees.get(i + 1), Some(TokenTree::Ident(ident)) if ident_is(ident, "crate"))
+        if matches!(&trees[i], TokenTree::Ident(ident) if ident == "extern")
+            && matches!(trees.get(i + 1), Some(TokenTree::Ident(ident)) if ident == "crate")
         {
             let Some(TokenTree::Ident(name)) = trees.get(i + 2) else {
                 panic!("unparsed extern crate");
             };
             let mut alias = unraw(name);
             let mut cursor = i + 3;
-            if matches!(trees.get(cursor), Some(TokenTree::Ident(ident)) if ident_is(ident, "as")) {
+            if matches!(trees.get(cursor), Some(TokenTree::Ident(ident)) if ident == "as") {
                 let Some(TokenTree::Ident(renamed)) = trees.get(cursor + 1) else {
                     panic!("unparsed extern crate");
                 };
@@ -1234,7 +1662,6 @@ pub(super) fn census_idents_and_paths(text: &str) -> (Vec<String>, Vec<Vec<Strin
         paths: &mut paths,
     }
     .visit_file(&file);
-    collect_paths_in_file_macros(&file, &mut idents, &mut paths);
     (idents, paths)
 }
 
@@ -1258,24 +1685,67 @@ impl Visit<'_> for PathWalk<'_> {
     fn visit_ident(&mut self, ident: &proc_macro2::Ident) {
         self.idents.push(unraw(ident));
     }
-}
 
-fn collect_paths_in_file_macros(
-    file: &File,
-    idents: &mut Vec<String>,
-    paths: &mut Vec<Vec<String>>,
-) {
-    struct MacroPaths<'a> {
-        idents: &'a mut Vec<String>,
-        paths: &'a mut Vec<Vec<String>>,
+    fn visit_macro(&mut self, mac: &Macro) {
+        collect_paths_in_tokens(mac.tokens.clone(), self.idents, self.paths);
+        visit::visit_macro(self, mac);
     }
-    impl Visit<'_> for MacroPaths<'_> {
-        fn visit_macro(&mut self, mac: &Macro) {
-            collect_paths_in_tokens(mac.tokens.clone(), self.idents, self.paths);
-            visit::visit_macro(self, mac);
+
+    fn visit_item(&mut self, item: &Item) {
+        if let Item::Verbatim(tokens) = item {
+            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
         }
+        visit::visit_item(self, item);
     }
-    MacroPaths { idents, paths }.visit_file(file);
+
+    fn visit_impl_item(&mut self, item: &ImplItem) {
+        if let ImplItem::Verbatim(tokens) = item {
+            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &TraitItem) {
+        if let TraitItem::Verbatim(tokens) = item {
+            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &ForeignItem) {
+        if let ForeignItem::Verbatim(tokens) = item {
+            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Verbatim(tokens) = expr {
+            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+        }
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_pat(&mut self, pat: &Pat) {
+        if let Pat::Verbatim(tokens) = pat {
+            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+        }
+        visit::visit_pat(self, pat);
+    }
+
+    fn visit_type(&mut self, ty: &syn::Type) {
+        if let syn::Type::Verbatim(tokens) = ty {
+            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+        }
+        visit::visit_type(self, ty);
+    }
+
+    fn visit_type_param_bound(&mut self, bound: &syn::TypeParamBound) {
+        if let syn::TypeParamBound::Verbatim(tokens) = bound {
+            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+        }
+        visit::visit_type_param_bound(self, bound);
+    }
 }
 
 fn collect_paths_in_tokens(
@@ -1299,7 +1769,9 @@ fn collect_paths_in_tokens(
                 let Some(TokenTree::Ident(next)) = trees.get(j + 2) else {
                     break;
                 };
-                segments.push(unraw(next));
+                let next_name = unraw(next);
+                idents.push(next_name.clone());
+                segments.push(next_name);
                 j += 3;
             }
             if segments.len() > 1 {
