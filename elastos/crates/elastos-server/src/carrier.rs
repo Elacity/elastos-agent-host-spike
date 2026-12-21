@@ -1321,7 +1321,7 @@ pub async fn live_source_bootstrap_ticket(
     let pem = std::fs::read_to_string(data_dir.join("fixture-ca.pem")).ok();
     #[cfg(not(test))]
     let pem: Option<String> = None;
-    let entries = load_from_data_dir(data_dir).ok()?;
+    let mut entries = load_from_data_dir(data_dir).ok()?;
     for gateway in normalize_gateways(&source.gateways) {
         let Some(entry) = entries.iter().find(|e| {
             e.origin
@@ -1339,10 +1339,15 @@ pub async fn live_source_bootstrap_ticket(
         let Ok(client) = build_pinned_gateway_client(entry, pem.as_deref()).await else {
             continue;
         };
-        if !load_from_data_dir(data_dir).ok()?.contains(entry) {
-            return None;
-        }
+        // An invalid signature ends the refresh. A valid rotation can keep
+        // other gateways, but the client belongs to the exact entry we resolved.
         let url = entry.origin.join(SOURCE_BOOTSTRAP_PATH).ok()?;
+        let current = load_from_data_dir(data_dir).ok()?;
+        let retained = current.contains(entry);
+        entries = current;
+        if !retained {
+            continue;
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if crate::carrier_www::check_allowed(data_dir, &url).is_err() {
             continue;
@@ -24006,6 +24011,52 @@ pub(crate) mod tests {
         serde_json::from_value(serde_json::json!({
             "name":"Test publisher", "publisher_node_id":node, "connect_ticket":ticket, "gateways":[first, origin]
         })).unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn web1_uses_the_rotated_gateway_list_after_lookup() -> Result<()> {
+        use crate::carrier_www::{recent_refusals, set_policy, WwwRefusal::HostNotAllowed};
+        use web_gateway_policy::tests::{tls_fixture, write_config};
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let publisher = iroh::SecretKey::from_bytes(&[46; 32]).public();
+        let did = public_key_to_did(&publisher)?;
+        let entry = |host: &str| {
+            format!(
+                "[[carrier.web_gateway.allowlist]]\norigin='https://{host}'\ngateway_did='{did}'\n"
+            )
+        };
+        let kept = entry("kept.invalid");
+        write_config(
+            home,
+            &(entry("localhost") + &entry("removed.invalid") + &kept),
+        );
+        let source: TrustedSource = serde_json::from_value(serde_json::json!({
+            "name":"Test", "publisher_node_id":publisher.to_string(),
+            "gateways":["https://localhost", "https://removed.invalid", "https://kept.invalid"]
+        }))?;
+        set_policy(home, true, Some(vec!["localhost".into()]))?;
+        std::fs::write(home.join("fixture-ca.pem"), tls_fixture().1)?;
+        // Rotate on the DNS worker. Only the surviving gateway should reach
+        // the host check after rotation. Neither .invalid name needs DNS.
+        let data = home.to_owned();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(move || {
+                write_config(&data, &kept);
+                set_policy(&data, true, Some(vec![])).unwrap();
+            })
+            .build()?;
+        assert_eq!(
+            runtime.block_on(live_source_bootstrap_ticket(home, &source)),
+            None
+        );
+        let refused = recent_refusals(home);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, "kept.invalid");
+        assert_eq!(refused[0].1, HostNotAllowed);
+        Ok(())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

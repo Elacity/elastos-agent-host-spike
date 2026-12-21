@@ -49,7 +49,8 @@ pub struct AllowlistEntry {
 const DOMAIN: &str = "elastos.web-gateway-policy.v1";
 const FILE: &str = "web-gateway-policy.sig.json";
 
-/// Home signs the JSON web gateway section. Absence disables gateway dials.
+/// Only a gateway list signed by this Home enables gateway dials. System saves
+/// host permission separately. Only test fixtures currently create the signed list.
 pub fn load_from_data_dir(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
     load_allowlist(data_dir, false)
 }
@@ -78,7 +79,7 @@ fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<A
                 .get("carrier")
                 .and_then(|c| c.get("web_gateway"))
                 .is_none(),
-            "Unsigned [carrier.web_gateway] settings are refused. Remove that section from config.toml or replace it with carrier/web-gateway-policy.sig.json signed by this Home."
+            "Remove the unsigned [carrier.web_gateway] section from config.toml. Web gateways require carrier/web-gateway-policy.sig.json signed by this Home."
         );
         return Ok(Vec::new());
     };
@@ -379,8 +380,11 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(
             load_from_data_dir(dir.path()).unwrap_err().to_string(),
-            "Unsigned [carrier.web_gateway] settings are refused. Remove that section from config.toml or replace it with carrier/web-gateway-policy.sig.json signed by this Home."
+            "Remove the unsigned [carrier.web_gateway] section from config.toml. Web gateways require carrier/web-gateway-policy.sig.json signed by this Home."
         );
+        std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
+        assert!(load_from_data_dir(dir.path()).unwrap().is_empty());
+        assert!(!dir.path().join("carrier").join(FILE).try_exists().unwrap());
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -394,6 +398,37 @@ pub(super) mod tests {
             load_from_data_dir(dir.path()).unwrap_err().to_string(),
             "Web gateways are unavailable on this system."
         );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn web1_explains_gateway_file_permissions_and_type() -> Result<()> {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let folder = home.join("carrier");
+        let file = folder.join(FILE);
+        let load = || load_from_data_dir(home).unwrap_err().to_string();
+        write_config(home, &gateway("https://gateway.example"));
+        fs::set_permissions(&folder, Permissions::from_mode(0o755))?;
+        assert_eq!(
+            load(),
+            "Only the Home user can own and access the web settings folder."
+        );
+        fs::set_permissions(&folder, Permissions::from_mode(0o700))?;
+        fs::set_permissions(&file, Permissions::from_mode(0o644))?;
+        assert_eq!(
+            load(),
+            "Only the Home user can own and access the web settings file."
+        );
+        fs::set_permissions(&file, Permissions::from_mode(0o600))?;
+        assert_eq!(load_from_data_dir(home)?.len(), 1);
+        fs::rename(&file, home.join("original"))?;
+        fs::create_dir(&file)?;
+        fs::set_permissions(&file, Permissions::from_mode(0o700))?;
+        assert_eq!(load(), "Web settings require a regular file.");
         Ok(())
     }
 

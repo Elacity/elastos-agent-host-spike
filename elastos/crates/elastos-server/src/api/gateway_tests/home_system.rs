@@ -21244,10 +21244,18 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn web1_https_owner_journey() -> anyhow::Result<()> {
     use crate::carrier::{live_source_bootstrap_ticket as fetch, tests::web1_publisher};
+    use crate::carrier_www::{recent_refusals, WwwRefusal::PolicyUnavailable};
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     let mut source = web1_publisher(home).await;
     assert_eq!(fetch(home, &source).await, None);
+    // A missing ticket alone could also mean that TLS or DNS failed.
+    let (_, reason, _) = recent_refusals(home)
+        .into_iter()
+        .find(|(host, _, _)| host == "localhost")
+        .expect("missing refusal for the publisher");
+    assert_eq!(reason, PolicyUnavailable);
+    assert_eq!(reason.to_string(), "carrier_www_unavailable");
     save_web1_hosts(home).await?;
     assert_eq!(
         fetch(home, &source).await.as_ref(),
@@ -21260,12 +21268,20 @@ async fn web1_https_owner_journey() -> anyhow::Result<()> {
     assert_eq!(fetch(home, &source).await, None);
     source.publisher_node_id = publisher;
     let path = home.join("carrier/web-gateway-policy.sig.json");
-    let mut policy: crate::signature_envelope::EnvelopeV1 =
-        serde_json::from_slice(&std::fs::read(&path)?)?;
+    let intact = std::fs::read(&path)?;
+    let mut policy: crate::signature_envelope::EnvelopeV1 = serde_json::from_slice(&intact)?;
     let sig = &mut policy.signatures[0].sig;
     sig.replace_range(..1, if sig.starts_with('0') { "1" } else { "0" });
-    std::fs::write(path, serde_json::to_vec(&policy)?)?;
+    std::fs::write(&path, serde_json::to_vec(&policy)?)?;
     assert_eq!(fetch(home, &source).await, None);
+    assert_eq!(
+        crate::carrier::web_gateway_policy::load_from_data_dir(home)
+            .unwrap_err()
+            .to_string(),
+        "The web gateway signature is invalid."
+    );
+    std::fs::write(&path, intact)?;
+    assert_eq!(fetch(home, &source).await, Some(source.connect_ticket));
     Ok(())
 }
 

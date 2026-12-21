@@ -92,7 +92,11 @@ impl Policy {
 
 fn private(file: &File) -> anyhow::Result<()> {
     let meta = file.metadata()?;
-    ensure!(meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0);
+    ensure!(
+        meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0,
+        "Only the Home user can own and access the web settings {}.",
+        if meta.is_dir() { "folder" } else { "file" }
+    );
     Ok(())
 }
 
@@ -107,8 +111,11 @@ pub(crate) fn read_policy_bytes(dir: &Path, name: &str) -> anyhow::Result<Option
         Err(nix::errno::Errno::ENOENT) => return Ok(None),
         other => File::from(other?),
     };
+    ensure!(
+        file.metadata()?.is_file(),
+        "Web settings require a regular file."
+    );
     private(&file)?;
-    ensure!(file.metadata()?.is_file());
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
     ensure!(
