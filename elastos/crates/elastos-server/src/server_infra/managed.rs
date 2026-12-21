@@ -1,5 +1,5 @@
 //! Private managed startup. The installer owns the install record and the
-//! inherited socket pair. Home can ask only for the public identity.
+//! inherited socket pair. Home receives the public identity and helper selection.
 use crate::localhost_file_migration::StartupMarker;
 use anyhow::{ensure, Context, Result};
 use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
@@ -122,9 +122,13 @@ impl ManagedStartup {
     /// agent recovery or Auth can create ElastOS.
     pub(super) fn prepare(self, addr: &str) -> Result<PreparedStartup> {
         self.verify_request()?;
+        self.prepare_guarded("gateway", addr)
+    }
+
+    fn prepare_guarded(self, role: &str, addr: &str) -> Result<PreparedStartup> {
         let mut marker = None;
-        let host = start_host_for_agents(&self.root, "gateway", addr, |_| {
-            marker = Some(self.checked_marker(None)?);
+        let host = start_host_for_agents(&self.root, role, addr, |_| {
+            marker = Some(self.checked_marker(None)?.0);
             Ok(())
         })?;
         Ok(PreparedStartup {
@@ -139,7 +143,7 @@ impl PreparedStartup {
     /// Repeat the infrastructure check under the original guard. Only the
     /// public DID crosses the channel. The host keeps the guard for its lifetime.
     pub(super) fn serve_identity(self) -> Result<(FileLock, LocalRoots)> {
-        let marker = self.startup.checked_marker(Some(&self.marker))?;
+        let (marker, _) = self.startup.checked_marker(Some(&self.marker))?;
         let roots = self.startup.verify_roots(marker)?;
         self.startup.reply()?;
         Ok((self.host, roots))
