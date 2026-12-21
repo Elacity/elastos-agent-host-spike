@@ -334,14 +334,13 @@ pub(super) async fn cancel(
         )?;
         // Cancelling a committed sign-in revokes its session; that person's
         // cached frame shells go before any later step can fail.
-        if let Some(principal) = revoked.as_deref() {
+        let locked = if let Some(principal) = revoked.as_deref() {
             super::drop_frame_shells_for(principal).await;
-        }
-        let locked = super::super::auth_gateway::lock_wallet_when_no_owner_remains(
-            &state,
-            revoked.as_deref(),
-        )
-        .await;
+            super::super::auth_gateway::lock_wallet_when_no_owner_remains(&state, Some(principal))
+                .await
+        } else {
+            Ok(())
+        };
         let retired = gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await;
         locked.map_err(LockFailure::Cancelled)?;
         retired?;

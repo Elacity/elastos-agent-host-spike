@@ -1938,6 +1938,52 @@ async fn add_and_signin_wallet(
 }
 
 #[tokio::test]
+async fn cancelling_an_uncommitted_wallet_signin_leaves_the_locked_wallet_alone() {
+    let (_dir, root) = home();
+    wrap_home(&root, PHRASE);
+    let owner = super::passkey_authority(&root);
+    crate::auth::revoke_session_grant(&root, &owner.session_id, crate::auth::now_ts()).unwrap();
+    let (app, registry) = router(&root);
+    register(&registry, Arc::new(FailingLock)).await;
+    let (status, begin) = wallet_json(
+        &app,
+        WALLET_ORIGIN,
+        "/api/auth/wallet/signin/begin",
+        json!({
+            "connector": "wallet-metamask",
+            "address": "0x1111111111111111111111111111111111111111",
+            "chain_id": 20,
+            "browser_secret": WALLET_BROWSER
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let id = begin["ceremony_id"].as_str().unwrap();
+    let (status, cancelled) = wallet_json(
+        &app,
+        WALLET_ORIGIN,
+        "/api/auth/wallet/cancel",
+        json!({"ceremony_id": id, "browser_secret": WALLET_BROWSER}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled, json!({"status":"cancelled"}));
+    assert_eq!(
+        crate::auth::wallet_signin::inactive_attempts(&root).unwrap(),
+        [id]
+    );
+    assert_eq!(registry.sub_provider_schemes().await, ["wallet"]);
+    assert!(!crate::HomeKeyVault::is_unlocked(&root));
+    assert!(!crate::auth::load_auth_state(&root)
+        .unwrap()
+        .audit
+        .iter()
+        .any(|event| event.event_type == "auth.home.locked"));
+}
+
+#[tokio::test]
 async fn cancelling_the_last_wallet_signin_locks_the_wallet() {
     cancel_last_signin(false, false).await;
 }

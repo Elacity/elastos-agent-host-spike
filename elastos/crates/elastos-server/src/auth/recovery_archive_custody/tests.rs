@@ -25,7 +25,7 @@ fn passphrase_unlock_refuses_before_derivation_without_zeroize() -> Result<()> {
     let plain = recovery_archive_key_path(dir)?;
     let original = load_or_create_recovery_archive_key(dir)?;
     let error = unlock_home(dir).unwrap_err().to_string();
-    assert!(error.contains("passphrase-unlock") && error.contains("zeroize"));
+    assert_eq!(error, PASSPHRASE_UNLOCK_DISABLED);
     let enc = plain.with_extension("key.enc");
     assert!(!enc.try_exists()?);
     assert!(Zeroizing::new(PHRASE.to_owned())
