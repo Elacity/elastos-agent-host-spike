@@ -19,11 +19,7 @@ const CHILD: &str = "ELASTOS_TEST_REGISTRATION_ROLE";
 struct Parses(Arc<AtomicUsize>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Parses {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _: tracing_subscriber::layer::Context<'_, S>,
-    ) {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         if event.metadata().target() == "elastos_identity::registration_key" {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
@@ -205,8 +201,7 @@ async fn registration_rs256_and_verification_flags() {
         attestation.extend_from_slice(&(data.len() as u16).to_be_bytes());
         attestation.extend(data);
         reply.response.attestation_object = B64.encode(attestation);
-        let local =
-            IdentityManager::verify_registration_candidate(&reply, RP, ORIGIN, &challenge);
+        let local = IdentityManager::verify_registration_candidate(&reply, RP, ORIGIN, &challenge);
         let actual = verify(&client, "rsa", &challenge, reply).await;
         if flags == 0x45 {
             let verified = actual.unwrap();
@@ -418,9 +413,8 @@ mod enrollment {
         let request = enrollment(Purpose::FirstOwner);
         let challenge = client.begin_enrollment(request.clone()).await.unwrap();
         let bytes = serde_json::to_vec(&response(&challenge, true)).unwrap();
-        let submit = || {
-            client.finish_enrollment(request.clone(), serde_json::from_slice(&bytes).unwrap())
-        };
+        let submit =
+            || client.finish_enrollment(request.clone(), serde_json::from_slice(&bytes).unwrap());
         let first = submit().await.unwrap();
         assert_eq!(
             serde_json::to_value(first)
@@ -487,8 +481,7 @@ mod enrollment {
             assert!(runtime
                 .admit(handle, request, digest, |_| panic!("handle reused"))
                 .is_err());
-            let saved: Verified =
-                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let saved: Verified = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert_eq!(key, saved.candidate().credential);
             let mut expected = before;
             expected.push(key);
@@ -503,8 +496,7 @@ mod enrollment {
         id: &[u8],
     ) -> (Handle, [u8; 32]) {
         let challenge = runtime.begin(request).unwrap();
-        let reply =
-            crate::auth::passkey_attestation_with_id_for_test(&challenge, RP, ORIGIN, id);
+        let reply = crate::auth::passkey_attestation_with_id_for_test(&challenge, RP, ORIGIN, id);
         let handle = runtime.verify(request.clone(), &reply).unwrap();
         assert!(runtime.verify(request.clone(), &reply).is_err());
         (

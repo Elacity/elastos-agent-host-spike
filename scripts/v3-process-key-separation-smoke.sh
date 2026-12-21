@@ -4,7 +4,7 @@
 # start when Runtime cannot take custody of the installed key.
 set -eu
 exec python3 -IB - "$0" "$@" <<'PY'
-import contextlib, json, os, re, runpy, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import contextlib, json, os, re, runpy, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 
 if len(sys.argv) != 5:
@@ -52,7 +52,11 @@ SWAP(w_open, open); SWAP(w_openat, openat);
 
 
 def environment(home):
-    return dict(HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin")
+    # A page is refused while a folder above the install changes, so temporary
+    # files get their own folder.
+    scratch = home / "tmp"
+    scratch.mkdir(exist_ok=True)
+    return dict(HOME=str(home), TMPDIR=str(scratch), PATH="/usr/bin:/bin")
 
 
 @contextlib.contextmanager
@@ -61,7 +65,8 @@ def process(args, **options):
     try:
         yield child
     finally:
-        with contextlib.suppress(ProcessLookupError):
+        # macOS reports a group with only exited processes as not permitted.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(child.pid, signal.SIGKILL)
         child.wait(timeout=5)
 
@@ -123,18 +128,23 @@ def wait_page(child, seconds=180):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         assert child.poll() is None, f"Home exited with {child.returncode} before it answered"
-        with contextlib.suppress(OSError):
+        try:
             with urllib.request.urlopen(URL, timeout=120) as page:
                 assert page.status == 200
                 return page.read()
-        time.sleep(0.2)
+        except urllib.error.HTTPError as error:
+            raise AssertionError(f"Home answered {error.code}: {error.read(500)!r}") from None
+        except OSError:
+            time.sleep(0.2)
     raise AssertionError("Home did not answer")
 
 
 def tree():
-    rows = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, check=True).stdout
-    return [(int(pid), int(parent), command) for pid, parent, command in
-            (row.split(maxsplit=2) for row in rows.splitlines() if len(row.split(maxsplit=2)) == 3)]
+    """Running processes. One that exited but was not collected is gone."""
+    rows = subprocess.run(["ps", "-axo", "pid=,ppid=,state=,command="],
+                          capture_output=True, text=True, check=True).stdout
+    found = [row.split(maxsplit=3) for row in rows.splitlines()]
+    return [(int(row[0]), int(row[1]), row[3]) for row in found if len(row) == 4 and row[2][0] != "Z"]
 
 
 def home_children(binary, parent=None):

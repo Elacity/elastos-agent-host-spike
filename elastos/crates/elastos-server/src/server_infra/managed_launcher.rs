@@ -149,7 +149,6 @@ struct Admitted {
 /// Open the installed key and compare it with the installer's record.
 async fn admit(local: Peer, links: Links, install: VerifiedInstall<'_>) -> Result<Admitted> {
     links.check_peers(local)?;
-    links.bound_requests()?;
     // Runtime waits on this stream between requests. Home's exit ends the wait.
     links.credentials.stream.set_read_timeout(None)?;
     let VerifiedInstall { id, root, did } = install;
@@ -355,7 +354,6 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
     // This process refuses every key file before opening it.
     elastos_identity::enter_managed_home();
     links.check_peers(local)?;
-    links.bound_requests()?;
     let (home, identity) =
         prepare_home(local, links.check, links.decrypt, links.localhost, root).await?;
     elastos_identity::install_managed_home_did(identity.did())?;
@@ -462,7 +460,7 @@ mod tests {
 
     fn pair() -> (Links, Links) {
         let (runtime, home) = channel::pairs(RUNTIME, HOME).unwrap();
-        // Keep a stalled test finite even if the production read limit is removed.
+        // A stalled test should not wait for the full production limit.
         for end in runtime.each().into_iter().chain(home.each()) {
             end.stream
                 .set_read_timeout(Some(Duration::from_secs(1)))
@@ -493,7 +491,6 @@ mod tests {
 
     async fn home(links: Links, root: &Path) -> Result<(HomeStart, String)> {
         links.check_peers(HOME)?;
-        links.bound_requests()?;
         prepare_home(HOME, links.check, links.decrypt, links.localhost, root)
             .await
             .map(|(home, identity)| (home, identity.did().to_owned()))
@@ -501,20 +498,20 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_home_request_has_bounded_socket_io() {
+        let limit = Some(Duration::from_secs(5));
+        let (runtime, theirs) = channel::pairs(RUNTIME, HOME).unwrap();
+        for end in runtime.each().into_iter().chain(theirs.each()) {
+            assert_eq!(end.stream.read_timeout().unwrap(), limit);
+            assert_eq!(end.stream.write_timeout().unwrap(), limit);
+        }
         let root = tempfile::tempdir().unwrap();
         let (_runtime, links) = pair();
-        let sockets = links.each().map(|end| end.stream.try_clone().unwrap());
         let error = home(links, root.path()).await.err().unwrap();
         use std::io::ErrorKind::{TimedOut, WouldBlock};
         assert!(matches!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             TimedOut | WouldBlock
         ));
-        let limit = Some(Duration::from_secs(5));
-        for socket in sockets {
-            assert_eq!(socket.read_timeout().unwrap(), limit);
-            assert_eq!(socket.write_timeout().unwrap(), limit);
-        }
     }
 
     #[tokio::test]

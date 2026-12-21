@@ -6,7 +6,8 @@ use elastos_server::managed::{Peer, Role};
 use serde::{Deserialize, Serialize};
 use std::{
     num::NonZeroU64,
-    os::fd::{AsRawFd, FromRawFd, RawFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd, RawFd},
+    os::unix::fs::FileTypeExt,
     os::unix::net::UnixStream,
     path::Path,
     time::Duration,
@@ -82,16 +83,6 @@ impl Links {
                 Role::Home => Peer::check_pair(end.peer, local),
             })
     }
-
-    /// Bound each blocking request on both ends before the exchange starts.
-    pub(super) fn bound_requests(&self) -> Result<()> {
-        let limit = Some(Duration::from_secs(5));
-        for end in self.each() {
-            end.stream.set_read_timeout(limit)?;
-            end.stream.set_write_timeout(limit)?;
-        }
-        Ok(())
-    }
 }
 
 /// A new pair of roles. A stream from an earlier start cannot match it.
@@ -110,8 +101,16 @@ pub(super) fn generation(install: NonZeroU64) -> Result<(Peer, Peer)> {
 
 pub(super) fn pairs(runtime: Peer, home: Peer) -> Result<(Links, Links)> {
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    // Bound each blocking request on both ends before the exchange starts. The
+    // limits stay with the socket, and Home cannot set them after exec: macOS
+    // refuses that on a stream whose other end is already closed.
+    let limit = Some(Duration::from_secs(5));
     for _ in 0..COUNT {
         let (a, b) = UnixStream::pair()?;
+        for end in [&a, &b] {
+            end.set_read_timeout(limit)?;
+            end.set_write_timeout(limit)?;
+        }
         ours.push(a);
         theirs.push(b);
     }
@@ -188,11 +187,88 @@ pub(super) fn inherited() -> Result<Option<(Peer, Links)>> {
         .map(|fd| unsafe { UnixStream::from_raw_fd(fd) })
         .collect();
     for stream in &streams {
-        stream.peer_addr().context(refused)?;
+        // Runtime may already have closed an end it does not need, and macOS
+        // then refuses socket queries. The descriptor's type stays readable.
+        let file = std::fs::File::from(stream.as_fd().try_clone_to_owned()?);
+        ensure!(file.metadata()?.file_type().is_socket(), refused);
     }
     let runtime = Peer {
         role: Role::Runtime,
         ..home
     };
     Ok(Some((home, Links::new(runtime, streams)?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::IntoRawFd;
+
+    // The variable belongs to the whole process, so give the check its own.
+    #[test]
+    fn home_accepts_a_closed_stream_and_refuses_other_descriptors() {
+        const CASE: &str = "ELASTOS_TEST_INHERITED_CASE";
+        let runtime = Peer {
+            install: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+            role: Role::Runtime,
+        };
+        let home = Peer {
+            role: Role::Home,
+            ..runtime
+        };
+        let Some(case) = std::env::var_os(CASE) else {
+            for case in ["closed", "file", "few", "repeated", "runtime"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        &format!(
+                            "{}::home_accepts_a_closed_stream_and_refuses_other_descriptors",
+                            module_path!().split_once("::").unwrap().1
+                        ),
+                    ])
+                    .env(CASE, case)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{case}");
+            }
+            return;
+        };
+        let (ours, theirs) = pairs(runtime, home).unwrap();
+        // Keep the descriptors open but unowned, as they are after exec.
+        let mut streams: Vec<RawFd> = theirs
+            .each()
+            .map(|end| end.stream.try_clone().unwrap().into_raw_fd())
+            .to_vec();
+        drop((ours, theirs));
+        let mut sender = home;
+        match case.to_str().unwrap() {
+            "closed" => {}
+            "file" => {
+                streams[2] = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+            }
+            "few" => {
+                streams.pop();
+            }
+            "repeated" => streams[1] = streams[0],
+            "runtime" => sender = runtime,
+            other => panic!("{other}"),
+        }
+        let value = serde_json::to_string(&Inherited {
+            home: sender,
+            streams,
+        });
+        std::env::set_var(INHERITED, value.unwrap());
+        let result = inherited();
+        if case == "closed" {
+            let (local, links) = result.unwrap().unwrap();
+            assert_eq!(local, home);
+            links.check_peers(home).unwrap();
+        } else {
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                "Home was not started by its Runtime. Open Home again."
+            );
+        }
+    }
 }

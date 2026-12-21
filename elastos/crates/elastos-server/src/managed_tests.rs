@@ -361,4 +361,6 @@ fn named_protocol_default(file: &syn::File, path: &str) -> Option<serde_json::Va
 library_only! {
     #[cfg(unix)]
     pub(crate) mod registration;
+    #[cfg(unix)]
+    mod key_free_home;
 }
