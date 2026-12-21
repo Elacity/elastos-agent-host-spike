@@ -762,11 +762,11 @@ impl CapabilityManager {
     ///
     /// All tokens with epoch < new_epoch will be rejected.
     /// Returns the new epoch.
-    pub fn revoke_all(&self, reason: &str) -> u64 {
+    pub fn revoke_all(&self, reason: &str) -> io::Result<u64> {
         let old_epoch = self.store.current_epoch();
-        let new_epoch = self.store.advance_epoch();
+        let new_epoch = self.store.advance_epoch()?;
         self.audit_log.epoch_advance(old_epoch, new_epoch, reason);
-        new_epoch
+        Ok(new_epoch)
     }
 
     /// Replace both files before publishing either value in memory.
@@ -967,7 +967,7 @@ mod tests {
         );
 
         // Advance epoch (mass revocation)
-        manager.revoke_all("test revocation");
+        manager.revoke_all("test revocation").unwrap();
 
         // Token should now be invalid
         let result = manager
@@ -1070,7 +1070,7 @@ mod tests {
             .validate_recurring(&fresh, "principal", Action::Message, &resource, None, false)
             .await
             .is_ok());
-        manager.revoke_all("epoch");
+        manager.revoke_all("epoch").unwrap();
         assert!(matches!(
             manager
                 .validate_recurring(&fresh, "principal", Action::Message, &resource, None, false)
@@ -1149,7 +1149,7 @@ mod tests {
             )
         };
         let old_epoch = grant(None, None);
-        manager.revoke_all("rotate");
+        manager.revoke_all("rotate").unwrap();
         let live = grant(None, None);
         let once = grant(Some(1), None);
         assert!(
@@ -1729,7 +1729,7 @@ mod tests {
         }
 
         // Advance epoch to invalidate all tokens
-        manager.revoke_all("epoch advance test");
+        manager.revoke_all("epoch advance test").unwrap();
 
         let mut successes = 0;
         let mut revoked = 0;
@@ -1893,29 +1893,64 @@ mod tests {
         )
     }
 
-    #[test]
-    fn rotation_write_failure_preserves_authority() {
+    #[cfg(any(not(unix), elastos_unsupported_os_check))]
+    #[tokio::test]
+    async fn unsupported_platform_refuses_capability_writes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let mut mgr = rotation_manager(root, CapabilityStore::new());
+        let path = root.join("capability_store");
+        let store = CapabilityStore::with_persistence(&path).await.unwrap();
+        let mut mgr = rotation_manager(root, store);
         let before = mgr.public_key_bytes();
-        std::fs::create_dir_all(root.join("capability_store/epoch")).unwrap();
-        let _result = mgr.rotate_signing_key(root, "test");
+        let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            "This platform cannot safely replace the capability key or epoch."
+        );
+        for error in [
+            mgr.revoke_all("test").unwrap_err(),
+            mgr.store.persist().await.unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
         assert_eq!(mgr.public_key_bytes(), before);
         assert_eq!(mgr.current_epoch(), 0);
-        assert_eq!(
-            rotation_manager(root, CapabilityStore::new()).public_key_bytes(),
-            before
-        );
+        assert!(!path.join("epoch").exists());
     }
 
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn rotation_write_failure_preserves_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("capability_store");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("epoch"), b"7").unwrap();
+        let open = || CapabilityStore::with_persistence(&path);
+        let mut mgr = rotation_manager(root, open().await.unwrap());
+        let before = mgr.public_key_bytes();
+        super::super::store::READ_ONLY_STAGE.set(true);
+        let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        assert_eq!(mgr.public_key_bytes(), before);
+        assert_eq!(mgr.current_epoch(), 7);
+        let restarted = rotation_manager(root, open().await.unwrap());
+        assert_eq!(restarted.public_key_bytes(), before);
+        assert_eq!(restarted.current_epoch(), 7);
+        assert_eq!(root.read_dir().unwrap().count(), 2);
+        assert_eq!(path.read_dir().unwrap().count(), 1);
+        assert!(directory(&path).unwrap().try_lock().is_ok());
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn rotation_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let path = root.join("capability_store");
         let store = CapabilityStore::with_persistence(&path).await.unwrap();
-        assert_eq!(store.advance_epoch(), 1);
+        assert_eq!(store.advance_epoch().unwrap(), 1);
         let mut mgr = rotation_manager(root, CapabilityStore::new());
         let file = ResourceId::new("localhost://Users/self/Documents/test.txt");
         let grant = |m: &CapabilityManager| {
@@ -1928,7 +1963,7 @@ mod tests {
             )
         };
         let old = grant(&mgr);
-        let _result = mgr.rotate_signing_key(root, "test");
+        mgr.rotate_signing_key(root, "test").unwrap();
         let fresh = grant(&mgr);
         assert_eq!(std::fs::read(path.join("epoch")).unwrap(), b"2");
         store.persist().await.unwrap(); // Simulate shutdown of the old Runtime.
@@ -1950,7 +1985,7 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn rotation_refuses_key_symlink() {
         let dir = tempfile::tempdir().unwrap();
@@ -1961,7 +1996,9 @@ mod tests {
         std::fs::rename(&key, &target).unwrap();
         std::os::unix::fs::symlink(&target, &key).unwrap();
         let before = mgr.public_key_bytes();
-        let _result = mgr.rotate_signing_key(root, "test");
+        let error = mgr.rotate_signing_key(root, "test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "Expected a regular signing key file");
         assert_eq!(mgr.public_key_bytes(), before);
         assert!(key.is_symlink());
         assert_eq!(
@@ -1974,7 +2011,7 @@ mod tests {
         assert!(!root.join("capability_store").exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn rotation_replaces_inode_with_private_file() {
         use std::os::unix::fs::MetadataExt;
@@ -1983,12 +2020,13 @@ mod tests {
         let mut mgr = rotation_manager(root, CapabilityStore::new());
         let key = root.join("signing_key");
         let original = std::fs::File::open(&key).unwrap();
-        let _result = mgr.rotate_signing_key(root, "test");
+        mgr.rotate_signing_key(root, "test").unwrap();
         let new = key.metadata().unwrap();
         assert_ne!(original.metadata().unwrap().ino(), new.ino());
         assert_eq!(new.mode() & 0o777, 0o600);
     }
 
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn rotation_refuses_bad_epoch_and_busy_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -2001,7 +2039,13 @@ mod tests {
         lock.try_lock().unwrap();
         let error = mgr.rotate_signing_key(root, "test").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(mgr.revoke_all("test"), 0);
+        let error = mgr.revoke_all("test").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(mgr.current_epoch(), 0);
+        assert!(mgr
+            .audit_log()
+            .recent_events_filtered(1, Some("epoch_advance"))
+            .is_empty());
         drop(lock);
         fs::create_dir(path.join("epoch")).unwrap();
         let error = mgr.rotate_signing_key(root, "test").unwrap_err();
@@ -2040,6 +2084,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn rotation_rolls_back_after_rename() {
         let dir = tempfile::tempdir().unwrap();

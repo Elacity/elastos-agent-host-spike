@@ -340,19 +340,29 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
 }
 
 pub fn run_emergency(cmd: EmergencyCommand) -> anyhow::Result<()> {
+    run_emergency_at(cmd, &elastos_server::sources::default_data_dir())
+}
+
+fn run_emergency_at(cmd: EmergencyCommand, data_dir: &std::path::Path) -> anyhow::Result<()> {
     match cmd {
         EmergencyCommand::Rotate { reason } => {
-            let data_dir = elastos_server::sources::default_data_dir();
-            std::fs::create_dir_all(&data_dir)?;
+            use anyhow::Context;
+            // Refuse before load_or_generate can create an initial key.
+            anyhow::ensure!(
+                cfg!(all(unix, not(elastos_unsupported_os_check))),
+                "This platform cannot safely rotate the capability signing key."
+            );
+            std::fs::create_dir_all(data_dir).context("Home could not open its data directory.")?;
 
             let store = Arc::new(capability::CapabilityStore::new());
             let audit_log = Arc::new(primitives::audit::AuditLog::new());
             let metrics = Arc::new(primitives::metrics::MetricsManager::new());
             let mut mgr = capability::CapabilityManager::load_or_generate(
-                &data_dir, store, audit_log, metrics,
+                data_dir, store, audit_log, metrics,
             );
 
-            let new_pub = mgr.rotate_signing_key(&data_dir, &reason)?;
+            let new_pub = mgr.rotate_signing_key(data_dir, &reason)
+                .context("Key rotation failed. Check the Home data directory and capability store before retrying.")?;
             println!("Signing key rotated.");
             println!("  New public key: {}", hex::encode(new_pub));
             println!("  Epoch advanced: all prior tokens invalidated.");
@@ -363,4 +373,25 @@ pub fn run_emergency(cmd: EmergencyCommand) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[test]
+fn emergency_refuses_before_creating_a_key() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("Home");
+    let expected = if cfg!(all(unix, not(elastos_unsupported_os_check))) {
+        std::fs::write(&data, b"existing file").unwrap();
+        "Home could not open its data directory."
+    } else {
+        "This platform cannot safely rotate the capability signing key."
+    };
+    let error = run_emergency_at(
+        EmergencyCommand::Rotate {
+            reason: "test".into(),
+        },
+        &data,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), expected);
+    assert!(!data.is_dir());
 }

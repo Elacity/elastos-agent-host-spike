@@ -14,14 +14,41 @@ use tokio::sync::RwLock;
 
 use super::token::TokenId;
 
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
 pub(super) fn directory(path: &Path) -> io::Result<fs::File> {
-    let mut options = fs::File::options();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(any(not(unix), elastos_unsupported_os_check))]
+pub(super) fn directory(_: &Path) -> io::Result<fs::File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "This platform cannot safely replace the capability key or epoch.",
+    ))
+}
+
+#[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
+thread_local! {
+    pub(super) static READ_ONLY_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(all(test, unix, not(elastos_unsupported_os_check))))]
+fn open_stage(path: &Path, options: &fs::OpenOptions) -> io::Result<fs::File> {
+    options.open(path)
+}
+
+#[cfg(all(test, unix, not(elastos_unsupported_os_check)))]
+fn open_stage(path: &Path, options: &fs::OpenOptions) -> io::Result<fs::File> {
+    let file = options.open(path)?;
+    // Exercise a real write error even for a privileged test runner.
+    if READ_ONLY_STAGE.replace(false) {
+        return fs::File::open(path);
     }
-    options.read(true).open(path)
+    Ok(file)
 }
 
 pub(super) fn stage(dir: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
@@ -32,8 +59,8 @@ pub(super) fn stage(dir: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempF
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = tempfile::Builder::new().make_in(dir, |path| options.open(path))?;
-    file.write_all(bytes)?;
+    let mut file = tempfile::Builder::new().make_in(dir, |path| open_stage(path, &options))?;
+    file.as_file_mut().write_all(bytes)?;
     file.as_file().sync_all()?;
     Ok(file)
 }
@@ -72,9 +99,11 @@ fn read_epoch(dir: &Path) -> io::Result<u64> {
 }
 
 pub(super) fn next_epoch(value: u64) -> io::Result<u64> {
-    value
-        .checked_add(1)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Capability epoch exhausted"))
+    value.checked_add(1).ok_or_else(exhausted_epoch)
+}
+
+fn exhausted_epoch() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Capability epoch exhausted")
 }
 
 /// Capability store - manages token state
@@ -155,16 +184,14 @@ impl CapabilityStore {
     }
 
     /// Advance the epoch only after the revocation is durable.
-    pub fn advance_epoch(&self) -> u64 {
-        let Some(path) = &self.storage_path else {
-            let epoch = self.current_epoch().saturating_add(1);
-            self.set_epoch(epoch);
-            return epoch;
-        };
-        self.save_epoch(path, true).unwrap_or_else(|e| {
-            tracing::error!("Failed to persist capability epoch: {e}");
-            self.current_epoch()
-        })
+    pub fn advance_epoch(&self) -> io::Result<u64> {
+        if let Some(path) = &self.storage_path {
+            return self.save_epoch(path, true);
+        }
+        self.epoch
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+            .map(|old| old + 1)
+            .map_err(|_| exhausted_epoch())
     }
 
     /// Set the epoch to a specific value (for initialization/loading)
@@ -242,7 +269,12 @@ impl CapabilityStore {
     /// Load state from disk
     async fn load_state(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
-            self.set_epoch(read_epoch(path)?);
+            let epoch = read_epoch(path).map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => io::Error::new(e.kind(),
+                    "Invalid capability epoch. Keep Home stopped and restore the latest verified epoch for this Home."),
+                _ => e,
+            })?;
+            self.set_epoch(epoch);
 
             // Load revoked tokens
             let revoked_path = path.join("revoked_tokens");
@@ -299,6 +331,7 @@ impl Default for CapabilityStore {
 mod tests {
     use super::*;
 
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn persistence_reports_a_failed_revocation_list_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -310,13 +343,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn startup_refuses_damaged_epoch_until_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epoch");
+        let open = || CapabilityStore::with_persistence(dir.path());
+        assert_eq!(open().await.unwrap().current_epoch(), 0);
+        for damaged in [b"".as_slice(), b"12x", &[0xff], b"18446744073709551616"] {
+            fs::write(&path, damaged).unwrap();
+            let error = open().await.err().expect("refuse damaged epoch");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "Invalid capability epoch. Keep Home stopped and restore the latest verified epoch for this Home.");
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+        }
+        fs::write(&path, b"42\r\n").unwrap();
+        let restored = open().await.unwrap();
+        assert_eq!(restored.current_epoch(), 42);
+        assert!(!restored.is_epoch_valid(41));
+    }
+
+    #[test]
+    fn memory_epoch_exhaustion_refuses_revocation() {
+        let store = CapabilityStore::new();
+        store.set_epoch(u64::MAX);
+        let error = store.advance_epoch().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "Capability epoch exhausted");
+        assert_eq!(store.current_epoch(), u64::MAX);
+    }
+
     #[test]
     fn test_epoch() {
         let store = CapabilityStore::new();
 
         assert_eq!(store.current_epoch(), 0);
 
-        let new_epoch = store.advance_epoch();
+        let new_epoch = store.advance_epoch().unwrap();
         assert_eq!(new_epoch, 1);
         assert_eq!(store.current_epoch(), 1);
 
@@ -352,6 +414,7 @@ mod tests {
         assert!(store.is_token_revoked(&token_id).await);
     }
 
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn test_persistence() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -361,8 +424,8 @@ mod tests {
             let store = CapabilityStore::with_persistence(temp_dir.path())
                 .await
                 .unwrap();
-            store.advance_epoch();
-            store.advance_epoch();
+            store.advance_epoch().unwrap();
+            store.advance_epoch().unwrap();
 
             let token_id = TokenId::from_bytes([1u8; 16]);
             store.revoke_token(token_id).await.unwrap();
