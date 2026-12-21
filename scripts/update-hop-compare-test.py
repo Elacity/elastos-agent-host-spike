@@ -1290,6 +1290,32 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertTrue(any(item["pid"] == 31000 for item in result["ended"]))
 
     @patch.object(observer, "cli_process_identity", new=cleanup_test_identity)
+    def test_failed_cleanup_drains_only_matching_gateway_groups(self):
+        manager = observer.CliProcesses(self.root)
+        home = self.root / "homes/initial-home"
+        data = home / observer.CLI_DATA
+        records = data / "gateway-owned-runtimes/generation"
+        records.mkdir(parents=True)
+        rows = [{"pid": pid, "parent": 1, "group": group, "command": "/proc/self/fd/9"}
+                for pid, group in ((31000, 31000), (31001, 31000), (32000, 32000), (33000, 33001))]
+        for pid, start in ((31000, "fixture:31000"), (32000, "old"), (33000, "fixture:33000")):
+            self.write_private(records / f"{pid}.json", {
+                "pid": pid, "process_start": start, "coords_path": str(data / f"child-{pid}.json")})
+
+        def kill(pid, sig):
+            if sig == observer.signal.SIGKILL:
+                rows[:] = [row for row in rows if row["pid"] != pid]
+
+        with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
+             patch.object(observer.os, "killpg") as groups, patch.object(observer.os, "kill", side_effect=kill) as pids, \
+             patch.object(observer.time, "sleep"):
+            result = manager.cleanup(failed_homes=[home])
+        self.assertEqual(groups.call_args_list, [unittest.mock.call(31000, sig)
+                                                for sig in (observer.signal.SIGTERM, observer.signal.SIGKILL)])
+        self.assertEqual({call.args[0] for call in pids.call_args_list}, {31000, 31001})
+        self.assertEqual(result["remaining_pids"], [])
+
+    @patch.object(observer, "cli_process_identity", new=cleanup_test_identity)
     def test_cleanup_does_not_signal_recycled_historic_process_groups(self):
         class Exited:
             pid, returncode = 30000, 0
@@ -2037,7 +2063,7 @@ class CliFixtureTests(unittest.TestCase):
     def test_initial_home_matches_signed_controller_live_generation_and_private_attach(self):
         home, directory, process, status, identities, executables, response = self.initial_home_fixture("http://[::1]:8090/home/")
         observer.cli_admit_home_support(self.root, self.manifest)
-        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
         with patch.object(observer, "cli_process_identity", side_effect=identities.get), \
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
@@ -2073,6 +2099,45 @@ class CliFixtureTests(unittest.TestCase):
         self.assertNotIn("attach_secret", json.dumps(proof))
         self.assertNotIn("private fixture token", json.dumps(proof))
 
+    def test_initial_home_cleanup_tracks_orphan_gateway_by_birth(self):
+        home, _, process, status, identities, executables, response = self.initial_home_fixture()
+        host = identities[status["host_pid"]]
+        pid = host["pid"]
+        for image in ("/proc/self/fd/9", "/tmp/elastos-exec-AbC123/executable"):
+            for outcome in ("exited", "survived", "reused"):
+                manager = observer.CliProcesses(self.root)
+                rows = []
+                with self.subTest(image=image, outcome=outcome), \
+                     patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+                     patch.object(observer, "cli_process_executable", side_effect=executables.get), \
+                     patch.object(observer, "cli_home_response", side_effect=response), \
+                     patch.object(observer, "lock_state", return_value="held"), \
+                     patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
+                     patch.object(observer.os, "killpg") as groups, patch.object(observer.os, "kill") as signals, \
+                     patch.object(observer.time, "sleep"):
+                    observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
+                    rows.append({"pid": pid, "parent": 1, "group": pid, "command": image + " home --browser"})
+                    orphan = dict(host, parent=1)
+                    if outcome == "reused":
+                        orphan["start"] = "different"
+                    if outcome == "exited":
+                        groups.side_effect = lambda *args: rows.clear()
+                    with patch.dict(identities, {pid: orphan}):
+                        result = manager.cleanup()
+                    if outcome == "reused":
+                        groups.assert_not_called()
+                        signals.assert_not_called()
+                        self.assertIn({"pid": pid, "reason": "process identity changed"}, result["ended"])
+                    else:
+                        groups.assert_any_call(pid, observer.signal.SIGTERM)
+                    if outcome == "survived":
+                        groups.assert_called_with(pid, observer.signal.SIGKILL)
+                        self.assertEqual(result["remaining_pids"], [pid])
+                        self.assertEqual(result["errors"], ["owned fixture process remains"])
+                    else:
+                        self.assertEqual(result["remaining_pids"], [])
+                        self.assertEqual(result["errors"], [])
+
     def test_initial_home_probe_binds_the_no_open_choice(self):
         home, directory, process, status, identities, executables, response = self.initial_home_fixture()
         path = directory / "update-controller/receipt.json"
@@ -2086,8 +2151,8 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
             # The option stays in the existing args field and is bound by the launch hash.
-            proof = observer.cli_observe_initial_home(SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock()), self.manifest,
-                                                      home, process, status, no_open=True)
+            manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
+            proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status, no_open=True)
             self.assertTrue(proof["authenticated_health"])
             with self.assertRaisesRegex(ValueError, "launch receipt differs"):
                 observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest,
@@ -2190,7 +2255,7 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_initial_home_accepts_held_macos_controller_and_host_copies(self):
         home, _, process, status, identities, _, response = self.initial_home_fixture()
-        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
         root = self.root / "Temp space: 🍎"
         alias = self.root / "alias"
         alias.symlink_to(root)
@@ -2203,11 +2268,12 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_home_response", side_effect=response):
             proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
         self.assertTrue(proof["authenticated_health"])
+        self.assertEqual(manager.providers, {45002: identities[45002]["start"]})
         manager.observe_providers.assert_called_once_with(45002)
 
     def test_initial_home_refuses_invalid_private_copy_before_attach(self):
         home, _, process, status, identities, installed, _ = self.initial_home_fixture()
-        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(roots={}, providers={}, observe_providers=unittest.mock.Mock())
         paths = dict(installed)
 
         def refused(pid, path):
@@ -2297,6 +2363,7 @@ class CliFixtureTests(unittest.TestCase):
                 refused(45002, image)
             attach.assert_not_called()
             manager.observe_providers.assert_not_called()
+            self.assertEqual(manager.providers, {})
             self.assertEqual(manager.roots, {})
 
     def test_system_restarts_match_each_macos_copy_to_its_release(self):
@@ -2308,13 +2375,16 @@ class CliFixtureTests(unittest.TestCase):
         runtime_log.touch()
         stage = self.root / "home-system"
         browser = SimpleNamespace(poll=lambda: None)
+        crashes = unittest.mock.Mock()
         def spawn(*args):
             for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "updated", "data-cutover",
                          "refused", "installer-required", "post-update-item", "tampered-offer", "installer-offer",
                          "next-offer", "next-updated"):
                 observer.write(stage / (name + ".json"), {})
             return browser
-        manager = SimpleNamespace(output=self.root, roots={}, spawn=spawn, observe_providers=unittest.mock.Mock())
+        manager = SimpleNamespace(output=self.root, roots={}, spawn=spawn, observe_providers=unittest.mock.Mock(),
+                                  command=unittest.mock.Mock(return_value={"exit": 0}),
+                                  text=unittest.mock.Mock(return_value="elastos " + self.manifest["new"]["version"] + "\n"))
         def observe(release):
             if release in ("cutover", "next"):
                 binary.write_bytes(b"new" if release == "cutover" else b"next")
@@ -2337,7 +2407,10 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_install_gateway"), patch.object(observer, "source_for_home", side_effect=lambda home:
                  {"installed_version": self.manifest[binary.read_text()]["version"]}):
             proof, _ = observer.cli_home_system_journey(manager, self.manifest, home, lambda phase: None,
-                                                        self.root, observe, lambda: None)
+                                                        self.root, observe, lambda: None, crashes)
+        crashes.assert_called_once_with(unittest.mock.ANY)
+        manager.command.assert_called_once_with([str(binary), "--version"], unittest.mock.ANY, home, "cutover-version")
+        manager.text.assert_called_once_with("cutover-version")
         self.assertEqual(proof["host"], identities[45002])
         self.assertEqual(samples.call_args_list, [unittest.mock.call(45002)] * 2)
 
@@ -2500,7 +2573,7 @@ class CliFixtureTests(unittest.TestCase):
             captured.append((argv, env, cwd, label))
             self.installed_metadata_fixture(home)
             return process
-        manager = SimpleNamespace(roots={}, spawn=spawn, observe_providers=unittest.mock.Mock(),
+        manager = SimpleNamespace(roots={}, providers={}, spawn=spawn, observe_providers=unittest.mock.Mock(),
                                   signal_process=lambda pid, sig, group=False: observer.os.killpg(pid, sig))
         real_observe = observer.cli_observe_initial_home
         def observe(*args):
@@ -2628,6 +2701,30 @@ class CliFixtureTests(unittest.TestCase):
                     self.assertIn("CI controller diagnostic is unavailable", str(raised.exception))
                 killed.assert_called_once()
 
+    def test_private_json_reopens_replaced_checkpoints_at_most_three_times(self):
+        real_fstat = os.fstat
+        replacement = self.root / "next.tmp"
+        for relative in ("update-controller/status.json", ".elastos.update-journal.json"):
+            path = self.root / relative
+            path.parent.mkdir(exist_ok=True)
+            for changes, mode in ((2, 0o600), (3, 0o600), (1, 0o644)):
+                self.write_private(path, {"version": 0})
+
+                def publish(fd):
+                    if checked.call_count <= changes:
+                        self.write_private(replacement, {"version": checked.call_count})
+                        replacement.chmod(mode)
+                        replacement.replace(path)
+                    return real_fstat(fd)
+
+                with self.subTest(path=relative, changes=changes, mode=mode), patch.object(os, "fstat", side_effect=publish) as checked:
+                    if changes == 2:
+                        self.assertEqual(observer.cli_private_json(path), {"version": 2})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "ownership"):
+                            observer.cli_private_json(path)
+                    self.assertEqual(checked.call_count, min(changes + 1, 3))
+
     def test_controller_replaces_status_between_open_and_fstat(self):
         directory = self.root / "update-controller"
         directory.mkdir()
@@ -2655,6 +2752,29 @@ class CliFixtureTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "ownership"):
                             observer.cli_private_json(path)
                     self.assertEqual(opened.call_count, 2)
+
+    def test_private_json_refuses_replaced_non_checkpoint_without_retry(self):
+        real_fstat = os.fstat
+        for relative in ("status.json", "update-controller/active-request.json", "host-process.lock",
+                         "update-controller/STATUS.JSON", "update-controller/Status.json",
+                         "update-controllers/status.json", "updateController/status.json",
+                         ".elastos.update-journals.json", ".elastos.updateJournal.json",
+                         ".elastos.update-journal.json?", ".elastos.update-journal.json#"):
+            path = self.root / relative
+            path.parent.mkdir(exist_ok=True)
+            self.write_private(path, {"version": 0})
+            replacement = self.root / "next.tmp"
+            self.write_private(replacement, {"version": 1})
+
+            def publish(fd):
+                if replacement.exists():
+                    replacement.replace(path)
+                return real_fstat(fd)
+
+            with self.subTest(path=relative), patch.object(os, "fstat", side_effect=publish) as checked:
+                with self.assertRaisesRegex(ValueError, "^private Home record ownership or bound differs$"):
+                    observer.cli_private_json(path, private=relative != "host-process.lock")
+                self.assertEqual(checked.call_count, 1)
 
     def test_initial_home_response_and_private_records_keep_their_bounds(self):
         with patch.object(observer.urllib.request, "build_opener") as opener:
@@ -3426,7 +3546,19 @@ class CliFixtureTests(unittest.TestCase):
                 for name in ("before", "rollback", "cutover", "next", "undo")}
         data["undo"].update(theme="light", revision=2)
         data["localhost_file_sha256_matches"] = True
+        crash = {"snapshot_sha256_matches": True, "user_data_preserved": True,
+                 "cutover": {"version": new, "user_data_preserved": True, "clean_teardown": True}}
+        for case, phase, killed, recovery in (
+                ("staging", "downloading", "controller-group", "restored"),
+                ("automatic", "candidate_running", "candidate", "restored"),
+                ("cold", "candidate_running", "controller-group", "retained-controller"),
+                ("cli", "staging", "cli-group", "offline")):
+            crash[case] = {"phase": phase, "sigkill": killed, "recovery": recovery, "version": pinned,
+                           "snapshot_sha256": "a" * 64, "restored_sha256": "a" * 64,
+                           "snapshot_sha256_matches": True, "user_data_preserved": True}
+        crash["cli"].update(pending_hint=True, clean_teardown=True)
         return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux",
+                "crash_rollback": crash, "cleanup": {"passed": True, "remaining_pids": []},
                 "old": {"version": pinned}, "new": {"version": new},
                 "candidate_support": ["bin/wallet-provider", "capsules/library/browser/index.html"],
                 "previous_release": {"version": pinned},
@@ -3453,6 +3585,373 @@ class CliFixtureTests(unittest.TestCase):
                           "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                       observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
                                                                                  "update": {"from": new, "to": following}}}}}}
+
+    def test_check_result_requires_crash_rollback(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        result["target_version"] = "3.0.0"
+
+        def check():
+            return observer.cli_check_result(result, "x86_64-linux")
+
+        def require_field(row, key, path):
+            value = row[key]
+            with self.subTest(missing=path), patch.dict(row), self.assertRaises(ValueError):
+                del row[key]
+                check()
+            with self.subTest(false=path), patch.dict(row, {key: False}), self.assertRaises(ValueError):
+                check()
+            if isinstance(value, dict):
+                for child in list(value):
+                    require_field(value, child, path + "." + child)
+
+        self.assertEqual(check()["status"], "passed")
+        for key in ("crash_rollback", "cleanup"):
+            require_field(result, key, key)
+        with patch.dict(result["cleanup"], remaining_pids=[51]), self.assertRaisesRegex(ValueError, "processes"):
+            check()
+        proof = result["crash_rollback"]
+        for name in ("staging", "automatic", "cold", "cli"):
+            for field in ("snapshot_sha256", "restored_sha256"):
+                with self.subTest(case=name, field=field), patch.dict(proof[name], {field: "b" * 64}), \
+                     self.assertRaisesRegex(ValueError, "invalid crash rollback"):
+                    check()
+            if name != "cli":
+                with self.subTest(baseline=name), patch.dict(proof[name], snapshot_sha256="b" * 64,
+                        restored_sha256="b" * 64), self.assertRaisesRegex(ValueError, "System rollback baseline"):
+                    check()
+        with patch.dict(proof["staging"], recovery="offline", pending_hint=True):
+            self.assertEqual(check()["status"], "passed")
+            require_field(proof["staging"], "pending_hint", "staging.pending_hint")
+        with patch.dict(proof["staging"], recovery="retained-controller"):
+            self.assertEqual(check()["status"], "passed")
+
+    def crash_fixture(self, home):
+        data, binary = home / observer.CLI_DATA, home / ".local/bin/elastos"
+        paths = dict(runtime_binary=binary, components=data / "components.json", sources=data / "sources.json",
+                     release_head=data / "installation/release-head.json", release_manifest=data / "installation/release.json")
+        support = data / "capsules/library/document"
+        for path in (*paths.values(), support):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old")
+        old = observer.digest(binary)
+        new = self.manifest["files"][self.manifest["publications"]["new"]["binary"]]["sha256"]
+        manifest = {"proof_kind": "harness-self-test", "old": {"version": "2.0.2", "binary_sha256": old},
+                    "new": {"version": "3.0.0", "binary_sha256": new},
+                    "files": self.manifest["files"], "publications": self.manifest["publications"]}
+        record = {"schema": "elastos.install-transaction/v3", "transaction_id": "a" * 32,
+                  "data_dir": str(data), "binary_basename": "elastos", "phase": "staging",
+                  "entries": [{"id": key, "original_sha256": old, "staged_sha256": new} for key in paths]}
+        return manifest, paths, support, binary.parent / ".elastos.update-journal.json", record
+
+    def write_private(self, path, value):
+        observer.write(path, value)
+        path.chmod(0o600)
+
+    def cli_crash_fixture(self):
+        home, manager, session = self.root, unittest.mock.Mock(), unittest.mock.Mock(cli_only=True)
+        manifest, paths, support, journal, record = self.crash_fixture(home)
+
+        def spawn(argv, *args):
+            self.assertEqual(argv, [str(paths["runtime_binary"]), "update", "--yes"])
+            self.write_private(journal, record)
+            return unittest.mock.Mock(pid=51, **{"poll.return_value": None, "wait.return_value": -9})
+        def command(label, args):
+            if args == ["update"]:
+                journal.unlink()
+                if session.damaged:
+                    session.damaged.write_bytes(b"changed")
+            return {"exit": 1, "timed_out": False}
+
+        session.damaged = None
+        manager.spawn.side_effect = spawn
+        manager.text.side_effect = lambda label, *args: ("An interrupted command-line update requires recovery. "
+            "Run `elastos update` again before starting Home." if label.endswith("pending") else "Checking for updates...")
+        session.stop.return_value, session.command.side_effect = 0, command
+        session.stages, session.start.return_value = home, {"generation": "restored"}
+        return manager, manifest, session, (*paths.values(), support), journal, record
+
+    def test_cli_crash_compares_restored_bytes_before_reopening_home(self):
+        manager, manifest, session, paths, _, _ = self.cli_crash_fixture()
+        with patch.object(observer, "cli_home_snapshot", return_value={}):
+            for damaged in paths:
+                session.damaged = damaged
+                with self.subTest(file=damaged.name), self.assertRaisesRegex(ValueError, "release or support checksums"):
+                    observer.cli_crash_rollback_journey(manager, manifest, self.root, self.root, session)
+                manager.signal_process.assert_called_with(51, observer.signal.SIGKILL, group=True)
+                session.start.assert_not_called()
+                damaged.write_bytes(b"old")
+            session.damaged = None
+            row = observer.cli_crash_rollback_journey(manager, manifest, self.root, self.root, session)["cli"]
+            self.assertEqual(row["snapshot_sha256"], row["restored_sha256"])
+            session.start.assert_called_once_with("cli-restored", "old")
+            session.observe_data.assert_called_once_with("cli")
+
+    def test_cli_crash_allows_progress_only_within_the_same_transaction(self):
+        manager, manifest, session, _, journal, record = self.cli_crash_fixture()
+
+        def kill(*args, **kwargs):
+            if stopped is None:
+                journal.unlink()
+            else:
+                self.write_private(journal, stopped)
+            return True
+
+        manager.signal_process.side_effect = kill
+        with patch.object(observer, "cli_home_snapshot", return_value={}):
+            for phase in ("staging", "prepared", "committing"):
+                stopped = dict(record, phase=phase, support=[{"path": "capsules/library"}])
+                with self.subTest(advance=phase):
+                    row = observer.cli_crash_rollback_journey(manager, manifest, self.root, self.root, session)["cli"]
+                    self.assertEqual(row["phase"], phase)
+            session.command.reset_mock()
+            record["support"] = [{"path": "capsules/library"}]
+            changed = copy.deepcopy(record["entries"])
+            changed[1]["staged_sha256"] = "c" * 64
+            for change in ({"transaction_id": "c" * 32}, {"entries": changed}, {"data_dir": "other"},
+                           {"binary_basename": "other"}, {"schema": "other"}, {"phase": "committed"},
+                           {"restart": {"phase": "candidate_pending"}}, {"support": []}, None):
+                stopped = dict(record, **change) if change else None
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "CLI"):
+                    observer.cli_crash_rollback_journey(manager, manifest, self.root, self.root, session)
+                journal.unlink(missing_ok=True)
+                session.command.assert_not_called()
+
+    def run_system_crashes(self, staging=None, fault=None, check_providers=False, *,
+                           versions=("2.0.2", "3.0.0"), handoff=False, executable=None, census=None,
+                           check_staging=False):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            home = Path(directory)
+            manifest, paths, support, journal, record = self.crash_fixture(home)
+            manifest["old"]["version"], manifest["new"]["version"] = versions
+            data = home / observer.CLI_DATA
+            controller = data / "update-controller"
+            controller.mkdir()
+            active = controller / "active-request.json"
+            manager = unittest.mock.Mock(providers={51: "controller"})
+            gateway = {"pid": 52, "group": 52, "start": "gateway"}
+            session = unittest.mock.Mock(cli_only=False, stages=home, identities=[gateway.copy()])
+            binary = paths["runtime_binary"]
+            original = binary.read_bytes()
+            child = {"pid": 53, "group": 53, "parent": 51, "start": "candidate"}
+            if fault == "automatic birth":
+                child["start"] = "other"
+            cases = iter(("staging", "automatic", "cold"))
+            backups = set()
+            plan = {"previous_version": versions[0], "candidate_version": versions[1],
+                    "controller_sha256": manifest["old"]["binary_sha256"]}
+            entries = [{"path": "capsules/library", "original": {}}, {"path": "tools", "original": None}]
+
+            def restart_journal(phase, restart):
+                self.write_private(journal, dict(record, schema="elastos.install-transaction/v4",
+                                                 phase=phase, restart=restart, support=entries))
+
+            def current():
+                name = next(cases)
+                plan["request_id"] = name
+                self.write_private(active, {"id": name})
+                if name == "staging":
+                    self.write_private(controller / "status.json", {
+                        "phase": "downloading", "id": name, "controller_pid": 51, "controller_start": "controller",
+                        "current_version": versions[0], "new_version": versions[1], "host_pid": 52})
+                else:
+                    if name == "cold":
+                        for key, path in paths.items():
+                            backup = path.parent / ".elastos.update-rollback" / key
+                            backup.parent.mkdir(exist_ok=True)
+                            backups.add(backup.parent)
+                            shutil.copy2(path, backup)
+                            if fault == "cold release" and key == "runtime_binary":
+                                backup.write_bytes(b"wrong")
+                    if fault != name + " old binary":
+                        shutil.copyfile(self.root / manifest["publications"]["new"]["binary"], binary)
+                    restart = {"phase": "candidate_running", "pid": 53, "process_start": "candidate", "plan": plan}
+                    restart_journal("committed", restart)
+                return unittest.mock.Mock(pid=51, **{"poll.return_value": None, "wait.return_value": -9})
+
+            def kill(pid, sig, start=None, group=False):
+                name = plan["request_id"]
+                self.assertEqual(sig, observer.signal.SIGKILL)
+                if check_providers and name in ("automatic", "cold"):
+                    manager.observe_providers.assert_called_once_with(child["pid"])
+                    manager.observe_providers.reset_mock()
+                if name == "automatic":
+                    self.assertEqual((pid, start, group), (53, "candidate", False))
+                    return fault != "automatic kill"
+                self.assertEqual((pid, group), (51, True))
+                if name == "staging":
+                    if check_staging:
+                        self.assertEqual(manager.providers.get(gateway["pid"]), gateway["start"])
+                    if staging in ("staging", "prepared"):
+                        self.write_private(journal, dict(record, phase=staging))
+                    elif staging:
+                        restart_plan = dict(plan, request_id="other") if fault == "restart request" else plan
+                        restart_journal("prepared", {"phase": staging, "plan": restart_plan})
+                    if fault == "staging request":
+                        status = observer.cli_private_json(controller / "status.json")
+                        self.write_private(controller / "status.json", dict(status, id="other"))
+                else:
+                    saved = data / ".elastos.update-support"
+                    backups.add(saved)
+                    shutil.copytree(support.parent, saved / "rollback-0")
+                    if fault == "cold support":
+                        (saved / "rollback-0/document").write_bytes(b"wrong")
+                return True
+
+            def command(label, args):
+                self.assertIn(staging, ("staging", "prepared"))
+                self.assertEqual(plan["request_id"], "staging")
+                if args == ["update"]:
+                    journal.unlink()
+                return {"exit": 1, "timed_out": False}
+
+            def ready(release, request):
+                self.assertEqual((release, request), ("old", plan["request_id"]))
+                if request == "staging":
+                    self.assertEqual(journal.exists(), staging == "candidate_pending" or handoff)
+                elif request == "cold":
+                    shutil.copy2(binary.parent / ".elastos.update-rollback/runtime_binary", binary)
+                else:
+                    binary.write_bytes(original)
+                if request != "automatic" or fault not in ("late unlink", "stuck request"):
+                    active.unlink()
+                journal.unlink(missing_ok=True)
+                for path in backups:
+                    shutil.rmtree(path)
+                return {"generation": request}
+
+            def text(label, *args):
+                if label == "staging-pending":
+                    return "An interrupted command-line update requires recovery. Run `elastos update` again."
+                if label == "staging-offline":
+                    return "Checking for updates..."
+                return "" if fault == label else "Finishing the interrupted Home restart."
+
+            manager.signal_process.side_effect, manager.text.side_effect = kill, text
+            session.current.side_effect, session.command.side_effect = current, command
+            session.wait_ready.side_effect = ready
+            session.start.side_effect = lambda label, *args: ready(*args)
+            elapsed = 0
+
+            def sleep(seconds):
+                nonlocal elapsed
+                elapsed += seconds
+                if fault == "group timeout":
+                    self.assertLessEqual(elapsed, 35)
+                else:
+                    self.assertLessEqual(elapsed, 5.01)
+                if fault == "late unlink" and elapsed >= .1:
+                    active.unlink()
+
+            with patch.object(observer, "cli_home_snapshot", return_value={}), \
+                 patch.object(observer.time, "monotonic", side_effect=lambda: elapsed), \
+                 patch.object(observer.time, "sleep", side_effect=sleep) as pauses, \
+                 patch.object(observer, "cli_census", side_effect=census, return_value=[]), \
+                 patch.object(observer, "cli_process_identity", return_value=child), \
+                 patch.object(observer, "cli_process_executable", side_effect=executable,
+                              return_value=str(paths["runtime_binary"])):
+                try:
+                    proof = observer.cli_crash_rollback_journey(manager, manifest, home, self.root, session)
+                except ValueError:
+                    if executable is not None:
+                        manager.observe_providers.assert_not_called()
+                        manager.signal_process.assert_called_once_with(51, observer.signal.SIGKILL, group=True)
+                        self.assertEqual(session.identities, [gateway])
+                    if fault in ("automatic old binary", "cold old binary"):
+                        prior = int(fault == "cold old binary")
+                        self.assertEqual(manager.signal_process.call_count, 1 + prior)
+                        self.assertEqual(manager.observe_providers.call_count, prior)
+                        self.assertEqual(session.identities, [gateway] + [child] * prior)
+                    if fault == "group timeout":
+                        self.assertEqual(elapsed, 35)
+                        session.start.assert_not_called()
+                    raise
+            call = unittest.mock.call
+            if census is not None:
+                self.assertEqual(pauses.call_args_list, [call(.05), call(.05)])
+            self.assertEqual(session.start.call_args_list, [call("staging-restored", "old", "staging"),
+                                                           call("cold-restored", "old", "cold")])
+            session.wait_ready.assert_called_once_with("old", "automatic")
+            self.assertEqual(session.observe_data.call_args_list, [call("staging"), call("automatic"), call("cold")])
+            self.assertEqual(session.command.call_args_list, [
+                call("staging-pending", ["home", "--browser"]), call("staging-offline", ["update"])
+            ] if staging in ("staging", "prepared") and not handoff else [])
+            return proof
+
+    def test_system_crash_registers_staging_gateway_before_kill(self):
+        self.run_system_crashes(check_staging=True)
+
+    def test_system_crash_refuses_old_installed_candidate_before_signal(self):
+        for platform in ("linux", "darwin"):
+            with patch.object(sys, "platform", platform):
+                self.run_system_crashes()
+                for name in ("automatic", "cold"):
+                    with self.subTest(platform=platform, name=name), \
+                         self.assertRaisesRegex(ValueError, "^installed candidate Runtime hash differs$"):
+                        self.run_system_crashes(fault=name + " old binary")
+
+    def test_system_crash_verifies_macos_candidate_copy(self):
+        with patch.object(sys, "platform", "darwin"), patch.object(observer, "cli_home_temp_dir", return_value=self.root), \
+             self.private_exec_copy(self.root, "AbC123", b"new") as (image, _), \
+             self.private_exec_copy(self.root, "XyZ456", b"old") as (wrong, _):
+            sample = unittest.mock.Mock(return_value=str(image))
+            self.run_system_crashes(executable=sample)
+            self.assertEqual(sample.call_args_list, [unittest.mock.call(53), unittest.mock.call(53)])
+            with self.assertRaisesRegex(ValueError, "^candidate birth or restart phase changed$"):
+                self.run_system_crashes(executable=[str(wrong)])
+
+    def test_system_crash_refuses_vanished_candidate_before_signal(self):
+        for error in (FileNotFoundError(), ValueError("fixture executable kernel path is incomplete")):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, "^candidate birth or restart phase changed$"):
+                self.run_system_crashes(executable=error)
+
+    def test_system_crash_routes_pre_restart_by_previous_version(self):
+        for phase in ("staging", "prepared"):
+            with self.subTest(phase=phase):
+                legacy = self.run_system_crashes(phase, versions=("2.0.2+build.1", "3.0.0"))
+                self.assertEqual(legacy["staging"]["recovery"], "offline")
+                newer = self.run_system_crashes(phase, versions=("3.0.0", "3.0.1"), handoff=True)
+                self.assertEqual(newer["staging"]["recovery"], "retained-controller")
+                self.assertNotIn("pending_hint", newer["staging"])
+        with self.assertRaisesRegex(ValueError, "^Home skipped retained controller handoff$"):
+            self.run_system_crashes("prepared", "staging-restored", versions=("3.0.0", "3.0.1"), handoff=True)
+
+    def test_system_crash_spaces_group_exit_polls(self):
+        self.run_system_crashes(census=[[{"group": 52}], [], [{"group": 53}], []])
+
+    def test_system_crash_bounds_group_exit_wait(self):
+        with self.assertRaisesRegex(ValueError, "^owned Home child survived controller death$"):
+            self.run_system_crashes(fault="group timeout", census=[[{"group": 52}]] * 701)
+
+    def test_system_crash_observes_candidate_providers_before_each_kill(self):
+        self.run_system_crashes(check_providers=True)
+
+    def test_automatic_recovery_waits_for_request_removal_with_a_deadline(self):
+        self.run_system_crashes(fault="late unlink")
+        with self.assertRaisesRegex(ValueError, "pending work"):
+            self.run_system_crashes(fault="stuck request")
+
+    def test_system_crash_routes_by_journal_after_kill(self):
+        for phase, route in ((None, "restored"), ("staging", "offline"), ("prepared", "offline"),
+                             ("candidate_pending", "retained-controller")):
+            with self.subTest(phase=phase):
+                proof = self.run_system_crashes(phase)
+                self.assertEqual(proof["staging"]["recovery"], route)
+                self.assertEqual(proof["staging"].get("pending_hint"), True if route == "offline" else None)
+                self.assertEqual(proof["automatic"]["recovery"], "restored")
+                self.assertEqual(proof["cold"]["recovery"], "retained-controller")
+
+    def test_system_crash_rejects_invalid_recovery(self):
+        for fault, message in (("staging request", "missed download"), ("automatic birth", "candidate birth"),
+                               ("automatic kill", "candidate exited"), ("cold release", "rollback hash"),
+                               ("cold support", "staged support"), ("cold-restored", "retained controller")):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, message):
+                self.run_system_crashes(fault=fault)
+        with self.assertRaisesRegex(ValueError, "retained controller"):
+            self.run_system_crashes("candidate_pending", "staging-restored")
+        with self.assertRaisesRegex(ValueError, "staging restart plan"):
+            self.run_system_crashes("candidate_pending", "restart request")
+        with self.assertRaisesRegex(ValueError, "staging"):
+            self.run_system_crashes("candidate_running")
 
     def test_check_result_requires_unsigned_rollback_refusal_after_cutover(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
@@ -3547,7 +4046,8 @@ const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join =
 const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
 const currentPasskey = () => reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
 const refreshCurrentHomeToken = () => ({ ok: true, homeToken: "home" });
-const existsSync = () => true, waitForSignedHome = async () => {}, location = {hash: "#home_token=library"};
+const markers = [], waitForJourneyEvidence = async (read, predicate) => assert(predicate(await read()));
+const existsSync = name => { markers.push(name); return true; }, waitForSignedHome = async () => {}, location = {hash: "#home_token=library"};
 const page = { screenshot: async () => {}, reload: async () => {} };
 const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
   ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
@@ -3626,6 +4126,22 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
     assert.deepEqual([reads, writes, "rollback" in rows], [retry ? 5 : 4, 1, retry]);
     if (retry) console.log(JSON.stringify(rows));
   }
+}
+for (const mode of ["cli", "system"]) {
+  markers.length = 0;
+  process.env.HOME_VIRTUAL_AUTH_CRASH = mode;
+  [reads, writes, rows, appearance, doc, recoveryExports, corrupt] = [0, 0, {}, null, null, 0, null];
+  const first = offer("new", "2.0.2", "3.0.0");
+  states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, ...Array(5).fill(first),
+    updated("3.0.0"), offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"),
+    {...kept, status:"install"}, offer("next"), updated("3.0.1")];
+  await checkSystemUpdate(page, passkey);
+  assert.deepEqual(Object.keys(rows), mode === "cli" ? ["before", "cli"]
+    : ["before", "rollback", "staging", "automatic", "cold", "cutover", "next", "undo"]);
+  assert.equal(writes, 1);
+  assert.deepEqual([...new Set(markers)], mode === "cli" ? ["restart-cli.json"] :
+    ["restart-rollback.json", "staging-ready.json", "restart-staging.json", "automatic-ready.json",
+      "restart-automatic.json", "cold-ready.json", "restart-cold.json", "retry-ready.json", "restart-undo.json"]);
 }
 """
         raw = subprocess.check_output(
