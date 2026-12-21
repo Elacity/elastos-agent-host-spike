@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
-use crate::access_gate::{AccessDenial, AccessGate, AccessGrant, AccessQuery};
+use crate::access_gate::{AccessDenial, AccessGate, AccessQuery, InstalledGate, PaidLaunch};
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::bundle_revocation::load_revocations;
 use crate::model_budget::{AgentKey, ModelBudget};
@@ -788,7 +788,7 @@ pub struct Runtime {
     pub(crate) page_launches: crate::page_launch::PageLaunches,
     /// The rights check for a capsule whose manifest declares `access`.
     /// A Runtime with no rights adapter installed refuses every check.
-    access_gate: RwLock<Arc<dyn AccessGate>>,
+    access_gate: InstalledGate,
     /// Test only: which stop-wait bound applies. The key is this token, not
     /// the heap address of `activation_stops`. Zero is the 40s default.
     #[cfg(test)]
@@ -2616,10 +2616,6 @@ struct ComponentBridgeTables {
     plan_book: Arc<StdMutex<PlanBook>>,
 }
 
-fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
-    RwLock::new(Arc::new(crate::access_gate::DenyAllAccessGate))
-}
-
 impl Runtime {
     /// Home's shared grant and frame projection, also used by the Supervisor.
     pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
@@ -2659,7 +2655,7 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
-            access_gate: closed_access_gate(),
+            access_gate: InstalledGate::default(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2702,7 +2698,7 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
-            access_gate: closed_access_gate(),
+            access_gate: InstalledGate::default(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2712,25 +2708,24 @@ impl Runtime {
 
     /// Replace the rights check. The next paid-capsule check uses `gate`.
     pub async fn set_access_gate(&self, gate: Arc<dyn AccessGate>) {
-        *self.access_gate.write().await = gate;
+        self.access_gate.set(gate).await;
     }
 
-    /// Ask the installed rights check whether `principal_id` holds `policy`.
-    /// `session` is the launch session when the caller has one.
-    /// The default check refuses with [`AccessDenial::NotConfigured`].
-    pub async fn check_capsule_access(
+    /// Test only: ask the installed rights check whether `principal_id` holds
+    /// `policy`. The default check refuses with [`AccessDenial::NotConfigured`].
+    #[cfg(test)]
+    pub(crate) async fn check_capsule_access(
         &self,
         principal_id: &str,
         policy: &elastos_common::AccessPolicy,
         session: Option<&str>,
-    ) -> std::result::Result<AccessGrant, AccessDenial> {
-        let gate = Arc::clone(&*self.access_gate.read().await);
+    ) -> std::result::Result<crate::access_gate::AccessGrant, AccessDenial> {
         let query = AccessQuery {
             principal_id: principal_id.to_string(),
             policy: policy.clone(),
             session: session.map(str::to_string),
         };
-        gate.check_access(&query).await
+        self.access_gate.check(&query).await
     }
 
     /// The one rights check of every launch route. It runs before a component
@@ -2740,7 +2735,7 @@ impl Runtime {
         &self,
         manifest: &CapsuleManifest,
         principal: Option<&BridgePrincipal>,
-    ) -> std::result::Result<Option<AccessGrant>, AccessDenial> {
+    ) -> std::result::Result<Option<PaidLaunch>, AccessDenial> {
         let Some(policy) = manifest.access.as_ref() else {
             return Ok(None);
         };
@@ -2748,50 +2743,25 @@ impl Runtime {
             .map(BridgePrincipal::principal_str)
             .filter(|id| is_human_principal_id(id))
             .ok_or(AccessDenial::PrincipalRequired)?;
-        // The provider allocates the session only after compilation. Keep the
-        // grant on this start's stack until the provider returns that id.
-        self.check_capsule_access(person, policy, None)
+        let query = AccessQuery {
+            principal_id: person.to_string(),
+            policy: policy.clone(),
+            session: None,
+        };
+        PaidLaunch::open(self.access_gate.clone(), query)
             .await
             .map(Some)
     }
 
-    // A paid Bus v2 activation owns its grant until ActivationContextHeld::release.
-    fn bind_paid_launch(&self, handle: &CapsuleHandle, grant: Option<AccessGrant>) {
-        if let (Some(policy), Some(grant)) = (&handle.manifest.access, grant) {
-            let launch = LaunchContent::paid(handle.id.as_str(), policy.canonical_item_id(), grant);
+    // A paid app's launch stays here until ActivationContextHeld::release.
+    fn bind_paid_launch(&self, handle: &CapsuleHandle, paid: Option<PaidLaunch>) {
+        if let Some(paid) = paid {
+            let launch = LaunchContent::paid(paid.for_session(handle.id.as_str()));
             self.launch_contents
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(handle.id.0.clone(), Arc::new(launch));
         }
-    }
-
-    pub(crate) fn mint_access_proof(
-        home: PathBuf,
-        session: String,
-        item_id: String,
-        grant: AccessGrant,
-        nonce: Vec<u8>,
-    ) -> Option<serde_json::Value> {
-        use ed25519_dalek::Signer;
-        let (key, signer_did) = elastos_identity::load_existing_did(&home).ok()?;
-        // The challenge cannot extend the original ownership decision.
-        let expires_at = grant.checked_at.checked_add(60)?;
-        let now = std::time::UNIX_EPOCH.elapsed().ok()?.as_secs();
-        if now < grant.checked_at || now >= expires_at {
-            return None;
-        }
-        let proof = elastos_common::AccessProof {
-            item_id,
-            session,
-            holder_did: grant.holder_did,
-            block: grant.block,
-            signer_did,
-            nonce,
-            expires_at,
-        };
-        let signature = key.sign(&proof.canonical_bytes().ok()?).to_bytes();
-        Some(serde_json::json!({"proof":proof, "signature":signature.as_slice()}))
     }
 
     /// Runs one bridge future on `handle`, on this thread. A `spawn_blocking`
@@ -12007,7 +11977,8 @@ pub(crate) mod tests {
         assert!(
             reason.starts_with(r#"component import "wasi:filesystem/types@0.2.0" is not allowed;"#)
         );
-        reason
+        // A paid app may also import the proof.
+        format!("{reason}, {}", crate::component::ELASTOS_ACCESS_IMPORT)
     }
 
     #[cfg(unix)]

@@ -1,0 +1,23 @@
+{
+  "schema": "elastos.capsule/v1",
+  "version": "0.1.0",
+  "name": "bus-v2-paid",
+  "description": "A small paid app that checks its own proof of access.",
+  "author": "ElastOS",
+  "role": "app",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "bus_contract": "elastos:bus@2.0.0",
+  "wit_world_sha256": "644f6b804c47626cc72df76ec0489cf9ecbc00430c654e0afb49c15a54adad47",
+  "execution": "component",
+  "entrypoint": "bus-v2-paid.component.wasm",
+  "access": {
+    "chain": "local-test",
+    "contract": "0xabababababababababababababababababababab",
+    "item_id": "7"
+  },
+  "resources": {
+    "memory_mb": 16,
+    "cpu_shares": 10
+  }
+}

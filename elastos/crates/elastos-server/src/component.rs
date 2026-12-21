@@ -2011,6 +2011,31 @@ mod tests {
         }
     }
 
+    /// The committed paid app is the program its policy lets in. Without the
+    /// policy the same bytes are refused for the proof interface by name.
+    #[test]
+    fn the_built_paid_fixture_needs_its_policy_to_pass_import_check() {
+        let wasm = include_bytes!(
+            "../../../tests/fixtures/components/bus-v2-paid/bus-v2-paid.component.wasm"
+        );
+        let mut manifest: CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v2-paid/capsule.json"
+        ))
+        .unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(
+            validate_component_imports_for_manifest(wasm, &manifest),
+            Ok(())
+        );
+        manifest.access = None;
+        manifest.validate().unwrap();
+        let refusal = validate_component_imports_for_manifest(wasm, &manifest).unwrap_err();
+        assert!(
+            refusal.starts_with("component import \"elastos:access/proof@0.1.0\" is not allowed"),
+            "{refusal}"
+        );
+    }
+
     #[test]
     fn the_repository_fixture_is_far_under_the_parse_caps() {
         let bytes = include_bytes!(

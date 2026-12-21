@@ -42,6 +42,7 @@ bindgen!({
     world: "product-capsule-v1",
 });
 
+mod access;
 pub(super) mod worker;
 
 mod v2 {
@@ -474,6 +475,8 @@ struct ComponentState {
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
+    /// The signed manifest names a paid item, so the app may ask for a proof.
+    paid: bool,
     hostcall: Option<BridgeHostcall>,
     capsule_id: String,
     principal_id: Option<String>,
@@ -1749,6 +1752,7 @@ impl ComponentProvider {
         let state = ComponentState {
             launch: instance.launch.clone(),
             sealed: instance.sealed,
+            paid: instance.manifest.access.is_some(),
             grants: instance.grants.clone(),
             frames,
             reads,
@@ -2193,6 +2197,10 @@ impl ComponentProvider {
         let mut linker = Linker::new(&engine);
         v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        if state.paid {
+            access::add_to_linker(&mut linker)
+                .map_err(|err| run_error("Failed to link the access proof", err))?;
+        }
         let end = Self::run_v2_linked(
             engine,
             component,
@@ -3611,6 +3619,7 @@ impl ComponentState {
     ) -> Self {
         Self {
             sealed: false,
+            paid: false,
             hostcall,
             launch: LaunchContext {
                 session: capsule_id.clone(),

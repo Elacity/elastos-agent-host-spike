@@ -18,6 +18,7 @@
     "elastos/crates/elastos-server/src/provider_resource.rs",
     "elastos/crates/elastos-server/src/page_launch.rs",
     "elastos/crates/elastos-compute/src/providers/component.rs",
+    "elastos/crates/elastos-compute/src/providers/component/access.rs",
     "elastos/crates/elastos-compute/src/providers/component/worker.rs",
     "elastos/crates/elastos-component-worker/src/main.rs",
     "elastos/crates/elastos-component-worker/src/load.rs",

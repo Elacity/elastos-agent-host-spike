@@ -2078,9 +2078,7 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
             manifest.bus_contract
         )));
     };
-    if keys.contains_key("access")
-        && (!matches!(kind, BundleKind::Program | BundleKind::Content) || manifest.access.is_none())
-    {
+    if keys.contains_key("access") && (kind != BundleKind::Program || manifest.access.is_none()) {
         return Err(BundleRefusal::ManifestFieldRefused("access".into()));
     }
     let component = bundle.entry(&manifest.entrypoint).ok_or_else(|| {

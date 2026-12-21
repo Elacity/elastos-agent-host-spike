@@ -15,7 +15,7 @@ use std::sync::RwLock as StdRwLock;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::access_gate::AccessGrant;
+use crate::access_gate::PaidLaunch;
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
 use crate::provider_resource::{
@@ -53,12 +53,13 @@ const SUBMIT_AGENT_PLAN_OPERATION: &str = "submit_agent_plan";
 /// program asks for and is granted: a read of the bare name is the listing,
 /// a read of a name under it is that file of the content.
 pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
-/// Content and output use the original launch namespace.
+/// Every name of a launch starts so. The bridge answers each itself, at
+/// once: none is put to the shell and none reaches a provider.
 pub const LAUNCH_NAMES: &str = "elastos://launch/";
-const ACCESS_PROOF: &str = "localhost://launch/access-proof";
 
-/// Reserve the service before approval. Match the authority as ResourceId
-/// does for empty and dot segments. Only exact names can receive a grant.
+/// A launch name under either scheme is reserved before approval. Match the
+/// authority as ResourceId does for empty and dot segments. Only exact names
+/// can receive a grant.
 pub(crate) fn is_launch_resource(resource: &str) -> bool {
     let Some((scheme, rest)) = resource.split_once("://") else {
         return false;
@@ -98,7 +99,8 @@ pub const LAUNCH_OUTPUT_MAX_NAMES: usize = 16;
 /// launch, its output, kept here and nowhere else: it goes when the launch
 /// is over, with this value.
 pub struct LaunchContent {
-    paid: Option<(String, String, AccessGrant)>,
+    /// Set for a paid app, which has no content and no output.
+    paid: Option<PaidLaunch>,
     files: BTreeMap<String, Vec<u8>>,
     listing: Vec<u8>,
     /// What the program has written for the launch, by name.
@@ -130,9 +132,9 @@ pub enum OutputRefusal {
 }
 
 impl LaunchContent {
-    pub(crate) fn paid(session: &str, item: String, grant: AccessGrant) -> Self {
+    pub(crate) fn paid(paid: PaidLaunch) -> Self {
         let mut launch = Self::new(BTreeMap::new()).expect("an empty listing fits");
-        launch.paid = Some((session.into(), item, grant));
+        launch.paid = Some(paid);
         launch
     }
 
@@ -230,16 +232,21 @@ impl LaunchContent {
     }
 }
 
-async fn paid_launch_response(
+/// The answer to a paid app's `elastos:access/proof` check: a proof that its
+/// person holds the item now, signed over the app's challenge. The app names
+/// nothing else, and only the app whose paid launch this is gets one.
+async fn access_proof_response(
     ctx: &BridgeContext,
     request: &serde_json::Value,
 ) -> serde_json::Value {
     use elastos_common::access_proof::{
         MAX_ACCESS_PROOF_NONCE_BYTES as MAX, MIN_ACCESS_PROOF_NONCE_BYTES as MIN,
     };
-    let binding = ctx.launch.as_ref().and_then(|launch| launch.paid.as_ref());
-    let Some((session, item, grant)) = binding.filter(|(id, _, _)| {
-        *id == ctx.session_id && *id == ctx.capsule_id && !instance_has_ended(ctx)
+    let paid = ctx.launch.as_ref().and_then(|launch| launch.paid.as_ref());
+    let Some(paid) = paid.filter(|paid| {
+        paid.is_session(&ctx.session_id)
+            && ctx.session_id == ctx.capsule_id
+            && !instance_has_ended(ctx)
     }) else {
         return resource_error_response("not_found", "this session has no paid launch");
     };
@@ -253,18 +260,21 @@ async fn paid_launch_response(
             "supply 16 to 64 challenge bytes with at least one nonzero byte",
         );
     };
-    let home = principal_data_dir(ctx.data_dir.as_deref());
-    let (session, item, grant) = (session.clone(), item.clone(), grant.clone());
-    let signed = tokio::task::spawn_blocking(move || {
-        crate::runtime::Runtime::mint_access_proof(home?, session, item, grant, nonce)
-    })
-    .await;
-    match signed {
-        Ok(Some(data)) if !instance_has_ended(ctx) => provider_ok_result(data),
-        _ => resource_error_response(
-            "unavailable",
-            "Home could not sign a current proof for this launch",
-        ),
+    let Some(home) = principal_data_dir(ctx.data_dir.as_deref()) else {
+        return resource_error_response("access_unavailable", "Home has no data folder");
+    };
+    match paid.prove(home, nonce).await {
+        Ok(_) if instance_has_ended(ctx) => {
+            resource_error_response("not_found", "this session has ended")
+        }
+        Ok(data) => serde_json::json!({"type": "ok", "data": data}),
+        Err(why) => {
+            let code = match crate::runtime::access_check_unavailable(&why) {
+                true => "access_unavailable",
+                false => "access_denied",
+            };
+            resource_error_response(code, &why.to_string())
+        }
     }
 }
 
@@ -2745,20 +2755,9 @@ fn resource_invoke_dispatch(
     };
     let uri = scope_path(uri)?;
 
-    // Bus v2 sends a JSON challenge with prove. Ordinary file reads carry
-    // window parameters only. Both the ceiling and the token require Read.
-    if uri == ACCESS_PROOF {
-        if operation != "prove" {
-            return Err("the launch proof requires the prove operation".into());
-        }
-        return Ok(ResourceInvokeDispatch {
-            scheme: "launch".into(),
-            operation,
-            request: request["body"].clone(),
-            resource: uri,
-            required_action: Action::Read,
-            use_spent: false,
-        });
+    // A reserved launch name never reaches a provider.
+    if is_launch_resource(&uri) && !uri.starts_with(LAUNCH_NAMES) {
+        return Err("launch names are answered by this Runtime only".into());
     }
     let scheme = provider_scheme_for_resource_uri(&uri)?;
     let mut body = request
@@ -3217,11 +3216,7 @@ async fn dispatch_admitted_effect(
     // never by a provider.
     if dispatch.scheme == "launch" {
         let launch = bridge_ctx.launch.as_deref();
-        let response = if dispatch.resource == ACCESS_PROOF {
-            paid_launch_response(bridge_ctx, &dispatch.request).await
-        } else {
-            launch_response(launch, &dispatch.operation, &dispatch.request)
-        };
+        let response = launch_response(launch, &dispatch.operation, &dispatch.request);
         let outcome = match response.get("type").and_then(|value| value.as_str()) {
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
@@ -4546,6 +4541,11 @@ async fn handle_request_with_launch(
             authorize_and_dispatch_resource_invoke(request, bridge_ctx).await
         }
 
+        "access_proof" => match ctx {
+            Some(ctx) => access_proof_response(ctx, request).await,
+            None => resource_error_response("not_found", "this session has no paid launch"),
+        },
+
         "request_capability" => {
             let resource = request["resource"].as_str().unwrap_or("");
             let action_str = request["action"].as_str().unwrap_or("execute");
@@ -4653,7 +4653,6 @@ async fn handle_request_with_launch(
                 if is_launch_resource(resource) {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.as_ref().is_some_and(|launch| match resource {
-                        ACCESS_PROOF => action == Read && launch.paid.is_some(),
                         LAUNCH_CONTENT_PATTERN => action == Read && launch.paid.is_none(),
                         LAUNCH_OUTPUT_PATTERN => {
                             matches!(action, Read | Write) && launch.paid.is_none()
@@ -6117,12 +6116,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// A running paid app's calls, over the tables its launch left. `flip`
+    /// takes the item away from the person.
     #[cfg(unix)]
     pub(crate) async fn check_paid_proof(
         tables: crate::runtime::BridgeTables,
         dir: &Path,
         id: &str,
         person: &str,
+        flip: impl std::future::Future<Output = ()>,
     ) {
         use elastos_common::{access_proof::verify, AccessProof, AccessProofChallenge};
         const URI: &str = "localhost://launch/access-proof";
@@ -6130,7 +6132,7 @@ pub(crate) mod tests {
         ctx.capsule_id = id.into();
         ctx.session_id = id.into();
         ctx.principal_id = Some(person.into());
-        ctx.manifest_capabilities = tables.manifest_capabilities;
+        ctx.manifest_capabilities = any_action(vec![URI.into()]);
         ctx.stop = tables.stop;
         let child = tempfile::tempdir().unwrap();
         let child_did = elastos_identity::load_or_create_did(child.path())
@@ -6138,54 +6140,51 @@ pub(crate) mod tests {
             .1;
         let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(dir);
         ctx.data_dir = Some(child.path().into());
+        async fn ask(
+            ctx: &BridgeContext,
+            nonce: Vec<u8>,
+        ) -> std::result::Result<serde_json::Value, String> {
+            // What the app says about itself is ignored.
+            let line = serde_json::json!({"id":1,"request":{
+                "type":"access_proof","nonce":nonce,
+                "session":"other","item_id":"8","holder_did":"other"
+            }});
+            let answer = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            match answer["response"]["type"].as_str() {
+                Some("ok") => Ok(answer["response"]["data"].clone()),
+                _ => Err(answer["response"]["code"].as_str().unwrap().to_string()),
+            }
+        }
+        assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "not_found");
+        ctx.launch = tables.launch;
+
+        // The reserved names give nothing, even to the paid app itself.
         assert_eq!(
             launch_grant(&ctx, URI, "read").await.unwrap_err(),
             "not_found"
         );
-        ctx.launch = tables.launch;
-        let token = launch_grant(&ctx, URI, "read").await.unwrap();
-        let ask = |nonce: Vec<u8>| {
-            serde_json::json!({"id":1,"request":{
-                "type":"resource_invoke","uri":URI,"operation":"prove","token":token,
-                "body":{"nonce":nonce,"session":"other","item_id":"8","holder_did":"other"}
-            }})
-            .to_string()
-        };
-        for tail in [
-            "",
-            "ACCESS-PROOF",
-            "Access-Proof",
-            "accessProof",
-            "access-proofs",
-            "access-proof?",
-            "access-proof#",
-            "./access-proof",
-            "../access-proof",
-            "/access-proof",
-            "[::1]",
-        ] {
-            let line = ask(vec![7; 16]).replace(URI, &format!("localhost://launch/{tail}"));
+        for tail in ["", "ACCESS-PROOF", "access-proof", "../x", "/access-proof"] {
+            let uri = format!("localhost://launch/{tail}");
+            let line = launch_read(&uri, "any-token", serde_json::json!({}));
             assert_eq!(
                 launch_data(&ctx, &line).await.unwrap_err(),
                 "invalid_resource_invoke"
             );
         }
-        for bad in [vec![1; 15], vec![1; 65], vec![0; 16]] {
-            assert_eq!(launch_data(&ctx, &ask(bad)).await.unwrap_err(), "invalid");
+        for bad in [vec![], vec![1; 15], vec![1; 65], vec![0; 16]] {
+            assert_eq!(ask(&ctx, bad).await.unwrap_err(), "invalid");
         }
-        let wrong = ask(vec![7; 16]).replace("prove", "write");
-        assert_eq!(
-            launch_data(&ctx, &wrong).await.unwrap_err(),
-            "invalid_resource_invoke"
-        );
         let signer = elastos_identity::load_existing_did(dir).unwrap().1;
         assert_ne!(child_did, signer);
         for size in [16, 64] {
             let nonce = vec![7; size];
-            let data = launch_data(&ctx, &ask(nonce.clone())).await.unwrap();
+            let data = ask(&ctx, nonce.clone()).await.unwrap();
             let proof: AccessProof = serde_json::from_value(data["proof"].clone()).unwrap();
             let signature: Vec<u8> = serde_json::from_value(data["signature"].clone()).unwrap();
             assert_eq!(proof.block, 91);
+            assert_eq!(data["checked_at"].as_u64().unwrap() + 60, proof.expires_at);
             let challenge = AccessProofChallenge {
                 trusted_signer_dids: &[&signer],
                 expected_item_id: &format!("base-mainnet:0x{}:7", "ab".repeat(20)),
@@ -6200,27 +6199,15 @@ pub(crate) mod tests {
             let missing = dir.join("missing Home");
             let _missing = crate::api::gateway::set_test_home_launch_auth_data_dir(&missing);
             assert_eq!(
-                launch_data(&ctx, &ask(vec![7; 16])).await.unwrap_err(),
-                "unavailable"
+                ask(&ctx, vec![7; 16]).await.unwrap_err(),
+                "access_unavailable"
             );
             assert!(!missing.exists());
         }
-        let mut grant = ctx.launch.as_ref().unwrap().paid.clone().unwrap().2;
-        for time in [1, u64::MAX - 60, u64::MAX] {
-            grant.checked_at = time;
-            ctx.launch = Some(Arc::new(LaunchContent::paid(
-                id,
-                "item".into(),
-                grant.clone(),
-            )));
-            let error = launch_data(&ctx, &ask(vec![7; 16])).await.unwrap_err();
-            assert_eq!(error, "unavailable");
-        }
+        flip.await;
+        assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "access_denied");
         ctx.session_id = "another".into();
-        assert_eq!(
-            launch_data(&ctx, &ask(vec![7; 16])).await.unwrap_err(),
-            "not_found"
-        );
+        assert_eq!(ask(&ctx, vec![7; 16]).await.unwrap_err(), "not_found");
     }
 
     #[test]

@@ -200,13 +200,18 @@ impl Home {
         component: &[u8],
         key: &SigningKey,
     ) -> String {
-        let folder = self.bundle(folder, manifest, component);
-        let cid = bundle_cid(&folder).unwrap();
+        self.plant_folder(&self.bundle(folder, manifest, component), key)
+    }
+
+    fn plant_folder(&self, folder: &Path, key: &SigningKey) -> String {
+        let cid = bundle_cid(folder).unwrap();
         let parsed = cid.parse().unwrap();
         let slot = bundle_slot(&self.data(), &parsed);
         fs::create_dir_all(&slot).unwrap();
-        fs::copy(folder.join("capsule.json"), slot.join("capsule.json")).unwrap();
-        fs::copy(folder.join(ENTRYPOINT), slot.join(ENTRYPOINT)).unwrap();
+        for file in fs::read_dir(folder).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), slot.join(file.file_name())).unwrap();
+        }
         fs::write(
             bundle_signature_path(&self.data(), &parsed),
             signed(&cid, key),
@@ -1767,7 +1772,7 @@ fn bus_v2(keys: &mut serde_json::Map<String, serde_json::Value>) {
 }
 
 #[cfg(unix)]
-mod paid_live;
+mod paid_app;
 
 /// A valid `access` policy.
 fn paid_access() -> serde_json::Value {
@@ -1804,11 +1809,7 @@ async fn paid_launch_checks_the_holder_before_compilation() {
     empty_installed_inventory(&data);
     let rt = &home.runtime;
     let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
-    let asks =
-        serde_json::json!([{"resource":"localhost://launch/access-proof","actions":["read"]}]);
-    let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("paid", asks)).unwrap();
-    app["access"] = paid_access();
-    let app = app.to_string();
+    let app = paid_v2_json("paid");
     let cid = home
         .staged("paid", &app, &v2_present_text_component(), &publisher)
         .await;
@@ -1854,7 +1855,10 @@ async fn paid_launch_checks_the_holder_before_compilation() {
     let tables = rt.bridge_tables_for_test(id);
     assert!(tables.launch.is_some());
     #[cfg(unix)]
-    crate::resource_bridge::tests::check_paid_proof(tables, &data, id, PERSON).await;
+    crate::resource_bridge::tests::check_paid_proof(tables, &data, id, PERSON, async {
+        rt.set_access_gate(Arc::new(PaidGate(false))).await;
+    })
+    .await;
     let stopped = rt.stop_capsule_by_id(id).await.unwrap().unwrap();
     assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
     use elastos_compute::providers::bus2_ui::Block;
