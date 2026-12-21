@@ -57,8 +57,8 @@ const HOST_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_HOST";
 const FILE_MOVE_LOCK: &str = "localhost-file-move.lock";
 const MAX_PRIVATE_JSON: u64 = 256 * 1024;
 const UPDATE_CARRIER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-// Every Home start shares runtime_control::RUNTIME_READY_TIMEOUT. One update is
-// bounded by a candidate start plus one rollback start.
+// All starts need the same slow-device allowance. An observed child exit
+// starts rollback immediately, without waiting for the startup deadline.
 use crate::runtime_control::RUNTIME_READY_TIMEOUT as READY_TIMEOUT;
 // This budget covers the original rollback and every later recovery run.
 const PREVIOUS_START_ATTEMPTS: usize = 2;
@@ -1435,8 +1435,7 @@ impl Controller {
         budget: Duration,
         spawned: tokio::time::Instant,
     ) -> Result<()> {
-        // Each 2 s HTTP request also shares the remaining outer deadline
-        // counted from spawn. A candidate that exits is rolled back at once.
+        // Each 2 s HTTP request also shares the remaining 120 s from spawn.
         let deadline = spawned + budget;
         let home_sha256 = home_digest(&self.receipt.data_dir)?;
         let child = self.child.as_ref().context("controller host missing")?;
@@ -2044,16 +2043,14 @@ impl crate::update::RestartOwner for Controller {
                 pid,
                 process_start(pid).context("Home exited during start")?,
             )?;
-            // Tests shorten only the candidate start; the previous Home keeps its budget.
+            let budget = READY_TIMEOUT;
             #[cfg(all(test, unix))]
             let budget = self
                 .test_readiness
                 .as_ref()
                 .and_then(|clock| clock.candidate_budget)
                 .filter(|_| !previous)
-                .unwrap_or(READY_TIMEOUT);
-            #[cfg(not(all(test, unix)))]
-            let budget = READY_TIMEOUT;
+                .unwrap_or(budget);
             self.supervise_new_generation_until_ready(
                 &record.generation,
                 version,

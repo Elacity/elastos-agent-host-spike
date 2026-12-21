@@ -4415,6 +4415,37 @@ async function checkUpdateDocument(page, root, create) {
   return sha;
 }
 
+// Use the installed Home's terminal approval flow in the isolated hop. Only
+// the virtual owner can approve this request. Keep all key material in memory.
+async function wrapUpdateRecoveryKey(page, passphrase) {
+  const post = async (path, body, headers = {}) => {
+    const response = await fetch("http://localhost:8090/api/" + path, {
+      method: "POST", headers: { "content-type": "application/json", ...headers },
+      redirect: "error", signal: AbortSignal.timeout(30_000), body: JSON.stringify(body),
+    });
+    assert(response.ok, "Home refused " + path);
+    return response.json();
+  };
+  const requester_secret = randomUUID() + randomUUID();
+  const { request_id, status } = await post("home/cli-mint/request", {
+    schema: "elastos.home.cli-mint.request/v1", requester_secret,
+  });
+  assert(status === "pending" && /^[0-9a-f]{32}$/.test(request_id), "Home did not register the terminal request");
+  // The request lives for 120 s. Allow 60 s for approval and 30 s to claim it.
+  const [approval] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === "/api/home/cli-mint/approve", { timeout: 60_000 }),
+    page.locator(`#home-cli-mint-prompt[data-request-id="${request_id}"] #home-cli-mint-approve`).click({ timeout: 30_000 }),
+  ]);
+  assert(approval.ok(), "Home refused the terminal approval");
+  const claim = await post("home/cli-mint/claim", {
+    schema: "elastos.home.cli-mint.claim/v1", requester_secret, request_id,
+  });
+  assert(claim.request_id === request_id && claim.status === "delivered" && claim.grant,
+    "Home did not deliver the approved terminal grant");
+  const wrapped = await post("auth/home/wrap-keys", { passphrase }, { "x-elastos-home-token": claim.grant });
+  assert(wrapped.locked === true && wrapped.kek_backend === "passphrase-argon2id", "Home did not wrap its recovery key");
+}
+
 async function checkSystemUpdate(page, passkey) {
   assert(SYSTEM_UPDATE_CURRENT && SYSTEM_UPDATE_NEW && SYSTEM_UPDATE_NEXT && SYSTEM_UPDATE_INSTALL_COMMAND,
     "System update check needs the published, new and next version and the publisher's install command");
@@ -4539,8 +4570,16 @@ async function checkSystemUpdate(page, passkey) {
     assert(signed, message);
     return sameAccount(message);
   };
+  const passphrase = process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK === "1" ? randomUUID() : null;
+  const unlock = async (name, token) => {
+    const result = await browserApi(page, token, "/api/auth/home/unlock",
+      { method: "POST", body: { passphrase }, timeoutMs: 30_000 });
+    assert(result.ok && result.body?.locked === false && result.body.kek_backend === "passphrase-argon2id",
+      "Home did not unlock at " + name);
+  };
   const checkData = async (name, token) => {
     const initial = name === "before";
+    if (passphrase && ["next", "undo", "crash"].includes(name)) await unlock(name, token);
     let root_encrypted, recovery_binding_matches;
     if (initial) {
       const saved = await browserApi(page, token, "/api/apps/home/appearance/preferences",
@@ -4577,6 +4616,14 @@ async function checkSystemUpdate(page, passkey) {
     assert(binding && kit.download_deleted && kit.virtual_step_up_checked, "Recovery Kit check incomplete");
     const sha = await checkUpdateDocument(page, root, initial);
     if (initial) await protectedRoot();
+    if (passphrase && name === "cutover") {
+      // The original page proved automatic reconnect. Load the updated shell
+      // for terminal approval before the next signed update.
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await waitForSignedHome(page, 60_000);
+      await wrapUpdateRecoveryKey(page, passphrase);
+      await unlock(name, await sameAccount("Home lost the account while wrapping the recovery key"));
+    }
     await openDesktopAppWindow(page, "system");
     shownFrame = null;
     record("data-" + name, { ...preference, localhost_file_sha256: sha, same_passkey,
