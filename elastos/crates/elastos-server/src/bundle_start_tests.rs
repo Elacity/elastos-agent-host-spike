@@ -1757,6 +1757,9 @@ fn bus_v2(keys: &mut serde_json::Map<String, serde_json::Value>) {
     keys.insert("wit_world_sha256".into(), serde_json::json!(wit));
 }
 
+#[cfg(unix)]
+mod paid_live;
+
 /// A valid `access` policy.
 fn paid_access() -> serde_json::Value {
     let contract = format!("0x{}", "ab".repeat(20));

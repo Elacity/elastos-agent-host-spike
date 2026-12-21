@@ -6074,7 +6074,12 @@ impl Runtime {
         #[cfg(unix)]
         let device = match data_dir.or(home.as_deref()) {
             Some(data_dir) => {
-                let data_dir = data_dir.to_path_buf();
+                // A paid guest verifies the proof against this same Home identity.
+                let data_dir = if handle.manifest.access.is_some() {
+                    shared_home_bundle_and_trust_dir(data_dir)
+                } else {
+                    data_dir.to_path_buf()
+                };
                 tokio::task::spawn_blocking(move || {
                     elastos_identity::store::load_optional_existing_did(&data_dir)
                 })

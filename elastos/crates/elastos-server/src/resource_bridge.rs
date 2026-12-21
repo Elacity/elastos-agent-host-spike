@@ -53,10 +53,26 @@ const SUBMIT_AGENT_PLAN_OPERATION: &str = "submit_agent_plan";
 /// program asks for and is granted: a read of the bare name is the listing,
 /// a read of a name under it is that file of the content.
 pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
-/// Every name of a launch starts so. The bridge answers each itself, at
-/// once: none is put to the shell and none reaches a provider.
+/// Content and output use the original launch namespace.
 pub const LAUNCH_NAMES: &str = "elastos://launch/";
 const ACCESS_PROOF: &str = "localhost://launch/access-proof";
+
+/// Reserve the service before approval. Match the authority as ResourceId
+/// does for empty and dot segments. Only exact names can receive a grant.
+pub(crate) fn is_launch_resource(resource: &str) -> bool {
+    let Some((scheme, rest)) = resource.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("localhost") || scheme.eq_ignore_ascii_case("elastos"))
+        && rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .split('/')
+            .find(|segment| !segment.is_empty() && *segment != ".")
+            .is_some_and(|name| name.eq_ignore_ascii_case("launch"))
+}
+
 /// The bridge's one answer where no launch binds the name for the caller.
 const NO_LAUNCH: &str = "no content launch binds this name for this capsule";
 pub const LAUNCH_CONTENT_PATTERN: &str = "elastos://launch/content/*";
@@ -237,7 +253,7 @@ async fn paid_launch_response(
             "supply 16 to 64 challenge bytes with at least one nonzero byte",
         );
     };
-    let home = ctx.data_dir.clone();
+    let home = principal_data_dir(ctx.data_dir.as_deref());
     let (session, item, grant) = (session.clone(), item.clone(), grant.clone());
     let signed = tokio::task::spawn_blocking(move || {
         crate::runtime::Runtime::mint_access_proof(home?, session, item, grant, nonce)
@@ -4634,7 +4650,7 @@ async fn handle_request_with_launch(
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                if resource.starts_with(LAUNCH_NAMES) || resource == ACCESS_PROOF {
+                if is_launch_resource(resource) {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.as_ref().is_some_and(|launch| match resource {
                         ACCESS_PROOF => action == Read && launch.paid.is_some(),
@@ -5182,7 +5198,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
             // Nor is a launch name ever sent on to be put to the shell.
-            if resource.starts_with(LAUNCH_NAMES) || resource == ACCESS_PROOF {
+            if is_launch_resource(resource) {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -6180,6 +6196,15 @@ pub(crate) mod tests {
             };
             verify(&proof, &signature, &challenge).unwrap();
         }
+        {
+            let missing = dir.join("missing Home");
+            let _missing = crate::api::gateway::set_test_home_launch_auth_data_dir(&missing);
+            assert_eq!(
+                launch_data(&ctx, &ask(vec![7; 16])).await.unwrap_err(),
+                "unavailable"
+            );
+            assert!(!missing.exists());
+        }
         let mut grant = ctx.launch.as_ref().unwrap().paid.clone().unwrap().2;
         for time in [1, u64::MAX - 60, u64::MAX] {
             grant.checked_at = time;
@@ -6198,23 +6223,56 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn launch_service_names_are_reserved_by_authority() {
+        for uri in [
+            "localhost://launch/*",
+            "localhost://launch",
+            "localhost://LaUnCh?item",
+            "localhost://LAUNCH#proof",
+            "localhost://./launch/../proof",
+            "localhost:///LAUNCH/access-proof",
+            "elastos://launch/content/*",
+        ] {
+            assert!(is_launch_resource(uri), "{uri}");
+        }
+        for uri in [
+            "localhost://launches",
+            "localhost://launchProof",
+            "localhost://Users/self/launch",
+            "localhost://[::1]/launch",
+            "localhost://Local/Home: notes 🏠",
+            "localhost://object/sha256:abc",
+            "localhost://wallet?launch",
+            "localhost://",
+        ] {
+            assert!(!is_launch_resource(uri), "{uri}");
+        }
+    }
+
     #[tokio::test]
     async fn localhost_launch_names_stay_on_both_bridges() {
         let mut ctx = bridge_context();
-        for tail in [
-            "*",
-            "",
-            "ACCESS-PROOF",
-            "Access-Proof",
-            "accessProof",
-            "access-proofs",
-            "access-proof?",
-            "access-proof#",
-            "[::1]",
-            "./access-proof",
-            "/access-proof",
+        for name in [
+            "localhost://launch/*",
+            "localhost://launch",
+            "localhost://launch/",
+            "localhost://LAUNCH/access-proof",
+            "localhost://LaUnCh/*",
+            "localhost://launch?item=7",
+            "localhost://launch#proof",
+            "localhost://launch/ACCESS-PROOF",
+            "localhost://launch/Access-Proof",
+            "localhost://launch/accessProof",
+            "localhost://launch/access-proofs",
+            "localhost://launch/access-proof?",
+            "localhost://launch/access-proof#",
+            "localhost://launch/[::1]",
+            "localhost://launch/./access-proof",
+            "localhost://launch/../access-proof",
+            "localhost://launch//access-proof",
         ] {
-            let name = format!("localhost://launch/{tail}");
+            let name = name.to_string();
             ctx.manifest_capabilities = any_action(vec![name.clone()]);
             let line = launch_request(&name, "read");
             let local = tokio::time::timeout(
