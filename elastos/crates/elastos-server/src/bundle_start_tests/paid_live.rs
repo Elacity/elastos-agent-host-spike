@@ -283,7 +283,7 @@ async fn paid_resident_verifies_home_proof(home: &Home, target: &Path, publisher
     guests.panic_next_v2.store(true, Ordering::SeqCst);
     assert_eq!(
         start(OTHER).await.unwrap_err(),
-        BundleRefusal::StartFailed("this person does not hold the paid item".into())
+        BundleRefusal::AccessDenied("this person does not hold the paid item".into())
     );
     assert!(guests.panic_next_v2.swap(false, Ordering::SeqCst));
     assert!(rt.list_capsules().await.is_empty());

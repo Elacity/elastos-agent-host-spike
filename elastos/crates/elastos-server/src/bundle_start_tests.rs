@@ -1740,11 +1740,20 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
     // A null policy must not turn an explicitly paid bundle into a free one.
     full["access"] = serde_json::Value::Null;
     full.as_object_mut().unwrap().remove("capabilities");
-    let paid = bundle("paid-v2", &full.to_string());
+    let free = bundle("paid-v2", &full.to_string());
     assert_eq!(
-        admit_bundle_manifest(&paid).unwrap_err().to_string(),
+        admit_bundle_manifest(&free).unwrap_err().to_string(),
         "bundle_manifest_field_refused: access"
     );
+    // `access` on a Bus v2 component is a valid manifest, so the walk takes
+    // it and this start admits it as a program. Ownership is checked later,
+    // before compile.
+    full["access"] = paid_access();
+    full.as_object_mut().unwrap().remove("capabilities");
+    let paid = bundle("paid-v2", &full.to_string());
+    let admitted = admit_bundle_manifest(&paid).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
+    assert!(admitted.manifest.access.is_some());
 }
 
 /// Makes a manifest's keys a Bus v2 component's, the one kind the manifest
@@ -1809,11 +1818,16 @@ async fn paid_launch_checks_the_holder_before_compilation() {
     let start = |cid| rt.start_resident_by_bundle(&data, cid, person());
     assert_eq!(
         start(&cid).await.unwrap_err(),
-        BundleRefusal::StartFailed(crate::access_gate::AccessDenial::NotConfigured.to_string())
+        BundleRefusal::AccessUnavailable(
+            crate::access_gate::AccessDenial::NotConfigured.to_string()
+        )
     );
     rt.set_access_gate(Arc::new(PaidGate(false))).await;
-    let denied = BundleRefusal::StartFailed("this person does not hold the paid item".into());
-    assert_eq!(home.run(&cid, Some(PERSON)).await.unwrap_err(), denied);
+    let denied = BundleRefusal::AccessDenied("this person does not hold the paid item".into());
+    assert_eq!(
+        home.run(&cid, Some(PERSON)).await.unwrap_err(),
+        BundleRefusal::StartFailed(crate::runtime::BOUNDED_V2_REFUSAL.into())
+    );
     for id in [&cid, &broken] {
         assert_eq!(start(id).await.unwrap_err(), denied);
     }
@@ -2535,6 +2549,10 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(start.matches(".load_admitted_sealed(").count(), 1);
     assert_eq!(start.matches(".load_admitted(").count(), 1);
     let resident_load = "let (manifest, bytes) = starts.into_component();\n        \
+                         if manifest.access.is_some() {\n            \
+                             crate::component::validate_component_imports_for_manifest(&bytes, &manifest)\n                \
+                             .map_err(BundleRefusal::NotAComponent)?;\n        \
+                         }\n        \
                          let loaded = component.load_admitted(bytes, manifest).await;";
     assert_eq!(resident.matches(resident_load).count(), 1);
     assert_eq!(resident.matches("starts.into_component()").count(), 1);
@@ -2636,6 +2654,10 @@ fn verified_bundle_has_one_maker_and_start_by_bundle_takes_it() {
         &body[..body.find("\n    }\n").unwrap()]
     };
     let resident_load = "let (manifest, bytes) = starts.into_component();\n        \
+                         if manifest.access.is_some() {\n            \
+                             crate::component::validate_component_imports_for_manifest(&bytes, &manifest)\n                \
+                             .map_err(BundleRefusal::NotAComponent)?;\n        \
+                         }\n        \
                          let loaded = component.load_admitted(bytes, manifest).await;";
     assert_eq!(resident.matches(resident_load).count(), 1);
 }
@@ -12483,4 +12505,200 @@ async fn two_process_managed_home_reads_folder_signatures_and_pins_from_the_pare
         text.contains("bundle_unsigned") || text.contains("bundle_missing"),
         "{text}"
     );
+}
+
+fn paid_v2_json(name: &str) -> String {
+    let mut json: serde_json::Value =
+        serde_json::from_str(&v2_manifest(name, serde_json::json!([]))).unwrap();
+    json["access"] = paid_access();
+    json.to_string()
+}
+
+fn v2_resident_bytes() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap()
+}
+
+async fn start_paid_resident(
+    home: &Home,
+    cid: &str,
+) -> Result<
+    (
+        elastos_compute::CapsuleHandle,
+        crate::bundle_admission::AcceptedSignature,
+    ),
+    BundleRefusal,
+> {
+    home.runtime
+        .start_resident_by_bundle_observed(
+            &home.data(),
+            cid,
+            Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
+            BUNDLE_WALK_BUDGET,
+            |_| {},
+        )
+        .await
+}
+
+/// On the unit 2 parent this fails: `bundle_manifest_field_refused: access`.
+#[tokio::test]
+async fn a_paid_v2_resident_starts_when_the_holder_has_access() {
+    let publisher = key(201);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    home.runtime.set_access_gate(Arc::new(PaidGate(true))).await;
+    let cid = home
+        .staged(
+            "paid-v2-ok",
+            &paid_v2_json("paid-v2-ok"),
+            &v2_resident_bytes(),
+            &publisher,
+        )
+        .await;
+    let (handle, _) = start_paid_resident(&home, &cid)
+        .await
+        .unwrap_or_else(|refusal| {
+            panic!("a paid resident starts when the holder has access, got {refusal}")
+        });
+    assert_eq!(handle.manifest.name, "paid-v2-ok");
+    home.runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap();
+}
+
+/// A denied holder of invalid bytes gets `access_denied`, not a compile error.
+#[tokio::test]
+async fn a_denied_paid_v2_resident_is_refused_before_compile() {
+    let publisher = key(202);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    home.runtime
+        .set_access_gate(Arc::new(PaidGate(false)))
+        .await;
+    let cid = home
+        .staged(
+            "paid-v2-denied",
+            &paid_v2_json("paid-v2-denied"),
+            b"not-valid-wasm",
+            &publisher,
+        )
+        .await;
+    let refusal = start_paid_resident(&home, &cid).await.unwrap_err();
+    assert_eq!(
+        refusal,
+        BundleRefusal::AccessDenied(crate::access_gate::AccessDenial::OwnershipDenied.to_string())
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_paid_v2_resident_without_a_rights_adapter_is_unavailable() {
+    let publisher = key(203);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    let cid = home
+        .staged(
+            "paid-v2-closed",
+            &paid_v2_json("paid-v2-closed"),
+            &v2_resident_bytes(),
+            &publisher,
+        )
+        .await;
+    let refusal = start_paid_resident(&home, &cid).await.unwrap_err();
+    assert_eq!(
+        refusal,
+        BundleRefusal::AccessUnavailable(
+            crate::access_gate::AccessDenial::NotConfigured.to_string()
+        )
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+/// A bounded CID start still refuses a paid Bus v2 capsule before compile.
+#[tokio::test]
+async fn a_bounded_paid_v2_start_keeps_the_resident_refusal() {
+    let publisher = key(204);
+    let home = Home::trusting(&[&publisher]).await;
+    let cid = home
+        .staged(
+            "paid-v2-bounded",
+            &paid_v2_json("paid-v2-bounded"),
+            &v2_resident_bytes(),
+            &publisher,
+        )
+        .await;
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "bundle_start_failed: {}",
+            crate::runtime::BOUNDED_V2_REFUSAL
+        )
+    );
+}
+
+#[tokio::test]
+async fn allowed_paid_resident_still_checks_imports() {
+    let publisher = key(205);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    home.runtime.set_access_gate(Arc::new(PaidGate(true))).await;
+    let cid = home
+        .staged(
+            "paid-import",
+            &paid_v2_json("paid-import"),
+            &component_with_extra_import(),
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        start_paid_resident(&home, &cid).await.unwrap_err(),
+        BundleRefusal::NotAComponent(crate::runtime::tests::paid_import_error())
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[tokio::test]
+async fn paid_program_pin_checks_imports_without_starting_the_dependency() {
+    let publisher = key(206);
+    let home = Home::trusting(&[&publisher]).await;
+    let needed = paid_v2_json("needed");
+    let bad = component_with_extra_import();
+    let pin = home.staged("bad-pin", &needed, &bad, &publisher).await;
+    let root = manifest_pinning("root", &[("needed", &pin)]);
+    let root = home
+        .staged("root", &root, &quiet_component(), &publisher)
+        .await;
+    let reason = crate::runtime::tests::paid_import_error();
+    assert_eq!(
+        home.run(&root, None).await.unwrap_err(),
+        under("needed", BundleRefusal::NotAComponent(reason))
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+
+    let pin = home
+        .staged("good-pin", &needed, &v2_resident_bytes(), &publisher)
+        .await;
+    let root = manifest_pinning("valid", &[("needed", &pin)]);
+    let root = home
+        .staged("valid", &root, &quiet_component(), &publisher)
+        .await;
+    assert_eq!(home.run(&root, None).await.unwrap().0, "valid");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn paid_viewer_core_keeps_the_bounded_refusal_before_imports() {
+    let publisher = key(207);
+    let bridge = RealBridge::trusting(&[&publisher]).await;
+    let json = paid_v2_json("core");
+    let content = stage_content(&bridge, &publisher, "paid", &json, b"not-valid-wasm").await;
+    assert_eq!(
+        bridge.run(&content).await.unwrap_err(),
+        BundleRefusal::StartFailed(crate::runtime::BOUNDED_V2_REFUSAL.into())
+    );
+    assert!(bridge.runtime.list_capsules().await.is_empty());
 }

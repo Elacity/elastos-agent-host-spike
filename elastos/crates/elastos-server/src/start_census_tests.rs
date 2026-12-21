@@ -1222,3 +1222,96 @@ fn census_source_cannot_supply_its_own_spawn_site() {
     let own = include_str!("start_census_tests.rs");
     assert!(sites("start_census_tests.rs", own).is_empty());
 }
+
+// The source mask removes test code, comments and literals. Count calls in the
+// entire module as well as in the one body that owns each gate. This catches
+// extra callers, including a qualified Runtime::load_dev_unsigned_component.
+fn paid_loads_checked(code: &str) -> bool {
+    let code: String = code.split_whitespace().collect();
+    let body = |name: &str| {
+        let start = code.find(&format!("fn{name}("))?;
+        let open = start + code[start..].find('{')?;
+        Some(&code[open..skip_braced(code.as_bytes(), open)])
+    };
+    let gate = ".enforce_capsule_access_gate(";
+    let agent = "PAID_AGENT_REFUSAL";
+    let access = "manifest.access.is_some()";
+    let dev = "load_dev_unsigned_component(";
+    let load = "load_admitted(";
+    let sealed = "load_admitted_sealed(";
+    let bounded = "BOUNDED_V2_REFUSAL";
+    let ordered = |name, before: &str, after: &str| {
+        body(name).is_some_and(|text| {
+            matches!((text.find(before), text.find(after)), (Some(a), Some(b)) if a < b)
+                && text.matches(after).count() == 1
+        })
+    };
+    let signer = "run_signer";
+    let resident = "start_resident_by_bundle_observed";
+    let admitted = "run_local_admitted_mode";
+    let bounded_start = "start_by_bundle";
+    code.matches(dev).count() == 2 // definition and one call
+        && code.matches(load).count() == 4
+        && code.matches(sealed).count() == 1
+        && ordered(admitted, access, agent)
+        && ordered(admitted, agent, ".run_signer(")
+        && ordered(signer, "admitted_launch&&manifest.access.is_some()", agent)
+        && ordered(signer, agent, gate)
+        && ordered(signer, gate, dev)
+        && ordered(signer, gate, load)
+        && ordered("load_dev_unsigned_component", "UnsignedCapsules::Allowed", load)
+        && ordered(resident, gate, access)
+        && ordered(resident, access, load)
+        && ordered(bounded_start, bounded, sealed)
+        && ordered(bounded_start, bounded, load)
+}
+
+#[test]
+fn census_paid_loads_run_the_access_gate_before_load_admitted() {
+    let sources = production_sources();
+    let runtime = code_only(&sources["elastos-server/src/runtime.rs"]);
+    assert!(paid_loads_checked(&runtime));
+}
+
+#[test]
+fn paid_census_rejects_an_extra_unsigned_caller() {
+    let sources = production_sources();
+    let runtime = code_only(&sources["elastos-server/src/runtime.rs"]);
+    assert!(paid_loads_checked(&runtime));
+    for extra in [
+        "load_dev_unsigned_component",
+        "load_admitted_sealed",
+        "load_admitted",
+    ] {
+        let planted = format!("{runtime}\nfn other() {{ self.{extra}(); }}");
+        assert!(!paid_loads_checked(&planted), "{extra}");
+    }
+    for (name, word) in [
+        ("run_local_admitted_mode", "manifest.access.is_some()"),
+        ("run_local_admitted_mode", "PAID_AGENT_REFUSAL"),
+        ("run_local_admitted_mode", ".run_signer("),
+        ("run_signer", "admitted_launch && manifest.access.is_some()"),
+        ("run_signer", "PAID_AGENT_REFUSAL"),
+        ("run_signer", ".enforce_capsule_access_gate("),
+        ("run_signer", "load_dev_unsigned_component("),
+        ("load_dev_unsigned_component", "UnsignedCapsules::Allowed"),
+        (
+            "start_resident_by_bundle_observed",
+            ".enforce_capsule_access_gate(",
+        ),
+        (
+            "start_resident_by_bundle_observed",
+            "manifest.access.is_some()",
+        ),
+        ("start_by_bundle", "BOUNDED_V2_REFUSAL"),
+        ("start_by_bundle", "load_admitted_sealed("),
+        ("start_by_bundle", "load_admitted("),
+    ] {
+        let start = runtime.find(&format!("fn {name}(")).unwrap();
+        let at = start + runtime[start..].find(word).unwrap();
+        let mut moved = runtime.clone();
+        moved.replace_range(at..at + word.len(), "");
+        moved.push_str(&format!("\nfn elsewhere() {{ {word} }}"));
+        assert!(!paid_loads_checked(&moved), "{name}: {word}");
+    }
+}
