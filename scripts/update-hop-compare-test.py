@@ -2307,10 +2307,14 @@ class CliFixtureTests(unittest.TestCase):
         runtime_log = directory / "update-controller/runtime.log"
         runtime_log.touch()
         stage = self.root / "home-system"
-        browser = SimpleNamespace(poll=lambda: None)
+        def browser_poll():
+            for marker, name in (("controller-updated", "updated"), ("controller-next-updated", "post-update-item")):
+                if (stage / (marker + ".json")).exists() and not (stage / (name + ".json")).exists():
+                    observer.write(stage / (name + ".json"), {})
+        browser = SimpleNamespace(poll=browser_poll)
         def spawn(*args):
-            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "updated", "data-cutover",
-                         "refused", "installer-required", "post-update-item", "tampered-offer", "installer-offer",
+            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "data-cutover",
+                         "refused", "installer-required", "tampered-offer", "installer-offer",
                          "next-offer", "next-updated"):
                 observer.write(stage / (name + ".json"), {})
             return browser
@@ -2323,10 +2327,17 @@ class CliFixtureTests(unittest.TestCase):
             if path.name != "status.json":
                 return {"pid": 45002, "generation": "same"}
             return next(records)
-        records = iter([{"phase": "updated", "current_version": self.manifest["new"]["version"], "host_pid": 45002},
+        first = {"phase": "updated", "current_version": self.manifest["new"]["version"], "host_pid": 45002}
+        second = {"phase": "updated", "current_version": "3.0.1", "host_pid": 45002}
+        records = iter([dict(first, phase="restarting"), dict(first, current_version="old"), first, first,
                         {"phase": "failed"}, {"phase": "failed", "message": observer.CLI_INSTALL_COMMAND},
-                        {"phase": "updated", "current_version": "3.0.1", "host_pid": 45002}])
+                        first, second, second])
+        ticks = []
+        def advance(_):
+            ticks.append(None)
+            self.assertLessEqual(len(ticks), 5, "browser never received the controller result")
         with self.private_exec_copy(self.root, "new123", b"new") as (new, _), \
+             patch.object(observer.time, "sleep", side_effect=advance), \
              self.private_exec_copy(self.root, "nxt123", b"next") as (following, _), \
              patch.object(sys, "platform", "darwin"), patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
              patch.dict(os.environ, PLAYWRIGHT_BROWSERS_PATH="fixture"), patch.object(shutil, "which", return_value="node"), \
@@ -2339,7 +2350,35 @@ class CliFixtureTests(unittest.TestCase):
             proof, _ = observer.cli_home_system_journey(manager, self.manifest, home, lambda phase: None,
                                                         self.root, observe, lambda: None)
         self.assertEqual(proof["host"], identities[45002])
+        self.assertEqual(len(ticks), 5)
         self.assertEqual(samples.call_args_list, [unittest.mock.call(45002)] * 2)
+
+    def test_system_controller_deadline_reports_both_versions_before_cutover(self):
+        home, data, *_ = self.initial_home_fixture()
+        self.manifest["next"] = {"version": "3.0.1"}
+        self.manifest["publications"]["next"] = {"binary": self.add("next-bin", b"next")}
+        (data / "update-controller/runtime.log").touch()
+        stage = self.root / "home-system"
+        now = 0
+        def spawn(*args):
+            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer"):
+                observer.write(stage / (name + ".json"), {})
+            return SimpleNamespace(poll=lambda: None)
+        def expire(_):
+            nonlocal now
+            self.assertEqual(now, 0)
+            now = 481
+        manager = SimpleNamespace(output=self.root, roots={}, spawn=spawn)
+        observations = []
+        with patch.dict(os.environ, PLAYWRIGHT_BROWSERS_PATH="fixture"), \
+             patch.object(observer.time, "monotonic", side_effect=lambda: now), \
+             patch.object(observer.time, "sleep", side_effect=expire), self.assertRaises(ValueError) as error:
+            observer.cli_home_system_journey(manager, self.manifest, home, lambda phase: None,
+                                             self.root, observations.append, lambda: None)
+        self.assertIn(f"expected controller updated {self.manifest['new']['version']}, observed "
+                      f"ready {self.manifest['old']['version']}, browser stage updated absent or stopped", str(error.exception))
+        self.assertEqual(observations, ["before", "rollback"])
+        self.assertFalse((stage / "controller-updated.json").exists())
 
     def test_initial_home_reports_wrong_parent_before_stop(self):
         home, directory, process, _, identities, _, _ = self.initial_home_fixture()
@@ -3545,21 +3584,61 @@ import { createHash } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
 const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
 const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
-const currentPasskey = () => reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
-const refreshCurrentHomeToken = () => ({ ok: true, homeToken: "home" });
-const existsSync = () => true, waitForSignedHome = async () => {}, location = {hash: "#home_token=library"};
-const page = { screenshot: async () => {}, reload: async () => {} };
+let now, approvals, opens, verified, readyAt, dropAt;
+const missing = () => states[0] === null && approvals === dropAt;
+const performance = {now: () => now};
+Date.now = performance.now;
+const delay = async ms => { now += ms; };
+const currentPasskey = () => {
+  if (missing()) {
+    verified = true;
+    if (corrupt === "changed_owner") return {...passkey, principal_id: "other"};
+    if (corrupt === "changed_key") return {...passkey, proof_binding_id: "other"};
+  }
+  if (opens && corrupt === "after_open") return {...passkey, proof_binding_id: "other"};
+  return reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
+};
+const refreshCurrentHomeToken = () => ({ ok: !(missing() && corrupt === "signed_out"), homeToken: "home" });
+const existsSync = name => !name.startsWith("controller-") ||
+  (name === (approvals >= 4 ? "controller-next-updated.json" : "controller-updated.json")
+   && (approvals !== dropAt || now >= readyAt));
+const waitForSignedHome = async () => {
+  if (missing() && corrupt === "locked") throw new Error("Home stayed locked");
+};
+const location = {hash: "#home_token=library"};
+const page = { url: () => missing() && corrupt === "moved" ? "elsewhere" : "home",
+  screenshot: async () => {}, reload: async () => {} };
 const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
   ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
-const updated = installed_version => ({ shown: true, installed_version, status: `Updated to ${installed_version}. Reload Home to finish.` });
+const updated = installed_version => ({ shown: true, installed_version, current_version: installed_version,
+  same_window: false, status: `Updated to ${installed_version}. Reload Home to finish.` });
 const kept = { shown: true, same_window: true, can_apply: true, installed_version: "3.0.0", current_version: "3.0.0" };
+function journeyStates() {
+  const first = offer("new", "2.0.2", "3.0.0");
+  return [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
+    offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
+    offer("next"), updated("3.0.1")];
+}
 let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports;
-const readSystemUpdateState = () => states.shift();
-const capsuleFrameForTarget = () => ({locator: () => ({evaluate: async () => {}}),
+const readSystemUpdateState = () => states.length === 1 ? states[0] : states.shift();
+const capsuleFrameForTarget = () => missing() ? null : ({locator: selector => ({evaluate: async () => {
+  if (selector === "#runtime-update-apply") approvals++;
+}}),
   evaluate: fn => fn === readSystemUpdateState ? fn() : null});
-const openDesktopAppWindow = async () => ({evaluate: (fn, args) => fn(args)});
+const openDesktopAppWindow = async (_, target) => {
+  if (target === "system" && missing()) {
+    assert(verified && now >= readyAt, "opened System before the controller and account were ready");
+    assert.equal(++opens, 1);
+    if (corrupt === "slow_open") now = dropAt === 5 ? 150001 : 300001;
+    if (corrupt !== "absent") states.shift();
+  }
+  return {evaluate: (fn, args) => fn(args)};
+};
 const files = {}, writeFileSync = (name, text) => { files[name] = text; };
-const renameSync = (tmp, name) => { if (name.startsWith("data-")) rows[name.slice(5,-5)] = JSON.parse(files[tmp]); };
+const renameSync = (tmp, name) => {
+  if (name.startsWith("data-")) rows[name.slice(5,-5)] = JSON.parse(files[tmp]);
+  if (name === "updated.json" || name === "next-updated.json") files[name] = files[tmp];
+};
 function browserApi(_, token, path, opts) {
   if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
   // The export restores Profile coverage, as the Recovery Kit hand-off does.
@@ -3611,13 +3690,11 @@ const failures = {profile: /authority changed/, proof_binding_id: /changed accou
   signature: /Profile signature/, salt_changed: /authority changed at cutover/, nonce_changed: /authority changed at cutover/,
   encrypted_root_descriptor_changed: /authority changed at cutover/, signature_changed: /authority changed at cutover/};
 for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
+  [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, 0];
   const retry = corrupt !== null;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
-  const first = offer("new", "2.0.2", "3.0.0");
-  states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
-    offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
-    offer("next"), updated("3.0.1")];
+  states = journeyStates();
   if (!retry) states.splice(2, 1);
   const run = checkSystemUpdate(page, passkey);
   if (corrupt) await assert.rejects(run, failures[corrupt] ?? /document changed/);
@@ -3627,9 +3704,58 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
     if (retry) console.log(JSON.stringify(rows));
   }
 }
+// The desktop lost System at cutover. Approval is single-shot even if the controller is late.
+for (const next of [false, true]) {
+  dropAt = next ? 5 : 2;
+  const stage = next ? "next-updated.json" : "updated.json";
+  const version = next ? "3.0.1" : "3.0.0";
+  const timeout = next ? 150000 : 300000;
+  const lost = {
+    changed_owner: /binding match true, principal match false/,
+    changed_key: /binding match false, principal match true/,
+    signed_out: next ? /Home session did not survive the System update/ : /Home lost the account after cutover/,
+    locked: /Home stayed locked/,
+    moved: /Home moved away during the update/,
+  };
+  for (corrupt of ["ok", ...Object.keys(lost), "after_open", "late", "slow_open", "absent",
+                   "old_runtime", "old_install", "old_window", "bad_status", "still_offered", "hidden"]) {
+    [now, approvals, opens, verified, readyAt] = [0, 0, 0, false, corrupt === "late" ? timeout + 1 : 2000];
+    [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
+    const fresh = {...updated(version), status:"Home is up to date.", offer:false};
+    if (corrupt === "old_runtime") fresh.current_version = "2.0.2";
+    if (corrupt === "old_install") fresh.installed_version = "2.0.2";
+    if (corrupt === "old_window") fresh.same_window = true;
+    if (corrupt === "bad_status") fresh.status = "Update failed";
+    if (corrupt === "still_offered") fresh.offer = true;
+    if (corrupt === "hidden") fresh.shown = false;
+    states = journeyStates();
+    delete files[stage];
+    const index = next ? 9 : 3;
+    states.splice(index, corrupt === "ok" ? 1 : states.length, null, fresh);
+    const run = checkSystemUpdate(page, passkey);
+    if (corrupt === "ok") {
+      await assert.doesNotReject(run);
+      assert.equal((await run).same_account, true);
+      assert.deepEqual(JSON.parse(files[stage]), fresh);
+      assert.deepEqual([opens, approvals, reads], [1, 5, 5]);
+    } else {
+      const rejected = lost[corrupt] ?? (corrupt === "after_open" ? /binding match false, principal match true/ : null);
+      const observed = corrupt === "late" ? {controller:"pending"} : corrupt === "absent" ? {frame:false} : fresh;
+      await assert.rejects(run, rejected ?? {message:
+        `System did not reconnect, expected ${version} within ${timeout / 1000}s, observed ${JSON.stringify(observed)}`});
+      assert.equal(opens, lost[corrupt] || corrupt === "late" ? 0 : 1);
+      assert.equal(approvals, next ? 5 : 2);
+      assert.equal(next ? rows.next : rows.cutover, undefined);
+      assert.equal(files[stage], undefined);
+      if (!rejected) assert.equal(now, corrupt === "slow_open" ? timeout + 1 : timeout);
+    }
+  }
+}
 """
-        raw = subprocess.check_output(
-            ["node", "--input-type=module"], input=functions + script, text=True, timeout=10)
+        result = subprocess.run(["node", "--input-type=module"], input=functions + script,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        raw = result.stdout
         self.assertNotIn("phrase-kept-in-memory", raw)
         self.assertNotIn("phrase-removed", raw)
         self.assertNotIn("wrapped-key-kept-in-memory", raw)
