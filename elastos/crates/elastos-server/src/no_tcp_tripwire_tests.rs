@@ -150,17 +150,32 @@ fn crate_completeness_trees(crate_dir: &Path) -> Vec<PathBuf> {
     trees
 }
 
+fn tripwire_crate_specs(crates: &Path) -> Vec<(&'static str, Vec<PathBuf>)> {
+    vec![
+        (
+            "elastos-compute/Cargo.toml",
+            crate_production_roots(&crates.join("elastos-compute")),
+        ),
+        (
+            "elastos-component-worker/Cargo.toml",
+            crate_production_roots(&crates.join("elastos-component-worker")),
+        ),
+        (
+            "elastos-server/Cargo.toml",
+            vec![
+                crates.join("elastos-server/src/component.rs"),
+                crates.join("elastos-server/src/resource_bridge.rs"),
+                crates.join("elastos-server/src/provider_resource.rs"),
+            ],
+        ),
+    ]
+}
+
 fn tripwire_production_roots(crates: &Path) -> Vec<PathBuf> {
-    let mut roots = crate_production_roots(&crates.join("elastos-compute"));
-    roots.extend(crate_production_roots(
-        &crates.join("elastos-component-worker"),
-    ));
-    roots.extend([
-        crates.join("elastos-server/src/component.rs"),
-        crates.join("elastos-server/src/resource_bridge.rs"),
-        crates.join("elastos-server/src/provider_resource.rs"),
-    ]);
-    roots
+    tripwire_crate_specs(crates)
+        .into_iter()
+        .flat_map(|(_, roots)| roots)
+        .collect()
 }
 
 fn bridge_context() -> BridgeContext {
@@ -749,28 +764,89 @@ fn scan_production_sources(
     scan_production_sources_with(sources, needles, &Bindings::new())
 }
 
+fn merge_source_hits(
+    hits: &mut BTreeMap<String, Vec<String>>,
+    more: BTreeMap<String, Vec<String>>,
+) {
+    for (file, found) in more {
+        let entry = hits.entry(file).or_default();
+        for hit in found {
+            push_unique(entry, hit);
+        }
+    }
+}
+
 /// Scan each crate with only that crate's Cargo rename map. A rename in
-/// crate A must not rewrite a local name in crate B.
+/// crate A must not rewrite a local name in crate B. Every reached
+/// production file must have a scanning owner; deleting the coverage
+/// assertion fails `census_prefixed_scan_panics_on_unowned_production_file`.
 fn scan_tripwire_prefixed_sources(
     sources: &BTreeMap<String, String>,
     crates: &[(&str, &str)],
     workspace: Option<&str>,
 ) -> BTreeMap<String, Vec<String>> {
     let mut hits = BTreeMap::new();
+    let mut scanned = BTreeSet::new();
     for (prefix, manifest) in crates {
         let crate_sources: BTreeMap<String, String> = sources
             .iter()
             .filter(|(file, _)| file.starts_with(prefix))
             .map(|(file, text)| (file.clone(), text.clone()))
             .collect();
+        scanned.extend(crate_sources.keys().cloned());
         let mut renames = Bindings::new();
         manifest_rename_bindings(manifest, workspace, &mut renames);
-        hits.extend(scan_production_sources_with(
-            &crate_sources,
-            &forbidden_source_needles(),
-            &renames,
-        ));
+        merge_source_hits(
+            &mut hits,
+            scan_production_sources_with(&crate_sources, &forbidden_source_needles(), &renames),
+        );
     }
+    let reached: BTreeSet<String> = sources.keys().cloned().collect();
+    let unowned: Vec<&String> = reached.difference(&scanned).collect();
+    assert!(
+        unowned.is_empty(),
+        "reached production source files have no scanning owner: {unowned:?}"
+    );
+    assert_eq!(
+        scanned, reached,
+        "scanned production source set must cover the reached set"
+    );
+    hits
+}
+
+/// Scan each crate's walked production roots with only that crate's Cargo
+/// rename map, and assert that the scanned set covers every file in
+/// `reached`. Canonical files reached through symlinks or `#[path]` outside
+/// a crate's folder stay owned by the compiling crate. Deleting the coverage
+/// assertion fails `census_crate_scan_covers_canonical_files_and_refuses_unowned`.
+fn scan_tripwire_crate_roots(
+    base: &Path,
+    reached: &BTreeMap<String, String>,
+    crates: &[(Vec<PathBuf>, &str)],
+    workspace: Option<&str>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut hits = BTreeMap::new();
+    let mut scanned = BTreeSet::new();
+    for (roots, manifest) in crates {
+        let crate_sources = production_sources_from(base, roots.clone());
+        scanned.extend(crate_sources.keys().cloned());
+        let mut renames = Bindings::new();
+        manifest_rename_bindings(manifest, workspace, &mut renames);
+        merge_source_hits(
+            &mut hits,
+            scan_production_sources_with(&crate_sources, &forbidden_source_needles(), &renames),
+        );
+    }
+    let reached_keys: BTreeSet<String> = reached.keys().cloned().collect();
+    let unowned: Vec<&String> = reached_keys.difference(&scanned).collect();
+    assert!(
+        unowned.is_empty(),
+        "reached production source files have no scanning owner: {unowned:?}"
+    );
+    assert_eq!(
+        scanned, reached_keys,
+        "scanned production source set must cover the reached set"
+    );
     hits
 }
 
@@ -1054,27 +1130,24 @@ fn no_tcp_tripwire_source_census() {
         .unwrap_or_else(|err| panic!("read {}: {err}", workspace_path.display()));
     // A renamed dependency is an alias too: `t = { package = "tokio" }`
     // makes `t::net` mean `tokio::net` in that crate's files. Each crate
-    // keeps its own rename map so one crate cannot rewrite another.
-    // Merging the maps fails `census_does_not_apply_foreign_crate_renames`.
-    let mut manifests = Vec::new();
-    for (prefix, manifest_name) in [
-        ("elastos-server/", "elastos-server/Cargo.toml"),
-        ("elastos-compute/", "elastos-compute/Cargo.toml"),
-        (
-            "elastos-component-worker/",
-            "elastos-component-worker/Cargo.toml",
-        ),
-    ] {
-        let path = crates.join(manifest_name);
-        let text =
-            fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {manifest_name}: {err}"));
-        manifests.push((prefix, text));
-    }
-    let manifest_refs: Vec<(&str, &str)> = manifests
-        .iter()
-        .map(|(prefix, text)| (*prefix, text.as_str()))
+    // keeps its own rename map so one crate cannot rewrite another, and
+    // walking per crate preserves ownership across canonicalized symlinks
+    // and `#[path]` links. Merging the maps fails
+    // `census_does_not_apply_foreign_crate_renames`.
+    let crate_manifests: Vec<(Vec<PathBuf>, String)> = tripwire_crate_specs(&crates)
+        .into_iter()
+        .map(|(manifest_name, roots)| {
+            let path = crates.join(manifest_name);
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("read {manifest_name}: {err}"));
+            (roots, text)
+        })
         .collect();
-    let hits = scan_tripwire_prefixed_sources(&sources, &manifest_refs, Some(&workspace));
+    let crate_inputs: Vec<(Vec<PathBuf>, &str)> = crate_manifests
+        .iter()
+        .map(|(roots, text)| (roots.clone(), text.as_str()))
+        .collect();
+    let hits = scan_tripwire_crate_roots(&crates, &sources, &crate_inputs, Some(&workspace));
     assert!(
         hits.is_empty(),
         "raw TCP/IP or HTTP client primitives in capsule-facing sources: {hits:?}"
@@ -3699,5 +3772,349 @@ fn census_reference_collector_skips_unusable_path_spellings() {
     assert!(
         referenced.contains(&kept),
         "an ordinary existing file name must still be collected, got {referenced:?}"
+    );
+}
+
+/// Every reached production file must have a scanning owner; a canonical file
+/// outside every declared crate prefix must fail closed instead of being
+/// silently skipped.
+/// Failing-first: `census_prefixed_scan_panics_on_unowned_production_file`.
+#[test]
+fn census_prefixed_scan_panics_on_unowned_production_file() {
+    let manifest = "[dependencies]\n";
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "crate-a/src/lib.rs".to_string(),
+        "pub fn ok() {}\n".to_string(),
+    );
+    sources.insert(
+        "shared/sneaky.rs".to_string(),
+        planted_tcp_child().to_string(),
+    );
+    let failed = std::panic::catch_unwind(|| {
+        scan_tripwire_prefixed_sources(&sources, &[("crate-a/", manifest)], None)
+    });
+    let message =
+        panic_message(failed.expect_err("unowned production file shared/sneaky.rs must panic"));
+    assert!(
+        message.contains("no scanning owner") && message.contains("shared/sneaky.rs"),
+        "expected unowned-file panic naming shared/sneaky.rs, got {message}"
+    );
+    let owned_hits = scan_tripwire_prefixed_sources(
+        &sources,
+        &[("crate-a/", manifest), ("shared/", manifest)],
+        None,
+    );
+    assert!(
+        owned_hits
+            .get("shared/sneaky.rs")
+            .is_some_and(|found| found.contains(&needle(&["Tcp", "Stream"]))),
+        "once owned, shared/sneaky.rs must be scanned, got {owned_hits:?}"
+    );
+}
+
+/// The shared literal visitor must inspect attribute token lists, `Verbatim`
+/// token streams, ABI strings, and byte/C-string literals (both top-level and
+/// inside macro bodies).
+/// Failing-first: `census_scan_sees_literals_in_attributes_verbatim_abi_and_byte_c_strings`.
+#[test]
+fn census_scan_sees_literals_in_attributes_verbatim_abi_and_byte_c_strings() {
+    let cases = [
+        (
+            "meta list positional",
+            "#[custom_attr(\"wasi:sockets/tcp@0.2.0\")]\nfn f() {}\n",
+            "wasi:sockets",
+        ),
+        (
+            "meta list key-value",
+            "#[bindgen(world = \"wasi:http/outgoing-handler@0.2.0\")]\nfn f() {}\n",
+            "wasi:http",
+        ),
+        (
+            "cfg_attr link_name",
+            "#[cfg_attr(unix, link_name = \"wasi:sockets/tcp@0.2.0\")]\nfn f() {}\n",
+            "wasi:sockets",
+        ),
+        (
+            "cfg_attr nested list",
+            "#[cfg_attr(unix, custom_attr(\"wasi:http/outgoing-handler@0.2.0\"))]\nfn f() {}\n",
+            "wasi:http",
+        ),
+        (
+            "byte string",
+            "const A: &[u8] = b\"wasi:sockets/tcp@0.2.0\";\n",
+            "wasi:sockets",
+        ),
+        (
+            "raw byte string",
+            "const B: &[u8] = br#\"wasi:http/outgoing-handler@0.2.0\"#;\n",
+            "wasi:http",
+        ),
+        (
+            "escaped byte string",
+            "const C: &[u8] = b\"wasi\\x3asockets/tcp@0.2.0\";\n",
+            "wasi:sockets",
+        ),
+        (
+            "c string",
+            "const D: &core::ffi::CStr = c\"wasi:sockets/tcp@0.2.0\";\n",
+            "wasi:sockets",
+        ),
+        (
+            "raw c string",
+            "const E: &core::ffi::CStr = cr#\"wasi:http/outgoing-handler@0.2.0\"#;\n",
+            "wasi:http",
+        ),
+        (
+            "macro byte string",
+            "wrap!(b\"wasi:sockets/tcp@0.2.0\");\n",
+            "wasi:sockets",
+        ),
+        (
+            "macro c string",
+            "wrap!(c\"wasi:http/outgoing-handler@0.2.0\");\n",
+            "wasi:http",
+        ),
+        (
+            "abi string",
+            "extern \"wasi:sockets/tcp@0.2.0\" fn f() {}\n",
+            "wasi:sockets",
+        ),
+        (
+            "expr verbatim become",
+            "fn f() { become \"wasi:sockets/tcp@0.2.0\"; }\n",
+            "wasi:sockets",
+        ),
+        (
+            "item verbatim macro2",
+            "pub macro m() { \"wasi:http/outgoing-handler@0.2.0\" }\n",
+            "wasi:http",
+        ),
+    ];
+    // Confirm the `Verbatim` test inputs actually produce `syn::Expr::Verbatim`
+    // and `syn::Item::Verbatim` so the test proves the verbatim visitor arms
+    // rather than ordinary AST nodes.
+    let parsed_become = syn::parse_file("fn f() { become \"wasi:sockets/tcp@0.2.0\"; }\n")
+        .expect("become parses in syn");
+    let syn::Item::Fn(item_fn) = &parsed_become.items[0] else {
+        panic!("expected fn item");
+    };
+    let syn::Stmt::Expr(syn::Expr::Verbatim(_), _) = &item_fn.block.stmts[0] else {
+        panic!("expected syn::Expr::Verbatim for become expression");
+    };
+    let parsed_macro2 = syn::parse_file("pub macro m() { \"wasi:http/outgoing-handler@0.2.0\" }\n")
+        .expect("macro 2.0 parses in syn");
+    assert!(
+        matches!(&parsed_macro2.items[0], syn::Item::Verbatim(_)),
+        "expected syn::Item::Verbatim for macro 2.0 item"
+    );
+
+    let needles = forbidden_source_needles();
+    for (label, snippet, expected) in cases {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.iter().any(|hit| hit == expected),
+            "{label} must report {expected}, got {hits:?} for {snippet:?}"
+        );
+    }
+}
+
+/// Documentation comments and `doc` attributes are not production literals and
+/// must not trigger false positives, while production literals beside them
+/// still trip the census.
+/// Failing-first: `census_scan_ignores_doc_attributes_and_doc_comments`.
+#[test]
+fn census_scan_ignores_doc_attributes_and_doc_comments() {
+    let needles = forbidden_source_needles();
+    for (label, snippet) in [
+        (
+            "outer line doc",
+            "/// Never allow wasi:sockets/tcp@0.2.0 here.\nfn ok() {}\n",
+        ),
+        (
+            "inner line doc",
+            "//! Module forbids wasi:http/outgoing-handler@0.2.0.\nfn ok() {}\n",
+        ),
+        (
+            "block doc",
+            "/** Block doc mentioning wasi:sockets/tcp@0.2.0 */\nfn ok() {}\n",
+        ),
+        (
+            "explicit doc attr",
+            "#[doc = \"wasi:sockets/tcp@0.2.0\"]\nfn ok() {}\n",
+        ),
+        (
+            "doc alias attr",
+            "#[doc(alias = \"wasi:http/outgoing-handler@0.2.0\")]\nfn ok() {}\n",
+        ),
+        (
+            "cfg_attr doc",
+            "#[cfg_attr(unix, doc = \"wasi:sockets/tcp@0.2.0\")]\nfn ok() {}\n",
+        ),
+        (
+            "macro doc comment",
+            "wrap! { /// wasi:sockets/tcp@0.2.0\n fn ok() {} }\n",
+        ),
+        (
+            "macro doc attr",
+            "wrap! { #[doc = \"wasi:http/outgoing-handler@0.2.0\"] fn ok() {} }\n",
+        ),
+    ] {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.is_empty(),
+            "{label} must not trigger false positives, got {hits:?}"
+        );
+    }
+
+    // Positive control: a doc comment must not mask a real production literal
+    // right beside it, including inside the same `cfg_attr`.
+    let mixed = concat!(
+        "/// Doc comment mentioning wasi:sockets/tcp@0.2.0.\n",
+        "#[cfg_attr(unix, doc = \"wasi:sockets/tcp@0.2.0\", custom_attr(\"wasi:http/outgoing-handler@0.2.0\"))]\n",
+        "fn bad() { let _ = \"wasi:http/outgoing-handler@0.2.0\"; }\n",
+    );
+    let mixed_hits = source_hits(mixed, &needles);
+    assert!(
+        mixed_hits.iter().any(|hit| hit == "wasi:http"),
+        "real production literal must still trip, got {mixed_hits:?}"
+    );
+    assert!(
+        !mixed_hits.iter().any(|hit| hit == "wasi:sockets"),
+        "doc comment next to production literal must stay excluded, got {mixed_hits:?}"
+    );
+    let cfg_attr_only = "#[cfg_attr(unix, doc = \"wasi:sockets/tcp@0.2.0\", custom_attr(\"wasi:http/outgoing-handler@0.2.0\"))]\nfn only_attr() {}\n";
+    let cfg_attr_hits = source_hits(cfg_attr_only, &needles);
+    assert!(
+        cfg_attr_hits.iter().any(|hit| hit == "wasi:http"),
+        "non-doc attr beside doc in cfg_attr must trip, got {cfg_attr_hits:?}"
+    );
+    assert!(
+        !cfg_attr_hits.iter().any(|hit| hit == "wasi:sockets"),
+        "doc arm inside cfg_attr must stay excluded, got {cfg_attr_hits:?}"
+    );
+
+    // Completeness negative control: a doc comment naming a test-only file does
+    // not turn that file into a production reference.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(
+        src.join("lib.rs"),
+        "/// See tests.rs for examples.\nmod seen;\n#[cfg(test)]\nmod tests;\n",
+    )
+    .expect("write lib.rs");
+    fs::write(src.join("seen.rs"), "pub fn quiet() {}\n").expect("write seen.rs");
+    fs::write(src.join("tests.rs"), planted_tcp_child()).expect("write tests.rs");
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    let declared = declared_sources_from(dir.path(), roots);
+    assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
+}
+
+/// Root-owned crate scanning follows canonical paths outside a crate's folder
+/// (both `#[path]` and Unix symlinks) with the compiling crate's Cargo rename
+/// map, preserves isolation for unrelated crates, and fails closed when a
+/// reached file has no scanning owner.
+/// Failing-first: `census_crate_scan_covers_canonical_files_and_refuses_unowned`.
+#[test]
+fn census_crate_scan_covers_canonical_files_and_refuses_unowned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crate_a = dir.path().join("crate-a/src");
+    let crate_b = dir.path().join("crate-b/src");
+    let shared = dir.path().join("shared");
+    fs::create_dir_all(&crate_a).expect("mkdir crate-a");
+    fs::create_dir_all(&crate_b).expect("mkdir crate-b");
+    fs::create_dir_all(&shared).expect("mkdir shared");
+
+    let manifest_a = "[dependencies]\nhttp = { package = \"reqwest\", version = \"0.12\" }\n";
+    let manifest_b = "[dependencies]\n";
+
+    #[cfg(unix)]
+    let lib_a = concat!(
+        "#[path = \"../../shared/sneaky.rs\"]\nmod sneaky;\n",
+        "#[path = \"../../crate-b/src/cross.rs\"]\nmod cross;\n",
+        "mod linked;\n",
+    );
+    #[cfg(not(unix))]
+    let lib_a = concat!(
+        "#[path = \"../../shared/sneaky.rs\"]\nmod sneaky;\n",
+        "#[path = \"../../crate-b/src/cross.rs\"]\nmod cross;\n",
+    );
+    fs::write(crate_a.join("lib.rs"), lib_a).expect("write crate-a/lib.rs");
+    fs::write(
+        shared.join("sneaky.rs"),
+        "pub fn f() { let _ = http::Client::new(); }\n",
+    )
+    .expect("write shared/sneaky.rs");
+    fs::write(
+        crate_b.join("cross.rs"),
+        "pub fn f() { let _ = http::Client::new(); }\n",
+    )
+    .expect("write crate-b/cross.rs");
+    fs::write(crate_b.join("lib.rs"), "pub fn f() { http::ok(); }\n")
+        .expect("write crate-b/lib.rs");
+    #[cfg(unix)]
+    {
+        fs::write(
+            shared.join("linked_target.rs"),
+            "pub fn f() { let _ = http::Client::new(); }\n",
+        )
+        .expect("write shared/linked_target.rs");
+        std::os::unix::fs::symlink("../../shared/linked_target.rs", crate_a.join("linked.rs"))
+            .expect("symlink linked.rs");
+    }
+
+    let roots_a = vec![crate_a.join("lib.rs")];
+    let roots_b = vec![crate_b.join("lib.rs")];
+    let mut all_roots = roots_a.clone();
+    all_roots.extend(roots_b.clone());
+    let reached = production_sources_from(dir.path(), all_roots);
+    assert!(reached.contains_key("shared/sneaky.rs"), "{reached:?}");
+    assert!(reached.contains_key("crate-b/src/cross.rs"), "{reached:?}");
+    #[cfg(unix)]
+    assert!(
+        reached.contains_key("shared/linked_target.rs"),
+        "{reached:?}"
+    );
+
+    let hits = scan_tripwire_crate_roots(
+        dir.path(),
+        &reached,
+        &[(roots_a.clone(), manifest_a), (roots_b, manifest_b)],
+        None,
+    );
+    let reqwest = needle(&["req", "west"]);
+    assert!(
+        hits.get("shared/sneaky.rs")
+            .is_some_and(|found| found.contains(&reqwest)),
+        "canonical file outside crate-a prefix must be scanned with crate-a renames, got {hits:?}"
+    );
+    assert!(
+        hits.get("crate-b/src/cross.rs")
+            .is_some_and(|found| found.contains(&reqwest)),
+        "file under crate-b compiled by crate-a must be scanned with crate-a renames, got {hits:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        hits.get("shared/linked_target.rs")
+            .is_some_and(|found| found.contains(&reqwest)),
+        "symlink target outside crate-a prefix must be scanned with crate-a renames, got {hits:?}"
+    );
+    assert!(
+        !hits.contains_key("crate-b/src/lib.rs"),
+        "crate-b must not inherit crate-a's Cargo renames, got {hits:?}"
+    );
+
+    // Omitting crate-b from scanning owners must fail closed.
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scan_tripwire_crate_roots(dir.path(), &reached, &[(roots_a, manifest_a)], None)
+    }));
+    let message = panic_message(
+        failed.expect_err("omitting a crate owner for reached crate-b/src/lib.rs must panic"),
+    );
+    assert!(
+        message.contains("no scanning owner") && message.contains("crate-b/src/lib.rs"),
+        "expected unowned-file panic naming crate-b/src/lib.rs, got {message}"
     );
 }

@@ -36,9 +36,56 @@ struct LitWalk<'a> {
 }
 
 impl Visit<'_> for LitWalk<'_> {
+    fn visit_attribute(&mut self, attr: &Attribute) {
+        if path_is(attr.path(), "doc") {
+            return;
+        }
+        visit::visit_attribute(self, attr);
+    }
+
+    fn visit_meta(&mut self, meta: &Meta) {
+        if path_is(meta.path(), "doc") {
+            return;
+        }
+        visit::visit_meta(self, meta);
+    }
+
+    fn visit_meta_list(&mut self, list: &syn::MetaList) {
+        if path_is(&list.path, "doc") {
+            return;
+        }
+        if path_is(&list.path, "cfg_attr") {
+            let parser = Punctuated::<Meta, syn::Token![,]>::parse_terminated;
+            if let Ok(parts) = parser.parse2(list.tokens.clone()) {
+                for part in &parts {
+                    self.visit_meta(part);
+                }
+                return;
+            }
+        }
+        collect_lits_in_tokens(list.tokens.clone(), self.found);
+        visit::visit_meta_list(self, list);
+    }
+
+    fn visit_lit_str(&mut self, lit: &syn::LitStr) {
+        self.found.push(lit.value());
+        visit::visit_lit_str(self, lit);
+    }
+
+    fn visit_lit_byte_str(&mut self, lit: &syn::LitByteStr) {
+        self.found
+            .push(String::from_utf8_lossy(&lit.value()).into_owned());
+        visit::visit_lit_byte_str(self, lit);
+    }
+
+    fn visit_lit_cstr(&mut self, lit: &syn::LitCStr) {
+        self.found.push(lit.value().to_string_lossy().into_owned());
+        visit::visit_lit_cstr(self, lit);
+    }
+
     fn visit_lit(&mut self, lit: &Lit) {
-        if let Lit::Str(value) = lit {
-            self.found.push(value.value());
+        if let Lit::Verbatim(raw) = lit {
+            collect_lit_token(raw, self.found);
         }
         visit::visit_lit(self, lit);
     }
@@ -47,19 +94,125 @@ impl Visit<'_> for LitWalk<'_> {
         collect_lits_in_tokens(mac.tokens.clone(), self.found);
         visit::visit_macro(self, mac);
     }
+
+    fn visit_item(&mut self, item: &Item) {
+        if let Item::Verbatim(tokens) = item {
+            collect_lits_in_tokens(tokens.clone(), self.found);
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &ImplItem) {
+        if let ImplItem::Verbatim(tokens) = item {
+            collect_lits_in_tokens(tokens.clone(), self.found);
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &TraitItem) {
+        if let TraitItem::Verbatim(tokens) = item {
+            collect_lits_in_tokens(tokens.clone(), self.found);
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &ForeignItem) {
+        if let ForeignItem::Verbatim(tokens) = item {
+            collect_lits_in_tokens(tokens.clone(), self.found);
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Verbatim(tokens) = expr {
+            collect_lits_in_tokens(tokens.clone(), self.found);
+        }
+        visit::visit_expr(self, expr);
+    }
+
+    fn visit_pat(&mut self, pat: &Pat) {
+        if let Pat::Verbatim(tokens) = pat {
+            collect_lits_in_tokens(tokens.clone(), self.found);
+        }
+        visit::visit_pat(self, pat);
+    }
+
+    fn visit_type(&mut self, ty: &syn::Type) {
+        if let syn::Type::Verbatim(tokens) = ty {
+            collect_lits_in_tokens(tokens.clone(), self.found);
+        }
+        visit::visit_type(self, ty);
+    }
+
+    fn visit_type_param_bound(&mut self, bound: &syn::TypeParamBound) {
+        if let syn::TypeParamBound::Verbatim(tokens) = bound {
+            collect_lits_in_tokens(tokens.clone(), self.found);
+        }
+        visit::visit_type_param_bound(self, bound);
+    }
+}
+
+fn collect_lit_token(lit: &proc_macro2::Literal, found: &mut Vec<String>) {
+    let Ok(parsed) = syn::parse_str::<Lit>(&lit.to_string()) else {
+        return;
+    };
+    match parsed {
+        Lit::Str(value) => found.push(value.value()),
+        Lit::ByteStr(value) => {
+            found.push(String::from_utf8_lossy(&value.value()).into_owned());
+        }
+        Lit::CStr(value) => {
+            found.push(value.value().to_string_lossy().into_owned());
+        }
+        _ => {}
+    }
+}
+
+fn attr_group_at(trees: &[TokenTree], i: usize) -> Option<(TokenStream, usize)> {
+    let TokenTree::Punct(hash) = &trees[i] else {
+        return None;
+    };
+    if hash.as_char() != '#' {
+        return None;
+    }
+    let (group_idx, next_i) = match trees.get(i + 1) {
+        Some(TokenTree::Punct(bang)) if bang.as_char() == '!' => (i + 2, i + 3),
+        _ => (i + 1, i + 2),
+    };
+    let TokenTree::Group(group) = trees.get(group_idx)? else {
+        return None;
+    };
+    (group.delimiter() == proc_macro2::Delimiter::Bracket).then(|| (group.stream(), next_i))
 }
 
 fn collect_lits_in_tokens(tokens: TokenStream, found: &mut Vec<String>) {
-    for tree in tokens {
-        match tree {
-            TokenTree::Group(group) => collect_lits_in_tokens(group.stream(), found),
-            TokenTree::Literal(lit) => {
-                if let Ok(value) = syn::parse_str::<syn::LitStr>(&lit.to_string()) {
-                    found.push(value.value());
-                }
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        if let Some((group_stream, next_i)) = attr_group_at(&trees, i) {
+            if let Ok(meta) = syn::parse2::<Meta>(group_stream.clone()) {
+                LitWalk { found }.visit_meta(&meta);
+                i = next_i;
+                continue;
             }
+            let is_doc = matches!(
+                group_stream.clone().into_iter().next(),
+                Some(TokenTree::Ident(ident)) if ident_is(&ident, "doc")
+            );
+            if is_doc {
+                i = next_i;
+                continue;
+            }
+            collect_lits_in_tokens(group_stream, found);
+            i = next_i;
+            continue;
+        }
+        match &trees[i] {
+            TokenTree::Group(group) => collect_lits_in_tokens(group.stream(), found),
+            TokenTree::Literal(lit) => collect_lit_token(lit, found),
             _ => {}
         }
+        i += 1;
     }
 }
 
