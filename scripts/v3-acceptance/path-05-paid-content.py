@@ -10,6 +10,7 @@ import http.server
 import json
 import re
 import shutil
+import socket
 import threading
 import time
 
@@ -156,7 +157,7 @@ def wake(home, cid):
     for _ in range(4):
         try:
             reply = home.launch(cid)
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):  # two names in Python 3.9, which macOS ships
             continue
         assert reply.status != 200, f"the paid app started before anyone held the item: {reply}"
         if reply.status != 503:
