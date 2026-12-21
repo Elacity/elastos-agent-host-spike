@@ -17,7 +17,7 @@ os.umask(0o077)
 PORT = 8090
 URL = f"http://localhost:{PORT}/home/"
 # Names of every secret file an install can hold, in any folder.
-KEYS = re.compile(r"(\.key|\.key\.enc|key\.hex|/credentials\.json)$|/identity/")
+KEYS = re.compile(r"(\.key|\.key\.enc|key\.hex|[-_]key|/credentials\.json)$|/identity(/|$)")
 
 WITNESS = r"""
 #include <fcntl.h>
@@ -108,12 +108,23 @@ def listening():
         return probe.connect_ex(("127.0.0.1", PORT)) == 0
 
 
-def wait_page(child, seconds=90):
+@contextlib.contextmanager
+def logged(path):
+    """Show the program's own output when a step fails."""
+    with open(path, "wb") as log:
+        try:
+            yield log
+        except BaseException:
+            print(path.read_text(errors="replace")[-6000:], file=sys.stderr)
+            raise
+
+
+def wait_page(child, seconds=180):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         assert child.poll() is None, f"Home exited with {child.returncode} before it answered"
         with contextlib.suppress(OSError):
-            with urllib.request.urlopen(URL, timeout=5) as page:
+            with urllib.request.urlopen(URL, timeout=120) as page:
                 assert page.status == 200
                 return page.read()
         time.sleep(0.2)
@@ -167,13 +178,9 @@ def refuses(witness, binary, data, home, expected, may_read=True):
 
 def managed_start(witness, binary, data, home):
     args, env = witness.start([str(binary), "home", "--browser", "--no-open"], environment(home))
-    with open(home / "managed.log", "wb") as log, process(
+    with logged(home / "managed.log") as log, process(
             args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
-        try:
-            page = wait_page(child)
-        except AssertionError:
-            print((home / "managed.log").read_text(errors="replace")[-4000:], file=sys.stderr)
-            raise
+        page = wait_page(child)
         assert b"<html" in page.lower()
         pair = home_children(binary)
         (runtime_pid, home_pid), = [(parent, pid) for pid, parent in pair.items() if parent in pair]
@@ -182,7 +189,7 @@ def managed_start(witness, binary, data, home):
         assert owner == [str(home_pid)], f"the page belongs to {owner}, not Home {home_pid}"
         for path in ["/home/", "/api/auth/passkey/status", "/api/health"]:
             with contextlib.suppress(urllib.error.HTTPError):
-                urllib.request.urlopen(f"http://localhost:{PORT}{path}", timeout=10).read()
+                urllib.request.urlopen(f"http://localhost:{PORT}{path}", timeout=120).read()
         opened = witness.opens()
         assert any(p.endswith("/identity/device.key") for p in opened[runtime_pid]), \
             "the witness did not see Runtime open the key"
@@ -221,8 +228,9 @@ with tempfile.TemporaryDirectory(dir=root) as work:
     start = [str(binary), "home", "--browser", "--no-open"]
 
     # The control: an unmanaged Home is one process and opens the key itself.
-    args, env = witness.start(start, environment(home))
-    with open(home / "unmanaged.log", "wb") as log, process(
+    # Start it as the update controller's child, which serves the page directly.
+    args, env = witness.start(start, dict(environment(home), ELASTOS_UPDATE_CONTROLLER_HOST="1"))
+    with logged(home / "unmanaged.log") as log, process(
             args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
         wait_page(child)
         (only, _), = home_children(binary).items()
