@@ -2330,12 +2330,18 @@ async fn spawn_frame_runtime(
     Arc<elastos_runtime::session::SessionRegistry>,
 ) {
     let (app, shells, audit, sessions) = frame_runtime_router(data_dir, runtime, secret);
+    let (api_url, task) = serve_frame_router(app).await;
+    (api_url, task, shells, audit, sessions)
+}
+
+#[cfg(unix)]
+async fn serve_frame_router(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (api_url, task, shells, audit, sessions)
+    (api_url, task)
 }
 
 #[cfg(unix)]
@@ -2374,35 +2380,165 @@ fn recent_session_labels(
 }
 
 #[cfg(unix)]
+fn frame_poll_401_owner(dir: &std::path::Path) -> TestPasskeyAuthority {
+    // Sign-out evicts by principal across all test Homes. A cache miss would
+    // skip the stale request, leaving Runtime with both shell records.
+    passkey_authority_with_name_role_credential(
+        dir,
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "frame-poll-401",
+    )
+}
+
+#[cfg(unix)]
 #[tokio::test]
-async fn a_frame_poll_that_gets_401_attaches_once_more() {
+async fn another_home_signing_out_preserves_the_401_polls_cached_shell() {
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
-    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
+    let owner = frame_poll_401_owner(dir.path());
+    let other = tempfile::tempdir().unwrap();
+    let admin = passkey_authority(other.path());
+    let app = gateway_router(test_state(other.path()));
+
+    // Force the sign-out between caching a shell and presenting it to Runtime.
+    let key = gateway_home_system::seed_frame_shell_for_test(&owner.principal_id).await;
+    let (status, _) = home_test_post_json(
+        &app,
+        "/api/auth/sessions/sign-out",
+        &admin.home_token,
+        "http://localhost:61180",
+        json!({}),
+    )
+    .await;
+    let cached = gateway_home_system::frame_shell_keys().await.contains(&key);
+    gateway_home_system::drop_frame_shells_for(&owner.principal_id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        cached,
+        "the default admin sign-out evicted the 401 poll shell"
+    );
+}
+
+#[cfg(unix)]
+async fn frame_poll_401_runtime(
+    dir: &std::path::Path,
+    secret: &str,
+) -> (
+    Router,
+    crate::api::handlers::attach::AttachShells,
+    Arc<elastos_runtime::session::SessionRegistry>,
+    impl Fn() -> (usize, usize, usize),
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.join("storage"));
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
         Arc::new(storage.await.unwrap()),
         Vec::new(),
         None,
     ));
-    let secret = "frame-attach-401";
-    let (api_url, task, shells, audit, sessions) =
-        spawn_frame_runtime(dir.path(), runtime, secret).await;
-    write_frame_coords(dir.path(), &api_url, secret);
-    let app = gateway_router(test_state(dir.path()));
-    let (status, body) = frame_body(&app, &owner.home_token, "app=app-frame").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(shell_created(&audit), 1);
+    let (router, shells, audit, sessions) = frame_runtime_router(dir, runtime, secret);
+    // Home can return OK with an empty frame even if the Runtime read failed.
+    let refused = Arc::new(AtomicUsize::new(0));
+    let seen = refused.clone();
+    let router = router.layer(axum::middleware::map_response(
+        move |response: axum::response::Response| {
+            if response.status() == StatusCode::UNAUTHORIZED {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+            std::future::ready(response)
+        },
+    ));
+    let retained = shells.clone();
+    let counts = move || {
+        (
+            refused.load(Ordering::Relaxed),
+            shell_created(&audit),
+            retained.frame_tokens().len(),
+        )
+    };
+    (router, shells, sessions, counts)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn frame_poll_counts_distinguish_missing_and_duplicate_attaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = frame_poll_401_owner(dir.path());
+    let secret = "frame-counts";
+    let (router, shells, sessions, counts) = frame_poll_401_runtime(dir.path(), secret).await;
+    let attach = async || {
+        let body = gateway_home_system::frame_attach_body(secret, &owner.home_token);
+        let request = Request::post("/api/auth/attach")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+    };
+    attach().await;
     let token = shells.frame_tokens()[0].clone();
     sessions.invalidate_session(&token).await;
-    let (status, body) = frame_body(&app, &owner.home_token, "app=app-frame").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(shell_created(&audit), 2, "a 401 mints one new shell");
-    assert_eq!(shells.frame_tokens().len(), 1);
-    let (status, _) = frame_body(&app, &owner.home_token, "app=app-frame").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(shell_created(&audit), 2, "the new shell is reused");
+    let read = Request::get("/api/residents/frame?app=app-frame&principal=ignored")
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(read).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(counts(), (1, 1, 0), "missing replacement");
+    attach().await;
+    assert_eq!(counts(), (1, 2, 1), "one replacement");
+    attach().await;
+    assert_eq!(counts(), (1, 3, 2), "duplicate replacement");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_frame_poll_that_gets_401_attaches_once_more() {
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = frame_poll_401_owner(dir.path());
+    let secret = "frame-attach-401";
+    let (router, shells, sessions, counts) = frame_poll_401_runtime(dir.path(), secret).await;
+    let (api_url, task) = serve_frame_router(router).await;
+    write_frame_coords(dir.path(), &api_url, secret);
+    let app = gateway_router(test_state(dir.path()));
+    let poll = async |stage: &str, expected: (usize, usize, usize)| {
+        // Each Runtime request has a 2 s deadline. The 8 s poll covers the
+        // stale read, attach and retry. All three finish before Home replies.
+        let (status, body) = tokio::time::timeout(
+            elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE * 4,
+            frame_body(&app, &owner.home_token, "app=app-frame"),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{stage} timed out: (401s, created, retained) expected {expected:?}, got {:?}",
+                counts()
+            )
+        });
+        assert_eq!(
+            (status, counts()),
+            (StatusCode::OK, expected),
+            "{stage}: Home status, Runtime (401s, created, retained). {body}"
+        );
+    };
+    poll("first attach", (0, 1, 1)).await;
+    let token = shells.frame_tokens()[0].clone();
+    sessions.invalidate_session(&token).await;
+    poll("a 401 mints one new shell", (1, 2, 1)).await;
+    assert!(
+        shells.frame_principal(&token).is_none(),
+        "stale shell retained"
+    );
+    poll("the new shell is reused", (1, 2, 1)).await;
     task.abort();
+    let _ = task.await;
 }
 
 #[cfg(unix)]
