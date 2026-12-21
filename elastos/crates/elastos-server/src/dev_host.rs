@@ -9,6 +9,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use elastos_bundle_identity::{CheckedBundle, LabCid};
 use elastos_compute::providers::ComponentProvider;
 use elastos_storage::providers::LocalFSProvider;
 use serde_json::{json, Value};
@@ -44,6 +45,45 @@ pub struct DevHost {
     cleanup: JoinHandle<anyhow::Result<()>>,
     http: axum_server::Handle<std::net::SocketAddr>,
     server: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+fn component_digest(bundle: &CheckedBundle, cid: LabCid) -> anyhow::Result<String> {
+    if bundle.cid() != cid {
+        return Err(bundle_admission::BundleRefusal::CidMismatch {
+            asked: cid.to_string(),
+            computed: bundle.cid().to_string(),
+        }
+        .into());
+    }
+    let admitted = bundle_admission::admit_bundle_manifest(bundle)?;
+    Ok(hex::encode(Sha256::digest(admitted.component)))
+}
+
+// Windows refuses to remove read-only files. Reuse the staging walk (at most
+// 4,096 entries, no links) on this private slot, including on a failed start.
+#[cfg(any(windows, test))]
+struct StagedFiles {
+    slot: PathBuf,
+    signature: PathBuf,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        // The slot's signature is a private, writable NamedTempFile. Use its
+        // permissions for deletion. TempDir::close reports any removal error.
+        if let (Ok(bundle), Ok(signature)) = (
+            stage_cmd::staged_bundle(&self.slot),
+            std::fs::symlink_metadata(&self.signature),
+        ) {
+            for entry in bundle.entries() {
+                let path = self.slot.join(&entry.path);
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                    let _ = std::fs::set_permissions(path, signature.permissions());
+                }
+            }
+        }
+    }
 }
 
 impl DevHost {
@@ -90,13 +130,14 @@ impl DevHost {
             stage_cmd::stage_bundle(&runtime, dir, &config.bundle_dir, &config.signature_path)
                 .await?;
         // Hash the staged snapshot under the same walk budget, never the mutable source.
-        let digest = {
-            let slot = bundle_admission::bundle_slot(dir, &staged.cid.parse()?);
-            let bundle = stage_cmd::staged_bundle(&slot)?;
-            bundle.check_name(&staged.cid)?;
-            let admitted = bundle_admission::admit_bundle_manifest(&bundle)?;
-            hex::encode(Sha256::digest(admitted.component))
+        let cid = staged.cid.parse()?;
+        let slot = bundle_admission::bundle_slot(dir, &cid);
+        #[cfg(windows)]
+        let staged_files = StagedFiles {
+            slot: slot.clone(),
+            signature: bundle_admission::bundle_signature_path(dir, &cid),
         };
+        let digest = component_digest(&stage_cmd::staged_bundle(&slot)?, cid)?;
         let empty = br#"{"external":{},"capsules":{},"profiles":{}}"#;
         std::fs::write(dir.join("components.json"), empty)?;
         let mut secret = [0; 32];
@@ -127,8 +168,12 @@ impl DevHost {
         let cleanup = tokio::spawn(async move {
             let _ = stopped.await;
             connections.shutdown();
-            runtime.stop(&handle).await?;
-            store.close()?;
+            let stopped = runtime.stop_capsule_by_id(handle.id.as_str()).await;
+            #[cfg(windows)]
+            drop(staged_files);
+            let closed = store.close();
+            stopped?;
+            closed?;
             Ok(())
         });
         Ok(Self {
@@ -301,6 +346,8 @@ mod tests {
         let manifest = crate::bundle_start_tests::v2_manifest("preview", json!([]));
         fs::write(bundle_dir.join("capsule.json"), manifest).unwrap();
         fs::write(bundle_dir.join("app.component.wasm"), guest()).unwrap();
+        fs::create_dir(bundle_dir.join("assets")).unwrap();
+        fs::write(bundle_dir.join("assets/preview label.txt"), "Note: 🍎").unwrap();
         let signature_path = dir.join("bundle.sig.json");
         let cid = stage_cmd::bundle_cid(&bundle_dir).unwrap();
         fs::write(&signature_path, signed(&cid, &key(42))).unwrap();
@@ -311,6 +358,77 @@ mod tests {
             trusted_verifying_key_hex,
             port: 0,
         }
+    }
+
+    #[test]
+    fn cleanup_uses_the_private_signature_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fixture(dir.path());
+        let slot = config.bundle_dir;
+        let file = slot.join("assets/preview label.txt");
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        let signature = dir.path().join("staged.sig.json");
+        let staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        fs::write(staged.path(), fs::read(config.signature_path).unwrap()).unwrap();
+        staged.persist(&signature).unwrap();
+        let expected = fs::metadata(&signature).unwrap().permissions();
+        drop(StagedFiles { slot, signature });
+        assert_eq!(fs::metadata(file).unwrap().permissions(), expected);
+    }
+
+    #[test]
+    fn preview_digest_refuses_changed_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = fixture(dir.path()).bundle_dir;
+        let asked = stage_cmd::bundle_cid(&folder).unwrap();
+        fs::write(folder.join("assets/preview label.txt"), "changed").unwrap();
+        let bundle = stage_cmd::staged_bundle(&folder).unwrap();
+        let err = component_digest(&bundle, asked.parse().unwrap()).unwrap_err();
+        assert_eq!(
+            err.downcast::<BundleRefusal>().unwrap(),
+            BundleRefusal::CidMismatch {
+                asked,
+                computed: bundle.cid().to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_while_starting_ends_the_resident_and_removes_readonly_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = DevHost::prepare(fixture(dir.path()), dev_loader::verify_embedded_loader())
+            .await
+            .unwrap();
+        let p = host.preview.clone();
+        let cid = host.info()["bundle_cid"].as_str().unwrap().parse().unwrap();
+        let file = bundle_admission::bundle_slot(&p.store, &cid).join("assets/preview label.txt");
+        assert!(fs::metadata(&file).unwrap().permissions().readonly());
+        assert_eq!(
+            p.runtime.get_capsule(&p.id).await.unwrap().status,
+            "starting"
+        );
+        host.shutdown().await.unwrap();
+        assert!(!p.store.exists());
+        let ended = p.runtime.get_capsule(&p.id).await.unwrap();
+        assert_eq!(ended.status, "stopped");
+        assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
+        assert!(ended.ended_at.is_some());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn failed_provider_stop_reports_the_error_and_removes_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = DevHost::prepare(fixture(dir.path()), dev_loader::verify_embedded_loader())
+            .await
+            .unwrap();
+        let p = host.preview.clone();
+        p.runtime.arm_failing_capsule_stop(&p.id);
+        let err = host.shutdown().await.unwrap_err();
+        assert_eq!(err.to_string(), "Compute error: provider stop failed");
+        assert!(!p.store.exists());
     }
 
     #[tokio::test]
