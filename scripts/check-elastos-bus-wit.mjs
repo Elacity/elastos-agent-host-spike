@@ -104,6 +104,42 @@ export const extractTable = (source, tableName) => {
   return entries.sort();
 };
 
+// Access is a separate package. Pin the complete interface, including the
+// field order and async result, independently of the free Bus world.
+function checkAccessProof(runtime, encoder) {
+  const wit = readFileSync(resolve(repoRoot, "elastos/wit-access/elastos-access-v0-1.wit"), "utf8");
+  const expected = `
+    package elastos:access@0.1.0;
+    interface proof {
+      record access-proof {
+        item-id: string, holder-did: string, block: u64, session: string,
+        nonce: list<u8>, expires-at: u64, checked-at: u64, signer-did: string, signature: list<u8>,
+      }
+      variant access-error { denied(string), invalid(string), unavailable(string), }
+      check: async func(nonce: list<u8>) -> result<access-proof, access-error>;
+    }
+  `;
+  const normalize = (text) => text.trim().replace(/\s+/g, " ");
+  const checkWit = (text) => assert.equal(normalize(text), normalize(expected), "access proof WIT drift");
+  checkWit(wit);
+  // Run the negative checks in the normal CI bus-wit step.
+  for (const word of new Set(expected.match(/[\w.-]+/g))) {
+    assert.throws(() => checkWit(wit.replace(word, "changed")), /access proof WIT drift/);
+  }
+
+  const name = "elastos:access/proof@0.1.0";
+  for (const [file, source] of [["component.rs", runtime], ["encode.rs", encoder]]) {
+    const checkName = (text) => {
+      const declarations = text.match(/^(?:pub )?const ELASTOS_ACCESS_IMPORT\b.*$/gm);
+      const visibility = file === "component.rs" ? "pub " : "";
+      assert.deepEqual(declarations, [`${visibility}const ELASTOS_ACCESS_IMPORT: &str = "${name}";`],
+        `${file} access import drift`);
+    };
+    checkName(source);
+    assert.throws(() => checkName(source.replaceAll(name, name + "1")), /access import drift/);
+  }
+}
+
 export function checkMessagingWit(messagingWit, proofMessagingWit) {
   assert.equal(
     messagingWit,
@@ -331,6 +367,7 @@ export function checkBusWit() {
     resolve(repoRoot, "elastos/crates/elastos-server/src/component.rs"),
     "utf8",
   );
+  checkAccessProof(runtimeValidator, encoderSource);
   assert.deepEqual(
     extractTable(runtimeValidator, "ALLOWED_BUS_V2_IMPORTS"),
     expectedV2Table,

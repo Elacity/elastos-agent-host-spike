@@ -1,0 +1,23 @@
+package elastos:access@0.1.0;
+
+interface proof {
+  record access-proof {
+    item-id: string,
+    holder-did: string,
+    block: u64,
+    session: string,
+    nonce: list<u8>,
+    expires-at: u64,
+    checked-at: u64,
+    signer-did: string,
+    signature: list<u8>,
+  }
+
+  variant access-error {
+    denied(string),
+    invalid(string),
+    unavailable(string),
+  }
+
+  check: async func(nonce: list<u8>) -> result<access-proof, access-error>;
+}

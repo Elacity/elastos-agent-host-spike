@@ -115,6 +115,8 @@ OUT_DIR="${COMPONENT_CAPSULE_OUT_DIR:-$CAPSULE_DIR}"
 mkdir -p "$OUT_DIR/$(dirname "$ENTRYPOINT")"
 COMPONENTIZE_ARGS=("$CORE_WASM" "$OUT_DIR/$ENTRYPOINT")
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    # The v2 encoder accepts the optional proof interface. Runtime checks
+    # manifest.access at admission. Both kinds of guest pin the same Bus WIT.
     COMPONENTIZE_ARGS+=("$BUS_CONTRACT")
 fi
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" run \
