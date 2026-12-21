@@ -613,22 +613,35 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused() {
+        if std::env::var_os("SETTLE_CRASH_SUB").is_none() {
+            let cap = tempfile::tempdir().unwrap();
+            let f = std::fs::File::create(cap.path().join("o")).unwrap();
+            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+            cmd.arg("--exact").env("SETTLE_CRASH_SUB", "1");
+            cmd.arg("api::handlers::settle::tests::a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused");
+            cmd.process_group(0).stdout(f.try_clone().unwrap());
+            let mut ch = elastos_provider_fence::GroupChild::new(cmd.stderr(f).spawn().unwrap());
+            let Ok(st) = tokio::time::timeout(std::time::Duration::from_secs(30), ch.wait()).await
+            else {
+                let _ = (ch.start_kill(), ch.wait().await);
+                panic!("settle crash test timed out after 30s");
+            };
+            let o = std::fs::read_to_string(cap.path().join("o")).unwrap_or_default();
+            return assert!(st.unwrap().success() && o.contains("1 passed"), "{o}");
+        }
         let key = [0x54; 32];
         let dir = tempfile::tempdir().unwrap();
         let state = saved_state(dir.path(), &key).await;
         let (_, _, token) = seed(&state, "session-a").await;
         let store_dir_lock = std::fs::File::open(capability_store_dir(dir.path())).unwrap();
         store_dir_lock.lock().unwrap();
-        let pending = state.pending_store.clone();
-        let manager = state.capability_manager.clone();
-        let home = dir.path().to_path_buf();
+        let (p, m) = (state.pending_store, state.capability_manager);
+        let h = dir.path().to_path_buf();
         let end = std::thread::spawn(move || {
-            let f = settle_and_revoke(&pending, &manager, Some(&home), "session-a", "trapped");
+            let f = settle_and_revoke(&p, &m, Some(&h), "session-a", "trapped");
             tokio::runtime::Runtime::new().unwrap().block_on(f)
         });
-        let start = std::time::Instant::now();
         while !pending_list(dir.path()).contains(token.id()) && !end.is_finished() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(5));
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(pending_list(dir.path()).contains(token.id()) && !end.is_finished());

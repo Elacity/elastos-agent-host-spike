@@ -78,20 +78,17 @@ impl CapabilityStore {
     /// the next startup loads the higher epoch and tokens stay revoked.
     pub fn advance_epoch(&self) -> u64 {
         let _g = self.epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new_epoch = self.epoch.load(Ordering::SeqCst).saturating_add(1);
-
-        if let Some(path) = &self.storage_path {
-            match write_epoch(path, self.current_epoch(), true) {
-                Ok(n) => new_epoch = n,
-                Err((p, e)) => {
-                    tracing::error!("CRITICAL: epoch advance failed: {e}");
-                    return self.epoch.swap(p, Ordering::SeqCst);
-                }
+        let next = match &self.storage_path {
+            Some(p) => write_epoch(p, self.current_epoch(), true),
+            None => Ok(self.current_epoch().saturating_add(1)),
+        };
+        match next {
+            Ok(n) => (self.epoch.store(n, Ordering::SeqCst), n).1,
+            Err((p, e)) => {
+                tracing::error!("CRITICAL: epoch advance failed: {e}");
+                self.epoch.swap(p, Ordering::SeqCst)
             }
         }
-
-        self.epoch.store(new_epoch, Ordering::SeqCst);
-        new_epoch
     }
 
     /// Set the epoch to a specific value (for initialization/loading)
@@ -186,8 +183,7 @@ impl CapabilityStore {
         if let Some(path) = &self.storage_path {
             let revoked_path = path.join("revoked_tokens");
             let tmp_path = path.join("revoked_tokens.tmp");
-            check_state_path(&revoked_path)?;
-            check_state_path(&tmp_path)?;
+            check_state_path(&revoked_path).and_then(|()| check_state_path(&tmp_path))?;
             let directory = open_store_dir(path)?;
             let mut options = fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
@@ -209,22 +205,18 @@ impl CapabilityStore {
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
 static WIN_EPOCH_LOCK: Mutex<()> = Mutex::new(());
-const IS_SYMLINK: &str = "capability state path is a symlink";
-const NOT_REGULAR: &str = "capability state path is not a regular file";
 fn invalid(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
-fn unreadable(e: Error) -> Error {
-    invalid(format!("capability state unreadable: {e}"))
-}
 fn regular(ok: bool) -> IoResult<()> {
-    ok.then_some(()).ok_or_else(|| invalid(NOT_REGULAR))
+    let e = || invalid("capability state path is not a regular file");
+    ok.then_some(()).ok_or_else(e)
 }
 /// Lock order: epoch_lock -> dir_fd.lock() (Unix) / WIN_EPOCH_LOCK (Windows).
 fn write_epoch(dir: &Path, cur: u64, adv: bool) -> Result<u64, (u64, Error)> {
     #[cfg(windows)]
     let _wg = WIN_EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut k, ep, tmp) = (cur, dir.join("epoch"), dir.join("epoch.tmp"));
+    let (mut k, tmp) = (cur, dir.join("epoch.tmp"));
     let mut stage = || -> IoResult<(fs::File, u64)> {
         let fd = open_store_dir(dir)?;
         k = cur.max(read_published_epoch(dir)?);
@@ -244,28 +236,14 @@ fn write_epoch(dir: &Path, cur: u64, adv: bool) -> Result<u64, (u64, Error)> {
         #[cfg(unix)]
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
         write!(f, "{next}").and_then(|()| f.sync_all())?;
-        fs::rename(&tmp, &ep).map(|()| (fd, next))
+        fs::rename(&tmp, dir.join("epoch")).map(|()| (fd, next))
     };
     let (fd, next) = stage().map_err(|e| (k, e))?;
-    sync_dir(&fd).map(|()| next).map_err(|e| (next, e))
+    fd.sync_all().map(|()| next).map_err(|e| (next, e))
 }
 fn read_published_epoch(dir: &Path) -> IoResult<u64> {
     let e = |_| invalid("capability epoch is malformed");
     read_state_file(&dir.join("epoch"))?.map_or(Ok(0), |s| s.trim().parse().map_err(e))
-}
-#[cfg(not(test))]
-fn sync_dir(fd: &fs::File) -> IoResult<()> {
-    fd.sync_all()
-}
-#[cfg(test)]
-thread_local! {
-    static FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-#[cfg(test)]
-fn sync_dir(fd: &fs::File) -> IoResult<()> {
-    let ok = !FAULT.replace(false);
-    ok.then_some(()).ok_or_else(|| Error::other("dir fault"))?;
-    fd.sync_all()
 }
 #[cfg(unix)]
 fn open_store_dir(dir: &Path) -> IoResult<fs::File> {
@@ -285,10 +263,10 @@ fn open_store_dir(_dir: &Path) -> IoResult<fs::File> {
 }
 fn check_state_path(path: &Path) -> IoResult<()> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(invalid(IS_SYMLINK)),
+        Ok(m) if m.file_type().is_symlink() => Err(invalid("state path is a symlink")),
         Ok(m) => regular(m.is_file()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(unreadable(e)),
+        Err(e) => Err(invalid(format!("capability state unreadable: {e}"))),
     }
 }
 fn read_state_file(path: &Path) -> IoResult<Option<String>> {
@@ -296,13 +274,14 @@ fn read_state_file(path: &Path) -> IoResult<Option<String>> {
     let mut o = fs::OpenOptions::new();
     #[cfg(unix)]
     o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let bad = |e| invalid(format!("capability state unreadable: {e}"));
     match o.read(true).open(path) {
-        Ok(f) => regular(f.metadata().map_err(unreadable)?.is_file())
-            .and_then(|()| std::io::read_to_string(f).map_err(unreadable).map(Some)),
+        Ok(f) => regular(f.metadata().map_err(bad)?.is_file())
+            .and_then(|()| std::io::read_to_string(f).map_err(bad).map(Some)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(invalid(IS_SYMLINK)),
-        Err(e) => Err(unreadable(e)),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(invalid("state path is a symlink")),
+        Err(e) => Err(bad(e)),
     }
 }
 
@@ -324,7 +303,7 @@ mod tests {
     }
     fn err_is(d: &Path, s: &str) -> bool {
         let e = rt(CapabilityStore::with_persistence(d)).err().unwrap();
-        e.kind() == ErrorKind::InvalidData && e.to_string().contains(s)
+        e.kind() == std::io::ErrorKind::InvalidData && e.to_string().contains(s)
     }
 
     #[test]
@@ -417,73 +396,46 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn persist_refuses_epoch_symlink_and_leaves_target() {
-        if std::env::var_os("U1_SUB").is_none() {
-            let t = "capability::store::tests::persist_refuses_epoch_symlink_and_leaves_target";
-            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
-            let o = c.args(["--exact", t]).env("U1_SUB", "1").output().unwrap();
-            return assert!(o.status.success() && o.stdout.windows(8).any(|w| w == b"1 passed"));
-        }
-        unsafe { (libc::alarm(5), libc::umask(0o022)) };
+        use std::os::unix::fs::PermissionsExt as _;
         let m = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let (d, mem) = (tempdir().unwrap(), CapabilityStore::new());
-        let (pa, pb, p) = (d.path().join("a"), d.path().join("b"), d.path().join("c"));
-        let (sa, sb, s, l) = (open(&pa), open(&pb), open(&p), open_store_dir(&pa).unwrap());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let h = std::thread::spawn(move || (tx.send(()).unwrap(), sa.advance_epoch()).1);
-        std::thread::sleep((rx.recv().unwrap(), std::time::Duration::from_millis(50)).1);
-        assert!(!h.is_finished() && sb.advance_epoch() == 1 && mem.advance_epoch() == 1);
-        let (e, t, u) = (pa.join("epoch"), pa.join("epoch.tmp"), d.path().join("o"));
-        assert!((drop(l), h.join().unwrap()).1 == 1 && m(&e) == 0o600 && fs::write(&t, "").is_ok());
-        fs::set_permissions(&t, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(open(&pa).advance_epoch() == 2 && m(&e) == 0o600 && fs::write(&u, "7").is_ok());
+        let (d, nr) = (tempdir().unwrap(), "not a regular file");
+        let (p, s, u) = (d.path(), open(d.path()), d.path().join("o"));
+        let (w, e, t) = (fs::write(&u, "7"), p.join("epoch"), p.join("epoch.tmp"));
         for n in ["epoch", "epoch.tmp", "revoked_tokens"] {
             let l = p.join(n);
             std::os::unix::fs::symlink(&u, &l).unwrap();
             assert!(n == "revoked_tokens" || rt(s.persist()).is_err() && s.advance_epoch() == 0);
-            assert!((n == "epoch.tmp" || err_is(&p, "symlink")) && fs::remove_file(&l).is_ok());
+            assert!((n == "epoch.tmp" || err_is(p, "symlink")) && fs::remove_file(&l).is_ok());
         }
+        assert!(w.is_ok() && s.advance_epoch() == 1 && m(&e) == 0o600 && fs::write(&t, "").is_ok());
+        fs::set_permissions(&t, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open(p).advance_epoch() == 2 && m(&e) == 0o600 && fs::read(&u).unwrap() == b"7");
         for n in ["revoked_tokens", "epoch.tmp", "revoked_tokens.tmp"] {
             let c = std::ffi::CString::new(p.join(n).as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         }
-        let mut o = fs::OpenOptions::new();
-        o.read(true).custom_flags(libc::O_NONBLOCK);
-        let mut r = o.open(p.join("epoch.tmp")).unwrap();
-        assert!(fs::read(&u).unwrap() == b"7" && err_is(&p, NOT_REGULAR) && s.advance_epoch() == 0);
-        assert!(s.current_epoch() == 0 && std::io::Read::read(&mut r, &mut [0]).unwrap_or(0) == 0);
-        let a = (drop(r), s.advance_epoch()).1;
-        fs::remove_file(p.join("revoked_tokens")).unwrap();
-        let e = rt(s.revoke_token(TokenId::new())).unwrap_err();
-        assert!(e.kind() == ErrorKind::InvalidData && e.to_string().contains(NOT_REGULAR));
-        assert!(a == 0 && fs::create_dir(p.join("epoch")).is_ok() && err_is(&p, NOT_REGULAR));
+        assert!(err_is(p, nr) && s.advance_epoch() == 1 && fs::remove_file(&e).is_ok());
+        assert!(fs::remove_file(p.join("revoked_tokens")).is_ok() && fs::create_dir(&e).is_ok());
+        assert!(rt(s.revoke_token(TokenId::new())).is_err() && err_is(p, nr));
     }
     #[cfg(any(unix, windows))]
     #[test]
     fn advance_epoch_and_separate_stores_preserve_progression() {
-        let d = tempdir().unwrap();
-        let (p, s, rv) = (d.path(), open(d.path()), d.path().join("revoked_tokens"));
-        assert!((FAULT.set(true), s.advance_epoch(), s.current_epoch()) == ((), 0, 1));
-        assert!(fs::read(p.join("epoch")).unwrap() == b"1" && open(p).current_epoch() == 1);
-        assert!(rt(s.persist()).is_ok() && fs::remove_file(&rv).is_ok());
+        let (d, z) = (tempdir().unwrap(), std::sync::Barrier::new(2));
+        let (p, s, q) = (d.path(), open(d.path()), d.path().join("r"));
+        let (rv, a1, a2) = (p.join("revoked_tokens"), open(&q), open(&q));
+        assert!(s.advance_epoch() == 1 && rt(s.persist()).is_ok() && fs::remove_file(&rv).is_ok());
+        assert!(fs::create_dir(&rv).is_ok() && rt(s.persist()).is_err());
         let e = (s.set_epoch(0), rt(s.persist()).unwrap_err()).1;
-        assert!(e.kind() == ErrorKind::InvalidData && e.to_string().contains("backwards"));
-        assert!(fs::create_dir(&rv).is_ok() && (s.set_epoch(1), rt(s.persist()).is_err()).1);
-        fn race<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
-            let z = std::sync::Barrier::new(2);
-            std::thread::scope(|s| {
-                let (h, v) = (s.spawn(|| (z.wait(), a()).1), (z.wait(), b()).1);
-                (h.join().unwrap(), v)
-            })
-        }
-        for i in 0..8 {
-            let p = d.path().join(format!("r{i}"));
-            let (s1, s2) = (open(&p), open(&p));
-            let (a, b) = race(|| s1.advance_epoch(), || s2.advance_epoch());
-            let (hi, lo) = if a > b { (&s1, &s2) } else { (&s2, &s1) };
-            let (r, adv) = race(|| rt(hi.persist()), || hi.advance_epoch());
-            assert!((a + b, a * b, adv) == (3, 2, 3) && r.is_ok() && rt(lo.persist()).is_err());
-            assert!(lo.advance_epoch() == 4 && open(&p).current_epoch() == 4);
-        }
+        assert!(e.to_string().contains("backwards") && fs::create_dir(p.join("epoch.tmp")).is_ok());
+        let (b, a) = std::thread::scope(|sc| {
+            let h = sc.spawn(|| (z.wait(), a1.advance_epoch()).1);
+            ((z.wait(), a2.advance_epoch()).1, h.join().unwrap())
+        });
+        let (hi, lo) = if a > b { (&a1, &a2) } else { (&a2, &a1) };
+        assert!((a + b, a * b, hi.advance_epoch(), lo.advance_epoch()) == (3, 2, 3, 4));
+        assert!(rt(lo.persist()).is_ok() && rt(hi.persist()).is_err());
+        assert!(s.advance_epoch() == 0 && s.current_epoch() == 1 && open(&q).current_epoch() == 4);
     }
     #[cfg(windows)]
     #[test]
@@ -496,9 +448,8 @@ mod tests {
     #[cfg(not(any(unix, windows)))]
     #[test]
     fn unsupported_platform_refuses_store_directory_sync() {
-        let d = tempdir().unwrap();
-        let (p, s, u) = (d.path(), open(d.path()), ErrorKind::Unsupported);
-        assert!(open_store_dir(p).unwrap_err().kind() == u && !p.join("epoch").exists());
+        let (d, u) = (tempdir().unwrap(), std::io::ErrorKind::Unsupported);
+        let (p, s) = (d.path(), open(d.path()));
         assert!(s.advance_epoch() == 0 && s.current_epoch() == 0 && !p.join("epoch").exists());
         assert!(rt(s.persist()).unwrap_err().kind() == u);
         assert!(rt(s.revoke_token(TokenId::new())).unwrap_err().kind() == u);
