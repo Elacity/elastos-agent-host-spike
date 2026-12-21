@@ -1404,7 +1404,8 @@ CLI_PROTECTED_PROVIDERS = ("protected-content-protect-provider", "protected-cont
 # The installed Home must start its confined DID helper on each release host.
 CLI_DID_SETUP = ("did-provider",)
 CLI_OPTIONAL_ON_PREVIOUS = (*CLI_DID_SETUP, "elastos-component-worker")
-CLI_V3_DATA = ("ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.enc",
+CLI_ARCHIVE_KEY = "ElastOS/System/Auth/recovery-archive.key.enc"
+CLI_V3_DATA = (CLI_ARCHIVE_KEY, "ElastOS/SystemServices/Wallet/wallet-key.enc",
                "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json", "capsules/by-cid")
 CLI_DOCUMENT_SHA256 = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
 CLI_DATA_PROVIDERS = ("object-provider", "wallet-provider")
@@ -2661,7 +2662,24 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                 if path.is_file():
                     relative = str(path.relative_to(scratch / "ipfs-repo"))
                     manifest["holder"]["files"][CLI_DATA + "/ipfs-repo/" + relative] = add("repository/" + relative, path)
+        # Use the recorded web-app fixture from stage_cmd.rs. The signature covers
+        # the bare CID bytes. Home itself wraps its recovery key after cutover.
+        _, wallet, revocations, agents, store = CLI_V3_DATA
+        cid = "bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q"
+        folder = Path(__file__).resolve().parents[1] / "lab/capsule-identity/fixtures/web-app"
+        signature = json.loads(execute([str(next_copy), "sign-payload", "--domain", "elastos.capsule.bundle.v1",
+                                        "--key", str(keys[0])], cid.encode()))
+        staged = {f"{store}/{cid}/{name}": add("consumer/web-app/" + name, folder / name)
+                  for name in ("capsule.json", "browser/app.js", "browser/index.html")}
+        staged[f"{store}/{cid}.sig.json"] = add("consumer/web-app.sig.json", {
+            "schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signature})
         manifest["consumer"] = {"files": {"config/fixture.json": add("consumer/config.json", {"owner": "isolated local rehearsal" if local_rehearsal is not None else "isolated CI refusal test"}),
+                                           wallet: add("consumer/wallet-key.enc", b"opaque wallet fixture"),
+                                           revocations: add("consumer/bundle-revocations.json", {
+                                               "schema": "elastos.capsule.revocation-store/v1", "revocations": []}),
+                                           agents: add("consumer/agent-records.json", {
+                                               "schema": "elastos.agent.records/v1", "sequence": 1, "enabled": None, "agents": []}),
+                                           **staged,
                                            "state/sentinel": add("consumer/state", b"preserve user data"),
                                            "capsules/sentinel/data": add("consumer/support", b"preserve support"),
                                            CLI_OPENER: opener, **new["support"]}}
@@ -3311,6 +3329,21 @@ def cli_preserve(manifest, directory):
     return {**groups, "data": groups["data"] + [p for p in CLI_V3_DATA if cli_path(directory, p).exists()]}
 
 
+def cli_check_v3_data(before, current, *, cutover=False):
+    # Only the first signed cutover adds the archive key. Never re-baseline
+    # other files, or let two missing paths compare equal.
+    expected = dict(before)
+    if cutover:
+        expected.setdefault(CLI_ARCHIVE_KEY, current.get(CLI_ARCHIVE_KEY))
+    empty = hashlib.sha256(b"").hexdigest()
+    verified = [path for path in CLI_V3_DATA if current.get(path) and current[path] == expected.get(path)
+                and empty not in current[path].values()]
+    need(len(verified) == len(CLI_V3_DATA), "Home lost or changed v3 update data")
+    if cutover:
+        before[CLI_ARCHIVE_KEY] = current[CLI_ARCHIVE_KEY]
+    return verified
+
+
 def cli_state(manifest, home_path, coordination=True):
     """This Home's installed files and data. The Runtime lock last written by an offline CLI
     upgrade is admitted (coordination=True); after a Home gateway ran, the lock names that
@@ -3585,9 +3618,11 @@ def cli_private_json(path, limit=256 * 1024, private=True):
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
             info = os.fstat(stream.fileno())
-            # The controller publishes status by rename. If it retired our inode
+            # The controller publishes status and the journal by rename. If it retired our inode
             # between open and fstat, discard it and validate the new file once.
-            if attempt == 0 and info.st_nlink == 0 and Path(path).parts[-2:] == ("update-controller", "status.json"):
+            if attempt == 0 and info.st_nlink == 0 and (
+                    Path(path).parts[-2:] == ("update-controller", "status.json")
+                    or Path(path).name == ".elastos.update-journal.json"):
                 continue
             mode = stat.S_IMODE(info.st_mode)
             need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
@@ -3601,6 +3636,43 @@ def cli_private_json(path, limit=256 * 1024, private=True):
         need(len(dict(pairs)) == len(pairs), "private Home record repeats a field")
         return dict(pairs)
     return json.loads(raw, object_pairs_hook=unique)
+
+
+def cli_restart_record(journal):
+    try:
+        return cli_private_json(journal, 65536).get("restart") or {}
+    except FileNotFoundError:
+        # The transaction can retire its journal between any two observations.
+        return {}
+
+
+def cli_crash_candidate(processes, manifest, binary, process, browser):
+    # A missing or superseded journal cannot authorize a signal. Both reads
+    # share one 420 s polling deadline, including any atomic replacement.
+    journal = binary.parent / ".elastos.update-journal.json"
+    deadline = time.monotonic() + 420
+    while time.monotonic() < deadline and process.poll() is None and browser.poll() is None:
+        record = cli_restart_record(journal)
+        if record.get("phase") == "candidate_running":
+            plan = record["plan"]
+            child = cli_process_identity(record["pid"])
+            binding = manifest["files"][manifest["publications"][CLI_SYSTEM_PHASE]["binary"]]
+            need(child and child["parent"] == process.pid and child["group"] == child["pid"]
+                 and child["start"] == record["process_start"]
+                 and plan["candidate_version"] == manifest[CLI_SYSTEM_PHASE]["version"]
+                 and plan["previous_version"] == manifest["new"]["version"]
+                 and digest(binary) == binding["sha256"] and cli_executable_matches(child["pid"], binary, binding),
+                 "candidate differs from the signed update")
+            latest = cli_restart_record(journal)
+            if time.monotonic() >= deadline:
+                break
+            if latest == record:
+                started = time.monotonic_ns()
+                need(processes.signal_process(child["pid"], signal.SIGKILL, start=child["start"], group=True),
+                     "candidate ended before the crash test")
+                return plan, started, journal
+        time.sleep(.02)
+    raise ValueError("signed update did not start a candidate")
 
 
 def cli_home_base(value, public=False):
@@ -3946,36 +4018,18 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
 
     def observe_data(name):
         cli_check_sentinels(manifest, directory)
+        if name in ("cutover", "next", "undo"):
+            cli_check_v3_data(before["preserved"]["data"], cli_home_snapshot(manifest, home_path)["preserved"]["data"],
+                              cutover=name == "cutover")
         row = cli_private_json(stages / ("data-" + name + ".json"), limit=1024)
         user_data[name] = {**row, "sentinels_match": True}
 
     def crash_rollback(browser):
         # One approved retry after Undo runs under this source's retained controller.
         # Observe its journal for at most 420 s, then allow 15 s from crash to restored status.
+        v3_paths = cli_check_v3_data(before["preserved"]["data"], cli_home_snapshot(manifest, home_path)["preserved"]["data"])
         publish(CLI_SYSTEM_PHASE)
-        journal = binary.parent / ".elastos.update-journal.json"
-        deadline = time.monotonic() + 420
-        while time.monotonic() < deadline and process.poll() is None and browser.poll() is None:
-            if journal.exists():
-                record = cli_private_json(journal, 65536).get("restart") or {}
-                if record.get("phase") == "candidate_running":
-                    plan = record["plan"]
-                    child = cli_process_identity(record["pid"])
-                    binding = manifest["files"][manifest["publications"][CLI_SYSTEM_PHASE]["binary"]]
-                    need(child and child["parent"] == process.pid and child["group"] == child["pid"]
-                         and child["start"] == record["process_start"]
-                         and plan["candidate_version"] == manifest[CLI_SYSTEM_PHASE]["version"]
-                         and plan["previous_version"] == manifest["new"]["version"]
-                         and digest(binary) == binding["sha256"] and cli_executable_matches(child["pid"], binary, binding),
-                         "candidate differs from the signed update")
-                    started = time.monotonic_ns()
-                    need(cli_private_json(journal, 65536)["restart"] == record
-                         and processes.signal_process(child["pid"], signal.SIGKILL, start=child["start"], group=True),
-                         "candidate ended before the crash test")
-                    break
-            time.sleep(.02)
-        else:
-            raise ValueError("signed update did not start a candidate")
+        plan, started, journal = cli_crash_candidate(processes, manifest, binary, process, browser)
         while process.poll() is None and time.monotonic_ns() - started <= 15_000_000_000:
             status = cli_private_json(directory / "update-controller/status.json")
             if status["id"] == plan["request_id"] and status["phase"] == "restored":
@@ -3996,7 +4050,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         need(browser.wait(timeout=420) == 0 and cli_private_json(stages / "data-crash.json", 1024)
              == cli_private_json(stages / "data-undo.json", 1024), "Home lost account data during automatic rollback")
         return {"event": receipt["event"], "from": receipt["from"], "to": receipt["to"], "elapsed_ms": elapsed,
-                "authenticated_health": ready["authenticated_health"], "preserved": True}
+                "authenticated_health": ready["authenticated_health"], "preserved": True,
+                "v3_paths": v3_paths}
 
     def undo(browser):
         """Refuse a plain downgrade, then Undo to the signed release with the same data
@@ -4744,6 +4799,7 @@ def cli_check_result(result, platform):
              and refusal.get("home_kept") is True, "missing or invalid rollback refusal: " + key)
     crash = home.get("crash_rollback", {})
     need(crash.get("event") == "update.rollback.automatic" and crash.get("from") == next_version
+         and crash.get("v3_paths") == list(CLI_V3_DATA)
          and crash.get("to") == target and type(crash.get("elapsed_ms")) is int and 0 <= crash["elapsed_ms"] <= 15000
          and crash.get("authenticated_health") is True and crash.get("preserved") is True, "automatic rollback proof differs")
     cli_check_user_data(home.get("user_data_zero_loss"), stages)

@@ -2183,11 +2183,45 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_signed_worker_is_required_only_on_the_new_side(self):
         worker = "elastos-component-worker"
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn(worker, observer.cli_json(root / "elastos/trusted-code.json")["host_programs"])
         self.assertIn(worker, observer.CLI_NATIVE_SETUP)
         old = {"external": {name: {} for name in observer.CLI_PREVIOUS_COMPONENTS if name != worker}}
         self.assertNotIn(worker, observer.cli_previous_components(old))
         old["external"][worker] = {}
         self.assertIn(worker, observer.cli_previous_components(old))
+
+    def test_live_hop_requires_all_five_v3_paths_before_crash(self):
+        home, directory, *_ = self.initial_home_fixture()
+        self.manifest["preserve"]["support"] = ["fixture-tools"]
+        paths = [directory / name for name in observer.CLI_V3_DATA]
+        paths[-1] /= "example/browser/note: 🐚"
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        def snapshot():
+            return observer.cli_home_snapshot(self.manifest, home)["preserved"]["data"]
+        before = snapshot()
+        before.pop(observer.CLI_V3_DATA[0])
+        observer.cli_check_v3_data(before, snapshot(), cutover=True)
+        self.assertEqual(before, snapshot())
+        for path in paths:
+            for fault in ("changed", "empty", "absent"):
+                with self.subTest(path=path, fault=fault):
+                    if fault == "absent":
+                        path.unlink()
+                    else:
+                        path.write_bytes(b"changed" if fault == "changed" else b"")
+                    with self.assertRaisesRegex(ValueError, "^Home lost or changed v3 update data$"):
+                        observer.cli_check_v3_data(before if fault == "changed" else snapshot(), snapshot())
+                    path.write_bytes(b"fixture")
+        self.assertEqual(observer.cli_check_v3_data(before, snapshot()), list(observer.CLI_V3_DATA))
+        incomplete = dict(before)
+        incomplete.pop(observer.CLI_ARCHIVE_KEY)
+        incomplete.pop(observer.CLI_V3_DATA[1])
+        with self.assertRaisesRegex(ValueError, "^Home lost or changed v3 update data$"):
+            observer.cli_check_v3_data(incomplete, snapshot(), cutover=True)
+        self.assertNotIn(observer.CLI_ARCHIVE_KEY, incomplete)
 
     def test_initial_home_snapshot_preserves_ipfs_provider_and_kubo_bytes(self):
         home, directory, _, _, _, _, _ = self.initial_home_fixture()
@@ -2682,6 +2716,90 @@ class CliFixtureTests(unittest.TestCase):
                             observer.cli_private_json(path)
                     self.assertEqual(opened.call_count, 2)
 
+    def test_crash_poll_reopens_replaced_journal_once_and_skips_retirement(self):
+        path = self.root / ".elastos.update-journal.json"
+        real_open = os.open
+        def replace(*args):
+            fd = real_open(*args)
+            if not replacements:
+                return fd
+            mode = replacements.pop()
+            if mode:
+                temp = path.with_suffix(".tmp")
+                temp.write_text('{"restart":{"phase":"candidate_running"}}')
+                temp.chmod(mode)
+                temp.replace(path)
+            else:
+                path.unlink()
+            return fd
+        for modes in ([0o600], [0o644], [0o600, 0o600], [None]):
+            replacements = modes.copy()
+            path.write_text('{"restart":{"phase":"stale"}}')
+            path.chmod(0o600)
+            with self.subTest(modes=modes), patch.object(observer.os, "open", side_effect=replace) as opened:
+                if modes == [None]:
+                    self.assertEqual(observer.cli_restart_record(path), {})
+                elif modes == [0o600]:
+                    self.assertEqual(observer.cli_private_json(path)["restart"], {"phase": "candidate_running"})
+                else:
+                    with self.assertRaisesRegex(ValueError, "^private Home record ownership or bound differs$"):
+                        observer.cli_private_json(path)
+                self.assertEqual(opened.call_count, 2)
+        self.assertEqual(observer.cli_restart_record(path), {})
+        path.write_text('{"restart":{"phase":"candidate_running"}}')
+        path.chmod(0o600)
+        self.assertEqual(observer.cli_restart_record(path), {"phase": "candidate_running"})
+        path.write_bytes(b" " * 65537)
+        with self.assertRaisesRegex(ValueError, "^private Home record ownership or bound differs$"):
+            observer.cli_restart_record(path)
+        path.unlink()
+        path.symlink_to(self.root / "missing")
+        with self.assertRaises(OSError):
+            observer.cli_restart_record(path)
+        path.unlink()
+        for name in (".ELASTOS.UPDATE-JOURNAL.JSON", ".elastos.update-Journal.json", ".elastos.update-journals.json",
+                     "updateJournal.json", ".elastos.update-journal.json?", ".elastos.update-journal.json#",
+                     "last-rollback.json", "receipt.json"):
+            path = self.root / name
+            path.write_text("{}")
+            path.chmod(0o600)
+            replacements = [0o600]
+            with self.subTest(name=name), patch.object(observer.os, "open", side_effect=replace) as opened:
+                with self.assertRaisesRegex(ValueError, "^private Home record ownership or bound differs$"):
+                    observer.cli_private_json(path)
+                self.assertEqual(opened.call_count, 1)
+            path.unlink()
+
+    def test_crash_signal_requires_the_same_live_journal_until_deadline(self):
+        binary = self.root / "elastos"
+        binary.write_bytes(b"fixture")
+        phase = observer.CLI_SYSTEM_PHASE
+        manifest = {phase: {"version": "3.0.1"}, "new": {"version": "3.0.0"},
+                    "publications": {phase: {"binary": "runtime"}}, "files": {"runtime": {"sha256": observer.digest(binary)}}}
+        plan = {"candidate_version": "3.0.1", "previous_version": "3.0.0"}
+        record = {"phase": "candidate_running", "plan": plan, "pid": 43, "process_start": "born"}
+        owner = SimpleNamespace(pid=42, poll=lambda: None)
+        child = {"pid": 43, "parent": 42, "group": 43, "start": "born"}
+        for case in ("missing", "replaced", "late", "wrong child", "gone", "running"):
+            last = {"missing": {}, "replaced": dict(record, phase="candidate_ready")}.get(case, record)
+            times = [0, 1, 2, 421 if case == "late" else 3, 421]
+            identity = dict(child, parent=99) if case == "wrong child" else child
+            with self.subTest(case=case), patch.object(observer, "cli_restart_record", side_effect=[{}, record, last]), \
+                    patch.object(observer, "cli_process_identity", return_value=identity), \
+                    patch.object(observer, "cli_executable_matches", return_value=True), \
+                    patch.object(observer.time, "sleep"), patch.object(observer.time, "monotonic", side_effect=times), \
+                    patch.object(observer.CliProcesses, "signal_process", return_value=case != "gone") as signal:
+                args = observer.CliProcesses(self.root), manifest, binary, owner, owner
+                if case == "running":
+                    self.assertEqual(observer.cli_crash_candidate(*args)[0], plan)
+                    signal.assert_called_once_with(43, observer.signal.SIGKILL, start="born", group=True)
+                else:
+                    error = {"wrong child": "candidate differs from the signed update",
+                             "gone": "candidate ended before the crash test"}.get(case, "signed update did not start a candidate")
+                    with self.assertRaisesRegex(ValueError, "^" + error + "$"):
+                        observer.cli_crash_candidate(*args)
+                    self.assertEqual(signal.call_count, int(case == "gone"))
+
     def test_initial_home_response_and_private_records_keep_their_bounds(self):
         with patch.object(observer.urllib.request, "build_opener") as opener:
             reply = opener.return_value.open.return_value.__enter__.return_value
@@ -2739,6 +2857,15 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_v3_generation_and_admission_bind_the_target_to_the_build(self):
         generated, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
+        old = observer.cli_support_view(manifest, "old")["consumer"]["files"]
+        self.assertNotIn(observer.CLI_V3_DATA[0], old)  # Home wraps its own recovery key after cutover.
+        for path in observer.CLI_V3_DATA[1:4]:
+            self.assertIn(path, old)
+            self.assertGreater((generated / old[path]).stat().st_size, 0)
+        bundle = "capsules/by-cid/bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q"
+        for file in ("capsule.json", "browser/app.js", "browser/index.html"):
+            self.assertIn(bundle + "/" + file, old)
+        self.assertEqual(observer.cli_json(generated / old[bundle + ".sig.json"])["signer_did"], manifest["signer_did"])
         self.assertEqual(manifest["target_version"], "3.0.0")
         self.assertEqual(manifest["next"]["version"], "3.0.1")
         config = observer.cli_json(generated / "fixture.json")
@@ -2820,7 +2947,13 @@ class CliFixtureTests(unittest.TestCase):
                 key = Path(argv[argv.index("--key") + 1])
                 key_paths.append(key)
                 self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-                signed = signing_fixture.sign_envelope(json.loads(kwargs["input"]), argv[argv.index("--domain") + 1], bytes.fromhex(key.read_text()))
+                domain = argv[argv.index("--domain") + 1]
+                if domain == "elastos.capsule.bundle.v1":
+                    self.assertEqual(kwargs["input"], b"bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q")
+                    payload = kwargs["input"].decode()  # Only the mock signer accepts JSON here.
+                else:
+                    payload = json.loads(kwargs["input"])
+                signed = signing_fixture.sign_envelope(payload, domain, bytes.fromhex(key.read_text()))
                 return subprocess.CompletedProcess(argv, 0, json.dumps({field: signed[field] for field in ("signature", "signer_did")}).encode(), b"")
             if Path(argv[0]).name == "kubo":
                 repo = Path(kwargs["env"]["IPFS_PATH"])
@@ -3459,7 +3592,8 @@ class CliFixtureTests(unittest.TestCase):
                 "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
                     "user_data_zero_loss": data,
                     "crash_rollback": {"event": "update.rollback.automatic", "from": following, "to": new,
-                                       "elapsed_ms": 1000, "authenticated_health": True, "preserved": True},
+                                       "elapsed_ms": 1000, "authenticated_health": True, "preserved": True,
+                                       "v3_paths": list(observer.CLI_V3_DATA)},
                     "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
                     "system": {"did_provider_started": True, "provider_warnings": {"new": []},
                                "published_system": {"phase": "updated", "from": pinned, "to": new},
@@ -3484,7 +3618,8 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_crash_rollback_requires_health_preservation_and_fifteen_second_limit(self):
         for key, wrong in (("event", "manual"), ("from", "wrong"), ("to", "wrong"), ("elapsed_ms", 15001),
-                           ("elapsed_ms", -1), ("elapsed_ms", True), ("authenticated_health", False), ("preserved", False)):
+                           ("elapsed_ms", -1), ("elapsed_ms", True), ("authenticated_health", False), ("preserved", False),
+                           ("v3_paths", list(observer.CLI_V3_DATA[:-1]))):
             result = self.hop_result()
             row = result["paths"]["m1-install"]["checks"]["initial-home"]["crash_rollback"]
             row["elapsed_ms"] = 15000
@@ -3580,19 +3715,28 @@ class CliFixtureTests(unittest.TestCase):
         functions, = re.findall(r"// #region system-update-journey(.*?)// #endregion system-update-journey", source, re.S)
         script = r"""
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
+const request_id = "a".repeat(32);
 const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
 const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
 const currentPasskey = () => reads === 1 ? {...passkey, [corrupt]: "changed"} : passkey;
 const refreshCurrentHomeToken = () => ({ ok: true, homeToken: "home" });
 const existsSync = () => true, waitForSignedHome = async () => {}, location = {hash: "#home_token=library"};
-const page = { screenshot: async () => {}, reload: async () => {} };
+const page = { screenshot: async () => {}, reload: async () => {},
+  locator(selector) {
+    assert.equal(selector, `#home-cli-mint-prompt[data-request-id="${request_id}"] #home-cli-mint-approve`);
+    return {click: async () => { approved = true; }};
+  },
+  waitForResponse: async predicate => {
+    assert(predicate({url: () => "http://localhost:8090/api/home/cli-mint/approve"}));
+    return {ok: () => corrupt !== "approval"};
+  } };
 const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
   ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
 const updated = installed_version => ({ shown: true, installed_version, status: `Updated to ${installed_version}. Reload Home to finish.` });
 const kept = { shown: true, same_window: true, can_apply: true, installed_version: "3.0.0", current_version: "3.0.0" };
-let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports;
+let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports, phrase, approved, unlocks;
 const readSystemUpdateState = () => states.shift();
 const capsuleFrameForTarget = () => ({locator: () => ({evaluate: async () => {}}),
   evaluate: fn => fn === readSystemUpdateState ? fn() : null});
@@ -3600,6 +3744,11 @@ const openDesktopAppWindow = async () => ({evaluate: (fn, args) => fn(args)});
 const files = {}, writeFileSync = (name, text) => { files[name] = text; };
 const renameSync = (tmp, name) => { if (name.startsWith("data-")) rows[name.slice(5,-5)] = JSON.parse(files[tmp]); };
 function browserApi(_, token, path, opts) {
+  if (path === "/api/auth/home/unlock") {
+    assert.equal(opts.body.passphrase, phrase);
+    unlocks++;
+    return {ok: true, body: {locked: corrupt === "unlock", kek_backend: "passphrase-argon2id"}};
+  }
   if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
   // The export restores Profile coverage, as the Recovery Kit hand-off does.
   // A status read after that export no longer shows the planted loss.
@@ -3636,6 +3785,25 @@ async function checkSystemRecoveryExport(_, frame, user, bind) {
   return {download_deleted: true, virtual_step_up_checked: true};
 }
 async function fetch(path, options) {
+  if (String(path).startsWith("http://localhost:8090/api/")) {
+    assert.equal(options.redirect, "error");
+    const body = JSON.parse(options.body);
+    if (path.endsWith("/request")) {
+      if (corrupt === "request") return new Response("", {status: 403});
+      return Response.json({request_id: corrupt === "id" ? "A".repeat(32) : request_id,
+        status: corrupt === "pending" ? "cancelled" : "pending"});
+    }
+    assert(approved);
+    if (path.endsWith("/claim")) {
+      assert.equal(body.request_id, request_id);
+      return Response.json({request_id: corrupt === "claim" ? "b".repeat(32) : request_id,
+        status: corrupt === "delivery" ? "pending" : "delivered", grant: corrupt === "grant" ? "" : "fixture-grant"});
+    }
+    assert(path.endsWith("/wrap-keys"));
+    assert.equal(options.headers["x-elastos-home-token"], "fixture-grant");
+    phrase = body.passphrase;
+    return Response.json({locked: corrupt !== "wrap", kek_backend: "passphrase-argon2id"});
+  }
   assert.equal(new URL(path, "http://localhost").searchParams.get("uri"), root + "/Documents/upgrade.txt");
   if (options.method === "PUT") {
     [doc, writes] = [options.body, writes + 1];
@@ -3644,7 +3812,12 @@ async function fetch(path, options) {
   assert(path.startsWith("/api/provider/object/download/raw?"));
   return new Response(++reads === corrupt ? "changed" : doc);
 }
-const failures = {profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
+const registration = /^Home did not register the terminal request$/;
+const delivery = /^Home did not deliver the approved terminal grant$/;
+const failures = {wrap: /^Home did not wrap its recovery key$/, unlock: /^Home did not unlock at cutover$/,
+  request: /^Home refused home\/cli-mint\/request$/, approval: /^Home refused the terminal approval$/,
+  id: registration, pending: registration, claim: delivery, delivery, grant: delivery,
+  profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
   encryption: /lost protected storage/, profile_coverage: /Profile coverage/, phrase: /recovery phrase/,
   phrase_changed: /authority changed/, salt: /salt/, nonce: /nonce/, encrypted_root_descriptor: /root descriptor/,
   signature: /Profile signature/, salt_changed: /authority changed at cutover/, nonce_changed: /authority changed at cutover/,
@@ -3653,6 +3826,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
   const retry = corrupt !== null;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
   process.env.HOME_VIRTUAL_AUTH_CRASH_ROLLBACK = retry ? "1" : "0";
+  [phrase, approved, unlocks] = [null, false, 0];
   [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
   const first = offer("new", "2.0.2", "3.0.0");
   states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
@@ -3660,10 +3834,12 @@ for (corrupt of [null, 0, 2, 3, 4, 5, 6, ...Object.keys(failures)]) {
     offer("next"), updated("3.0.1"), offer("next")];
   if (!retry) states.splice(2, 1);
   const run = checkSystemUpdate(page, passkey);
-  if (corrupt) await assert.rejects(run, failures[corrupt] ?? /document changed/);
+  if (corrupt) await assert.rejects(run, {message: failures[corrupt] ?? /document changed/});
   else {
     await run;
     assert.deepEqual([reads, writes, "rollback" in rows], [retry ? 6 : 4, 1, retry]);
+    assert.equal(unlocks, retry ? 4 : 0);
+    if (retry) assert(phrase && !JSON.stringify(rows).includes(phrase));
     if (retry) console.log(JSON.stringify(rows));
   }
 }

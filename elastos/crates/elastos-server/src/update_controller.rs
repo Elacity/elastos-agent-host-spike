@@ -57,9 +57,9 @@ const HOST_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_HOST";
 const FILE_MOVE_LOCK: &str = "localhost-file-move.lock";
 const MAX_PRIVATE_JSON: u64 = 256 * 1024;
 const UPDATE_CARRIER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-// Initial and restored Homes keep the 120 s slow-device allowance.
+// All starts need the same slow-device allowance. An observed child exit
+// starts rollback immediately, without waiting for the startup deadline.
 use crate::runtime_control::RUNTIME_READY_TIMEOUT as READY_TIMEOUT;
-const CANDIDATE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 // This budget covers the original rollback and every later recovery run.
 const PREVIOUS_START_ATTEMPTS: usize = 2;
 const RECOVERY_ATTEMPTS: &str = "recovery-attempts.json";
@@ -1435,8 +1435,7 @@ impl Controller {
         budget: Duration,
         spawned: tokio::time::Instant,
     ) -> Result<()> {
-        // Each 2 s HTTP request also shares the remaining outer deadline
-        // (15 s for the candidate, 120 s for the previous or initial Home).
+        // Each 2 s HTTP request also shares the remaining 120 s from spawn.
         let deadline = spawned + budget;
         let home_sha256 = home_digest(&self.receipt.data_dir)?;
         let child = self.child.as_ref().context("controller host missing")?;
@@ -2044,11 +2043,7 @@ impl crate::update::RestartOwner for Controller {
                 pid,
                 process_start(pid).context("Home exited during start")?,
             )?;
-            let budget = if previous {
-                READY_TIMEOUT
-            } else {
-                CANDIDATE_READY_TIMEOUT
-            };
+            let budget = READY_TIMEOUT;
             #[cfg(all(test, unix))]
             let budget = self
                 .test_readiness

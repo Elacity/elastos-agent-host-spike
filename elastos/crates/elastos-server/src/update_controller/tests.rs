@@ -4238,7 +4238,7 @@ async fn late_v3_scenario(
     let candidate = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 'elastos 3.0.1'; exit 0; fi
 umask 077
-echo 16 > step && /bin/mv step "readiness-step-$ELASTOS_UPDATE_GENERATION"
+echo 121 > step && /bin/mv step "readiness-step-$ELASTOS_UPDATE_GENERATION"
 exec /bin/sleep 2
 "#;
     let versions = ("3.0.0", "3.0.1");
@@ -4310,7 +4310,7 @@ async fn signed_update_reaps_late_candidate_and_keeps_failed_recovery() {
     );
     assert!(
         scenario.owner.candidate_exit.is_none(),
-        "candidate ran beyond 15 seconds"
+        "candidate ran beyond 120 seconds"
     );
     assert!(scenario.owner.controller.child.is_none());
     assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
@@ -4321,7 +4321,7 @@ async fn signed_update_reaps_late_candidate_and_keeps_failed_recovery() {
 }
 
 #[tokio::test]
-async fn signed_update_misses_fifteen_second_deadline_and_restores_v3() {
+async fn signed_update_misses_startup_deadline_and_restores_v3() {
     let heavy = crate::test_support::enter_heavy_test().await;
     let mut scenario = late_v3_scenario(&heavy, true).await;
     let fixture = &scenario.fixture;
@@ -4340,7 +4340,7 @@ async fn signed_update_misses_fifteen_second_deadline_and_restores_v3() {
     assert_eq!(restored.current_version, "3.0.0");
     assert_eq!(
         result.unwrap_err().root_cause().to_string(),
-        "Home did not become ready within 15 seconds."
+        "Home did not become ready within 120 seconds."
     );
     assert_eq!(
         fs::read(fixture.data.join("previous-ready")).unwrap(),
@@ -4716,9 +4716,18 @@ fn assert_no_recovery_files(fixture: &PrivateFixture) {
     assert!(!InstallTransaction::has_pending_recovery(&fixture.binary));
 }
 
-/// A candidate just inside the update deadline is accepted.
 #[tokio::test]
 async fn real_controller_accepts_a_new_home_ready_after_14_seconds() {
+    accepts_delayed_candidate(14).await;
+}
+
+/// A busy Jetson can need 49-79 s even for a healthy update.
+#[tokio::test]
+async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
+    accepts_delayed_candidate(45).await;
+}
+
+async fn accepts_delayed_candidate(delay: u64) {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,
@@ -4730,9 +4739,9 @@ async fn real_controller_accepts_a_new_home_ready_after_14_seconds() {
         |_| {
             format!(
                 "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
-                fixture_home_exec(
-                    "RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1 RESTART_FIXTURE_READY_DELAY=14"
-                )
+                fixture_home_exec(&format!(
+                    "RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1 RESTART_FIXTURE_READY_DELAY={delay}"
+                ))
             )
         },
         0,
@@ -4752,7 +4761,7 @@ async fn real_controller_accepts_a_new_home_ready_after_14_seconds() {
             fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
         );
     }
-    assert_eq!(clock.now() - started, Duration::from_secs(14));
+    assert_eq!(clock.now() - started, Duration::from_secs(delay));
     assert!(!fixture.directory.join("last-rollback.json").exists());
     assert_eq!(owner.starts, [RestartPhase::CandidateStartClaimed]);
     assert!(owner.controller.host_ready);

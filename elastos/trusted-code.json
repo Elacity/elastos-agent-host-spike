@@ -193,6 +193,7 @@
     "crosvm",
     "debugfs",
     "shell",
+    "elastos-component-worker",
     "localhost-provider",
     "did-provider",
     "chain-provider",
