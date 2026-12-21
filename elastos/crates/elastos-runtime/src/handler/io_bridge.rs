@@ -1419,7 +1419,10 @@ mod tests {
 
     #[test]
     fn io_bridge_policy_matches_security_claims() {
-        const SECURITY_MD: &str = include_str!("../../../../../SECURITY.md");
+        let security_md = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../SECURITY.md"),
+        )
+        .expect("read SECURITY.md");
 
         fn matches_security_doc(
             doc: &str,
@@ -1470,14 +1473,14 @@ mod tests {
         assert_eq!(elastos_common::bounded_line::READ_BUF_BYTES, 8 * 1024);
 
         assert!(matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &POLICY,
             WRITE_TIMEOUT,
             elastos_common::bounded_line::READ_BUF_BYTES,
         ));
         // Self-test: drift in either code or SECURITY.md fails the check.
         assert!(!matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &FramePolicy {
                 frame_timeout: Duration::from_secs(16),
                 ..POLICY
@@ -1486,7 +1489,7 @@ mod tests {
             elastos_common::bounded_line::READ_BUF_BYTES,
         ));
         assert!(!matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &FramePolicy {
                 max_bytes: 2 * 1_048_576,
                 ..POLICY
@@ -1495,13 +1498,13 @@ mod tests {
             elastos_common::bounded_line::READ_BUF_BYTES,
         ));
         assert!(!matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &POLICY,
             Duration::from_secs(16),
             elastos_common::bounded_line::READ_BUF_BYTES,
         ));
         assert!(!matches_security_doc(
-            &SECURITY_MD.replace(
+            &security_md.replace(
                 "15 seconds, 1 MiB of payload",
                 "30 seconds, 1 MiB of payload"
             ),
@@ -1684,32 +1687,89 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn frame_limit_async_complete_pipelined_frame_survives_slow_write() {
+        struct SlowMultiAsyncWrite {
+            out: Vec<u8>,
+            pause: std::time::Duration,
+            sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+            remaining_pauses: usize,
+        }
+
+        impl tokio::io::AsyncWrite for SlowMultiAsyncWrite {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if self.remaining_pauses > 0 {
+                    let pause = self.pause;
+                    let sleep = self
+                        .sleep
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(pause)));
+                    std::task::ready!(sleep.as_mut().poll(cx));
+                    self.sleep = None;
+                    self.remaining_pauses -= 1;
+                }
+                self.out.extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
         let (bridge, _) = create_test_bridge().await;
-        let input = b"{\"id\":3,\"request\":{\"type\":\"ping\"}}\n{\"id\":4,\"request\":{\"type\":\"ping\"}}\n";
-        let mut output = SlowFirstAsyncWrite {
+        // Three complete frames arrive in one initial chunk at T=0. Each of the
+        // first two reply writes pauses 10s (< WRITE_TIMEOUT 15s), pushing the
+        // read of complete frame 3 past FRAME_READ_TIMEOUT (20s > 15s).
+        let input = concat!(
+            "{\"id\":3,\"request\":{\"type\":\"ping\"}}\n",
+            "{\"id\":4,\"request\":{\"type\":\"ping\"}}\n",
+            "{\"id\":5,\"request\":{\"type\":\"ping\"}}\n",
+        );
+        let mut output = SlowMultiAsyncWrite {
             out: Vec::new(),
             pause: std::time::Duration::from_secs(10),
             sleep: None,
-            waited: false,
+            remaining_pauses: 2,
         };
+        let start = tokio::time::Instant::now();
         tokio::time::timeout(
-            std::time::Duration::from_secs(25),
-            bridge.process_lines_async(&input[..], &mut output),
+            std::time::Duration::from_secs(30),
+            bridge.process_lines_async(input.as_bytes(), &mut output),
         )
         .await
-        .expect("complete second frame must be accepted");
+        .expect("complete pipelined frames must be accepted past frame deadline");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed > FRAME_READ_TIMEOUT,
+            "elapsed time must exceed FRAME_READ_TIMEOUT before frame 3: {elapsed:?}"
+        );
         let replies: Vec<ResponseEnvelope> = output
             .out
             .split(|b| *b == b'\n')
             .filter(|part| !part.is_empty())
             .map(|part| serde_json::from_slice(part).unwrap())
             .collect();
-        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(replies.len(), 3, "{replies:?}");
         assert_eq!(replies[0].id, 3);
+        assert!(matches!(replies[0].response, RuntimeResponse::Pong));
         assert_eq!(replies[1].id, 4);
         assert!(matches!(replies[1].response, RuntimeResponse::Pong));
+        assert_eq!(replies[2].id, 5);
+        assert!(matches!(replies[2].response, RuntimeResponse::Pong));
     }
 
     #[tokio::test]

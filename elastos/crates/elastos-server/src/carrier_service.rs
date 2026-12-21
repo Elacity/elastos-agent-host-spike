@@ -1160,7 +1160,10 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
         };
         use std::time::Duration;
 
-        const SECURITY_MD: &str = include_str!("../../../../SECURITY.md");
+        let security_md = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../SECURITY.md"),
+        )
+        .expect("read SECURITY.md");
 
         fn matches_security_doc(
             doc: &str,
@@ -1217,14 +1220,14 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
         assert_eq!(READ_BUF_BYTES, 8 * 1024);
 
         assert!(matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &super::POLICY,
             super::CARRIER_SERVICE_WRITE_TIMEOUT,
             READ_BUF_BYTES,
         ));
         // Self-test: drift in either code or SECURITY.md fails the check.
         assert!(!matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &FramePolicy {
                 frame_timeout: Duration::from_secs(16),
                 ..super::POLICY
@@ -1233,7 +1236,7 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
             READ_BUF_BYTES,
         ));
         assert!(!matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &FramePolicy {
                 max_bytes: 2 * 1_048_576,
                 ..super::POLICY
@@ -1242,13 +1245,13 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
             READ_BUF_BYTES,
         ));
         assert!(!matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &super::POLICY,
             Duration::from_secs(16),
             READ_BUF_BYTES,
         ));
         assert!(!matches_security_doc(
-            &SECURITY_MD.replace(
+            &security_md.replace(
                 "15 seconds, 1 MiB of wire bytes",
                 "30 seconds, 1 MiB of wire bytes",
             ),

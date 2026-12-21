@@ -554,9 +554,9 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       # `elastos-common` has no C build and is checked directly against the
       # non-Unix Windows target (`cfg(unix)` off) under `-D warnings`, including
-      # its test targets. `elastos-runtime` and `elastos-server` depend on C
-      # builds (`aws-lc-rs`, `ring`) that lack cross-target headers here, so
-      # their unsupported-OS arm is also compiled on the host with
+      # its test targets. `elastos-runtime` and `elastos-server` are compiled
+      # and tested on native Windows in the `windows-check` job below, and their
+      # unsupported-OS arm is also checked on the host with
       # `elastos_unsupported_os_check` (keeping `-D warnings`) with a separate
       # --target-dir so the normal build cache stays untouched.
       # The binary filter covers server_infra. The agent-launch row is a
@@ -604,6 +604,37 @@ jobs:
             echo "::error::no readable sccache daemon environment"
             exit 1
           fi
+
+  windows-check:
+    name: windows-check
+    runs-on: windows-2025
+    timeout-minutes: 45
+    needs: fork-gate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+      # Real non-Unix (`cfg(windows)`, `cfg(unix)` off) compile and refusal
+      # proof for the framing crates under `-D warnings`. `elastos-server`
+      # disables default features because `product-bundle` pulls in the
+      # Unix-only `custody-provider` (`nix`); `passphrase-unlock` stays
+      # checked without Unix dependencies.
+      - name: check framing crates on Windows
+        shell: bash
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          cargo check --locked -p elastos-common --all-targets
+          cargo check --locked -p elastos-runtime --lib --tests
+          cargo check --locked -p elastos-server --no-default-features --lib
+          cargo check --locked -p elastos-server --no-default-features --features passphrase-unlock --lib
+          cargo test --locked -p elastos-common --lib bounded_line 2>&1 | tee windows-bounded-line.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' windows-bounded-line.log
+          cargo test --locked -p elastos-runtime --lib handler::io_bridge::tests::io_bridge_policy_matches_security_claims -- --exact 2>&1 | tee windows-io-bridge.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' windows-io-bridge.log
+          cargo test --locked -p elastos-server --no-default-features --lib carrier_service::unsupported_os_tests::carrier_service_unsupported_platform_refuses_request -- --exact 2>&1 | tee windows-carrier-service.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' windows-carrier-service.log
 
   lab-gates:
     name: lab-gates
@@ -3086,7 +3117,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     if: always()
-    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]
+    needs: [source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, lint, windows-check, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]
     steps:
       - name: every job passed or was skipped by its own guard
         env:

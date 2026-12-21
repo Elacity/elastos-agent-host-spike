@@ -3223,7 +3223,10 @@ mod guest_frame_tests {
     fn guest_policy_matches_security_claims() {
         use elastos_common::bounded_line::READ_BUF_BYTES;
 
-        const SECURITY_MD: &str = include_str!("../../../../SECURITY.md");
+        let security_md = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../SECURITY.md"),
+        )
+        .expect("read SECURITY.md");
 
         fn matches_security_doc(doc: &str, policy: &FramePolicy, read_buf_bytes: usize) -> bool {
             if policy.max_bytes == 0
@@ -3261,10 +3264,10 @@ mod guest_frame_tests {
         assert_eq!(policy.oversize_policy, OversizePolicy::DrainToNewline);
         assert_eq!(READ_BUF_BYTES, 8 * 1024);
 
-        assert!(matches_security_doc(SECURITY_MD, &policy, READ_BUF_BYTES));
+        assert!(matches_security_doc(&security_md, &policy, READ_BUF_BYTES));
         // Self-test: drift in either code or SECURITY.md fails the check.
         assert!(!matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &FramePolicy {
                 frame_timeout: Duration::from_secs(61),
                 ..policy
@@ -3272,7 +3275,7 @@ mod guest_frame_tests {
             READ_BUF_BYTES,
         ));
         assert!(!matches_security_doc(
-            SECURITY_MD,
+            &security_md,
             &FramePolicy {
                 max_bytes: 2 * 1_048_576,
                 ..policy
@@ -3280,7 +3283,7 @@ mod guest_frame_tests {
             READ_BUF_BYTES,
         ));
         assert!(!matches_security_doc(
-            &SECURITY_MD.replace(
+            &security_md.replace(
                 "60 seconds, 1 MiB of wire bytes including the newline",
                 "30 seconds, 1 MiB of wire bytes including the newline",
             ),

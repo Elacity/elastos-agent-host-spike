@@ -1642,10 +1642,13 @@ mod tests {
         match reader.next_frame(&policy) {
             FrameOutcome::Frame(frame) => {
                 assert_eq!(frame.len(), 9);
+                assert!(reader.last_frame_peak_capacity() >= 9);
             }
             other => panic!("frame: {other:?}"),
         }
         assert_eq!(reader.next_frame(&policy), FrameOutcome::Eof);
+        assert_eq!(reader.last_frame_peak_len(), 0);
+        assert_eq!(reader.last_frame_peak_capacity(), 0);
         assert_eq!(reader.buffered_len(), 0);
     }
 
@@ -2260,20 +2263,92 @@ mod tests {
 
     #[test]
     fn bounded_line_zero_idle_after_max_frame() {
-        let policy = wire_policy();
-        let mut input = vec![b'a'; MAX - 1];
+        const ONE_MIB: usize = 1_048_576;
+        let policy = FramePolicy {
+            max_bytes: ONE_MIB,
+            cap_mode: CapMode::WireIncludingNewline,
+            frame_timeout: Duration::from_secs(1),
+            idle_policy: IdlePolicy::WaitWithoutDeadline,
+            oversize_policy: OversizePolicy::FailImmediately,
+        };
+        let mut input = vec![b'a'; ONE_MIB - 1];
         input.push(b'\n');
-        let mut reader = SyncFrameReader::new(Cursor::new(input));
-        match reader.next_frame(&policy) {
+        input.extend_from_slice(b"ok\n");
+
+        // Sync reader: after a 1 MiB frame is dropped, the next small frame and
+        // idle EOF must not retain or reuse the 1 MiB frame capacity.
+        let mut sync_reader = SyncFrameReader::new(Cursor::new(input.clone()));
+        match sync_reader.next_frame(&policy) {
             FrameOutcome::Frame(frame) => {
-                assert_eq!(frame.len(), MAX);
+                assert_eq!(frame.len(), ONE_MIB);
+                assert!(frame.capacity() <= ONE_MIB);
+                assert_eq!(sync_reader.last_frame_peak_len(), ONE_MIB);
+                assert_eq!(sync_reader.last_frame_peak_capacity(), ONE_MIB);
                 drop(frame);
             }
-            other => panic!("max frame: {other:?}"),
+            other => panic!("sync 1 MiB frame: {other:?}"),
         }
-        assert_eq!(reader.buffered_len(), 0);
-        assert_eq!(reader.next_frame(&policy), FrameOutcome::Eof);
-        assert_eq!(reader.buffered_len(), 0);
+        match sync_reader.next_frame(&policy) {
+            FrameOutcome::Frame(frame) => {
+                assert_eq!(frame, b"ok\n");
+                assert!(
+                    frame.capacity() <= 8,
+                    "sync small frame retained prior capacity: {}",
+                    frame.capacity()
+                );
+                assert!(
+                    sync_reader.last_frame_peak_capacity() <= 8,
+                    "sync reader retained prior 1 MiB frame capacity: {}",
+                    sync_reader.last_frame_peak_capacity()
+                );
+            }
+            other => panic!("sync follow-on small frame: {other:?}"),
+        }
+        assert_eq!(sync_reader.buffered_len(), 0);
+        assert_eq!(sync_reader.next_frame(&policy), FrameOutcome::Eof);
+        assert_eq!(sync_reader.last_frame_peak_len(), 0);
+        assert_eq!(sync_reader.last_frame_peak_capacity(), 0);
+        assert_eq!(sync_reader.buffered_len(), 0);
+
+        // Async reader: same zero-retained-capacity proof across 1 MiB -> small -> EOF.
+        block_on(async {
+            let mut async_reader =
+                AsyncFrameReader::<_, std::time::Instant>::new(SliceRead { data: &input });
+            match async_reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(frame) => {
+                    assert_eq!(frame.len(), ONE_MIB);
+                    assert!(frame.capacity() <= ONE_MIB);
+                    assert_eq!(async_reader.last_frame_peak_len(), ONE_MIB);
+                    assert_eq!(async_reader.last_frame_peak_capacity(), ONE_MIB);
+                    drop(frame);
+                }
+                other => panic!("async 1 MiB frame: {other:?}"),
+            }
+            match async_reader.next_frame::<StdAsyncRt>(&policy).await {
+                FrameOutcome::Frame(frame) => {
+                    assert_eq!(frame, b"ok\n");
+                    assert!(
+                        frame.capacity() <= 8,
+                        "async small frame retained prior capacity: {}",
+                        frame.capacity()
+                    );
+                    assert!(
+                        async_reader.last_frame_peak_capacity() <= 8,
+                        "async reader retained prior 1 MiB frame capacity: {}",
+                        async_reader.last_frame_peak_capacity()
+                    );
+                }
+                other => panic!("async follow-on small frame: {other:?}"),
+            }
+            assert_eq!(async_reader.buffered_len(), 0);
+            assert_eq!(
+                async_reader.next_frame::<StdAsyncRt>(&policy).await,
+                FrameOutcome::Eof
+            );
+            assert_eq!(async_reader.last_frame_peak_len(), 0);
+            assert_eq!(async_reader.last_frame_peak_capacity(), 0);
+            assert_eq!(async_reader.buffered_len(), 0);
+        });
     }
 
     #[test]
