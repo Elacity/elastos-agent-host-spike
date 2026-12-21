@@ -5,10 +5,15 @@
 ))]
 use elastos_runtime::provider::{BridgeProviderConfig, CheckedExecutable, ProviderBridge};
 use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const WORKER: &str = env!("CARGO_BIN_EXE_elastos-component-worker");
+const EPOCH_WORKER: &str = env!("CARGO_BIN_EXE_epoch_worker");
 
 #[tokio::test]
 async fn checked_worker_reaches_ready_without_provider_init() {
-    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_elastos-component-worker"));
+    let binary = Path::new(WORKER);
     let digest = format!(
         "sha256:{}",
         hex::encode(Sha256::digest(std::fs::read(binary).unwrap()))
@@ -81,9 +86,19 @@ async fn ready_worker() -> (
     tokio::process::ChildStdin,
     tokio::process::ChildStdout,
 ) {
+    ready_binary(Path::new(WORKER)).await
+}
+
+async fn ready_binary(
+    binary: &Path,
+) -> (
+    tokio::process::Child,
+    tokio::process::ChildStdin,
+    tokio::process::ChildStdout,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut child = spawn_fixture(
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos-component-worker"))
+        tokio::process::Command::new(binary)
             .env_clear()
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -210,8 +225,9 @@ async fn read_loaded(output: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_
     .unwrap()
 }
 
-async fn confined_worker() -> (tempfile::TempDir, elastos_runtime::provider::Confined) {
-    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_elastos-component-worker"));
+async fn confined_worker(
+    binary: &Path,
+) -> (tempfile::TempDir, elastos_runtime::provider::Confined) {
     let digest = format!(
         "sha256:{}",
         hex::encode(Sha256::digest(std::fs::read(binary).unwrap()))
@@ -239,7 +255,7 @@ async fn confined_worker() -> (tempfile::TempDir, elastos_runtime::provider::Con
 #[tokio::test]
 async fn checked_worker_exchanges_load_through_the_confined_pipe() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (_data, worker) = confined_worker().await;
+    let (_data, worker) = confined_worker(Path::new(WORKER)).await;
     let mut channel = worker.into_worker_channel().unwrap();
 
     let digest = hex::encode(Sha256::digest(b"a"));
@@ -366,7 +382,7 @@ fn v1_bytes(case: &str) -> Vec<u8> {
         "run_trap" => ("", "unreachable"),
         "start_stop" => ("(func $hold (loop br 0)) (start $hold)", "unreachable"),
         "start_trap" => ("(func $fail unreachable) (start $fail)", ""),
-        "replay" | "stop" | "limited" => ("", "(loop $again (br $again))"),
+        "replay" | "stop" | "wrong" | "limited" | "epoch" => ("", "(loop $again (br $again))"),
         _ => ("", ""),
     };
     wat::parse_str(format!(
@@ -487,7 +503,6 @@ async fn exchange(
 ) {
     use elastos_common::worker_load::{Admitted, Load};
     use serde_json::json;
-    use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::timeout;
     let chunk = if case == "cross" {
@@ -543,6 +558,37 @@ async fn exchange(
         write_load(&mut input, run).await;
         return;
     }
+    if case == "trailing" {
+        let body = serde_json::to_vec(&run).unwrap();
+        let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(body);
+        bytes.push(b'x');
+        input.write_all(&bytes).await.unwrap();
+        assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+        return;
+    }
+    if matches!(case, "buffered_stop" | "buffered_wrong") {
+        // One write puts the control in Run's read-ahead. Neither case may
+        // publish GuestReady, even with a guest that returns immediately.
+        let valid = case == "buffered_stop";
+        let mut bytes = Vec::new();
+        for frame in [run, record("stop", if valid { 3 } else { 4 })] {
+            elastos_common::worker_load::write_frame(
+                &mut bytes,
+                &serde_json::to_vec(&frame).unwrap(),
+            )
+            .unwrap();
+        }
+        input.write_all(&bytes).await.unwrap();
+        if valid {
+            let mut end = record("ended", 2);
+            end["outcome"] = json!("stopped");
+            assert_eq!(read_loaded(&mut output).await, end, "{case}");
+        }
+        assert_eq!(output.read(&mut [0]).await.unwrap(), 0, "{case}");
+        return;
+    }
+    let sent = Instant::now();
     write_load(&mut input, run.clone()).await;
     let ready = !matches!(
         case,
@@ -551,6 +597,7 @@ async fn exchange(
     if ready {
         assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
     }
+    let started = Instant::now();
     let quiet_ms = match case {
         "home_start" => 2100,
         "home_park" => 5100,
@@ -614,12 +661,21 @@ async fn exchange(
         _ => {
             let mut end = record("ended", if ready { 3 } else { 2 });
             end["outcome"] = json!(match case {
-                "returned" | "static_data" | "finite" => "returned",
-                "limited" => "limited",
+                "returned" | "limited" => case,
+                "epoch" => "limited",
+                "static_data" | "finite" => "returned",
                 "start_limit" => "limited",
                 _ => "trapped",
             });
             assert_eq!(read_loaded(&mut output).await, end, "{case}");
+            if case == "epoch" {
+                let elapsed = started.elapsed();
+                assert!(
+                    sent.elapsed() >= Duration::from_millis(180)
+                        && elapsed < Duration::from_secs(2),
+                    "200 ms epoch deadline ended after {elapsed:?}"
+                );
+            }
         }
     }
     assert_eq!(output.read(&mut [0]).await.unwrap(), 0, "{case}");
@@ -627,16 +683,21 @@ async fn exchange(
 
 #[tokio::test]
 async fn confined_v1() {
-    confined_v1_return("returned").await;
+    confined_run(Path::new(WORKER), "returned").await;
 }
 
 #[tokio::test]
 async fn confined_v1_with_static_data() {
-    confined_v1_return("static_data").await;
+    confined_run(Path::new(WORKER), "static_data").await;
 }
 
-async fn confined_v1_return(case: &str) {
-    let (_data, worker) = confined_worker().await;
+#[tokio::test]
+async fn confined_v1_epoch_deadline_limits_a_spin() {
+    confined_run(Path::new(EPOCH_WORKER), "epoch").await;
+}
+
+async fn confined_run(binary: &Path, case: &str) {
+    let (_data, worker) = confined_worker(binary).await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
     let (output, input) = tokio::io::split(&mut channel);
@@ -662,6 +723,17 @@ async fn worker_refuses_the_other_bus_lifecycle_without_ended() {
 }
 
 #[tokio::test]
+async fn v1_epoch_deadline_limits_a_spin() {
+    let (mut child, input, output) = ready_binary(Path::new(EPOCH_WORKER)).await;
+    tokio::time::timeout(Duration::from_secs(7), async {
+        exchange(input, output, 1, "epoch").await;
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn worker_v1_lifecycle() {
     let success = [
         "returned",
@@ -671,8 +743,15 @@ async fn worker_v1_lifecycle() {
         "import",
         "limited",
     ];
-    let stops = ["stop", "start_stop"];
-    let refusals = ["digest", "replay", "v2"];
+    let stops = ["stop", "start_stop", "buffered_stop"];
+    let refusals = [
+        "digest",
+        "replay",
+        "wrong",
+        "v2",
+        "trailing",
+        "buffered_wrong",
+    ];
     for case in success.into_iter().chain(stops).chain(refusals) {
         let (mut child, mut input, output) = ready_worker().await;
         tokio::time::timeout(std::time::Duration::from_secs(7), async {
@@ -743,7 +822,7 @@ async fn confined_v2_lifecycle() {
         "broken_pipe",
         "grace",
     ] {
-        let (_data, worker) = confined_worker().await;
+        let (_data, worker) = confined_worker(Path::new(WORKER)).await;
         let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
         let mut channel = worker.into_worker_channel().unwrap();
         // Splitting the duplex keeps stdout open after the read half is
@@ -865,13 +944,12 @@ fn hold_worker_input(home: u32) -> std::fs::File {
 }
 
 async fn kill_home(test: &str) {
-    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::time::timeout;
     const CASE: &str = "CORE3_DISPOSABLE_HOME";
     if let Ok(case) = std::env::var(CASE) {
         if test == "confined_worker_loses_home" {
-            let (_data, worker) = confined_worker().await;
+            let (_data, worker) = confined_worker(Path::new(WORKER)).await;
             let mut channel = worker.into_worker_channel().unwrap();
             let (output, input) = tokio::io::split(&mut channel);
             exchange(input, output, 2, &case).await;

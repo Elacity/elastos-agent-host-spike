@@ -368,12 +368,10 @@ async function linkBitcoinWallet(connectorToken, expected) {
 }
 
 async function completeApproval(connectorId, connectorToken, approvalRequestId, linkedAddress) {
-  const selected = connectorId === METAMASK_CONNECTOR_ID ? await walletForAccount(linkedAddress) : null;
+  const bitcoin = connectorId === UNISAT_CONNECTOR_ID ? requireUniSatProvider() : null;
+  const check = !bitcoin && await runtimePost(`/api/apps/home/wallet-connector/approvals/${encodeURIComponent(approvalRequestId)}/check`, connectorBody(connectorId,connectorToken));
+  let selected = check?.intent && check.intent !== "transaction_intent" ? await walletForAccount(linkedAddress) : null;
   if (selected) ensureWalletPresent(selected);
-  const provider = connectorId === METAMASK_CONNECTOR_ID
-    ? selected.provider
-    : requireUniSatProvider();
-  observeWalletProvider(provider, connectorId);
   const encodedRequestId = encodeURIComponent(approvalRequestId);
   const response = await runtimePost(
     `/api/apps/home/wallet-connector/approvals/${encodedRequestId}/handoff`,
@@ -384,6 +382,13 @@ async function completeApproval(connectorId, connectorToken, approvalRequestId, 
     connectorId,
     approvalRequestId,
   );
+  if (!bitcoin && !selected) {
+    ensureSameAddress(linkedAddress,handoff.signer,"Switch to the connected account before approving.");
+    try { selected = await walletForAccount(handoff.signer); ensureWalletPresent(selected); }
+    catch { throw new Error("Switch to the connected account before approving."); }
+  }
+  const provider = bitcoin || selected.provider;
+  observeWalletProvider(provider, connectorId);
   try {
     if (connectorId === METAMASK_CONNECTOR_ID) {
       return await completeEvmApproval(provider, connectorToken, handoff, evmChains, selected);

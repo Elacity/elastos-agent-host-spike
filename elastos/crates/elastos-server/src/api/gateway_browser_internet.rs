@@ -15,6 +15,8 @@ pub(super) const CONSENT_TEXT: &str =
 const RECORD: &str = "browser-internet.json";
 const TOKEN: &str = "browser-internet-token.json";
 const REQUEST_TTL: u64 = 1800;
+const SHARED_OFF: &str = "browser-internet-turn-off:shared";
+const SHARED_OFF_RETRY: &str = "browser-internet-turn-off:shared-retry";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -38,10 +40,29 @@ enum Consent {
         at: u64,
     },
     Revoked {
-        token_id: String,
+        // Older readers require a string even when there was no local grant.
+        #[serde(default, with = "revoked_token")]
+        token_id: Option<String>,
         by_principal_id: String,
         at: u64,
     },
+}
+
+mod revoked_token {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        id: &Option<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(id.as_deref().unwrap_or_default())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.filter(|id| !id.is_empty()))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -76,9 +97,23 @@ struct Generation {
     instances: BTreeMap<String, Instance>,
 }
 #[derive(Default)]
+struct BrowserActivity {
+    live: Option<Generation>,
+    // Keep the obligation across a timeout or a dropped request, even when
+    // only incoming pages were open and the last permit has since gone away.
+    exit_drain: Option<crate::carrier::BrowserExitDrain>,
+}
+
+impl BrowserActivity {
+    fn stop_pending(&self) -> bool {
+        self.live.is_some() || self.exit_drain.is_some()
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct BrowserInternetService {
     manager: Option<Arc<CapabilityManager>>,
-    generation: Mutex<Option<Generation>>,
+    activity: Mutex<BrowserActivity>,
 }
 impl BrowserInternetService {
     pub(super) fn capability_manager(&self) -> anyhow::Result<Arc<CapabilityManager>> {
@@ -89,7 +124,7 @@ impl BrowserInternetService {
     pub(crate) fn new(manager: Option<Arc<CapabilityManager>>) -> Self {
         Self {
             manager,
-            generation: Mutex::new(None),
+            activity: Mutex::default(),
         }
     }
 }
@@ -147,7 +182,14 @@ async fn retire_generation(generation: &Generation) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-vm-joined-launch",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
 pub(in crate::api::gateway) fn granted_fixture(
     data: &FsPath,
     principal_id: &str,
@@ -227,6 +269,17 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &FsPath) -> anyhow::Result<Op
 fn load(data: &FsPath) -> anyhow::Result<Option<Consent>> {
     read_json(&data.join(RECORD))
 }
+
+// Contact grants work independently of local permission. An unreadable
+// decision may contain an earlier Off, so only a successful read can admit.
+pub(crate) fn legacy_browser_exit_enabled(data: &FsPath) -> bool {
+    load(data).is_ok_and(|record| !matches!(record, Some(Consent::Revoked { .. })))
+}
+
+pub(super) fn revoked(data: &FsPath) -> bool {
+    matches!(load(data), Ok(Some(Consent::Revoked { .. })))
+}
+
 fn save(data: &FsPath, record: &Consent) -> anyhow::Result<()> {
     crate::auth::atomic_write(&data.join(RECORD), &serde_json::to_vec(record)?)
 }
@@ -286,7 +339,7 @@ pub(super) async fn step_up_request(
     operation: &str,
 ) -> anyhow::Result<serde_json::Value> {
     ensure_admin_context(&state.data_dir, &launch.context)?;
-    let _guard = state.browser_internet.generation.lock().await;
+    let _guard = state.browser_internet.activity.lock().await;
     let record = load(&state.data_dir)?
         .ok_or_else(|| anyhow::anyhow!("Open Browser to request internet access"))?;
     match operation {
@@ -312,7 +365,7 @@ pub(super) async fn answer(
         return Ok("Browser cannot open websites. Turned off.".into());
     }
     // Deny, replacement request, step-up consume and grant commit share this lock.
-    let _guard = state.browser_internet.generation.lock().await;
+    let _guard = state.browser_internet.activity.lock().await;
     let (allow, id) = if let Some(id) = action_id.strip_prefix("browser-internet-allow:") {
         (true, id)
     } else if let Some(id) = action_id.strip_prefix("browser-internet-deny:") {
@@ -363,18 +416,17 @@ pub(super) async fn answer(
         &state.data_dir.join(TOKEN),
         &serde_json::to_vec(&capability.to_base64().map_err(anyhow::Error::msg)?)?,
     )?;
-    save(
-        &state.data_dir,
-        &Consent::Granted {
-            request_id: Some(id.into()),
-            token_id: capability.id().to_string(),
-            owner: InternetOwner {
-                principal_id: launch.context.principal_id().to_string(),
-                proof_binding_id,
-            },
-            at: now_ts(),
+    let granted = Consent::Granted {
+        request_id: Some(id.into()),
+        token_id: capability.id().to_string(),
+        owner: InternetOwner {
+            principal_id: launch.context.principal_id().to_string(),
+            proof_binding_id,
         },
-    )?;
+        at: now_ts(),
+    };
+    crate::carrier::commit_browser_exit(&state.data_dir, true, || save(&state.data_dir, &granted))
+        .await?;
     Ok("Browser can open websites. Allowed with your passkey.".into())
 }
 
@@ -383,29 +435,81 @@ pub(super) fn notification(
     context: &HomeLaunchTokenContext,
 ) -> Option<HomeNotificationEntrySummary> {
     ensure_admin_context(&state.data_dir, context).ok()?;
-    resolve_capsule_dir(&state.data_dir, BROWSER_CAPSULE_ID)?;
-    let record = load(&state.data_dir).ok()??;
+    let record = load(&state.data_dir).ok()?;
+    let browser = resolve_capsule_dir(&state.data_dir, BROWSER_CAPSULE_ID);
+    let shared_at = match &record {
+        None | Some(Consent::Refused { .. } | Consent::Requested { .. })
+            if crate::carrier::BrowserExitPermit::admit(&state.data_dir).is_ok() =>
+        {
+            match shared_exit_settings_time(&state.data_dir) {
+                Ok(at) => at,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "shared Exit settings unreadable; Off stays available"
+                    );
+                    Some(0)
+                }
+            }
+        }
+        _ => None,
+    };
+    let pending =
+        matches!(&record, Some(Consent::Requested { expires_at, .. }) if *expires_at > now_ts());
+    if let Some(at) = shared_at {
+        if !pending || browser.is_none() {
+            return Some(decision(
+                at,
+                "Approved contacts can use this Home to open websites. Sharing settings updated.",
+                SHARED_OFF.into(),
+            ));
+        }
+    }
+    // A shared-only Off that is still closing has no local grant. Return it
+    // before the Browser check, with a retry that is not the sharing action.
+    if let Some(Consent::Revoked {
+        at, token_id: None, ..
+    }) = &record
+    {
+        let stop_pending = state
+            .browser_internet
+            .activity
+            .try_lock()
+            .map_or(true, |activity| activity.stop_pending());
+        if stop_pending {
+            return Some(decision(
+                *at,
+                "Browser cannot open websites. Turned off.",
+                SHARED_OFF_RETRY.into(),
+            ));
+        }
+    }
+    browser?;
+    let record = record?;
     let (at, body, action_id) = match &record {
-        Consent::Requested { expires_at, at, .. } if *expires_at <= now_ts() => (
+        Consent::Requested { at, .. } if !pending => (
             *at,
             "This request expired. It was made.",
             "browser-internet-request".into(),
         ),
         Consent::Requested { request_id, at, .. } => {
-            let request = grant_request(&record).ok()?;
             return Some(HomeNotificationEntrySummary {
                 requesting_origin: None,
                 id: "browser-internet:permission".into(),
                 source_app: BROWSER_CAPSULE_ID.into(),
                 kind: "browser_internet_request".into(),
                 title: "Allow Browser to use the internet?".into(),
-                body: request["text"].as_str()?.into(),
+                body: CONSENT_TEXT.into(),
                 severity: "attention".into(),
                 read: false,
                 created_at: *at,
                 action_ref: Some(HomeNotificationActionSummary {
                     app: INBOX_CAPSULE_ID.into(),
                     action_id: format!("browser-internet-allow:{request_id}"),
+                }),
+                secondary_action_ref: shared_at.map(|_| HomeNotificationActionSummary {
+                    app: INBOX_CAPSULE_ID.into(),
+                    action_id: SHARED_OFF.into(),
                 }),
                 ..Default::default()
             });
@@ -420,28 +524,37 @@ pub(super) fn notification(
             "Browser cannot open websites. Not allowed.",
             "browser-internet-request".into(),
         ),
-        Consent::Revoked { at, token_id, .. } => (
-            *at,
-            "Browser cannot open websites. Turned off.",
-            if state
+        Consent::Revoked { at, token_id, .. } => {
+            let action_id = if state
                 .browser_internet
-                .generation
+                .activity
                 .try_lock()
-                .ok()
-                .is_some_and(|live| live.is_some())
+                .map_or(true, |activity| activity.stop_pending())
             {
-                format!("browser-internet-turn-off:{token_id}")
+                match token_id {
+                    Some(token_id) => format!("browser-internet-turn-off:{token_id}"),
+                    None => SHARED_OFF_RETRY.into(),
+                }
             } else {
                 "browser-internet-request".into()
-            },
-        ),
+            };
+            (*at, "Browser cannot open websites. Turned off.", action_id)
+        }
     };
-    Some(HomeNotificationEntrySummary {
+    Some(decision(at, body, action_id))
+}
+
+fn decision(at: u64, body: &str, action_id: String) -> HomeNotificationEntrySummary {
+    HomeNotificationEntrySummary {
         requesting_origin: None,
         id: "browser-internet:permission".into(),
         source_app: BROWSER_CAPSULE_ID.into(),
         kind: "browser_internet_decision".into(),
-        title: "Browser internet access".into(),
+        title: if action_id == SHARED_OFF {
+            "Shared Browser Exit".into()
+        } else {
+            "Browser access".into()
+        },
         body: body.into(),
         severity: "info".into(),
         read: true,
@@ -451,7 +564,7 @@ pub(super) fn notification(
             action_id,
         }),
         ..Default::default()
-    })
+    }
 }
 
 pub(super) async fn effect_for_authority(
@@ -480,7 +593,7 @@ pub(super) async fn effect(
         actor == BROWSER_CAPSULE_ID && !launch.is_empty(),
         "Browser launch authority is required"
     );
-    let mut live = state.browser_internet.generation.lock().await;
+    let mut activity = state.browser_internet.activity.lock().await;
     let mut record = load(&state.data_dir)?;
     if request_missing
         && (record.is_none()
@@ -525,18 +638,13 @@ pub(super) async fn effect(
     let (manager, token) = match checked {
         Ok(valid) => valid,
         Err(error) => {
-            save(
-                &state.data_dir,
-                &Consent::Revoked {
-                    token_id: token_id.clone(),
-                    by_principal_id: owner.principal_id.clone(),
-                    at: now_ts(),
-                },
-            )?;
-            if let Some(old) = live.as_ref() {
-                retire_generation(old).await?;
-            }
-            *live = None;
+            stop_browser(
+                state,
+                &mut activity,
+                Some(&token_id),
+                Some(&owner.principal_id),
+            )
+            .await?;
             return Err(error);
         }
     };
@@ -544,6 +652,7 @@ pub(super) async fn effect(
         read_json::<serde_json::Value>(&ended_path(&state.data_dir, launch))?.is_none(),
         "This Browser instance has ended"
     );
+    let live = &mut activity.live;
     if live.as_ref().is_none_or(|live| live.token_id != token_id) {
         if let Some(old) = live.as_ref() {
             retire_generation(old).await?;
@@ -648,12 +757,12 @@ pub(super) async fn effect(
 }
 
 pub(super) async fn end_instance(state: &GatewayState, launch: &str) -> anyhow::Result<()> {
-    let mut live = state.browser_internet.generation.lock().await;
+    let mut activity = state.browser_internet.activity.lock().await;
     crate::auth::atomic_write(
         &ended_path(&state.data_dir, launch),
         &serde_json::to_vec(&serde_json::json!({"launch_id":launch,"ended_at":now_ts()}))?,
     )?;
-    if let Some(generation) = live.as_mut() {
+    if let Some(generation) = activity.live.as_mut() {
         if let Some(instance) = generation.instances.get(launch) {
             instance.cancel.send_replace(true);
         }
@@ -691,11 +800,9 @@ pub(super) async fn summary(State(state): State<GatewayState>, headers: HeaderMa
     match load(&state.data_dir) {
         Ok(record) => {
             let mut value = public_record(record.as_ref());
-            if let Some(Consent::Revoked { token_id, .. }) = record.as_ref() {
-                let live = state.browser_internet.generation.lock().await;
-                value["stop_pending"] = serde_json::json!(live
-                    .as_ref()
-                    .is_some_and(|generation| generation.token_id == *token_id));
+            if matches!(record, Some(Consent::Revoked { .. })) {
+                let activity = state.browser_internet.activity.lock().await;
+                value["stop_pending"] = serde_json::json!(activity.stop_pending());
             }
             Json(value).into_response()
         }
@@ -746,16 +853,25 @@ async fn action_inner(
     }
     ensure_admin_context(&state.data_dir, &launch.context)?;
     if input.action == "request" {
-        let live = state.browser_internet.generation.lock().await;
+        let activity = state.browser_internet.activity.lock().await;
         let record = load(&state.data_dir)?;
         anyhow::ensure!(
-            !matches!(&record, Some(Consent::Revoked { .. })) || live.is_none(),
+            !matches!(&record, Some(Consent::Revoked { .. })) || !activity.stop_pending(),
             "Finish stopping Browser internet before requesting it again"
         );
         if !matches!(&record, Some(Consent::Granted { .. }))
             && !matches!(&record,Some(Consent::Requested {expires_at,..}) if *expires_at > now_ts())
         {
-            save(&state.data_dir, &requested())?;
+            // Preserve an older Home's only Off record before replacing it
+            // with a request. Only a completed Allow can reopen the Exit.
+            if matches!(record, Some(Consent::Revoked { .. })) {
+                crate::carrier::commit_browser_exit(&state.data_dir, false, || {
+                    save(&state.data_dir, &requested())
+                })
+                .await?;
+            } else {
+                save(&state.data_dir, &requested())?;
+            }
         }
         return Ok(public_record(load(&state.data_dir)?.as_ref()));
     }
@@ -778,65 +894,115 @@ async fn revoke(
         "Open Inbox from Home, then try again."
     );
     ensure_admin_context(&state.data_dir, &launch.context)?;
-    let mut live = state.browser_internet.generation.lock().await;
-    let record =
-        load(&state.data_dir)?.ok_or_else(|| anyhow::anyhow!("Browser internet access is off"))?;
+    let mut activity = state.browser_internet.activity.lock().await;
+    let record = load(&state.data_dir)?;
     let stored_id = match &record {
-        Consent::Granted { token_id, .. } | Consent::Revoked { token_id, .. } => token_id,
-        _ => anyhow::bail!("Browser internet access is off"),
+        Some(Consent::Granted { token_id, .. }) => Some(token_id.as_str()),
+        Some(Consent::Revoked { token_id, .. }) => token_id.as_deref(),
+        None | Some(Consent::Refused { .. } | Consent::Requested { .. }) => None,
     };
+    let shared_retry = SHARED_OFF_RETRY
+        .strip_prefix("browser-internet-turn-off:")
+        .unwrap_or(SHARED_OFF_RETRY);
     anyhow::ensure!(
-        expected_id.is_none_or(|id| id == stored_id),
+        expected_id.is_none_or(|id| {
+            id == stored_id.unwrap_or("shared") || (stored_id.is_none() && id == shared_retry)
+        }),
         "Browser internet grant has changed"
     );
-    let token_id = match &record {
-        Consent::Granted { token_id, .. } => {
-            consume_passkey_step_up_token(
-                &state.data_dir,
-                step_up_token.unwrap_or_default(),
-                launch,
-                180,
-                REVOKE_OPERATION,
-                &revoke_request(&record)?,
-            )?;
-            token_id.clone()
-        }
-        Consent::Revoked { token_id, .. } => token_id.clone(),
-        _ => anyhow::bail!("Browser internet access is off"),
-    };
-    if !matches!(record, Consent::Revoked { .. }) {
-        save(
+    if let Some(granted @ Consent::Granted { .. }) = &record {
+        consume_passkey_step_up_token(
             &state.data_dir,
-            &Consent::Revoked {
-                token_id: token_id.clone(),
-                by_principal_id: launch.context.principal_id().to_string(),
-                at: now_ts(),
-            },
+            step_up_token.unwrap_or_default(),
+            launch,
+            180,
+            REVOKE_OPERATION,
+            &revoke_request(granted)?,
         )?;
     }
-    anyhow::ensure!(
-        matches!(load(&state.data_dir)?,Some(Consent::Revoked {token_id:ref stored,..}) if *stored==token_id),
-        "Browser internet Stop could not be read back"
-    );
+    let revoker =
+        (!matches!(record, Some(Consent::Revoked { .. }))).then(|| launch.context.principal_id());
+    stop_browser(state, &mut activity, stored_id, revoker).await
+}
+
+async fn stop_browser(
+    state: &GatewayState,
+    activity: &mut BrowserActivity,
+    token_id: Option<&str>,
+    revoker: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    activity.exit_drain = crate::carrier::commit_browser_exit(&state.data_dir, false, || {
+        if let Some(principal_id) = revoker {
+            save(
+                &state.data_dir,
+                &Consent::Revoked {
+                    token_id: token_id.map(str::to_owned),
+                    by_principal_id: principal_id.to_string(),
+                    at: now_ts(),
+                },
+            )?;
+        }
+        anyhow::ensure!(
+            matches!(
+                load(&state.data_dir)?,
+                Some(Consent::Revoked { token_id: stored, .. }) if stored.as_deref() == token_id
+            ),
+            "Browser internet Stop could not be read back"
+        );
+        Ok(())
+    })
+    .await?;
     let mut ended: Vec<String> = Vec::new();
-    if let Some(generation) = live.as_ref() {
+    if let Some(generation) = activity.live.as_ref() {
         retire_generation(generation).await?;
         ended.extend(generation.instances.keys().cloned());
     }
-    *live = None;
-    let token_retired = crate::auth::atomic_write(&state.data_dir.join(TOKEN), b"null").is_ok();
-    let persisted = match state.browser_internet.manager.as_ref() {
-        Some(manager) => manager
+    let token_retired = token_id.is_some()
+        && crate::auth::atomic_write(&state.data_dir.join(TOKEN), b"null").is_ok();
+    let persisted = match (state.browser_internet.manager.as_ref(), token_id) {
+        (Some(manager), Some(token_id)) => manager
             .revoke(
-                elastos_runtime::capability::token::TokenId::from_hex(&token_id)
+                elastos_runtime::capability::token::TokenId::from_hex(token_id)
                     .map_err(anyhow::Error::msg)?,
                 "Browser internet stopped",
             )
             .await
             .is_ok(),
-        None => false,
+        _ => false,
     };
+    if let Some(drain) = &activity.exit_drain {
+        drain.wait().await?;
+    }
+    activity.exit_drain = None;
+    activity.live = None;
     Ok(
         serde_json::json!({"status":"revoked","revoke_list":if persisted {"persisted"} else {"not_persisted"},"ended_launches":ended,"token_retired":token_retired}),
     )
+}
+
+#[test]
+fn browser_exit_revoked_token_round_trips_and_reads_older_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let path = data.join(RECORD);
+    for (raw, expected) in [
+        (serde_json::Value::Null, None),
+        (serde_json::json!(""), None),
+        (serde_json::json!("old-token"), Some("old-token")),
+    ] {
+        let record =
+            serde_json::json!({"status":"revoked","token_id":raw,"by_principal_id":"owner","at":1});
+        std::fs::write(&path, record.to_string()).unwrap();
+        let consent = load(data).unwrap().unwrap();
+        save(data, &consent).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["token_id"], expected.unwrap_or_default());
+        for value in [consent, load(data).unwrap().unwrap()] {
+            let Consent::Revoked { token_id, .. } = value else {
+                panic!("expected Off")
+            };
+            assert_eq!(token_id.as_deref(), expected);
+        }
+    }
 }

@@ -3,6 +3,16 @@ name = "elastos-component-worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "elastos-component-worker"
+
+# --test bootstrap builds binaries but skips examples. Only the dev-dependency
+# below enables the epoch limits, so normal builds skip this fixture.
+[[bin]]
+name = "epoch_worker"
+path = "tests/fixtures/epoch_worker.rs"
+required-features = ["elastos-compute/test-hooks"]
+test = false
+bench = false
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 elastos-common = { path = "../elastos-common" }
@@ -24,7 +34,7 @@ hex = "0.4"
 tempfile = "3.10"
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
 # Direct engine access for the Wasmtime fence probe.
-wasmtime = { version = "=48.0.11", default-features = false, features = [
+wasmtime = { version = "=48.0.12", default-features = false, features = [
     "runtime", "cranelift", "component-model", "async", "component-model-async", "std",
 ] }
 wat = "=1.254.2"

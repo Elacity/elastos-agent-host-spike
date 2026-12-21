@@ -503,6 +503,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+    use std::io::{self, Write};
 
     fn load() -> Value {
         json!({
@@ -523,20 +524,200 @@ mod tests {
         screen_body(&serde_json::to_vec(value).unwrap())
     }
 
-    fn manifest() -> crate::CapsuleManifest {
+    fn ack() -> Loaded {
+        Loaded::decode(&serde_json::to_vec(&loaded()).unwrap()).unwrap()
+    }
+
+    fn v1_manifest() -> crate::CapsuleManifest {
         serde_json::from_str(include_str!(
             "../../../tests/fixtures/components/bus-v1/capsule.json"
         ))
         .unwrap()
     }
 
-    fn ack() -> Loaded {
-        Loaded::decode(&serde_json::to_vec(&loaded()).unwrap()).unwrap()
+    #[test]
+    fn screen_control_sequences_and_fields() {
+        // total = 2 permits one or two chunks. Exercise both ends of each
+        // interval and reject its neighbours independently of HomeRun.
+        for (op, extra, first, last) in [
+            ("run", json!({"bus": 1}), 2, 3),
+            ("run", json!({"bus": 2}), 2, 3),
+            ("stop", json!({}), 3, 4),
+            ("guest_ready", json!({}), 2, 2),
+            ("ended", json!({"outcome": "trapped"}), 2, 3),
+            ("ended", json!({"outcome": "returned"}), 3, 3),
+        ] {
+            let mut frame = ack().control(op, first);
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            for seq in first - 1..=last + 1 {
+                frame["seq"] = json!(seq);
+                if (first..=last).contains(&seq) {
+                    assert_eq!(screen(&frame).unwrap(), frame);
+                } else {
+                    assert!(
+                        matches!(screen(&frame), Err(WireError::Field(key)) if key == op),
+                        "{frame}"
+                    );
+                }
+            }
+            frame["seq"] = json!(first);
+            for key in frame.as_object().unwrap().keys() {
+                let mut missing = frame.clone();
+                missing.as_object_mut().unwrap().remove(key);
+                assert!(screen(&missing).is_err(), "{op} without {key}");
+            }
+            frame["chunk"] = json!("YQ==");
+            assert!(matches!(screen(&frame), Err(WireError::UnknownField)));
+        }
+
+        let mut run = ack().control("run", 2);
+        for bus in [json!(0), json!(3), json!("1")] {
+            run["bus"] = bus;
+            assert!(screen(&run).is_err(), "{run}");
+        }
+        let mut end = ack().control("ended", 2);
+        for outcome in [json!("unknown"), json!(1)] {
+            end["outcome"] = outcome;
+            assert!(screen(&end).is_err(), "{end}");
+        }
+    }
+
+    #[test]
+    fn screen_enforces_wire_and_metadata_limits() {
+        assert!(matches!(screen_body(&[]), Err(WireError::Empty)));
+        assert!(matches!(
+            screen_body(&[b' '; MAX_FRAME_BODY + 1]),
+            Err(WireError::Oversize)
+        ));
+        assert!(matches!(
+            screen_body(&[0xff]),
+            Err(WireError::Field("UTF-8"))
+        ));
+        assert!(matches!(
+            screen_body(b"[]"),
+            Err(WireError::Field("record"))
+        ));
+        for (frame, chunk_len) in [(load(), 4), (ack().control("guest_ready", 2), 0)] {
+            let mut body = serde_json::to_vec(&frame).unwrap();
+            body.resize(MAX_METADATA_BYTES + chunk_len, b' ');
+            assert_eq!(screen_body(&body).unwrap(), frame);
+            body.push(b' ');
+            assert!(matches!(screen_body(&body), Err(WireError::Oversize)));
+        }
+        let mut first = load();
+        first["chunk"] = json!("A".repeat(MAX_ENCODED_CHUNK + 1));
+        assert!(matches!(screen(&first), Err(WireError::Field("chunk"))));
+        for digest in ["00".repeat(31), "AB".repeat(32)] {
+            let mut ready = ack().control("guest_ready", 2);
+            ready["digest"] = json!(digest);
+            assert!(matches!(screen(&ready), Err(WireError::Field("digest"))));
+        }
+    }
+
+    #[test]
+    fn write_run_selects_only_the_manifest_bus() {
+        let mut manifest = v1_manifest();
+        for (contract, bus) in [
+            (crate::ELASTOS_BUS_V1_CONTRACT, 1),
+            (crate::ELASTOS_BUS_V2_CONTRACT, 2),
+        ] {
+            manifest.bus_contract = Some(contract.into());
+            let mut frames = Vec::new();
+            ack().write_run(&mut frames, 1, &manifest).unwrap();
+            let run = read_frame(&mut frames.as_slice()).unwrap().unwrap();
+            assert_eq!(ack().run_bus(&run, 1).unwrap(), bus);
+        }
+        for chunks in [0, MAX_TOTAL_BYTES + 1] {
+            let mut frames = Vec::new();
+            assert!(matches!(
+                ack().write_run(&mut frames, chunks, &manifest),
+                Err(WireError::Field("chunks"))
+            ));
+            assert!(frames.is_empty());
+        }
+        for contract in [None, Some("unknown".into())] {
+            manifest.bus_contract = contract;
+            let mut frames = Vec::new();
+            assert!(matches!(
+                ack().write_run(&mut frames, 1, &manifest),
+                Err(WireError::Field("bus"))
+            ));
+            assert!(frames.is_empty());
+        }
+    }
+
+    fn reply(seq: u64, event: Event) -> Vec<u8> {
+        let mut frame = Vec::new();
+        ack().write_event(&mut frame, seq, event).unwrap();
+        read_frame(&mut frame.as_slice()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn home_accepts_return_only_after_ready_and_closes_on_error() {
+        let start = || ack().write_run(&mut Vec::new(), 1, &v1_manifest()).unwrap();
+        let ready = reply(2, Event::GuestReady);
+        let returned = reply(3, Event::Ended(Outcome::Returned));
+        let mut home = start();
+        assert_eq!(home.receive(&ready).unwrap(), Event::GuestReady);
+        assert_eq!(
+            home.receive(&returned).unwrap(),
+            Event::Ended(Outcome::Returned)
+        );
+        assert!(home.receive(&returned).is_err());
+        assert!(home.write_stop(&mut Vec::new()).is_err());
+
+        let mut early = start();
+        assert!(early.receive(&returned).is_err());
+        assert!(early.receive(&ready).is_err());
+        let mut replay = start();
+        replay.receive(&ready).unwrap();
+        assert!(replay.receive(&ready).is_err());
+        assert!(replay.receive(&returned).is_err());
+    }
+
+    #[test]
+    fn home_requires_a_stop_for_stop_deadline() {
+        let start = || ack().write_run(&mut Vec::new(), 1, &v1_manifest()).unwrap();
+        let end = reply(2, Event::Ended(Outcome::StopDeadline));
+        let mut home = start();
+        assert!(matches!(
+            home.receive(&end),
+            Err(WireError::Field("unsolicited stop"))
+        ));
+        assert!(home.receive(&reply(2, Event::GuestReady)).is_err());
+        let mut stopped = start();
+        stopped.write_stop(&mut Vec::new()).unwrap();
+        assert_eq!(
+            stopped.receive(&end).unwrap(),
+            Event::Ended(Outcome::StopDeadline)
+        );
+    }
+
+    #[test]
+    fn home_refuses_its_own_frames_even_at_the_expected_sequence() {
+        let mut frames = Vec::new();
+        let mut home = ack().write_run(&mut frames, 1, &v1_manifest()).unwrap();
+        home.write_stop(&mut frames).unwrap();
+        let mut input = frames.as_slice();
+        let run = read_frame(&mut input).unwrap().unwrap();
+        let stop = read_frame(&mut input).unwrap().unwrap();
+        assert!(matches!(home.receive(&run), Err(WireError::Json(_))));
+        let ready = reply(2, Event::GuestReady);
+        assert!(home.receive(&ready).is_err());
+        let mut other = ack().write_run(&mut Vec::new(), 1, &v1_manifest()).unwrap();
+        other.receive(&ready).unwrap();
+        assert!(matches!(other.receive(&stop), Err(WireError::Json(_))));
+        assert!(other
+            .receive(&reply(3, Event::Ended(Outcome::Returned)))
+            .is_err());
     }
 
     #[test]
     fn write_run_selects_bus_v2_and_refuses_unknown_contracts_before_writing() {
-        let mut manifest = manifest();
+        let mut manifest = v1_manifest();
         manifest.bus_contract = Some(crate::ELASTOS_BUS_V2_CONTRACT.into());
         let mut frames = Vec::new();
         ack().write_run(&mut frames, 1, &manifest).unwrap();
@@ -588,7 +769,7 @@ mod tests {
 
     #[test]
     fn returned_requires_guest_ready() {
-        let mut home = ack().write_run(&mut Vec::new(), 1, &manifest()).unwrap();
+        let mut home = ack().write_run(&mut Vec::new(), 1, &v1_manifest()).unwrap();
         let mut end = ack().control("ended", 2);
         end["outcome"] = json!("returned");
         assert!(matches!(
@@ -600,14 +781,14 @@ mod tests {
     #[test]
     fn home_refuses_its_own_controls_at_the_expected_reply_sequence() {
         let mut frames = Vec::new();
-        let mut home = ack().write_run(&mut frames, 1, &manifest()).unwrap();
+        let mut home = ack().write_run(&mut frames, 1, &v1_manifest()).unwrap();
         home.write_stop(&mut frames).unwrap();
         let mut frames = frames.as_slice();
         let run = read_frame(&mut frames).unwrap().unwrap();
         let stop = read_frame(&mut frames).unwrap().unwrap();
         assert!(home.receive(&run).is_err());
 
-        let mut home = ack().write_run(&mut Vec::new(), 1, &manifest()).unwrap();
+        let mut home = ack().write_run(&mut Vec::new(), 1, &v1_manifest()).unwrap();
         let ready = serde_json::to_vec(&ack().control("guest_ready", 2)).unwrap();
         assert_eq!(home.receive(&ready).unwrap(), Event::GuestReady);
         assert!(home.receive(&stop).is_err());
@@ -615,7 +796,7 @@ mod tests {
 
     #[test]
     fn home_binds_run_stop_and_terminal_replies() {
-        let manifest = manifest();
+        let manifest = v1_manifest();
         let mut frames = Vec::new();
         let mut home = ack().write_run(&mut frames, 2, &manifest).unwrap();
         home.write_stop(&mut frames).unwrap();
@@ -638,9 +819,54 @@ mod tests {
         assert!(fresh.receive(&body).is_err());
     }
 
+    struct BrokenPipe;
+
+    impl Write for BrokenPipe {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn home_drains_ended_after_write_stop_broken_pipe() {
+        let start = || ack().write_run(&mut Vec::new(), 1, &v1_manifest()).unwrap();
+        let ready = reply(2, Event::GuestReady);
+        let returned = reply(3, Event::Ended(Outcome::Returned));
+
+        let mut home = start();
+        home.receive(&ready).unwrap();
+        assert!(matches!(
+            home.write_stop(&mut BrokenPipe),
+            Err(WireError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(
+            home.receive(&returned).unwrap(),
+            Event::Ended(Outcome::Returned)
+        );
+        assert!(matches!(
+            home.write_stop(&mut Vec::new()),
+            Err(WireError::Field("ended"))
+        ));
+
+        let mut before_ready = start();
+        assert!(matches!(
+            before_ready.write_stop(&mut BrokenPipe),
+            Err(WireError::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(before_ready.receive(&ready).unwrap(), Event::GuestReady);
+        assert_eq!(
+            before_ready.receive(&returned).unwrap(),
+            Event::Ended(Outcome::Returned)
+        );
+    }
+
     #[test]
     fn stop_write_error_keeps_the_next_reply() {
-        let mut home = ack().write_run(&mut Vec::new(), 2, &manifest()).unwrap();
+        let mut home = ack().write_run(&mut Vec::new(), 2, &v1_manifest()).unwrap();
         let error = home.write_stop(&mut BrokenWrite).unwrap_err();
         assert!(
             matches!(error, WireError::Io(ref io) if io.kind() == io::ErrorKind::BrokenPipe),

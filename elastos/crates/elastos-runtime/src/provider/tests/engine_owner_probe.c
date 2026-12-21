@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #ifndef OTHER_WEIGHT
 #define OTHER_WEIGHT "/unavailable-weight"
 #define JOURNAL "/unavailable-journal"
@@ -150,9 +151,18 @@ int main(int argc, char **argv) {
         if (!strncmp(request, "POST /wrong-alias ", 18)) wrong_alias=1;
         if (!strncmp(request, "POST /exit-on-probe ", 20)) exit_on_probe = 1;
         if (request[0] == 'P') { char byte; for (int i=0;i<2;i++) if (recv(client,&byte,1,0)!=1) return 87; }
-        char body[512], reply[1024];
+        char body[768], reply[1280];
+        char cwd[1024];
+        struct rlimit core;
+        int have_cwd = getcwd(cwd, sizeof cwd) != NULL;
+        int have_core = getrlimit(RLIMIT_CORE, &core) == 0;
         if (!strncmp(request, "GET /v1/models ", 15))
-            snprintf(body, sizeof body, "{\"data\":[{\"id\":\"%s\"}],\"probes\":%d,\"creation\":%d}", wrong_alias ? "wrong-alias" : alias, probes, process_creation_probe());
+            snprintf(body, sizeof body,
+                "{\"data\":[{\"id\":\"%s\"}],\"probes\":%d,\"creation\":%d,\"cwd\":\"%s\",\"core_soft\":%llu,\"core_hard\":%llu}",
+                wrong_alias ? "wrong-alias" : alias, probes, process_creation_probe(),
+                have_cwd ? cwd : "",
+                have_core ? (unsigned long long)core.rlim_cur : 1ULL,
+                have_core ? (unsigned long long)core.rlim_max : 1ULL);
         else strcpy(body, "{\"answer\":\"answer\"}");
         int length = snprintf(reply, sizeof reply, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n%s", (unsigned long)strlen(body), body);
         ssize_t sent = send(client, reply, length, 0);

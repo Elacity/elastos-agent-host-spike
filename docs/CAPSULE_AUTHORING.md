@@ -116,6 +116,13 @@ The Component imports only `elastos:bus@v1`. It receives no WASI, environment,
 filesystem preopens, FIFO, raw socket, or gateway authority. Runtime validates
 Bus requests, chooses providers, and records audit events.
 
+`elastos:bus@v1` is deprecated. Runtime removes it on **2027-03-31**
+(`BUS_V1_REMOVAL_DATE`). Before that day, `elastos init` and Runtime admission
+print a deprecation notice, and Runtime still admits existing Bus v1 capsules.
+On or after that day, `elastos init` refuses a Bus v1 scaffold and writes no
+project. Runtime refuses `elastos:bus@v1` and requires `elastos:bus@2.0.0`.
+Prefer Bus v2 for new capsules (`elastos init <name> --type bus2`).
+
 Shipped first-party manifests retain legacy labels for update compatibility:
 web projections use `type=wasm`, and native providers and the host shell helper
 use `type=microvm` without the new native execution or ABI fields. Runtime
@@ -252,9 +259,28 @@ entrypoint inside the capsule directory.
 ./elastos/target/release/elastos init my-docs --type content
 ```
 
-This creates `my-docs/capsule.json` and `my-docs/README.md`. Add content, then
-use `elastos share my-docs` to publish a share or `elastos run my-docs` for the
-self-contained data preview.
+This creates `my-docs/capsule.json` and `my-docs/README.md`. The manifest is
+passive. It names Documents as the viewer and declares no callable interfaces.
+
+For a local preview, trust your publisher key in this Home as described below.
+Sign and stage the content, then run it:
+
+```bash
+elastos sign-bundle my-docs
+elastos stage-bundle my-docs --signature my-docs.sig.json
+elastos run my-docs
+```
+
+Runtime checks the content and the Documents component, then renders the
+declared document as a read-only page. On a signed release, install the viewer with
+`elastos setup --with documents`. On a source Home, sign and stage the
+installed `capsules/documents` folder with a publisher key that the Home trusts.
+Sign and stage again after changing either source folder.
+
+Use `elastos share my-docs` to publish a share. The publishing Home signs a local
+preview bundle and records its link to the published CID. Run the printed
+`elastos open elastos://<cid> --browser` command on that Home. Other Homes still
+require an independently admitted bundle.
 
 ## Run a Component
 

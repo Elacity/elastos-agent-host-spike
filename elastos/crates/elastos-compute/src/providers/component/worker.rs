@@ -82,6 +82,28 @@ fn sealed_state(stop: &WorkerStop) -> ComponentState {
 }
 
 pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> io::Result<Outcome> {
+    run_with_state(bytes, stop, ready, sealed_state(stop))
+}
+
+/// Only the epoch test executable uses these limits. Its spin cannot end on fuel.
+#[cfg(feature = "test-hooks")]
+pub fn run_v1_epoch_test(
+    bytes: Vec<u8>,
+    stop: &WorkerStop,
+    ready: impl FnOnce(),
+) -> io::Result<Outcome> {
+    let mut state = sealed_state(stop);
+    state.fuel = u64::MAX;
+    state.run_deadline = std::time::Duration::from_millis(200);
+    run_with_state(bytes, stop, ready, state)
+}
+
+fn run_with_state(
+    bytes: Vec<u8>,
+    stop: &WorkerStop,
+    ready: impl FnOnce(),
+    state: ComponentState,
+) -> io::Result<Outcome> {
     let (engine, component) = match guest_bytes(&bytes, false)? {
         GuestBytes::Compiled(engine, component) => (engine, component),
         GuestBytes::Rejected => {
@@ -100,7 +122,6 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> io::Re
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let state = sealed_state(stop);
     let mut linker = Linker::new(&engine);
     if linker.instance("elastos:bus/types@1.0.0").is_err() {
         return Ok(Outcome::Trapped);

@@ -89,6 +89,10 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 MAX_JSON = 2 * 1024 * 1024
 MAX_FILE = 512 * 1024 * 1024
+# 64 GiB. Decimal form of elastos_common::MAX_SIGNED_BROWSER_VM_FILE_BYTES.
+# A unit test keeps this assignment equal to that constant. This is the
+# signed Browser VM rootfs, kernel and initrd, not MAX_FILE above.
+MAX_SIGNED_BROWSER_VM_FILE_BYTES = 68719476736
 # Canonical values live in elastos-bundle-identity; the release tests pin these
 # standalone custodian constants and every upstream recipe to that definition.
 MAX_CAPSULE_BYTES = 2147483648
@@ -1470,7 +1474,7 @@ def prepare_from_root(policy, root, manifest_name, fetch, snapshot_root, held_ro
                         require(type(image) is dict and set(image) == {"path", "size", "sha256", "cid", "kernel", "initrd"},
                                 "signed VM image entry required")
                         require(image["path"] == "rootfs.ext4" and type(image["size"]) is int
-                                and 0 < image["size"] <= 64 * 1024**3,
+                                and 0 < image["size"] <= MAX_SIGNED_BROWSER_VM_FILE_BYTES,
                                 "signed VM image path or size refused")
                         require(type(image["sha256"]) is str and HASH.fullmatch(image["sha256"])
                                 and image["cid"] == cid_from_hash(image["sha256"]),
@@ -1479,7 +1483,7 @@ def prepare_from_root(policy, root, manifest_name, fetch, snapshot_root, held_ro
                             file = image[role]
                             require(type(file) is dict and set(file) == {"path", "size", "sha256"}
                                     and file["path"] == path and type(file["size"]) is int
-                                    and 0 < file["size"] <= 64 * 1024**3
+                                    and 0 < file["size"] <= MAX_SIGNED_BROWSER_VM_FILE_BYTES
                                     and type(file["sha256"]) is str and HASH.fullmatch(file["sha256"]),
                                     f"signed VM image {role} entry refused")
                     else:
