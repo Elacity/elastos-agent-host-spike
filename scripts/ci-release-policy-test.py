@@ -76,12 +76,13 @@ POST_MERGE_JOBS = {"source-home-macos"}
 # Jobs that run only on a pull request.
 PR_ONLY_JOBS = {"pr-substance"}
 POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'schedule' }}"
+CC2_JOBS = ("cc2-repro-linux", "cc2-repro-macos", "cc2-repro-compare")
 # Every job the required check sums up: all but itself and cancel-on-failure.
 REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
                   "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
-                  "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64")
+                  "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64") + CC2_JOBS
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -120,6 +121,12 @@ def steps(job, workflow_jobs=JOBS):
     if not header:
         raise AssertionError(f"missing steps in {job}")
     suffix = header[1].strip()
+    if suffix == "*cc2_steps":
+        if job != "cc2-repro-macos" or not re.search(r"(?m)^    steps: &cc2_steps$", workflow_jobs["cc2-repro-linux"]):
+            raise AssertionError("CC-2 requires the same build steps on both hosts")
+        return steps("cc2-repro-linux", workflow_jobs)
+    if suffix == "&cc2_steps" and job == "cc2-repro-linux":
+        suffix = ""
     if suffix == "*source_home_linux_steps":
         if job != "source-home-linux-arm64" or not re.search(
                 r"(?m)^    steps: &source_home_linux_steps$", workflow_jobs["source-home-linux"]):
@@ -153,6 +160,8 @@ def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
         head_ref = "feature" if event == "pull_request" else ""
     context = {
         "github.event_name": event,
+        "github.repository": "Elacity/elastos-agent-host-spike",
+        "needs.source-gate.outputs.cc2_builder": "built",
         "github.ref": ref,
         "github.ref_type": ref_type,
         "inputs.ref": override,
@@ -1811,7 +1820,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertTrue(upstream_assets_run(SOURCE, context, ""), job)
             elif job in INSTALLED_APP_JOBS:
                 self.assertTrue(installed_app_runs(SOURCE, job, context, ""), job)
-            elif job in POST_MERGE_JOBS | PR_ONLY_JOBS:
+            elif job in POST_MERGE_JOBS | PR_ONLY_JOBS | set(CC2_JOBS[:2]):
                 self.assertFalse(evaluate(guard[1], context), job)
             elif guard:
                 self.assertTrue(evaluate(guard[1], context), job)
@@ -3047,7 +3056,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 if path == WORKFLOW and job == "test-elastos":
                     continue
                 self.assertNotIn("elastos-mq", text, (path.name, job))
-                if path == WORKFLOW and job in LAB_MACOS_JOBS:
+                if path == WORKFLOW and job in (*LAB_MACOS_JOBS, "cc2-repro-macos"):
                     continue
                 self.assertNotIn("self-hosted", text, (path.name, job))
 
@@ -3212,6 +3221,9 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
+            "cc2-repro-linux": ("cc2-repro-linux", "ubuntu-24.04"),
+            "cc2-repro-macos": ("cc2-repro-macos", "[self-hosted, macOS, ARM64, studio-macos]"),
+            "cc2-repro-compare": ("cc2-repro-compare", "ubuntu-24.04"),
             "source-gate": ("source-gate", "ubuntu-24.04"),
             "fork-gate": ("fork-gate", "ubuntu-24.04"),
             "pr-substance": ("pr-substance", "ubuntu-24.04"),
@@ -3292,13 +3304,14 @@ class ReleasePolicyTests(unittest.TestCase):
             return result.returncode, cancels, len(polls) - len(list(queue.iterdir()))
 
     def test_compile_jobs_start_beside_the_source_gate(self):
-        # The whole job graph. Only these two wait for source-gate: test-behaviour is not a
-        # compile job, and post-merge macOS has no cancel-on-failure to stop it. Compile jobs
-        # wait for fork-gate, which holds them only on a fork pull request.
+        # CC-2 waits for the validated builder pin. Other compile jobs can start
+        # beside source-gate through fork-gate except on a fork pull request.
         expected = {
             "source-gate": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None, "test-behaviour": "source-gate",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate",
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-capsules": "fork-gate",
+            "cc2-repro-linux": "source-gate", "cc2-repro-macos": "source-gate",
+            "cc2-repro-compare": "[cc2-repro-linux, cc2-repro-macos]",
             "custody-harness-smoke": "fork-gate",
             "release-upstream-paths": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
             "installed-app-paths": None, "archive-viewer-paths": None,
@@ -3312,13 +3325,13 @@ class ReleasePolicyTests(unittest.TestCase):
             "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
-                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]",
+                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-repro-macos, cc2-repro-compare]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
-        # source-gate has no outputs to wait for, and its failure fails the run.
-        self.assertNotRegex(JOBS["source-gate"], r"(?m)^    (?:outputs|if|continue-on-error):")
-        self.assertNotIn("needs.source-gate", SOURCE)
+        self.assertNotRegex(JOBS["source-gate"], r"(?m)^    (?:if|continue-on-error):")
+        self.assertEqual(field(JOBS["source-gate"], "cc2_builder"), "${{ steps.cc2.outputs.status }}")
+        self.assertEqual({job for job in JOBS if "needs.source-gate" in JOBS[job]}, set(CC2_JOBS[:2]))
 
     def run_fork_gate(self, conclusions):
         """Run fork-gate's wait against successive source-gate conclusions; return (status, polls used)."""
@@ -3368,8 +3381,9 @@ class ReleasePolicyTests(unittest.TestCase):
         archive is the archive-viewer-paths output; None leaves that output out."""
         step, = steps("required")
         env = {name: str(evaluate(field(step, name), context)).lower()
-               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "PULL_REQUEST", "CUSTODY_EVENT")}
+               for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "PULL_REQUEST", "CUSTODY_EVENT", "CC2_QUEUE")}
         needs = {job: {"result": "success", "outputs": {}} for job in REQUIRED_NEEDS}
+        needs["source-gate"]["outputs"]["cc2_builder"] = context["needs.source-gate.outputs.cc2_builder"]
         needs["release-upstream-paths"]["outputs"]["run"] = upstream
         if installed is not None:
             needs["installed-app-paths"]["outputs"]["run"] = installed
@@ -3381,6 +3395,68 @@ class ReleasePolicyTests(unittest.TestCase):
         script = textwrap.dedent(re.match(r"(?:(?: {10}[^\n]*)?\n)*", step.split("        run: |\n", 1)[1])[0])
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
                               env={**os.environ, **env, "NEEDS": json.dumps(needs)}).returncode
+
+    def test_cc2_pulls_only_the_pinned_builder_before_build(self):
+        shared = steps("cc2-repro-linux")
+        self.assertEqual(shared, steps("cc2-repro-macos"))
+        pulls = [step for step in shared if " pull " in step]
+        self.assertEqual(len(pulls), 1, "CC-2 needs one builder pull step")
+        pull = pulls[0]
+        build, = [step for step in shared if "scripts/cc2-cross-os-cid-check.sh build" in step]
+        self.assertLess(shared.index(pull), shared.index(build))
+        self.assertFalse(step_guard(pull))
+        self.assertNotIn("continue-on-error:", pull)
+        script = textwrap.dedent(pull.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pin = root / "tools/capsule-builder/builder-pin.json"
+            pin.parent.mkdir(parents=True)
+            # Only jq and recording shims are on PATH, even on a host with Docker.
+            (root / "jq").symlink_to(shutil.which("jq"))
+            for engine in ("podman", "docker"):
+                shim = root / engine
+                shim.write_text('#!/bin/bash\nprintf "%s\\n" "${0##*/}" "$@" >> calls\n')
+                shim.chmod(0o700)
+                ref = f"registry.example.org/elastos/{engine}-builder"
+                for image in (ref + "@sha256:" + "ab" * 32, ref + ":latest"):
+                    with self.subTest(engine=engine, image=image):
+                        pin.write_text(json.dumps({"builder_image_status": "built", "builder_image": image}))
+                        calls = root / "calls"
+                        calls.write_text("")
+                        result = subprocess.run(["/bin/bash", "-e", "-c", script], cwd=root,
+                                                env={"PATH": directory}, capture_output=True, text=True)
+                        if image.endswith(":latest"):
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertEqual(calls.read_text(), "")
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(calls.read_text().splitlines(),
+                                             [engine, "pull", "--platform=linux/amd64", image])
+
+    def test_cc2_requires_both_receipts_on_the_studio_queue_once_built(self):
+        queue = STUDIO_QUEUE_PREFIX + "1-abc"
+        fork = "Elacity/elastos-agent-host-spike"
+        skipped = dict.fromkeys(CC2_JOBS, "skipped")
+        self.assertEqual(steps("cc2-repro-linux"), steps("cc2-repro-macos"))
+        for event, ref, repo, status, run in (
+            ("merge_group", queue, fork, "built", True),
+            ("merge_group", queue, fork, "not-built", False),
+            ("merge_group", queue, "elastos/elastos-runtime", "built", False),
+            ("pull_request", queue, fork, "built", False),
+            ("workflow_dispatch", queue, fork, "built", False),
+            *(("merge_group", ref, fork, "built", False) for ref in STUDIO_REFUSED_QUEUE_REFS),
+        ):
+            context = event_context(event, ref, **{"github.repository": repo, "needs.source-gate.outputs.cc2_builder": status})
+            for job in CC2_JOBS[:2]:
+                self.assertEqual(job_runs(job, context), run, context)
+            self.assertEqual(self.run_required(context, skipped), int(run), context)
+        context = event_context("merge_group", queue)
+        for job in CC2_JOBS:
+            for result in ("skipped", "failure", "cancelled"):
+                self.assertEqual(self.run_required(context, {job: result}), 1, job)
+        self.assertEqual(self.run_required(context, {}), 0)
+        context["needs.source-gate.outputs.cc2_builder"] = ""
+        self.assertEqual(self.run_required(context, skipped), 1)
 
     def test_every_job_is_in_required(self):
         # A job added to ci.yml must join required's needs; only the run controller stays out.

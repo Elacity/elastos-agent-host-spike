@@ -253,6 +253,44 @@ The builder uses locked dependencies, an isolated target directory, the
 checked-in WIT hash, and stable path remapping. It writes the manifest
 entrypoint inside the capsule directory.
 
+### Build a Bus v2 bundle
+
+`elastos capsule build [--hermetic] [DIR] [--out DIR] [--json]` is
+**Self-contained**. It reads the capsule files and no Runtime coordinates.
+The default build uses the local Rust toolchain with the
+`wasm32-unknown-unknown` target. Create a lockfile once and keep it with the
+source so each host uses the same dependencies.
+
+```bash
+elastos init hello --type bus2
+cargo generate-lockfile --manifest-path hello/Cargo.toml
+elastos capsule build hello --json
+elastos stage-bundle hello/dist/bundle
+```
+
+The default input is the current directory. The command creates
+`DIR/dist/bundle` with the manifest, the Component and any declared icons.
+Use `--out` to select a new directory outside the source tree. If the
+destination exists, choose a fresh path. The JSON result contains
+`bundle_dir`, `bundle_cid` and `component_sha256`. The `cid` from
+`stage-bundle` without a signature should match `bundle_cid`.
+
+For cross-host builds, use Docker or Podman with the pinned `linux/amd64`
+builder already available locally. Apple Silicon needs support for running
+that platform. The CLI checks the local image digest. If the CLI has no
+embedded digest, supply `--builder-image REF@sha256:<64 hex digits>`.
+Prepare the locked crates before the offline build.
+
+```bash
+cargo fetch --locked --manifest-path hello/Cargo.toml
+elastos capsule build --hermetic hello --out hello-hermetic --json
+```
+
+The builder uses `--vendor DIR`, then `hello/vendor` if present, or checks
+the cached crate archives against `Cargo.lock`. The container compiles with
+network access disabled. Compare both the CID and the Component SHA-256
+for the same source and image on macOS arm64 and Linux x86_64.
+
 ### Content scaffold
 
 ```bash
