@@ -7,19 +7,39 @@
 //! contract exposed by VM-backed providers. Callers still see provider/resource
 //! semantics, not host process or transport details.
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use std::path::PathBuf;
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
+use std::sync::Mutex;
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 use crate::setup::verified_executable::VerifiedExecutable;
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 use elastos_common::bounded_line::NonBlockingFd;
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 use elastos_common::bounded_line::{
     CapMode, FrameOutcome, FramePolicy, FrameRead, IdlePolicy, OversizePolicy, SyncFrameReader,
 };
@@ -29,18 +49,30 @@ use elastos_runtime::provider::{
 };
 
 /// Wire line cap, including the trailing newline.
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 const MAX_CARRIER_SERVICE_LINE_BYTES: usize = 1_048_576;
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 const CARRIER_SERVICE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Stdin writes share the reply timeout so a child that stops reading cannot
 /// hold the session lock.
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 const CARRIER_SERVICE_WRITE_TIMEOUT: Duration = CARRIER_SERVICE_READ_TIMEOUT;
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 const POLICY: FramePolicy = FramePolicy {
     max_bytes: MAX_CARRIER_SERVICE_LINE_BYTES,
     cap_mode: CapMode::WireIncludingNewline,
@@ -49,12 +81,18 @@ const POLICY: FramePolicy = FramePolicy {
     oversize_policy: OversizePolicy::FailImmediately,
 };
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 fn timed_out() -> ProviderError {
     ProviderError::Provider("timed out waiting for carrier service response".into())
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 fn map_frame(outcome: FrameOutcome) -> Result<Vec<u8>, ProviderError> {
     match outcome {
         FrameOutcome::Frame(bytes) => Ok(bytes),
@@ -72,7 +110,10 @@ fn map_frame(outcome: FrameOutcome) -> Result<Vec<u8>, ProviderError> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 fn read_carrier_line<R: FrameRead>(
     reader: &mut SyncFrameReader<R>,
     exchange_deadline: Instant,
@@ -82,7 +123,10 @@ fn read_carrier_line<R: FrameRead>(
 
 /// Owns the child, its pipes, and the timestamped stdout reader. Dropping the
 /// session closes the pipes and reaps the process group.
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 struct ChildSession {
     reader: Option<SyncFrameReader<NonBlockingFd<std::process::ChildStdout>>>,
     writer: Option<NonBlockingFd<std::process::ChildStdin>>,
@@ -90,7 +134,10 @@ struct ChildSession {
     _prepared: VerifiedExecutable,
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 impl ChildSession {
     fn read_response_line(&mut self, exchange_deadline: Instant) -> Result<Vec<u8>, ProviderError> {
         let reader = self
@@ -125,7 +172,10 @@ impl ChildSession {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 impl Drop for ChildSession {
     fn drop(&mut self) {
         self.writer.take();
@@ -134,10 +184,16 @@ impl Drop for ChildSession {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 struct ChildGuard(Option<Child>);
 
-#[cfg(unix)]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(child) = self.0.as_mut() {
@@ -147,32 +203,48 @@ impl Drop for ChildGuard {
 }
 
 struct CarrierServiceBridge {
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     init_config: serde_json::Value,
-    io: Mutex<Option<ChildSessionSlot>>,
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    io: Mutex<Option<ChildSession>>,
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     binary_path: PathBuf,
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     data_dir: PathBuf,
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     component: String,
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     env_vars: Vec<(String, String)>,
 }
 
-#[cfg(unix)]
-type ChildSessionSlot = ChildSession;
-
-#[cfg(not(unix))]
-struct ChildSessionSlot;
-
 impl CarrierServiceBridge {
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     fn refused(error: anyhow::Error) -> ProviderError {
         ProviderError::Provider(format!("carrier service executable refused: {error:#}"))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     fn new(
         binary_path: PathBuf,
         data_dir: PathBuf,
@@ -180,18 +252,35 @@ impl CarrierServiceBridge {
         env_vars: Vec<(String, String)>,
         init_config: serde_json::Value,
     ) -> Self {
-        Self {
-            init_config,
-            io: Mutex::new(None),
-            binary_path,
-            data_dir,
-            component,
-            env_vars,
+        #[cfg(any(
+            elastos_unsupported_os_check,
+            not(any(target_os = "linux", target_os = "macos"))
+        ))]
+        {
+            let _ = (binary_path, data_dir, component, env_vars, init_config);
+            Self {}
+        }
+        #[cfg(all(
+            not(elastos_unsupported_os_check),
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        {
+            Self {
+                init_config,
+                io: Mutex::new(None),
+                binary_path,
+                data_dir,
+                component,
+                env_vars,
+            }
         }
     }
 
-    #[cfg(unix)]
-    fn spawn(&self) -> Result<ChildSessionSlot, ProviderError> {
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn spawn(&self) -> Result<ChildSession, ProviderError> {
         let capsule_dir = self.data_dir.join("capsules").join(&self.component);
         crate::setup::verify_installed_release_capsule(
             &self.data_dir,
@@ -262,14 +351,20 @@ impl CarrierServiceBridge {
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
-        #[cfg(not(unix))]
+        #[cfg(any(
+            elastos_unsupported_os_check,
+            not(any(target_os = "linux", target_os = "macos"))
+        ))]
         {
             let _ = request;
             return Err(ProviderError::Provider(
                 "carrier service is unsupported on this platform".into(),
             ));
         }
-        #[cfg(unix)]
+        #[cfg(all(
+            not(elastos_unsupported_os_check),
+            any(target_os = "linux", target_os = "macos")
+        ))]
         {
             // A poisoned lock is recovered only to drop the session. The
             // request stays refused. Test:
@@ -329,7 +424,10 @@ impl CarrierServiceBridge {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     fn send_line_and_read_json(
         io: &mut ChildSession,
         request: &serde_json::Value,
@@ -359,12 +457,18 @@ impl CarrierServiceBridge {
         ))
     }
 
-    #[cfg(unix)]
-    fn abandon(&self, guard: &mut Option<ChildSessionSlot>) {
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    fn abandon(&self, guard: &mut Option<ChildSession>) {
         *guard = None;
     }
 
-    #[cfg(unix)]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     fn kill_and_wait(child: &mut Child) {
         if let Some(pid) = libc::pid_t::try_from(child.id())
             .ok()
@@ -379,6 +483,10 @@ impl CarrierServiceBridge {
     }
 }
 
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 impl Drop for CarrierServiceBridge {
     fn drop(&mut self) {
         let mut guard = self.io.lock().unwrap_or_else(|error| error.into_inner());
@@ -393,7 +501,7 @@ pub struct CarrierServiceProvider {
 }
 
 impl CarrierServiceProvider {
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     pub(crate) fn new(
         scheme: impl Into<String>,
         binary_path: PathBuf,
@@ -574,7 +682,11 @@ impl Provider for CarrierServiceProvider {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "linux", target_os = "macos")
+))]
 mod checked_start_tests {
     use super::CarrierServiceProvider;
     use elastos_runtime::provider::Provider;
@@ -1043,30 +1155,107 @@ printf '%1048575s\n' '{"status":"ok","data":{"name":"A B: 🌏"}}'
 
     #[test]
     fn carrier_policy_matches_security_claims() {
-        assert_eq!(
-            super::POLICY.max_bytes,
-            super::MAX_CARRIER_SERVICE_LINE_BYTES
-        );
-        assert_eq!(
-            super::POLICY.cap_mode,
-            elastos_common::bounded_line::CapMode::WireIncludingNewline
-        );
-        assert_eq!(
-            super::POLICY.frame_timeout,
-            super::CARRIER_SERVICE_READ_TIMEOUT
-        );
-        assert_eq!(
-            super::POLICY.idle_policy,
-            elastos_common::bounded_line::IdlePolicy::UseFrameDeadline
-        );
+        use elastos_common::bounded_line::{
+            CapMode, FramePolicy, IdlePolicy, OversizePolicy, READ_BUF_BYTES,
+        };
+        use std::time::Duration;
+
+        const SECURITY_MD: &str = include_str!("../../../../SECURITY.md");
+
+        fn matches_security_doc(
+            doc: &str,
+            policy: &FramePolicy,
+            write_timeout: Duration,
+            read_buf_bytes: usize,
+        ) -> bool {
+            if policy.max_bytes == 0
+                || !policy.max_bytes.is_multiple_of(1024 * 1024)
+                || policy.frame_timeout.subsec_nanos() != 0
+                || write_timeout.subsec_nanos() != 0
+                || read_buf_bytes == 0
+                || !read_buf_bytes.is_multiple_of(1024)
+            {
+                return false;
+            }
+            let Some(after) = doc.split_once("### I/O bridge line reads are bounded while reading")
+            else {
+                return false;
+            };
+            let section = after.1.split("\n### ").next().unwrap_or(after.1);
+            let normalized = section.split_whitespace().collect::<Vec<_>>().join(" ");
+            let expected_policy = format!(
+                "An incomplete host-process service reply (`{:?}`, `{:?}`, `{:?}`, {} seconds, {} MiB of wire bytes)",
+                policy.cap_mode,
+                policy.idle_policy,
+                policy.oversize_policy,
+                policy.frame_timeout.as_secs(),
+                policy.max_bytes / (1024 * 1024),
+            );
+            let expected_write = format!(
+                "Stdin writes use the same {} second bound.",
+                write_timeout.as_secs()
+            );
+            let expected_buf = format!("The owned {} KiB buffer", read_buf_bytes / 1024);
+            normalized.contains(&expected_policy)
+                && normalized.contains(&expected_write)
+                && normalized.contains(&expected_buf)
+        }
+
+        // Independent literal checks matching SECURITY.md (not the module constants).
+        assert_eq!(super::POLICY.max_bytes, 1_048_576);
+        assert_eq!(super::POLICY.cap_mode, CapMode::WireIncludingNewline);
+        assert_eq!(super::POLICY.frame_timeout, Duration::from_secs(15));
+        assert_eq!(super::POLICY.idle_policy, IdlePolicy::UseFrameDeadline);
         assert_eq!(
             super::POLICY.oversize_policy,
-            elastos_common::bounded_line::OversizePolicy::FailImmediately
+            OversizePolicy::FailImmediately
         );
         assert_eq!(
             super::CARRIER_SERVICE_WRITE_TIMEOUT,
-            super::CARRIER_SERVICE_READ_TIMEOUT
+            Duration::from_secs(15)
         );
+        assert_eq!(READ_BUF_BYTES, 8 * 1024);
+
+        assert!(matches_security_doc(
+            SECURITY_MD,
+            &super::POLICY,
+            super::CARRIER_SERVICE_WRITE_TIMEOUT,
+            READ_BUF_BYTES,
+        ));
+        // Self-test: drift in either code or SECURITY.md fails the check.
+        assert!(!matches_security_doc(
+            SECURITY_MD,
+            &FramePolicy {
+                frame_timeout: Duration::from_secs(16),
+                ..super::POLICY
+            },
+            super::CARRIER_SERVICE_WRITE_TIMEOUT,
+            READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            SECURITY_MD,
+            &FramePolicy {
+                max_bytes: 2 * 1_048_576,
+                ..super::POLICY
+            },
+            super::CARRIER_SERVICE_WRITE_TIMEOUT,
+            READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            SECURITY_MD,
+            &super::POLICY,
+            Duration::from_secs(16),
+            READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            &SECURITY_MD.replace(
+                "15 seconds, 1 MiB of wire bytes",
+                "30 seconds, 1 MiB of wire bytes",
+            ),
+            &super::POLICY,
+            super::CARRIER_SERVICE_WRITE_TIMEOUT,
+            READ_BUF_BYTES,
+        ));
     }
 
     #[tokio::test]
@@ -1354,6 +1543,40 @@ exec sleep 60
         assert!(
             elapsed < std::time::Duration::from_millis(600),
             "{elapsed:?}"
+        );
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        elastos_unsupported_os_check,
+        not(any(target_os = "linux", target_os = "macos"))
+    )
+))]
+mod unsupported_os_tests {
+    use super::CarrierServiceProvider;
+    use elastos_runtime::provider::Provider;
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn carrier_service_unsupported_platform_refuses_request() {
+        let service = CarrierServiceProvider::new(
+            "carrier",
+            PathBuf::from("/nonexistent/carrier-service"),
+            PathBuf::from("/nonexistent"),
+            "carrier-service".to_string(),
+            Vec::new(),
+            serde_json::json!({}),
+        );
+        let error = service
+            .send_raw(&serde_json::json!({"op": "ping"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("carrier service is unsupported on this platform"),
+            "{error}"
         );
     }
 }

@@ -430,13 +430,6 @@ mod tests {
         NonBlockingFd::new(read).unwrap()
     }
 
-    #[cfg(windows)]
-    fn pipe_reader(
-        read: std::io::PipeReader,
-    ) -> elastos_common::bounded_line::NonBlockingPipe<std::io::PipeReader> {
-        elastos_common::bounded_line::NonBlockingPipe::new(read)
-    }
-
     // Mock compute provider
     struct MockComputeProvider;
 
@@ -935,7 +928,7 @@ mod tests {
         assert!(matches!(split_reply.response, RuntimeResponse::Pong));
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn frame_limit_times_out_sync_partial_frame() {
         use std::io::Write;
@@ -974,7 +967,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn frame_limit_sync_timeout_releases_reader() {
         use std::io::Write;
@@ -1134,7 +1127,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn frame_limit_nested_bufreader_reads_inner_buffer() {
         use std::io::Write;
@@ -1243,7 +1236,7 @@ mod tests {
 
     /// Frame 1 starts at T0 and refills at T1 with its newline plus Frame 2's
     /// start. Frame 2 finishes after T0+T and before T1+T and must be accepted.
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn frame_limit_sync_refill_provenance() {
         use std::io::Write;
@@ -1282,7 +1275,7 @@ mod tests {
         assert!(matches!(replies[2].response, RuntimeResponse::Pong));
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn frame_limit_sync_buffered_next_frame_keeps_deadline() {
         use std::io::Write;
@@ -1426,12 +1419,96 @@ mod tests {
 
     #[test]
     fn io_bridge_policy_matches_security_claims() {
-        assert_eq!(POLICY.max_bytes, MAX_LINE_BYTES);
+        const SECURITY_MD: &str = include_str!("../../../../../SECURITY.md");
+
+        fn matches_security_doc(
+            doc: &str,
+            policy: &FramePolicy,
+            write_timeout: Duration,
+            read_buf_bytes: usize,
+        ) -> bool {
+            if policy.max_bytes == 0
+                || !policy.max_bytes.is_multiple_of(1024 * 1024)
+                || policy.frame_timeout.subsec_nanos() != 0
+                || write_timeout.subsec_nanos() != 0
+                || read_buf_bytes == 0
+                || !read_buf_bytes.is_multiple_of(1024)
+            {
+                return false;
+            }
+            let Some(after) = doc.split_once("### I/O bridge line reads are bounded while reading")
+            else {
+                return false;
+            };
+            let section = after.1.split("\n### ").next().unwrap_or(after.1);
+            let normalized = section.split_whitespace().collect::<Vec<_>>().join(" ");
+            let expected_policy = format!(
+                "The runtime-control I/O bridge (`CapsuleIoBridge`) is built only in tests today (`{:?}`, `{:?}`, `{:?}`, {} seconds, {} MiB of payload).",
+                policy.cap_mode,
+                policy.idle_policy,
+                policy.oversize_policy,
+                policy.frame_timeout.as_secs(),
+                policy.max_bytes / (1024 * 1024),
+            );
+            let expected_write = format!(
+                "Async reply writes stop after {} seconds.",
+                write_timeout.as_secs()
+            );
+            let expected_buf = format!("The owned {} KiB buffer", read_buf_bytes / 1024);
+            normalized.contains(&expected_policy)
+                && normalized.contains(&expected_write)
+                && normalized.contains(&expected_buf)
+        }
+
+        // Independent literal checks matching SECURITY.md (not the module constants).
+        assert_eq!(POLICY.max_bytes, 1_048_576);
         assert_eq!(POLICY.cap_mode, CapMode::PayloadExcludingCrlf);
-        assert_eq!(POLICY.frame_timeout, FRAME_READ_TIMEOUT);
+        assert_eq!(POLICY.frame_timeout, Duration::from_secs(15));
         assert_eq!(POLICY.idle_policy, IdlePolicy::WaitWithoutDeadline);
         assert_eq!(POLICY.oversize_policy, OversizePolicy::FailImmediately);
-        assert_eq!(WRITE_TIMEOUT, FRAME_READ_TIMEOUT);
+        assert_eq!(WRITE_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(elastos_common::bounded_line::READ_BUF_BYTES, 8 * 1024);
+
+        assert!(matches_security_doc(
+            SECURITY_MD,
+            &POLICY,
+            WRITE_TIMEOUT,
+            elastos_common::bounded_line::READ_BUF_BYTES,
+        ));
+        // Self-test: drift in either code or SECURITY.md fails the check.
+        assert!(!matches_security_doc(
+            SECURITY_MD,
+            &FramePolicy {
+                frame_timeout: Duration::from_secs(16),
+                ..POLICY
+            },
+            WRITE_TIMEOUT,
+            elastos_common::bounded_line::READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            SECURITY_MD,
+            &FramePolicy {
+                max_bytes: 2 * 1_048_576,
+                ..POLICY
+            },
+            WRITE_TIMEOUT,
+            elastos_common::bounded_line::READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            SECURITY_MD,
+            &POLICY,
+            Duration::from_secs(16),
+            elastos_common::bounded_line::READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            &SECURITY_MD.replace(
+                "15 seconds, 1 MiB of payload",
+                "30 seconds, 1 MiB of payload"
+            ),
+            &POLICY,
+            WRITE_TIMEOUT,
+            elastos_common::bounded_line::READ_BUF_BYTES,
+        ));
     }
 
     #[tokio::test]
@@ -1494,7 +1571,7 @@ mod tests {
         assert!(matches!(replies[1].response, RuntimeResponse::Pong));
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn frame_limit_idle_peer_waits_without_deadline() {
         use std::io::Write;

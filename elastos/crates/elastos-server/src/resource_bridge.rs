@@ -3210,12 +3210,72 @@ mod guest_frame_tests {
 
     #[test]
     fn guest_policy_matches_security_claims() {
+        use elastos_common::bounded_line::READ_BUF_BYTES;
+
+        const SECURITY_MD: &str = include_str!("../../../../SECURITY.md");
+
+        fn matches_security_doc(doc: &str, policy: &FramePolicy, read_buf_bytes: usize) -> bool {
+            if policy.max_bytes == 0
+                || !policy.max_bytes.is_multiple_of(1024 * 1024)
+                || policy.frame_timeout.subsec_nanos() != 0
+                || read_buf_bytes == 0
+                || !read_buf_bytes.is_multiple_of(1024)
+            {
+                return false;
+            }
+            let Some(after) = doc.split_once("### I/O bridge line reads are bounded while reading")
+            else {
+                return false;
+            };
+            let section = after.1.split("\n### ").next().unwrap_or(after.1);
+            let normalized = section.split_whitespace().collect::<Vec<_>>().join(" ");
+            let expected_policy = format!(
+                "The microVM resource bridge (`{:?}`, `{:?}`, `{:?}`, {} seconds, {} MiB of wire bytes including the newline)",
+                policy.cap_mode,
+                policy.idle_policy,
+                policy.oversize_policy,
+                policy.frame_timeout.as_secs(),
+                policy.max_bytes / (1024 * 1024),
+            );
+            let expected_buf = format!("holds its {} KiB read buffer", read_buf_bytes / 1024);
+            normalized.contains(&expected_policy) && normalized.contains(&expected_buf)
+        }
+
         let policy = guest_policy(GUEST_FRAME_TIMEOUT);
-        assert_eq!(policy.max_bytes, MAX_RESOURCE_FRAME_BYTES);
+        // Independent literal checks matching SECURITY.md (not the module constants).
+        assert_eq!(policy.max_bytes, 1_048_576);
         assert_eq!(policy.cap_mode, CapMode::WireIncludingNewline);
-        assert_eq!(policy.frame_timeout, GUEST_FRAME_TIMEOUT);
+        assert_eq!(policy.frame_timeout, Duration::from_secs(60));
         assert_eq!(policy.idle_policy, IdlePolicy::WaitWithoutDeadline);
         assert_eq!(policy.oversize_policy, OversizePolicy::DrainToNewline);
+        assert_eq!(READ_BUF_BYTES, 8 * 1024);
+
+        assert!(matches_security_doc(SECURITY_MD, &policy, READ_BUF_BYTES));
+        // Self-test: drift in either code or SECURITY.md fails the check.
+        assert!(!matches_security_doc(
+            SECURITY_MD,
+            &FramePolicy {
+                frame_timeout: Duration::from_secs(61),
+                ..policy
+            },
+            READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            SECURITY_MD,
+            &FramePolicy {
+                max_bytes: 2 * 1_048_576,
+                ..policy
+            },
+            READ_BUF_BYTES,
+        ));
+        assert!(!matches_security_doc(
+            &SECURITY_MD.replace(
+                "60 seconds, 1 MiB of wire bytes including the newline",
+                "30 seconds, 1 MiB of wire bytes including the newline",
+            ),
+            &policy,
+            READ_BUF_BYTES,
+        ));
     }
 
     #[tokio::test]
