@@ -609,54 +609,30 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused() {
-        const WORKER_MARKER: &str = "ELASTOS_SETTLE_CRASH_TEST_WORKER";
-        // Outer supervisor timeout: 30s (with 5s kill-wait). Inner worker
-        // deadline: 15s (< 30s) covering both the pending-list wait and the
-        // post-unlock settlement join so an unsupervised run still terminates.
-        const SUPERVISOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-        const KILL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-        const WORKER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
-
-        let expected_worker = std::os::unix::process::parent_id().to_string();
-        if std::env::var(WORKER_MARKER).ok().as_deref() != Some(expected_worker.as_str()) {
-            let d = tempfile::tempdir().unwrap();
-            let f = std::fs::File::create(d.path().join("o")).unwrap();
+        // 30s supervisor (5s kill); 15s (<30s) bounds poll waits (dir lock blocks; outer guards).
+        let (m, ms) = ("ELASTOS_SETTLE_W", std::time::Duration::from_millis);
+        if std::env::var(m).ok() != Some(std::os::unix::process::parent_id().to_string()) {
+            let (d, p) = (tempfile::tempdir().unwrap(), std::process::id().to_string());
             let mut c = tokio::process::Command::new(std::env::current_exe().unwrap());
-            c.arg("a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused")
-                .env(WORKER_MARKER, std::process::id().to_string())
-                .process_group(0);
-            let mut ch = elastos_provider_fence::GroupChild::new(c.stdout(f).spawn().unwrap());
-            let Ok(st) = tokio::time::timeout(SUPERVISOR_TIMEOUT, ch.wait()).await else {
-                let (k, w) = (
-                    ch.start_kill(),
-                    tokio::time::timeout(KILL_WAIT_TIMEOUT, ch.wait()).await,
-                );
-                panic!("settle crash test timed out after 30s (kill={k:?}, wait={w:?})");
+            c.arg("list_and_the_store").env(m, p).process_group(0);
+            c.stdout(std::fs::File::create(d.path().join("o")).unwrap());
+            let mut ch = elastos_provider_fence::GroupChild::new(c.spawn().unwrap());
+            use {std::fs::read_to_string as r, tokio::time::timeout as t};
+            let Ok(Ok(st)) = t(ms(30_000), ch.wait()).await else {
+                panic!("30s:{:?}", (ch.start_kill(), t(ms(5_000), ch.wait()).await));
             };
-            let o = std::fs::read_to_string(d.path().join("o")).unwrap_or_default();
-            return assert!(st.unwrap().success() && o.contains("1 passed"), "{o}");
+            return assert!(st.success() && r(d.path().join("o")).unwrap().contains("1 passed"));
         }
-        let deadline = std::time::Instant::now() + WORKER_DEADLINE;
         let key = [0x54; 32];
         let dir = tempfile::tempdir().unwrap();
         let state = saved_state(dir.path(), &key).await;
         let (_, _, token) = seed(&state, "session-a").await;
         let lk = std::fs::File::open(capability_store_dir(dir.path())).unwrap();
-        lk.lock().unwrap();
+        let (dl, _) = (std::time::Instant::now() + ms(15_000), lk.lock().unwrap());
+        let sl = || (std::thread::sleep(ms(10)), std::time::Instant::now() >= dl).1;
         let (h, f) = (dir.path().to_owned(), tokio::runtime::Runtime::new);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let end = std::thread::spawn(move || {
-            let res = f().unwrap().block_on(settle_session_a(&state, &h));
-            let _ = done_tx.send(res);
-        });
-        while !pending_list(dir.path()).contains(token.id()) && !end.is_finished() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "settle crash worker timed out after {}s waiting for pending_revocations",
-                WORKER_DEADLINE.as_secs()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let end = std::thread::spawn(move || f().unwrap().block_on(settle_session_a(&state, &h)));
+        while !pending_list(dir.path()).contains(token.id()) && !end.is_finished() && !sl() {}
         assert!(pending_list(dir.path()).contains(token.id()) && !end.is_finished());
         let crashed = tempfile::tempdir().unwrap();
         let copy = capability_store_dir(crashed.path());
@@ -667,23 +643,8 @@ mod tests {
                 std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
             }
         }
-        drop(lk);
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let settled = match done_rx.recv_timeout(remaining) {
-            Ok(settled) => {
-                end.join().unwrap();
-                settled
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                std::panic::resume_unwind(end.join().unwrap_err());
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                panic!(
-                    "settle crash worker timed out after {}s waiting for store save",
-                    WORKER_DEADLINE.as_secs()
-                );
-            }
-        };
+        let _ = (drop(lk), (0..).find(|_| end.is_finished() || sl()));
+        let settled = end.is_finished().then(|| end.join().unwrap()).expect("15s");
         assert_eq!(settled, Ok(()), "the store save completes once unblocked");
 
         let saved_alone = store_only(crashed.path(), &key).await;
