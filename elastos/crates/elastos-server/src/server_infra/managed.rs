@@ -16,6 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod chain;
 mod issuer;
 pub(super) mod localhost;
 mod proxy;

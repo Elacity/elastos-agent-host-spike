@@ -860,6 +860,36 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/server_infra/chain_config.rs",
+      "name": "literal:protected_content_network",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/server_infra/chain_config.rs",
+      "name": "literal:protected_content_runtime_issuer",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/server_infra/chain_config.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/chain.rs",
+      "name": "literal:protected_content_network",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/chain.rs",
+      "name": "literal:protected_content_runtime_issuer",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/chain.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/server_infra/managed/issuer.rs",
       "name": "decrypt-provider",
       "slice": 3
@@ -882,6 +912,11 @@
     {
       "file": "elastos/crates/elastos-server/src/server_infra/managed_spend_tests.rs",
       "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/server_infra/managed_tests.rs",
+      "name": "custody-provider",
       "slice": 3
     },
     {

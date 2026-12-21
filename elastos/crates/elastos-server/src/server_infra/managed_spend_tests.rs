@@ -5,8 +5,12 @@ use crate::sources::{default_data_dir, local_session_owner};
 use elastos_runtime::{primitives, provider, session};
 use managed_tests::derive_protected_content_runtime_issuer;
 
+mod chain_config;
 mod managed;
 mod object;
+use chain_config::{
+    chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
+};
 
 // The library has no OS launcher. Run the signed stdio fixture instead.
 async fn spawn_allow_listed_provider(
@@ -31,6 +35,37 @@ mod managed_tests {
         ($($item:item)*) => {};
     }
     include!("managed_tests.rs");
+
+    // The library selects the same Chain issuer as server startup, without
+    // the rest of the control plane. Both config builders record that issuer.
+    #[cfg(feature = "product-bundle")]
+    async fn legacy_chain_home() {
+        let root = super::default_data_dir();
+        let admitted =
+            elastos_server::binaries::resolve_verified_native_provider_binary("chain-provider");
+        if admitted.ok().flatten().is_none() {
+            return;
+        }
+        let _ =
+            elastos_server::protected_content_config::ensure_default_chain_provider_config(&root);
+        let device_key = elastos_identity::load_existing_device_key(&root).unwrap();
+        let local =
+            elastos_server::protected_content_runtime::derive_protected_content_runtime_issuer(
+                &device_key,
+            )
+            .unwrap();
+        drop(device_key);
+        let issuer = elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&root)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Chain plane trusts this Home's own issuer; its custody state is unreadable"
+                );
+                local
+            });
+        let _protected = super::chain_provider_protected_startup_config(&root, &issuer);
+        let _generic = super::chain_provider_bridge_config_without_protected_network(&issuer);
+    }
 
     // The library control uses the same local issuer and verified helper
     // as CLI startup, without starting the rest of the control plane.
