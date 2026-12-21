@@ -456,12 +456,13 @@ impl CollaborationRuntimeService {
     pub async fn configure_browser_exit_carrier(
         &self,
         carrier: &crate::carrier::CarrierRuntimeService,
-    ) {
-        if let Some(discovery) = self.discovery_service.as_ref() {
-            carrier
-                .configure_browser_exit_network(discovery.network_profile())
-                .await;
-        }
+    ) -> bool {
+        let Some(discovery) = &self.discovery_service else {
+            return false;
+        };
+        carrier
+            .configure_browser_exit_network(discovery.network_profile())
+            .await
     }
 
     /// Return the opaque Chat product port retained by this configured service.
@@ -505,6 +506,12 @@ impl CollaborationRuntimeService {
         port.test_shares_core_with(worker)
             && presence.test_shares_core_with(port.test_core())
             && worker_presence.test_shares_core_with(port.test_core())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn abort_worker_for_test(&self) {
+        // Keep the handle so shutdown observes the failed join.
+        self.task.as_ref().expect("collaboration worker").abort();
     }
 
     /// Cancel and join the exact worker before its Carrier handle is released.

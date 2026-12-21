@@ -1,17 +1,22 @@
 //! One listener and one provider registry per managed Runtime generation.
 use super::super::{carrier_peer_attestation_exchange_config_from_env, start_owned_carrier_plane};
-use super::{proxy, ManagedStartup};
+use super::{events, proxy, ManagedStartup};
 use anyhow::{ensure, Context, Result};
+use elastos_runtime::capability::CapabilityManager;
 use elastos_runtime::provider::{Provider, ProviderCarrierInvoker, ProviderRegistry};
 use elastos_server::carrier::{
     configured_carrier_bind_addr, CarrierAvailabilityProvider, CarrierGossipProvider,
     CarrierRuntimeService,
 };
-use elastos_server::collaboration_startup::load_and_accept_collaboration_startup_configuration;
+use elastos_server::collaboration_startup::{
+    load_and_accept_collaboration_startup_configuration, start_collaboration_runtime_service,
+    CollaborationStartupConfiguration,
+};
 use elastos_server::content::ContentProvider;
 use elastos_server::managed::{CarrierEvent, CarrierStatus};
+use elastos_server::provider_claims::{self, ClaimOwner};
 use std::{future::Future, sync::Arc};
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::{io::BufReader, net::UnixStream};
 
 // Leave both restores dormant when the verified external helper owns
 // availability. Local objects need the built-in route to be ready first.
@@ -35,11 +40,21 @@ async fn install_availability(
     Ok(true)
 }
 
+struct Collaboration<'a> {
+    root: &'a std::path::Path,
+    runtime: elastos_server::managed::Peer,
+    did: String,
+    signer: elastos_runtime::signature::SigningKey,
+    config: CollaborationStartupConfiguration,
+    manager: Arc<CapabilityManager>,
+}
+
 impl ManagedStartup {
     pub(in crate::server_infra) async fn serve_carrier(
         self,
         registry: Arc<ProviderRegistry>,
         content: Option<&ContentProvider>,
+        manager: Arc<CapabilityManager>,
     ) -> Result<()> {
         let mut channel = self.endpoint.accept_carrier().await?;
         let _owner = registry
@@ -53,6 +68,18 @@ impl ManagedStartup {
             !registry.carrier_invoker_registered().await,
             "Carrier already started"
         );
+        let collaboration = Collaboration {
+            root: &self.root,
+            runtime: self.runtime,
+            did: self.did,
+            signer,
+            config,
+            manager,
+        };
+        #[cfg(test)]
+        if let Some(peer) = super::super::managed_tests::collaboration::pending_peer() {
+            return collaboration.run(&mut channel, &registry, peer, None).await;
+        }
         #[cfg(test)]
         if let Ok(gate) = tests::BIND_GATE.try_with(Arc::clone) {
             gate.0.notify_one();
@@ -60,14 +87,13 @@ impl ManagedStartup {
         }
         let started = start_owned_carrier_plane(
             &registry,
-            &signer,
+            &collaboration.signer,
             &did,
             &self.root,
             bind,
-            &config.community_bootstrap_node_ids(),
+            &collaboration.config.community_bootstrap_node_ids(),
         )
         .await;
-        drop(signer);
         let event = |status| CarrierEvent {
             runtime: self.runtime,
             status,
@@ -90,8 +116,8 @@ impl ManagedStartup {
         let mut service = CarrierRuntimeService::new(node);
         let mut peer = false;
         let mut availability = false;
-        let ready = async {
-            registry.register_sub_provider("peer", gossip).await?;
+        let result = async {
+            registry.register_sub_provider("peer", gossip.clone()).await?;
             peer = true;
             let holders = async {
                 let provider = Arc::new(
@@ -113,8 +139,7 @@ impl ManagedStartup {
             availability = install_availability(&registry, holders, objects).await?;
             #[cfg(test)]
             super::super::managed_tests::carrier::observe(&service, &registry).await;
-            proxy::send(channel.get_mut(), event(CarrierStatus::Online { did })).await?;
-            Ok(channel)
+            collaboration.run(&mut channel, &registry, gossip, Some(&service)).await
         }.await;
         finish_carrier(
             &registry,
@@ -122,9 +147,87 @@ impl ManagedStartup {
             service.shutdown(),
             peer,
             availability,
-            ready,
+            result,
         )
         .await
+    }
+}
+
+impl Collaboration<'_> {
+    async fn run(
+        self,
+        channel: &mut BufReader<UnixStream>,
+        registry: &Arc<ProviderRegistry>,
+        gossip: Arc<dyn Provider>,
+        carrier: Option<&CarrierRuntimeService>,
+    ) -> Result<()> {
+        // One private registry per generation. Check ownership before startup
+        // so even a partially registered service can be withdrawn safely.
+        const CLAIMS: [&str; 4] = [
+            "collaboration",
+            "collaboration-direct",
+            "collaboration-profile",
+            "collaboration-custody",
+        ];
+        const TARGETS: [&str; 3] = [
+            "collaboration.shared",
+            "collaboration.history",
+            "collaboration.link.status",
+        ];
+        let routes = registry.sub_provider_schemes().await;
+        for name in CLAIMS {
+            ensure!(
+                !registry.has_provider(name).await && !routes.iter().any(|s| s == name),
+                "collaboration route occupied"
+            );
+        }
+        for target in TARGETS {
+            ensure!(
+                !registry
+                    .has_runtime_provider_target_registration(target)
+                    .await,
+                "collaboration target occupied"
+            );
+        }
+        let result = async {
+            let mut service = start_collaboration_runtime_service(
+                self.root,
+                self.signer,
+                self.config,
+                Some(gossip),
+                registry.clone(),
+                Some(self.manager),
+            )
+            .await?;
+            let delivery =
+                events::publish(channel, self.runtime, self.did, service.as_ref(), carrier).await;
+            if let Some(service) = &mut service {
+                #[cfg(test)]
+                super::super::managed_tests::collaboration::before_shutdown(service);
+                service.shutdown().await?;
+            }
+            delivery
+        }
+        .await;
+        // History and the private message providers retain the registry.
+        // Break these cycles before the caller closes the Carrier endpoint.
+        let mut cleanup = Ok(());
+        for target in TARGETS {
+            cleanup = cleanup.and(registry.unregister_runtime_provider_target(target).await);
+        }
+        for name in CLAIMS {
+            if name != "collaboration" {
+                cleanup = cleanup.and(registry.unregister_sub_provider(name).await);
+            }
+            cleanup = cleanup
+                .and(provider_claims::unregister(registry, &ClaimOwner::Builtin(name), name).await);
+        }
+        #[cfg(test)]
+        let cleanup = super::super::managed_tests::collaboration::withdrawal_result(cleanup);
+        if let Err(error) = cleanup {
+            tracing::warn!("Collaboration route withdrawal failed: {error:#}");
+        }
+        result
     }
 }
 
@@ -134,17 +237,8 @@ async fn finish_carrier(
     shutdown: impl Future<Output = Result<()>>,
     peer: bool,
     availability: bool,
-    ready: Result<BufReader<tokio::net::UnixStream>>,
+    mut result: Result<()>,
 ) -> Result<()> {
-    let mut result = async {
-        let mut channel = ready?;
-        ensure!(
-            channel.read(&mut [0]).await? == 0,
-            "unexpected Carrier request"
-        );
-        Ok(())
-    }
-    .await;
     // start_owned_carrier_plane installs the invoker as its last successful step.
     // Refuse new calls even if startup failed before claiming either route.
     registry.clear_carrier_invoker(invoker).await;
@@ -176,7 +270,9 @@ mod tests {
     use super::*;
     use crate::server_infra::{
         managed::Endpoint,
-        managed_tests::{admit, carrier::in_direct_runtime, HOME, LIMIT, RUNTIME},
+        managed_tests::{
+            admit, carrier::in_direct_runtime, fixture_capabilities, HOME, LIMIT, RUNTIME,
+        },
     };
     use elastos_runtime::provider::{
         ProviderCarrierRoute, ProviderInvocation, ProviderInvocationTransport, ProviderTransfer,
@@ -243,7 +339,7 @@ mod tests {
         // Keep the two startup futures off the test thread's stack.
         let first = BIND_GATE.scope(
             gate.clone(),
-            Box::pin(owner.serve_carrier(registry.clone(), None)),
+            Box::pin(owner.serve_carrier(registry.clone(), None, fixture_capabilities())),
         );
         let race = async {
             gate.0.notified().await;
@@ -251,9 +347,10 @@ mod tests {
             proxy::send(channel.get_mut(), CarrierOpen::Carrier { home: HOME })
                 .await
                 .unwrap();
-            let error = Box::pin(retry.serve_carrier(registry.clone(), None))
-                .await
-                .unwrap_err();
+            let error =
+                Box::pin(retry.serve_carrier(registry.clone(), None, fixture_capabilities()))
+                    .await
+                    .unwrap_err();
             assert_eq!(error.to_string(), "Carrier already started");
             gate.1.notify_one();
         };
@@ -303,7 +400,7 @@ mod tests {
                 .await
                 .unwrap();
             let error = startup
-                .serve_carrier(registry.clone(), None)
+                .serve_carrier(registry.clone(), None, fixture_capabilities())
                 .await
                 .unwrap_err();
             match case {
@@ -344,7 +441,7 @@ mod tests {
         let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
         let (served, event) = timeout(LIMIT, async {
             tokio::join!(
-                startup.serve_carrier(registry.clone(), None),
+                startup.serve_carrier(registry.clone(), None, fixture_capabilities()),
                 client.follow_carrier(HOME)
             )
         })
@@ -439,16 +536,23 @@ mod tests {
         let registry = ProviderRegistry::new();
         let owner: Arc<dyn ProviderCarrierInvoker> = Arc::new(CarrierProviderInvoker::new());
         registry.set_carrier_invoker(owner.clone()).await;
-        let ready = startup.endpoint.chain_stream();
         assert!(registry.carrier_invoker_registered().await);
-        drop(client);
-        timeout(
-            LIMIT,
-            finish_carrier(&registry, &owner, async { Ok(()) }, false, false, ready),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let serve = async {
+            let mut channel = startup.endpoint.accept_carrier().await.unwrap();
+            let result =
+                events::publish(&mut channel, RUNTIME, startup.did.clone(), None, None).await;
+            finish_carrier(&registry, &owner, async { Ok(()) }, false, false, result).await
+        };
+        let disconnect = async {
+            let session = client.follow_carrier(HOME).await.unwrap().unwrap();
+            assert_eq!(session.did(), Some(startup.did.clone()));
+            assert!(registry.carrier_invoker_registered().await);
+            drop(session);
+        };
+        let (served, ()) = timeout(LIMIT, async { tokio::join!(serve, disconnect) })
+            .await
+            .unwrap();
+        served.unwrap();
         assert_carrier_call_refused(&registry, &startup.did).await;
     }
 
@@ -522,10 +626,13 @@ mod tests {
         proxy::send(channel.get_mut(), CarrierOpen::Carrier { home: HOME })
             .await
             .unwrap();
-        let error = timeout(LIMIT, startup.serve_carrier(registry.clone(), None))
-            .await
-            .unwrap()
-            .unwrap_err();
+        let error = timeout(
+            LIMIT,
+            startup.serve_carrier(registry.clone(), None, fixture_capabilities()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert!(
             error.to_string().contains("'peer' is already registered"),
             "{error:#}"
@@ -593,7 +700,7 @@ mod tests {
             };
             let (served, ()) = timeout(LIMIT, async {
                 tokio::join!(
-                    startup.serve_carrier(registry.clone(), Some(&content)),
+                    startup.serve_carrier(registry.clone(), Some(&content), fixture_capabilities()),
                     inspect
                 )
             })
