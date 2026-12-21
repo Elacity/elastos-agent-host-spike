@@ -119,14 +119,14 @@ pub async fn request_capability(
         }
     };
 
+    crate::provider_resource::refuse_direct_tcp_addressing(&input.resource)
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     if !is_supported_resource_scheme(&input.resource) {
         return Err((
             StatusCode::BAD_REQUEST,
             "Unsupported resource scheme. Allowed: elastos://, localhost://".to_string(),
         ));
     }
-    crate::provider_resource::refuse_direct_tcp_addressing(&input.resource)
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     reject_localhost_user_area_root(&input.resource)
         .map_err(|message| (StatusCode::FORBIDDEN, message))?;
 
@@ -1066,6 +1066,9 @@ mod tests {
             "elastos:///peer?http://127.0.0.1:8080",
             "elastos://./peer:8080",
             "elastos:///peer@127.0.0.1",
+            "ELASTOS://peer/127.0.0.1:8080",
+            "Elastos://carrier/10.0.0.2:9/echo",
+            "ELASTOS://x/../peer/127.0.0.1:8080",
         ];
         for resource in refused {
             let state = test_state();
@@ -1089,6 +1092,31 @@ mod tests {
             assert!(
                 state.pending_store.list_pending().await.is_empty(),
                 "{resource}"
+            );
+        }
+        // Uppercase schemes without direct addressing remain refused as unsupported.
+        for unsupported in ["ELASTOS://peer/list_peers", "http://example.invalid"] {
+            let state = test_state();
+            let error = request_capability(
+                State(state.clone()),
+                Extension(Session::new_capsule("test-app".into())),
+                Json(RequestCapabilityInput {
+                    resource: unsupported.into(),
+                    action: "message".into(),
+                    reason: "tripwire".into(),
+                }),
+            )
+            .await
+            .expect_err(unsupported);
+            assert_eq!(error.0, StatusCode::BAD_REQUEST, "{unsupported}");
+            assert!(
+                error.1.contains("Unsupported resource scheme"),
+                "{unsupported}: {}",
+                error.1
+            );
+            assert!(
+                state.pending_store.list_pending().await.is_empty(),
+                "{unsupported}"
             );
         }
         for resource in [

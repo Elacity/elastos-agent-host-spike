@@ -1594,3 +1594,140 @@ fn test_item_filter_keeps_production_after_comma_less_cfg_test_match_arm() {
         "cfg(test) match arm must be stripped:\n{filtered}"
     );
 }
+
+/// A comment between a `#[cfg(test)]` element and its trailing comma must not
+/// leave an orphan comma that breaks the next `syn::parse_file` call.
+/// Failing-first: `test_item_filter_reparses_after_comment_before_trailing_comma`.
+#[test]
+fn test_item_filter_reparses_after_comment_before_trailing_comma() {
+    let cases = [
+        (
+            "struct field with block comment before comma",
+            concat!(
+                "struct Example {\n",
+                "    #[cfg(test)]\n",
+                "    test_count: usize /* test only */ ,\n",
+                "    live_count: usize,\n",
+                "}\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "test_count",
+            "live_count",
+        ),
+        (
+            "struct field with line comment before comma",
+            concat!(
+                "struct Example {\n",
+                "    #[cfg(test)]\n",
+                "    test_count: usize // test only\n",
+                "    ,\n",
+                "    live_count: usize,\n",
+                "}\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "test_count",
+            "live_count",
+        ),
+        (
+            "tuple struct field with comment before comma",
+            concat!(
+                "struct Pair(\n",
+                "    #[cfg(test)]\n",
+                "    usize /* test only */ ,\n",
+                "    u8,\n",
+                ");\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "usize",
+            "u8",
+        ),
+        (
+            "enum variant with comment before comma",
+            concat!(
+                "enum Clock {\n",
+                "    #[cfg(test)]\n",
+                "    Tokio { at: u8 } /* test only */ ,\n",
+                "    System,\n",
+                "}\n",
+                "fn production() { component.start_resident(&handle); }\n",
+            ),
+            "Tokio",
+            "System",
+        ),
+        (
+            "fn parameter with comment before comma",
+            concat!(
+                "fn production(\n",
+                "    #[cfg(test)]\n",
+                "    hidden_arg: u8 /* test only */ ,\n",
+                "    live_arg: u8,\n",
+                ") { component.start_resident(&handle); }\n",
+            ),
+            "hidden_arg",
+            "live_arg",
+        ),
+        (
+            "call, method, array, tuple, struct literal, closure, match arm, struct pat",
+            concat!(
+                "fn production(s: S, x: u8) {\n",
+                "    let S { #[cfg(test)] hidden_pat /* c */ , live_pat } = s;\n",
+                "    let _ = call(#[cfg(test)] hidden_call /* c */ , live_call);\n",
+                "    let _ = x.call(#[cfg(test)] hidden_method /* c */ , live_method);\n",
+                "    let _ = [#[cfg(test)] hidden_elem /* c */ , live_elem];\n",
+                "    let _ = (#[cfg(test)] hidden_tuple /* c */ , live_tuple);\n",
+                "    let _ = S { #[cfg(test)] hidden_field: 1 /* c */ , live_field: 2 };\n",
+                "    let _ = |#[cfg(test)] hidden_param: u8 /* c */ , live_param: u8| live_param;\n",
+                "    match x {\n",
+                "        #[cfg(test)]\n",
+                "        0 => hidden_arm() /* c */ ,\n",
+                "        _ => component.start_resident(&handle),\n",
+                "    }\n",
+                "}\n",
+            ),
+            "hidden_",
+            "live_param",
+        ),
+    ];
+
+    for (label, source, stripped, kept) in cases {
+        let filtered = without_test_items(source);
+        syn::parse_file(&filtered).unwrap_or_else(|err| {
+            panic!("{label}: filtered source must reparse cleanly: {err}\n{filtered}")
+        });
+        assert!(
+            !filtered.contains(stripped),
+            "{label}: test-only token {stripped} must be stripped:\n{filtered}"
+        );
+        assert!(
+            filtered.contains(kept),
+            "{label}: production token {kept} must remain:\n{filtered}"
+        );
+        assert_eq!(
+            sites("sample.rs", &filtered).len(),
+            1,
+            "{label}: production start site must remain:\n{filtered}"
+        );
+    }
+
+    // Exercise the full `production_sources_from` walk that reparses the
+    // filtered file to discover child modules.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("lib.rs");
+    fs::write(
+        &root,
+        concat!(
+            "mod child;\n",
+            "struct State {\n",
+            "    #[cfg(test)]\n",
+            "    test_only: usize /* keep test-only */ ,\n",
+            "    live: usize,\n",
+            "}\n",
+        ),
+    )
+    .expect("write lib.rs");
+    fs::write(dir.path().join("child.rs"), "pub fn ok() {}\n").expect("write child.rs");
+    let sources = production_sources_from(dir.path(), vec![root]);
+    assert!(sources.contains_key("lib.rs"), "{sources:?}");
+    assert!(sources.contains_key("child.rs"), "{sources:?}");
+    syn::parse_file(&sources["lib.rs"]).expect("walked lib.rs must parse as valid Rust");
+}

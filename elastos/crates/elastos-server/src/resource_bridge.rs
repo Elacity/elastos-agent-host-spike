@@ -2655,12 +2655,12 @@ fn resource_invoke_dispatch(
     let uri = request["uri"]
         .as_str()
         .ok_or_else(|| "resource_invoke missing uri".to_string())?;
+    refuse_direct_tcp_addressing(uri)?;
     if !is_supported_resource_scheme(uri) {
         return Err("resource URI must use elastos:// or localhost://"
             .to_string()
             .into());
     }
-    refuse_direct_tcp_addressing(uri)?;
     if is_system_only_backend_resource(uri) {
         return Err(
             "system backends are not app capabilities; use elastos://content"
@@ -4400,16 +4400,6 @@ async fn handle_request_with_launch(
             let reason = request["reason"].as_str().unwrap_or("").to_string();
 
             if let Some(ctx) = ctx {
-                if !is_supported_resource_scheme(resource) {
-                    return Ok(serde_json::json!({
-                        "id": id,
-                        "response": {
-                            "type": "error",
-                            "code": "unsupported_resource",
-                            "message": "capability resources must use elastos:// or localhost://",
-                        },
-                    }));
-                }
                 if let Err(message) = refuse_direct_tcp_addressing(resource) {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -4417,6 +4407,16 @@ async fn handle_request_with_launch(
                             "type": "error",
                             "code": "direct_addressing_refused",
                             "message": message,
+                        },
+                    }));
+                }
+                if !is_supported_resource_scheme(resource) {
+                    return Ok(serde_json::json!({
+                        "id": id,
+                        "response": {
+                            "type": "error",
+                            "code": "unsupported_resource",
+                            "message": "capability resources must use elastos:// or localhost://",
                         },
                     }));
                 }

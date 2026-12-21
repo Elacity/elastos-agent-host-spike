@@ -370,6 +370,9 @@ fn direct_address_uris() -> &'static [&'static str] {
         "elastos:///peer?http://127.0.0.1:8080",
         "elastos://./peer:8080",
         "elastos:///peer@127.0.0.1",
+        "ELASTOS://peer/127.0.0.1:8080",
+        "Elastos://carrier/10.0.0.2:9/echo",
+        "ELASTOS://x/../peer/127.0.0.1:8080",
     ]
 }
 
@@ -525,6 +528,9 @@ async fn peer_and_carrier_uris_refuse_url_schemes_and_host_ports() {
         "elastos://./carrier/127.0.0.1:8080/echo",
         "elastos://./peer/http://example.invalid/x",
         "elastos:///peer?http://127.0.0.1:8080",
+        "ELASTOS://peer/127.0.0.1:8080",
+        "Elastos://carrier/10.0.0.2:9/echo",
+        "ELASTOS://x/../peer/127.0.0.1:8080",
     ] {
         let token = if uri.contains("carrier") {
             carrier_token.as_str()
@@ -601,6 +607,9 @@ async fn resource_invoke_on_remote_bridge_refuses_direct_addressing() {
         "elastos://./carrier/127.0.0.1:8080/echo",
         "elastos://./peer/http://example.invalid/x",
         "elastos:///peer?http://127.0.0.1:8080",
+        "ELASTOS://peer/127.0.0.1:8080",
+        "Elastos://carrier/10.0.0.2:9/echo",
+        "ELASTOS://x/../peer/127.0.0.1:8080",
     ] {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -1011,17 +1020,31 @@ fn resolve_feature_dep<'a>(deps: &'a [ManifestDep], name: &str) -> Option<&'a Ma
     deps.iter().find(|dep| dep.dep_key == name)
 }
 
-fn feature_forward(item: &str) -> (String, Option<String>) {
+struct FeatureForward {
+    dep_name: String,
+    feat: Option<String>,
+    explicit_dep: bool,
+}
+
+fn feature_forward(item: &str) -> FeatureForward {
     let item = item.trim();
-    let item = item.strip_prefix("dep:").unwrap_or(item);
+    let (explicit_dep_prefix, item) = match item.strip_prefix("dep:") {
+        Some(rest) => (true, rest.trim()),
+        None => (false, item),
+    };
     if let Some((dep, feat)) = item.split_once('/') {
         let dep = dep.strip_suffix('?').unwrap_or(dep);
-        (
-            dep.trim().to_string(),
-            Some(feat.trim().to_ascii_lowercase()),
-        )
+        FeatureForward {
+            dep_name: dep.trim().to_string(),
+            feat: Some(feat.trim().to_ascii_lowercase()),
+            explicit_dep: true,
+        }
     } else {
-        (item.to_string(), None)
+        FeatureForward {
+            dep_name: item.to_string(),
+            feat: None,
+            explicit_dep: explicit_dep_prefix,
+        }
     }
 }
 
@@ -1045,14 +1068,19 @@ fn collect_feature_hits(manifest: &toml::Value, deps: &[ManifestDep], hits: &mut
             let Some(text) = item.as_str() else {
                 panic!("Cargo.toml feature {feature_name} entries must be strings");
             };
-            let (dep_name, feat) = feature_forward(text);
-            let package = resolve_feature_dep(deps, &dep_name)
-                .map(|dep| dep.canonical_package.clone())
-                .unwrap_or_else(|| normalize_crate_name(&dep_name));
+            let forward = feature_forward(text);
+            // A bare feature item with no matching dependency key names a local
+            // Cargo feature, not a crate dependency. Removing this guard fails
+            // `census_manifest_distinguishes_local_feature_names_from_dependencies`.
+            let package = match resolve_feature_dep(deps, &forward.dep_name) {
+                Some(dep) => dep.canonical_package.clone(),
+                None if forward.explicit_dep => normalize_crate_name(&forward.dep_name),
+                None => continue,
+            };
             if forbidden_crates.contains(&package) {
                 push_unique(hits, package.clone());
             }
-            if let Some(feat) = feat {
+            if let Some(feat) = forward.feat {
                 for (crate_name, disallowed) in &forbidden_features {
                     if *crate_name == package && disallowed.contains(&feat.as_str()) {
                         push_unique(hits, format!("{package}:{feat}"));
@@ -3396,6 +3424,52 @@ fn census_manifest_sees_case_preserving_feature_forward() {
     assert!(
         !hits.iter().any(|hit| hit == "serde:net" || hit == "serde"),
         "MyTokio/net must not resolve through the case-folded MYTOKIO key, got {hits:?}"
+    );
+}
+
+/// A local Cargo feature whose name happens to match a forbidden crate must
+/// not trigger a dependency finding when no such dependency is declared.
+/// Failing-first: `census_manifest_distinguishes_local_feature_names_from_dependencies`.
+#[test]
+fn census_manifest_distinguishes_local_feature_names_from_dependencies() {
+    let local_only = concat!(
+        "[dependencies]\n",
+        "serde = \"1\"\n",
+        "\n[features]\n",
+        "hyper = []\n",
+        "reqwest = []\n",
+        "default = [\"hyper\", \"reqwest\"]\n",
+    );
+    assert!(
+        manifest_hits(local_only).is_empty(),
+        "local feature names without matching dependencies must not hit, got {:?}",
+        manifest_hits(local_only)
+    );
+
+    let explicit_dep = "[features]\ndefault = [\"dep:hyper\"]\n";
+    assert_eq!(
+        manifest_hits(explicit_dep),
+        vec!["hyper"],
+        "dep:hyper is an explicit dependency reference"
+    );
+
+    let forwarded_dep = "[features]\ndefault = [\"tokio/net\"]\n";
+    assert_eq!(
+        manifest_hits(forwarded_dep),
+        vec!["tokio:net"],
+        "tokio/net is an explicit dependency feature forward"
+    );
+
+    let optional_dep = concat!(
+        "[dependencies]\n",
+        "client = { package = \"hyper\", version = \"1\", optional = true }\n",
+        "\n[features]\n",
+        "default = [\"client\"]\n",
+    );
+    assert_eq!(
+        manifest_hits(optional_dep),
+        vec!["hyper"],
+        "declared optional dependency referenced by feature must still hit"
     );
 }
 

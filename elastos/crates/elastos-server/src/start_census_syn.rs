@@ -14,8 +14,8 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Arm, Attribute, Expr, Field, FieldValue, File, FnArg, ForeignItem, ImplItem, Item, ItemMod,
-    Lit, Local, Macro, Meta, Pat, Stmt, TraitItem, UseTree, Variant,
+    Arm, Attribute, Expr, Field, FieldPat, FieldValue, File, FnArg, ForeignItem, ImplItem, Item,
+    ItemMod, Lit, Local, Macro, Meta, Pat, Stmt, TraitItem, UseTree, Variant,
 };
 
 use super::{resolve_module_files, unparsed_module, unresolved_include, ModDir};
@@ -223,23 +223,7 @@ pub(super) fn test_item_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     }
     let mut ranges = TestRanges { ranges: Vec::new() };
     ranges.visit_file(&file);
-    for range in &mut ranges.ranges {
-        extend_trailing_comma(text, range);
-    }
     ranges.ranges
-}
-
-fn extend_trailing_comma(text: &str, range: &mut std::ops::Range<usize>) {
-    // syn spans stop before the comma. Leaving that comma after a blanked
-    // `#[cfg(test)]` field fails `test_item_filter_uses_field_and_module_boundaries`.
-    let bytes = text.as_bytes();
-    let mut i = range.end.min(bytes.len());
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b',' {
-        range.end = i + 1;
-    }
 }
 
 pub(super) fn without_test_items(text: &str) -> String {
@@ -272,6 +256,47 @@ impl TestRanges {
     fn take(&mut self, span: proc_macro2::Span, attrs: &[Attribute]) {
         self.ranges.push(span_with_attrs(span, attrs));
     }
+
+    /// Extend a removed test-only element through its parsed trailing
+    /// punctuation token so comments between the element and `,` or `;`
+    /// never leave an orphan token behind. Deleting this fails
+    /// `test_item_filter_reparses_after_comment_before_trailing_comma`.
+    fn take_with_punct<P: Spanned>(
+        &mut self,
+        span: proc_macro2::Span,
+        attrs: &[Attribute],
+        punct: Option<&P>,
+    ) {
+        let mut range = span_with_attrs(span, attrs);
+        if let Some(punct) = punct {
+            extend_range(&mut range, punct.span());
+        }
+        self.ranges.push(range);
+    }
+
+    fn visit_punctuated<'ast, T, FAttrs, FVisit>(
+        &mut self,
+        list: &'ast Punctuated<T, syn::Token![,]>,
+        get_attrs: FAttrs,
+        mut visit_elem: FVisit,
+    ) where
+        T: Spanned,
+        FAttrs: Fn(&'ast T) -> &'ast [Attribute],
+        FVisit: FnMut(&mut Self, &'ast T),
+    {
+        for pair in list.pairs() {
+            let (elem, comma) = match pair {
+                syn::punctuated::Pair::Punctuated(elem, comma) => (elem, Some(comma)),
+                syn::punctuated::Pair::End(elem) => (elem, None),
+            };
+            let attrs = get_attrs(elem);
+            if attrs_are_test_only(attrs) {
+                self.take_with_punct(elem.span(), attrs, comma);
+            } else {
+                visit_elem(self, elem);
+            }
+        }
+    }
 }
 
 impl Visit<'_> for TestRanges {
@@ -282,6 +307,56 @@ impl Visit<'_> for TestRanges {
             return;
         }
         visit::visit_item(self, item);
+    }
+
+    fn visit_item_enum(&mut self, item: &syn::ItemEnum) {
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_visibility(&item.vis);
+        self.visit_ident(&item.ident);
+        self.visit_generics(&item.generics);
+        self.visit_punctuated(
+            &item.variants,
+            |variant| &variant.attrs,
+            visit::visit_variant,
+        );
+    }
+
+    fn visit_fields_named(&mut self, fields: &syn::FieldsNamed) {
+        self.visit_punctuated(&fields.named, |field| &field.attrs, visit::visit_field);
+    }
+
+    fn visit_fields_unnamed(&mut self, fields: &syn::FieldsUnnamed) {
+        self.visit_punctuated(&fields.unnamed, |field| &field.attrs, visit::visit_field);
+    }
+
+    fn visit_signature(&mut self, sig: &syn::Signature) {
+        self.visit_generics(&sig.generics);
+        self.visit_punctuated(&sig.inputs, fn_arg_attrs, visit::visit_fn_arg);
+        if let Some(variadic) = &sig.variadic {
+            if attrs_are_test_only(&variadic.attrs) {
+                self.take_with_punct(variadic.span(), &variadic.attrs, variadic.comma.as_ref());
+            } else {
+                self.visit_variadic(variadic);
+            }
+        }
+        self.visit_return_type(&sig.output);
+    }
+
+    fn visit_type_bare_fn(&mut self, ty: &syn::TypeBareFn) {
+        if let Some(lifetimes) = &ty.lifetimes {
+            self.visit_bound_lifetimes(lifetimes);
+        }
+        self.visit_punctuated(&ty.inputs, |arg| &arg.attrs, visit::visit_bare_fn_arg);
+        if let Some(variadic) = &ty.variadic {
+            if attrs_are_test_only(&variadic.attrs) {
+                self.take_with_punct(variadic.span(), &variadic.attrs, variadic.comma.as_ref());
+            } else {
+                self.visit_bare_variadic(variadic);
+            }
+        }
+        self.visit_return_type(&ty.output);
     }
 
     fn visit_impl_item(&mut self, item: &ImplItem) {
@@ -328,10 +403,7 @@ impl Visit<'_> for TestRanges {
     }
 
     fn visit_fn_arg(&mut self, arg: &FnArg) {
-        let attrs = match arg {
-            FnArg::Receiver(recv) => recv.attrs.as_slice(),
-            FnArg::Typed(pat) => pat.attrs.as_slice(),
-        };
+        let attrs = fn_arg_attrs(arg);
         if attrs_are_test_only(attrs) {
             self.take(arg.span(), attrs);
             return;
@@ -348,18 +420,26 @@ impl Visit<'_> for TestRanges {
     }
 
     fn visit_stmt(&mut self, stmt: &Stmt) {
-        if let Stmt::Macro(mac) = stmt {
-            if attrs_are_test_only(&mac.attrs) {
-                self.take(stmt.span(), &mac.attrs);
+        match stmt {
+            Stmt::Macro(mac) if attrs_are_test_only(&mac.attrs) => {
+                self.take_with_punct(stmt.span(), &mac.attrs, mac.semi_token.as_ref());
                 return;
             }
+            Stmt::Expr(expr, semi) => {
+                let attrs = expr_attrs(expr);
+                if attrs_are_test_only(attrs) {
+                    self.take_with_punct(expr.span(), attrs, semi.as_ref());
+                    return;
+                }
+            }
+            _ => {}
         }
         visit::visit_stmt(self, stmt);
     }
 
     fn visit_arm(&mut self, arm: &Arm) {
         if attrs_are_test_only(&arm.attrs) {
-            self.take(arm.span(), &arm.attrs);
+            self.take_with_punct(arm.span(), &arm.attrs, arm.comma.as_ref());
             return;
         }
         visit::visit_arm(self, arm);
@@ -374,6 +454,65 @@ impl Visit<'_> for TestRanges {
         visit::visit_expr(self, expr);
     }
 
+    fn visit_expr_array(&mut self, expr: &syn::ExprArray) {
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_punctuated(&expr.elems, expr_attrs, visit::visit_expr);
+    }
+
+    fn visit_expr_call(&mut self, expr: &syn::ExprCall) {
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_expr(&expr.func);
+        self.visit_punctuated(&expr.args, expr_attrs, visit::visit_expr);
+    }
+
+    fn visit_expr_method_call(&mut self, expr: &syn::ExprMethodCall) {
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_expr(&expr.receiver);
+        if let Some(turbofish) = &expr.turbofish {
+            self.visit_angle_bracketed_generic_arguments(turbofish);
+        }
+        self.visit_punctuated(&expr.args, expr_attrs, visit::visit_expr);
+    }
+
+    fn visit_expr_tuple(&mut self, expr: &syn::ExprTuple) {
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_punctuated(&expr.elems, expr_attrs, visit::visit_expr);
+    }
+
+    fn visit_expr_struct(&mut self, expr: &syn::ExprStruct) {
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        if let Some(qself) = &expr.qself {
+            self.visit_qself(qself);
+        }
+        self.visit_path(&expr.path);
+        self.visit_punctuated(&expr.fields, |field| &field.attrs, visit::visit_field_value);
+        if let Some(rest) = &expr.rest {
+            self.visit_expr(rest);
+        }
+    }
+
+    fn visit_expr_closure(&mut self, expr: &syn::ExprClosure) {
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
+        }
+        if let Some(lifetimes) = &expr.lifetimes {
+            self.visit_bound_lifetimes(lifetimes);
+        }
+        self.visit_punctuated(&expr.inputs, pat_attrs, visit::visit_pat);
+        self.visit_return_type(&expr.output);
+        self.visit_expr(&expr.body);
+    }
+
     fn visit_pat(&mut self, pat: &Pat) {
         let attrs = pat_attrs(pat);
         if attrs_are_test_only(attrs) {
@@ -383,12 +522,66 @@ impl Visit<'_> for TestRanges {
         visit::visit_pat(self, pat);
     }
 
+    fn visit_pat_slice(&mut self, pat: &syn::PatSlice) {
+        for attr in &pat.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_punctuated(&pat.elems, pat_attrs, visit::visit_pat);
+    }
+
+    fn visit_pat_tuple(&mut self, pat: &syn::PatTuple) {
+        for attr in &pat.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_punctuated(&pat.elems, pat_attrs, visit::visit_pat);
+    }
+
+    fn visit_pat_tuple_struct(&mut self, pat: &syn::PatTupleStruct) {
+        for attr in &pat.attrs {
+            self.visit_attribute(attr);
+        }
+        if let Some(qself) = &pat.qself {
+            self.visit_qself(qself);
+        }
+        self.visit_path(&pat.path);
+        self.visit_punctuated(&pat.elems, pat_attrs, visit::visit_pat);
+    }
+
+    fn visit_pat_struct(&mut self, pat: &syn::PatStruct) {
+        for attr in &pat.attrs {
+            self.visit_attribute(attr);
+        }
+        if let Some(qself) = &pat.qself {
+            self.visit_qself(qself);
+        }
+        self.visit_path(&pat.path);
+        self.visit_punctuated(&pat.fields, |field| &field.attrs, visit::visit_field_pat);
+        if let Some(rest) = &pat.rest {
+            self.visit_pat_rest(rest);
+        }
+    }
+
     fn visit_field_value(&mut self, field: &FieldValue) {
         if attrs_are_test_only(&field.attrs) {
             self.take(field.span(), &field.attrs);
             return;
         }
         visit::visit_field_value(self, field);
+    }
+
+    fn visit_field_pat(&mut self, field: &FieldPat) {
+        if attrs_are_test_only(&field.attrs) {
+            self.take(field.span(), &field.attrs);
+            return;
+        }
+        visit::visit_field_pat(self, field);
+    }
+}
+
+fn fn_arg_attrs(arg: &FnArg) -> &[Attribute] {
+    match arg {
+        FnArg::Receiver(recv) => recv.attrs.as_slice(),
+        FnArg::Typed(pat) => pat.attrs.as_slice(),
     }
 }
 
@@ -411,15 +604,19 @@ fn path_is(path: &syn::Path, name: &str) -> bool {
 fn span_with_attrs(span: proc_macro2::Span, attrs: &[Attribute]) -> std::ops::Range<usize> {
     let mut range = span.byte_range();
     for attr in attrs {
-        let attr_range = attr.span().byte_range();
-        if attr_range.start < range.start {
-            range.start = attr_range.start;
-        }
-        if attr_range.end > range.end {
-            range.end = attr_range.end;
-        }
+        extend_range(&mut range, attr.span());
     }
     range
+}
+
+fn extend_range(range: &mut std::ops::Range<usize>, span: proc_macro2::Span) {
+    let extra = span.byte_range();
+    if extra.start < range.start {
+        range.start = extra.start;
+    }
+    if extra.end > range.end {
+        range.end = extra.end;
+    }
 }
 
 fn attrs_are_test_only(attrs: &[Attribute]) -> bool {
