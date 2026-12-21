@@ -502,6 +502,8 @@ pub trait AsyncRuntime {
 pub struct SyncFrameReader<R> {
     inner: R,
     buf: TimestampedReadBuf<std::time::Instant>,
+    last_peak_len: usize,
+    last_peak_cap: usize,
 }
 
 impl<R: FrameRead> SyncFrameReader<R> {
@@ -509,7 +511,19 @@ impl<R: FrameRead> SyncFrameReader<R> {
         Self {
             inner,
             buf: TimestampedReadBuf::new(),
+            last_peak_len: 0,
+            last_peak_cap: 0,
         }
+    }
+
+    /// Peak length of the per-frame accumulation buffer from the last read.
+    pub fn last_frame_peak_len(&self) -> usize {
+        self.last_peak_len
+    }
+
+    /// Peak capacity of the per-frame accumulation buffer from the last read.
+    pub fn last_frame_peak_capacity(&self) -> usize {
+        self.last_peak_cap
     }
 
     pub fn chunk_at(&self) -> Option<std::time::Instant> {
@@ -567,6 +581,8 @@ impl<R: FrameRead> SyncFrameReader<R> {
 pub struct AsyncFrameReader<R, I> {
     inner: R,
     buf: TimestampedReadBuf<I>,
+    last_peak_len: usize,
+    last_peak_cap: usize,
 }
 
 impl<R: AsyncRead + Unpin, I: FrameInstant> AsyncFrameReader<R, I> {
@@ -574,7 +590,19 @@ impl<R: AsyncRead + Unpin, I: FrameInstant> AsyncFrameReader<R, I> {
         Self {
             inner,
             buf: TimestampedReadBuf::new(),
+            last_peak_len: 0,
+            last_peak_cap: 0,
         }
+    }
+
+    /// Peak length of the per-frame accumulation buffer from the last read.
+    pub fn last_frame_peak_len(&self) -> usize {
+        self.last_peak_len
+    }
+
+    /// Peak capacity of the per-frame accumulation buffer from the last read.
+    pub fn last_frame_peak_capacity(&self) -> usize {
+        self.last_peak_cap
     }
 
     pub fn chunk_at(&self) -> Option<I> {
@@ -651,6 +679,8 @@ struct FrameAccum {
     bytes: Vec<u8>,
     pending_cr: bool,
     too_large: bool,
+    peak_len: usize,
+    peak_cap: usize,
 }
 
 impl FrameAccum {
@@ -659,7 +689,14 @@ impl FrameAccum {
             bytes: Vec::new(),
             pending_cr: false,
             too_large: false,
+            peak_len: 0,
+            peak_cap: 0,
         }
+    }
+
+    fn note_peak(&mut self) {
+        self.peak_len = self.peak_len.max(self.bytes.len());
+        self.peak_cap = self.peak_cap.max(self.bytes.capacity());
     }
 
     fn take(&mut self, available: &[u8], policy: &FramePolicy) -> (usize, TakeStep) {
@@ -686,6 +723,7 @@ impl FrameAccum {
             );
         }
         if self.bytes.len().saturating_add(take) > policy.max_bytes {
+            self.note_peak();
             self.too_large = true;
             self.bytes = Vec::new();
             return match policy.oversize_policy {
@@ -703,6 +741,7 @@ impl FrameAccum {
         let need = self.bytes.len() + take;
         reserve_frame(&mut self.bytes, need, policy.max_bytes);
         self.bytes.extend_from_slice(&available[..take]);
+        self.note_peak();
         if newline.is_some() {
             (
                 take,
@@ -714,14 +753,30 @@ impl FrameAccum {
     }
 
     fn take_payload(&mut self, available: &[u8], policy: &FramePolicy) -> (usize, TakeStep) {
+        if self.too_large {
+            if available.is_empty() {
+                return (0, TakeStep::NeedMore);
+            }
+            let newline = available.iter().position(|&b| b == b'\n');
+            let take = newline.map_or(available.len(), |i| i + 1);
+            return (
+                take,
+                if newline.is_some() {
+                    TakeStep::Done(FrameOutcome::TooLarge)
+                } else {
+                    TakeStep::NeedMore
+                },
+            );
+        }
         if self.pending_cr {
             if available.is_empty() {
                 if self.bytes.len() >= policy.max_bytes {
-                    return self.oversize(policy, 0);
+                    return self.oversize(policy, 0, false);
                 }
                 let need = self.bytes.len() + 1;
                 reserve_frame(&mut self.bytes, need, policy.max_bytes);
                 self.bytes.push(b'\r');
+                self.note_peak();
                 self.pending_cr = false;
                 return (0, TakeStep::Done(FrameOutcome::Incomplete));
             }
@@ -733,11 +788,14 @@ impl FrameAccum {
                 );
             }
             if self.bytes.len() >= policy.max_bytes {
-                return self.oversize(policy, 0);
+                let newline = available.iter().position(|&b| b == b'\n');
+                let take = newline.map_or(available.len(), |i| i + 1);
+                return self.oversize(policy, take, newline.is_some());
             }
             let need = self.bytes.len() + 1;
             reserve_frame(&mut self.bytes, need, policy.max_bytes);
             self.bytes.push(b'\r');
+            self.note_peak();
             self.pending_cr = false;
         }
         if available.is_empty() {
@@ -750,10 +808,11 @@ impl FrameAccum {
             }
             let pending = self.bytes.len().saturating_add(payload_end);
             if pending > policy.max_bytes {
-                return self.oversize(policy, nl + 1);
+                return self.oversize(policy, nl + 1, true);
             }
             reserve_frame(&mut self.bytes, pending, policy.max_bytes);
             self.bytes.extend_from_slice(&available[..payload_end]);
+            self.note_peak();
             (
                 nl + 1,
                 TakeStep::Done(FrameOutcome::Frame(std::mem::take(&mut self.bytes))),
@@ -766,11 +825,12 @@ impl FrameAccum {
             }
             let pending = self.bytes.len().saturating_add(payload.len());
             if pending > policy.max_bytes {
-                return self.oversize(policy, available.len());
+                return self.oversize(policy, available.len(), false);
             }
             if pending > self.bytes.len() {
                 reserve_frame(&mut self.bytes, pending, policy.max_bytes);
                 self.bytes.extend_from_slice(payload);
+                self.note_peak();
             }
             if hold_cr {
                 self.pending_cr = true;
@@ -779,18 +839,26 @@ impl FrameAccum {
         }
     }
 
-    fn oversize(&mut self, policy: &FramePolicy, consume_if_draining: usize) -> (usize, TakeStep) {
+    fn oversize(
+        &mut self,
+        policy: &FramePolicy,
+        consume_if_draining: usize,
+        saw_newline: bool,
+    ) -> (usize, TakeStep) {
+        self.note_peak();
         self.too_large = true;
+        self.pending_cr = false;
         self.bytes = Vec::new();
         match policy.oversize_policy {
             OversizePolicy::FailImmediately => (0, TakeStep::Done(FrameOutcome::TooLarge)),
-            OversizePolicy::DrainToNewline => {
-                if consume_if_draining > 0 {
-                    (consume_if_draining, TakeStep::Done(FrameOutcome::TooLarge))
+            OversizePolicy::DrainToNewline => (
+                consume_if_draining,
+                if saw_newline {
+                    TakeStep::Done(FrameOutcome::TooLarge)
                 } else {
-                    (0, TakeStep::NeedMore)
-                }
-            }
+                    TakeStep::NeedMore
+                },
+            ),
         }
     }
 
@@ -811,13 +879,25 @@ fn next_frame_sync<R: FrameRead>(
     exchange_deadline: Option<std::time::Instant>,
 ) -> FrameOutcome {
     let mut accum = FrameAccum::new();
+    let outcome = read_frame_sync(reader, policy, exchange_deadline, &mut accum);
+    reader.last_peak_len = accum.peak_len;
+    reader.last_peak_cap = accum.peak_cap;
+    outcome
+}
+
+fn read_frame_sync<R: FrameRead>(
+    reader: &mut SyncFrameReader<R>,
+    policy: &FramePolicy,
+    exchange_deadline: Option<std::time::Instant>,
+    accum: &mut FrameAccum,
+) -> FrameOutcome {
     let mut started_at = if reader.buf.buffered_len() > 0 {
         reader.buf.chunk_at()
     } else {
         None
     };
     if complete_frame_in_buffer(&reader.buf, policy) {
-        return drain_complete_sync(reader, policy, &mut accum);
+        return drain_complete_sync(reader, policy, accum);
     }
     let mut deadline = frame_deadline(started_at, policy, exchange_deadline);
     loop {
@@ -945,13 +1025,30 @@ where
     A: AsyncRuntime<Instant = I>,
 {
     let mut accum = FrameAccum::new();
+    let outcome = read_frame_async::<R, I, A>(reader, policy, exchange_deadline, &mut accum).await;
+    reader.last_peak_len = accum.peak_len;
+    reader.last_peak_cap = accum.peak_cap;
+    outcome
+}
+
+async fn read_frame_async<R, I, A>(
+    reader: &mut AsyncFrameReader<R, I>,
+    policy: &FramePolicy,
+    exchange_deadline: Option<I>,
+    accum: &mut FrameAccum,
+) -> FrameOutcome
+where
+    R: AsyncRead + Unpin,
+    I: FrameInstant,
+    A: AsyncRuntime<Instant = I>,
+{
     let mut started_at = if reader.buf.buffered_len() > 0 {
         reader.buf.chunk_at()
     } else {
         None
     };
     if complete_frame_in_buffer(&reader.buf, policy) {
-        return drain_complete_async(reader, policy, &mut accum);
+        return drain_complete_async(reader, policy, accum);
     }
     let mut deadline = frame_deadline(started_at, policy, exchange_deadline);
     loop {
@@ -987,8 +1084,8 @@ where
         {
             return FrameOutcome::Timeout;
         }
-        let available = reader.buf.available().to_vec();
-        let (take, step) = accum.take(&available, policy);
+        let available = reader.buf.available();
+        let (take, step) = accum.take(available, policy);
         if take > 0 {
             reader.buf.consume(take);
         }
@@ -1005,8 +1102,8 @@ fn drain_complete_async<R, I: Copy>(
     accum: &mut FrameAccum,
 ) -> FrameOutcome {
     loop {
-        let available = reader.buf.available().to_vec();
-        let (take, step) = accum.take(&available, policy);
+        let available = reader.buf.available();
+        let (take, step) = accum.take(available, policy);
         if take > 0 {
             reader.buf.consume(take);
         }
@@ -1035,10 +1132,10 @@ where
         if deadline.is_some_and(|at| I::now() >= at) {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
         }
-        let mut tmp = [0u8; READ_BUF_BYTES];
         let read = {
             let inner = &mut reader.inner;
-            let fut = std::future::poll_fn(|cx| inner.poll_read(cx, &mut tmp));
+            let buf = &mut reader.buf.buf[..];
+            let fut = std::future::poll_fn(|cx| inner.poll_read(cx, buf));
             match deadline {
                 Some(at) => match A::timeout_at(at, fut).await {
                     Ok(result) => result,
@@ -1054,7 +1151,6 @@ where
             }
             Ok(n) => {
                 let at = I::now();
-                reader.buf.buf[..n].copy_from_slice(&tmp[..n]);
                 if deadline.is_some_and(|limit| at >= limit) {
                     reader.buf.store_chunk(n, at);
                     return Err(io::Error::from(io::ErrorKind::TimedOut));
@@ -1105,31 +1201,30 @@ where
     let mut work = std::pin::pin!(work);
     let mut interrupts = 0u32;
     loop {
-        let mut tmp = [0u8; READ_BUF_BYTES];
-        let read = std::future::poll_fn(|cx| match reader.inner.poll_read(cx, &mut tmp) {
-            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
-                if let Poll::Ready(out) = work.as_mut().poll(cx) {
-                    Poll::Ready(WatchEvent::Done(out))
-                } else {
-                    Poll::Ready(WatchEvent::Read(Err(error)))
+        let read = {
+            let inner = &mut reader.inner;
+            let buf = &mut reader.buf.buf[..];
+            std::future::poll_fn(|cx| match inner.poll_read(cx, buf) {
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                    if let Poll::Ready(out) = work.as_mut().poll(cx) {
+                        Poll::Ready(WatchEvent::Done(out))
+                    } else {
+                        Poll::Ready(WatchEvent::Read(Err(error)))
+                    }
                 }
-            }
-            Poll::Ready(Ok(n)) => {
-                if n > 0 {
-                    reader.buf.buf[..n].copy_from_slice(&tmp[..n]);
+                Poll::Ready(Ok(n)) => Poll::Ready(WatchEvent::Read(Ok(n))),
+                Poll::Ready(Err(error)) => Poll::Ready(WatchEvent::Read(Err(error))),
+                Poll::Pending => {
+                    if let Poll::Ready(out) = work.as_mut().poll(cx) {
+                        Poll::Ready(WatchEvent::Done(out))
+                    } else {
+                        Poll::Pending
+                    }
                 }
-                Poll::Ready(WatchEvent::Read(Ok(n)))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(WatchEvent::Read(Err(error))),
-            Poll::Pending => {
-                if let Poll::Ready(out) = work.as_mut().poll(cx) {
-                    Poll::Ready(WatchEvent::Done(out))
-                } else {
-                    Poll::Pending
-                }
-            }
-        });
-        match read.await {
+            })
+            .await
+        };
+        match read {
             WatchEvent::Done(out) => return out,
             WatchEvent::Read(Ok(0)) => {
                 reader.buf.latch_eof();
@@ -1331,37 +1426,280 @@ mod tests {
         });
     }
 
+    struct ChunkedSource {
+        chunks: Vec<Vec<u8>>,
+        index: usize,
+    }
+
+    impl ChunkedSource {
+        fn new(chunks: Vec<Vec<u8>>) -> Self {
+            Self { chunks, index: 0 }
+        }
+    }
+
+    impl Read for ChunkedSource {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while self.index < self.chunks.len() {
+                let chunk = &self.chunks[self.index];
+                if chunk.is_empty() {
+                    self.index += 1;
+                    continue;
+                }
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                if n == chunk.len() {
+                    self.index += 1;
+                } else {
+                    self.chunks[self.index] = chunk[n..].to_vec();
+                }
+                return Ok(n);
+            }
+            Ok(0)
+        }
+    }
+
+    impl FrameRead for ChunkedSource {
+        fn wait_readable(&mut self, _deadline: Option<std::time::Instant>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsyncRead for ChunkedSource {
+        fn poll_read(&mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(self.read(buf))
+        }
+    }
+
+    struct MatrixStep {
+        outcome: FrameOutcome,
+        peak_len: usize,
+        peak_cap: usize,
+        buffered_len: usize,
+    }
+
+    fn all_policy_combinations(max_bytes: usize) -> Vec<FramePolicy> {
+        let mut policies = Vec::with_capacity(8);
+        for cap_mode in [CapMode::WireIncludingNewline, CapMode::PayloadExcludingCrlf] {
+            for idle_policy in [
+                IdlePolicy::WaitWithoutDeadline,
+                IdlePolicy::UseFrameDeadline,
+            ] {
+                for oversize_policy in [
+                    OversizePolicy::FailImmediately,
+                    OversizePolicy::DrainToNewline,
+                ] {
+                    policies.push(FramePolicy {
+                        max_bytes,
+                        cap_mode,
+                        frame_timeout: Duration::from_millis(200),
+                        idle_policy,
+                        oversize_policy,
+                    });
+                }
+            }
+        }
+        policies
+    }
+
+    fn assert_shared_conformance_matrix(
+        run: impl Fn(&FramePolicy, Vec<Vec<u8>>, usize) -> Vec<MatrixStep>,
+    ) {
+        for max_bytes in [MAX, 30] {
+            let policies = all_policy_combinations(max_bytes);
+            assert_eq!(policies.len(), 8);
+            for policy in policies {
+                let expected_ok: &[u8] = match policy.cap_mode {
+                    CapMode::WireIncludingNewline => b"ok\n",
+                    CapMode::PayloadExcludingCrlf => b"ok",
+                };
+                let expected_empty: &[u8] = match policy.cap_mode {
+                    CapMode::WireIncludingNewline => b"\n",
+                    CapMode::PayloadExcludingCrlf => b"",
+                };
+
+                // Exact-cap frame followed by another frame in the same chunk.
+                // Capacity is asserted independently of buffered_len.
+                let mut exact = vec![
+                    b'a';
+                    if policy.cap_mode == CapMode::WireIncludingNewline {
+                        policy.max_bytes - 1
+                    } else {
+                        policy.max_bytes
+                    }
+                ];
+                exact.extend_from_slice(b"\nok\n");
+                let steps = run(&policy, vec![exact], 3);
+                match &steps[0].outcome {
+                    FrameOutcome::Frame(frame) => {
+                        assert_eq!(frame.len(), policy.max_bytes, "policy {policy:?}");
+                        assert!(
+                            frame.capacity() <= policy.max_bytes,
+                            "capacity {} exceeded max {} for policy {policy:?}",
+                            frame.capacity(),
+                            policy.max_bytes
+                        );
+                    }
+                    other => panic!("exact frame refused: {other:?} policy {policy:?}"),
+                }
+                assert_eq!(steps[0].peak_len, policy.max_bytes, "policy {policy:?}");
+                assert!(
+                    steps[0].peak_cap <= policy.max_bytes,
+                    "peak capacity {} exceeded max {} for policy {policy:?}",
+                    steps[0].peak_cap,
+                    policy.max_bytes
+                );
+                assert!(steps[0].peak_cap >= steps[0].peak_len, "policy {policy:?}");
+                assert_eq!(steps[0].buffered_len, 3, "policy {policy:?}");
+                assert_eq!(
+                    steps[1].outcome,
+                    FrameOutcome::Frame(expected_ok.to_vec()),
+                    "policy {policy:?}"
+                );
+                assert_eq!(steps[1].buffered_len, 0, "policy {policy:?}");
+                assert_eq!(steps[2].outcome, FrameOutcome::Eof, "policy {policy:?}");
+
+                if policy.cap_mode == CapMode::PayloadExcludingCrlf {
+                    // Exact-cap CRLF in one chunk and split across chunks.
+                    let mut crlf = vec![b'a'; policy.max_bytes];
+                    crlf.extend_from_slice(b"\r\nok\r\n");
+                    let steps = run(&policy, vec![crlf], 3);
+                    match &steps[0].outcome {
+                        FrameOutcome::Frame(frame) => {
+                            assert_eq!(frame.len(), policy.max_bytes, "crlf policy {policy:?}");
+                            assert!(
+                                frame.capacity() <= policy.max_bytes,
+                                "crlf capacity {} > {} for policy {policy:?}",
+                                frame.capacity(),
+                                policy.max_bytes
+                            );
+                        }
+                        other => panic!("crlf exact refused: {other:?} policy {policy:?}"),
+                    }
+                    assert_eq!(steps[0].peak_len, policy.max_bytes);
+                    assert!(steps[0].peak_cap <= policy.max_bytes);
+                    assert_eq!(steps[0].buffered_len, 4);
+                    assert_eq!(steps[1].outcome, FrameOutcome::Frame(b"ok".to_vec()));
+                    assert_eq!(steps[2].outcome, FrameOutcome::Eof);
+
+                    let mut split_head = vec![b'a'; policy.max_bytes];
+                    split_head.push(b'\r');
+                    let steps = run(&policy, vec![split_head, b"\nok\n".to_vec()], 3);
+                    match &steps[0].outcome {
+                        FrameOutcome::Frame(frame) => {
+                            assert_eq!(frame.len(), policy.max_bytes, "split policy {policy:?}");
+                            assert!(frame.capacity() <= policy.max_bytes);
+                        }
+                        other => panic!("split crlf refused: {other:?} policy {policy:?}"),
+                    }
+                    assert_eq!(steps[0].peak_len, policy.max_bytes);
+                    assert!(steps[0].peak_cap <= policy.max_bytes);
+                    assert_eq!(steps[1].outcome, FrameOutcome::Frame(b"ok".to_vec()));
+                    assert_eq!(steps[2].outcome, FrameOutcome::Eof);
+                }
+
+                // Multi-chunk oversize: accumulates max_bytes - 4, then exceeds cap
+                // in chunk 2 before the newline arrives in chunk 3.
+                let head_len = policy.max_bytes - 4;
+                let chunks = vec![vec![b'a'; head_len], vec![b'b'; 8], b"cccc\nok\n".to_vec()];
+                let count = if policy.oversize_policy == OversizePolicy::DrainToNewline {
+                    3
+                } else {
+                    1
+                };
+                let steps = run(&policy, chunks, count);
+                assert_eq!(
+                    steps[0].outcome,
+                    FrameOutcome::TooLarge,
+                    "multi-chunk oversize policy {policy:?}"
+                );
+                assert_eq!(
+                    steps[0].peak_len, head_len,
+                    "peak_len should record accumulation before oversize for policy {policy:?}"
+                );
+                assert!(
+                    steps[0].peak_cap <= policy.max_bytes,
+                    "oversize peak cap {} > {} for policy {policy:?}",
+                    steps[0].peak_cap,
+                    policy.max_bytes
+                );
+                assert!(steps[0].peak_cap >= steps[0].peak_len);
+                match policy.oversize_policy {
+                    OversizePolicy::DrainToNewline => {
+                        assert_eq!(
+                            steps[1].outcome,
+                            FrameOutcome::Frame(expected_ok.to_vec()),
+                            "drain must resume at follow-on frame for policy {policy:?}"
+                        );
+                        assert_eq!(steps[2].outcome, FrameOutcome::Eof);
+                    }
+                    OversizePolicy::FailImmediately => {
+                        assert!(
+                            steps[0].buffered_len > 0,
+                            "FailImmediately must not drain offending chunk for policy {policy:?}"
+                        );
+                    }
+                }
+
+                if policy.cap_mode == CapMode::PayloadExcludingCrlf {
+                    // Split-CR oversize: pending CR at max_bytes followed by non-LF.
+                    let mut split_over = vec![b'a'; policy.max_bytes];
+                    split_over.push(b'\r');
+                    let chunks = vec![split_over, b"x".to_vec(), b"yy\nok\n".to_vec()];
+                    let count = if policy.oversize_policy == OversizePolicy::DrainToNewline {
+                        3
+                    } else {
+                        1
+                    };
+                    let steps = run(&policy, chunks, count);
+                    assert_eq!(steps[0].outcome, FrameOutcome::TooLarge);
+                    assert_eq!(steps[0].peak_len, policy.max_bytes);
+                    assert!(steps[0].peak_cap <= policy.max_bytes);
+                    if policy.oversize_policy == OversizePolicy::DrainToNewline {
+                        assert_eq!(
+                            steps[1].outcome,
+                            FrameOutcome::Frame(b"ok".to_vec()),
+                            "split-CR drain must resume at follow-on frame for policy {policy:?}"
+                        );
+                        assert_eq!(steps[2].outcome, FrameOutcome::Eof);
+                    } else {
+                        assert!(steps[0].buffered_len > 0);
+                    }
+                }
+
+                // Clean EOF, incomplete frame, and empty line.
+                let eof = run(&policy, Vec::new(), 1);
+                assert_eq!(eof[0].outcome, FrameOutcome::Eof);
+                assert_eq!(eof[0].peak_len, 0);
+                assert_eq!(eof[0].peak_cap, 0);
+
+                let incomplete = run(&policy, vec![b"{".to_vec()], 1);
+                assert_eq!(incomplete[0].outcome, FrameOutcome::Incomplete);
+                assert_eq!(incomplete[0].peak_len, 1);
+                assert!(incomplete[0].peak_cap <= policy.max_bytes);
+
+                let empty = run(&policy, vec![b"\n".to_vec()], 2);
+                assert_eq!(
+                    empty[0].outcome,
+                    FrameOutcome::Frame(expected_empty.to_vec())
+                );
+                assert_eq!(empty[1].outcome, FrameOutcome::Eof);
+            }
+        }
+    }
+
     #[test]
     fn bounded_line_conformance_matrix() {
-        for policy in [wire_policy(), payload_policy()] {
-            let mut exact = vec![
-                b'a';
-                policy.max_bytes.saturating_sub(
-                    if policy.cap_mode == CapMode::WireIncludingNewline {
-                        1
-                    } else {
-                        0
-                    },
-                )
-            ];
-            if policy.cap_mode == CapMode::PayloadExcludingCrlf {
-                exact = vec![b'a'; policy.max_bytes];
-            }
-            exact.push(b'\n');
-            let mut reader = SyncFrameReader::new(Cursor::new(exact.clone()));
-            match reader.next_frame(&policy) {
-                FrameOutcome::Frame(frame) => {
-                    assert!(frame.len() <= policy.max_bytes + 2);
-                    assert!(reader.buffered_len() == 0 || frame.capacity() <= policy.max_bytes);
-                }
-                other => panic!("exact frame refused: {other:?} policy {policy:?}"),
-            }
-
-            let mut over = exact.clone();
-            over.insert(over.len() - 1, b'b');
-            let mut reader = SyncFrameReader::new(Cursor::new(over));
-            assert_eq!(reader.next_frame(&policy), FrameOutcome::TooLarge);
-        }
+        assert_shared_conformance_matrix(|policy, chunks, count| {
+            let mut reader = SyncFrameReader::new(ChunkedSource::new(chunks));
+            (0..count)
+                .map(|_| MatrixStep {
+                    outcome: reader.next_frame(policy),
+                    peak_len: reader.last_frame_peak_len(),
+                    peak_cap: reader.last_frame_peak_capacity(),
+                    buffered_len: reader.buffered_len(),
+                })
+                .collect()
+        });
     }
 
     #[test]
@@ -1414,39 +1752,22 @@ mod tests {
 
     #[test]
     fn bounded_line_async_conformance_matrix() {
-        block_on(async {
-            for policy in [wire_policy(), payload_policy()] {
-                let mut exact = vec![
-                    b'a';
-                    policy.max_bytes.saturating_sub(
-                        if policy.cap_mode == CapMode::WireIncludingNewline {
-                            1
-                        } else {
-                            0
-                        },
-                    )
-                ];
-                if policy.cap_mode == CapMode::PayloadExcludingCrlf {
-                    exact = vec![b'a'; policy.max_bytes];
-                }
-                exact.push(b'\n');
+        assert_shared_conformance_matrix(|policy, chunks, count| {
+            block_on(async {
                 let mut reader =
-                    AsyncFrameReader::<_, std::time::Instant>::new(SliceRead { data: &exact });
-                match reader.next_frame::<StdAsyncRt>(&policy).await {
-                    FrameOutcome::Frame(frame) => {
-                        assert!(frame.capacity() <= policy.max_bytes + 2);
-                    }
-                    other => panic!("async exact frame refused: {other:?}"),
+                    AsyncFrameReader::<_, std::time::Instant>::new(ChunkedSource::new(chunks));
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let outcome = reader.next_frame::<StdAsyncRt>(policy).await;
+                    out.push(MatrixStep {
+                        outcome,
+                        peak_len: reader.last_frame_peak_len(),
+                        peak_cap: reader.last_frame_peak_capacity(),
+                        buffered_len: reader.buffered_len(),
+                    });
                 }
-                let mut over = exact.clone();
-                over.insert(over.len() - 1, b'b');
-                let mut reader =
-                    AsyncFrameReader::<_, std::time::Instant>::new(SliceRead { data: &over });
-                assert_eq!(
-                    reader.next_frame::<StdAsyncRt>(&policy).await,
-                    FrameOutcome::TooLarge
-                );
-            }
+                out
+            })
         });
     }
 

@@ -271,7 +271,19 @@ impl CarrierServiceBridge {
         }
         #[cfg(unix)]
         {
-            let mut guard = self.io.lock().unwrap_or_else(|error| error.into_inner());
+            // A poisoned lock is recovered only to drop the session. The
+            // request stays refused. Test:
+            // carrier_poisoned_lock_refuses_request_and_discards_session
+            let mut guard = match self.io.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    *guard = None;
+                    return Err(ProviderError::Provider(
+                        "carrier service bridge mutex poisoned".into(),
+                    ));
+                }
+            };
 
             if guard.is_none() {
                 *guard = Some(self.spawn()?);
@@ -871,9 +883,22 @@ wait
         let mut io = service.bridge.spawn().unwrap();
         let result =
             io.read_response_line(std::time::Instant::now() + super::CARRIER_SERVICE_READ_TIMEOUT);
-        let line = result.as_ref().cloned().unwrap_or_default();
-        assert!(line.len() <= 1_048_576, "retained {} bytes", line.len());
-        assert!(line.capacity() <= 1_048_576);
+        let reader = io.reader.as_ref().expect("stdout reader");
+        let peak_len = reader.last_frame_peak_len();
+        let peak_cap = reader.last_frame_peak_capacity();
+        assert!(
+            peak_len > 1_048_576 - elastos_common::bounded_line::READ_BUF_BYTES,
+            "framing buffer peak {peak_len} did not reflect accumulation up to the 1 MiB cap"
+        );
+        assert!(peak_len <= 1_048_576, "retained {peak_len} bytes");
+        assert!(
+            peak_cap <= 1_048_576,
+            "framing buffer capacity {peak_cap} exceeded 1 MiB"
+        );
+        assert!(
+            peak_cap >= peak_len,
+            "capacity {peak_cap} below len {peak_len}"
+        );
         assert_eq!(
             result.unwrap_err().to_string(),
             "provider error: service response too large (max 1 MiB)"
@@ -1127,6 +1152,77 @@ done
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD)
         );
+    }
+
+    #[tokio::test]
+    async fn carrier_poisoned_lock_refuses_request_and_discards_session() {
+        let (_root, data) = home();
+        let binary = install_signed(
+            &data,
+            br#"#!/bin/sh
+echo $$ > "$REQUESTS"
+while IFS= read -r line; do
+printf '%s\n' '{"status":"ok"}'
+done
+"#,
+        );
+        let pid_file = data.join("pid");
+        let service = provider(&data, &binary, &pid_file);
+        service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap();
+        let bridge = std::sync::Arc::clone(&service.bridge);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = bridge.io.lock().unwrap();
+            panic!("poison carrier session lock");
+        });
+        assert!(poisoned.join().is_err());
+        let error = service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "provider error: carrier service bridge mutex poisoned"
+        );
+        assert!(service.bridge.io.is_poisoned());
+        assert!(service
+            .bridge
+            .io
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_none());
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        // Subsequent requests stay refused and do not respawn a child.
+        let second = service
+            .send_raw(&serde_json::json!({"op":"ping"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            second,
+            "provider error: carrier service bridge mutex poisoned"
+        );
+        assert!(service
+            .bridge
+            .io
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_none());
     }
 
     #[tokio::test]
