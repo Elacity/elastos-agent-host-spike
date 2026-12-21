@@ -34,6 +34,107 @@ mod loopback {
     const PHRASE: &str = "fixture phrase only";
     const GRANT: &str = "fixture_grant";
 
+    // The CLI talks to a fixture supervisor. Only the VM is simulated at
+    // launch: its console connects to the production bridge on a Unix socket.
+    #[tokio::test]
+    async fn wire_u05_capsule_cli_receives_bridge_refusal() {
+        use elastos_runtime::provider::ProviderRegistry;
+        use elastos_server::resource_bridge::spawn_resource_bridge;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = home.path().to_owned();
+        std::fs::write(
+            path.join("capsule.json"),
+            json!({
+                "schema":"elastos.capsule/v1","name":"frame-test","version":"0.1.0",
+                "role":"app","type":"microvm","entrypoint":"rootfs.ext4"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coords = path.join("runtime-coords.json");
+        std::fs::write(
+            &coords,
+            json!({
+                "api_url":format!("http://{}",listener.local_addr().unwrap()),
+                "attach_secret":"fixture","pid":std::process::id(),"runtime_kind":"operator"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let socket = path.join("console");
+        let launch = move |Json(body): Json<Value>| async move {
+            assert_eq!(body["name"], "frame-test");
+            let registry = Arc::new(ProviderRegistry::new());
+            spawn_resource_bridge(&socket, registry, String::new(), None)
+                .await
+                .unwrap();
+            let mut guest = tokio::net::UnixStream::connect(socket).await.unwrap();
+            guest.write_all(&vec![b'x'; 1_048_577]).await.unwrap();
+            let mut reply = String::new();
+            let mut reader = BufReader::new(guest);
+            // The 3 s wait detects a reader waiting for LF. The outer 15 s
+            // includes CLI startup, attach and the launch response.
+            let read =
+                tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut reply)).await;
+            let code = match read {
+                Ok(Ok(_)) => {
+                    serde_json::from_str::<Value>(&reply).unwrap()["response"]["code"].clone()
+                }
+                _ => json!("missing bridge reply"),
+            };
+            Json(json!({"status":"error","error":code}))
+        };
+        let api = Router::new()
+            .route("/api/health", get(|| async { "ok" }))
+            .route(
+                "/api/auth/attach",
+                post(|| async { Json(json!({"token":"fixture"})) }),
+            )
+            .route(
+                "/api/supervisor/resolve-plan",
+                post(|| async {
+                    Json(json!({"status":"ok","capsules":["frame-test"],"externals":[]}))
+                }),
+            )
+            .route(
+                "/api/supervisor/ensure-capsule",
+                post(move || async move { Json(json!({"status":"ok","path":path})) }),
+            )
+            .route("/api/supervisor/launch-capsule", post(launch));
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_elastos"))
+            .process_group(0)
+            .kill_on_drop(true)
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("ELASTOS_RUNTIME_COORDS_FILE", coords)
+            .args(["capsule", "frame-test"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let wait = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;
+        server.abort();
+        let _ = server.await;
+        if wait.is_err() {
+            use nix::sys::signal::{killpg, Signal};
+            let group = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+            let _ = killpg(group, Signal::SIGKILL);
+            child.wait().await.unwrap();
+            panic!("capsule launch exceeded 15 seconds");
+        }
+        let output = child.wait_with_output().await.unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("launch-capsule returned error: request_too_large"),
+            "{error}"
+        );
+    }
+
     struct Gateway {
         home: tempfile::TempDir,
         task: tokio::task::JoinHandle<()>,

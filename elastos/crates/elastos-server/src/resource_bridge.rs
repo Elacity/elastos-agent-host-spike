@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use tokio::io::BufReader;
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use elastos_runtime::auth::RuntimeAuditEventV1;
 use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
@@ -2483,33 +2483,53 @@ pub async fn spawn_resource_bridge(
             "Resource microVM bridge: bidirectional connection accepted for {}",
             socket_display
         );
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
+        serve_resource_connection(stream, ctx).await;
+        tracing::info!("Resource bridge closed for {}", socket_display);
+    });
 
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) => break, // EOF — guest shut down
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::debug!("Resource bridge read error: {}", e);
-                    break;
-                }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn serve_resource_connection(stream: tokio::net::UnixStream, ctx: Option<BridgeContext>) {
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+
+    let mut frame = Vec::new();
+    // An idle guest can wait between requests. Once its first byte arrives
+    // the whole frame, including LF, has 10 seconds.
+    while let Ok(bytes) = reader.fill_buf().await {
+        if bytes.is_empty() {
+            break;
+        }
+        frame.clear();
+        frame.reserve_exact(MAX_RESOURCE_FRAME_BYTES + 1);
+        let mut limited = (&mut reader).take(MAX_RESOURCE_FRAME_BYTES as u64 + 1);
+        let read = limited.read_until(b'\n', &mut frame);
+        let refusal = match tokio::time::timeout(Duration::from_secs(10), read).await {
+            Err(_) => Some(bridge_error_envelope(
+                0,
+                "request_timeout",
+                "Resource frame exceeded 10 seconds",
+            )),
+            Ok(Err(e)) => {
+                tracing::debug!("Resource bridge read error: {}", e);
+                break;
             }
-
-            if line.len() > MAX_RESOURCE_FRAME_BYTES {
-                tracing::warn!(
-                    "Resource bridge: oversized line ({} bytes), dropping",
-                    line.len()
-                );
-                let error = serialize_bridge_response(request_too_large_envelope());
-                let _ = writer.write_all(&error).await;
-                let _ = writer.flush().await;
-                continue;
-            }
-
-            let response = match handle_request(&line, &ctx).await {
+            Ok(Ok(n)) if n > MAX_RESOURCE_FRAME_BYTES => Some(request_too_large_envelope()),
+            Ok(Ok(_)) if !frame.ends_with(b"\n") => Some(bridge_error_envelope(
+                0,
+                "incomplete_request",
+                "Resource frame ended before the newline",
+            )),
+            _ => None,
+        };
+        if let Some(error) = refusal {
+            let _ = writer.write_all(&serialize_bridge_response(error)).await;
+            break;
+        }
+        if let Ok(line) = std::str::from_utf8(&frame) {
+            let response = match handle_request(line, &ctx).await {
                 Ok(resp) => {
                     tracing::debug!(
                         "[serial-bridge] handled request id={}",
@@ -2533,11 +2553,10 @@ pub async fn spawn_resource_bridge(
             if writer.flush().await.is_err() {
                 break;
             }
+        } else {
+            break;
         }
-        tracing::info!("Resource bridge closed for {}", socket_display);
-    });
-
-    Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -9712,6 +9731,67 @@ pub(crate) mod tests {
         assert_eq!(response["id"], 7);
         assert_eq!(response["response"]["type"], "error");
         assert_eq!(response["response"]["code"], "not_capsule_kernel_abi");
+    }
+
+    #[cfg(unix)]
+    async fn socket_reply(input: &[u8], seconds: u64, eof: bool) -> serde_json::Value {
+        let (stream, guest) = tokio::net::UnixStream::pair().unwrap();
+        let mut socket = BufReader::new(stream);
+        let exchange = async {
+            socket.get_mut().write_all(input).await.unwrap();
+            if eof {
+                socket.get_mut().shutdown().await.unwrap();
+            }
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let reply = serde_json::from_str(&line).unwrap();
+            assert_eq!(socket.read_line(&mut line).await.unwrap(), 0);
+            reply
+        };
+        let result = tokio::time::timeout(Duration::from_secs(seconds), async {
+            let (reply, ()) = tokio::join!(exchange, serve_resource_connection(guest, None));
+            reply
+        })
+        .await;
+        assert!(result.is_ok(), "bridge waited for a newline");
+        result.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_times_out_partial_frame() {
+        // 10 s to finish a started frame, 13 s for the test including I/O.
+        let start = Instant::now();
+        let reply = socket_reply(b"{", 13, false).await;
+        assert!(start.elapsed() >= Duration::from_secs(10));
+        assert_eq!(reply["response"]["code"], "request_timeout");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_refuses_without_newline() {
+        let input = vec![b'x'; MAX_RESOURCE_FRAME_BYTES + 1];
+        let reply = socket_reply(&input, 3, false).await;
+        assert_eq!(reply["response"]["code"], "request_too_large");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_refuses_partial_request() {
+        let ping = br#"{"id":3,"request":{"type":"ping"}}"#;
+        let reply = socket_reply(ping, 3, true).await;
+        assert_eq!(reply["response"]["code"], "incomplete_request");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_accepts_exact_limit() {
+        let mut ping = br#"{"id":7,"request":{"type":"ping"}}"#.to_vec();
+        ping.resize(MAX_RESOURCE_FRAME_BYTES - 1, b' ');
+        ping.push(b'\n');
+        let reply = socket_reply(&ping, 3, true).await;
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["response"]["type"], "pong");
     }
 
     #[tokio::test]
