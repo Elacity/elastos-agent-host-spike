@@ -190,6 +190,85 @@ fn host_rows<'a>(
     Ok(Some(rows))
 }
 
+/// Check the installed Browser host programs against this Home's signed release:
+/// before the adapter starts, whose Init starts the control service, and before
+/// each Engine launch. The adapter starts the supervisor, and the supervisor
+/// starts the rest, straight from these files. A remote Engine starts nothing
+/// here: its launcher is the owner's own.
+#[cfg(unix)]
+pub(super) fn admit_host_programs(data: &Path, platform: &str) -> anyhow::Result<()> {
+    let inline = std::env::var("ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG").ok();
+    let Some(selection) = read_engine_selection(data, inline.as_deref())? else {
+        return Ok(());
+    };
+    if !local_vm_selected_with_override(data, platform, inline.as_deref())? {
+        return Ok(());
+    }
+    let Some(source) = super::installed_release_source(data)? else {
+        return Ok(()); // Without a release the adapter itself is refused at its start.
+    };
+    require_installed_supervisor(data, &selection)?;
+    let runtime = fs::canonicalize(&source.install_path)?;
+    let (_, components) =
+        crate::installed_release::read_signed_release(data, &runtime, &source, false, true)?;
+    check_host_programs(data, &serde_json::from_slice(&components)?, platform)
+}
+
+/// A local Engine is started by the release's own supervisor and no other file.
+#[cfg(unix)]
+fn require_installed_supervisor(data: &Path, selection: &serde_json::Value) -> anyhow::Result<()> {
+    let installed = data.join("bin/browser-vm-engine-supervisor");
+    let same_file = |program: &Path| {
+        program == installed
+            || fs::canonicalize(program)
+                .is_ok_and(|real| fs::canonicalize(&installed).is_ok_and(|ours| ours == real))
+    };
+    for adapter in selection["adapters"].as_array().into_iter().flatten() {
+        let Some(program) = adapter["supervisor"]["program"].as_str() else {
+            continue;
+        };
+        let remote = Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("browser-vm-remote-vz-launcher"));
+        anyhow::ensure!(
+            remote || same_file(Path::new(program)),
+            "Browser Engine program {program} is not this Home's installed supervisor"
+        );
+    }
+    Ok(())
+}
+
+/// Every program a signed release lists for this Browser host is installed at
+/// its signed path with its signed bytes.
+#[cfg(unix)]
+fn check_host_programs(
+    data: &Path,
+    manifest: &super::ComponentsManifest,
+    platform: &str,
+) -> anyhow::Result<()> {
+    let rows = host_rows(manifest, platform)?
+        .ok_or_else(|| anyhow::anyhow!("the signed release lists no Browser host programs"))?;
+    for row in rows {
+        let (path, checksum) = match (&row.info.extract_path, &row.info.binary_path) {
+            (Some(_), Some(binary)) => (
+                data.join(row.relative).join(binary),
+                super::signed_executable_checksum(row.info),
+            ),
+            (None, _) => (data.join(row.relative), row.info.checksum.as_deref()),
+            (Some(_), None) => (data.join(row.relative), None),
+        };
+        let checksum = checksum
+            .ok_or_else(|| anyhow::anyhow!("{} has no signed executable digest", row.name))?;
+        anyhow::ensure!(
+            path.is_file() && super::file_matches_checksum(&path, checksum)?,
+            "{} is missing or differs from its signed release digest",
+            row.name
+        );
+    }
+    Ok(())
+}
+
 /// Every install path of every platform of the release's Browser host
 /// helpers, refused before setup, open or retirement writes a config file.
 fn refuse_unsafe_host_paths(manifest: &super::ComponentsManifest) -> anyhow::Result<()> {
@@ -1264,6 +1343,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pending_download_bytes(data, &manifest, platform, true), 0);
+    }
+
+    #[test]
+    fn an_engine_launch_needs_every_signed_host_program_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let digest = |bytes: &[u8]| format!("sha256:{:x}", sha2::Sha256::digest(bytes));
+        let manifest = |pin: Option<String>| -> super::super::ComponentsManifest {
+            serde_json::from_value(serde_json::json!({
+                "schema": "elastos.components/v1", "capsules": {},
+                "profiles": {"browser-host": {"components": ["module", "node"]}},
+                "external": {
+                    "module": {"platforms": {"p": {
+                        "release_path": "module", "install_path": "bin/module.mjs",
+                        "checksum": digest(b"module"), "size": 6}}},
+                    "node": {"platforms": {"p": {
+                        "release_path": "node.tar.gz", "install_path": "libexec/node",
+                        "extract_path": "node", "binary_path": "bin/node",
+                        "checksum": digest(b"archive"), "size": 7,
+                        "executable_checksum": pin}}}
+                }
+            }))
+            .unwrap()
+        };
+        let release = manifest(Some(digest(b"node")));
+        let (module, node) = (
+            data.join("bin/module.mjs"),
+            data.join("libexec/node/bin/node"),
+        );
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        fs::create_dir_all(node.parent().unwrap()).unwrap();
+        let install = || {
+            fs::write(&module, b"module").unwrap();
+            fs::write(&node, b"node").unwrap();
+        };
+        install();
+        check_host_programs(data, &release, "p").unwrap();
+        for (path, name) in [(&module, "module"), (&node, "node")] {
+            fs::write(path, b"changed").unwrap();
+            let changed = check_host_programs(data, &release, "p").unwrap_err();
+            assert!(changed.to_string().starts_with(name), "{changed}");
+            fs::remove_file(path).unwrap();
+            let missing = check_host_programs(data, &release, "p").unwrap_err();
+            assert!(missing.to_string().starts_with(name), "{missing}");
+            install();
+        }
+        let unpinned = check_host_programs(data, &manifest(None), "p").unwrap_err();
+        assert_eq!(unpinned.to_string(), "node has no signed executable digest");
+
+        let selection = |program: &str| {
+            serde_json::json!({"adapters": [
+                {"kind": "chromium_microvm", "supervisor": {"program": program}}
+            ]})
+        };
+        let installed = data.join("bin/browser-vm-engine-supervisor");
+        for program in [
+            installed.to_str().unwrap(),
+            "/owner/browser-vm-remote-vz-launcher",
+        ] {
+            require_installed_supervisor(data, &selection(program)).unwrap();
+        }
+        let other = require_installed_supervisor(data, &selection("/tmp/other")).unwrap_err();
+        assert!(other.to_string().contains("/tmp/other"), "{other}");
     }
 
     #[tokio::test]

@@ -331,6 +331,13 @@ fn remove_if_unchanged(
 }
 
 impl PreparedExecutable {
+    /// Whether the provider still needs files of its private directory after
+    /// exec: its own copy on macOS, and its companions on either system.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn has_private_dir(&self) -> bool {
+        self._private_dir.is_some()
+    }
+
     /// Keep the verified file (and private copy) alive with the command through exec.
     /// Call before adding other pre-exec actions. The command must use exec_path().
     /// Keep the returned owner alongside the child until it is reaped.
@@ -421,7 +428,7 @@ pub struct CheckedExecutable {
     path: PathBuf,
     digest: [u8; 32],
     refusal: Option<String>,
-    siblings: Vec<&'static str>,
+    companions: Vec<(&'static str, CheckedExecutable)>,
     home_data_dir: Option<PathBuf>,
     chain_restart_check: Option<ChainRestartCheck>,
     /// An approved bundle provider sets this. On Linux that executable is
@@ -442,7 +449,7 @@ impl CheckedExecutable {
             path: path.to_path_buf(),
             digest,
             refusal: None,
-            siblings: Vec::new(),
+            companions: Vec::new(),
             home_data_dir: None,
             chain_restart_check: None,
             private_copy_required: false,
@@ -454,7 +461,7 @@ impl CheckedExecutable {
             path: path.to_path_buf(),
             digest: [0; 32],
             refusal: Some(reason),
-            siblings: Vec::new(),
+            companions: Vec::new(),
             home_data_dir: None,
             chain_restart_check: None,
             private_copy_required: false,
@@ -531,13 +538,13 @@ impl CheckedExecutable {
         self
     }
 
-    /// Names a companion file the provider finds beside its own executable.
-    /// On macOS the provider runs from a private copy, so the copy's directory
-    /// links each named companion back to the installed one. Runtime does not
-    /// execute or vouch for the companion; the provider resolves the same
-    /// installed file it would resolve without the copy.
-    pub fn with_sibling(mut self, name: &'static str) -> Self {
-        self.siblings.push(name);
+    /// Names a program the provider starts itself, by the name it looks for
+    /// beside its own executable. Runtime checks the program against its own
+    /// release pin at each provider start and copies the checked bytes beside
+    /// the provider's private copy. A refused or changed program refuses the
+    /// provider, so the provider never starts a program Runtime did not check.
+    pub fn with_companion(mut self, name: &'static str, program: CheckedExecutable) -> Self {
+        self.companions.push((name, program));
         self
     }
 
@@ -552,7 +559,11 @@ impl CheckedExecutable {
             path: self.path.clone(),
             digest: self.digest,
             refusal: self.refusal.clone(),
-            siblings: self.siblings.clone(),
+            companions: self
+                .companions
+                .iter()
+                .map(|(name, program)| (*name, program.duplicate()))
+                .collect(),
             home_data_dir: self.home_data_dir.clone(),
             chain_restart_check: self.chain_restart_check,
             private_copy_required: self.private_copy_required,
@@ -595,8 +606,9 @@ impl CheckedExecutable {
             .map_err(|_| "provider executable verification worker failed".to_string())?
     }
 
-    pub fn verify_at_spawn(&self) -> Result<PreparedExecutable, String> {
-        pause_verification(&self.path);
+    /// Open the pinned file without following a link, and return it only when
+    /// the bytes read from it have the pinned digest.
+    fn open_verified(&self) -> Result<std::fs::File, String> {
         if let Some(reason) = &self.refusal {
             return Err(reason.clone());
         }
@@ -627,12 +639,52 @@ impl CheckedExecutable {
         if hash.finalize()[..] != self.digest[..] {
             return Err("provider executable differs from verified release checksum".into());
         }
+        Ok(file)
+    }
+
+    /// Copy the open, verified file to `dest` in a private directory, seal it
+    /// and check the copy's own bytes. Returns the sealed copy, open to read.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn sealed_copy(&self, file: &mut std::fs::File, dest: &Path) -> Result<std::fs::File, String> {
+        let mut copy = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dest)
+            .map_err(|e| format!("provider executable copy cannot be created: {e}"))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("provider executable cannot be reread: {e}"))?;
+        std::io::copy(file, &mut copy)
+            .map_err(|e| format!("provider executable cannot be copied: {e}"))?;
+        copy.sync_all()
+            .map_err(|e| format!("provider executable copy cannot be synced: {e}"))?;
+        copy.set_permissions(std::fs::Permissions::from_mode(0o500))
+            .map_err(|e| format!("provider executable copy cannot be sealed: {e}"))?;
+        drop(copy);
+        let mut copy = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dest)
+            .map_err(|e| format!("provider executable copy cannot be reopened: {e}"))?;
+        let mut copied_hash = Sha256::new();
+        std::io::copy(&mut copy, &mut copied_hash)
+            .map_err(|e| format!("provider executable copy cannot be read: {e}"))?;
+        if copied_hash.finalize()[..] != self.digest[..] {
+            return Err("provider executable copy differs from verified release checksum".into());
+        }
+        Ok(copy)
+    }
+
+    pub fn verify_at_spawn(&self) -> Result<PreparedExecutable, String> {
+        pause_verification(&self.path);
+        let mut file = self.open_verified()?;
         // An approved bundle asks for a private copy even when its slot is
         // already executable, so a same-uid chmod cannot fexecve the live
-        // inode. Every other Linux provider keeps the verified inode and
-        // lets the kernel enforce its execute permissions.
+        // inode. A provider with companions needs the copy's directory to find
+        // them. Every other Linux provider keeps the verified inode and lets
+        // the kernel enforce its execute permissions.
         #[cfg(target_os = "linux")]
-        if !self.private_copy_required {
+        if !self.private_copy_required && self.companions.is_empty() {
             return Self::linux_prepared(file, None, None);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -650,54 +702,20 @@ impl CheckedExecutable {
                 .map_err(|e| format!("provider executable copy cannot be made private: {e}"))?;
             let liveness_lock = create_copy_lock(private_dir.path())?;
             let exec_path = private_dir.path().join("provider");
-            let mut copy = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&exec_path)
-                .map_err(|e| format!("provider executable copy cannot be created: {e}"))?;
-            file.seek(SeekFrom::Start(0))
-                .map_err(|e| format!("provider executable cannot be reread: {e}"))?;
-            std::io::copy(&mut file, &mut copy)
-                .map_err(|e| format!("provider executable cannot be copied: {e}"))?;
-            copy.sync_all()
-                .map_err(|e| format!("provider executable copy cannot be synced: {e}"))?;
-            copy.set_permissions(std::fs::Permissions::from_mode(0o500))
-                .map_err(|e| format!("provider executable copy cannot be sealed: {e}"))?;
-            drop(copy);
-            let mut copy = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&exec_path)
-                .map_err(|e| format!("provider executable copy cannot be reopened: {e}"))?;
-            let mut copied_hash = Sha256::new();
-            std::io::copy(&mut copy, &mut copied_hash)
-                .map_err(|e| format!("provider executable copy cannot be read: {e}"))?;
-            if copied_hash.finalize()[..] != self.digest[..] {
-                return Err(
-                    "provider executable copy differs from verified release checksum".into(),
-                );
-            }
-            if !self.siblings.is_empty() {
-                let installed_dir = self
-                    .path
-                    .parent()
-                    .and_then(|parent| std::fs::canonicalize(parent).ok())
-                    .ok_or("provider executable directory cannot be resolved")?;
-                for name in &self.siblings {
-                    let mut parts = Path::new(name).components();
-                    if !matches!(
-                        (parts.next(), parts.next()),
-                        (Some(std::path::Component::Normal(_)), None)
-                    ) {
-                        return Err("provider sibling name is invalid".into());
-                    }
-                    let installed = installed_dir.join(name);
-                    if installed.is_file() {
-                        std::os::unix::fs::symlink(&installed, private_dir.path().join(name))
-                            .map_err(|e| format!("provider sibling cannot be linked: {e}"))?;
-                    }
+            let copy = self.sealed_copy(&mut file, &exec_path)?;
+            for (name, program) in &self.companions {
+                let mut parts = Path::new(name).components();
+                if !matches!(
+                    (parts.next(), parts.next()),
+                    (Some(std::path::Component::Normal(_)), None)
+                ) {
+                    return Err("provider companion name is invalid".into());
                 }
+                let refused = |error| format!("{name} was refused: {error}");
+                let mut file = program.open_verified().map_err(refused)?;
+                program
+                    .sealed_copy(&mut file, &private_dir.path().join(name))
+                    .map_err(refused)?;
             }
             #[cfg(target_os = "linux")]
             {
@@ -705,6 +723,7 @@ impl CheckedExecutable {
             }
             #[cfg(target_os = "macos")]
             {
+                drop(copy);
                 Ok(PreparedExecutable {
                     _private_dir: Some(private_dir),
                     _liveness_lock: Some(liveness_lock),
@@ -1204,7 +1223,7 @@ impl CheckedExecutable {
             path: path.to_path_buf(),
             digest: Sha256::digest(bytes).into(),
             refusal: None,
-            siblings: Vec::new(),
+            companions: Vec::new(),
             home_data_dir: path.parent().map(Path::to_path_buf),
             chain_restart_check: None,
             private_copy_required: false,

@@ -119,8 +119,31 @@ pub fn checked_native_provider_with_data_dir(data_dir: &Path, path: &Path) -> Ch
     })
 }
 
+/// Release programs a provider program starts itself, by the external
+/// requirement its capsule declares. Runtime starts neither, so the provider's
+/// own start pins them: `provider_programs_name_every_external_requirement`
+/// holds this table to the shipped manifests.
+pub(crate) const PROVIDER_HOST_TOOLS: [(&str, &str); 2] = [
+    ("ipfs-provider", "kubo"),
+    ("tunnel-provider", "cloudflared"),
+];
+
+#[cfg(unix)]
+fn with_host_tools(mut checked: CheckedExecutable, data: &Path) -> CheckedExecutable {
+    for (provider, tool) in PROVIDER_HOST_TOOLS {
+        if checked.path().file_name() == Some(std::ffi::OsStr::new(provider)) {
+            let path = checked.path().with_file_name(tool);
+            let program = setup::checked_host_tool(data, tool, &path);
+            checked = checked.with_companion(tool, program);
+        }
+    }
+    checked
+}
+
 fn bind_provider_home(checked: CheckedExecutable, data: &Path) -> CheckedExecutable {
     let checked = checked.with_home_data_dir(data);
+    #[cfg(unix)]
+    let checked = with_host_tools(checked, data);
     // Both makers have checked the file name against the signed component key.
     #[cfg(unix)]
     if checked.path().file_name() == Some(std::ffi::OsStr::new("chain-provider")) {

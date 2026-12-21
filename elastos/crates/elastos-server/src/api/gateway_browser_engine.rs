@@ -27,8 +27,12 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
     let seed =
         match browser_engine_runtime_image_path(registry, data_dir, &adapter_id, &platform).await {
             Some(path) => Some(
-                tokio::task::spawn_blocking(move || {
-                    crate::setup::verified_launch_image(&path, &platform)
+                tokio::task::spawn_blocking({
+                    let data = data_dir.to_path_buf();
+                    move || {
+                        crate::setup::admit_browser_host_programs(&data, &platform)?;
+                        crate::setup::verified_launch_image(&path, &platform)
+                    }
                 })
                 .await
                 .map_err(|_| BrowserCompatibilityError::EngineUnavailable)?

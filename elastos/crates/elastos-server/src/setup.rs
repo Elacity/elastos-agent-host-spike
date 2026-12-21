@@ -66,6 +66,18 @@ pub mod verified_executable;
 pub mod verified_executable;
 pub(crate) use browser_vm_image::start_background_verification as start_browser_image_verification;
 pub(crate) use browser_vm_image::verified_launch_image;
+
+/// Every Browser host program a local Engine starts is this Home's signed
+/// release copy.
+pub fn admit_browser_host_programs(data: &Path, platform: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    return browser_config::admit_host_programs(data, platform);
+    #[cfg(not(unix))]
+    {
+        let _ = (data, platform);
+        anyhow::bail!("Browser host programs are unavailable on this platform")
+    }
+}
 pub(crate) type VerifiedBrowserImage = (
     elastos_common::browser_vm_seed::BrowserVmSeedIdentity,
     [String; 2],
@@ -1426,6 +1438,52 @@ pub(crate) fn check_chain_restart(
         return Err("chain restart authority differs from the original authority".into());
     }
     Ok(pin)
+}
+
+/// Pin a release program that a provider program starts itself, installed at
+/// `path` beside that provider. The program passes the same admission as a
+/// native start: its release row, its publisher, and for a program extracted
+/// from an archive the signed capsule folder of that archive. A refusal stays
+/// in the returned pin, which refuses the provider at its start.
+#[cfg(unix)]
+pub(crate) fn checked_host_tool(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+) -> elastos_runtime::provider::CheckedExecutable {
+    use elastos_runtime::provider::CheckedExecutable;
+    let admit = || {
+        let source =
+            installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
+        anyhow::ensure!(
+            path.is_file(),
+            "{name} is not installed. Run: elastos setup --with {name}"
+        );
+        let runtime = fs::canonicalize(&source.install_path)?;
+        let (release, manifest) = crate::installed_release::read_signed_release(
+            data_dir, &runtime, &source, false, true,
+        )?;
+        let entry = installed_component_entry(data_dir, name, path, Some(&manifest))?;
+        admit_installed_native_component(
+            data_dir,
+            name,
+            path,
+            Some((&release, &manifest, &source.publisher_dids)),
+        )?;
+        // The archive's executable receipt lies in the folder admitted above.
+        verify_installed_component_with_entry(name, path, &entry)?;
+        let checksum = if entry.platform_info.extract_path.is_none() {
+            entry.checksum
+        } else {
+            let folder = entry.install_root.join("capsules").join(name);
+            let receipt = fs::read_to_string(folder.join(CACHED_EXECUTABLE_SHA_FILE))?;
+            format!("sha256:{}", receipt.trim())
+        };
+        CheckedExecutable::pinned(path, &checksum).map_err(anyhow::Error::msg)
+    };
+    admit().unwrap_or_else(|error: anyhow::Error| {
+        CheckedExecutable::refused(path, format!("signed release admission refused: {error:#}"))
+    })
 }
 
 /// Bind both the executable and any capsule manifest to one signed release read.

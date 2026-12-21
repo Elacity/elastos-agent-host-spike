@@ -2338,7 +2338,15 @@ async fn setup_server_infrastructure_impl(
     }
 
     let browser_engine_adapter = if browser_available {
-        binaries::resolve_verified_native_provider_binary("browser-engine-adapter")
+        binaries::resolve_verified_native_provider_binary("browser-engine-adapter").and_then(
+            |adapter| {
+                // Init starts the Browser control service from the installed files.
+                if adapter.is_some() {
+                    elastos_server::setup::admit_browser_host_programs(&data_dir, &platform)?;
+                }
+                Ok(adapter)
+            },
+        )
     } else {
         Ok(None)
     };
