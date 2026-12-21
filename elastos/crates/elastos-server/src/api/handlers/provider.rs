@@ -1283,6 +1283,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ns1_both_service_names_keep_exit_and_net_owner_only() {
+        let state = ProviderProxyState {
+            data_dir: Default::default(),
+            registry: Arc::new(ProviderRegistry::new()),
+            capability_manager: None,
+        };
+        let shell = Session::new(SessionType::Shell, None);
+        let app = Session::new(SessionType::Capsule, None);
+        let headers = HeaderMap::new();
+        for name in ["exit/open_stream", "net/stream"] {
+            for scheme in ["localhost", "elastos"] {
+                let uri = format!("{scheme}://{name}");
+                for (session, cause) in [
+                    (&app, "Runtime owns Exit and Net access"),
+                    (&shell, "Missing X-Capability-Token header"),
+                ] {
+                    let result =
+                        enforce_capability(&state, session, &headers, &uri, Action::Write).await;
+                    assert_eq!(result, Err((StatusCode::FORBIDDEN, cause.into())));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn review559_network_writes_require_owner_tokens_and_reject_app_tokens() {
         for (scheme, op) in [
             ("exit", "http_fetch"),

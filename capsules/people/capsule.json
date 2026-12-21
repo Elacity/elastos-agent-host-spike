@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://people",
+          "resource": "localhost://people",
           "operation": "read"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://people/profile",
+          "resource": "localhost://people/profile",
           "operation": "update"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://people/presence",
+          "resource": "localhost://people/presence",
           "operation": "read"
         },
         {
@@ -52,7 +52,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://people/contacts",
+          "resource": "localhost://people/contacts",
           "operation": "remove"
         }
       ]

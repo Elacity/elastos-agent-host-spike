@@ -8,12 +8,12 @@
   "type": "microvm",
   "entrypoint": "rootfs.ext4",
   "icon": "icons",
-  "provides": "elastos://block-graph/*",
+  "provides": "localhost://block-graph/*",
   "authority": {
     "reason": "Exports and imports bounded content block graphs for provider-to-provider repair without exposing raw Kubo/IPFS, filesystem, or peer authority to app capsules.",
     "capabilities": [
       {
-        "resource": "elastos://block-graph/*",
+        "resource": "localhost://block-graph/*",
         "actions": ["read", "write"],
         "operations": ["export_graph", "import_graph", "status"]
       }
@@ -32,29 +32,29 @@
       "methods": [
         {
           "id": "export_graph",
-          "description": "Request export graph through the content-block-graph-provider Runtime provider boundary for elastos://block-graph/*.",
+          "description": "Request export graph through the content-block-graph-provider Runtime provider boundary for localhost://block-graph/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://block-graph/*",
+          "resource": "localhost://block-graph/*",
           "operation": "export_graph"
         },
         {
           "id": "import_graph",
-          "description": "Request import graph through the content-block-graph-provider Runtime provider boundary for elastos://block-graph/*.",
+          "description": "Request import graph through the content-block-graph-provider Runtime provider boundary for localhost://block-graph/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://block-graph/*",
+          "resource": "localhost://block-graph/*",
           "operation": "import_graph"
         },
         {
           "id": "status",
-          "description": "Request status through the content-block-graph-provider Runtime provider boundary for elastos://block-graph/*.",
+          "description": "Request status through the content-block-graph-provider Runtime provider boundary for localhost://block-graph/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://block-graph/*",
+          "resource": "localhost://block-graph/*",
           "operation": "status"
         }
       ]

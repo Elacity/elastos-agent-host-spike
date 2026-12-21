@@ -132,7 +132,8 @@ pub async fn request_capability(
 
     // A launch name is the Runtime's own to answer, at once, for the program
     // of a content launch. It is never a request for the shell, from anyone.
-    let target = request_target(&input.resource);
+    let resource = elastos_common::localhost::canonicalize_resource_uri(&input.resource);
+    let target = request_target(&resource);
     if target == RequestTarget::Launch {
         return Err((
             StatusCode::NOT_FOUND,
@@ -148,7 +149,7 @@ pub async fn request_capability(
             reason: Some(BROWSER_INTERNET_DENIAL.into()),
         }));
     }
-    if is_system_only_backend_resource(&input.resource) {
+    if is_system_only_backend_resource(&resource) {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".to_string(),
             request_id: None,
@@ -159,7 +160,7 @@ pub async fn request_capability(
         }));
     }
 
-    if let Err(reason) = ensure_generic_wallet_capability(&input.resource, action) {
+    if let Err(reason) = ensure_generic_wallet_capability(&resource, action) {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".to_string(),
             request_id: None,
@@ -168,7 +169,7 @@ pub async fn request_capability(
         }));
     }
 
-    let resource = ResourceId::new(&input.resource);
+    let resource = ResourceId::new(resource.into_owned());
 
     // For now, all requests go to pending (no auto-grant policy yet)
     // Future: check if session already has this capability, or if policy allows auto-grant
@@ -2574,6 +2575,7 @@ mod tests {
         let browser = "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
         let wallet = "generic Wallet access is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations";
         for (resource, reason) in [
+            ("localhost://browser/internet", browser),
             ("localhost:///browser/internet", browser),
             ("elastos://./browser//./internet/", browser),
             ("localhost://BROWSER/internet?x", browser),
@@ -2598,6 +2600,29 @@ mod tests {
             assert!(output.request_id.is_none() && output.token.is_none());
         }
         assert!(state.pending_store.list_pending().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ns1_http_records_legacy_asks_under_the_local_name() {
+        let state = test_state();
+        let output = request_capability(
+            State(state.clone()),
+            Extension(Session::new_capsule("guest".into())),
+            Json(RequestCapabilityInput {
+                resource: "elastos://namespace/photos/test.jpg".into(),
+                action: "read".into(),
+                reason: "Read a photo".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let id = output.request_id.unwrap();
+        let held = state.pending_store.get_request(&id).await.unwrap();
+        assert_eq!(
+            held.resource.as_str(),
+            "localhost://namespace/photos/test.jpg"
+        );
     }
 
     #[tokio::test]

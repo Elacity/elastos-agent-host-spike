@@ -9,12 +9,12 @@
   "runtime_abi": "elastos.provider-stdio/v1",
   "execution": "native-provider",
   "entrypoint": "example-provider",
-  "provides": "elastos://example/*",
+  "provides": "localhost://example/*",
   "authority": {
     "reason": "Owns the narrow example service implementation behind Runtime policy.",
     "capabilities": [
       {
-        "resource": "elastos://example/*",
+        "resource": "localhost://example/*",
         "actions": ["read"],
         "operations": ["status"]
       }
@@ -33,7 +33,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://example/*",
+          "resource": "localhost://example/*",
           "operation": "status"
         }
       ]

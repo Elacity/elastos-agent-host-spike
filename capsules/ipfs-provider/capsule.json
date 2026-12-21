@@ -11,12 +11,12 @@
   "requires": [
     { "name": "kubo", "kind": "external" }
   ],
-  "provides": "elastos://ipfs/*",
+  "provides": "localhost://ipfs/*",
   "authority": {
     "reason": "Low-level Kubo backend for the runtime content provider; ordinary capsules must use elastos://content/* instead.",
     "capabilities": [
       {
-        "resource": "elastos://ipfs/*",
+        "resource": "localhost://ipfs/*",
         "actions": ["read", "write", "delete", "admin"],
         "operations": ["add_bytes", "add_path", "add_directory", "cat", "cat_to_path", "get_bytes", "ls", "download_directory", "pin", "unpin", "ensure_started", "health", "status"]
       }
@@ -31,119 +31,119 @@
       "methods": [
         {
           "id": "add_bytes",
-          "description": "Request add bytes through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request add bytes through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "add_bytes"
         },
         {
           "id": "add_path",
-          "description": "Request add path through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request add path through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "add_path"
         },
         {
           "id": "add_directory",
-          "description": "Request add directory through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request add directory through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "add_directory"
         },
         {
           "id": "cat",
-          "description": "Request cat through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request cat through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "cat"
         },
         {
           "id": "cat_to_path",
-          "description": "Request cat to path through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request cat to path through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "cat_to_path"
         },
         {
           "id": "get_bytes",
-          "description": "Request get bytes through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request get bytes through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "get_bytes"
         },
         {
           "id": "ls",
-          "description": "Request ls through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request ls through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "ls"
         },
         {
           "id": "download_directory",
-          "description": "Request download directory through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request download directory through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "download_directory"
         },
         {
           "id": "pin",
-          "description": "Request pin through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request pin through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "pin"
         },
         {
           "id": "unpin",
-          "description": "Request unpin through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request unpin through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "unpin"
         },
         {
           "id": "ensure_started",
-          "description": "Bring the managed Kubo daemon up (or adopt a running one) and report its libp2p identity, through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Bring the managed Kubo daemon up (or adopt a running one) and report its libp2p identity, through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "ensure_started"
         },
         {
           "id": "health",
-          "description": "Request health through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request health through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "health"
         },
         {
           "id": "status",
-          "description": "Request status through the ipfs-provider Runtime provider boundary for elastos://ipfs/*.",
+          "description": "Request status through the ipfs-provider Runtime provider boundary for localhost://ipfs/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://ipfs/*",
+          "resource": "localhost://ipfs/*",
           "operation": "status"
         }
       ]

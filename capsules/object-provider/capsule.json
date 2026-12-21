@@ -8,12 +8,12 @@
   "type": "microvm",
   "entrypoint": "rootfs.ext4",
   "icon": "icons",
-  "provides": "elastos://object/*",
+  "provides": "localhost://object/*",
   "authority": {
     "reason": "Owns principal-root object reads, writes, moves, metadata, and events without exposing raw host filesystem access to app capsules.",
     "capabilities": [
       {
-        "resource": "elastos://object/*",
+        "resource": "localhost://object/*",
         "actions": ["read", "write", "delete"],
         "operations": ["roots", "list", "stat", "read", "download", "write", "mkdir", "rename", "move", "copy", "trash", "restore", "delete_permanently", "empty_trash", "status", "events", "publish", "unpublish", "repair", "share", "list_runtime_custody", "buy", "open_viewer", "read_viewer", "close_viewer"]
       }
@@ -28,227 +28,227 @@
       "methods": [
         {
           "id": "roots",
-          "description": "Request roots through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request roots through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "roots"
         },
         {
           "id": "list",
-          "description": "Request list through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request list through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "list"
         },
         {
           "id": "stat",
-          "description": "Request stat through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request stat through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "stat"
         },
         {
           "id": "read",
-          "description": "Request read through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request read through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "read"
         },
         {
           "id": "download",
-          "description": "Request download through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request download through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "download"
         },
         {
           "id": "write",
-          "description": "Request write through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request write through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "write"
         },
         {
           "id": "mkdir",
-          "description": "Request mkdir through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request mkdir through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "mkdir"
         },
         {
           "id": "rename",
-          "description": "Request rename through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request rename through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "rename"
         },
         {
           "id": "move",
-          "description": "Request move through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request move through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "move"
         },
         {
           "id": "copy",
-          "description": "Request copy through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request copy through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "copy"
         },
         {
           "id": "trash",
-          "description": "Request trash through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request trash through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "trash"
         },
         {
           "id": "restore",
-          "description": "Request restore through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request restore through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "restore"
         },
         {
           "id": "delete_permanently",
-          "description": "Request delete permanently through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request delete permanently through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "delete_permanently"
         },
         {
           "id": "empty_trash",
-          "description": "Request empty trash through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request empty trash through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "empty_trash"
         },
         {
           "id": "status",
-          "description": "Request status through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request status through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "status"
         },
         {
           "id": "events",
-          "description": "Request events through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request events through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "events"
         },
         {
           "id": "publish",
-          "description": "Request publish through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request publish through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "publish"
         },
         {
           "id": "unpublish",
-          "description": "Request unpublish through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request unpublish through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "unpublish"
         },
         {
           "id": "repair",
-          "description": "Request repair through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request repair through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "repair"
         },
         {
           "id": "share",
-          "description": "Request share through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request share through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "share"
         },
         {
           "id": "list_runtime_custody",
-          "description": "Request runtime-custody listing through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request runtime-custody listing through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "list_runtime_custody"
         },
         {
           "id": "buy",
-          "description": "Request buy through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request buy through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "write",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "buy"
         },
         {
           "id": "open_viewer",
-          "description": "Request open_viewer through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request open_viewer through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "open_viewer"
         },
         {
           "id": "read_viewer",
-          "description": "Request read_viewer through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request read_viewer through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "read_viewer"
         },
         {
           "id": "close_viewer",
-          "description": "Request close_viewer through the object-provider Runtime provider boundary for elastos://object/*.",
+          "description": "Request close_viewer through the object-provider Runtime provider boundary for localhost://object/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "close_viewer"
         }
       ]

@@ -24,7 +24,7 @@
           "risk": "read",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://home/session",
+          "resource": "localhost://home/session",
           "operation": "unlock"
         },
         {
@@ -33,7 +33,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://home/shell",
+          "resource": "localhost://home/shell",
           "operation": "resolve"
         },
         {
@@ -42,7 +42,7 @@
           "risk": "privileged",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://home/shell",
+          "resource": "localhost://home/shell",
           "operation": "switch"
         }
       ]

@@ -25,7 +25,7 @@
           "risk": "privileged",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://wallet/approval-method/unisat",
+          "resource": "localhost://wallet/approval-method/unisat",
           "operation": "connect"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "payment",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://wallet/approval",
+          "resource": "localhost://wallet/approval",
           "operation": "review"
         }
       ]

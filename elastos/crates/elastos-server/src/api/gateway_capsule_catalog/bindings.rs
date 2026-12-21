@@ -47,10 +47,13 @@ pub(super) fn runtime_capsule_affordance_binding(
     resource: &str,
     operation: &str,
 ) -> Option<RuntimeCapsuleAffordanceBinding> {
-    match (resource, operation) {
-        ("elastos://capsules/*", "list") => Some(RuntimeCapsuleAffordanceBinding::CatalogList),
-        ("elastos://capsules/*", "launch") => Some(RuntimeCapsuleAffordanceBinding::CapsuleLaunch),
-        ("elastos://capsules/*", "use" | "status" | "cancel" | "retention" | "reclaim") => {
+    let name = elastos_common::localhost::canonicalize_resource_uri(resource);
+    match (name.as_ref(), operation) {
+        ("localhost://capsules/*", "list") => Some(RuntimeCapsuleAffordanceBinding::CatalogList),
+        ("localhost://capsules/*", "launch") => {
+            Some(RuntimeCapsuleAffordanceBinding::CapsuleLaunch)
+        }
+        ("localhost://capsules/*", "use" | "status" | "cancel" | "retention" | "reclaim") => {
             Some(RuntimeCapsuleAffordanceBinding::ModelPreparation)
         }
         _ => None,
@@ -197,6 +200,42 @@ fn unresolved_binding(
 #[cfg(test)]
 mod retention_tests {
     use super::*;
+
+    #[test]
+    fn ns1_only_exact_catalog_bindings_accept_both_schemes() {
+        use RuntimeCapsuleAffordanceBinding::*;
+        for name in ["localhost://capsules/*", "elastos://capsules/*"] {
+            for (op, expected) in [
+                ("list", CatalogList),
+                ("launch", CapsuleLaunch),
+                ("use", ModelPreparation),
+                ("status", ModelPreparation),
+                ("cancel", ModelPreparation),
+                ("retention", ModelPreparation),
+                ("reclaim", ModelPreparation),
+            ] {
+                assert_eq!(runtime_capsule_affordance_binding(name, op), Some(expected));
+            }
+            assert_eq!(runtime_capsule_affordance_binding(name, "keep"), None);
+        }
+        for path in [
+            "CAPSULES/*",
+            "Capsules/*",
+            "capsulesApp/*",
+            "capsules/*?x",
+            "capsules/*#x",
+            "",
+            "./capsules/*",
+            "capsules/../*",
+            "[::1]/*",
+            "capsules//*",
+        ] {
+            assert_eq!(
+                runtime_capsule_affordance_binding(&format!("localhost://{path}"), "launch"),
+                None
+            );
+        }
+    }
 
     #[test]
     fn model_retention_binding_uses_only_existing_capsule_resource() {

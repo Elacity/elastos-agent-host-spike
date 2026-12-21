@@ -8,12 +8,12 @@
   "type": "microvm",
   "entrypoint": "rootfs.ext4",
   "icon": "icons",
-  "provides": "elastos://net/*",
+  "provides": "localhost://net/*",
   "authority": {
     "reason": "Owns Browser/Net requests and keeps raw sockets, DNS, HTTP clients, wallet authority, and host internet access out of app capsules.",
     "capabilities": [
       {
-        "resource": "elastos://net/*",
+        "resource": "localhost://net/*",
         "actions": ["read", "write"],
         "operations": ["status", "resolve", "connect", "stream", "http"]
       }
@@ -28,47 +28,47 @@
       "methods": [
         {
           "id": "status",
-          "description": "Request status through the net-provider Runtime provider boundary for elastos://net/*.",
+          "description": "Request status through the net-provider Runtime provider boundary for localhost://net/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://net/*",
+          "resource": "localhost://net/*",
           "operation": "status"
         },
         {
           "id": "resolve",
-          "description": "Request resolve through the net-provider Runtime provider boundary for elastos://net/*.",
+          "description": "Request resolve through the net-provider Runtime provider boundary for localhost://net/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://net/*",
+          "resource": "localhost://net/*",
           "operation": "resolve"
         },
         {
           "id": "connect",
-          "description": "Request connect through the net-provider Runtime provider boundary for elastos://net/*.",
+          "description": "Request connect through the net-provider Runtime provider boundary for localhost://net/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://net/*",
+          "resource": "localhost://net/*",
           "operation": "connect"
         },
         {
           "id": "stream",
-          "description": "Request stream through the net-provider Runtime provider boundary for elastos://net/*.",
+          "description": "Request stream through the net-provider Runtime provider boundary for localhost://net/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://net/*",
+          "resource": "localhost://net/*",
           "operation": "stream"
         },
         {
           "id": "http",
-          "description": "Request http through the net-provider Runtime provider boundary for elastos://net/*.",
+          "description": "Request http through the net-provider Runtime provider boundary for localhost://net/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://net/*",
+          "resource": "localhost://net/*",
           "operation": "http"
         }
       ]
