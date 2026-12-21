@@ -1303,7 +1303,6 @@ pub(crate) async fn admit_capsule(
                         "a release admission does not take a supplied stage".into(),
                     ));
                 }
-                CapsuleSource::ReleaseFolder(_) => unreachable!(),
             };
             let FolderIdentity::Walked(walked) = walk_folder_or_archive(&folder, None, budget)?
             else {

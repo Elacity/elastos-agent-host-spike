@@ -9228,6 +9228,7 @@ int main(void) {
             &publisher_did,
             &surface,
             Some(&name),
+            BundleKind::Provider,
             || Ok(()),
         )
         .unwrap();
@@ -9501,6 +9502,7 @@ int main(void) {
             &publisher_did,
             &successor_surface.admitted.surface,
             Some(&successor_surface.admitted.manifest.name),
+            BundleKind::Provider,
             || Ok(()),
         )
         .unwrap();
@@ -9603,6 +9605,7 @@ int main(void) {
             &did(&key(144).verifying_key()),
             &previous.surface,
             Some(&previous.manifest.name),
+            BundleKind::Provider,
             || {
                 persisted = true;
                 Ok(())
