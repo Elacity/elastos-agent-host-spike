@@ -155,6 +155,7 @@
         || entry.kind === "service_access_request"
         || entry.kind === "service_access_grant"
         || entry.kind === "hosted_route_decision"
+        || entry.kind === "carrier_www_refusal"
         || entry.kind === "hosted_route_history"
         || entry.kind === "agent_plan"
         || entry.kind === "capability_request";
@@ -635,7 +636,7 @@
     }
 
     function pendingRequestEntries() {
-      return state.entries.filter((entry) => entry && entry.kind !== "home_update_available" && entry.kind !== "walletconnect_internet_decision" && entry.kind !== "service_access_grant" && entry.kind !== "hosted_route_history" && entry.kind !== "browser_internet_decision");
+      return state.entries.filter((entry) => entry && entry.kind !== "carrier_www_refusal" && entry.kind !== "home_update_available" && entry.kind !== "walletconnect_internet_decision" && entry.kind !== "service_access_grant" && entry.kind !== "hosted_route_history" && entry.kind !== "browser_internet_decision");
     }
 
     function renderInbox() {
@@ -927,6 +928,10 @@
       const actionId = entry.action_ref && entry.action_ref.action_id;
       if (PUBLIC_METADATA_KINDS.includes(entry.kind)) {
         fillPublicMetadataActions(actions, entry);
+        return;
+      }
+      if (entry.kind === "carrier_www_refusal") {
+        actions.appendChild(createButton("Open System", () => openSource("system", { settings: "models", focus: "www" })));
         return;
       }
       if (entry.kind === "home_update_available") {
