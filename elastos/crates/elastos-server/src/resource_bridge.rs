@@ -4520,6 +4520,7 @@ pub(crate) async fn handle_v2_component_resource_request_with_launch(
 }
 
 /// Handle a single request from the guest capsule.
+#[cfg(any(unix, test))]
 async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde_json::Value> {
     handle_request_for_bus(line, ctx, None, false).await
 }

@@ -3999,17 +3999,21 @@ impl ComponentState {
             if self.book_closed() {
                 return Err(V2BusError::Denied(BOOK_CLOSED.into()));
             }
+            // Check the grant before returning either a result or a bridge
+            // error so a revoked or expired buy grant cannot leak a custody
+            // verdict. `v2_marketplace_buy_revoked_or_expired_grant_hides_custody_verdict`
+            // fails if this check moves below the error return.
+            if self.grants.lock().expect("grant book").blocks_read(&grant) {
+                return Err(V2BusError::Denied("the grant is closed".into()));
+            }
             let response = decode_bridge_envelope(raw).map_err(v2_error)?;
             let (result, audit) = match response {
                 RuntimeResponse::ResourceResult { result, audit } => (result, audit),
                 RuntimeResponse::Error { code, message } if catalog_json => {
-                    return Err(catalog_json_bus_error(&code, message));
+                    return Err(v2_error(catalog_bus_error(&code, message)));
                 }
                 other => return Err(v2_error(response_error(&other))),
             };
-            if self.grants.lock().expect("grant book").blocks_read(&grant) {
-                return Err(V2BusError::Denied("the grant is closed".into()));
-            }
             let bytes = serde_json::to_vec(&result)
                 .map_err(|_| V2BusError::Internal("provider result is not JSON".into()))?;
             // Deleting this cap lets a catalog result larger than 1 MiB
@@ -4254,13 +4258,22 @@ impl ComponentState {
                 "the grant book is closed".into(),
             ));
         }
-        let response = decode_bridge(raw)?;
+        let response = decode_bridge_envelope(raw)?;
         let (token, max_uses, expires_at_ms) = match response {
             RuntimeResponse::CapabilityToken {
                 token,
                 max_uses,
                 expires_at_ms,
             } => (token, max_uses, expires_at_ms),
+            // Classify Bus v2 catalog/marketplace capability refusals using
+            // the same scoped table as invokes, leaving Bus v1 unchanged.
+            // `v2_catalog_capability_request_maps_refusals_without_changing_v1`
+            // fails if this arm is deleted.
+            RuntimeResponse::Error { code, message }
+                if is_catalog_or_marketplace_capability(&pending.resource, &pending.action) =>
+            {
+                return Err(catalog_bus_error(&code, message));
+            }
             response => return Err(response_error(&response)),
         };
         let mut book = self.grants.lock().expect("grant book");
@@ -4586,6 +4599,18 @@ fn is_catalog_or_marketplace_json_invoke(resource: &str, operation: &str) -> boo
     )
 }
 
+/// The three unit 6a Bus v2 capability asks. Exact resource names only; the
+/// action follows the bridge's ASCII case-insensitive action parser.
+fn is_catalog_or_marketplace_capability(resource: &str, action: &str) -> bool {
+    match resource {
+        "elastos://catalog/list" | "elastos://catalog/interfaces" => {
+            action.eq_ignore_ascii_case("read")
+        }
+        "elastos://marketplace/buy" => action.eq_ignore_ascii_case("write"),
+        _ => false,
+    }
+}
+
 fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
     if operation == "submit_agent_plan" && resource == "elastos://inspect/submit_agent_plan" {
         return V2_PLAN_HOST_DEADLINE;
@@ -4603,17 +4628,19 @@ fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
     V2_HOST_DEADLINE
 }
 
-/// Unit 6a error mapping for the three catalog/marketplace JSON invokes.
-/// Other provider invokes and Bus v1 keep the shared `bus_error` table.
-/// `v2_json_invoke_maps_unavailable_and_principal_context_required` fails if
+/// Unit 6a error mapping for the three catalog/marketplace JSON invokes and
+/// their Bus v2 capability requests. Other provider invokes, other capability
+/// requests, and Bus v1 keep the shared `bus_error` table.
+/// `v2_json_invoke_maps_unavailable_and_principal_context_required` and
+/// `v2_catalog_capability_request_maps_refusals_without_changing_v1` fail if
 /// any mapping here is deleted or leaks onto unrelated operations.
-fn catalog_json_bus_error(code: &str, message: String) -> V2BusError {
+fn catalog_bus_error(code: &str, message: String) -> elastos::bus::types::BusError {
     match code {
         "principal_context_required" | "custody_elsewhere" | "manifest_capability_denied" => {
-            V2BusError::Denied(message)
+            elastos::bus::types::BusError::Denied(message)
         }
-        "asset_mismatch" => V2BusError::Invalid(message),
-        _ => v2_error(bus_error(code, message)),
+        "asset_mismatch" => elastos::bus::types::BusError::Invalid(message),
+        _ => bus_error(code, message),
     }
 }
 
@@ -9223,6 +9250,312 @@ mod tests {
                 ),
                 "Bus v1 must keep {code} as Internal: {v1_err:?}"
             );
+        }
+    }
+
+    /// Revoking or expiring a buy grant while the bridge lookup is pending must
+    /// refuse as a closed grant rather than returning a custody verdict, while
+    /// preserving spend accounting on post-spend errors.
+    #[test]
+    fn v2_marketplace_buy_revoked_or_expired_grant_hides_custody_verdict() {
+        let buy_request = || v2::elastos::bus::types::InvokeRequest {
+            resource: "elastos://marketplace/buy".into(),
+            operation: "buy".into(),
+            grant: Some("grant-token".into()),
+            params: b"{}".to_vec(),
+        };
+
+        for (code, message) in [
+            ("custody_elsewhere", "Add the pool in Custody."),
+            ("asset_mismatch", "the folder does not match the item"),
+        ] {
+            let book = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
+            book.lock().expect("grant book").hold_limited(
+                "grant-token",
+                "elastos://marketplace/buy",
+                "write",
+                Some(1),
+                None,
+            );
+            let during = Arc::clone(&book);
+            let mut state = ComponentState::new(
+                Some(Arc::new(move |_, _, _| {
+                    during.lock().expect("grant book").revoke("grant-token");
+                    Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {
+                            "type": "error",
+                            "code": code,
+                            "message": message,
+                            "use_spent": true
+                        }
+                    })
+                    .to_string())
+                })),
+                "capsule".into(),
+                None,
+            );
+            state.grants = book;
+            let err = finish_catalog_invoke(&mut state, &buy_request())
+                .err()
+                .expect("revoked buy grant must refuse");
+            assert!(
+                matches!(err, V2BusError::Denied(ref m) if m == "the grant is closed"),
+                "revoked buy grant leaked {code}: {err:?}"
+            );
+            assert!(state
+                .grants
+                .lock()
+                .expect("grant book")
+                .blocks_read("grant-token"));
+        }
+
+        // Expiring while the buy lookup is pending also hides the custody verdict.
+        let book = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
+        book.lock().expect("grant book").hold_limited(
+            "grant-token",
+            "elastos://marketplace/buy",
+            "write",
+            Some(1),
+            None,
+        );
+        let during = Arc::clone(&book);
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |_, _, _| {
+                during
+                    .lock()
+                    .expect("grant book")
+                    .testing_expire("grant-token");
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "error",
+                        "code": "custody_elsewhere",
+                        "message": "Add the pool in Custody.",
+                        "use_spent": true
+                    }
+                })
+                .to_string())
+            })),
+            "capsule".into(),
+            None,
+        );
+        state.grants = book;
+        let err = finish_catalog_invoke(&mut state, &buy_request())
+            .err()
+            .expect("expired buy grant must refuse");
+        assert!(
+            matches!(err, V2BusError::Denied(ref m) if m == "the grant is closed"),
+            "expired buy grant leaked custody verdict: {err:?}"
+        );
+        assert!(state
+            .grants
+            .lock()
+            .expect("grant book")
+            .blocks_read("grant-token"));
+
+        // A live one-use grant still receives the custody verdict and records the spend.
+        let mut live = ComponentState::new(
+            Some(Arc::new(|_, _, _| {
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "error",
+                        "code": "custody_elsewhere",
+                        "message": "Add the pool in Custody.",
+                        "use_spent": true
+                    }
+                })
+                .to_string())
+            })),
+            "capsule".into(),
+            None,
+        );
+        live.grants.lock().expect("grant book").hold_limited(
+            "grant-token",
+            "elastos://marketplace/buy",
+            "write",
+            Some(1),
+            None,
+        );
+        let err = finish_catalog_invoke(&mut live, &buy_request())
+            .err()
+            .expect("unresolved custody must refuse");
+        assert!(
+            matches!(err, V2BusError::Denied(ref m) if m == "Add the pool in Custody."),
+            "{err:?}"
+        );
+        let reuse = live
+            .begin_provider_invoke(&buy_request(), serde_json::json!({}))
+            .err()
+            .expect("spent one-use grant must refuse reuse");
+        assert!(
+            matches!(reuse, V2BusError::Denied(ref m) if m == "the grant is spent"),
+            "spend accounting must run on custody error: {reuse:?}"
+        );
+    }
+
+    /// Bus v2 catalog/marketplace capability requests classify missing
+    /// principal and manifest denials as `Denied`, while unrelated Bus v2 asks
+    /// and Bus v1 capability requests keep `Internal`.
+    #[test]
+    fn v2_catalog_capability_request_maps_refusals_without_changing_v1() {
+        const PRINCIPAL_MSG: &str = "Open this app from your Home to use catalog and marketplace.";
+        let v2_cap_err = |resource: &'static str,
+                          action: &'static str,
+                          code: &'static str,
+                          message: &'static str| {
+            let mut state = ComponentState::new(
+                Some(Arc::new(move |_, _, _| {
+                    Ok(serde_json::json!({
+                        "id": 1,
+                        "response": { "type": "error", "code": code, "message": message }
+                    })
+                    .to_string())
+                })),
+                "capsule".into(),
+                None,
+            );
+            let pending = state
+                .begin_grant(elastos::bus::types::CapabilityRequest {
+                    resource: resource.into(),
+                    actions: vec![action.into()],
+                    reason: "test".into(),
+                })
+                .expect("pending grant");
+            let raw = sync_bridge(&pending.bridge);
+            state
+                .finish_grant(pending, raw)
+                .map_err(v2_error)
+                .expect_err("capability request must refuse")
+        };
+
+        for (resource, action) in [
+            ("elastos://catalog/list", "read"),
+            ("elastos://catalog/interfaces", "read"),
+            ("elastos://marketplace/buy", "write"),
+            ("elastos://catalog/list", "READ"),
+            ("elastos://marketplace/buy", "WRITE"),
+        ] {
+            assert!(
+                matches!(
+                    v2_cap_err(resource, action, "principal_context_required", PRINCIPAL_MSG),
+                    V2BusError::Denied(ref m) if m == PRINCIPAL_MSG
+                ),
+                "{resource}/{action} principal_context_required"
+            );
+            assert!(
+                matches!(
+                    v2_cap_err(resource, action, "manifest_capability_denied", "denied by manifest"),
+                    V2BusError::Denied(ref m) if m == "denied by manifest"
+                ),
+                "{resource}/{action} manifest_capability_denied"
+            );
+            assert!(
+                matches!(
+                    v2_cap_err(resource, action, "unavailable", "feature is turned off"),
+                    V2BusError::Unavailable(ref m) if m == "feature is turned off"
+                ),
+                "{resource}/{action} unavailable"
+            );
+            assert!(
+                matches!(
+                    v2_cap_err(resource, action, "invalid_resource_invoke", "bad ask"),
+                    V2BusError::Invalid(ref m) if m == "bad ask"
+                ),
+                "{resource}/{action} invalid_resource_invoke"
+            );
+        }
+
+        // Ordinary valid catalog grant still succeeds and is held in the book.
+        let mut ok_state = ComponentState::new(
+            Some(Arc::new(|_, _, _| {
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "capability_token",
+                        "token": "cat-grant",
+                        "max_uses": 1
+                    }
+                })
+                .to_string())
+            })),
+            "capsule".into(),
+            None,
+        );
+        let pending = ok_state
+            .begin_grant(elastos::bus::types::CapabilityRequest {
+                resource: "elastos://catalog/list".into(),
+                actions: vec!["read".into()],
+                reason: "show catalog".into(),
+            })
+            .expect("pending catalog grant");
+        let raw = sync_bridge(&pending.bridge);
+        let granted = ok_state
+            .finish_grant(pending, raw)
+            .expect("catalog grant succeeds");
+        assert_eq!(granted.id, "cat-grant");
+        assert!(!ok_state
+            .grants
+            .lock()
+            .expect("grant book")
+            .blocks_read("cat-grant"));
+
+        // Unrelated Bus v2 asks and non-canonical spellings keep Internal.
+        for (resource, action) in [
+            ("elastos://object/stat", "read"),
+            ("elastos://Catalog/list", "read"),
+            ("elastos://CATALOG/list", "read"),
+            ("elastos://catalog/list?x=1", "read"),
+            ("elastos://catalog/list#frag", "read"),
+            ("elastos://catalog/lists", "read"),
+            ("elastos://catalogList", "read"),
+            ("elastos://catalog/.", "read"),
+            ("elastos://catalog/..", "read"),
+            ("elastos://[::1]/catalog/list", "read"),
+            ("elastos://catalog/list", "write"),
+            ("elastos://marketplace/buy", "read"),
+        ] {
+            for code in ["principal_context_required", "manifest_capability_denied"] {
+                let err = v2_cap_err(resource, action, code, "bridge detail");
+                assert!(
+                    matches!(err, V2BusError::Internal(ref m) if m == "bridge detail"),
+                    "non-matching v2 ask {resource}/{action} must keep {code} as Internal: {err:?}"
+                );
+            }
+        }
+
+        // Bus v1 capability requests keep Internal for these codes.
+        for resource in ["elastos://catalog/list", "elastos://object/stat"] {
+            for code in ["principal_context_required", "manifest_capability_denied"] {
+                let mut v1_state = ComponentState::new(
+                    Some(Arc::new(move |_, _, _| {
+                        Ok(serde_json::json!({
+                            "id": 1,
+                            "response": { "type": "error", "code": code, "message": "v1 detail" }
+                        })
+                        .to_string())
+                    })),
+                    "capsule".into(),
+                    None,
+                );
+                let v1_err = elastos::bus::capabilities::Host::request(
+                    &mut v1_state,
+                    elastos::bus::types::CapabilityRequest {
+                        resource: resource.into(),
+                        actions: vec!["read".into()],
+                        reason: "test".into(),
+                    },
+                )
+                .expect_err("v1 capability request must refuse");
+                assert!(
+                    matches!(
+                        v1_err,
+                        elastos::bus::types::BusError::Internal(ref m) if m == "v1 detail"
+                    ),
+                    "Bus v1 capability request {resource} must keep {code} as Internal: {v1_err:?}"
+                );
+            }
         }
     }
 
