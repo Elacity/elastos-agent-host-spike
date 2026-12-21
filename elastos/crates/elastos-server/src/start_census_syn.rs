@@ -45,6 +45,7 @@ pub(crate) enum ScopeVis {
 enum TargetPath {
     External(Vec<String>),
     Internal(Vec<String>),
+    BlockMod(ScopeId, Vec<String>),
     Relative(Vec<String>),
 }
 
@@ -60,7 +61,14 @@ struct ScopeNode {
     /// Lexical parent for block scopes; `None` for module scopes (inline
     /// `mod` does not inherit its parent's unqualified `use` bindings).
     lexical_parent: Option<ScopeId>,
+    /// True for inline `mod` scopes declared inside a block (or nested inside
+    /// one), which are addressed by `ScopeId` rather than `module_scopes`.
+    block_local_mod: bool,
     bindings: BTreeMap<String, BTreeSet<ScopedTarget>>,
+    /// Unconditional (`#[cfg]`-free) binding names declared directly in this
+    /// scope. Stops lexical lookup so inner bindings shadow outer ones, while
+    /// `#[cfg]`-gated inner bindings fail closed and still see enclosing scopes.
+    shadowing_bindings: BTreeSet<String>,
     globs: BTreeSet<ScopedTarget>,
 }
 
@@ -915,6 +923,12 @@ fn attrs_are_test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(attr_is_test_only)
 }
 
+fn attrs_have_cfg(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| path_is(attr.path(), "cfg") || path_is(attr.path(), "cfg_attr"))
+}
+
 fn attr_is_test_only(attr: &Attribute) -> bool {
     if !path_is(attr.path(), "cfg") {
         return false;
@@ -1025,6 +1039,11 @@ fn append_target_segs(base: &TargetPath, tail: &[String]) -> TargetPath {
             out.extend(tail.iter().cloned());
             TargetPath::Internal(out)
         }
+        TargetPath::BlockMod(scope, segs) => {
+            let mut out = segs.clone();
+            out.extend(tail.iter().cloned());
+            TargetPath::BlockMod(*scope, out)
+        }
         TargetPath::Relative(segs) => {
             let mut out = segs.clone();
             out.extend(tail.iter().cloned());
@@ -1035,9 +1054,10 @@ fn append_target_segs(base: &TargetPath, tail: &[String]) -> TargetPath {
 
 fn target_path_len(path: &TargetPath) -> usize {
     match path {
-        TargetPath::External(segs) | TargetPath::Internal(segs) | TargetPath::Relative(segs) => {
-            segs.len()
-        }
+        TargetPath::External(segs)
+        | TargetPath::Internal(segs)
+        | TargetPath::BlockMod(_, segs)
+        | TargetPath::Relative(segs) => segs.len(),
     }
 }
 
@@ -1152,7 +1172,9 @@ impl ScopeGraph {
             scopes: vec![ScopeNode {
                 module_path: Vec::new(),
                 lexical_parent: None,
+                block_local_mod: false,
                 bindings: BTreeMap::new(),
+                shadowing_bindings: BTreeSet::new(),
                 globs: BTreeSet::new(),
             }],
             module_scopes: BTreeMap::from([(Vec::new(), 0)]),
@@ -1205,7 +1227,9 @@ impl ScopeGraph {
         self.scopes.push(ScopeNode {
             module_path: mod_path.clone(),
             lexical_parent: None,
+            block_local_mod: false,
             bindings: BTreeMap::new(),
+            shadowing_bindings: BTreeSet::new(),
             globs: BTreeSet::new(),
         });
         self.module_scopes.insert(mod_path.clone(), id);
@@ -1218,7 +1242,9 @@ impl ScopeGraph {
         self.scopes.push(ScopeNode {
             module_path,
             lexical_parent: Some(parent),
+            block_local_mod: false,
             bindings: BTreeMap::new(),
+            shadowing_bindings: BTreeSet::new(),
             globs: BTreeSet::new(),
         });
         id
@@ -1230,17 +1256,27 @@ impl ScopeGraph {
         name: &str,
         vis: ScopeVis,
         in_block: bool,
+        unconditional: bool,
     ) -> ScopeId {
         let mut child_mod = self.scopes[parent].module_path.clone();
         child_mod.push(name.to_string());
-        if in_block {
+        if in_block || self.scopes[parent].block_local_mod {
             let id = self.scopes.len();
             self.scopes.push(ScopeNode {
                 module_path: child_mod,
                 lexical_parent: None,
+                block_local_mod: true,
                 bindings: BTreeMap::new(),
+                shadowing_bindings: BTreeSet::new(),
                 globs: BTreeSet::new(),
             });
+            self.add_binding(
+                parent,
+                name.to_string(),
+                TargetPath::BlockMod(id, Vec::new()),
+                vis,
+                unconditional,
+            );
             return id;
         }
         let child_scope = self.ensure_module_scope(&child_mod);
@@ -1249,13 +1285,24 @@ impl ScopeGraph {
             name.to_string(),
             TargetPath::Internal(child_mod),
             vis,
+            unconditional,
         );
         child_scope
     }
 
-    fn add_binding(&mut self, scope: ScopeId, name: String, path: TargetPath, vis: ScopeVis) {
+    fn add_binding(
+        &mut self,
+        scope: ScopeId,
+        name: String,
+        path: TargetPath,
+        vis: ScopeVis,
+        unconditional: bool,
+    ) {
         if name == "_" {
             return;
+        }
+        if unconditional {
+            self.scopes[scope].shadowing_bindings.insert(name.clone());
         }
         self.scopes[scope]
             .bindings
@@ -1291,6 +1338,7 @@ impl ScopeGraph {
                         child_name,
                         expected,
                         ScopeVis::ModuleSubtree(Vec::new()),
+                        false,
                     );
                 }
             }
@@ -1315,6 +1363,13 @@ impl ScopeGraph {
         }
     }
 
+    fn enclosing_module_scope(&self, mut scope: ScopeId) -> ScopeId {
+        while let Some(parent) = self.scopes[scope].lexical_parent {
+            scope = parent;
+        }
+        scope
+    }
+
     fn raw_to_target(&self, scope: ScopeId, raw: &ScopedRawPath) -> Option<TargetPath> {
         if raw.segments.is_empty() {
             return None;
@@ -1325,9 +1380,14 @@ impl ScopeGraph {
         match raw.segments[0].as_str() {
             "crate" => Some(TargetPath::Internal(raw.segments[1..].to_vec())),
             "self" => {
-                let mut segs = self.scopes[scope].module_path.clone();
-                segs.extend(raw.segments[1..].iter().cloned());
-                Some(TargetPath::Internal(segs))
+                let mod_scope = self.enclosing_module_scope(scope);
+                if self.scopes[mod_scope].block_local_mod {
+                    Some(TargetPath::BlockMod(mod_scope, raw.segments[1..].to_vec()))
+                } else {
+                    let mut segs = self.scopes[scope].module_path.clone();
+                    segs.extend(raw.segments[1..].iter().cloned());
+                    Some(TargetPath::Internal(segs))
+                }
             }
             "super" => {
                 let supers = raw
@@ -1392,24 +1452,53 @@ impl ScopeGraph {
                     return out;
                 };
                 let mut cur = Some(caller);
-                let mut bound_locally = false;
+                let mut shadowed = false;
                 while let Some(id) = cur {
                     let skip = id == caller && skip_self_binding == Some(first.as_str());
                     if !skip {
                         if let Some(entries) = self.scopes[id].bindings.get(first) {
-                            bound_locally = true;
                             for entry in entries {
                                 out.push(append_target_segs(&entry.path, &segs[1..]));
                             }
                         }
+                        if self.scopes[id].shadowing_bindings.contains(first) {
+                            shadowed = true;
+                            break;
+                        }
                     }
                     cur = self.scopes[id].lexical_parent;
                 }
-                if !bound_locally {
+                if !shadowed {
                     out.push(TargetPath::External(segs.clone()));
+                    for ext in self.extern_prelude.get(first).into_iter().flatten() {
+                        out.push(append_target_segs(ext, &segs[1..]));
+                    }
                 }
-                for ext in self.extern_prelude.get(first).into_iter().flatten() {
-                    out.push(append_target_segs(ext, &segs[1..]));
+            }
+            TargetPath::BlockMod(mod_scope, segs) => {
+                if let Some((first, rest)) = segs.split_first() {
+                    if let Some(entries) = self.scopes[*mod_scope].bindings.get(first) {
+                        for entry in entries {
+                            if !self.is_visible_from(&entry.vis, caller) {
+                                continue;
+                            }
+                            let anchored = self.anchor_external_relative(*mod_scope, &entry.path);
+                            if !matches!(anchored, TargetPath::Relative(_)) {
+                                out.push(append_target_segs(&anchored, rest));
+                            }
+                        }
+                    }
+                    for glob in &self.scopes[*mod_scope].globs {
+                        if !self.is_visible_from(&glob.vis, caller) {
+                            continue;
+                        }
+                        if let TargetPath::External(ext) = &glob.path {
+                            let mut expanded = ext.clone();
+                            expanded.push(first.clone());
+                            expanded.extend(rest.iter().cloned());
+                            out.push(TargetPath::External(expanded));
+                        }
+                    }
                 }
             }
             TargetPath::Internal(segs) => {
@@ -1551,9 +1640,17 @@ impl ScopeGraph {
                                     }
                                 }
                             }
-                            TargetPath::Internal(target_mod) => {
-                                if let Some(&target_scope) = resolved.module_scopes.get(&target_mod)
-                                {
+                            TargetPath::Internal(_) | TargetPath::BlockMod(_, _) => {
+                                let target_scope = match cand {
+                                    TargetPath::Internal(target_mod) => {
+                                        resolved.module_scopes.get(&target_mod).copied()
+                                    }
+                                    TargetPath::BlockMod(scope_id, segs) if segs.is_empty() => {
+                                        Some(scope_id)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(target_scope) = target_scope {
                                     for (bname, bset) in &resolved.scopes[target_scope].bindings {
                                         for bentry in bset {
                                             if !resolved.is_visible_from(&bentry.vis, s) {
@@ -1631,25 +1728,29 @@ impl ScopeGraph {
             );
         }
 
-        // Retain only target-matching External entries and Internal module links.
+        // Retain only target-matching External entries and Internal/BlockMod
+        // module links. `shadowing_bindings` stays intact so inner bindings
+        // that resolved to harmless External targets still shadow outer scopes.
         for scope in &mut resolved.scopes {
             scope.bindings.retain(|_, set| {
                 set.retain(|entry| match &entry.path {
                     TargetPath::External(segs) => path_names_any_target(segs, targets),
-                    TargetPath::Internal(_) => true,
+                    TargetPath::Internal(_) | TargetPath::BlockMod(_, _) => true,
                     TargetPath::Relative(_) => false,
                 });
                 !set.is_empty()
             });
             scope.globs.retain(|entry| match &entry.path {
                 TargetPath::External(segs) => path_names_any_target(segs, targets),
-                TargetPath::Internal(_) | TargetPath::Relative(_) => false,
+                TargetPath::Internal(_) | TargetPath::BlockMod(_, _) | TargetPath::Relative(_) => {
+                    false
+                }
             });
         }
         resolved.extern_prelude.retain(|_, set| {
             set.retain(|path| match path {
                 TargetPath::External(segs) => path_names_any_target(segs, targets),
-                TargetPath::Internal(_) => true,
+                TargetPath::Internal(_) | TargetPath::BlockMod(_, _) => true,
                 TargetPath::Relative(_) => false,
             });
             !set.is_empty()
@@ -1659,6 +1760,10 @@ impl ScopeGraph {
 }
 
 impl ResolvedScopeGraph {
+    /// Walk internal module re-exports to a fixed limit. Exceeding
+    /// `ALIAS_PASSES` hops panics rather than silently truncating analysis;
+    /// deleting the panic fails
+    /// `census_panics_when_internal_alias_hops_exceed_limit`.
     fn step_internal(
         &self,
         caller: ScopeId,
@@ -1667,7 +1772,10 @@ impl ResolvedScopeGraph {
         out: &mut Vec<Vec<String>>,
     ) {
         if depth >= ALIAS_PASSES {
-            return;
+            panic!(
+                "alias resolution did not settle within {ALIAS_PASSES} internal hops: {}",
+                segs.join("::")
+            );
         }
         let mut cur_mod = Vec::new();
         for (i, seg) in segs.iter().enumerate() {
@@ -1698,6 +1806,11 @@ impl ResolvedScopeGraph {
                                 self.step_internal(caller, &full, depth + 1, out);
                             }
                         }
+                        TargetPath::BlockMod(next_scope, prefix) => {
+                            let mut full = prefix.clone();
+                            full.extend(rest.iter().cloned());
+                            self.step_block_mod(caller, *next_scope, &full, depth + 1, out);
+                        }
                         TargetPath::Relative(_) => {}
                     }
                 }
@@ -1721,6 +1834,91 @@ impl ResolvedScopeGraph {
         }
     }
 
+    fn step_block_mod(
+        &self,
+        caller: ScopeId,
+        mod_scope: ScopeId,
+        segs: &[String],
+        depth: usize,
+        out: &mut Vec<Vec<String>>,
+    ) {
+        if depth >= ALIAS_PASSES {
+            panic!(
+                "alias resolution did not settle within {ALIAS_PASSES} internal hops: {}",
+                segs.join("::")
+            );
+        }
+        let Some((first, rest)) = segs.split_first() else {
+            return;
+        };
+        if let Some(entries) = self.graph.scopes[mod_scope].bindings.get(first) {
+            for entry in entries {
+                if !self.graph.is_visible_from(&entry.vis, caller) {
+                    continue;
+                }
+                match &entry.path {
+                    TargetPath::External(ext) => {
+                        let mut full = ext.clone();
+                        full.extend(rest.iter().cloned());
+                        out.push(full);
+                    }
+                    TargetPath::Internal(target_mod) => {
+                        let mut full = target_mod.clone();
+                        full.extend(rest.iter().cloned());
+                        self.step_internal(caller, &full, depth + 1, out);
+                    }
+                    TargetPath::BlockMod(next_scope, prefix) => {
+                        let mut full = prefix.clone();
+                        full.extend(rest.iter().cloned());
+                        self.step_block_mod(caller, *next_scope, &full, depth + 1, out);
+                    }
+                    TargetPath::Relative(_) => {}
+                }
+            }
+        }
+        for glob in &self.graph.scopes[mod_scope].globs {
+            if !self.graph.is_visible_from(&glob.vis, caller) {
+                continue;
+            }
+            if let TargetPath::External(ext) = &glob.path {
+                let mut full = ext.clone();
+                full.push(first.clone());
+                full.extend(rest.iter().cloned());
+                out.push(full);
+            }
+        }
+    }
+
+    fn expand_resolved_entry(
+        &self,
+        caller: ScopeId,
+        path: &TargetPath,
+        tail: &[String],
+        out: &mut Vec<Vec<String>>,
+    ) {
+        match path {
+            TargetPath::External(head) => {
+                let mut full = head.clone();
+                full.extend(tail.iter().cloned());
+                out.push(full);
+            }
+            TargetPath::Internal(head) => {
+                let mut full = head.clone();
+                full.extend(tail.iter().cloned());
+                self.step_internal(caller, &full, 0, out);
+            }
+            TargetPath::BlockMod(mod_scope, head) => {
+                let mut full = head.clone();
+                full.extend(tail.iter().cloned());
+                self.step_block_mod(caller, *mod_scope, &full, 0, out);
+            }
+            TargetPath::Relative(_) => {}
+        }
+    }
+
+    /// Resolve a raw path in `caller`'s lexical scope. Unconditional inner
+    /// bindings shadow outer scopes and `extern_prelude`; removing the shadow
+    /// stop fails `census_inner_bindings_shadow_outer_bindings`.
     pub(crate) fn resolve_path(&self, caller: ScopeId, raw: &ScopedRawPath) -> Vec<Vec<String>> {
         let mut out = vec![raw.segments.clone()];
         let Some(target) = self.graph.raw_to_target(caller, raw) else {
@@ -1730,64 +1928,43 @@ impl ResolvedScopeGraph {
             TargetPath::External(segs) => {
                 if let Some(first) = segs.first() {
                     for ext in self.graph.extern_prelude.get(first).into_iter().flatten() {
-                        match ext {
-                            TargetPath::External(head) => {
-                                let mut full = head.clone();
-                                full.extend(segs[1..].iter().cloned());
-                                out.push(full);
-                            }
-                            TargetPath::Internal(head) => {
-                                let mut full = head.clone();
-                                full.extend(segs[1..].iter().cloned());
-                                self.step_internal(caller, &full, 0, &mut out);
-                            }
-                            TargetPath::Relative(_) => {}
-                        }
+                        self.expand_resolved_entry(caller, ext, &segs[1..], &mut out);
                     }
                 }
             }
             TargetPath::Relative(segs) => {
                 if let Some(first) = segs.first() {
                     let mut cur = Some(caller);
+                    let mut shadowed = false;
                     while let Some(id) = cur {
                         if let Some(entries) = self.graph.scopes[id].bindings.get(first) {
                             for entry in entries {
-                                match &entry.path {
-                                    TargetPath::External(head) => {
-                                        let mut full = head.clone();
-                                        full.extend(segs[1..].iter().cloned());
-                                        out.push(full);
-                                    }
-                                    TargetPath::Internal(head) => {
-                                        let mut full = head.clone();
-                                        full.extend(segs[1..].iter().cloned());
-                                        self.step_internal(caller, &full, 0, &mut out);
-                                    }
-                                    TargetPath::Relative(_) => {}
-                                }
+                                self.expand_resolved_entry(
+                                    caller,
+                                    &entry.path,
+                                    &segs[1..],
+                                    &mut out,
+                                );
                             }
+                        }
+                        if self.graph.scopes[id].shadowing_bindings.contains(first) {
+                            shadowed = true;
+                            break;
                         }
                         cur = self.graph.scopes[id].lexical_parent;
                     }
-                    for ext in self.graph.extern_prelude.get(first).into_iter().flatten() {
-                        match ext {
-                            TargetPath::External(head) => {
-                                let mut full = head.clone();
-                                full.extend(segs[1..].iter().cloned());
-                                out.push(full);
-                            }
-                            TargetPath::Internal(head) => {
-                                let mut full = head.clone();
-                                full.extend(segs[1..].iter().cloned());
-                                self.step_internal(caller, &full, 0, &mut out);
-                            }
-                            TargetPath::Relative(_) => {}
+                    if !shadowed {
+                        for ext in self.graph.extern_prelude.get(first).into_iter().flatten() {
+                            self.expand_resolved_entry(caller, ext, &segs[1..], &mut out);
                         }
                     }
                 }
             }
             TargetPath::Internal(segs) => {
                 self.step_internal(caller, &segs, 0, &mut out);
+            }
+            TargetPath::BlockMod(mod_scope, segs) => {
+                self.step_block_mod(caller, mod_scope, &segs, 0, &mut out);
             }
         }
         out
@@ -1799,7 +1976,9 @@ impl ResolvedScopeGraph {
             .iter()
             .filter_map(|entry| match &entry.path {
                 TargetPath::External(segs) => Some(segs.clone()),
-                TargetPath::Internal(_) | TargetPath::Relative(_) => None,
+                TargetPath::Internal(_) | TargetPath::BlockMod(_, _) | TargetPath::Relative(_) => {
+                    None
+                }
             })
             .collect()
     }
@@ -2700,7 +2879,13 @@ fn collect_mod_decls_in_tokens(
                         let mut child_mod = module_path.clone();
                         child_mod.push(mod_name.clone());
                         graph.ensure_module_scope(&child_mod);
-                        graph.add_binding(scope, mod_name, TargetPath::Internal(child_mod), vis);
+                        graph.add_binding(
+                            scope,
+                            mod_name,
+                            TargetPath::Internal(child_mod),
+                            vis,
+                            false,
+                        );
                     }
                 }
             }
@@ -2756,7 +2941,7 @@ impl FileScopeWalk<'_> {
         self.test_depth > 0
     }
 
-    fn record_scoped_use(&mut self, scope: ScopeId, item: ScopedUseItem) {
+    fn record_scoped_use(&mut self, scope: ScopeId, item: ScopedUseItem, unconditional: bool) {
         self.data.paths.push((scope, item.raw_path.clone()));
         let Some(target) = self.graph.raw_to_target(scope, &item.raw_path) else {
             return;
@@ -2765,7 +2950,8 @@ impl FileScopeWalk<'_> {
             self.graph.add_glob(scope, target, item.vis);
         } else if let Some(name) = item.binding {
             if !is_self_item_import_segs(&name, &item.raw_path.segments) {
-                self.graph.add_binding(scope, name, target, item.vis);
+                self.graph
+                    .add_binding(scope, name, target, item.vis, unconditional);
             }
         }
     }
@@ -2777,6 +2963,7 @@ impl FileScopeWalk<'_> {
         alias: String,
         name: String,
         vis: ScopeVis,
+        unconditional: bool,
     ) {
         self.data.paths.push((
             scope,
@@ -2802,7 +2989,8 @@ impl FileScopeWalk<'_> {
                     .or_default()
                     .insert(target.clone());
             }
-            self.graph.add_binding(scope, alias, target, vis);
+            self.graph
+                .add_binding(scope, alias, target, vis, unconditional);
         }
     }
 
@@ -2814,13 +3002,13 @@ impl FileScopeWalk<'_> {
         let mut uses = Vec::new();
         collect_scoped_uses_in_tokens(tokens.clone(), &mod_path, block_owner, &mut uses);
         for item in uses {
-            self.record_scoped_use(scope, item);
+            self.record_scoped_use(scope, item, false);
         }
 
         let mut externs = Vec::new();
         collect_scoped_externs_in_tokens(tokens.clone(), &mod_path, block_owner, &mut externs);
         for (alias, name, vis) in externs {
-            self.record_scoped_extern(scope, is_block, alias, name, vis);
+            self.record_scoped_extern(scope, is_block, alias, name, vis, false);
         }
 
         collect_mod_decls_in_tokens(tokens.clone(), scope, &mod_path, block_owner, self.graph);
@@ -2907,8 +3095,11 @@ impl Visit<'_> for FileScopeWalk<'_> {
                 ));
                 let cur_mod = self.graph.scopes[scope].module_path.clone();
                 let vis = scope_vis_from_syn(&item_mod.vis, &cur_mod, is_block.then_some(scope));
+                let unconditional = !attrs_have_cfg(&item_mod.attrs);
                 if let Some((_, items)) = &item_mod.content {
-                    let child_scope = self.graph.add_inline_mod_scope(scope, &name, vis, is_block);
+                    let child_scope =
+                        self.graph
+                            .add_inline_mod_scope(scope, &name, vis, is_block, unconditional);
                     self.data.scopes.push(child_scope);
                     self.scope_stack.push((child_scope, false));
                     for child in items {
@@ -2919,8 +3110,13 @@ impl Visit<'_> for FileScopeWalk<'_> {
                     let mut child_mod = cur_mod;
                     child_mod.push(name.clone());
                     self.graph.ensure_module_scope(&child_mod);
-                    self.graph
-                        .add_binding(scope, name, TargetPath::Internal(child_mod), vis);
+                    self.graph.add_binding(
+                        scope,
+                        name,
+                        TargetPath::Internal(child_mod),
+                        vis,
+                        unconditional,
+                    );
                 }
             }
             _ => visit::visit_item(self, item),
@@ -2937,6 +3133,7 @@ impl Visit<'_> for FileScopeWalk<'_> {
         let (scope, is_block) = self.current_scope();
         let cur_mod = self.graph.scopes[scope].module_path.clone();
         let vis = scope_vis_from_syn(&item.vis, &cur_mod, is_block.then_some(scope));
+        let unconditional = !attrs_have_cfg(&item.attrs);
         let mut uses = Vec::new();
         collect_scoped_use_tree(
             &item.tree,
@@ -2946,7 +3143,7 @@ impl Visit<'_> for FileScopeWalk<'_> {
             &mut uses,
         );
         for u in uses {
-            self.record_scoped_use(scope, u);
+            self.record_scoped_use(scope, u, unconditional);
         }
     }
 
@@ -2957,13 +3154,14 @@ impl Visit<'_> for FileScopeWalk<'_> {
         let (scope, is_block) = self.current_scope();
         let cur_mod = self.graph.scopes[scope].module_path.clone();
         let vis = scope_vis_from_syn(&item.vis, &cur_mod, is_block.then_some(scope));
+        let unconditional = !attrs_have_cfg(&item.attrs);
         let name = unraw(&item.ident);
         let alias = item
             .rename
             .as_ref()
             .map(|(_, ident)| unraw(ident))
             .unwrap_or_else(|| name.clone());
-        self.record_scoped_extern(scope, is_block, alias, name, vis);
+        self.record_scoped_extern(scope, is_block, alias, name, vis, unconditional);
     }
 
     fn visit_item_macro(&mut self, item: &syn::ItemMacro) {

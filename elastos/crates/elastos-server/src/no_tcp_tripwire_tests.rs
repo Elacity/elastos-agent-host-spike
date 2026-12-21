@@ -2602,15 +2602,27 @@ fn collect_rust_files_on_disk(path: &Path, out: &mut BTreeSet<PathBuf>, missing_
 
 /// True when `path` cannot name an existing file: missing, a non-directory
 /// prefix, or a spelling the OS refuses as a file name. Permission and I/O
-/// errors stay inspection failures.
+/// errors stay inspection failures. Deleting the target `ENAMETOOLONG` check
+/// or matching foreign OS error numbers fails
+/// `census_candidate_path_absent_uses_target_enametoolong`.
 fn candidate_path_absent(err: &std::io::Error) -> bool {
+    let name_too_long = {
+        #[cfg(unix)]
+        {
+            err.raw_os_error() == Some(libc::ENAMETOOLONG)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
     matches!(
         err.kind(),
         std::io::ErrorKind::NotFound
             | std::io::ErrorKind::NotADirectory
             | std::io::ErrorKind::InvalidFilename
             | std::io::ErrorKind::InvalidInput
-    ) || matches!(err.raw_os_error(), Some(36) | Some(63))
+    ) || name_too_long
 }
 
 /// Canonical path of an existing entry. A missing path is `None`. Any other
@@ -5582,6 +5594,362 @@ fn census_keeps_aliases_isolated_across_sibling_modules() {
         assert!(
             found.contains(expected),
             "{label} must trip {expected}, got {found:?}"
+        );
+    }
+}
+
+/// `step_internal` must fail closed when internal alias traversal reaches the
+/// hop limit instead of returning silently with partial results.
+/// Failing-first: `census_panics_when_internal_alias_hops_exceed_limit`.
+#[test]
+fn census_panics_when_internal_alias_hops_exceed_limit() {
+    let needles = forbidden_source_needles();
+    let lookup = needle(&["tokio", "::", "net", "::", "lookup_host"]);
+
+    // 1. A 65-hop internal re-export chain hides `tokio::net::lookup_host` past
+    //    the 64-hop `ALIAS_PASSES` limit. Each hop settles in `resolve_for_targets`
+    //    in one pass, so only `step_internal` sees the exhaustion.
+    let mut deep_chain = String::new();
+    for i in 0..64 {
+        deep_chain.push_str(&format!(
+            "mod m{i:02} {{ pub use crate::m{:02} as n; }}\n",
+            i + 1
+        ));
+    }
+    deep_chain.push_str("mod m64 { pub use tokio::net as n; }\n");
+    deep_chain.push_str("pub fn f() { let _ = crate::m00");
+    for _ in 0..65 {
+        deep_chain.push_str("::n");
+    }
+    deep_chain.push_str("::lookup_host(\"x\"); }\n");
+
+    let deep_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        source_hits(&deep_chain, &needles)
+    }));
+    expect_panic_with(
+        deep_result,
+        &["alias resolution did not settle within 64 internal hops"],
+        "65-hop internal re-export chain must fail closed instead of silently truncating",
+    );
+
+    // 2. Mutual cyclic internal module aliases settle in `resolve_for_targets`
+    //    in two passes because the set of internal targets is finite, then
+    //    ping-pong inside `step_internal`.
+    let mutual_cycle = concat!(
+        "mod a { pub use crate::b::x as x; }\n",
+        "mod b { pub use crate::a::x as x; }\n",
+        "pub fn f() { let _ = crate::a::x::y(); }\n",
+    );
+    let cycle_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        source_hits(mutual_cycle, &needles)
+    }));
+    expect_panic_with(
+        cycle_result,
+        &["alias resolution did not settle within 64 internal hops"],
+        "mutual cyclic internal module aliases must fail closed at the traversal limit",
+    );
+
+    // 3. Positive control well below the hop limit still resolves without
+    //    panicking and catches `tokio::net::lookup_host`.
+    let mut short_chain = String::new();
+    for i in 0..8 {
+        short_chain.push_str(&format!(
+            "mod m{i:02} {{ pub use crate::m{:02} as n; }}\n",
+            i + 1
+        ));
+    }
+    short_chain.push_str("mod m08 { pub use tokio::net as n; }\n");
+    short_chain.push_str("pub fn f() { let _ = crate::m00");
+    for _ in 0..9 {
+        short_chain.push_str("::n");
+    }
+    short_chain.push_str("::lookup_host(\"x\"); }\n");
+    let hits = source_hits(&short_chain, &needles);
+    assert!(
+        hits.contains(&lookup),
+        "short internal re-export chain must resolve to lookup_host, got {hits:?}"
+    );
+}
+
+/// Unconditional inner lexical bindings (`use`, inline `mod`, `extern crate`)
+/// must shadow identically named outer bindings and `extern_prelude` entries
+/// without false positives, while `#[cfg]`-gated inner bindings, leading `::`,
+/// and inner dangerous re-shadowing still fail closed.
+/// Failing-first: `census_inner_bindings_shadow_outer_bindings`.
+#[test]
+fn census_inner_bindings_shadow_outer_bindings() {
+    let needles = forbidden_source_needles();
+    let lookup = needle(&["tokio", "::", "net", "::", "lookup_host"]);
+    let tokio_tcp = needle(&["tokio", "::", "net", "::", "Tcp"]);
+    let socket = needle(&["Tcp", "Socket"]);
+    let reqwest = needle(&["req", "west"]);
+
+    // 1. Harmless inner bindings shadowing an outer benign `use tokio::net as n;`
+    //    must produce zero false positives across direct paths, chained inner
+    //    aliases (`expand_target_once`), nested blocks, globs, and block-local
+    //    inline modules.
+    let shadowed_clean = concat!(
+        "mod safe_mod { pub fn lookup_host(_: &str) {} }\n",
+        "use tokio::net as n;\n",
+        "pub fn outer_ok() {\n",
+        "    let _ = n::UnixStream::connect(\"/tmp/x\");\n",
+        "}\n",
+        "pub fn f_ext_use() {\n",
+        "    use harmless::safe_mod as n;\n",
+        "    n::lookup_host(\"local\");\n",
+        "}\n",
+        "pub fn f_crate_use() {\n",
+        "    use crate::safe_mod as n;\n",
+        "    n::lookup_host(\"local\");\n",
+        "}\n",
+        "pub fn f_chained_inner() {\n",
+        "    use harmless::safe_mod as n;\n",
+        "    use n as m;\n",
+        "    m::lookup_host(\"local\");\n",
+        "}\n",
+        "pub fn f_nested_block() {\n",
+        "    use harmless::safe_mod as n;\n",
+        "    {\n",
+        "        use std::fmt as fmt_alias;\n",
+        "        let _ = fmt_alias::Error;\n",
+        "        n::lookup_host(\"local\");\n",
+        "    }\n",
+        "}\n",
+        "pub fn f_block_mod() {\n",
+        "    mod n {\n",
+        "        pub fn lookup_host(_: &str) {}\n",
+        "    }\n",
+        "    n::lookup_host(\"local\");\n",
+        "}\n",
+        "pub fn f_glob_shadowed() {\n",
+        "    use harmless::safe_mod as n;\n",
+        "    use n::*;\n",
+        "    lookup_host(\"local\");\n",
+        "}\n",
+    );
+    let clean_hits = source_hits(shadowed_clean, &needles);
+    assert!(
+        clean_hits.is_empty(),
+        "unconditional inner bindings must shadow outer tokio::net alias, got {clean_hits:?}"
+    );
+
+    // 2. Harmless inner binding shadows Cargo rename in `extern_prelude`, while
+    //    unshadowed callers and leading `::http::` still resolve to `reqwest`.
+    let manifest = "[dependencies]\nhttp = { package = \"reqwest\", version = \"0.12\" }\n";
+    let mut renames = Bindings::new();
+    manifest_rename_bindings(manifest, None, &mut renames);
+    let mut ext_shadow_clean = BTreeMap::new();
+    ext_shadow_clean.insert(
+        "lib.rs".to_string(),
+        concat!(
+            "pub fn ok() {\n",
+            "    use harmless::client as http;\n",
+            "    let _ = http::get(\"local\");\n",
+            "}\n",
+        )
+        .to_string(),
+    );
+    let ext_clean_hits = scan_production_sources_with(&ext_shadow_clean, &needles, &renames);
+    assert!(
+        ext_clean_hits.is_empty(),
+        "inner binding must shadow extern_prelude rename, got {ext_clean_hits:?}"
+    );
+
+    let mut ext_leading_colon = BTreeMap::new();
+    ext_leading_colon.insert(
+        "lib.rs".to_string(),
+        concat!(
+            "pub fn bad() {\n",
+            "    use harmless::client as http;\n",
+            "    let _ = ::http::get(\"x\");\n",
+            "}\n",
+        )
+        .to_string(),
+    );
+    let ext_abs_hits = scan_production_sources_with(&ext_leading_colon, &needles, &renames);
+    assert!(
+        ext_abs_hits
+            .get("lib.rs")
+            .is_some_and(|found| found.contains(&reqwest)),
+        "leading `::http` must bypass local shadow and hit reqwest, got {ext_abs_hits:?}"
+    );
+
+    // 3. Harmless inner binding shadows outer `include!` alias so a non-include
+    //    macro call does not pull a test-only file into production.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    fs::write(
+        src.join("lib.rs"),
+        concat!(
+            "use std::include as pull;\n",
+            "pub fn ok() {\n",
+            "    use harmless::pull;\n",
+            "    let _ = pull!(\"test_only.rs\");\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod test_only;\n",
+        ),
+    )
+    .expect("write lib.rs");
+    fs::write(src.join("test_only.rs"), planted_tcp_child()).expect("write test_only.rs");
+    let reached = production_sources_from(dir.path(), vec![src.join("lib.rs")]);
+    assert!(
+        !reached.contains_key("src/test_only.rs"),
+        "inner binding shadowing outer include alias must not pull test_only.rs, got {:?}",
+        reached.keys().collect::<Vec<_>>()
+    );
+
+    // 4. Positive / fail-closed controls:
+    //    - inner dangerous shadows outer harmless
+    //    - 3-level re-shadowing (dangerous -> harmless -> dangerous)
+    //    - block-local inline module (and nested block-local module) re-exporting tokio::net
+    //    - #[cfg]-gated inner binding cannot shadow outer networking alias
+    //    - self-referential `use n::TcpSocket as n;` still resolves outer `n`
+    for (label, snippet, expected) in [
+        (
+            "inner dangerous shadows outer harmless",
+            "mod n { pub fn lookup_host(_: &str) {} }\npub fn bad() { use tokio::net as n; let _ = n::lookup_host(\"x\"); }\n".to_string(),
+            &lookup,
+        ),
+        (
+            "three-level re-shadowing back to dangerous",
+            concat!(
+                "use tokio::net as n;\n",
+                "pub fn bad() {\n",
+                "    use harmless::safe as n;\n",
+                "    {\n",
+                "        use tokio::net as n;\n",
+                "        let _ = n::lookup_host(\"x\");\n",
+                "    }\n",
+                "}\n",
+            )
+            .to_string(),
+            &lookup,
+        ),
+        (
+            "block-local inline mod re-exporting tokio::net",
+            concat!(
+                "pub fn bad() {\n",
+                "    mod n { pub use tokio::net as inner; }\n",
+                "    let _ = n::inner::lookup_host(\"x\");\n",
+                "}\n",
+            )
+            .to_string(),
+            &lookup,
+        ),
+        (
+            "nested block-local inline mod re-exporting tokio::net",
+            concat!(
+                "pub fn bad() {\n",
+                "    mod n { pub mod m { pub use tokio::net as inner; } }\n",
+                "    let _ = n::m::inner::lookup_host(\"x\");\n",
+                "}\n",
+            )
+            .to_string(),
+            &lookup,
+        ),
+        (
+            "self:: inside block-local inline mod resolves local alias",
+            concat!(
+                "pub fn bad() {\n",
+                "    mod n {\n",
+                "        pub use tokio::net as inner;\n",
+                "        pub fn call() {\n",
+                "            use std::fmt as _f;\n",
+                "            let _ = self::inner::lookup_host(\"x\");\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            )
+            .to_string(),
+            &lookup,
+        ),
+        (
+            "self:: bypasses block-local shadow to reach module alias",
+            concat!(
+                "mod outer {\n",
+                "    pub use tokio::net as n;\n",
+                "    pub fn bad() {\n",
+                "        use harmless::safe as n;\n",
+                "        let _ = self::n::lookup_host(\"x\");\n",
+                "    }\n",
+                "}\n",
+            )
+            .to_string(),
+            &lookup,
+        ),
+        (
+            "cfg-gated inner binding fails closed and does not shadow outer alias",
+            concat!(
+                "use tokio::net as n;\n",
+                "pub fn bad() {\n",
+                "    #[cfg(windows)]\n",
+                "    use harmless::safe as n;\n",
+                "    let _ = n::lookup_host(\"x\");\n",
+                "}\n",
+            )
+            .to_string(),
+            &lookup,
+        ),
+        (
+            "self-referential inner use resolves RHS from outer scope",
+            format!(
+                "use tokio::net as n;\npub fn bad() {{\n    use n::{socket} as n;\n    let _ = n::new_v4();\n}}\n"
+            ),
+            &tokio_tcp,
+        ),
+    ] {
+        let found = source_hits(&snippet, &needles);
+        assert!(
+            found.contains(expected),
+            "{label} must trip {expected}, got {found:?}"
+        );
+    }
+}
+
+/// `candidate_path_absent` must use the target platform's symbolic
+/// `ENAMETOOLONG` constant rather than hardcoding both Linux (36) and macOS
+/// (63) numbers on every OS.
+/// Failing-first: `census_candidate_path_absent_uses_target_enametoolong`.
+#[test]
+fn census_candidate_path_absent_uses_target_enametoolong() {
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::NotADirectory,
+        std::io::ErrorKind::InvalidFilename,
+        std::io::ErrorKind::InvalidInput,
+    ] {
+        assert!(
+            candidate_path_absent(&std::io::Error::new(kind, "absent")),
+            "{kind:?} must count as absent"
+        );
+    }
+    assert!(
+        !candidate_path_absent(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        )),
+        "PermissionDenied must remain an inspection error"
+    );
+    #[cfg(unix)]
+    {
+        assert!(
+            candidate_path_absent(&std::io::Error::from_raw_os_error(libc::ENAMETOOLONG)),
+            "target ENAMETOOLONG must count as absent"
+        );
+        assert!(
+            !candidate_path_absent(&std::io::Error::from_raw_os_error(libc::EACCES)),
+            "EACCES must remain an inspection error"
+        );
+        assert!(
+            !candidate_path_absent(&std::io::Error::from_raw_os_error(libc::EINPROGRESS)),
+            "EINPROGRESS must remain an inspection error"
+        );
+        let foreign_code = if libc::ENAMETOOLONG == 36 { 63 } else { 36 };
+        assert!(
+            !candidate_path_absent(&std::io::Error::from_raw_os_error(foreign_code)),
+            "foreign platform errno {foreign_code} must not be treated as ENAMETOOLONG"
         );
     }
 }
