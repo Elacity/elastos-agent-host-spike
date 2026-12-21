@@ -66,9 +66,10 @@ pub async fn auth_middleware(
     state.session_registry.touch_session(&token).await;
 
     // Insert session into request extensions for handlers to use
-    req.extensions_mut().insert(session);
-
-    next.run(req).await
+    req.extensions_mut().insert(session.clone());
+    let caller = (state.session_registry, session, Default::default());
+    use crate::enclave::bridge::CALLER;
+    CALLER.scope(caller, next.run(req)).await
 }
 
 /// Shell-only middleware - requires session to be a shell

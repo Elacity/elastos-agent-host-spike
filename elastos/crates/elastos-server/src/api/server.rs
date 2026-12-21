@@ -323,7 +323,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(routes::community_status_router(
             provider_registry.clone(),
             session_registry.clone(),
-        ));
+        ))
+        .layer(Extension(runtime.clone()));
 
     // Attach endpoint — exchanges local secret for a session token.
     let attach_shells = handlers::attach::AttachShells::default();

@@ -23,6 +23,16 @@ pub struct GatewayControlPlane {
     pub collaboration_service: Option<crate::collaboration_startup::CollaborationRuntimeService>,
 }
 
+impl GatewayControlPlane {
+    fn bind(mut self, host: Option<&enclave::HostEnclaves>) -> Self {
+        self.collaboration_context.enclaves = host.map(|h| h.manager.clone());
+        if let (Some(rt), Some(h)) = (&self.approved_provider_runtime, host) {
+            let _ = rt.enclaves.set(h.manager.clone());
+        }
+        self
+    }
+}
+
 /// Start refuses unencrypted or half-migrated protected folders; a damaged
 /// file does not stop Home and is named in the start log instead.
 fn verify_principal_roots_ready_and_report(data_dir: &std::path::Path) -> anyhow::Result<()> {
@@ -141,7 +151,7 @@ where
         mut carrier_service,
         collaboration_context,
         mut collaboration_service,
-    } = setup_control_plane().await?;
+    } = setup_control_plane().await?.bind(enclaves.as_ref());
     let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
     });
@@ -243,7 +253,7 @@ where
         mut carrier_service,
         collaboration_context,
         mut collaboration_service,
-    } = setup_control_plane().await?;
+    } = setup_control_plane().await?.bind(enclaves.as_ref());
     let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
     });
@@ -274,6 +284,10 @@ where
         register_installed_ipfs_provider(&data_dir, &provider_registry).await?;
 
         let mut sup_inner = supervisor::Supervisor::new(data_dir.clone(), registry);
+        #[cfg(unix)]
+        {
+            sup_inner.enclaves = collaboration_context.enclaves.clone();
+        }
         sup_inner.set_provider_registry(provider_registry.clone());
         if let Some(port) = collaboration_context.chat_product_port.clone() {
             sup_inner.set_collaboration_chat_product_port(port);

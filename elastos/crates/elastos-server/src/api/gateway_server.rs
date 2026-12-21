@@ -10,6 +10,7 @@ use super::{gateway_routes, GatewayState, GATEWAY_VERSION};
 
 #[derive(Clone, Default)]
 pub struct GatewayCollaborationContext {
+    pub enclaves: Option<Arc<crate::enclave::EnclaveManager>>,
     pub capability_manager: Option<Arc<elastos_runtime::capability::CapabilityManager>>,
     pub carrier_endpoint: Option<iroh::Endpoint>,
     pub chat_product_port: Option<crate::collaboration_product::CollaborationChatProductPort>,
@@ -44,6 +45,7 @@ pub async fn start_gateway_server(
         addr,
         provider_registry,
         GatewayCollaborationContext {
+            enclaves: None,
             capability_manager,
             chat_product_port: collaboration_chat_product_port,
             presence_product_port: collaboration_presence_product_port,
@@ -179,7 +181,8 @@ pub(crate) async fn start_gateway_server_with_shutdown(
         gateway_api_url,
         #[cfg(unix)]
         key_tasks.clone(),
-    );
+    )
+    .layer(axum::Extension(collaboration.enclaves));
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
     let gateway_local_control = match local_control_registry {

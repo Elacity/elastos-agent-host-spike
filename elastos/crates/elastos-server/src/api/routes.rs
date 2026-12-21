@@ -47,11 +47,15 @@ pub(crate) fn community_status_router(
         .route(
             "/api/auth/detach",
             axum::routing::post(
-                move |Extension(session): Extension<elastos_runtime::session::Session>| {
+                move |Extension(session): Extension<elastos_runtime::session::Session>,
+                      runtime: Option<Extension<Arc<Runtime>>>| {
                     let sessions = detach_sessions.clone();
                     async move {
                         // The authenticated caller can release only its own token.
                         sessions.invalidate_session(&session.token).await;
+                        if runtime.is_some_and(|r| !r.0.detach_guest(&session.id)) {
+                            return StatusCode::SERVICE_UNAVAILABLE;
+                        }
                         StatusCode::NO_CONTENT
                     }
                 },
@@ -674,8 +678,15 @@ pub async fn launch_capsule(
     {
         return Err((StatusCode::BAD_REQUEST, "invalid launch selector".into()));
     }
+    if let (Some(p), Some(home)) = (&launcher, &data_dir) {
+        let denied = |e: anyhow::Error| (StatusCode::FORBIDDEN, e.to_string());
+        if p.foreign(home).map_err(denied)? {
+            crate::enclave::bridge::Guest::open(runtime.enclaves.get(), home).map_err(denied)?;
+        }
+    }
     if document_uri.is_none() && grant_name.as_deref() == Some("documents") {
-        let Some(launcher) = launcher.as_ref() else {
+        let guest = crate::enclave::bridge::current();
+        let Some(launcher) = launcher.as_ref().filter(|_| guest.is_none()) else {
             return Err((
                 StatusCode::BAD_REQUEST,
                 crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
@@ -1536,6 +1547,11 @@ pub async fn open_launch(
     ))?;
     let person = super::gateway::require_internal_shell_content_open_context(&data_dir, &headers)
         .map_err(|err| (StatusCode::UNAUTHORIZED, err.to_string()))?;
+    let guest = BridgePrincipal::foreign_id(&data_dir, person.principal_id())
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    if guest {
+        return Err((StatusCode::FORBIDDEN, "Guests cannot open pages.".into()));
+    }
     match runtime
         .open_for_page(&data_dir, &req.cid, person.principal_id())
         .await

@@ -113,6 +113,7 @@ enum ProviderRoute {
 
 /// The capsule supervisor manages lifecycle for all capsule VMs.
 pub struct Supervisor {
+    pub enclaves: Option<Arc<crate::enclave::EnclaveManager>>,
     /// Where capsule artifacts are stored (~/.local/share/elastos/capsules/)
     capsules_dir: PathBuf,
     /// Where external tools are stored (~/.local/share/elastos/)
@@ -295,6 +296,7 @@ impl Supervisor {
             collaboration_presence_product_port: None,
             carrier_endpoint: None,
             collaboration_discovery_service: None,
+            enclaves: None,
             capability_manager: None,
             pending_store: None,
             host_state: None,
@@ -1500,6 +1502,7 @@ impl Supervisor {
         let collaboration_presence_product_port = self.collaboration_presence_product_port.clone();
         let collaboration_discovery_service = self.collaboration_discovery_service.clone();
         let carrier_endpoint = self.carrier_endpoint.clone();
+        let enclaves = self.enclaves.clone();
         let capability_manager = self.capability_manager.clone();
 
         let shutdown = crate::api::gateway::shutdown_signal()?;
@@ -1513,6 +1516,7 @@ impl Supervisor {
                     &listen_addr,
                     Some(registry),
                     crate::api::gateway::GatewayCollaborationContext {
+                        enclaves,
                         capability_manager,
                         chat_product_port: collaboration_chat_product_port,
                         presence_product_port: collaboration_presence_product_port,

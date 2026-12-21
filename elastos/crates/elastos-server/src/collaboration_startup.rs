@@ -487,6 +487,7 @@ impl CollaborationRuntimeService {
 
     pub fn gateway_context(&self) -> crate::api::gateway::GatewayCollaborationContext {
         crate::api::gateway::GatewayCollaborationContext {
+            enclaves: None,
             capability_manager: None,
             carrier_endpoint: None,
             chat_product_port: Some(self.chat_product_port()),

@@ -1646,6 +1646,7 @@ async fn http_status(url: &str) -> u16 {
 async fn a_stopped_plan_is_not_minted() {
     let home = Home::open();
     let flag = std::sync::Arc::new(crate::resource_bridge::ActivationStopFlag {
+        guest: None,
         requested: std::sync::atomic::AtomicBool::new(true),
         cancelled: std::sync::atomic::AtomicBool::new(false),
     });

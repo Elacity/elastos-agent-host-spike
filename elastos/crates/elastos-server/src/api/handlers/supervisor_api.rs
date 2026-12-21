@@ -261,6 +261,12 @@ fn supervisor_launch_principal_from_input(
         &[walked_name],
     )
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    if principal.foreign(data_dir).unwrap_or(true) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Guest storage requires a component capsule.".into(),
+        ));
+    }
     Ok(Some(principal))
 }
 

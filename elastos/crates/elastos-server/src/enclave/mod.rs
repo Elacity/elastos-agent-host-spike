@@ -1,5 +1,6 @@
 //! Foreign-user enclave primitives: validated slot IDs, errors, and locked RAM keys.
 
+pub(crate) mod bridge;
 pub mod key;
 pub mod manager;
 pub mod recovery;

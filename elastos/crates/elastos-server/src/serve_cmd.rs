@@ -100,6 +100,9 @@ pub async fn run_serve(
             crate::create_runtime(&storage_path).await?
         };
 
+        if let Some(host) = &enclaves {
+            let _ = runtime.enclaves.set(host.manager.clone());
+        }
         let capsule_dir = if let Some(ref cid_str) = cid {
             tracing::info!("Loading capsule from CID: {}", cid_str);
             let content_registry = crate::get_content_registry().await?;
@@ -466,6 +469,10 @@ pub async fn run_serve(
                     addr.clone(),
                     infra.session_registry.clone(),
                 );
+                #[cfg(unix)]
+                {
+                    s.enclaves = runtime.enclaves.get().cloned();
+                }
                 s.set_provider_registry(infra.provider_registry.clone());
                 if let Some(port) = collaboration_context.chat_product_port.clone() {
                     s.set_collaboration_chat_product_port(port);

@@ -291,6 +291,19 @@ impl BridgePrincipal {
         Self(admission.actor().to_string())
     }
 
+    pub(crate) fn foreign(&self, home: &Path) -> anyhow::Result<bool> {
+        Self::foreign_id(home, &self.0)
+    }
+    pub(crate) fn foreign_id(home: &Path, id: &str) -> anyhow::Result<bool> {
+        let dir = crate::api::gateway::home_launch_auth_data_dir(home);
+        match crate::auth::stored_principal_record(&dir, id)? {
+            Some(p) => Ok(p.kind == crate::auth::PrincipalKind::Human
+                && p.role == crate::auth::RuntimePrincipalRole::Guest),
+            None if id.starts_with("device:") => Ok(false),
+            None => anyhow::bail!("Guest identity is unavailable."),
+        }
+    }
+
     pub(crate) fn principal_str(&self) -> &str {
         &self.0
     }
@@ -322,8 +335,9 @@ impl BridgePrincipal {
 /// One activation's stop request, shared by its end and the bridge's wait
 /// loop (M1-R A10-R). `requested` is set after that caller's provider stop
 /// succeeds. `cancelled` is set when the wait leaves because of that flag.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ActivationStopFlag {
+    pub(crate) guest: Option<Arc<crate::enclave::bridge::Guest>>,
     pub requested: std::sync::atomic::AtomicBool,
     pub cancelled: std::sync::atomic::AtomicBool,
 }
@@ -3146,6 +3160,17 @@ async fn dispatch_admitted_effect(
         return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
     }
 
+    if dispatch.scheme == "localhost"
+        || principal_root_read_write_uri(&dispatch.operation, &dispatch.request).is_some()
+    {
+        if let Some(guest) = bridge_ctx.stop.as_ref().and_then(|s| s.guest.as_deref()) {
+            let response =
+                guest.dispatch_foreign_enclave_io(&dispatch.operation, &dispatch.request);
+            let failed = response["type"] == "error";
+            let outcome = if failed { "denied" } else { "ok" };
+            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, outcome, response);
+        }
+    }
     if let Some(response) = protected_principal_root_resource_response(
         bridge_ctx,
         &dispatch.operation,
@@ -3926,7 +3951,7 @@ pub(crate) fn protected_principal_root_resource_response_for_test(
     protected_principal_root_resource_response(bridge_ctx, operation, request)
 }
 
-fn request_content_bytes(request: &serde_json::Value) -> Result<Vec<u8>, String> {
+pub(crate) fn request_content_bytes(request: &serde_json::Value) -> Result<Vec<u8>, String> {
     let Some(value) = request.get("content") else {
         return Err("write request missing content".to_string());
     };
@@ -3972,7 +3997,7 @@ fn set_read_revision_gap(hook: Option<ReadGap>) {
 }
 
 /// v2 sends bytes as base64. v1 keeps a JSON array of numbers.
-fn read_content_value(bytes: &[u8], binary: bool) -> serde_json::Value {
+pub(crate) fn read_content_value(bytes: &[u8], binary: bool) -> serde_json::Value {
     if binary {
         serde_json::json!({
             "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
@@ -4005,7 +4030,7 @@ fn apply_read_window(mut bytes: Vec<u8>, offset: Option<u64>, length: Option<u64
     bytes
 }
 
-fn provider_ok_result(data: serde_json::Value) -> serde_json::Value {
+pub(crate) fn provider_ok_result(data: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "type": "resource_result",
         "result": {
@@ -4219,7 +4244,7 @@ fn record_refusal_response(name: &'static str) -> serde_json::Value {
     resource_error_response("agent_record_unavailable", name)
 }
 
-fn resource_error_response(code: &str, message: &str) -> serde_json::Value {
+pub(crate) fn resource_error_response(code: &str, message: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "error",
         "code": code,

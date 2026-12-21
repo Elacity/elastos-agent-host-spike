@@ -646,6 +646,7 @@ impl<'a> AdmittedLoadGuard<'a> {
 
 /// The main ElastOS runtime
 pub struct Runtime {
+    pub enclaves: std::sync::OnceLock<Arc<crate::enclave::EnclaveManager>>,
     // Keep the storage provider alive for runtime/lifecycle ownership even
     // before direct storage API calls are exposed from this layer.
     _storage: Arc<dyn StorageProvider>,
@@ -1291,9 +1292,12 @@ async fn settle_instance_authority(
     authority: Option<&InstanceAuthority>,
     capsule_id: &str,
     cause: &str,
-    host_state: Option<&elastos_compute::providers::HostState>,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
+    slot: Option<&crate::enclave::bridge::Guest>,
 ) -> std::result::Result<(), String> {
+    if slot.is_some_and(|g| g.close().is_err()) {
+        tracing::error!("Guest storage wipe failed");
+    }
     match authority {
         Some(authority) => {
             let _ = crate::api::gateway::close_instance_plans(
@@ -1313,7 +1317,7 @@ async fn settle_instance_authority(
                 authority.revocation_dir(),
                 capsule_id,
                 cause,
-                host_state,
+                guests.map(|g| g.host_state()).as_deref(),
                 guests,
             )
             .await
@@ -1348,7 +1352,10 @@ struct ActivationStop {
 impl ActivationStop {
     fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
-            flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
+            flag: Arc::new(crate::resource_bridge::ActivationStopFlag {
+                guest: crate::enclave::bridge::current(),
+                ..Default::default()
+            }),
             calls: StdMutex::new(StopCalls {
                 cause: None,
                 open: HashSet::new(),
@@ -2222,8 +2229,8 @@ impl ActivationContextHeld {
                     self.authority.as_ref(),
                     &self.id.0,
                     cause,
-                    Some(self.component.host_state().as_ref()),
                     Some(self.component.as_ref()),
+                    self.stop.flag.guest.as_deref(),
                 )
                 .await;
                 let ended = match settled {
@@ -2554,6 +2561,26 @@ fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
 }
 
 impl Runtime {
+    pub(crate) fn detach_guest(&self, owner: &elastos_runtime::session::SessionId) -> bool {
+        // Release the activation table before the manager takes its slot lock.
+        let guests: Vec<_> = self
+            .activation_stops
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(|s| s.flag.guest.clone())
+            .filter(|g| &g.owner == owner)
+            .collect();
+        // Try every wipe even if an earlier one failed.
+        let mut all_closed = true;
+        for guest in &guests {
+            if guest.close().is_err() {
+                all_closed = false;
+            }
+        }
+        all_closed
+    }
+
     /// Home's shared grant and frame projection, also used by the Supervisor.
     pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
         self.host_state.clone()
@@ -2576,6 +2603,7 @@ impl Runtime {
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
+            enclaves: Default::default(),
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -2616,6 +2644,7 @@ impl Runtime {
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
+            enclaves: Default::default(),
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -5144,10 +5173,17 @@ impl Runtime {
             }
         })?;
 
+        let foreign = crate::enclave::bridge::current().is_some();
+        if foreign && !manifest.is_component_capsule() {
+            return Err(ElastosError::InvalidManifest(
+                "Guest storage requires a component capsule.".into(),
+            ));
+        }
         // Only the checked manifest can select reuse. Hold the turn through
         // registration so simultaneous first opens cannot both start a guest.
         let _single_turn;
-        if let Some(launcher) = principal_id.as_ref().filter(|_| {
+        let local = principal_id.as_ref().filter(|_| !foreign);
+        if let Some(launcher) = local.filter(|_| {
             mode == LaunchMode::Detached && document_uri.is_none() && single_v2_app(&manifest)
         }) {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
@@ -6281,6 +6317,14 @@ impl Runtime {
         let held = detached_component.as_ref().map(|component| {
             ActivationContextHeld::new(self, handle, component.clone(), carried.take())
         });
+        // Published before revalidation: detach either sees this slot or won already.
+        if held.as_ref().is_some_and(|h| h.stop.flag.guest.is_some()) {
+            let (sessions, shell) =
+                crate::enclave::bridge::CALLER.with(|(r, s, _)| (r.clone(), s.clone()));
+            if sessions.validate_token(&shell.token).await.is_none() {
+                return Err(ElastosError::InvalidManifest("Guest session ended.".into()));
+            }
+        }
         drop(live_run);
         drop(carried);
         self.hold_launch_context(handle, principal_id.clone(), model_admission)
