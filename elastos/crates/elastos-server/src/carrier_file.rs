@@ -32,6 +32,15 @@ pub(super) async fn send_file<S: AsyncWrite + Unpin>(send: &mut S, path: &Path) 
     Ok(len)
 }
 
+#[cfg(unix)]
+pub(super) async fn send_opened_file<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    send: &mut W,
+    file: &mut R,
+    len: u64,
+) -> Result<()> {
+    send_body(file, send, len, IDLE_TIMEOUT).await
+}
+
 async fn send_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,

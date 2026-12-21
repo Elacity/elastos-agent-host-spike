@@ -853,6 +853,68 @@ impl GatewayState {
     }
 }
 
+async fn app_admission_runtime(dir: &FsPath) -> anyhow::Result<crate::runtime::Runtime> {
+    use crate::runtime::Runtime;
+    let config: elastos_runtime::bootstrap::ConfigFile =
+        toml::Value::Table(crate::config_file::read(dir)?).try_into()?;
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir).await?;
+    let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+    runtime
+        .configure_capsule_admission(dir, &config.trusted_keys.unwrap_or_default(), false)
+        .await?;
+    Ok(runtime)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogRefreshRequest {
+    publisher_did: String,
+    source: Option<String>,
+}
+
+async fn refresh_home_catalog(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<CatalogRefreshRequest>,
+) -> Response {
+    use crate::app_catalog_sync::{refresh_publisher_catalog, RefreshError};
+    if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
+    let result = async {
+        let sources = crate::sources::load_trusted_sources(&dir)?;
+        let source = sources
+            .source_named(request.source.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("Unknown catalog source"))?;
+        let runtime = app_admission_runtime(&dir).await?;
+        refresh_publisher_catalog(&runtime, &dir, &request.publisher_did, source).await
+    }
+    .await;
+    match result {
+        Ok(sequence) => Json(serde_json::json!({"sequence": sequence})).into_response(),
+        Err(error) => {
+            let (status, reason) = match error.downcast_ref::<RefreshError>() {
+                Some(RefreshError::Download | RefreshError::Stage) => {
+                    (StatusCode::BAD_GATEWAY, error.to_string())
+                }
+                Some(RefreshError::Unavailable) => {
+                    tracing::warn!("catalog refresh unavailable: {error:#}");
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        RefreshError::Unavailable.to_string(),
+                    )
+                }
+                None => {
+                    tracing::warn!("catalog refresh refused: {error:#}");
+                    (StatusCode::FORBIDDEN, "catalog_refresh_refused".into())
+                }
+            };
+            (status, Json(serde_json::json!({"error":reason}))).into_response()
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AppInstallRequest {
@@ -866,19 +928,13 @@ async fn install_home_app(
     headers: HeaderMap,
     Json(request): Json<AppInstallRequest>,
 ) -> Response {
-    use crate::{app_install, runtime::Runtime};
+    use crate::app_install;
     if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
     let result = async {
-        let config: elastos_runtime::bootstrap::ConfigFile =
-            toml::Value::Table(crate::config_file::read(&dir)?).try_into()?;
-        let storage = elastos_storage::providers::LocalFSProvider::new(&dir).await?;
-        let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
-        runtime
-            .configure_capsule_admission(&dir, &config.trusted_keys.unwrap_or_default(), false)
-            .await?;
+        let runtime = app_admission_runtime(&dir).await?;
         if request.approve_pending {
             app_install::approve_pending_app_update(&runtime, &dir, &request.cid).await
         } else {
@@ -1170,6 +1226,10 @@ fn gateway_routes(
         .route(
             "/api/auth/passkey-step-up/cancel",
             post(passkey_step_up_cancel).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/catalog/refresh",
+            post(refresh_home_catalog).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/home/apps", get(list_home_apps))
         .route(
