@@ -656,8 +656,20 @@
     },
     {
       "count": 1,
-      "file": "elastos/crates/elastos-server/src/server_infra.rs",
-      "function": "start_did_provider",
+      "file": "elastos/crates/elastos-server/src/server_infra/did_start.rs",
+      "function": "register_did_provider",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/chain.rs",
+      "function": "publish_chain",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/server_infra/managed/proxy.rs",
+      "function": "follow",
       "label": "register_sub_provider"
     },
     {

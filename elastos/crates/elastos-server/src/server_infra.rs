@@ -30,8 +30,12 @@ use elastos_server::{api, collaboration_startup, fetcher, library, local_apps, o
 use elastos_wallet_contract::WALLET_PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 
+mod did_start;
 mod home_startup;
 mod object;
+#[cfg(test)]
+pub(crate) use did_start::did_provider_bridge_config;
+use did_start::start_did_provider;
 use object::object_provider_bridge_config;
 
 pub(crate) struct ServerInfrastructure {
@@ -1430,93 +1434,6 @@ async fn serve_capability_store(
         .await
         .map(Arc::new)
         .map_err(|err| anyhow::anyhow!("capability store unavailable: {err}"))
-}
-
-/// DID-provider init config.
-///
-/// The child receives the device signing seed and the existing
-/// `elastos-did-storage` key. It does not receive the raw device key.
-/// The local below is the storage-key hex. It is not the raw device key.
-/// Its name is the authority-census needle for the row
-/// `elastos-server/src/server_infra.rs` / `did_provider_bridge_config` /
-/// `encryption_key: device_key_hex` in `home_held_authority`.
-pub(crate) fn did_provider_bridge_config(
-    data_dir: &Path,
-    device_key: &[u8; 32],
-) -> provider::BridgeProviderConfig {
-    let signing_seed = elastos_identity::derive_did_seed(device_key);
-    let storage_key = elastos_identity::derive_storage_key(device_key);
-    let device_key_hex = hex::encode(storage_key);
-    provider::BridgeProviderConfig {
-        base_path: data_dir.to_string_lossy().to_string(),
-        allowed_paths: file_backed_prefixes(),
-        read_only: false,
-        encryption_key: device_key_hex.into(),
-        extra: serde_json::json!({
-            "signing_seed": hex::encode(signing_seed),
-        }),
-    }
-}
-
-async fn start_did_provider(
-    data_dir: &Path,
-    provider_registry: &provider::ProviderRegistry,
-    device_key: &[u8; 32],
-) -> anyhow::Result<Option<Arc<provider::ProviderBridge>>> {
-    // Refuse a symlink root before admission reads the signed release through it.
-    if std::fs::symlink_metadata(data_dir).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        anyhow::bail!("provider start is refused: the storage root's parent is a symlink");
-    }
-    let Some(admitted) = binaries::AdmittedProvider::admit(data_dir, "did-provider")? else {
-        return Ok(None);
-    };
-    let data_dir_metadata = std::fs::symlink_metadata(data_dir).with_context(|| {
-        format!(
-            "failed to inspect DID provider data root {}",
-            data_dir.display()
-        )
-    })?;
-    if data_dir_metadata.file_type().is_symlink() {
-        anyhow::bail!("provider start is refused: the storage root's parent is a symlink");
-    }
-    let confined_data_dir = std::fs::canonicalize(data_dir).with_context(|| {
-        format!(
-            "failed to resolve DID provider data root {}",
-            data_dir.display()
-        )
-    })?;
-    let did_config = did_provider_bridge_config(&confined_data_dir, device_key);
-    // The bridge re-checks the admitted signed digest at spawn and starts the
-    // bytes it checked.
-    let checked = admitted
-        .checked_executable(data_dir)
-        .map_err(anyhow::Error::msg)?;
-    let confined = provider::ProviderBridge::spawn_confined(
-        admitted.key(),
-        admitted.authority(),
-        &checked,
-        &confined_data_dir.join("did"),
-        did_config,
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("Failed to spawn did-provider: {err}"))?;
-    let bridge = Arc::clone(confined.bridge());
-    let provider: Arc<dyn provider::Provider> =
-        Arc::new(provider::CapsuleProvider::from_confined(confined, "did"));
-    if let Err(registration_error) = provider_registry
-        .register_sub_provider("did", provider)
-        .await
-    {
-        let shutdown_error = bridge.shutdown().await.err();
-        if let Some(shutdown_error) = shutdown_error {
-            anyhow::bail!(
-                "Failed to register elastos://did sub-provider: {registration_error}; shutdown failed: {shutdown_error}"
-            );
-        }
-        anyhow::bail!("Failed to register elastos://did sub-provider: {registration_error}");
-    }
-    tracing::info!("did-provider capsule from {}", admitted.path().display());
-    Ok(Some(bridge))
 }
 
 async fn start_did_provider_for_server(
@@ -3113,6 +3030,7 @@ mod tests {
         }
     }
 
+    use super::managed_tests::{did_fixture, sign_test_home};
     use super::*;
     use crate::localhost_file_migration::{
         hold_localhost_migration_lock, localhost_bringup, localhost_file_key,
@@ -4642,79 +4560,6 @@ fn main() {
         );
     }
 
-    fn did_fixture(_heavy: &crate::test_support::HeavyTestPermit) -> (TempDir, PathBuf, PathBuf) {
-        let temp = TempDir::new().unwrap();
-        let data_dir = temp.path().join("data");
-        fs::create_dir_all(&data_dir).unwrap();
-        // The signed source names this path. Canonicalize it so the release
-        // record and the start-time check name the same file.
-        let data_dir = fs::canonicalize(&data_dir).unwrap();
-        let bin = data_dir.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        let binary = bin.join("did-provider");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let source = temp.path().join("did-probe.rs");
-            let text = include_str!("../tests/fixtures/did_confined_probe.rs").replace(
-                "@@ROOT@@",
-                &fs::canonicalize(&data_dir)
-                    .unwrap()
-                    .join("did")
-                    .to_string_lossy(),
-            );
-            fs::write(&source, text).unwrap();
-            let output = Command::new("rustc")
-                .args(["--edition", "2021", "-o"])
-                .arg(&binary)
-                .arg(&source)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            fs::write(
-                &binary,
-                format!("#!/bin/sh\ntouch '{}'\n", data_dir.join("marker").display()),
-            )
-            .unwrap();
-            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        use sha2::Digest as _;
-        let checksum = format!(
-            "sha256:{}",
-            hex::encode(sha2::Sha256::digest(fs::read(&binary).unwrap()))
-        );
-        let row = serde_json::json!({"external": {"did-provider": {
-            "install_path": "bin/did-provider",
-            "provider_runtime": {"role": "provider", "substrate": "native",
-                "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider",
-                "provides": "elastos://did/*"},
-            "platforms": {elastos_server::setup::detect_platform(): {
-                "checksum": checksum, "install_path": "bin/did-provider"}}
-        }}, "capsules": {}, "profiles": {}});
-        fs::write(
-            data_dir.join("components.json"),
-            serde_json::to_vec(&row).unwrap(),
-        )
-        .unwrap();
-        let manifest_dir = data_dir.join("capsules/did-provider");
-        fs::create_dir_all(&manifest_dir).unwrap();
-        fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../capsules/did-provider/capsule.json"),
-            manifest_dir.join("capsule.json"),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        sign_test_home(&data_dir);
-        (temp, data_dir, binary)
-    }
-
     #[cfg(any(
         target_os = "linux",
         all(target_os = "macos", not(elastos_unsupported_os_check))
@@ -4734,12 +4579,15 @@ fn main() {
     #[test]
     fn did_caller_has_one_confined_start_and_no_plain_spawn() {
         let source = include_str!("server_infra.rs");
-        let start = source.find("async fn start_did_provider(").unwrap();
+        let startup = include_str!("server_infra/did_start.rs");
+        let start = source
+            .find("async fn start_did_provider_for_server(")
+            .unwrap();
         let end = source[start..]
             .find("\n    if spawn_host_providers {")
             .unwrap()
             + start;
-        let block = &source[start..end];
+        let block = format!("{startup}{}", &source[start..end]);
         assert_eq!(
             block
                 .matches("AdmittedProvider::admit(data_dir, \"did-provider\")")
@@ -15114,127 +14962,6 @@ fn main() {
         fs::write(data_dir.join("components.json"), &components).unwrap();
         sign_test_home(data_dir);
         installed
-    }
-
-    /// Sign this Home's current components.json into a publisher-signed
-    /// release with a trusted source, as an installed Home has. Native
-    /// provider starts admit their executable against this release.
-    #[cfg(unix)]
-    fn sign_test_home(data_dir: &Path) {
-        use elastos_common::localhost::{
-            publisher_release_head_path, publisher_release_manifest_path,
-        };
-        use sha2::{Digest as _, Sha256};
-        let components_path = data_dir.join("components.json");
-        let mut components: serde_json::Value =
-            serde_json::from_slice(&fs::read(&components_path).unwrap()).unwrap();
-        let cid = |bytes: &[u8]| {
-            cid::Cid::new_v1(
-                0x55,
-                cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap(),
-            )
-            .to_string()
-        };
-        let descriptor = |bytes: &[u8]| {
-            serde_json::json!({
-                "cid": cid(bytes), "sha256": hex::encode(Sha256::digest(bytes)), "size": bytes.len()
-            })
-        };
-        let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
-        let signed = |payload: serde_json::Value, domain: &str| {
-            let (signature, signer_did) = elastos_server::crypto::domain_separated_sign(
-                &key,
-                domain,
-                &serde_json::to_vec(&payload).unwrap(),
-            );
-            serde_json::to_vec(&serde_json::json!({
-                "payload": payload, "signature": signature, "signer_did": signer_did
-            }))
-            .unwrap()
-        };
-        let runtime = data_dir.join("runtime");
-        let runtime_bytes = b"fixture runtime";
-        fs::write(&runtime, runtime_bytes).unwrap();
-        // These native rows use fixture bytes in place of published artifacts.
-        // Sign their exact release descriptions without requiring capsule roots
-        // in the Home before startup.
-        let platform = elastos_server::setup::detect_platform();
-        let (mut v1, mut v2) = (Vec::new(), Vec::new());
-        for name in ["object-provider", "did-provider", "wallet-provider"] {
-            let Some(component) = components
-                .get_mut("external")
-                .and_then(|rows| rows.get_mut(name))
-            else {
-                continue;
-            };
-            let version = component["version"].clone();
-            let row = &mut component["platforms"][&platform];
-            let bytes = fs::read(data_dir.join("bin").join(name)).unwrap();
-            row["release_path"] = serde_json::json!(format!("{name}-{platform}"));
-            row["cid"] = serde_json::json!(cid(&bytes));
-            row["size"] = serde_json::json!(bytes.len());
-            let payload = serde_json::json!({
-                "schema": "elastos.capsule.record/v1",
-                "name": name, "platform": platform, "capsule_version": version,
-                "sha256": row["checksum"].as_str().unwrap().strip_prefix("sha256:").unwrap(),
-                "cid": row["cid"], "size": row["size"], "release_path": row["release_path"],
-                "signer_did": elastos_server::crypto::encode_signing_key_did(&key)
-            });
-            v1.push(
-                serde_json::from_slice::<serde_json::Value>(&signed(
-                    payload.clone(),
-                    "elastos.capsule.record.v1",
-                ))
-                .unwrap(),
-            );
-            let mut payload = payload;
-            payload["schema"] = serde_json::json!("elastos.capsule.record/v2");
-            payload["bundle_cid"] = row["cid"].clone();
-            v2.push(
-                serde_json::from_slice::<serde_json::Value>(&signed(
-                    payload,
-                    "elastos.capsule.record.v2",
-                ))
-                .unwrap(),
-            );
-        }
-        let components = serde_json::to_vec(&components).unwrap();
-        fs::write(components_path, &components).unwrap();
-        let release = signed(
-            serde_json::json!({
-                "schema": "elastos.release/v1", "version": "0.7.0", "channel": "stable",
-                "capsule_records": v1, "capsule_records_v2": v2,
-                "platforms": {(elastos_server::update::detect_release_platform()): {
-                    "binary": descriptor(runtime_bytes), "components": descriptor(&components)
-                }}
-            }),
-            "elastos.release.v1",
-        );
-        let head = signed(
-            serde_json::json!({
-                "schema": "elastos.release.head/v1", "version": "0.7.0", "channel": "stable",
-                "latest_release_cid": cid(&release),
-                "release_sha256": hex::encode(Sha256::digest(&release))
-            }),
-            "elastos.release.head.v1",
-        );
-        let head_path = publisher_release_head_path(data_dir);
-        fs::create_dir_all(head_path.parent().unwrap()).unwrap();
-        fs::write(head_path, &head).unwrap();
-        fs::write(publisher_release_manifest_path(data_dir), &release).unwrap();
-        fs::write(
-            data_dir.join("sources.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema": "elastos.trusted-sources/v1", "default_source": "fixture", "sources": [{
-                    "name": "fixture",
-                    "publisher_dids": [elastos_server::crypto::encode_signing_key_did(&key)],
-                    "channel": "stable", "installed_version": "0.7.0",
-                    "install_path": runtime, "head_cid": cid(&head)
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
     }
 
     /// A stdio provider that answers every request with the fixed import CID,

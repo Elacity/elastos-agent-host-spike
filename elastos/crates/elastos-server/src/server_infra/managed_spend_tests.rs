@@ -6,11 +6,13 @@ use elastos_runtime::{primitives, provider, session};
 use managed_tests::derive_protected_content_runtime_issuer;
 
 mod chain_config;
+mod did_start;
 mod managed;
 mod object;
 use chain_config::{
     chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
 };
+use did_start::{did_provider_bridge_config, start_did_provider};
 
 // The library has no OS launcher. Run the signed stdio fixture instead.
 async fn spawn_allow_listed_provider(

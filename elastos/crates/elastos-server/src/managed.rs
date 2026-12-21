@@ -467,3 +467,47 @@ struct ChainTransaction {
     network: String,
     hash: String,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum DidOpen {
+    Did { home: Peer },
+}
+
+/// DID capsule operations. Runtime owns Init and shutdown.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DidCall {
+    GetDid {},
+    Resolve {
+        did: String,
+    },
+    SignChatMessage {
+        sender_id: String,
+        ts: u64,
+        content: String,
+    },
+    Verify {
+        did: String,
+        data: String,
+        signature: String,
+    },
+    VerifyDidRecovery {
+        did: String,
+        principal_id: String,
+        localhost_root: String,
+        protector_id: String,
+        data_key_id: String,
+        nonce: String,
+        issued_at: u64,
+        expires_at: u64,
+        signature: String,
+    },
+    GetNickname {},
+    SetNickname {
+        nickname: String,
+    },
+    GetPersonaDid {
+        name: String,
+    },
+}

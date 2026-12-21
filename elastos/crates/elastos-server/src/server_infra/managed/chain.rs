@@ -870,6 +870,19 @@ mod proxy_tests {
                     })
                 );
             }
+            if mode == Mode::Oversized {
+                use elastos_runtime::provider::ProviderError;
+                // Each NUL encodes as six bytes. The helper expects only the valid status below.
+                let oversized =
+                    json!({"op":"status","network":"\0".repeat(proxy::FRAME as usize / 6 + 1)});
+                let error = home.send_raw("chain", &oversized).await.unwrap_err();
+                assert!(
+                    matches!(&error, ProviderError::Provider(reason) if reason == "oversized provider frame"),
+                    "{error}"
+                );
+                assert_eq!(home.sub_provider_schemes().await, ["chain"]);
+                assert_eq!(runtime.sub_provider_schemes().await, ["chain"]);
+            }
             if mode == Mode::Recover {
                 let reply = home
                     .send_raw("chain", &json!({"op":"networks"}))
@@ -880,16 +893,6 @@ mod proxy_tests {
                 );
                 assert_eq!(runtime.sub_provider_schemes().await, ["chain"]);
                 assert_eq!(home.sub_provider_schemes().await, ["chain"]);
-            }
-            if mode == Mode::Oversized {
-                // Each NUL takes six bytes on the JSON wire.
-                let oversized =
-                    json!({"op":"status","network":"\0".repeat(proxy::FRAME as usize / 6 + 1)});
-                let error = home.send_raw("chain", &oversized).await.unwrap_err();
-                assert!(
-                    matches!(error, elastos_runtime::provider::ProviderError::Provider(reason)
-                    if reason == "oversized provider frame")
-                );
             }
             let call = home
                 .send_raw("chain", &json!({"op":"status","network":"test"}))
@@ -925,7 +928,7 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn chain_proxy_recovers_after_oversized_call() {
+    async fn oversized_chain_request_keeps_provider_registered() {
         exercise(Mode::Oversized).await;
     }
 

@@ -30,7 +30,7 @@ build_release \
 
 # Debug helpers. line-tables-only matches the workspace dev profile.
 # localhost is a workspace member and keeps its own target dir.
-# object and chain share one target dir, so chain reuses object's crates.
+# Object, Chain and DID share a target directory to reuse dependencies.
 export CARGO_PROFILE_DEV_DEBUG=line-tables-only
 
 localhost="target/fence-localhost-provider"
@@ -54,4 +54,10 @@ CARGO_TARGET_DIR="$helpers" \
   cargo build --locked \
     --manifest-path capsules/chain-provider/Cargo.toml \
     --bin chain-provider \
+    --target-dir "$helpers"
+CARGO_TARGET_DIR="$helpers" \
+  CARGO_BUILD_BUILD_DIR="$helpers/build" \
+  cargo build --locked \
+    --manifest-path capsules/did-provider/Cargo.toml \
+    --bin did-provider \
     --target-dir "$helpers"

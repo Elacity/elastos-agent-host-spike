@@ -50,9 +50,11 @@ fn main() {
                 writeln!(output, "{{\"status\":\"ok\"}}").unwrap();
             }
         } else if line.contains("\"op\":\"get_did\"") {
+            let did = std::fs::read_to_string(format!("{ROOT}/reply"))
+                .unwrap_or_else(|_| "did:key:zFixture".to_owned());
             writeln!(
                 output,
-                "{{\"status\":\"ok\",\"data\":{{\"did\":\"did:key:zFixture\"}}}}"
+                "{{\"status\":\"ok\",\"data\":{{\"did\":\"{did}\"}}}}"
             )
             .unwrap();
         } else if line.contains("\"op\":\"set_nickname\"") {

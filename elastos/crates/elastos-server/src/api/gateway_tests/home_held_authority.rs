@@ -1587,6 +1587,13 @@ fn rows() -> Vec<HeldRow> {
         mark("runtime-own", "device key", "Home", "Runtime verifies the installed identity for Chain only after confirming custody is absent."),
     ),
     row(
+        "elastos-server/src/server_infra/managed/did.rs",
+        "serve_did",
+        "load_existing_device_key",
+        1,
+        mark("runtime-own", "device key", "Home", "Runtime rechecks the admitted identity before deriving the DID helper inputs."),
+    ),
+    row(
         "elastos-server/src/server_infra/managed/issuer.rs",
         "serve_decrypt",
         "load_existing_device_key",
@@ -1634,7 +1641,7 @@ fn rows() -> Vec<HeldRow> {
         ),
     ),
     row(
-        "elastos-server/src/server_infra.rs",
+        "elastos-server/src/server_infra/did_start.rs",
         "did_provider_bridge_config",
         "encryption_key: device_key_hex",
         1,
