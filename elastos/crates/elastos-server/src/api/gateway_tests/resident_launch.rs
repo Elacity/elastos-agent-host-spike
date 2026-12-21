@@ -1,4 +1,5 @@
 //! KT3-e PR2: the gateway and child use the owner's CID grant and live parent trust.
+use super::home_system::FRAME_SHELL_TEST_LOCK;
 use super::*;
 use crate::bundle_admission::tests::{did, key, signed};
 use crate::bundle_start_tests::{v2_manifest, v2_present_text_component};
@@ -233,6 +234,62 @@ async fn post_gateway(
     (status, text)
 }
 
+async fn wait_for_resident_frame(app: &Router, token: &str, id: &str) {
+    // The parent gateway clears all cached shells when the Runtime prefix changes.
+    // Take the test lock before frame_lookup takes the slot and flight locks.
+    // Start the 10 s poll budget after contention. Each Runtime request has 2 s.
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(
+                    test_browser_request("localhost:61180", "http://localhost:61180")
+                        .uri(format!("/api/apps/home/frame?app={id}"))
+                        .header("x-elastos-home-token", token)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            if String::from_utf8_lossy(&bytes).contains("v2-resident!") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("owner frame through gateway");
+}
+
+#[tokio::test]
+async fn resident_frame_poll_waits_for_the_shared_shell_lock() {
+    // An immediately ready frame makes the first poll deterministic.
+    let app = Router::new().route(
+        "/api/apps/home/frame",
+        axum::routing::get(|| async {
+            assert!(
+                FRAME_SHELL_TEST_LOCK.try_lock().is_err(),
+                "resident frame released the shell lock before dispatch"
+            );
+            "v2-resident!"
+        }),
+    );
+    let other_home = FRAME_SHELL_TEST_LOCK.lock().await;
+    let poll = wait_for_resident_frame(&app, "owner", "resident");
+    tokio::pin!(poll);
+    assert!(
+        futures_util::poll!(&mut poll).is_pending(),
+        "resident frame reached the gateway while another Home owned the shell cache"
+    );
+    drop(other_home);
+    poll.await;
+}
+
 #[tokio::test]
 async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     let root = tempfile::tempdir().unwrap();
@@ -333,31 +390,7 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     let id = launched["id"].as_str().unwrap();
     assert_eq!(launched["name"], "owner-resident");
     assert_eq!(launched["session_id"], id);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let response = app
-                .clone()
-                .oneshot(
-                    test_browser_request("localhost:61180", "http://localhost:61180")
-                        .uri(format!("/api/apps/home/frame?app={id}"))
-                        .header("x-elastos-home-token", &owner.home_token)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            if String::from_utf8_lossy(&bytes).contains("v2-resident!") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("owner frame through gateway");
+    wait_for_resident_frame(&app, &owner.home_token, id).await;
     let events = client
         .get(format!("{}/api/audit?limit=100", coords.api_url))
         .bearer_auth(&shell)
