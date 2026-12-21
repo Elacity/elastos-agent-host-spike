@@ -1595,6 +1595,16 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/elacity_access_gate.rs",
+      "name": "elacity",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/elacity_access_gate.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/gateway_cmd.rs",
       "name": "protected-content",
       "slice": 3
@@ -1607,6 +1617,11 @@
     {
       "file": "elastos/crates/elastos-server/src/host_trust/tests.rs",
       "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/lib.rs",
+      "name": "elacity-access",
       "slice": 3
     },
     {
