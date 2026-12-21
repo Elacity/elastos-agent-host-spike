@@ -539,7 +539,7 @@ PY
 }
 
 source_home_helper_binary_names() {
-    printf '%s\n' "browser-local-exit"
+    printf '%s\n' "browser-local-exit" "elastos-component-worker"
 
 }
 
@@ -1623,6 +1623,7 @@ source_home_binary_manifest_path() {
     for candidate in \
         "${ROOT}/capsules/${name}/Cargo.toml" \
         "${ROOT}/elastos/capsules/${name}/Cargo.toml" \
+        "${ROOT}/elastos/crates/${name}/Cargo.toml" \
         "${ROOT}/elastos/tools/${name}/Cargo.toml"
     do
         if [[ -f "$candidate" ]]; then

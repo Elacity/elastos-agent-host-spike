@@ -2128,8 +2128,7 @@ async fn run_upgrade_with_restart(
                 "update-recovery",
                 "offline",
             )?;
-            transaction.restore_for_restart()?;
-            verify_restart_support(&transaction)?;
+            transaction.auto_rollback_failed_generation()?;
             drop(offline);
             let previous = transaction.claim_start(true)?;
             if let Err(previous_error) = owner.start(&transaction, previous).await {

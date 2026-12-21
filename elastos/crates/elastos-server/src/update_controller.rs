@@ -1368,11 +1368,12 @@ impl Controller {
                 &expected,
                 &format!("Home {} start", source.installed_version),
             )?;
-            let ready = self.wait_ready(
+            let ready = self.supervise_new_generation_until_ready(
                 &generation,
                 &source.installed_version,
                 &expected,
                 READY_TIMEOUT,
+                self.readiness_now(),
             );
             note_while_starting(ready, |seconds| {
                 println!("Still starting Home ({seconds} s)...")
@@ -1426,13 +1427,17 @@ impl Controller {
         Ok(())
     }
 
-    async fn wait_ready(
+    async fn supervise_new_generation_until_ready(
         &mut self,
         generation: &str,
         version: &str,
         binary_sha256: &str,
         budget: Duration,
+        spawned: tokio::time::Instant,
     ) -> Result<()> {
+        // Each 2 s HTTP request also shares the remaining outer deadline
+        // counted from spawn. A candidate that exits is rolled back at once.
+        let deadline = spawned + budget;
         let home_sha256 = home_digest(&self.receipt.data_dir)?;
         let child = self.child.as_ref().context("controller host missing")?;
         let pid = child.pid();
@@ -1442,7 +1447,6 @@ impl Controller {
             .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()?;
-        let deadline = self.readiness_now() + budget;
         #[cfg(all(test, unix))]
         let real_started = std::time::Instant::now();
         loop {
@@ -1494,6 +1498,7 @@ impl Controller {
             .is_ok_and(|proof| proof.is_ok())
                 && child.observed_exit()?.is_none()
                 && process_start(pid).as_deref() == Some(start.as_str())
+                && self.readiness_now() < deadline
             {
                 self.host_ready = true;
                 return Ok(());
@@ -1842,10 +1847,10 @@ impl Controller {
             // release is started again.
             transaction.repair_restart_support(true)?;
             transaction.retire_previous_start()?;
+            crate::update::verify_restart_support(&transaction)?;
         } else {
-            transaction.restore_for_restart()?;
+            transaction.auto_rollback_failed_generation()?;
         }
-        crate::update::verify_restart_support(&transaction)?;
         drop(offline);
         self.start_restored_previous(&transaction).await?;
         crate::update::finish_ready_restart(&transaction)?;
@@ -2033,6 +2038,7 @@ impl crate::update::RestartOwner for Controller {
                 ),
             )?;
             let pid = self.child.as_ref().unwrap().pid();
+            let spawned = self.readiness_now();
             transaction.record_started(
                 &record.generation,
                 pid,
@@ -2048,8 +2054,14 @@ impl crate::update::RestartOwner for Controller {
                 .unwrap_or(READY_TIMEOUT);
             #[cfg(not(all(test, unix)))]
             let budget = READY_TIMEOUT;
-            self.wait_ready(&record.generation, version, &expected, budget)
-                .await?;
+            self.supervise_new_generation_until_ready(
+                &record.generation,
+                version,
+                &expected,
+                budget,
+                spawned,
+            )
+            .await?;
             Ok(())
         })
     }
@@ -2505,6 +2517,20 @@ pub(crate) fn installed_host_binary(data_dir: &Path) -> Result<Option<PathBuf>> 
         );
     }
     Ok(Some(receipt.binary))
+}
+
+// A separate, replaceable receipt keeps legacy status readers compatible.
+pub(crate) fn record_automatic_rollback(data: &Path, record: &RestartRecord) -> Result<()> {
+    write_private(
+        &controller_directory(data)?.join("last-rollback.json"),
+        &serde_json::json!({
+            "event": "update.rollback.automatic",
+            "request_id": record.plan.request_id,
+            "generation": record.generation,
+            "from": record.plan.candidate_version,
+            "to": record.plan.previous_version,
+        }),
+    )
 }
 
 #[cfg(unix)]

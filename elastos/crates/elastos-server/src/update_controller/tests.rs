@@ -3719,7 +3719,13 @@ async fn every_home_start_has_one_finite_readiness_budget() {
     let binary_hash = digest(b"signed fixture Runtime");
     let started = tokio::time::Instant::now();
     let message = {
-        let proof = controller.wait_ready(&generation, "0.7.0", &binary_hash, READY_TIMEOUT);
+        let proof = controller.supervise_new_generation_until_ready(
+            &generation,
+            "0.7.0",
+            &binary_hash,
+            READY_TIMEOUT,
+            started,
+        );
         tokio::pin!(proof);
         // A slow device's Home (45 s) is still inside the budget.
         tokio::select! {
@@ -4049,6 +4055,7 @@ async fn restart_scenario_with_no_open(
         candidate_budget,
         no_open,
         ("0.7.0", "0.7.1"),
+        true,
     )
     .await
 }
@@ -4060,6 +4067,7 @@ async fn versioned_restart_scenario(
     candidate_budget: Option<Duration>,
     no_open: bool,
     (current, next): (&str, &str),
+    start_initial: bool,
 ) -> RestartScenario {
     let fixture = PrivateFixture::new();
     let interpreter = fixture.data.join("previous-interpreter");
@@ -4090,19 +4098,21 @@ async fn versioned_restart_scenario(
         0o600,
     );
     fs::create_dir(fixture.data.join("bin")).unwrap();
-    fixture.file(
-        &fixture.data.join("bin/fixture-provider"),
-        b"old support",
-        0o755,
-    );
+    let helper = if current == "3.0.0" {
+        "elastos-component-worker"
+    } else {
+        "fixture-provider"
+    };
+    let target = format!("bin/{helper}");
+    fixture.file(&fixture.data.join(&target), b"old support", 0o755);
     let components = |support: &[u8]| {
         serde_json::to_vec(&json!({
         "schema":"elastos.components/v1", "capsules":{}, "profiles":{},
         "external":{
             "home":{"install_path":"capsules/home", "platforms":{}},
-            "fixture-provider":{"install_path":"bin/fixture-provider", "platforms":{
+            (helper):{"install_path":target, "platforms":{
                 (crate::setup::detect_platform()):{
-                    "release_path":"fixture-provider", "cid":raw_cid(support), "checksum":format!("sha256:{}", digest(support)), "size":support.len()
+                    "release_path":helper, "cid":raw_cid(support), "checksum":format!("sha256:{}", digest(support)), "size":support.len()
                 }
             }}
         }
@@ -4189,16 +4199,12 @@ async fn versioned_restart_scenario(
         candidate_phase: None,
         interrupt_at: None,
     };
-    owner
-        .controller
-        .start_initial()
-        .await
-        .unwrap_or_else(|error| {
-            panic!(
-                "initial fixture Home failed: {error:#}\n{}",
-                fixture_home_diagnostics(&owner.controller)
-            )
-        });
+    if start_initial {
+        if let Err(error) = owner.controller.start_initial().await {
+            let details = fixture_home_diagnostics(&owner.controller);
+            panic!("initial fixture Home failed: {error:#}\n{details}");
+        }
+    }
     owner.controller.request = Some(request.clone());
     write_private(&fixture.directory.join(ACTIVE_REQUEST), &request).unwrap();
     let old = [
@@ -4207,7 +4213,7 @@ async fn versioned_restart_scenario(
         fixture.data.join("sources.json"),
         installation_release_head_path(&fixture.data),
         installation_release_manifest_path(&fixture.data),
-        fixture.data.join("bin/fixture-provider"),
+        fixture.data.join(&target),
         home.join("capsule.json"),
         home.join("browser/index.html"),
     ]
@@ -4225,6 +4231,131 @@ async fn versioned_restart_scenario(
     }
 }
 
+async fn late_v3_scenario(
+    heavy: &crate::test_support::HeavyTestPermit,
+    start_initial: bool,
+) -> RestartScenario {
+    let candidate = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'elastos 3.0.1'; exit 0; fi
+umask 077
+echo 121 > step && /bin/mv step "readiness-step-$ELASTOS_UPDATE_GENERATION"
+exec /bin/sleep 2
+"#;
+    let versions = ("3.0.0", "3.0.1");
+    let mut scenario = versioned_restart_scenario(
+        heavy,
+        |_| candidate.into(),
+        0,
+        None,
+        false,
+        versions,
+        start_initial,
+    )
+    .await;
+    let fixture = &scenario.fixture;
+    #[cfg(feature = "passphrase-unlock")]
+    {
+        elastos_identity::load_or_create_did(&fixture.data).unwrap();
+        crate::HomeKeyVault::unlock_for_test(&fixture.data).unwrap();
+        crate::HomeKeyVault::lock(&fixture.data);
+        let key = fixture
+            .data
+            .join("ElastOS/System/Auth/recovery-archive.key.enc");
+        scenario.old.push((key.clone(), fs::read(key).unwrap()));
+    }
+    for (name, bytes) in [
+        (
+            "ElastOS/SystemServices/Wallet/wallet-key.enc",
+            "opaque wallet fixture",
+        ),
+        (
+            "ElastOS/System/Auth/agent-records.json",
+            r#"{"schema":"elastos.agent.records/v1","sequence":1,"enabled":null,"agents":[]}"#,
+        ),
+        (
+            "ElastOS/System/Auth/bundle-revocations.json",
+            r#"{"schema":"elastos.capsule.revocation-store/v1","revocations":[]}"#,
+        ),
+        ("capsules/by-cid/example/data", "bundle fixture"),
+    ] {
+        let path = fixture.data.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fixture.file(&path, bytes.as_bytes(), 0o600);
+        scenario.old.push((path, bytes.as_bytes().to_vec()));
+    }
+    scenario
+}
+
+#[tokio::test]
+async fn signed_update_reaps_late_candidate_and_keeps_failed_recovery() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let mut scenario = late_v3_scenario(&heavy, false).await;
+    let fixture = &scenario.fixture;
+    fixture.file(&fixture.data.join("previous-fail"), b"", 0o600);
+    let error = crate::update::run_restarting_update(
+        &fixture.data,
+        &scenario.fetch,
+        scenario.request.head_cid,
+        &mut scenario.owner,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "previous Home did not become ready; retain recovery journal"
+    );
+    assert_eq!(
+        scenario.owner.candidate_phase,
+        Some(RestartPhase::CandidateRunning)
+    );
+    assert!(
+        scenario.owner.candidate_exit.is_none(),
+        "candidate ran beyond its readiness deadline"
+    );
+    assert!(scenario.owner.controller.child.is_none());
+    assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
+    assert!(!fixture.directory.join("last-rollback.json").exists());
+    for (path, bytes) in scenario.old {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+    }
+}
+
+#[tokio::test]
+async fn signed_update_misses_the_readiness_deadline_and_restores_v3() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let mut scenario = late_v3_scenario(&heavy, true).await;
+    let fixture = &scenario.fixture;
+    let result = crate::update::run_restarting_update(
+        &fixture.data,
+        &scenario.fetch,
+        scenario.request.head_cid,
+        &mut scenario.owner,
+    )
+    .await;
+    let controller = &mut scenario.owner.controller;
+    controller.publish_apply_result(&result).unwrap();
+    let restored = status(&fixture.data).unwrap().unwrap();
+    controller.stop_child().await.unwrap();
+    assert_eq!(restored.phase, "restored");
+    assert_eq!(restored.current_version, "3.0.0");
+    assert_eq!(
+        result.unwrap_err().root_cause().to_string(),
+        "Home did not become ready within 120 seconds."
+    );
+    assert_eq!(
+        fs::read(fixture.data.join("previous-ready")).unwrap(),
+        b"ready\n"
+    );
+    for (path, bytes) in scenario.old {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+    }
+    assert_no_recovery_files(fixture);
+    let event: Value = read_private_json(&fixture.directory.join("last-rollback.json")).unwrap();
+    assert_eq!(event["event"], "update.rollback.automatic");
+    assert_eq!(event["request_id"], scenario.request.id);
+    assert_eq!(event["generation"], restored.generation);
+}
+
 async fn upgrade_scenario(heavy: &crate::test_support::HeavyTestPermit) -> RestartScenario {
     versioned_restart_scenario(
         heavy,
@@ -4232,7 +4363,7 @@ async fn upgrade_scenario(heavy: &crate::test_support::HeavyTestPermit) -> Resta
             "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 3.0.0\\n'; exit 0; fi\n{}",
             fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=3.0.0 RESTART_FIXTURE_READY_DELAY=5")
         ),
-        0, Some(Duration::from_secs(3)), false, ("2.0.2", "3.0.0"),
+        0, Some(Duration::from_secs(3)), false, ("2.0.2", "3.0.0"), true,
     ).await
 }
 

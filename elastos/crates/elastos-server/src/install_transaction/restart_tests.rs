@@ -400,6 +400,39 @@ fn candidate_success_retains_verified_rollback_until_exact_generation_is_ready()
 }
 
 #[test]
+fn automatic_rollback_receipt_requires_a_verified_ready_previous_generation() {
+    let fixture = RestartFixture::new();
+    let writer = fixture.activated();
+    let path = fixture.data.join("update-controller/last-rollback.json");
+    started(&writer, false);
+    writer.restore_for_restart().unwrap();
+    let previous = started(&writer, true);
+    assert!(writer.finish_restart().is_err());
+    assert!(!path.exists());
+    writer
+        .record_ready(&previous.generation, PREVIOUS_PID)
+        .unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path.parent().unwrap())
+        .unwrap();
+    std::os::unix::fs::symlink(fixture.data.join("owner-data"), &path).unwrap();
+    let before = fixture.snapshot();
+    assert!(writer.finish_restart().is_err());
+    assert_eq!(fixture.snapshot(), before);
+    fs::remove_file(&path).unwrap();
+    writer.finish_restart().unwrap();
+    assert!(path.is_file(), "missing automatic rollback receipt");
+    let event: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(event["event"], "update.rollback.automatic");
+    assert_eq!(event["request_id"], previous.plan.request_id);
+    assert_eq!(event["generation"], previous.generation);
+    assert_eq!(event["from"], "0.7.1");
+    assert_eq!(event["to"], "0.7.0");
+    assert_no_transaction_scratch(&writer);
+}
+
+#[test]
 fn candidate_failure_restores_complete_release_preserves_new_data_and_claims_previous_once() {
     // Pending covers refusal before spawn; claimed covers a loader failure;
     // running covers a crashed or stopped candidate before readiness.

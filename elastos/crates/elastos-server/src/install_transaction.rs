@@ -1121,6 +1121,11 @@ impl InstallTransaction {
     }
 
     /// Caller first stops and reaps its exact candidate generation and acquires the host lock.
+    pub(crate) fn auto_rollback_failed_generation(&self) -> anyhow::Result<()> {
+        self.restore_for_restart()?;
+        crate::update::verify_restart_support(self)
+    }
+
     pub(crate) fn restore_for_restart(&self) -> anyhow::Result<()> {
         let record = self.restart_record()?;
         if matches!(
@@ -1189,6 +1194,11 @@ impl InstallTransaction {
             )?;
         }
         support::require_installed(self, &journal.support, previous)?;
+        if previous {
+            // A failed receipt write leaves PreviousReady resumable. Replaying
+            // the same journal replaces the same receipt before retiring it.
+            crate::update_controller::record_automatic_rollback(&self.data_dir, restart)?;
+        }
         // The release is final here: support verification is done and no
         // rollback can follow, so each support folder that is a component
         // capsule keeps this release's walk CID.
