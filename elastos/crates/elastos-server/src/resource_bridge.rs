@@ -2818,6 +2818,25 @@ fn manifest_denied_response(
     resource_error_response("manifest_capability_denied", &message)
 }
 
+// ResourceId rejects parent segments even for a literal manifest entry.
+// An exact declaration of the requested action changes only the explanation
+// of a denied capability request. It cannot authorize the path.
+fn capability_manifest_denied_response(
+    manifest_capabilities: &[AuthorityBound],
+    resource: &str,
+    action: &str,
+) -> serde_json::Value {
+    if let Err(message) = reject_localhost_parent_segments(resource) {
+        if manifest_capabilities
+            .iter()
+            .any(|bound| bound.resource == resource && bound.allows_action(action))
+        {
+            return resource_error_response("principal_context_required", &message);
+        }
+    }
+    manifest_denied_response(manifest_capabilities, resource, action)
+}
+
 fn emit_component_invoke_audit(
     bridge_ctx: &BridgeContext,
     audit_id: &str,
@@ -4494,7 +4513,7 @@ async fn handle_request_with_launch(
                 ) {
                     return Ok(serde_json::json!({
                         "id": id,
-                        "response": manifest_denied_response(
+                        "response": capability_manifest_denied_response(
                             &ctx.manifest_capabilities,
                             resource,
                             &action.to_string(),
@@ -5116,7 +5135,7 @@ pub async fn handle_remote_request_with_audit_dir(
             ) {
                 return Ok(serde_json::json!({
                     "id": id,
-                    "response": manifest_denied_response(manifest_capabilities, resource, &asked),
+                    "response": capability_manifest_denied_response(manifest_capabilities, resource, &asked),
                 }));
             }
             if let Err(message) = reject_localhost_user_area_root(resource)
@@ -12447,17 +12466,37 @@ pub(crate) mod tests {
         // Even an exact manifest entry cannot turn a parent path into a grant.
         for (bound, code, message) in [
             (
-                "localhost://Public/allowed/*",
+                AuthorityBound::from("localhost://Public/allowed/*"),
                 "manifest_capability_denied",
                 format!("capsule manifest does not declare authority for {resource}"),
             ),
             (
-                resource,
+                AuthorityBound::from("localhost://Public/*"),
+                "manifest_capability_denied",
+                format!("capsule manifest does not declare authority for {resource}"),
+            ),
+            (
+                AuthorityBound {
+                    resource: resource.into(),
+                    actions: Some(vec![elastos_common::AskAction::Write]),
+                },
+                "manifest_capability_denied",
+                format!("capsule manifest does not declare authority to read {resource}"),
+            ),
+            (
+                AuthorityBound::from(resource),
                 "principal_context_required",
                 "localhost paths cannot contain ..".to_string(),
             ),
         ] {
-            ctx.manifest_capabilities = vec![bound.into()];
+            ctx.manifest_capabilities = vec![bound];
+            assert!(!manifest_allows_resource(
+                &ctx.manifest_capabilities,
+                resource,
+                "read",
+                Some(&agent),
+                Some(home.path()),
+            ));
             let attached = handle_remote_request_with_audit_dir(
                 &line,
                 "http://127.0.0.1:12345",

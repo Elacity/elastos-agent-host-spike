@@ -3505,6 +3505,9 @@ mod tests {
                     data.remove(&request.path);
                     Ok(ResourceResponse::Deleted)
                 }
+                ResourceAction::List if request.path.is_empty() => {
+                    Ok(ResourceResponse::List(Vec::new()))
+                }
                 _ => Err(ProviderError::Provider("unsupported".into())),
             }
         }
@@ -5303,6 +5306,10 @@ mod tests {
             registry.registration_for_uri(root).await.unwrap().route,
             "localhost"
         );
+        let list = registry
+            .route(root, "app", ResourceAction::List, None)
+            .await;
+        assert!(matches!(list, Ok(ResourceResponse::List(_))), "{list:?}");
         let delete = registry
             .route(root, "app", ResourceAction::Delete, None)
             .await;
