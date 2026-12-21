@@ -1,2 +1,2 @@
-delta = 53
-reason = "SEC-AUD-U1 fail-closed CapabilityStore load, atomic epoch persistence, and r9-r16 review fixes"
+delta = 44
+reason = "SEC-AUD-U1 fail-closed CapabilityStore load, atomic epoch persistence, and r9-r17 review fixes"

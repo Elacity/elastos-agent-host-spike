@@ -79,12 +79,10 @@ impl CapabilityStore {
     pub fn advance_epoch(&self) -> u64 {
         let _g = self.epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (c, r) = (self.current_epoch(), self.storage_path.as_deref());
+        let o = Ordering::SeqCst;
         match r.map_or_else(|| Ok(c.saturating_add(1)), |p| write_epoch(p, c, true)) {
-            Ok(n) => (self.epoch.store(n, Ordering::SeqCst), n).1,
-            Err((p, e)) => {
-                tracing::error!("CRITICAL: epoch advance failed: {e}");
-                self.epoch.swap(p, Ordering::SeqCst)
-            }
+            Ok(n) => (self.epoch.store(n, o), n).1,
+            Err((p, e)) => (tracing::error!("epoch: {e}"), self.epoch.swap(p, o)).1,
         }
     }
 
@@ -167,8 +165,7 @@ impl CapabilityStore {
                 let mut revoked = self.revoked_tokens.write().await;
                 for s in body.lines().map(str::trim) {
                     let e = if s.is_empty() { "blank" } else { "malformed" };
-                    let a = hex::decode(s).ok().and_then(|v| v.try_into().ok());
-                    revoked.insert(TokenId(a.ok_or_else(|| invalid(format!("revoked {e}")))?));
+                    revoked.insert(TokenId::from_hex(s).map_err(|_| invalid(e))?);
                 }
             }
         }
@@ -199,39 +196,33 @@ impl CapabilityStore {
 }
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use {libc::O_NOFOLLOW as NF, libc::O_NONBLOCK as NB, std::os::unix::fs::OpenOptionsExt};
 #[cfg(windows)]
 static WIN_EPOCH_LOCK: Mutex<()> = Mutex::new(());
 fn invalid(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
 fn regular(ok: bool) -> IoResult<()> {
-    let e = || invalid("capability state path is not a regular file");
-    ok.then_some(()).ok_or_else(e)
+    ok.then_some(()).ok_or_else(|| invalid("not regular file"))
 }
 /// Lock order: epoch_lock -> dir_fd.lock() (Unix) / WIN_EPOCH_LOCK (Windows).
 fn write_epoch(dir: &Path, cur: u64, adv: bool) -> Result<u64, (u64, Error)> {
     #[cfg(windows)]
     let _wg = WIN_EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut k, tmp) = (cur, dir.join("epoch.tmp"));
+    let (mut k, tmp, mut o) = (cur, dir.join("epoch.tmp"), fs::OpenOptions::new());
     let mut stage = || -> IoResult<(fs::File, u64)> {
         let fd = open_store_dir(dir)?;
         k = cur.max(read_published_epoch(dir)?);
-        let next = match (adv, k.checked_add(1)) {
-            (true, Some(n)) => n,
-            (true, None) => return Err(invalid("capability epoch overflow")),
-            (false, _) if k > cur => return Err(invalid("epoch must not go backwards")),
-            (false, _) => cur,
-        };
-        let mut o = fs::OpenOptions::new();
+        let e = || invalid(if adv { "overflow" } else { "backwards" });
+        let c = (k <= cur).then_some(cur);
+        let next = if adv { k.checked_add(1) } else { c }.ok_or_else(e)?;
         o.write(true).create(true).truncate(true);
         #[cfg(unix)]
-        o.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        o.mode(0o600).custom_flags(NF | NB);
         let mut f = check_state_path(&tmp).and_then(|()| o.open(&tmp))?;
         regular(f.metadata()?.is_file())?;
         #[cfg(unix)]
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         write!(f, "{next}").and_then(|()| f.sync_all())?;
         fs::rename(&tmp, dir.join("epoch")).map(|()| (fd, next))
     };
@@ -270,7 +261,7 @@ fn read_state_file(path: &Path) -> IoResult<Option<String>> {
     check_state_path(path)?;
     let mut o = fs::OpenOptions::new();
     #[cfg(unix)]
-    o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    o.custom_flags(NF | NB);
     let bad = |e| invalid(format!("capability state unreadable: {e}"));
     match o.read(true).open(path) {
         Ok(f) => regular(f.metadata().map_err(bad)?.is_file())
@@ -393,13 +384,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn persist_refuses_epoch_symlink_and_leaves_target() {
-        let m = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let (d, nr) = (tempdir().unwrap(), "not a regular file");
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let m = |q: &Path| fs::metadata(q).unwrap().mode() & 0o777;
+        let d = tempdir().unwrap();
         let (p, s, u) = (d.path(), open(d.path()), d.path().join("o"));
         let (w, e, t) = (fs::write(&u, "7"), p.join("epoch"), p.join("epoch.tmp"));
         for n in ["epoch", "epoch.tmp", "revoked_tokens"] {
-            let l = p.join(n);
-            std::os::unix::fs::symlink(&u, &l).unwrap();
+            let l = (p.join(n), symlink(&u, p.join(n)).unwrap()).0;
             assert!(n == "revoked_tokens" || rt(s.persist()).is_err() && s.advance_epoch() == 0);
             assert!((n == "epoch.tmp" || err_is(p, "symlink")) && fs::remove_file(&l).is_ok());
         }
@@ -410,36 +401,33 @@ mod tests {
             let c = std::ffi::CString::new(p.join(n).as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         }
-        assert!(err_is(p, nr) && s.advance_epoch() == 1 && fs::remove_file(&e).is_ok());
+        assert!(err_is(p, "regular") && s.advance_epoch() == 1 && fs::remove_file(&e).is_ok());
         assert!(fs::remove_file(p.join("revoked_tokens")).is_ok() && fs::create_dir(&e).is_ok());
-        assert!(rt(s.revoke_token(TokenId::new())).is_err() && err_is(p, nr));
+        assert!(rt(s.revoke_token(TokenId::new())).is_err() && err_is(p, "regular"));
     }
     #[cfg(any(unix, windows))]
     #[test]
     fn advance_epoch_and_separate_stores_preserve_progression() {
         let (d, z) = (tempdir().unwrap(), std::sync::Barrier::new(2));
-        let (p, s, q) = (d.path(), open(d.path()), d.path().join("r"));
-        let (rv, a1, a2) = (p.join("revoked_tokens"), open(&q), open(&q));
-        assert!(s.advance_epoch() == 1 && rt(s.persist()).is_ok() && fs::remove_file(&rv).is_ok());
-        assert!(fs::create_dir(&rv).is_ok() && rt(s.persist()).is_err());
-        let e = (s.set_epoch(0), rt(s.persist()).unwrap_err()).1;
-        assert!(e.to_string().contains("backwards") && fs::create_dir(p.join("epoch.tmp")).is_ok());
+        let (p, a1, a2) = (d.path(), open(d.path()), open(d.path()));
         let (b, a) = std::thread::scope(|sc| {
             let h = sc.spawn(|| (z.wait(), a1.advance_epoch()).1);
             ((z.wait(), a2.advance_epoch()).1, h.join().unwrap())
         });
         let (hi, lo) = if a > b { (&a1, &a2) } else { (&a2, &a1) };
         assert!((a + b, a * b, hi.advance_epoch(), lo.advance_epoch()) == (3, 2, 3, 4));
-        assert!(rt(lo.persist()).is_ok() && rt(hi.persist()).is_err());
-        assert!(s.advance_epoch() == 0 && s.current_epoch() == 1 && open(&q).current_epoch() == 4);
-    }
-    #[cfg(windows)]
-    #[test]
-    fn with_persistence_refuses_epoch_symlink_on_windows() {
-        let d = tempdir().unwrap();
-        let (p, l) = (d.path().join("o"), d.path().join("epoch"));
-        assert!(fs::write(&p, "7").is_ok() && std::os::windows::fs::symlink_file(&p, &l).is_ok());
-        assert!(err_is(d.path(), "symlink") && fs::read(&p).unwrap() == b"7");
+        assert!(rt(lo.persist()).is_ok() && open(p).current_epoch() == 4);
+        assert!(fs::create_dir(p.join("revoked_tokens.tmp")).is_ok() && rt(lo.persist()).is_err());
+        let e = rt(hi.persist()).unwrap_err();
+        assert!(e.to_string().contains("backwards") && fs::create_dir(p.join("epoch.tmp")).is_ok());
+        assert!(hi.advance_epoch() == 3 && hi.current_epoch() == 4);
+        #[cfg(windows)]
+        {
+            let (o, w) = (p.join("o"), p.join("w"));
+            assert!(fs::create_dir(&w).is_ok() && fs::write(&o, "7").is_ok());
+            assert!(std::os::windows::fs::symlink_file(&o, w.join("epoch")).is_ok());
+            assert!(err_is(&w, "symlink") && fs::read(&o).unwrap() == b"7");
+        }
     }
     #[cfg(not(any(unix, windows)))]
     #[test]

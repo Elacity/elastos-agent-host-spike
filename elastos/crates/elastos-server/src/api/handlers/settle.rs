@@ -283,10 +283,6 @@ mod tests {
         state_over(Arc::new(saved.await.unwrap()), SigningKey::from_bytes(key))
     }
 
-    /// The store writes `revoked_tokens.tmp` and then renames it onto the saved
-    /// list. A folder at that temp name makes every revoke save fail until
-    /// [`unblock_store`] moves the folder aside. The saved list stays a file
-    /// a restart can load.
     fn block_store(dir: &Path) {
         std::fs::create_dir(capability_store_dir(dir).join("revoked_tokens.tmp")).unwrap();
     }
@@ -614,26 +610,25 @@ mod tests {
     #[tokio::test]
     async fn a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused() {
         if std::env::var_os("SETTLE_CRASH_SUB").is_none() {
-            let (cap, s) = (tempfile::tempdir().unwrap(), std::time::Duration::from_secs);
-            let f = std::fs::File::create(cap.path().join("o")).unwrap();
-            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
-            cmd.arg("--exact").env("SETTLE_CRASH_SUB", "1");
-            cmd.arg("api::handlers::settle::tests::a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused");
-            cmd.process_group(0).stdout(f.try_clone().unwrap());
-            let mut ch = elastos_provider_fence::GroupChild::new(cmd.stderr(f).spawn().unwrap());
+            let (d, s) = (tempfile::tempdir().unwrap(), std::time::Duration::from_secs);
+            let f = std::fs::File::create(d.path().join("o")).unwrap();
+            let mut c = tokio::process::Command::new(std::env::current_exe().unwrap());
+            c.arg("a_crash_between_the_list_and_the_store_save_leaves_the_grant_refused");
+            c.env("SETTLE_CRASH_SUB", "1").process_group(0);
+            let mut ch = elastos_provider_fence::GroupChild::new(c.stdout(f).spawn().unwrap());
             let Ok(st) = tokio::time::timeout(s(30), ch.wait()).await else {
                 let (k, w) = (ch.start_kill(), tokio::time::timeout(s(5), ch.wait()).await);
                 panic!("settle crash test timed out after 30s (kill={k:?}, wait={w:?})");
             };
-            let o = std::fs::read_to_string(cap.path().join("o")).unwrap_or_default();
+            let o = std::fs::read_to_string(d.path().join("o")).unwrap_or_default();
             return assert!(st.unwrap().success() && o.contains("1 passed"), "{o}");
         }
         let key = [0x54; 32];
         let dir = tempfile::tempdir().unwrap();
         let state = saved_state(dir.path(), &key).await;
         let (_, _, token) = seed(&state, "session-a").await;
-        let store_dir_lock = std::fs::File::open(capability_store_dir(dir.path())).unwrap();
-        store_dir_lock.lock().unwrap();
+        let lk = std::fs::File::open(capability_store_dir(dir.path())).unwrap();
+        lk.lock().unwrap();
         let (h, f) = (dir.path().to_owned(), tokio::runtime::Runtime::new);
         let end = std::thread::spawn(move || f().unwrap().block_on(settle_session_a(&state, &h)));
         while !pending_list(dir.path()).contains(token.id()) && !end.is_finished() {
@@ -649,7 +644,7 @@ mod tests {
                 std::fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
             }
         }
-        drop(store_dir_lock);
+        drop(lk);
         let settled = end.join().unwrap();
         assert_eq!(settled, Ok(()), "the store save completes once unblocked");
 
@@ -745,8 +740,6 @@ mod tests {
         store.await.unwrap().revoke_token(held).await.unwrap();
         let list = format!("{held}\n{lacked}\n{lacked}\n");
         std::fs::write(pending_list_path(dir.path()), list).unwrap();
-        // The store's save writes this name first; as a folder it fails
-        // every save while the saved list still loads.
         std::fs::create_dir(capability_store_dir(dir.path()).join("revoked_tokens.tmp")).unwrap();
 
         let started = open_capability_store(dir.path()).await.unwrap();
