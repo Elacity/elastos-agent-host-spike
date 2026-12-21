@@ -43,6 +43,7 @@ elastos-protected-content-rights = { path = "../elastos-protected-content-rights
 elastos-protected-content-custody = { path = "../elastos-protected-content-custody" }
 elastos-protected-content-provider-contracts = { path = "../elastos-protected-content-provider-contracts" }
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts" }
+elastos-module-record = { path = "../elastos-module-record" }
 elastos-model-contract = { path = "../elastos-model-contract" }
 
 # HTTP server

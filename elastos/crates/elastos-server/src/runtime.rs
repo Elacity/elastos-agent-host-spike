@@ -2475,6 +2475,7 @@ mod verified_bundle {
                 )
                 .map_err(BundleRefusal::NotAComponent)?;
             }
+            bundle_admission::admit_module_record(bundle, &accepted.signer_did)?;
             Ok((
                 VerifiedBundle {
                     cid: *asked,
