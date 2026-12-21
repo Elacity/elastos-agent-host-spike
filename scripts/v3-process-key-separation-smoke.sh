@@ -1,14 +1,15 @@
 #!/bin/bash
-# A signed source and a device key cannot replace installer identity.
+# Check the missing installer identity refusal during recovery, before gateway startup.
 set -eu
-cd "$(dirname "$0")/.."
-exec python3 -IB - "$@" <<'PY'
+exec python3 -IB - "$0" "$@" <<'PY'
 import contextlib, json, os, re, runpy, shutil, signal, subprocess, sys, tempfile
 from pathlib import Path
 
-if len(sys.argv) != 3:
+if len(sys.argv) != 4:
     raise SystemExit("usage: v3-process-key-separation-smoke.sh ELASTOS BUNDLE_CID")
-fixture = runpy.run_path("scripts/holder-canary-fixture.py")
+script, runtime, bundle_cid = sys.argv[1:]
+root = Path(script).resolve().parents[1]
+fixture = runpy.run_path(str(root / "scripts/holder-canary-fixture.py"))
 mac = sys.platform == "darwin"
 os.umask(0o077)
 
@@ -59,14 +60,14 @@ def managed_home_refuses_missing_installer_identity(home, binary, data):
         print(f"managed_home_refuses_missing_installer_identity (host={host}, key={state}): {expected}")
 
 
-with tempfile.TemporaryDirectory(dir=Path.cwd()) as work:
+with tempfile.TemporaryDirectory(dir=root) as work:
     home = Path(work)
     data = home / ("Library/Application Support/elastos" if mac else ".local/share/elastos")
     data.mkdir(parents=True)
     binary = home / "elastos"
-    shutil.copy(sys.argv[1], binary)
-    helper = fixture["fixture_records_module"]().stage_bundle_helper(sys.argv[2], parent=home)
-    shutil.copytree("capsules/home", data / "capsules/home")
+    shutil.copy(runtime, binary)
+    helper = fixture["fixture_records_module"]().stage_bundle_helper(bundle_cid, parent=home)
+    shutil.copytree(root / "capsules/home", data / "capsules/home")
     component = dict(install_path="capsules/home", platforms={"*": {}})
     (data / "components.json").write_text(json.dumps(dict(schema="elastos.components/v1",
         external=dict(home=component), capsules={}, profiles={})))

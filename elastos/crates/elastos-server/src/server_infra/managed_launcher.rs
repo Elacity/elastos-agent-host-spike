@@ -8,7 +8,8 @@ use elastos_server::{
     host_lock::FileLock,
     managed::{Peer, Role},
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::task::spawn_blocking;
 
 #[derive(Debug)]
 struct MissingInstallerIdentity;
@@ -48,12 +49,26 @@ pub(super) async fn prepare(
     addr: &str,
 ) -> Result<Prepared> {
     let (local, endpoint) = channel.context(MissingInstallerIdentity)?;
+    // Bound each socket operation on both ends before starting the exchange.
+    let limit = Some(Duration::from_secs(5));
+    endpoint.stream.set_read_timeout(limit)?;
+    endpoint.stream.set_write_timeout(limit)?;
     match local.role {
         Role::Runtime => {
-            let install = install.context(MissingInstallerIdentity)?;
+            let VerifiedInstall { id, root, did } = install.context(MissingInstallerIdentity)?;
             Peer::check_pair(local, endpoint.peer)?;
-            let startup = ManagedStartup::admit(install, local.generation, local.role, endpoint)?;
-            let (host, roots) = startup.prepare(addr)?.serve_identity()?;
+            let (root, did, addr) = (root.to_owned(), did.to_owned(), addr.to_owned());
+            let (host, roots) = spawn_blocking(move || {
+                let install = VerifiedInstall {
+                    id,
+                    root: &root,
+                    did: &did,
+                };
+                let startup =
+                    ManagedStartup::admit(install, local.generation, local.role, endpoint)?;
+                startup.prepare(&addr)?.serve_identity()
+            })
+            .await??;
             let plan = match roots {
                 LocalRoots::Ready(plan) => Some(plan),
                 LocalRoots::Deferred => None,
@@ -64,7 +79,7 @@ pub(super) async fn prepare(
             })
         }
         Role::Home => {
-            let identity = endpoint.request_identity(local)?;
+            let identity = spawn_blocking(move || endpoint.request_identity(local)).await??;
             let sessions = managed::session_registry(&identity, Arc::new(AuditLog::new())).await;
             Ok(Prepared::Home {
                 _sessions: sessions,
@@ -77,7 +92,8 @@ pub(super) async fn prepare(
 mod tests {
     use super::*;
     use elastos_runtime::session::SessionType;
-    use std::{num::NonZeroU64, os::unix::net::UnixStream, time::Duration};
+    use elastos_server::host_lock::active_host_process;
+    use std::{num::NonZeroU64, os::unix::net::UnixStream};
 
     const RUNTIME: Peer = Peer {
         install: NonZeroU64::MIN,
@@ -91,24 +107,31 @@ mod tests {
 
     fn pair() -> (Endpoint, Endpoint) {
         let (runtime, home) = UnixStream::pair().unwrap();
-        for socket in [&runtime, &home] {
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
+        // Keep a stalled test finite even if the production read limit is removed.
+        let endpoint = |peer, stream: UnixStream| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
-            socket
-                .set_write_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-        }
-        (
-            Endpoint {
-                peer: HOME,
-                stream: runtime,
-            },
-            Endpoint {
-                peer: RUNTIME,
-                stream: home,
-            },
-        )
+            Endpoint { peer, stream }
+        };
+        (endpoint(HOME, runtime), endpoint(RUNTIME, home))
+    }
+
+    #[tokio::test]
+    async fn stalled_home_request_has_bounded_socket_io() {
+        let (_runtime, home) = pair();
+        let socket = home.stream.try_clone().unwrap();
+        let mut request = std::pin::pin!(prepare(Some((HOME, home)), None, "fixture"));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let error = request.await.err().unwrap();
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        assert!(matches!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            TimedOut | WouldBlock
+        ));
+        let limit = Some(Duration::from_secs(5));
+        assert_eq!(socket.read_timeout().unwrap(), limit);
+        assert_eq!(socket.write_timeout().unwrap(), limit);
     }
 
     #[tokio::test]
@@ -149,12 +172,11 @@ mod tests {
             did: &did,
         };
         let (runtime, home) = pair();
-        let peer = tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(prepare(Some((HOME, home)), None, "fixture"))
-        });
-        let authority = prepare(Some((RUNTIME, runtime)), Some(install), "fixture")
-            .await
-            .unwrap();
+        let (authority, peer) = tokio::join!(
+            prepare(Some((RUNTIME, runtime)), Some(install), "fixture"),
+            prepare(Some((HOME, home)), None, "fixture")
+        );
+        let authority = authority.unwrap();
         assert!(matches!(
             authority,
             Prepared::Runtime {
@@ -164,26 +186,15 @@ mod tests {
         ));
         let Prepared::Home {
             _sessions: sessions,
-        } = peer.await.unwrap().unwrap()
+        } = peer.unwrap()
         else {
             panic!("expected Home");
         };
         let shell = sessions.create_session(SessionType::Shell, None).await;
-        assert_eq!(
-            sessions
-                .validate_token(&shell.token)
-                .await
-                .unwrap()
-                .owner
-                .as_deref(),
-            Some(did.as_str())
-        );
-        assert!(elastos_server::host_lock::active_host_process(root)
-            .unwrap()
-            .is_some());
+        let session = sessions.validate_token(&shell.token).await.unwrap();
+        assert_eq!(session.owner.as_deref(), Some(did.as_str()));
+        assert!(active_host_process(root).unwrap().is_some());
         drop(authority);
-        assert!(elastos_server::host_lock::active_host_process(root)
-            .unwrap()
-            .is_none());
+        assert!(active_host_process(root).unwrap().is_none());
     }
 }
