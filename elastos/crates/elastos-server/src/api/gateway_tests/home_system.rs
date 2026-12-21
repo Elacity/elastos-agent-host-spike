@@ -2401,7 +2401,7 @@ async fn another_home_signing_out_preserves_the_401_polls_cached_shell() {
     let admin = passkey_authority(other.path());
     let app = gateway_router(test_state(other.path()));
 
-    // Force the sign-out between caching a shell and presenting it to Runtime.
+    // Check the cached key immediately after another Home signs out.
     let key = gateway_home_system::seed_frame_shell_for_test(&owner.principal_id).await;
     let (status, _) = home_test_post_json(
         &app,
@@ -2428,7 +2428,7 @@ async fn frame_poll_401_runtime(
     Router,
     crate::api::handlers::attach::AttachShells,
     Arc<elastos_runtime::session::SessionRegistry>,
-    impl Fn() -> (usize, usize, usize),
+    impl Fn() -> (usize, usize, usize, usize),
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2441,11 +2441,22 @@ async fn frame_poll_401_runtime(
     let (router, shells, audit, sessions) = frame_runtime_router(dir, runtime, secret);
     // Home can return OK with an empty frame even if the Runtime read failed.
     let refused = Arc::new(AtomicUsize::new(0));
-    let seen = refused.clone();
-    let router = router.layer(axum::middleware::map_response(
-        move |response: axum::response::Response| {
-            if response.status() == StatusCode::UNAUTHORIZED {
-                seen.fetch_add(1, Ordering::Relaxed);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (seen_401, seen_ok) = (refused.clone(), reads.clone());
+    let router = router.route_layer(axum::middleware::map_response(
+        move |method: axum::http::Method,
+              route: axum::extract::MatchedPath,
+              response: axum::response::Response| {
+            if method == axum::http::Method::GET && route.as_str() == "/api/residents/frame" {
+                match response.status() {
+                    StatusCode::UNAUTHORIZED => {
+                        seen_401.fetch_add(1, Ordering::Relaxed);
+                    }
+                    StatusCode::OK => {
+                        seen_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
             }
             std::future::ready(response)
         },
@@ -2456,6 +2467,7 @@ async fn frame_poll_401_runtime(
             refused.load(Ordering::Relaxed),
             shell_created(&audit),
             retained.frame_tokens().len(),
+            reads.load(Ordering::Relaxed),
         )
     };
     (router, shells, sessions, counts)
@@ -2482,7 +2494,8 @@ async fn frame_poll_counts_distinguish_missing_and_duplicate_attaches() {
     attach().await;
     let token = shells.frame_tokens()[0].clone();
     sessions.invalidate_session(&token).await;
-    let read = Request::get("/api/residents/frame?app=app-frame&principal=ignored")
+    let frame = "/api/residents/frame?app=app-frame&principal=ignored";
+    let read = Request::get(frame)
         .header(AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
@@ -2490,11 +2503,32 @@ async fn frame_poll_counts_distinguish_missing_and_duplicate_attaches() {
         router.clone().oneshot(read).await.unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(counts(), (1, 1, 0), "missing replacement");
+    assert_eq!(counts(), (1, 1, 0, 0), "missing replacement");
     attach().await;
-    assert_eq!(counts(), (1, 2, 1), "one replacement");
+    assert_eq!(counts(), (1, 2, 1, 0), "one replacement before retry");
+    let replacement = shells.frame_tokens()[0].clone();
+    for (request, status, reads) in [
+        (Request::get("/api/health"), StatusCode::OK, 0),
+        (Request::head(frame), StatusCode::OK, 0),
+        (
+            Request::get("/api/residents/frame"),
+            StatusCode::BAD_REQUEST,
+            0,
+        ),
+        (Request::get(frame), StatusCode::OK, 1),
+    ] {
+        let request = request
+            .header(AUTHORIZATION, format!("Bearer {replacement}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            status
+        );
+        assert_eq!(counts(), (1, 2, 1, reads), "successful frame reads");
+    }
     attach().await;
-    assert_eq!(counts(), (1, 3, 2), "duplicate replacement");
+    assert_eq!(counts(), (1, 3, 2, 1), "duplicate replacement");
 }
 
 #[cfg(unix)]
@@ -2508,7 +2542,7 @@ async fn a_frame_poll_that_gets_401_attaches_once_more() {
     let (api_url, task) = serve_frame_router(router).await;
     write_frame_coords(dir.path(), &api_url, secret);
     let app = gateway_router(test_state(dir.path()));
-    let poll = async |stage: &str, expected: (usize, usize, usize)| {
+    let poll = async |stage: &str, expected: (usize, usize, usize, usize)| {
         // Each Runtime request has a 2 s deadline. The 8 s poll covers the
         // stale read, attach and retry. All three finish before Home replies.
         let (status, body) = tokio::time::timeout(
@@ -2518,25 +2552,29 @@ async fn a_frame_poll_that_gets_401_attaches_once_more() {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "{stage} timed out: (401s, created, retained) expected {expected:?}, got {:?}",
+                "{stage} timed out: (401s, created, retained, reads OK) expected {expected:?}, got {:?}",
                 counts()
             )
         });
         assert_eq!(
             (status, counts()),
             (StatusCode::OK, expected),
-            "{stage}: Home status, Runtime (401s, created, retained). {body}"
+            "{stage}: Home status, Runtime (401s, created, retained, reads OK). {body}"
         );
     };
-    poll("first attach", (0, 1, 1)).await;
+    poll("first attach", (0, 1, 1, 1)).await;
     let token = shells.frame_tokens()[0].clone();
     sessions.invalidate_session(&token).await;
-    poll("a 401 mints one new shell", (1, 2, 1)).await;
+    poll(
+        "a 401 mints one new shell and retries the read",
+        (1, 2, 1, 2),
+    )
+    .await;
     assert!(
         shells.frame_principal(&token).is_none(),
         "stale shell retained"
     );
-    poll("the new shell is reused", (1, 2, 1)).await;
+    poll("the new shell is reused", (1, 2, 1, 3)).await;
     task.abort();
     let _ = task.await;
 }
