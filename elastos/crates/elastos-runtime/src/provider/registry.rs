@@ -15,7 +15,9 @@ use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 
 use base64::Engine as _;
-use elastos_common::localhost::{parse_localhost_path, parse_localhost_uri};
+use elastos_common::localhost::{
+    parse_local_service_uri, parse_localhost_path, parse_localhost_uri,
+};
 
 pub const STAGED_CONTENT_PUBLISH_OP: &str = "runtime_publish_staged_content";
 
@@ -1468,6 +1470,25 @@ impl ProviderRegistry {
             }
         }
 
+        if scheme == "localhost" {
+            if let Some((service, rest)) = parse_local_service_uri(&format!("localhost://{path}")) {
+                let provider = self
+                    .namespace_provider(service)
+                    .await
+                    .ok_or_else(|| ProviderError::NoProvider(service.to_string()))?;
+                let request = ResourceRequest {
+                    uri: uri.to_string(),
+                    _scheme: service.to_string(),
+                    path: rest.to_string(),
+                    _capsule_id: capsule_id.to_string(),
+                    action,
+                    content,
+                    recursive,
+                };
+                return provider.handle(request).await;
+            }
+        }
+
         // elastos:// sub-dispatch: try sub-provider before main lookup
         if scheme == "elastos" {
             if let Some((sub_name, sub_path)) = Self::split_sub_path(&path) {
@@ -1643,6 +1664,16 @@ impl ProviderRegistry {
                 route: "webspace".to_string(),
                 provider: provider.name().to_string(),
             });
+        }
+        if scheme == "localhost" {
+            if let Some((service, _)) = parse_local_service_uri(&format!("localhost://{path}")) {
+                let provider = self.namespace_provider(service).await?;
+                return Some(ProviderRegistration {
+                    route_kind: "elastos-sub-provider".to_string(),
+                    route: service.to_string(),
+                    provider: provider.name().to_string(),
+                });
+            }
         }
         if scheme == "elastos" {
             let (route, _) = Self::split_sub_path(&path)?;
@@ -7650,5 +7681,141 @@ mod claim_guard_tests {
             .await
             .unwrap();
         assert!(registry.schemes().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ns1_localhost_service_uris_route_to_sub_providers_and_fail_closed() {
+        struct Echo(&'static str, &'static str, Arc<tokio::sync::Mutex<usize>>);
+        #[async_trait::async_trait]
+        impl Provider for Echo {
+            async fn handle(&self, r: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+                *self.2.lock().await += 1;
+                Ok(ResourceResponse::Data(
+                    format!("{}:{}", self.0, r.path).into_bytes(),
+                ))
+            }
+            fn schemes(&self) -> Vec<&'static str> {
+                vec![self.1]
+            }
+            fn name(&self) -> &'static str {
+                self.0
+            }
+        }
+        let reg = ProviderRegistry::new();
+        let (fs_n, did_n, chain_n, b_n, c_n) = (
+            Arc::new(tokio::sync::Mutex::new(0)),
+            Arc::new(tokio::sync::Mutex::new(0)),
+            Arc::new(tokio::sync::Mutex::new(0)),
+            Arc::new(tokio::sync::Mutex::new(0)),
+            Arc::new(tokio::sync::Mutex::new(0)),
+        );
+        reg.register(
+            "builtin:localhost",
+            Arc::new(Echo("localhost-fs", "localhost", fs_n.clone())),
+            false,
+        )
+        .await
+        .unwrap();
+        reg.register_sub_provider("did", Arc::new(Echo("did-provider", "did", did_n.clone())))
+            .await
+            .unwrap();
+        reg.register_sub_provider(
+            "chain",
+            Arc::new(Echo("chain-provider", "chain", chain_n.clone())),
+        )
+        .await
+        .unwrap();
+        reg.register(
+            "capsule:demo",
+            Arc::new(Echo("demo-bundle", "demo-service", b_n)),
+            false,
+        )
+        .await
+        .unwrap();
+        reg.register_runtime_provider_target(
+            "custody",
+            Arc::new(Echo("custody", "custody", c_n.clone())),
+        )
+        .await
+        .unwrap();
+
+        for uri in ["localhost://did/get_did", "LOCALHOST://did/get_did"] {
+            let ResourceResponse::Data(d) = reg
+                .route(uri, "c", ResourceAction::Read, None)
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(d, b"did-provider:get_did", "{uri}");
+            assert_eq!(
+                reg.registration_for_uri(uri).await.unwrap().route,
+                "did",
+                "{uri}"
+            );
+        }
+        let ResourceResponse::Data(d) = reg
+            .route(
+                "localhost://demo-service/ping",
+                "c",
+                ResourceAction::Read,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(d, b"demo-bundle:ping");
+        assert_eq!(
+            reg.registration_for_uri("localhost://demo-service/ping")
+                .await
+                .unwrap()
+                .route,
+            "demo-service"
+        );
+        for (uri, scheme) in [
+            ("localhost://model/offers", "model"),
+            ("localhost://custody/status", "custody"),
+        ] {
+            assert!(
+                matches!(reg.route(uri, "c", ResourceAction::Read, None).await, Err(ProviderError::NoProvider(s)) if s == scheme),
+                "{uri}"
+            );
+            assert!(reg.registration_for_uri(uri).await.is_none(), "{uri}");
+        }
+        assert_eq!(*fs_n.lock().await, 0);
+        assert_eq!(*c_n.lock().await, 0);
+        let _ = reg
+            .route(
+                "localhost://chain/esc/balance",
+                "c",
+                ResourceAction::Read,
+                None,
+            )
+            .await;
+        assert_eq!(*chain_n.lock().await, 0);
+        for bad in [
+            "localhost://Did/get_did",
+            "localhost://did?x",
+            "localhost://did#x",
+        ] {
+            let before = *did_n.lock().await;
+            let _ = reg.route(bad, "c", ResourceAction::Read, None).await;
+            assert_eq!(*did_n.lock().await, before, "{bad}");
+        }
+        let ResourceResponse::Data(d) = reg
+            .route(
+                "localhost://Public/hello.txt",
+                "c",
+                ResourceAction::Read,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(d, b"localhost-fs:Public/hello.txt");
     }
 }

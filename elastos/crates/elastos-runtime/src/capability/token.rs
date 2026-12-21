@@ -70,10 +70,11 @@ impl ResourceId {
     }
 
     /// Normalize a resource path: collapse repeated `/` and reject `.`/`..` segments
-    /// in the path portion (after the `://` scheme).
+    /// in the path portion (after the `://` scheme), then canonicalize local services
+    /// to `localhost://<service>`.
     fn normalize(s: &str) -> String {
         // Find the path portion (after "://host" or "://")
-        if let Some(scheme_end) = s.find("://") {
+        let normalized = if let Some(scheme_end) = s.find("://") {
             let (scheme, rest) = s.split_at(scheme_end + 3);
             let normalized: Vec<&str> = rest
                 .split('/')
@@ -82,7 +83,8 @@ impl ResourceId {
             format!("{}{}", scheme, normalized.join("/"))
         } else {
             s.to_string()
-        }
+        };
+        elastos_common::localhost::canonicalize_resource_uri(&normalized).into_owned()
     }
 
     /// Check if this resource ID matches a pattern
@@ -797,15 +799,18 @@ mod tests {
 
     #[test]
     fn test_elastos_wildcard_covers_all_sub_providers() {
-        // elastos://* covers all sub-provider paths
+        // elastos://* covers network/content elastos:// paths, not localhost:// local services
         let elastos_wildcard = ResourceId::new("elastos://*");
         let peer_req = ResourceId::new("elastos://peer/alice");
+        let chain_req = ResourceId::new("elastos://chain/esc-mainnet/balance");
         let did_req = ResourceId::new("elastos://did/my-id");
         let cid_req = ResourceId::new("elastos://QmHash123");
 
         assert!(peer_req.matches(&elastos_wildcard));
-        assert!(did_req.matches(&elastos_wildcard));
+        assert!(chain_req.matches(&elastos_wildcard));
         assert!(cid_req.matches(&elastos_wildcard));
+        assert!(!did_req.matches(&elastos_wildcard));
+        assert!(did_req.matches(&ResourceId::new("localhost://did/*")));
     }
 
     #[test]
@@ -989,5 +994,70 @@ mod tests {
             let parsed: AskAction = serde_json::from_str(&on_the_wire).unwrap();
             assert_eq!(parsed, expected);
         }
+    }
+
+    #[test]
+    fn ns1_local_services_canonicalize_in_resource_id_matching() {
+        for svc in [
+            "did",
+            "wallet",
+            "model",
+            "object",
+            "inspect",
+            "launch",
+            "block-graph",
+            "tunnel",
+            "demo-service",
+        ] {
+            let lw = ResourceId::new(format!("localhost://{svc}/*"));
+            let ew = ResourceId::new(format!("elastos://{svc}/*"));
+            let lr = ResourceId::new(format!("localhost://{svc}/op"));
+            let er = ResourceId::new(format!("elastos://{svc}/op"));
+            assert!(
+                lr.matches(&lw) && er.matches(&lw) && lr.matches(&ew),
+                "{svc}"
+            );
+            assert!(
+                ResourceId::new(format!("elastos:///{svc}/./op")).matches(&lw),
+                "{svc}"
+            );
+            assert!(lr.matches(&er) && er.matches(&lr), "{svc}");
+            let trav = ResourceId::new(format!("elastos://{svc}/../other/op"));
+            assert!(!trav.matches(&lw) && !trav.matches(&ew), "{svc}");
+        }
+        for net in ["chain", "peer", "content", "availability", "carrier"] {
+            let ew = ResourceId::new(format!("elastos://{net}/*"));
+            let lw = ResourceId::new(format!("localhost://{net}/*"));
+            assert!(
+                ResourceId::new(format!("elastos://{net}/op")).matches(&ew),
+                "{net}"
+            );
+            assert!(
+                !ResourceId::new(format!("elastos://{net}/op")).matches(&lw),
+                "{net}"
+            );
+            assert!(
+                !ResourceId::new(format!("localhost://{net}/op")).matches(&ew),
+                "{net}"
+            );
+        }
+        for bad in [
+            "elastos://DID/get_did",
+            "ELASTOS://did/get_did",
+            "elastos://did?x",
+            "elastos://did#x",
+            "elastos://../did/get_did",
+            "elastos://Users/self/note.md",
+            "elastos://users/self/note.md",
+            "elastos://bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxa",
+        ] {
+            assert!(
+                !ResourceId::new(bad).matches(&ResourceId::new("localhost://did/*")),
+                "{bad}"
+            );
+        }
+        assert!(!ResourceId::new("elastos://Users/self/note.md")
+            .matches(&ResourceId::new("localhost://Users/*")));
+        assert!(!ResourceId::new("elastos://did/get_did").matches(&ResourceId::new("elastos://*")));
     }
 }

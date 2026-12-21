@@ -130,17 +130,15 @@ pub async fn request_capability(
 
     // A launch name is the Runtime's own to answer, at once, for the program
     // of a content launch. It is never a request for the shell, from anyone.
-    if input
-        .resource
-        .starts_with(crate::resource_bridge::LAUNCH_NAMES)
-    {
+    let canonical_resource = elastos_common::localhost::canonicalize_resource_uri(&input.resource);
+    if canonical_resource.starts_with(crate::resource_bridge::LAUNCH_NAMES) {
         return Err((
             StatusCode::NOT_FOUND,
             "no content launch binds this name".to_string(),
         ));
     }
 
-    if input.resource == "elastos://browser/internet" {
+    if canonical_resource == "localhost://browser/internet" {
         return Ok(Json(RequestCapabilityOutput {
             status: "denied".into(),
             request_id: None,
@@ -599,7 +597,9 @@ pub async fn create_request_retiring(
 /// One plan submit keeps one live card. A denied or expired row is not
 /// pending, so the next submit is new. Any other ask is a new request.
 fn plan_submit_reuses_its_card(resource: &ResourceId) -> bool {
-    crate::agents::build_allows() && resource.as_str() == "elastos://inspect/submit_agent_plan"
+    crate::agents::build_allows()
+        && elastos_common::localhost::canonicalize_resource_uri(resource.as_str())
+            == "localhost://inspect/submit_agent_plan"
 }
 
 /// At capacity, settle each granted record whose token can no longer

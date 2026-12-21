@@ -23,8 +23,8 @@ use crate::provider_resource::{
 };
 use anyhow::{Context, Result};
 use elastos_common::localhost::{
-    is_supported_resource_scheme, is_system_only_backend_resource, rooted_localhost_fs_path,
-    rooted_localhost_uri,
+    canonicalize_resource_uri, is_supported_resource_scheme, is_system_only_backend_resource,
+    parse_local_service_uri, rooted_localhost_fs_path, rooted_localhost_uri,
 };
 use elastos_common::AuthorityBound;
 use elastos_model_contract::{
@@ -51,21 +51,21 @@ const SUBMIT_AGENT_PLAN_OPERATION: &str = "submit_agent_plan";
 /// The name a content launch binds for its program, and the pattern that
 /// program asks for and is granted: a read of the bare name is the listing,
 /// a read of a name under it is that file of the content.
-pub const LAUNCH_CONTENT: &str = "elastos://launch/content/";
+pub const LAUNCH_CONTENT: &str = "localhost://launch/content/";
 /// Every name of a launch starts so. The bridge answers each itself, at
 /// once: none is put to the shell and none reaches a provider.
-pub const LAUNCH_NAMES: &str = "elastos://launch/";
+pub const LAUNCH_NAMES: &str = "localhost://launch/";
 /// The bridge's one answer where no launch binds the name for the caller.
 const NO_LAUNCH: &str = "no content launch binds this name for this capsule";
-pub const LAUNCH_CONTENT_PATTERN: &str = "elastos://launch/content/*";
+pub const LAUNCH_CONTENT_PATTERN: &str = "localhost://launch/content/*";
 /// The listing of a launch's content may be this long as text, no longer.
 pub const LAUNCH_LISTING_MAX_BYTES: usize = 256 * 1024;
 /// Where the program of a content launch writes what it makes for the
 /// launch (the photo core, its playlist): names directly under this, kept
 /// in the launch's memory and gone with it. The program asks for the
 /// pattern, to write and to read.
-pub const LAUNCH_OUTPUT: &str = "elastos://launch/output/";
-pub const LAUNCH_OUTPUT_PATTERN: &str = "elastos://launch/output/*";
+pub const LAUNCH_OUTPUT: &str = "localhost://launch/output/";
+pub const LAUNCH_OUTPUT_PATTERN: &str = "localhost://launch/output/*";
 /// All of one launch's output together may be this large, no larger: each
 /// name's bytes and the bytes of its contents count.
 pub const LAUNCH_OUTPUT_MAX_BYTES: usize = 64 * 1024;
@@ -140,6 +140,7 @@ impl LaunchContent {
     /// name under it the file with exactly that path. The path is looked up
     /// as text among the files the walk read; it is joined onto no folder.
     pub(crate) fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let name = canonicalize_resource_uri(name);
         if let Some(name) = name.strip_prefix(LAUNCH_OUTPUT) {
             let output = self.output.lock().unwrap_or_else(|it| it.into_inner());
             return output.get(name).cloned();
@@ -181,6 +182,7 @@ impl LaunchContent {
     }
 
     fn write(&self, name: &str, bytes: Vec<u8>) -> std::result::Result<usize, OutputRefusal> {
+        let name = canonicalize_resource_uri(name);
         let name = name
             .strip_prefix(LAUNCH_OUTPUT)
             .ok_or(OutputRefusal::Name)?;
@@ -220,7 +222,8 @@ fn launch_response(
     // A digest names one file of the content, whole: `offset` and `length`
     // are no part of it, and neither the listing nor the output has one.
     if operation == "digest" {
-        let held = name
+        let canonical = canonicalize_resource_uri(name);
+        let held = canonical
             .strip_prefix(LAUNCH_CONTENT)
             .filter(|path| !path.is_empty());
         return match held.and_then(|path| launch.digest(path)) {
@@ -2687,9 +2690,9 @@ fn resource_invoke_dispatch(
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     if scheme == "wallet" {
-        if uri != WALLET_STATUS_RESOURCE || operation != "status" {
+        if canonicalize_resource_uri(&uri) != WALLET_STATUS_RESOURCE || operation != "status" {
             return Err(
-                "generic Wallet dispatch is limited to read-only elastos://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
+                "generic Wallet dispatch is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
                     .into(),
             );
         }
@@ -2745,10 +2748,11 @@ fn resource_invoke_dispatch(
     // Only the in-Runtime bridge serves the workspace. Leave the document
     // intact for the gateway's strict PutRequest decoder.
     let resource = if scheme == "assistant" {
-        if uri != crate::provider_resource::ASSISTANT_WORKSPACE {
+        let canonical = canonicalize_resource_uri(&uri);
+        if canonical != canonicalize_resource_uri(crate::provider_resource::ASSISTANT_WORKSPACE) {
             return Err("Invalid Assistant workspace URI".into());
         }
-        uri
+        canonical.into_owned()
     } else {
         let resource = build_capability_resource(&scheme, &operation, &body)?;
         body["op"] = serde_json::Value::String(operation.clone());
@@ -4367,10 +4371,13 @@ fn is_unscoped_current_user_alias(uri_or_resource: &str) -> bool {
 
 fn provider_scheme_for_resource_uri(uri: &str) -> Result<String, String> {
     if uri.starts_with("localhost://") {
-        if rooted_localhost_uri(uri).is_none() {
-            return Err(format!("Invalid rooted localhost URI: {}", uri));
+        if rooted_localhost_uri(uri).is_some() {
+            return Ok("localhost".to_string());
         }
-        return Ok("localhost".to_string());
+        if let Some((service, _)) = parse_local_service_uri(uri) {
+            return Ok(service.to_string());
+        }
+        return Err(format!("Invalid rooted localhost URI: {}", uri));
     }
 
     let rest = uri
@@ -4433,7 +4440,8 @@ fn fits_workspace_put(line: &str) -> bool {
     };
     let bytes = request.body.get().len();
     request.r#type == "resource_invoke"
-        && request.uri == crate::provider_resource::ASSISTANT_WORKSPACE
+        && canonicalize_resource_uri(request.uri)
+            == canonicalize_resource_uri(crate::provider_resource::ASSISTANT_WORKSPACE)
         && request.operation == "put"
         && bytes <= LIMIT
         && line.len() - bytes <= MAX_RESOURCE_FRAME_BYTES
@@ -4567,10 +4575,11 @@ async fn handle_request_with_launch(
                 // at once from what it holds for this caller: a grant for the
                 // content's pattern, to read, or for the output's pattern, to
                 // read or to write; or `not_found`.
-                if resource.starts_with(LAUNCH_NAMES) {
+                let canonical_launch = canonicalize_resource_uri(resource);
+                if canonical_launch.starts_with(LAUNCH_NAMES) {
                     use elastos_runtime::capability::Action::{Read, Write};
                     let bound = ctx.launch.is_some()
-                        && match resource {
+                        && match canonical_launch.as_ref() {
                             LAUNCH_CONTENT_PATTERN => action == Read,
                             LAUNCH_OUTPUT_PATTERN => matches!(action, Read | Write),
                             _ => false,
@@ -5113,7 +5122,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let action_str = request["action"].as_str().unwrap_or("execute");
             let reason = request["reason"].as_str().unwrap_or("");
             // Nor is a launch name ever sent on to be put to the shell.
-            if resource.starts_with(LAUNCH_NAMES) {
+            if canonicalize_resource_uri(resource).starts_with(LAUNCH_NAMES) {
                 let response = resource_error_response("not_found", NO_LAUNCH);
                 return Ok(serde_json::json!({"id": id, "response": response}));
             }
@@ -5395,6 +5404,31 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(unoffered_v2_read_root("https://example/a"), None);
+    }
+
+    #[test]
+    fn ns1_bridge_resolves_localhost_local_services_and_refuses_invalid_names() {
+        for (uri, scheme) in [
+            ("localhost://did/get_did", "did"),
+            ("localhost://model/offers", "model"),
+            ("localhost://object/list", "object"),
+            ("localhost://wallet/meta/status", "wallet"),
+            ("localhost://Users/self/doc.md", "localhost"),
+        ] {
+            assert_eq!(
+                provider_scheme_for_resource_uri(uri).unwrap(),
+                scheme,
+                "{uri}"
+            );
+        }
+        for bad in [
+            "localhost://chain/esc/balance",
+            "localhost://Did/get_did",
+            "localhost://object?x",
+            "localhost://UnknownRoot/x",
+        ] {
+            assert!(provider_scheme_for_resource_uri(bad).is_err(), "{bad}");
+        }
     }
 
     /// UsersAI is refused by name on a v2 read before the protected path,
@@ -6517,7 +6551,7 @@ pub(crate) mod tests {
         assert_eq!(answer["response"]["code"], "manifest_capability_denied");
         assert_eq!(
             answer["response"]["message"],
-            "capsule manifest does not declare authority for elastos://launch/content/*"
+            "capsule manifest does not declare authority for localhost://launch/content/*"
         );
         let line = launch_read(LAUNCH_CONTENT, "", serde_json::json!({}));
         assert_eq!(
