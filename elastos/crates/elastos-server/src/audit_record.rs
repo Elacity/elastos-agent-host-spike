@@ -214,23 +214,188 @@ fn closed(root: &Path) -> Result<(), AuditRecordError> {
     let text =
         std::str::from_utf8(&bytes).map_err(|_| AuditRecordError("Invalid SECURITY.md text"))?;
     let (mut found, mut active) = (false, false);
+    let mut fence: Option<&str> = None;
     for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker)
+                && trimmed
+                    .trim_matches(marker.as_bytes()[0] as char)
+                    .is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let end = trimmed.trim_start_matches(trimmed.as_bytes()[0] as char);
+            fence = Some(&trimmed[..trimmed.len() - end.len()]);
+            continue;
+        }
         let words = line.split_whitespace().collect::<Vec<_>>();
         let line = words.join(" ").to_ascii_lowercase();
         if let Some(title) = line.strip_prefix("## ") {
             active = title.trim_end_matches(['#', ' ']) == "open findings";
             found |= active;
+            continue;
         }
+        if line.starts_with("# ") {
+            active = false;
+        }
+        if !active {
+            continue;
+        }
+        // These older entries require closure even without severity metadata.
         let titles = [
             "capability state and key rotation are not restart safe",
             "i/o bridge line reads are not bounded while reading",
             "whole-object carrier fetch replies are held in memory",
         ];
-        if active && titles.iter().any(|title| line.contains(title)) {
+        let title = line
+            .strip_prefix("### ")
+            .unwrap_or("")
+            .trim_end_matches(['#', ' ']);
+        let clean = line.replace(['*', '_', '`'], "");
+        let label = clean.trim_start_matches(['#', '-', '+', '>', ' ']);
+        let serious = |s: &str| matches!(s.trim(), "critical" | "high");
+        // Parse field values, table cells and severity tags on headings or list items.
+        let field = label
+            .strip_prefix("severity")
+            .map(|v| v.trim_start_matches([' ', ':', '=']));
+        let urgent = field.is_some_and(|v| !matches!(v, "low" | "medium"))
+            || clean.split('|').any(serious)
+            || clean.split(['[', ']', '(', ')']).any(serious)
+            || clean
+                .split_once("severity:")
+                .is_some_and(|(_, v)| serious(v))
+            || label
+                .split([':', ']', ')', '—', '–', '-'])
+                .next()
+                .is_some_and(|s| serious(s.trim_start_matches(['[', '('])));
+        if titles.contains(&title) || urgent {
             return Err(AuditRecordError("A required fix is still open"));
         }
     }
+    require(fence.is_none(), "Unclosed code block in SECURITY.md")?;
     require(found, "Missing Open Findings section")
+}
+
+// Scan the bounded, digest-checked bytes once. Skip comments and literals so
+// examples in the audited code cannot supply a test declaration.
+fn token<'a>(input: &mut &'a str) -> Option<&'a str> {
+    loop {
+        let s = input.trim_start();
+        let ch = s.chars().next()?;
+        if s.starts_with("//") {
+            *input = s.split_once('\n')?.1;
+        } else if let Some(mut rest) = s.strip_prefix("/*") {
+            let mut depth = 1;
+            while depth != 0 {
+                rest = &rest[rest.find(['/', '*'])?..];
+                if rest.starts_with("/*") {
+                    depth += 1;
+                    rest = &rest[2..];
+                } else if rest.starts_with("*/") {
+                    depth -= 1;
+                    rest = &rest[2..];
+                } else {
+                    rest = &rest[1..];
+                }
+            }
+            *input = rest;
+        } else if ch == '"' {
+            let mut chars = s[1..].chars();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => {
+                        chars.next()?;
+                    }
+                    _ => {}
+                }
+            }
+            *input = chars.as_str();
+            return Some("literal");
+        } else {
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            let end = if ident(ch) {
+                s.find(|c| !ident(c)).unwrap_or(s.len())
+            } else {
+                ch.len_utf8()
+            };
+            let (word, tail) = s.split_at(end);
+            let raw = if matches!(word, "r" | "br" | "cr") {
+                tail.trim_start_matches('#')
+            } else {
+                ""
+            };
+            if let Some(body) = raw.strip_prefix('"') {
+                let hashes = &tail[..tail.len() - raw.len()];
+                *input = body.split_once(&format!("\"{hashes}"))?.1;
+                return Some("literal");
+            }
+            if word == "'" && tail.get(1..2) == Some("'") {
+                *input = &tail[2..];
+                return Some("literal");
+            }
+            *input = tail;
+            return Some(word);
+        }
+    }
+}
+
+fn find_tests(path: &str, mut text: &str, missing: &mut HashSet<&str>) {
+    let stem = path.trim_end_matches(".rs").trim_end_matches("/mod");
+    let mut modules = stem.split('/').collect::<Vec<_>>();
+    let mut depth = 0usize;
+    while let Some(word) = token(&mut text) {
+        match word {
+            "{" | "(" | "[" => depth += 1,
+            "}" if depth == 0 => {
+                modules.pop();
+            }
+            "}" | ")" | "]" => depth = depth.saturating_sub(1),
+            "mod" if depth == 0 => {
+                if let Some(name) = token(&mut text) {
+                    if token(&mut text) == Some("{") {
+                        modules.push(name);
+                    }
+                }
+            }
+            "#" if depth == 0 => {
+                let Some((attr, mut rest)) = text.strip_prefix('[').and_then(|s| s.split_once(']'))
+                else {
+                    continue;
+                };
+                if attr != "test" && attr != "tokio::test" && !attr.starts_with("tokio::test(") {
+                    continue;
+                }
+                let mut next = token(&mut rest);
+                if next == Some("async") {
+                    next = token(&mut rest);
+                }
+                if next != Some("fn") {
+                    continue;
+                }
+                let Some(name) = token(&mut rest) else {
+                    continue;
+                };
+                if token(&mut rest) != Some("(")
+                    || token(&mut rest) != Some(")")
+                    || !matches!(token(&mut rest), Some("{" | "-"))
+                {
+                    continue;
+                }
+                missing.retain(|wanted| {
+                    let mut parts = wanted.rsplit("::");
+                    let mut parents = modules.iter().rev();
+                    parts.next() != Some(name)
+                        || parts.any(|m| m.is_empty() || parents.next() != Some(&m))
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn verify_signed_audit_record(
@@ -286,13 +451,22 @@ pub fn verify_signed_audit_record(
     let names = surfaces.each_ref().map(|s| s.name.as_str());
     let complete = SURFACES.iter().all(|s| names.contains(s));
     require(complete, "Incomplete audit scope")?;
+    let mut missing: HashSet<_> = record
+        .findings
+        .iter()
+        .filter(|f| matches!(f.severity.as_str(), "Critical" | "High"))
+        .filter_map(|f| f.regression_test.as_deref())
+        .collect();
     for s in surfaces {
         require(!s.files.is_empty(), "Missing audited files")?;
         for f in &s.files {
-            require(
-                read(root, &f.path)?.digest() == f.sha256,
-                "Source digest mismatch",
-            )?;
+            let source = read(root, &f.path)?;
+            require(source.digest() == f.sha256, "Source digest mismatch")?;
+            if !missing.is_empty() && f.path.ends_with(".rs") {
+                let text = std::str::from_utf8(&source.bytes)
+                    .map_err(|_| AuditRecordError("Invalid Rust source text"))?;
+                find_tests(&f.path, text, &mut missing);
+            }
         }
         let covers = |r: &ReviewerAttestationV1| r.surfaces.contains(&s.name);
         let count = reviewers.iter().filter(|r| covers(r)).count();
@@ -311,7 +485,7 @@ pub fn verify_signed_audit_record(
             f.severity == "Low" || (f.severity == "Medium" && !f.security && !f.changed_code);
         match (f.status.as_str(), f.severity.as_str()) {
             ("Fixed", "Critical" | "High") => {
-                require(present(&f.regression_test), "Missing regression test")?
+                require(present(&f.regression_test), "Missing regression test")?;
             }
             ("Fixed", "Medium" | "Low") => (),
             ("AcceptedFollowUp", _) if follow => {
@@ -320,6 +494,10 @@ pub fn verify_signed_audit_record(
             _ => return Err(AuditRecordError("Finding requires a fix")),
         }
     }
+    require(
+        missing.is_empty(),
+        "Regression test not found in audited source",
+    )?;
     closed(root)?;
     Ok(record)
 }
@@ -339,8 +517,21 @@ pub(crate) mod tests {
         fs::write(root.join("SECURITY.md"), "## Open Findings").unwrap();
         fs::create_dir_all(root.join(REPORTS)).unwrap();
         let path = "source 📄.rs";
-        fs::write(root.join(path), b"source").unwrap();
-        let files = json!([{"path":path, "sha256":hex::encode(Sha256::digest(b"source"))}]);
+        let source = r##"#[cfg(test)]
+mod tests {
+    fn helper() {}
+    // #[test] fn comment() {}
+    /* /* nested */ #[test] fn block() {} */
+    const CODE: &str = "quoted \" #[test] fn quoted() {}";
+    const SAMPLE: &str = r#"
+    #[test] fn example() {}
+    "#;
+    #[test] fn case() {}
+    #[tokio::test(start_paused = true)]
+    async fn async_case() {}
+}"##;
+        fs::write(root.join(path), source).unwrap();
+        let files = json!([{"path":path, "sha256":hex::encode(Sha256::digest(source))}]);
         let surfaces = SURFACES.map(|name| json!({"name":name,"files":files}));
         let reviewers = FAMILIES.map(|family| {
             let report = format!("{REPORTS}{family}.md");
@@ -359,6 +550,72 @@ pub(crate) mod tests {
         let payload = serde_json::to_vec(v).unwrap();
         let signed = sign_envelope(&key(), &payload, "elastos.security-audit.v1").unwrap();
         verify_signed_audit_record(&signed, &[&did(&key())], root)
+    }
+
+    #[test]
+    fn auditmed_open_severity_is_independent_of_title() {
+        let (dir, record) = setup();
+        let verify = |section: &str| {
+            let resolved = "## Resolved Findings\n### Old\n**Severity:** High";
+            let text = format!("##  oPeN Findings ##\n{section}\n{resolved}");
+            fs::write(dir.path().join("SECURITY.md"), text).unwrap();
+            check(dir.path(), &record).err().map(|e| e.0)
+        };
+        for finding in [
+            "### New name\n**Severity:** Critical\n**Status:** Open",
+            "### Other\n**Severity:** hIgH",
+            "- [HIGH] Another finding",
+            "### Name (Critical)",
+            "### Critical: new issue",
+            "~~~\n## Resolved Findings\n~~~\n### Still open\nSeverity: High",
+            "### Another\nSeverity = HIGH",
+            "### Another\nSeverity: unknown",
+            "- Issue 5: Severity: High",
+            "| New | Critical | Open |",
+            "### Low\nSeverity: Low\n### New\n**Severity**: **High**",
+        ] {
+            assert_eq!(
+                verify(finding),
+                Some("A required fix is still open"),
+                "{finding}"
+            );
+        }
+        assert_eq!(verify("```md\nSeverity: High\n```"), None);
+        assert_eq!(verify("~~~"), Some("Unclosed code block in SECURITY.md"));
+        assert_eq!(
+            verify("### High throughput\n**Severity:** Medium\n### Other\nSeverity: Low"),
+            None
+        );
+    }
+
+    #[test]
+    fn auditmed_requires_a_declared_regression_test() {
+        let (dir, mut v) = setup();
+        for severity in ["Critical", "High"] {
+            v["findings"][0]["severity"] = json!(severity);
+            let bad = "tests::missing tests::cas tests::helper tests::comment tests::block tests::quoted tests::example other::case \
+                tests::case# tests::case? tests::CASE tests::Case tests::cases tests::caseTest . .. ::1";
+            for name in bad.split_whitespace() {
+                v["findings"][0]["regression_test"] = json!(name);
+                assert_eq!(
+                    check(dir.path(), &v).err().map(|e| e.0),
+                    Some("Regression test not found in audited source"),
+                    "{name}"
+                );
+            }
+            for name in ["case", "tests::async_case"] {
+                v["findings"][0]["regression_test"] = json!(name);
+                check(dir.path(), &v).unwrap();
+            }
+        }
+        fs::write(dir.path().join("source 📄.rs"), [255]).unwrap();
+        for surface in v["surfaces"].as_array_mut().unwrap() {
+            surface["files"][0]["sha256"] = json!(hex::encode(Sha256::digest([255])));
+        }
+        assert_eq!(
+            check(dir.path(), &v).unwrap_err().0,
+            "Invalid Rust source text"
+        );
     }
 
     #[test]

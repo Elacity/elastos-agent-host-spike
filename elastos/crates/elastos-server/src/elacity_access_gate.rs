@@ -171,8 +171,17 @@ impl AccessGate for ElacityAccessGate {
             .filter(|r| {
                 r["kind"] == "evm_json_rpc"
                     && r["configured"] == true
-                    // Each advertised rights method carries its own configured bit.
-                    && r["rights_methods"][0]["configured"] == true
+                    && r["rights_methods"].as_array().is_some_and(|methods| {
+                        // Use the same 256-row bound as the enclosing list.
+                        if methods.len() > 256 {
+                            return false;
+                        }
+                        let mut rights = methods
+                            .iter()
+                            .filter(|m| m["id"] == "has_access_by_content_id");
+                        rights.next().is_some_and(|m| m["configured"] == true)
+                            && rights.next().is_none()
+                    })
                     && found.next().is_none()
             })
             .and_then(|r| r["chain_id"].as_u64())
@@ -287,7 +296,7 @@ pub(crate) mod managed {
         getrandom::getrandom(&mut nonce).ok()?;
         // Reserve 12 bytes for the nonce and 16 for the authentication tag.
         const MAX_PLAIN: usize = LIMIT - 12 - 16;
-        let mut plain = [0u8; MAX_PLAIN];
+        let mut plain = zeroize::Zeroizing::new([0u8; MAX_PLAIN]);
         let mut remaining = plain.as_mut_slice();
         serde_json::to_writer(&mut remaining, &value).ok()?;
         let len = MAX_PLAIN - remaining.len();
@@ -391,18 +400,58 @@ pub(crate) mod managed {
     }
 
     async fn post_check(url: url::Url, request: Vec<u8>) -> Option<reqwest::Response> {
-        // The provider bridge has a 30s deadline per call. The outer
-        // request allows 18 calls (lists + 16 wallets) plus 5s for IPC.
+        // Give this pre-compile check 10s of the 120s Home startup budget
+        // (RUNTIME_READY_TIMEOUT). A slow wallet must not hold up capsule start
+        // for a full provider deadline per account.
         static CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
             std::sync::LazyLock::new(|| {
                 crate::tls_provider::reqwest_client_builder()
                     .no_proxy()
                     .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(545))
+                    .timeout(Duration::from_secs(10))
                     .build()
                     .ok()
             });
         CLIENT.as_ref()?.post(url).body(request).send().await.ok()
+    }
+
+    #[cfg(test)]
+    fn function_body(start: &str) -> &'static str {
+        let source = include_str!("elacity_access_gate.rs");
+        let (_, rest) = source.split_once(start).unwrap();
+        rest.split_once("\n    }").unwrap().0
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn auditmed_seal_wipes_serialization_storage() {
+        // Reading the stack after drop would be undefined. Check the owner
+        // of the actual writer, including the early serialization error path.
+        let body = function_body("fn seal(");
+        let checks = [
+            "let mut plain = zeroize::Zeroizing::new([0u8; MAX_PLAIN]);",
+            "let mut remaining = plain.as_mut_slice();",
+            "serde_json::to_writer(&mut remaining, &value).ok()?;",
+        ];
+        let protected = |s: &str| {
+            checks
+                .iter()
+                .all(|part| s.lines().any(|line| line.trim() == *part))
+        };
+        assert!(protected(body));
+        for part in checks {
+            assert!(!protected(&body.replace(part, "")));
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn auditmed_gateway_leaves_time_for_start() {
+        let body = function_body("async fn post_check(");
+        let deadline = ".timeout(Duration::from_secs(10))";
+        let bounded = |s: &str| s.lines().any(|line| line.trim() == deadline);
+        assert!(bounded(body), "{body}");
+        assert!(!bounded(&body.replace(deadline, "")));
     }
 
     #[async_trait]
@@ -799,6 +848,46 @@ mod tests {
             .ask(&q, async |_, _| panic!("symlink"))
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn auditmed_rights_method_by_id() {
+        let mut p = pair();
+        let right = p.chains[0]["rights_methods"][0].clone();
+        p.chains[0]["rights_methods"] = json!([{"id":"other","configured":false},right]);
+        assert_eq!(check(p, BOTH).await.map(|g| g.block), Ok(9001));
+    }
+
+    #[tokio::test]
+    async fn auditmed_unrelated_method_cannot_grant() {
+        let right = pair().chains[0]["rights_methods"][0].clone();
+        let other = json!({"id":"other","configured":true});
+        let mut disabled = right.clone();
+        disabled["configured"] = json!(false);
+        let mut many = vec![other.clone(); 256];
+        many[255] = right.clone();
+        let mut p = pair();
+        p.chains[0]["rights_methods"] = json!(many);
+        assert_eq!(check(p, BOTH).await.map(|g| g.block), Ok(9001));
+        many.push(other.clone());
+        for methods in [
+            json!([other]),
+            json!([other, disabled]),
+            json!([right, right]),
+            json!([{"configured":true,"has_access_by_content_id":"id"}]),
+            json!(many),
+        ] {
+            let mut p = pair();
+            p.chains[0]["rights_methods"] = methods;
+            assert_eq!(check(p, BOTH).await, Err(UnsupportedChain("base".into())));
+        }
+        let ids = "HAS_ACCESS_BY_CONTENT_ID|Has_access_by_content_id|has_access_by_content_ids|\
+            hasAccessByContentId|has_access_by_content_id?|has_access_by_content_id#||.|..|::1";
+        for id in ids.split('|') {
+            let mut p = pair();
+            p.chains[0]["rights_methods"][0]["id"] = json!(id);
+            assert_eq!(check(p, BOTH).await, Err(UnsupportedChain("base".into())));
+        }
     }
 
     #[tokio::test]
