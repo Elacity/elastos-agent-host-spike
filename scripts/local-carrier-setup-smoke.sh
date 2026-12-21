@@ -133,7 +133,8 @@ trap cleanup EXIT
 echo "[local-carrier-setup] test root: ${TEST_ROOT}"
 echo "[local-carrier-setup] building current binary and first-party Home core assets"
 
-(cd "${ELASTOS_ROOT}" && cargo build --locked --release -p elastos-server)
+(cd "${ELASTOS_ROOT}" && cargo build --locked --release -p elastos-server -p elastos-component-worker)
+export COMPONENT_WORKER_BIN="$(cargo_release_binary elastos elastos-component-worker)"
 (cd "${REPO_ROOT}/elastos/capsules/shell" && cargo build --release)
 (cd "${REPO_ROOT}/elastos/capsules/localhost-provider" && cargo build --release)
 (cd "${REPO_ROOT}/capsules/did-provider" && cargo build --release)
@@ -290,6 +291,7 @@ def platform_info(name):
     return info
 
 mapping = {
+    "elastos-component-worker": pathlib.Path(os.environ["COMPONENT_WORKER_BIN"]),
     "shell": pathlib.Path(os.environ["SHELL_BIN"]),
     "localhost-provider": pathlib.Path(os.environ["LOCALHOST_PROVIDER_BIN"]),
     "did-provider": pathlib.Path(os.environ["DID_PROVIDER_BIN"]),
@@ -639,6 +641,8 @@ stop_source_runtime
 python3 "${REPO_ROOT}/scripts/holder-canary-fixture.py" sign-install \
     "${TEST_ROOT}" "${DATA_DIR}" "${ELASTOS_BIN}" --preserve-source
 
+test -x "${DATA_DIR}/bin/elastos-component-worker"
+cmp "$COMPONENT_WORKER_BIN" "${DATA_DIR}/bin/elastos-component-worker"
 for installed in \
     "${DATA_DIR}/bin/kubo" \
     "${DATA_DIR}/capsules/kubo/capsule.json" \
