@@ -2207,7 +2207,7 @@ pub(crate) async fn admit_installed_release_capsule(
     let asked = crate::capsule_record::canonical_install_path(dir)
         .context("capsule is outside its signed destination")?;
     anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
-    judge_installed_closure(data_dir, &row, &pins).await
+    judge_installed_closure(data_dir, data_dir, &row, &pins).await
 }
 
 fn package_identity_is_present(entry: Option<&CapsuleEntry>, platform_info: &PlatformInfo) -> bool {
@@ -5356,7 +5356,7 @@ async fn verify_kept_release_closures(
             continue;
         }
         let row = pins.resolve(name, false)?;
-        judge_installed_closure(store, &row, pins)
+        judge_installed_closure(data_dir, store, &row, pins)
             .await
             .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))?;
     }
@@ -5419,7 +5419,8 @@ async fn verify_kept_closures_before_refresh(
                 let row = records.next.row(name, info)?;
                 stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;
                 write_cache_metadata(new, Some(info), platform, name, &dest)?;
-                judge_staged_capsule(stage.path(), name, &row, install_path, records).await?;
+                judge_staged_capsule(data_dir, stage.path(), name, &row, install_path, records)
+                    .await?;
             }
         }
         if !item.metadata {
@@ -5436,7 +5437,7 @@ async fn verify_kept_closures_before_refresh(
         write_platform_cache_metadata(info, &dest)?;
         write_archive_executable_receipt(component, platform, info, &dest)?;
         refuse_stale_capsule_metadata(name, component, &dest)?;
-        judge_staged_capsule(stage.path(), name, &row, path, records).await?;
+        judge_staged_capsule(data_dir, stage.path(), name, &row, path, records).await?;
     }
     let artifacts = plan
         .iter()
@@ -5752,7 +5753,7 @@ pub(crate) async fn stage_planned_update_support(
             let install_path = relative
                 .to_str()
                 .context("support install path is not Unicode")?;
-            judge_staged_capsule(stage.path(), name, &row, install_path, records).await?;
+            judge_staged_capsule(data_dir, stage.path(), name, &row, install_path, records).await?;
             if !metadata && info.binary_path.is_some() {
                 let alias = PathBuf::from("bin").join(name);
                 crate::install_transaction::validate_support_path(&alias)?;
@@ -6452,7 +6453,9 @@ async fn installed_closure_differs(
         ) else {
             return false;
         };
-        judge_installed_closure(data, &row, pins).await.is_err()
+        judge_installed_closure(data, data, &row, pins)
+            .await
+            .is_err()
     }
     #[cfg(not(unix))]
     {
@@ -6592,6 +6595,7 @@ fn judge_host_destination(
 /// keep their archive checks even when their libexec tree has capsule.json.
 #[cfg(unix)]
 async fn judge_staged_capsule(
+    data_dir: &Path,
     stage: &Path,
     name: &str,
     row: &crate::capsule_record::AdmittedRow,
@@ -6607,7 +6611,7 @@ async fn judge_staged_capsule(
         return judge_host_destination(stage, &stage.join(install_path), row, pins);
     }
     let row = row.with_install_path(install_path);
-    judge_installed_closure(stage, &row, pins)
+    judge_installed_closure(data_dir, stage, &row, pins)
         .await
         .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
 }
@@ -6653,7 +6657,7 @@ pub(crate) async fn verify_installed_launch_closure(
                 return Err(LocalCapsuleOnly(name).into());
             }
             let row = pins.resolve(&name, false)?;
-            runtime.block_on(judge_installed_closure(&data, &row, &pins))
+            runtime.block_on(judge_installed_closure(&data, &data, &row, &pins))
         })
         .await?
     }
@@ -6977,6 +6981,20 @@ impl BrowserAdmissionSnapshot {
         let mut pending = vec![app.to_owned()];
         let mut seen = std::collections::HashSet::new();
         let mut budget = crate::bundle_admission::BUNDLE_WALK_BUDGET.max_entries;
+        let trust_dir = crate::runtime::shared_home_bundle_and_trust_dir(data);
+        // An absent file can stay absent across a directory replacement.
+        // Bind the same parents as read_store without listing Home's Auth files.
+        let mut parent = trust_dir.clone();
+        for part in crate::bundle_revocation::PARENTS {
+            parent.push(part);
+            let state = catalogue_release_cache::file_state(&parent).ok_or_else(|| {
+                crate::bundle_admission::BundleRefusal::Store(
+                    "Cannot verify the bundle revocation directory".into(),
+                )
+            })?;
+            self.paths.insert(parent.clone(), state);
+        }
+        self.capture_input(&trust_dir, crate::bundle_revocation::FILE)?;
         self.capture(&data.join("capsules"))?;
         self.capture(&data.join("capsules/.archives"))?;
         self.capture(&data.join("capsules").join(BUNDLE_STORE))?;
@@ -7196,7 +7214,7 @@ pub(crate) async fn admit_browser_capsule_folder(
                 );
                 snapshot.release = Some((folder, release_key));
                 snapshot.closure(&data, &app, &pins)?;
-                runtime.block_on(judge_installed_closure(&data, &row, &pins))?;
+                runtime.block_on(judge_installed_closure(&data, &data, &row, &pins))?;
                 snapshot.bundle_cid = Some(bundle_cid);
             } else if !source_home_dev_mode(&data) {
                 return Err(missing_trusted_source_error());
@@ -7238,10 +7256,11 @@ pub(crate) async fn admit_browser_capsule_folder(
 }
 
 /// Open one installed capsule and judge its closure. Fetch is absent, so this
-/// publishes nothing. `store` is the data directory whose `capsules/` tree and
-/// archive cache the check reads.
+/// publishes nothing. Home owns revocations in `data_dir`. The capsule tree
+/// and archive cache in `store` can belong to a stage or overlay.
 #[cfg(unix)]
 pub(crate) async fn judge_installed_closure(
+    data_dir: &Path,
     store: &Path,
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,
@@ -7255,6 +7274,7 @@ pub(crate) async fn judge_installed_closure(
             .context("signed capsule has no install path")?,
     );
     crate::bundle_admission::admit_capsule(
+        data_dir,
         crate::bundle_admission::CapsuleSource::ReleaseFolder(&folder),
         crate::bundle_admission::AdmissionPolicy::Release { pins, row },
         crate::bundle_admission::BUNDLE_WALK_BUDGET,
@@ -7367,9 +7387,9 @@ pub(crate) fn verify_acquired_capsule_closure(
 }
 
 /// The one closure check an install makes before it publishes a folder. The
-/// legacy registry unpack uses it too. `store` holds the pinned slots. With
-/// `fetch`, a missing slot is fetched and published for `data_dir`. The
-/// artifact's own payload bytes are admitted by its signed record. Its tree
+/// legacy registry unpack uses it too. Home's `store` holds the pinned slots
+/// and revocations. Fetched dependencies go to `data_dir`, which can be a
+/// stage. The signed record admits the artifact's payload bytes. Its tree
 /// metadata, manifest and dependencies share the caller's remaining budget.
 #[cfg(unix)]
 async fn verify_release_folder(

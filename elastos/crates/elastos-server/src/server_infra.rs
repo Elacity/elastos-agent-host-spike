@@ -17068,26 +17068,64 @@ mod browser_local_exit_confine_tests {
         }
     }
 
-    /// The probe can bind only after the key read fails with a permission error.
     #[tokio::test]
-    async fn browser_local_exit_denies_device_key_while_relay_ready() {
-        let temp = tempfile::tempdir().unwrap();
-        let data = temp.path().canonicalize().unwrap();
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let identity = data.join("identity");
+    async fn confined_helper_wait_preserves_natural_exit() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().canonicalize().unwrap();
         let run = data.join("run");
-        std::fs::create_dir_all(&identity).unwrap();
-        std::fs::create_dir_all(&run).unwrap();
-        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(identity.join("device.key"), b"canary-secret").unwrap();
-        let relay = run.join("relay.sock");
-        drop(std::os::unix::net::UnixListener::bind(&relay).unwrap());
-        assert!(
-            relay.as_os_str().len() < 104,
-            "relay path is too long for a Unix socket: {}",
-            relay.display()
-        );
+        fs::create_dir(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        let checked = compile_local_exit_probe(&data);
+        let config = serde_json::json!({"natural_exit": true});
+        let mut child =
+            confined_browser_local_exit(&checked, &config, &run.join("relay.sock")).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(child.wait().unwrap().code(), Some(23));
+    }
+
+    // The base returns a separate executable guard. The confined child owns it.
+    // Keep the same test runnable on both signatures, with both guards held until reap.
+    trait ProbeStart<C, Guard> {
+        fn launch(
+            self,
+            exe: &provider::CheckedExecutable,
+            config: &serde_json::Value,
+            data: &Path,
+        ) -> anyhow::Result<(C, Guard)>;
+    }
+
+    impl<F, C> ProbeStart<C, provider::PreparedExecutable> for F
+    where
+        F: FnOnce(
+            &provider::CheckedExecutable,
+            &serde_json::Value,
+        ) -> anyhow::Result<(C, provider::PreparedExecutable)>,
+    {
+        fn launch(
+            self,
+            exe: &provider::CheckedExecutable,
+            config: &serde_json::Value,
+            _: &Path,
+        ) -> anyhow::Result<(C, provider::PreparedExecutable)> {
+            self(exe, config)
+        }
+    }
+
+    impl<F, C> ProbeStart<C, ()> for F
+    where
+        F: FnOnce(&provider::CheckedExecutable, &serde_json::Value, &Path) -> anyhow::Result<C>,
+    {
+        fn launch(
+            self,
+            exe: &provider::CheckedExecutable,
+            config: &serde_json::Value,
+            data: &Path,
+        ) -> anyhow::Result<(C, ())> {
+            self(exe, config, data).map(|child| (child, ()))
+        }
+    }
+
+    fn compile_local_exit_probe(data: &Path) -> provider::CheckedExecutable {
         let source = data.join("probe.c");
         let probe = data.join("probe");
         std::fs::write(
@@ -17105,6 +17143,10 @@ mod browser_local_exit_confine_tests {
 int main(void) {
     const char *cfg = getenv("ELASTOS_BROWSER_LOCAL_EXIT_CONFIG");
     if (!cfg) return 2;
+    if (strstr(cfg, "\"natural_exit\":true")) {
+        usleep(250000);
+        return 23;
+    }
     const char *cursor = strstr(cfg, "\"relay_ipc_path\":\"");
     if (!cursor) return 3;
     cursor += 18;
@@ -17125,7 +17167,11 @@ int main(void) {
     *slash = 0;
     char path[500];
     snprintf(path, sizeof path, "%s/identity/device.key", root);
-    if (open(path, O_RDONLY) >= 0) return 9;
+    if (open(path, O_RDONLY) >= 0) {
+        snprintf(path, sizeof path, "%s/run/key-readable", root);
+        if (open(path, O_CREAT | O_WRONLY, 0600) < 0) return 12;
+        return 9;
+    }
     if (errno != EACCES && errno != EPERM) return 10;
     unlink(relay);
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -17154,19 +17200,56 @@ int main(void) {
             String::from_utf8_lossy(&compiled.stderr)
         );
         std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let checked = crate::test_support::fixture_executable(&probe);
-        let config = serde_json::json!({
-            "relay_ipc_path": relay,
-            "replace_existing_socket": true,
-            "allowed_hosts": ["*"],
-        });
-        let mut child = spawn_browser_local_exit(&checked, &config, &data)
-            .expect("helper must deny the key before it can replace the stale relay");
-        assert!(
-            browser_local_exit_socket_ready(&relay).unwrap(),
-            "relay socket must become ready"
-        );
-        let _ = child.kill();
-        let _ = child.wait();
+        crate::test_support::fixture_executable(&probe)
+    }
+
+    /// The probe can bind only after the key read fails with a permission error.
+    #[tokio::test]
+    async fn browser_local_exit_denies_device_key_while_relay_ready() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let identity = data.join("identity");
+        let run = data.join("run");
+        std::fs::create_dir_all(&identity).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(identity.join("device.key"), b"canary-secret").unwrap();
+        fs::set_permissions(
+            identity.join("device.key"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let checked = compile_local_exit_probe(&data);
+        let exercise = |relay: &Path| {
+            assert!(
+                relay.as_os_str().len() < 104,
+                "relay path is too long for a Unix socket: {}",
+                relay.display()
+            );
+            let config = serde_json::json!({
+                "relay_ipc_path": relay,
+                "replace_existing_socket": true,
+                "allowed_hosts": ["*"],
+            });
+            let started = spawn_browser_local_exit.launch(&checked, &config, &data);
+            assert!(
+                !run.join("key-readable").exists(),
+                "helper read the device key"
+            );
+            let (mut child, _guard) =
+                started.expect("helper must deny the key before it can replace the stale relay");
+            assert!(
+                browser_local_exit_socket_ready(relay).unwrap(),
+                "relay socket must become ready"
+            );
+            child.kill().unwrap();
+            child.wait().unwrap();
+        };
+        exercise(&run.join("fresh.sock"));
+        let relay = run.join("relay.sock");
+        drop(std::os::unix::net::UnixListener::bind(&relay).unwrap());
+        exercise(&relay);
     }
 }

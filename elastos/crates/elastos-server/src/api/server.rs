@@ -163,6 +163,7 @@ impl HostHelperChild {
         }
     }
 
+    /// Observe the exit status. Call `kill` first when the helper should stop.
     pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         match self {
             Self::Std(child) => child.wait(),
@@ -171,7 +172,6 @@ impl HostHelperChild {
                 if let Some(status) = confined_status(child) {
                     return Ok(status);
                 }
-                child.request_stop();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 loop {
                     if let Some(status) = confined_status(child) {

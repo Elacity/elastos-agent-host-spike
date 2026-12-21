@@ -159,6 +159,11 @@ impl RuntimeProviderId {
     /// it a helper that stays up keeps every large allocation. The call
     /// unmaps only an address in this process. Both numbers exist on x86_64
     /// and aarch64. Model also needs musl startup; DID and Wallet keep their grants.
+    ///
+    /// The worker's Wasmtime ticker and its v2 stop grace sleep with
+    /// `clock_nanosleep(CLOCK_MONOTONIC, 0)`. That call is not in this list.
+    /// `worker_argument_rules` admits only that clock and relative flags.
+    /// `nanosleep` stays off the list.
     pub(super) fn measured_syscalls(self) -> &'static str {
         match self {
             Self::Worker => "execve execveat exit getcwd munmap set_tid_address rseq rt_sigprocmask",

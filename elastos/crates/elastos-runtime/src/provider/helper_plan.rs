@@ -374,6 +374,7 @@ fn hold_grant(path: &Path, data: &Path, write: bool) -> Result<HeldGrant, String
     if held_dev != meta.dev() || info.st_ino != meta.ino() {
         return Err("helper start refused: path changed while it was checked".into());
     }
+    AdmittedHelper::check_write_mode(write, info.st_mode)?;
     Ok(HeldGrant {
         #[cfg(target_os = "macos")]
         caller: path.to_path_buf(),
@@ -510,6 +511,15 @@ fn inspect_socket_path(path: &Path) -> Result<(), String> {
     )
 ))]
 impl AdmittedHelper {
+    fn check_write_mode(write: bool, mode: libc::mode_t) -> Result<(), String> {
+        if write && mode & 0o022 != 0 {
+            return Err(
+                "helper start refused: other users can write to the requested directory".into(),
+            );
+        }
+        Ok(())
+    }
+
     fn reopen_grant(grant: &HeldGrant) -> Result<OwnedFd, String> {
         use std::os::unix::ffi::OsStrExt;
         let c_path = std::ffi::CString::new(grant.path.as_os_str().as_bytes())
@@ -555,6 +565,7 @@ impl AdmittedHelper {
             if current_dev != grant.dev || info.st_ino != grant.ino {
                 return Err("helper start refused: granted path changed".into());
             }
+            Self::check_write_mode(grant.write, info.st_mode)?;
         }
         for socket in &self.sockets {
             inspect_socket_path(&socket.path)?;
@@ -1157,6 +1168,29 @@ int main(void) {
         let mut plan = empty_plan();
         plan.read_write = vec![rw];
         plan.check(&data).unwrap();
+    }
+
+    #[test]
+    fn helper_write_grants_require_exclusive_write_access() {
+        let home = owned_temp();
+        let dir = home.path().join("Local Exit: relay 🏠");
+        std::fs::create_dir(&dir).unwrap();
+        let mut plan = empty_plan();
+        plan.read_write.push(dir.clone());
+        let mode =
+            |bits| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bits)).unwrap();
+        let reason = "helper start refused: other users can write to the requested directory";
+        for bits in [0o720, 0o702, 0o777] {
+            mode(0o755);
+            let admitted = plan.admit(home.path()).unwrap();
+            admitted.confirm_pins().unwrap();
+            mode(bits);
+            assert_eq!(plan.check(home.path()).unwrap_err(), reason);
+            assert_eq!(admitted.confirm_pins().unwrap_err(), reason);
+            let mut read = empty_plan();
+            read.read_only.push(dir.clone());
+            read.admit(home.path()).unwrap().confirm_pins().unwrap();
+        }
     }
 
     #[test]
