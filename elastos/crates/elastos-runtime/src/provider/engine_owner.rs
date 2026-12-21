@@ -51,6 +51,7 @@ struct Running {
     offer: Arc<Offer>,
     child: child::Child,
     _bind: tempfile::TempDir,
+    _bind_lock: fs::File,
     socket: PathBuf,
     ready: bool,
     closing: bool,
@@ -489,6 +490,21 @@ fn classify_start_refusal(refusal: String) -> StartRefusal {
     refusal.into()
 }
 
+fn engine_bind_dir() -> Result<(tempfile::TempDir, fs::File, PathBuf), StartRefusal> {
+    let bind = tempfile::Builder::new()
+        .prefix("engine-bind-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(fs::canonicalize("/tmp").map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?;
+    let bind_lock = super::checked_executable::create_ipc_liveness_lock(bind.path())
+        .map_err(|error| format!("engine start refused: {error}"))?;
+    // Landlock grants ENGINE_BIND access to the whole subtree. Runtime keeps
+    // the marker in the parent while the engine owns only the socket directory.
+    let sockets = bind.path().join("s");
+    engine_plan::ensure_bind_dir(&sockets)?;
+    Ok((bind, bind_lock, sockets))
+}
+
 fn launch(
     offer: Arc<Offer>,
     authority: &ProviderAuthority,
@@ -531,20 +547,15 @@ fn launch(
         read_memory,
     )
     .map_err(StartRefusal::from)?;
-    let bind = tempfile::Builder::new()
-        .prefix("engine-bind-")
-        .tempdir_in(fs::canonicalize("/tmp").map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())?;
-    fs::set_permissions(bind.path(), fs::Permissions::from_mode(0o700))
-        .map_err(|error| error.to_string())?;
-    let meta = fs::metadata(bind.path()).map_err(|error| error.to_string())?;
+    let bind_owner = engine_bind_dir()?;
     let inputs = engine_plan::EngineInputs {
         copy: offer.engine.path.clone(),
         lib_dir: PathBuf::new(),
         weight: offer.weight.path.clone(),
-        bind_dir: fs::canonicalize(bind.path()).map_err(|error| error.to_string())?,
+        bind_dir: bind_owner.2,
         netns,
     };
+    let meta = fs::metadata(&inputs.bind_dir).map_err(|error| error.to_string())?;
     let socket = engine_plan::socket_path(&inputs.bind_dir)?;
     let (stdin, to_child) = pipe()?;
     let (from_child, stdout) = pipe()?;
@@ -552,7 +563,7 @@ fn launch(
         model: None,
         engine: Some((authority, &inputs, &staged, weight.as_fd())),
         root: os_entry::CheckedDirectory {
-            path: bind.path(),
+            path: &inputs.bind_dir,
             dev: meta.dev(),
             ino: meta.ino(),
         },
@@ -582,7 +593,8 @@ fn launch(
     Ok(Running {
         offer,
         child,
-        _bind: bind,
+        _bind: bind_owner.0,
+        _bind_lock: bind_owner.1,
         socket,
         ready: false,
         closing: false,

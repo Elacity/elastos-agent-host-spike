@@ -7,6 +7,7 @@
 pub(crate) mod action_trace;
 pub(crate) mod agent_admission;
 pub(crate) mod agent_record_audit;
+pub(crate) mod agent_signing_key;
 pub(crate) mod agents;
 pub mod api;
 pub mod audit_record;
@@ -15,6 +16,7 @@ pub(crate) mod auth_state_files;
 pub mod binaries;
 pub mod browser_app_hosts;
 pub mod bundle_admission;
+pub(crate) mod bundle_revocation;
 #[cfg(test)]
 mod bundle_start_tests;
 pub(crate) mod capsule_record;

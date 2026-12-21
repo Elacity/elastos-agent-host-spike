@@ -2163,13 +2163,12 @@ fn write_frame_coords_at(dir: &std::path::Path, api_url: &str, secret: &str, pid
 }
 
 #[cfg(unix)]
-async fn spawn_frame_runtime(
+fn frame_runtime_router(
     data_dir: &std::path::Path,
     runtime: Arc<crate::runtime::Runtime>,
     secret: &str,
 ) -> (
-    String,
-    tokio::task::JoinHandle<()>,
+    Router,
     crate::api::handlers::attach::AttachShells,
     Arc<elastos_runtime::primitives::audit::AuditLog>,
     Arc<elastos_runtime::session::SessionRegistry>,
@@ -2198,6 +2197,139 @@ async fn spawn_frame_runtime(
             sessions.clone(),
             shells.clone(),
         ));
+    (app, shells, audit, sessions)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signed_in_owner_reads_documents_with_cookie_or_header() {
+    check_owner_frame(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_frame_uses_the_parent_owner_and_signer() {
+    if crate::binaries::run_isolated(std::thread::current().name().unwrap()) {
+        check_owner_frame(true).await;
+    }
+}
+
+#[cfg(unix)]
+async fn check_owner_frame(child: bool) {
+    use elastos_compute::ComputeProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    assert!(crate::api::auth_gateway::owner_setup_completed(dir.path()).unwrap());
+    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
+    let handle = started_v2_resident(&provider).await;
+    provider.testing_store_v2_frame(
+        &handle.id.0,
+        Some(&owner.principal_id),
+        vec![elastos_compute::providers::bus2_ui::Block::text(
+            "owner note",
+        )],
+    );
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+        .await
+        .unwrap();
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    register_documents_resident(&runtime, &handle.id.0, &owner.principal_id).await;
+    let child_dir = dir.path().join("child");
+    let _trust = child.then(|| {
+        std::fs::create_dir(&child_dir).unwrap();
+        let signer = load_existing_gateway_runtime_did(dir.path()).unwrap();
+        (
+            EnvRestore::set(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, signer),
+            EnvRestore::set(
+                HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
+                dir.path().to_str().unwrap().into(),
+            ),
+        )
+    });
+    let runtime_dir = if child {
+        child_dir.as_path()
+    } else {
+        dir.path()
+    };
+    let (app, _, _, _) = frame_runtime_router(runtime_dir, runtime, "frame-secret");
+    for cookie in [false, true] {
+        let mut request = test_browser_request("localhost:61180", "http://localhost:61180")
+            .body(Body::empty())
+            .unwrap();
+        let headers = request.headers_mut();
+        if cookie {
+            let name = home_session_cookie_name(headers).unwrap();
+            headers.insert(
+                "cookie",
+                format!("{name}={}", owner.home_token).parse().unwrap(),
+            );
+        } else {
+            headers.insert("x-elastos-home-token", owner.home_token.parse().unwrap());
+        }
+        let (_context, token) =
+            gateway_home_token::require_frame_launch(dir.path(), headers).unwrap();
+        let body = gateway_home_system::frame_attach_body("frame-secret", &token);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/api/auth/attach")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let shell: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/api/residents/frame?app=documents&principal=ignored")
+                    .header(
+                        AUTHORIZATION,
+                        format!("Bearer {}", shell["token"].as_str().unwrap()),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let frame: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(frame["nodes"][0]["spans"][0]["text"], "owner note");
+    }
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+async fn spawn_frame_runtime(
+    data_dir: &std::path::Path,
+    runtime: Arc<crate::runtime::Runtime>,
+    secret: &str,
+) -> (
+    String,
+    tokio::task::JoinHandle<()>,
+    crate::api::handlers::attach::AttachShells,
+    Arc<elastos_runtime::primitives::audit::AuditLog>,
+    Arc<elastos_runtime::session::SessionRegistry>,
+) {
+    let (app, shells, audit, sessions) = frame_runtime_router(data_dir, runtime, secret);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -2581,11 +2713,10 @@ async fn an_evicted_frame_shell_gets_401_and_the_poll_attaches_once() {
     for _ in 0..crate::api::handlers::attach::FRAME_SHELL_CAP {
         client
             .post(format!("{api_url}/api/auth/attach"))
-            .json(&json!({
-                "secret": secret,
-                "scope": "shell",
-                "home_token": owner.home_token,
-            }))
+            .json(&gateway_home_system::frame_attach_body(
+                secret,
+                &owner.home_token,
+            ))
             .send()
             .await
             .unwrap()
@@ -2821,11 +2952,10 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
     for _ in 0..9 {
         client
             .post(format!("{api_url}/api/auth/attach"))
-            .json(&json!({
-                "secret": secret,
-                "scope": "shell",
-                "home_token": owner.home_token,
-            }))
+            .json(&gateway_home_system::frame_attach_body(
+                secret,
+                &owner.home_token,
+            ))
             .send()
             .await
             .unwrap()
@@ -10910,6 +11040,8 @@ async fn test_system_guest_registration_requires_admin_passkey() {
 #[tokio::test]
 async fn system_community_membership_is_home_wide_and_requires_current_owner_authority() {
     let dir = tempfile::tempdir().unwrap();
+    let local_context = local_home_launch_token_context(dir.path()).unwrap();
+    let local_token = sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context);
     let authority = passkey_authority_with_profile(dir.path(), "owner");
     let port = crate::collaboration_product::test_chat_product_port(
         dir.path(),
@@ -10947,9 +11079,11 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
         .path()
         .join("collaboration-community-membership-v1.json");
     // An active System grant with wallet sign-in reaches the admin passkey check.
+    // The device grant is refused as well. Index 0 stays the wallet token.
     let wallet = ai_provider_wallet_grant(dir.path(), &authority);
     let mut denied_tokens = vec![
         issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &wallet).unwrap(),
+        local_token,
         projection_launch_token_for_authority_context(dir.path(), PEOPLE_CAPSULE_ID, &authority),
     ];
     for index in 0..3 {
@@ -17937,23 +18071,21 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
         "wrong-app",
     ] {
         let dir = tempfile::tempdir().unwrap();
+        // Only an unowned Home issues a proofless device grant. Sign that
+        // same context before owner setup. issue_home_launch_token binds a
+        // test proof for any app but Home, which is not this host token.
         #[cfg(unix)]
-        let device =
-            (kind == "local").then(|| local_home_launch_token_context(dir.path()).unwrap());
+        let local_token = (kind == "local").then(|| {
+            let context = local_home_launch_token_context(dir.path()).unwrap();
+            sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &context)
+        });
         let app = gateway_router(test_state(dir.path()));
         let authority = passkey_authority(dir.path());
         let token = match kind {
-            // The host's proofless local token, as upstream's row means it.
-            // The fork's `issue_home_launch_token` binds a test proof for any
-            // app but Home, which is not this host token. Its signer is
-            // unix-only, so only this arm is skipped elsewhere.
             #[cfg(not(unix))]
             "local" => continue,
             #[cfg(unix)]
-            "local" => {
-                let local_context = device.unwrap();
-                sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context)
-            }
+            "local" => local_token.unwrap(),
             "guest" => {
                 passkey_authority_with_name_role(
                     dir.path(),

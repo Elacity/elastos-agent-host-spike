@@ -3769,9 +3769,15 @@ fn protected_principal_root_resource_response(
     }
 }
 
-/// The one Agents rule (`provider_resource::agents_area_refusal`) in the
-/// bridge's error shape.
+/// The signing-key directory and the Agents journal rule, in the bridge's
+/// error shape. The signing-key directory is refused first, for every
+/// operation. Delete of a UsersAI ancestor of that directory is refused too.
 fn agent_path_refusal(rooted: &str, operation: &str) -> Option<serde_json::Value> {
+    if let Some((code, message)) =
+        crate::provider_resource::agent_signing_custody_refusal(rooted, operation)
+    {
+        return Some(resource_error_response(code, message));
+    }
     crate::provider_resource::agents_area_refusal(rooted, operation)
         .map(|(code, message)| resource_error_response(code, message))
 }
@@ -7560,16 +7566,17 @@ pub(crate) mod tests {
             expected_counts(&[("elastos-server/src/runtime.rs", 1)]),
             "BridgePrincipal::from_admission callers"
         );
-        // The accessors: routes read the typed launcher for agent admission
-        // and audit, plus `resident_launch`'s audit-owner read; Runtime reads
-        // and unwraps it once at each typed-principal boundary (`run_signer`
-        // and `start_resident_by_bundle_observed`); supervisor reads it at its
-        // own boundary. Definitions are excluded.
+        // Routes read the typed launcher for agent admission and audit, plus
+        // `resident_launch`'s audit-owner read. `run_signer` reads it for the
+        // agent check and again in `LaunchInput::Selector` to bind delivery
+        // to the admitted person for both new and reused residents.
+        // `start_resident_by_bundle_observed` and supervisor each read it once.
+        // The two Runtime conversions below stay at the launch boundaries.
         assert_eq!(
             production_counts("principal_str"),
             expected_counts(&[
                 ("elastos-server/src/api/routes.rs", 3),
-                ("elastos-server/src/runtime.rs", 2),
+                ("elastos-server/src/runtime.rs", 3),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "principal_str uses"
@@ -7922,6 +7929,151 @@ pub(crate) mod tests {
         assert_eq!(refused["code"], "principal_context_required", "{refused}");
         let message = refused["message"].as_str().unwrap();
         assert!(message.starts_with("localhost://Users roots"), "{message}");
+    }
+
+    /// Guests have no localhost operation under an agent's signing-key
+    /// directory, including a case-folded or dotted spelling. Delete of a
+    /// UsersAI ancestor of that directory is refused too. Agent journals
+    /// under `Users/.AppData/Agents` keep their own rule.
+    #[cfg(unix)]
+    #[test]
+    fn guest_localhost_refuses_agent_signing_custody() {
+        let id = crate::auth::valid_agent::ID;
+        let temp = tempfile::tempdir().unwrap();
+        crate::auth::valid_agent::plant(temp.path());
+        let root = crate::auth::valid_agent::ROOT;
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(id.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        let paths = [
+            format!("{root}/.AppData/ElastOS/Agent/signing-key.json"),
+            format!("{root}/.appdata/elastos/agent/signing-key.json"),
+            format!("{root}/.APPDATA/ELASTOS/AGENT/signing-key.json"),
+            format!("{root}/.AppData/./ElastOS/Agent/signing-key.json"),
+            format!("{root}/.AppData//ElastOS/Agent/signing-key.json"),
+            format!("{root}/.AppData/ElastOS/Agent"),
+            format!("{root}/.AppData/ElastOS/Agent/"),
+        ];
+        for path in &paths {
+            for operation in ["read", "write", "delete", "list", "stat"] {
+                let request = serde_json::json!({"path": path, "content": "no"});
+                if matches!(operation, "read" | "write") {
+                    let response =
+                        protected_principal_root_resource_response(&ctx, operation, &request)
+                            .unwrap_or_else(|| {
+                                panic!("protected path did not refuse {operation} {path}")
+                            });
+                    assert_eq!(
+                        response["code"], "operation_not_allowed",
+                        "{operation} {path} {response}"
+                    );
+                    assert_eq!(
+                        response["message"], "Runtime protects this agent's signing key",
+                        "{operation} {path} {response}"
+                    );
+                    assert!(
+                        !response.to_string().contains("signing_seed"),
+                        "{operation} {path} {response}"
+                    );
+                }
+                let dispatch = ResourceInvokeDispatch {
+                    scheme: "localhost".to_string(),
+                    operation: operation.to_string(),
+                    request,
+                    resource: path.clone(),
+                    required_action: Action::Read,
+                    use_spent: false,
+                };
+                let refusal = agents_area_dispatch_refusal(&dispatch)
+                    .unwrap_or_else(|| panic!("dispatch did not refuse {operation} {path}"));
+                assert_eq!(
+                    refusal["code"], "operation_not_allowed",
+                    "{operation} {path} {refusal}"
+                );
+                assert_eq!(
+                    refusal["message"], "Runtime protects this agent's signing key",
+                    "{operation} {path} {refusal}"
+                );
+                let capability =
+                    agents_area_capability_refusal(path, operation).unwrap_or_else(|| {
+                        panic!("capability request did not refuse {operation} {path}")
+                    });
+                assert_eq!(capability["code"], "operation_not_allowed", "{capability}");
+            }
+        }
+        let note = format!("{root}/.AppData/ElastOS/notes/hello.txt");
+        let note_dispatch = ResourceInvokeDispatch {
+            scheme: "localhost".to_string(),
+            operation: "read".to_string(),
+            request: serde_json::json!({"path": note}),
+            resource: note,
+            required_action: Action::Read,
+            use_spent: false,
+        };
+        assert!(agents_area_dispatch_refusal(&note_dispatch).is_none());
+        let journal = format!(
+            "{}/.AppData/Agents/demo-agent/journal",
+            crate::auth::valid_agent::USERS_ROOT
+        );
+        assert!(agent_path_refusal(&journal, "read").is_none(), "{journal}");
+        // A recursive delete of an ancestor would remove signing-key.json.
+        // Read, list and stat of those ancestors stay open; only delete is
+        // refused, including a case-folded or dotted spelling.
+        let ancestors = [
+            root.to_string(),
+            format!("{root}/"),
+            format!("{root}/.AppData"),
+            format!("{root}/.appdata"),
+            format!("{root}/.APPDATA"),
+            format!("{root}/.AppData/"),
+            format!("{root}/.AppData/./"),
+            format!("{root}/.AppData/ElastOS"),
+            format!("{root}/.appdata/elastos"),
+            format!("{root}/.APPDATA/ELASTOS"),
+            format!("{root}/.AppData/./ElastOS"),
+            format!("{root}/.AppData//ElastOS"),
+            "localhost://UsersAI/self".to_string(),
+            "localhost://UsersAI/self/.AppData".to_string(),
+            "localhost://UsersAI/self/.AppData/ElastOS".to_string(),
+        ];
+        for path in &ancestors {
+            for operation in ["read", "list", "stat"] {
+                assert!(
+                    agent_path_refusal(path, operation).is_none(),
+                    "{operation} {path}"
+                );
+            }
+            let request = serde_json::json!({"path": path, "recursive": true});
+            let dispatch = ResourceInvokeDispatch {
+                scheme: "localhost".to_string(),
+                operation: "delete".to_string(),
+                request,
+                resource: path.clone(),
+                required_action: Action::Delete,
+                use_spent: false,
+            };
+            let refusal = agents_area_dispatch_refusal(&dispatch)
+                .unwrap_or_else(|| panic!("dispatch did not refuse delete {path}"));
+            assert_eq!(refusal["code"], "operation_not_allowed", "delete {path}");
+            assert_eq!(
+                refusal["message"],
+                "This folder holds an agent's signing key and cannot be deleted",
+                "delete {path} {refusal}"
+            );
+            let capability = agents_area_capability_refusal(path, "delete")
+                .unwrap_or_else(|| panic!("capability request did not refuse delete {path}"));
+            assert_eq!(capability["code"], "operation_not_allowed", "{capability}");
+            let mixed = agents_area_capability_refusal(path, "Delete")
+                .unwrap_or_else(|| panic!("capability request did not refuse Delete {path}"));
+            assert_eq!(mixed["code"], "operation_not_allowed", "{mixed}");
+        }
+        let sibling = format!("{root}/.AppData/ElastOS/notes");
+        assert!(
+            agent_path_refusal(&sibling, "delete").is_none(),
+            "{sibling}"
+        );
+        let other = format!("{root}/Documents");
+        assert!(agent_path_refusal(&other, "delete").is_none(), "{other}");
     }
 
     /// A5-S3c-0a (Q3): with no principal, the protected path names the
@@ -11580,7 +11732,9 @@ pub(crate) mod tests {
                 assert_eq!(response["response"]["code"], refused, "delete {uri}");
             }
             // The signed ask lists write and read only, so delete is refused
-            // before any grant can be approved.
+            // before any grant can be approved. A delete ask on the root or
+            // `.AppData` is refused first: that delete would remove the
+            // signing key.
             let ask = serde_json::json!({
                 "id": 69,
                 "request": {
@@ -11592,10 +11746,14 @@ pub(crate) mod tests {
             })
             .to_string();
             let asked = handle_request(&ask, &Some(ctx.clone())).await.unwrap();
-            assert_eq!(
-                asked["response"]["code"], "manifest_capability_denied",
-                "{uri}"
-            );
+            let ask_refused = if uri == "localhost://UsersAI/self"
+                || uri == "localhost://UsersAI/self/.AppData"
+            {
+                "operation_not_allowed"
+            } else {
+                "manifest_capability_denied"
+            };
+            assert_eq!(asked["response"]["code"], ask_refused, "{uri}");
         }
         // Delete is outside the ask's actions, so the manifest refuses the
         // invoke. The provider sees no request.
@@ -14408,11 +14566,13 @@ fn after() {
                 ("elastos-server/src/api/auth_gateway.rs", 3),
                 ("elastos-server/src/api/gateway_home_external_link.rs", 1),
                 ("elastos-server/src/api/gateway_home_shared_content.rs", 2),
-                // Home frame read, Documents press, the shared frame press
-                // and submit helper, active-shell token and background image.
-                // Resident frame routes admit an attach shell.
-                ("elastos-server/src/api/gateway_home_system.rs", 5),
-                ("elastos-server/src/api/gateway_home_token.rs", 3),
+                // Active-shell token and background image remain in this file.
+                // Frame read, Documents press, and the shared frame input
+                // helper call require_frame_launch, and that gate calls
+                // require_home_token_context in gateway_home_token.rs.
+                // Resident frame routes still admit one attach shell.
+                ("elastos-server/src/api/gateway_home_system.rs", 2),
+                ("elastos-server/src/api/gateway_home_token.rs", 4),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_passkey_step_up.rs", 3),
             ]),
@@ -14424,20 +14584,17 @@ fn after() {
         // v2.0.2 sync adds two: the app Wallet authority
         // (`require_app_runtime_wallet_authority`) and the launch-token binding
         // that the wallet sign-in and WalletConnect routes reach past the
-        // front door (`require_home_launch_token_binding`).
+        // front door (`require_home_launch_token_binding`). The frame
+        // principal check fences the carried Home token the same way.
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
             // Runtime also checks the carried frame credential.
             expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 8)]),
             "agent-principal refusal callers"
         );
-        // Blast radius of the one helper: the direct callers and the front
-        // door's path through `require_gateway_launch_for`, which runs only
-        // when the request is not public, not sign-in, not a wallet attempt,
-        // not a terminal ticket, not the WalletConnect transport, not a
-        // runtime session, and not a bound CLI mint request. The two wallet
-        // exclusions are v2.0.2's; the launch-token binding those routes reach
-        // refuses an agent principal (counted above).
+        // The common launch gate has eight exclusions. Home key changes
+        // require owner admission before the match. Wallet routes check their
+        // own launch-token binding and refuse agent principals.
         assert_eq!(
             production_counts_ignoring_cfg_test("require_gateway_launch("),
             expected_counts(&[
@@ -14454,10 +14611,18 @@ fn after() {
         let one_line = source.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             one_line.contains(
-                "if !public && !sign_in && !wallet_attempt && !ticket \
+                "if !public && !home_keys && !sign_in && !wallet_attempt && !ticket \
                  && !walletconnect_transport && !runtime_session && !cli_mint_request {"
             ),
-            "the front-door match keeps its seven exclusions"
+            "the front-door match keeps its eight exclusions"
+        );
+        assert!(
+            one_line.contains(
+                "if home_keys && super::super::home_lock_gateway::owner_session( \
+                 &state.data_dir, headers, path == \"/api/auth/home/wrap-keys\", \
+                 ) .is_err() { return refused(); } if !public"
+            ),
+            "Home key changes require an owner before the shared launch gate"
         );
         let start = source
             .find("match gateway_home_token::require_gateway_launch_for(")

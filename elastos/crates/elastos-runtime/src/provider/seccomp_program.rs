@@ -25,6 +25,11 @@ const NUMBERS: &str = concat!(
     // gnu and musl. Only the worker argument rules admit it, and only for
     // commands 32 and 64 with flags 0. Other providers keep the default deny.
     "membarrier:324:283 ",
+    // Rust 1.95 `std::thread::sleep` is `clock_nanosleep(CLOCK_MONOTONIC, 0)`.
+    // libc 0.2.189 numbers: 230 on x86_64, 115 on aarch64, gnu and musl.
+    // The worker rule admits that clock and relative flags only. `nanosleep`
+    // stays denied: glibc 2.39 and musl implement it as `clock_nanosleep`.
+    "clock_nanosleep:230:115 ",
     // Linux probe rows. The measured x86-only dup2, getpgrp, and readlink
     // have no AArch64 syscall or libc::SYS_* constant; '-' excludes each there.
     "accept:43:202 shutdown:48:210 accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
@@ -214,6 +219,9 @@ fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     ]);
     // The Load reader can set only O_NONBLOCK on its own stdin pipe.
     // Check both halves of each argument, including the descriptor.
+    // Musl's fcntl ORs O_LARGEFILE into F_SETFL (0x8800 on x86_64, 0x20800
+    // on aarch64). That wider flag stays denied. The worker issues the
+    // syscall directly so the kernel sees O_NONBLOCK alone.
     let mut stdin_nonblocking = Vec::new();
     for (word, expected) in [0, 0, 4, 0, 0x800, 0].into_iter().enumerate() {
         stdin_nonblocking.extend([
@@ -236,6 +244,26 @@ fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     prctl.push(stmt(6, ALLOW));
     code.push(jump(0x15, nr("prctl"), 0, prctl.len() as u32));
     code.extend(prctl);
+    // Deadline ticker and the v2 stop grace: clock_nanosleep(CLOCK_MONOTONIC, 0).
+    // Linux CLOCK_MONOTONIC is 1. Flags 0 is a relative sleep. TIMER_ABSTIME,
+    // other clocks, and the high halves stay denied. The timespec pointers
+    // are addresses, so they are not checked.
+    let mut ticker_sleep = Vec::new();
+    for (word, expected) in [1u32, 0, 0, 0].into_iter().enumerate() {
+        ticker_sleep.extend([
+            stmt(0x20, 16 + word as u32 * 4),
+            jump(0x15, expected, 1, 0),
+            stmt(6, DENY),
+        ]);
+    }
+    ticker_sleep.push(stmt(6, ALLOW));
+    code.push(jump(
+        0x15,
+        nr("clock_nanosleep"),
+        0,
+        ticker_sleep.len() as u32,
+    ));
+    code.extend(ticker_sleep);
     code.push(stmt(6, DENY));
     code
 }
@@ -756,6 +784,17 @@ mod tests {
                 args[index] = value;
                 assert_eq!(check("fcntl", args), DENY, "{arch:?} {args:?}");
             }
+            // Musl 1.2.5 ORs O_LARGEFILE into F_SETFL: 0x8000 on x86_64, 0x20000 on aarch64.
+            assert_eq!(
+                check("fcntl", [0, 4, 0x8800, 0, 0, 0]),
+                DENY,
+                "{arch:?} musl x86_64 O_LARGEFILE"
+            );
+            assert_eq!(
+                check("fcntl", [0, 4, 0x20800, 0, 0, 0]),
+                DENY,
+                "{arch:?} musl aarch64 O_LARGEFILE"
+            );
             assert_eq!(check("prctl", [4, 0, 0, 0, 0, 0]), ALLOW);
             for args in [[1, 0, 0, 0, 0, 0], [4, 1, 0, 0, 0, 0], [4 | (1 << 32), 0, 0, 0, 0, 0], [4, 1 << 32, 0, 0, 0, 0]] {
                 assert_eq!(check("prctl", args), DENY);
@@ -938,6 +977,74 @@ mod tests {
                         "{provider:?} {arch:?} membarrier cmd {cmd}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_ticker_sleep_is_monotonic_and_worker_only() {
+        use super::super::rights::admit_runtime_grant;
+        // Linux CLOCK_MONOTONIC is 1. Flags 0 is relative. Rust 1.95
+        // thread::sleep uses that pair. TIMER_ABSTIME is 1. nanosleep is
+        // 35 on x86_64 and 101 on aarch64 and stays denied.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            assert_eq!(libc::SYS_clock_nanosleep, 230);
+            assert_eq!(libc::CLOCK_MONOTONIC, 1);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            assert_eq!(libc::SYS_clock_nanosleep, 115);
+            assert_eq!(libc::CLOCK_MONOTONIC, 1);
+        }
+        let providers = [
+            RuntimeProviderId::Did,
+            RuntimeProviderId::Wallet,
+            RuntimeProviderId::Model,
+            RuntimeProviderId::Localhost,
+            RuntimeProviderId::Object,
+            RuntimeProviderId::Chain,
+        ];
+        for (arch, audit, nanosleep) in [
+            (AuditArch::X86_64, 0xc000_003e, 35u32),
+            (AuditArch::Aarch64, 0xc000_00b7, 101u32),
+        ] {
+            let rights = admit_runtime_grant(RuntimeProviderId::Worker);
+            let code = program(RuntimeProviderId::Worker, &rights, arch);
+            assert!(code.len() <= 256, "{arch:?} {}", code.len());
+            let nr = number("clock_nanosleep", arch).unwrap();
+            let names = super::linux_seccomp_list(RuntimeProviderId::Worker, &rights, arch);
+            assert!(
+                !names.contains(&"clock_nanosleep"),
+                "{arch:?} clock_nanosleep stays out of the unconditional list"
+            );
+            let ticker = [1u64, 0, 0x1000, 0x2000, 0xabcd, u64::MAX];
+            assert_eq!(interpret(&code, nr, ticker, audit), ALLOW);
+            let denied = [
+                [0u64, 0, 0, 0, 0, 0],
+                [2, 0, 0, 0, 0, 0],
+                [1, 1, 0, 0, 0, 0],
+                [1 | (1 << 32), 0, 0, 0, 0, 0],
+                [1, 1 << 32, 0, 0, 0, 0],
+            ];
+            for args in denied {
+                assert_eq!(
+                    interpret(&code, nr, args, audit),
+                    DENY,
+                    "{arch:?} clock_nanosleep {args:?}"
+                );
+            }
+            assert_eq!(interpret(&code, nr, ticker, 0), DENY);
+            assert_eq!(interpret(&code, nr | 0x4000_0000, ticker, audit), DENY);
+            assert_eq!(interpret(&code, nanosleep, [0; 6], audit), DENY);
+            for provider in providers {
+                let other = program(provider, &admit_runtime_grant(provider), arch);
+                assert_eq!(interpret(&other, nr, ticker, audit), DENY, "{provider:?}");
+                assert_eq!(
+                    interpret(&other, nanosleep, [0; 6], audit),
+                    DENY,
+                    "{provider:?} nanosleep"
+                );
             }
         }
     }
