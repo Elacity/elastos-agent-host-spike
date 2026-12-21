@@ -2301,7 +2301,9 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(resident.matches(".admit_bundle_closure(").count(), 1);
     let production = &source[..source.find("\npub(crate) mod tests {").unwrap()];
     assert_eq!(production.matches(".admit_closure_member(").count(), 2);
-    assert_eq!(production.matches(".admit_bundle_closure(").count(), 2);
+    let install = body_of("pub(crate) async fn admit_app_install(");
+    assert_eq!(install.matches(".admit_bundle_closure(").count(), 1);
+    assert_eq!(production.matches(".admit_bundle_closure(").count(), 3);
     assert_eq!(production.matches("admit_bundle_manifest(").count(), 1);
     // Folder admission passes the same budget into both policy branches.
     // These references do not add reads to the start-by-CID path.
@@ -2325,8 +2327,11 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     );
     // Main's five budget names are the two by-CID hand-offs, the closure
     // walk, the slot walk, and budget_after. Folder admission adds the same
-    // constant on both policy branches.
-    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 7);
+    // constant on both policy branches. Installation uses the same fixed
+    // budget and requires a program root, which makes the eighth.
+    assert!(install.contains("let budget = bundle_admission::BUNDLE_WALK_BUDGET;"));
+    assert!(install.contains(".admit_bundle_closure(data_dir, cid, budget, false,"));
+    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 8);
     assert!(
         production.contains("budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report)")
     );
@@ -2394,7 +2399,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
             .count(),
         1
     );
-    for body in [start, closure, resident, member, maker] {
+    for body in [start, closure, resident, member, maker, install] {
         for never in [
             "fs::read",
             "read_to_string",
@@ -13232,4 +13237,431 @@ async fn two_process_managed_home_reads_folder_signatures_and_pins_from_the_pare
         text.contains("bundle_unsigned") || text.contains("bundle_missing"),
         "{text}"
     );
+}
+
+#[cfg(unix)]
+async fn stage_notes(
+    home: &Home,
+    publisher: &SigningKey,
+    version: &str,
+    actions: &[&str],
+) -> String {
+    let asks =
+        serde_json::json!([{"resource":"localhost://Users/self/Documents/*", "actions":actions}]);
+    let mut app: serde_json::Value = serde_json::from_str(&v2_manifest("notes-app", asks)).unwrap();
+    app["version"] = version.into();
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    home.staged(version, &app.to_string(), &bytes, publisher)
+        .await
+}
+
+#[cfg(unix)]
+fn notes_summary(data: &Path) -> serde_json::Value {
+    crate::api::gateway::capsule_catalog_snapshot(data)["capsules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "notes-app")
+        .unwrap()
+        .clone()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_app_update_preserves_principal_state() {
+    use crate::api::gateway::provider_lifecycle_for_start_test;
+    let publisher = key(143);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let new = stage_notes(&home, &publisher, "0.2.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    let principal =
+        crate::auth::passkey_credential_principal_id("publisher.example", "gateway-test-passkey")
+            .unwrap();
+    let note = data
+        .join("Users")
+        .join(principal)
+        .join(".AppData/notes-app/note.txt");
+    fs::create_dir_all(note.parent().unwrap()).unwrap();
+    fs::write(&note, b"my note\0\xff").unwrap();
+    // The existing Home fixture creates a passkey admin and checks the
+    // gateway_router oneshot response is OK for each POST.
+    for cid in [&old, &new] {
+        provider_lifecycle_for_start_test(&data, "apps/install", serde_json::json!({"cid":cid}))
+            .await;
+        assert_eq!(notes_summary(&data)["active_cid"], *cid);
+    }
+    let row = notes_summary(&data);
+    assert_eq!(row["version"], "0.2.0");
+    assert_eq!(row["revoked"], false);
+    assert_eq!(row["update_pending"], false);
+    assert_eq!(fs::read(note).unwrap(), b"my note\0\xff");
+    assert!(home.slot_file(&old, ENTRYPOINT).is_file());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_app_requires_approval_for_new_actions_and_refuses_older_versions(
+) -> anyhow::Result<()> {
+    use crate::app_install::{approve_pending_app_update, install_or_update_staged_app};
+    let publisher = key(144);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let runtime = &home.runtime;
+    let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let current = stage_notes(&home, &publisher, "0.2.0", &["read"]).await;
+    let different = stage_notes(&home, &publisher, "0.2.0", &["write"]).await;
+    let next = stage_notes(&home, &publisher, "0.3.0", &["read", "write"]).await;
+    install_or_update_staged_app(runtime, &data, &old).await?;
+    let app = install_or_update_staged_app(runtime, &data, &current).await?;
+    assert_eq!(app.previous_cid, Some(old.clone()));
+    let path = data.join("ElastOS/System/Auth/installed-apps.json");
+    let before = fs::read(&path)?;
+    for refused in [&old, &different] {
+        assert!(install_or_update_staged_app(runtime, &data, refused)
+            .await
+            .is_err());
+    }
+    install_or_update_staged_app(runtime, &data, &current).await?;
+    assert_eq!(before, fs::read(&path)?);
+    assert!(approve_pending_app_update(runtime, &data, &next)
+        .await
+        .is_err());
+    let held = install_or_update_staged_app(runtime, &data, &next).await?;
+    assert_eq!(held.active_cid, current);
+    assert_eq!(held.approved_asks, app.approved_asks);
+    assert_eq!(held.pending_update.unwrap().cid, next);
+    assert_eq!(notes_summary(&data)["update_pending"], true);
+    let approved = approve_pending_app_update(runtime, &data, &next).await?;
+    assert_eq!(approved.previous_cid, Some(current));
+    assert_eq!(approved.active_version, "0.3.0");
+    assert!(approved.pending_update.is_none());
+    assert_eq!(approved.approved_asks[0].actions.len(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_app_revoked_update_leaves_previous_version_active() -> anyhow::Result<()> {
+    use crate::app_install::install_or_update_staged_app;
+    let publisher = key(145);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let old = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let new = stage_notes(&home, &publisher, "0.2.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    home.runtime
+        .configure_capsule_admission(&data, &[], false)
+        .await?;
+    install_or_update_staged_app(&home.runtime, &data, &old).await?;
+    record_revocations(&data, &[withdrawal(&publisher, &new)])?;
+    let error = install_or_update_staged_app(&home.runtime, &data, &new)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<BundleRefusal>(),
+        Some(BundleRefusal::Revoked { .. })
+    ));
+    assert_eq!(notes_summary(&data)["active_cid"], old);
+    assert_eq!(notes_summary(&data)["revoked"], false);
+    record_revocations(&data, &[withdrawal(&publisher, &old)])?;
+    assert_eq!(notes_summary(&data)["revoked"], true);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_app_refuses_to_replace_an_unreadable_ledger() -> anyhow::Result<()> {
+    use crate::app_install::{install_or_update_staged_app, list_installed_apps};
+    let publisher = key(146);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    let legacy = home
+        .staged(
+            "legacy",
+            &manifest("notes-app"),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    assert!(install_or_update_staged_app(&home.runtime, &data, &legacy)
+        .await
+        .is_err());
+    assert!(list_installed_apps(&data)?.is_empty());
+    install_or_update_staged_app(&home.runtime, &data, &cid).await?;
+    let path = data.join("ElastOS/System/Auth/installed-apps.json");
+    let mut ledger: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let duplicate = ledger["apps"][0].clone();
+    ledger["apps"].as_array_mut().unwrap().push(duplicate);
+    for bad in [
+        b"{".to_vec(),
+        serde_json::to_vec(&ledger)?,
+        vec![b' '; 256 * 1024 + 1],
+    ] {
+        fs::write(&path, &bad)?;
+        assert!(list_installed_apps(&data).is_err());
+        assert!(install_or_update_staged_app(&home.runtime, &data, &cid)
+            .await
+            .is_err());
+        assert_eq!(fs::read(&path)?, bad);
+    }
+    fs::remove_file(&path)?;
+    std::os::unix::fs::symlink(data.join("missing"), &path)?;
+    assert!(list_installed_apps(&data).is_err());
+    assert!(install_or_update_staged_app(&home.runtime, &data, &cid)
+        .await
+        .is_err());
+    assert!(path.is_symlink());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_app_routes_require_home_admin() -> anyhow::Result<()> {
+    use crate::api::gateway::{
+        gateway_router, provider_lifecycle_for_start_test, test_app_token, GatewayState,
+    };
+    use serde_json::json;
+    let publisher = key(147);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    let cid = stage_notes(&home, &publisher, "0.1.0", &["read"]).await;
+    write_approved_publishers_config(&data, &[&publisher]);
+    provider_lifecycle_for_start_test(&data, "apps/install", json!({"cid":cid})).await;
+    let state = GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        collaboration_discovery_service: None,
+        carrier_endpoint: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Default::default(),
+        cache_dir: data.clone(),
+        data_dir: data.clone(),
+    };
+    let router = gateway_router(state);
+    let grant = &crate::auth::load_auth_state(&data)?.sessions[0].grant;
+    for (actor, expected) in [("home", StatusCode::OK), ("people", StatusCode::FORBIDDEN)] {
+        let token = test_app_token(&data, actor, grant)?;
+        for (method, path) in [
+            ("GET", "/api/home/apps"),
+            ("POST", "/api/home/apps/install"),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", "http://localhost/home/")
+                .header("x-elastos-home-token", &token)
+                .header("content-type", "application/json")
+                .body(if method == "GET" {
+                    Body::empty()
+                } else {
+                    Body::from(json!({"cid":cid}).to_string())
+                })?;
+            let response = router.clone().oneshot(request).await?;
+            assert_eq!(response.status(), expected, "{actor} {path}");
+            if method == "GET" && expected == StatusCode::OK {
+                let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body)?["apps"][0]["active_cid"],
+                    cid
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) async fn get_app_catalog(data: &Path) -> anyhow::Result<axum::response::Response> {
+    use crate::api::gateway::{gateway_router, GatewayState};
+    let router = gateway_router(GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        collaboration_discovery_service: None,
+        carrier_endpoint: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Default::default(),
+        cache_dir: data.to_owned(),
+        data_dir: data.to_owned(),
+    });
+    Ok(router
+        .oneshot(
+            Request::get("/app-catalog.json")
+                .header("host", "localhost")
+                .body(Body::empty())?,
+        )
+        .await?)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_catalog_gateway_serves_signed_bytes() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let data = home.path().to_path_buf();
+    let publisher = crate::publisher_key::open_publisher_key(&data)?;
+    let payload = serde_json::json!({
+        "schema": "elastos.capsule.catalog/v1", "publisher_did": publisher.did(),
+        "sequence": 1, "published_at": 123, "entries": [], "revocations": []
+    });
+    let bytes = crate::signature_envelope::sign_envelope(
+        publisher.signing_key(),
+        &serde_json::to_vec(&payload)?,
+        "elastos.capsule.catalog.v1",
+    )?;
+    let root = elastos_common::localhost::publisher_root_path(&data);
+    let file = root.join("app-catalog.json");
+    let get = || get_app_catalog(&data);
+    assert_eq!(get().await?.status(), StatusCode::NOT_FOUND);
+    fs::create_dir_all(&root)?;
+    assert_eq!(get().await?.status(), StatusCode::NOT_FOUND);
+    fs::write(&file, &bytes)?;
+    let response = get().await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), bytes.len()).await?,
+        bytes
+    );
+    fs::write(&file, vec![0; crate::app_catalog::MAX_CATALOG_BYTES + 1])?;
+    assert_eq!(get().await?.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let other = root.join("other.json");
+    fs::rename(&file, &other)?;
+    fs::write(&other, &bytes)?;
+    std::os::unix::fs::symlink(other, file)?;
+    assert_eq!(get().await?.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn app_catalog_publish_update_and_revoke() -> anyhow::Result<()> {
+    use crate::app_catalog::*;
+    use elastos_common::localhost::{publisher_artifacts_path, publisher_root_path};
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let folder = data.join("notes-app");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join(ENTRYPOINT), quiet_component())?;
+    let file = publisher_root_path(data).join("app-catalog.json");
+    let read = || verify_catalog_envelope(&fs::read(&file)?);
+    let mut cid = String::new();
+    for (seq, version) in [(1, "0.1.0"), (2, "0.2.0")] {
+        let mut app: serde_json::Value =
+            serde_json::from_str(&v2_manifest("notes-app", serde_json::json!([])))?;
+        app["version"] = version.into();
+        fs::write(folder.join("capsule.json"), serde_json::to_vec(&app)?)?;
+        publish_catalog_app(data, &folder)?;
+        let catalog = read()?;
+        assert_eq!(catalog.sequence, seq);
+        assert_eq!(catalog.entries.len(), 1);
+        let entry = &catalog.entries[0];
+        cid = bundle_cid(&folder)?;
+        assert_eq!(entry.bundle_cid, cid);
+        assert_eq!(entry.version, version);
+        let archive = fs::read(publisher_artifacts_path(data).join(&entry.archive_path))?;
+        assert_eq!(archive.len() as u64, entry.archive_size);
+        assert_eq!(hex::encode(Sha256::digest(&archive)), entry.archive_sha256);
+        let unpack = tempfile::tempdir()?;
+        tar::Archive::new(flate2::read::GzDecoder::new(&archive[..])).unpack(unpack.path())?;
+        assert_eq!(bundle_cid(unpack.path())?, cid);
+        let key = crate::publisher_key::open_publisher_key(data)?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&entry.bundle_signature_json)?,
+            serde_json::from_slice::<serde_json::Value>(&signed(&cid, key.signing_key()))?
+        );
+    }
+    publish_catalog_revocation(data, &cid, "Withdrawn")?;
+    let catalog = read()?;
+    assert_eq!(catalog.sequence, 3);
+    assert!(catalog.entries.is_empty());
+    assert_eq!(catalog.revocations.len(), 1);
+    let p = crate::bundle_revocation::verify_revocation_envelope(&catalog.revocations[0])?;
+    assert_eq!(p.publisher_did, catalog.publisher_did);
+    assert_eq!(p.revoked_cid, cid);
+    assert_eq!(p.sequence, 3);
+    assert!(publish_catalog_app(data, &folder).is_err());
+    let state = data.join("publisher/catalog-state.json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&state)?)?["sequence"],
+        3
+    );
+    fs::write(state, b"{")?;
+    assert!(publish_catalog_revocation(data, &cid, "Retry").is_err());
+    assert_eq!(read()?.sequence, 3);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn app_catalog_checks_signer_and_each_revocation() -> anyhow::Result<()> {
+    use crate::app_catalog::verify_catalog_envelope;
+    use serde_json::json;
+    let publisher = key(148);
+    let other = key(149);
+    let cid = crate::bundle_admission::tests::CID_A;
+    let mut payload = json!({
+        "schema":"elastos.capsule.catalog/v1", "publisher_did":did(&publisher.verifying_key()),
+        "sequence":1, "published_at":123, "entries":[], "revocations":[]
+    });
+    let sign = |k: &SigningKey, p: &serde_json::Value| {
+        crate::signature_envelope::sign_envelope(
+            k,
+            &serde_json::to_vec(p)?,
+            "elastos.capsule.catalog.v1",
+        )
+    };
+    let mut bytes = sign(&publisher, &payload)?;
+    verify_catalog_envelope(&bytes)?;
+    let mut tampered: crate::signature_envelope::EnvelopeV1 = serde_json::from_slice(&bytes)?;
+    tampered.payload_b64.replace_range(..1, "A");
+    bytes = serde_json::to_vec(&tampered)?;
+    assert!(verify_catalog_envelope(&bytes).is_err());
+    assert!(verify_catalog_envelope(&sign(&other, &payload)?).is_err());
+    let check = |p: &serde_json::Value| verify_catalog_envelope(&sign(&publisher, p)?);
+    payload["sequence"] = json!(0);
+    assert!(check(&payload).is_err());
+    payload["sequence"] = json!(1);
+    payload["revocations"] = json!([withdrawal(&other, cid)]);
+    assert!(check(&payload).is_err());
+    payload["revocations"] = json!([withdrawal(&publisher, cid), withdrawal(&publisher, cid)]);
+    assert!(check(&payload).is_err());
+    payload["revocations"] = json!([withdrawal(&publisher, cid)]);
+    check(&payload)?;
+    payload["revocations"][0]["signatures"][0]["sig"] = json!("bad");
+    assert!(check(&payload).is_err());
+    payload["revocations"] = json!([]);
+    let entry = json!({"name":"notes-app","version":"0.1.0","bundle_cid":cid,
+        "bundle_signature_json":String::from_utf8(signed(cid, &publisher))?,
+        "archive_path":"notes.tar.gz","archive_sha256":"a".repeat(64),
+        "archive_size":12,"requires_cids":[]});
+    payload["entries"] = json!([entry, entry]);
+    assert!(check(&payload).is_err());
+    payload["entries"] = json!([entry]);
+    check(&payload)?;
+    for (field, bad) in [
+        ("version", json!("1")),
+        ("bundle_cid", json!("bad")),
+        ("archive_sha256", json!("A".repeat(64))),
+        ("requires_cids", json!(["bad"])),
+        ("extra", json!(true)),
+    ] {
+        let mut invalid = payload.clone();
+        invalid["entries"][0][field] = bad;
+        assert!(check(&invalid).is_err(), "{field}");
+    }
+    payload["schema"] = json!("other");
+    assert!(check(&payload).is_err());
+    Ok(())
 }

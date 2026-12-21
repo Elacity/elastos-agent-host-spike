@@ -853,8 +853,111 @@ impl GatewayState {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppInstallRequest {
+    cid: String,
+    #[serde(default)]
+    approve_pending: bool,
+}
+
+async fn install_home_app(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<AppInstallRequest>,
+) -> Response {
+    use crate::{app_install, runtime::Runtime};
+    if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
+    let result = async {
+        let config: elastos_runtime::bootstrap::ConfigFile =
+            toml::Value::Table(crate::config_file::read(&dir)?).try_into()?;
+        let storage = elastos_storage::providers::LocalFSProvider::new(&dir).await?;
+        let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+        runtime
+            .configure_capsule_admission(&dir, &config.trusted_keys.unwrap_or_default(), false)
+            .await?;
+        if request.approve_pending {
+            app_install::approve_pending_app_update(&runtime, &dir, &request.cid).await
+        } else {
+            app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
+        }
+    }
+    .await;
+    match result {
+        Ok(record) => Json(record).into_response(),
+        Err(error) => {
+            let reason = error
+                .downcast_ref::<crate::bundle_admission::BundleRefusal>()
+                .map_or("App update refused", |e| e.code());
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error":reason})),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn list_home_apps(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    if gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match crate::app_install::list_installed_apps(&state.data_dir) {
+        Ok(apps) => Json(serde_json::json!({"apps":apps})).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot read installed apps",
+        )
+            .into_response(),
+    }
+}
+
 pub fn gateway_router(state: GatewayState) -> Router {
     gateway_router_with_api_url(state, "http://localhost".to_string())
+}
+
+async fn serve_app_catalog(
+    State(state): State<GatewayState>,
+    Extension(gate): Extension<ReleaseReadGate>,
+) -> Response {
+    let Ok(permit) = gate.blocking_reads.try_acquire_owned() else {
+        tracing::warn!("App catalog read limit reached");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let bytes = crate::app_catalog::catalog_bytes(&state.data_dir)?;
+        if let Some(signed) = &bytes {
+            crate::app_catalog::verify_catalog_envelope(signed)?;
+        }
+        Ok::<_, anyhow::Error>(bytes)
+    })
+    .await
+    {
+        Ok(Ok(Some(bytes))) => (
+            [
+                (CONTENT_TYPE, "application/json"),
+                (CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(err)) => {
+            tracing::error!("Cannot read app catalog: {err:#}");
+            if let Some(limit) = err.downcast_ref::<crate::app_catalog::CatalogLimit>() {
+                return (StatusCode::INTERNAL_SERVER_ERROR, limit.to_string()).into_response();
+            }
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(err) => {
+            tracing::error!("App catalog read task failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
@@ -1068,6 +1171,11 @@ fn gateway_routes(
             "/api/auth/passkey-step-up/cancel",
             post(passkey_step_up_cancel).layer(DefaultBodyLimit::max(8 * 1024)),
         )
+        .route("/api/home/apps", get(list_home_apps))
+        .route(
+            "/api/home/apps/install",
+            post(install_home_app).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/api/home/publisher-trust/request",
             post(gateway_home_publisher_trust::request).layer(DefaultBodyLimit::max(8 * 1024)),
@@ -1158,6 +1266,7 @@ fn gateway_routes(
             delete(gateway_library_upload_cancel),
         )
         .route("/api/provider/:scheme/:op", post(gateway_provider_proxy))
+        .route("/app-catalog.json", get(serve_app_catalog))
         .route("/release.json", get(serve_release_manifest))
         .route("/release-head.json", get(serve_release_head))
         .route("/install.sh", get(serve_install_script))
@@ -2291,6 +2400,8 @@ mod gateway_browser_tests;
 #[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 pub(in crate::api) mod gateway_tests;
 
+#[cfg(all(test, unix))]
+pub(crate) use gateway_home_token::issue_home_launch_token_for_auth_grant as test_app_token;
 #[cfg(all(test, unix))]
 pub(crate) use gateway_tests::provider_install::{
     approve_bundle_for_start_test, bundle_card_for_start_test, decide_bundle_for_start_test,
