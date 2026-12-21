@@ -1056,6 +1056,8 @@ fn installed_component_start_admits_claimed_update_restart_only_with_signed_byte
             }
         }
     }
+    let _generation_lock =
+        crate::setup::release_closure_tests::UPDATE_GENERATION_LOCK.blocking_lock();
     let _env = RestoreUpdateEnv(
         std::env::var_os("ELASTOS_UPDATE_GENERATION"),
         std::env::var_os("ELASTOS_UPDATE_RESTART"),

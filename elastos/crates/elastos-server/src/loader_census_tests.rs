@@ -1902,6 +1902,12 @@ fn binds() -> Vec<Bind> {
         call: String::new(),
         needle: "admit_pinned_closure(".to_owned(),
     }];
+    binds.push(Bind {
+        file: "elastos-server/src/provider_install.rs",
+        function: "start_approved_provider_bundle_within",
+        call: "release".to_owned(),
+        needle: "admit_capsule(".to_owned(),
+    });
     // Both serve paths still reach the release pins through provider setup.
     // Keep their admission checks even though their shell spawn counts are zero.
     for row in rows().into_iter().chain(retired_shell_rows()) {
@@ -2039,6 +2045,12 @@ fn binds() -> Vec<Bind> {
             needle: needle.to_owned(),
         });
     }
+    binds.push(Bind {
+        file: "elastos-server/src/bundle_admission.rs",
+        function: "close_staged_bundle",
+        call: String::new(),
+        needle: "admit_capsule(".to_string(),
+    });
     for (file, function) in [
         (
             "elastos-server/src/setup.rs",
@@ -2213,7 +2225,8 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 50, "a closure row was added or dropped");
+    // Slice 7 leaves 50. G1a adds its two stored-bundle `admit_capsule` binds.
+    assert_eq!(closure, 52, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2221,7 +2234,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        50,
+        52,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2280,10 +2293,11 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
     // The CLI adds 13 binds, the browser adds 3, native admission adds 29,
-    // and viewer storage adds 1 to the original 43.
+    // viewer storage adds 1 and stored-bundle admission adds 2 to the
+    // original 43.
     assert_eq!(
         binds.len(),
-        89,
+        91,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

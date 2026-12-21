@@ -3273,14 +3273,12 @@ impl Runtime {
         BundleRefusal,
     > {
         let trust = self.trust_now().await;
-        let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)?;
         let set = load_revocations(&self.revocation_trust_dir(Some(store))?)?;
-        bundle_admission::check_bundle_not_revoked(&set, bundle.cid(), &accepted.signer_did)?;
-        let provider = bundle_admission::admit_staged_provider(bundle)?;
-        bundle_admission::admit_module_record(bundle, &accepted.signer_did)?;
-        bundle_admission::close_staged_bundle(bundle, report, (&trust, &set), budget, store)
-            .await?;
-        Ok((accepted, provider))
+        let trust = (&*trust, &set);
+        let signed = bundle_admission::signed_bundle(signature, bundle, trust)?;
+        let admitted =
+            bundle_admission::close_staged_bundle(&signed, report, trust, budget, store).await?;
+        Ok((signed.accepted().clone(), admitted.provider))
     }
 
     /// Load and run a capsule from a local directory
