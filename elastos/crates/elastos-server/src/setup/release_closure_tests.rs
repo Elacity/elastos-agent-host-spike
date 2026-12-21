@@ -386,7 +386,7 @@ fn fixture_write_metadata_executable(
     }
 }
 
-fn closure_manifest(name: &str, names: &[&str]) -> serde_json::Value {
+pub(crate) fn closure_manifest(name: &str, names: &[&str]) -> serde_json::Value {
     serde_json::json!({"schema":"elastos.capsule/v1","name":name,"version":"0.1.0",
         "role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin",
         "requires":names.iter().map(|name| serde_json::json!({"name":name,"kind":"capsule"})).collect::<Vec<_>>()})
@@ -578,9 +578,8 @@ async fn admit_capsule_folder_shares_one_budget_with_both_pinned_hops() {
         ("middle".into(), middle),
         ("root".into(), root),
     ];
-    // The root and middle stay two-file folders, so their explicit identity is
-    // the unpacked walk. The leaf is named, so its installed tree carries the
-    // signed receipts.
+    // The fixture signs the two-file root and middle folders as they are.
+    // The leaf's signed folder includes the installed receipts.
     let (home, admission, _) = signed_closure_with_paths(
         &archives,
         &[],
@@ -634,7 +633,9 @@ async fn admit_capsule_folder_shares_one_budget_with_both_pinned_hops() {
     admit(9).await.unwrap();
     let error = admit(8).await.unwrap_err().to_string();
     assert!(
-        error.contains("leaf:") && error.contains("bundle_walk_over_budget"),
+        error.contains("leaf:")
+            && error.contains("bundle_walk_over_budget")
+            && (error.contains("entry limit") || error.contains("entries")),
         "{error}"
     );
 }
@@ -2653,18 +2654,8 @@ async fn an_explicit_cid_of_a_release_member_is_that_member() {
     .unwrap();
     fs::write(dep_dir.path().join("payload.bin"), b"dep").unwrap();
     let dep = pack_tree(dep_dir.path(), "pkg");
-    let unpacked = tempfile::tempdir().unwrap();
-    tar::Archive::new(flate2::read::GzDecoder::new(dep.as_slice()))
-        .unpack(unpacked.path())
-        .unwrap();
-    let dep_cid = crate::bundle_admission::walk_folder(
-        &unpacked.path().join("pkg"),
-        crate::bundle_admission::BUNDLE_WALK_BUDGET,
-    )
-    .unwrap()
-    .bundle
-    .cid()
-    .to_string();
+    let dep_cid = recorded_member_cid("dep", &dep);
+    assert_ne!(dep_cid, bundle_cid_of(&dep));
     let root = pack_manifest(
         &explicit_requirement("root", "dep", &dep_cid),
         &[("payload.bin", b"root")],
@@ -2730,7 +2721,17 @@ async fn an_explicit_cid_of_a_release_member_must_match_its_bundle() {
     .await
     .unwrap_err()
     .to_string();
-    assert!(error.contains("holds files that are"), "{error}");
+    let pins = admission.pins.as_deref().unwrap();
+    let signed = &pins
+        .record(&pins.resolve("dep", false).unwrap())
+        .unwrap()
+        .bundle_cid;
+    assert!(error.contains("bundle_requirement_mismatch"), "{error}");
+    assert!(
+        error.contains(crate::bundle_admission::tests::CID_A) && error.contains(signed),
+        "{error}"
+    );
+    assert!(!home.data.join("capsules/dep").exists());
     assert!(!home.data.join("capsules/root").exists());
 }
 
@@ -3465,7 +3466,7 @@ async fn a_cli_update_refuses_metadata_its_writer_rejects_before_it_writes() {
 #[tokio::test]
 async fn a_kept_root_is_refused_when_the_next_release_changes_its_cid_pin() {
     let dep_v1 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v1")]);
-    let dep_cid = bundle_cid_of(&dep_v1);
+    let dep_cid = recorded_member_cid("dep", &dep_v1);
     let root = pack_manifest(
         &explicit_requirement("root", "dep", &dep_cid),
         &[("payload.bin", b"root")],
@@ -3522,7 +3523,10 @@ async fn a_kept_root_is_refused_when_the_next_release_changes_its_cid_pin() {
     .await
     .expect_err("a kept root accepted a dependency whose bundle CID changed")
     .to_string();
-    assert!(error.contains("bundle_cid_mismatch"), "{error}");
+    assert!(
+        error.contains("bundle_requirement_mismatch") && error.contains(&dep_cid),
+        "{error}"
+    );
     assert_eq!(
         fs::read(home.data.join("capsules/dep/payload.bin")).unwrap(),
         installed
@@ -3538,7 +3542,7 @@ async fn a_kept_root_is_refused_when_the_next_release_changes_its_cid_pin() {
 async fn a_cli_update_refuses_a_kept_root_whose_cid_pin_changed() {
     let dep_v1 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v1")]);
     let root = pack_manifest(
-        &explicit_requirement("root", "dep", &bundle_cid_of(&dep_v1)),
+        &explicit_requirement("root", "dep", &recorded_member_cid("dep", &dep_v1)),
         &[("payload.bin", b"root")],
     );
     let (home, admission, _) = signed_closure_with_seed(
@@ -3585,7 +3589,9 @@ async fn a_cli_update_refuses_a_kept_root_whose_cid_pin_changed() {
         .expect_err("the CLI update kept a root whose dependency's bundle CID changed");
     let text = format!("{error:#}");
     assert!(
-        text.contains("root") && text.contains("bundle_cid_mismatch"),
+        text.contains("root")
+            && text.contains("bundle_requirement_mismatch")
+            && text.contains("dep:"),
         "{text}"
     );
     assert_eq!(
@@ -3612,7 +3618,7 @@ async fn a_cli_update_refuses_an_artifact_install_path_outside_the_stage() {
     for install_path in ["../capsules/dep", absolute.to_str().unwrap()] {
         let dep_v1 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v1")]);
         let root = pack_manifest(
-            &explicit_requirement("root", "dep", &bundle_cid_of(&dep_v1)),
+            &explicit_requirement("root", "dep", &recorded_member_cid("dep", &dep_v1)),
             &[("payload.bin", b"root")],
         );
         let tool = pack_manifest(&closure_manifest("tool", &[]), &[("payload.bin", b"tool")]);
@@ -6892,12 +6898,26 @@ async fn stored_stage_refuses_a_foreign_root_and_other_signer() {
 
 #[tokio::test]
 async fn stored_stage_admits_a_passive_explicit_cid() {
+    install_and_stage_explicit_cid(true).await;
+}
+
+#[tokio::test]
+async fn install_and_stage_refuse_the_unpacked_dependency_cid() {
+    install_and_stage_explicit_cid(false).await;
+}
+
+async fn install_and_stage_explicit_cid(use_record: bool) {
     let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
     let unpacked_dep = bundle_cid_of(&dep);
     let signed_record = recorded_member_cid("dep", &dep);
     assert_ne!(signed_record, unpacked_dep);
+    let pin = if use_record {
+        &signed_record
+    } else {
+        &unpacked_dep
+    };
     let edge = pack_manifest(
-        &explicit_requirement("edge", "dep", &signed_record),
+        &explicit_requirement("edge", "dep", pin),
         &[("payload.bin", b"page")],
     );
     let (home, admission, _) = signed_closure_with_seed(
@@ -6917,6 +6937,21 @@ async fn stored_stage_admits_a_passive_explicit_cid() {
     let resolved = pins.resolve("edge", false).unwrap();
     let row = admission.row("edge", resolved.info()).unwrap();
     let record = pins.record(&row).unwrap();
+    let dest = home.data.join("capsules/edge");
+    if use_record {
+        install_row(&home, &admission, "edge", &edge, true).await;
+        verify_installed_launch_closure(&home.data, "edge")
+            .await
+            .unwrap();
+    } else {
+        let error = extract_release_tarball(&home.data, &home.data, &edge, &dest, &row, None)
+            .await
+            .expect_err("installed a pin for the unpacked dependency");
+        let text = format!("{error:#}");
+        assert!(text.contains("bundle_requirement_mismatch"), "{text}");
+        assert!(text.contains(pin) && text.contains(&signed_dep), "{text}");
+        assert!(!dest.exists());
+    }
     let (_archive, extracted) = crate::release_closure::unpack(&edge, &row).unwrap();
     super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
     let source = tempfile::tempdir().unwrap();
@@ -6927,8 +6962,16 @@ async fn stored_stage_admits_a_passive_explicit_cid() {
     let (runtime, _hold) = runtime_on(&home.data, &[]).await;
     let staged =
         crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
-    assert!(staged.is_ok(), "{}", staged.as_ref().unwrap_err());
-    assert_eq!(staged.unwrap().cid, cid);
+    if use_record {
+        assert_eq!(crate::stage_cmd::bundle_cid(&dest).unwrap(), cid);
+        assert_eq!(staged.unwrap().cid, cid);
+    } else {
+        let error = staged.expect_err("staged a pin for the unpacked dependency");
+        assert_eq!(error.code(), "bundle_requirement_mismatch", "{error}");
+        let text = error.to_string();
+        assert!(text.contains(pin) && text.contains(&signed_dep), "{text}");
+        assert!(store_absent(&home.data));
+    }
     assert!(crate::provider_install::pending(&home.data)
         .unwrap()
         .is_empty());
@@ -7243,29 +7286,33 @@ async fn stored_stage_refuses_a_deeper_explicit_cid() {
         .is_empty());
 }
 
-#[tokio::test]
-async fn stored_stage_registers_a_named_provider() {
-    let manifest = serde_json::json!({
+fn stage_provider_manifest(name: &str, scheme: &str) -> serde_json::Value {
+    serde_json::json!({
         "schema": "elastos.capsule/v1",
-        "name": "edge",
+        "name": name,
         "version": "0.1.0",
         "role": "provider",
         "type": "native-provider",
         "execution": "native-provider",
         "runtime_abi": "elastos.provider-stdio/v1",
         "entrypoint": "payload.bin",
-        "provides": "elastos://example/*",
-        "asks": [{"resource": "elastos://example/probe", "actions": ["read"]}],
+        "provides": format!("elastos://{scheme}/*"),
+        "asks": [{"resource": format!("elastos://{scheme}/probe"), "actions": ["read"]}],
         "authority": {
             "reason": "Serve the example fixture",
             "capabilities": [{
-                "resource": "elastos://example/*",
+                "resource": format!("elastos://{scheme}/*"),
                 "actions": ["read"],
                 "operations": ["get"]
             }],
             "audit_events": ["example.read"]
         }
-    });
+    })
+}
+
+#[tokio::test]
+async fn stored_stage_registers_a_named_provider() {
+    let manifest = stage_provider_manifest("edge", "example");
     let edge = pack_manifest(&manifest, &[("payload.bin", b"provider")]);
     let (home, admission, _) =
         signed_closure_with_seed(&[("edge".into(), edge.clone())], &[], &[], Some([71; 32]));
@@ -7306,6 +7353,59 @@ async fn stored_stage_registers_a_named_provider() {
     assert_eq!(pending[0].bundle_cid, cid);
     assert_eq!(pending[0].publisher_did, record.signer_did);
     assert_eq!(pending[0].scheme, "example");
+}
+
+#[tokio::test]
+async fn stored_stage_accepts_another_provider_when_a_grant_has_no_platform_row() {
+    use crate::bundle_admission::{admit_bundle_manifest, walk_folder, BUNDLE_WALK_BUDGET};
+    use crate::provider_install as install;
+
+    let prior = stage_provider_manifest("stranger", "prior");
+    let edge = stage_provider_manifest("edge", "example");
+    let archives = [
+        (
+            "stranger".into(),
+            pack_manifest(&prior, &[("payload.bin", b"old")]),
+        ),
+        (
+            "edge".into(),
+            pack_manifest(&edge, &[("payload.bin", b"new")]),
+        ),
+    ];
+    let (home, admission, _) = signed_closure_with_seed(&archives, &[], &[], Some([71; 32]));
+    let pins = admission.pins.as_ref().unwrap();
+    assert!(pins.component("stranger").is_some());
+    assert!(pins.resolve("stranger", false).is_err());
+
+    // The stored grant predates the release that dropped this platform.
+    let key = fixture_key(&home.data);
+    let publisher = crate::crypto::encode_signing_key_did(&key);
+    let old = tempfile::tempdir().unwrap();
+    fs::write(old.path().join("capsule.json"), prior.to_string()).unwrap();
+    fs::write(old.path().join("payload.bin"), b"old").unwrap();
+    let old_cid = sign_slot(&home.data, old.path(), &key);
+    let walked = walk_folder(old.path(), BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = admit_bundle_manifest(&walked.bundle).unwrap();
+    install::record_staged_provider(&home.data, &old_cid, &publisher, &admitted.surface).unwrap();
+    crate::api::gateway::approve_bundle_for_start_test(&home.data, &old_cid).await;
+
+    let row = install_row(&home, &admission, "edge", &archives[1].1, true).await;
+    let source = home.data.join(row.info().install_path.as_ref().unwrap());
+    let cid = &pins.record(&row).unwrap().bundle_cid;
+    let signature = sign_outside(&home.data, "edge.sig.json", cid, &key);
+    let (runtime, _hold) = runtime_on(&home.data, &[]).await;
+    let staged = crate::stage_cmd::stage_bundle(&runtime, &home.data, &source, &signature)
+        .await
+        .unwrap();
+    assert!(staged.files_written);
+    assert_eq!(staged.signer_did, publisher);
+    install::with_store(&home.data, false, |store| {
+        assert_eq!(store.grants[&old_cid].request.publisher_did, publisher);
+        assert_eq!(store.pending[cid].publisher_did, publisher);
+        assert!(store.replacements.is_empty());
+        Ok(((), false))
+    })
+    .unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -7394,7 +7494,7 @@ int main(void) {
 "#
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn stage_probe_source() -> &'static str {
     r#"
 #include <stdio.h>
@@ -7411,6 +7511,7 @@ int main(void) {
 "#
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn compile_stdio_probe(dir: &Path) -> Vec<u8> {
     let source = dir.join("probe.c");
     let target = dir.join("probe");
@@ -7447,7 +7548,7 @@ fn compile_stdio_probe(dir: &Path) -> Vec<u8> {
     fs::read(target).unwrap()
 }
 
-fn recorded_member_cid(name: &str, archive: &[u8]) -> String {
+pub(crate) fn recorded_member_cid(name: &str, archive: &[u8]) -> String {
     let (_home, admission, _) = signed_closure_with_seed(
         &[(name.to_owned(), archive.to_vec())],
         &[],
@@ -7491,7 +7592,9 @@ async fn start_text(data: &Path, cid: &str, extra: &[&ed25519_dalek::SigningKey]
         Err(error) => format!("{error:#}"),
     }
 }
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct RestoreGeneration(Option<std::ffi::OsString>);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Drop for RestoreGeneration {
     fn drop(&mut self) {
         match self.0.take() {
@@ -7501,6 +7604,7 @@ impl Drop for RestoreGeneration {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn claim_installed_restart(data: &Path, binary: &Path) -> String {
     use crate::install_transaction::{InstallTransaction, ReleaseFile, RestartPlan};
     let read = |path: &Path| fs::read(path).unwrap();
@@ -7538,6 +7642,7 @@ fn claim_installed_restart(data: &Path, binary: &Path) -> String {
 /// A signed release provider whose dependency is name-only stages, and the
 /// pending Inbox card starts. Start resolves that dependency from the release
 /// records, the same way staging does.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn stored_stage_starts_a_named_provider_from_the_card() {
     let _permit = crate::test_support::enter_heavy_test().await;

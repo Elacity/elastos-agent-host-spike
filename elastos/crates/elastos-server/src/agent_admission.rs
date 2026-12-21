@@ -644,8 +644,7 @@ pub(crate) mod tests {
     /// Freeze each fixture folder as a v2 release member. A manifest mutation
     /// in a signature test gets a new release record, so that test reaches the
     /// signature boundary instead of failing the installed-folder check first.
-    /// Every record is the release publisher's. A dependency pin is the store
-    /// signature the caller already wrote.
+    /// The dependency's record and detached signature name its installed folder.
     pub(crate) fn publish_agent_folders(home: &mut Fixture) {
         let publisher = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
         let mut external = serde_json::Map::new();
@@ -668,10 +667,8 @@ pub(crate) mod tests {
                     std::fs::remove_file(path).unwrap();
                 }
             }
-            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            let mut archive = tar::Builder::new(encoder);
-            archive.append_dir_all("pkg", &source).unwrap();
-            let archive = archive.into_inner().unwrap().finish().unwrap();
+            // Re-signing the host must leave the dependency's archive receipts stable.
+            let archive = crate::setup::tests::pack_tree(&source, "pkg");
             let sha = hex::encode(sha2::Sha256::digest(&archive));
             let cid = crate::setup::catalog_head_cid(&archive).unwrap();
             let info: crate::setup::PlatformInfo = serde_json::from_value(serde_json::json!({
@@ -891,8 +888,7 @@ pub(crate) mod tests {
     /// key. `dep_signer` signs the dependency bundle.
     fn host_pinning(dep_signer: u8) -> (Fixture, String) {
         let mut home = installed_agent_host(Signed::ByPublisher);
-        let scratch = tempfile::tempdir().unwrap();
-        let folder = scratch.path().join("pinned-dep");
+        let folder = home.data.join("capsules/pinned-dep");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("payload.bin"), b"pinned").unwrap();
         std::fs::write(
@@ -909,6 +905,9 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
+        // Write the release receipts before signing the dependency and pinning
+        // its installed CID in the host manifest.
+        publish_agent_folders(&mut home);
         let trust = SignatureVerifier::new();
         let walked = crate::bundle_admission::verify_bundle_closure(
             &folder,
@@ -963,8 +962,8 @@ pub(crate) mod tests {
             hex::encode(stranger.verifying_key().to_bytes())
         );
         std::fs::write(home.data.join("config.toml"), &config).unwrap();
-        crate::setup::copy_dir_recursive(&folder, &home.data.join("capsules/pinned-dep")).unwrap();
         publish_agent_folders(&mut home);
+        assert_eq!(crate::stage_cmd::bundle_cid(&folder).unwrap(), cid);
         (home, config)
     }
 

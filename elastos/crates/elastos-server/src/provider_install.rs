@@ -1,7 +1,7 @@
 //! CID-bound provider approval and confined activation.
 #[cfg(unix)]
 use crate::auth_state_files as custody;
-use crate::bundle_admission::BundleAuthoritySurface;
+use crate::bundle_admission::{stored_provider_surface, BundleAuthoritySurface};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -202,15 +202,12 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
     anyhow::ensure!(serde_json::to_vec(&serde_json::to_value(&request)?)?.len() <= MAX_REQUEST_BYTES, "install approval request exceeds the passkey request limit");
     Ok(request)
 }
-fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::AdmittedBundle> {
-    use crate::bundle_admission::{bundle_slot, BUNDLE_WALK_BUDGET};
-    use elastos_bundle_identity::checked_bundle_within;
-    let cid = cid.parse().ok()?;
-    let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
-    if bundle.cid() != cid {
-        return None;
-    }
-    crate::bundle_admission::admit_bundle_manifest(&bundle).ok()
+
+fn authority_unchanged(delta: &InstallRequest) -> bool {
+    delta.scheme.is_empty()
+        && delta.operations.is_empty()
+        && delta.asks.is_empty()
+        && delta.rights.is_empty()
 }
 fn bound_text(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
@@ -297,13 +294,13 @@ fn compute_update_card(
     old_request: &InstallRequest,
 ) -> anyhow::Result<InstallRequest> {
     let mut delta = added_asks(request, old_request);
-    let Some(new) = stored_provider(data, &request.bundle_cid) else {
+    let Some(new) = stored_provider_surface(data, &request.bundle_cid)? else {
         anyhow::bail!("updated provider bundle missing");
     };
-    let Some(old) = stored_provider(data, &old_request.bundle_cid) else {
+    let Some(old) = stored_provider_surface(data, &old_request.bundle_cid)? else {
         anyhow::bail!("previous provider bundle missing");
     };
-    delta.rights = added_rights(&new.surface, &old.surface);
+    delta.rights = added_rights(&new.admitted.surface, &old.admitted.surface);
     Ok(delta)
 }
 
@@ -372,31 +369,31 @@ pub(crate) fn stage_provider<T>(
         // `replacements` would leave that cutover unsettled: reconcile skips
         // the library, the next same-name library cannot stage, and
         // `watch_updates` keeps polling the successor.
-        let prior = if kind == crate::bundle_admission::BundleKind::CarrierLibrary {
-            None
-        } else {
-            name.and_then(|name| {
-                store.grants.iter().find_map(|(old_cid, grant)| {
-                    if grant.request.publisher_did != publisher {
-                        return None;
-                    }
-                    let bundle = stored_provider(data, &grant.request.bundle_cid)?;
-                    if bundle.manifest.name != name || bundle.kind != kind {
-                        return None;
-                    }
-                    Some((old_cid.clone(), grant.clone(), bundle.surface))
-                })
-            })
-        };
-        if let Some((old, mut grant, previous_surface)) = prior {
+        let name = name.filter(|_| kind != crate::bundle_admission::BundleKind::CarrierLibrary);
+        let mut prior = None;
+        if let Some(name) = name {
+            for (old_cid, grant) in &store.grants {
+                if grant.request.publisher_did != publisher {
+                    continue;
+                }
+                let Some(bundle) = stored_provider_surface(data, &grant.request.bundle_cid)? else {
+                    continue;
+                };
+                if bundle.admitted.manifest.name == name && bundle.admitted.kind == kind {
+                    prior = Some((old_cid.clone(), grant.clone(), bundle));
+                    break;
+                }
+            }
+        }
+        if let Some((old, mut grant, previous)) = prior {
             verify_signed_grant(data, &old, &grant)
                 .context("provider_install_approval_invalid")?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
             ensure_scheme_free(data, store, &request, Some(kind))?;
             let mut delta = added_asks(&request, &grant.request);
-            delta.rights = added_rights(surface, &previous_surface);
-            if delta.scheme.is_empty() && delta.operations.is_empty() && delta.asks.is_empty() && delta.rights.is_empty() {
+            delta.rights = added_rights(surface, &previous.admitted.surface);
+            if authority_unchanged(&delta) && previous.approval_may_move {
                 grant.request = request.clone();
                 let mut event = grant.signed_approval.take().context("missing approval")?;
                 event.challenge_id = Some(cid.into()); event.reason = serde_json::to_string(&request)?;
@@ -406,7 +403,15 @@ pub(crate) fn stage_provider<T>(
                 validate_approval_capacity(store)?;
                 return Ok((persist()?, true));
             }
-            store.update_cards.insert(cid.into(), delta);
+            // Unchanged authority has an empty delta. A superseded provider
+            // still needs a fresh approval, so the Inbox card is the full
+            // request. A changed authority keeps only the added authority.
+            let card = if authority_unchanged(&delta) {
+                request.clone()
+            } else {
+                delta
+            };
+            store.update_cards.insert(cid.into(), card);
         } else {
             ensure_scheme_free(data, store, &request, Some(kind))?;
         }
@@ -536,7 +541,11 @@ pub(crate) fn ensure_scheme_free(
     kind: Option<crate::bundle_admission::BundleKind>,
 ) -> anyhow::Result<()> {
     use crate::bundle_admission::BundleKind::CarrierLibrary;
-    let library = |cid: &str| stored_provider(data, cid).is_some_and(|b| b.kind == CarrierLibrary);
+    // A bundle whose surface cannot be read is not taken for a library, so it
+    // still holds its scheme.
+    let library = |cid: &str| {
+        matches!(stored_provider_surface(data, cid), Ok(Some(b)) if b.admitted.kind == CarrierLibrary)
+    };
     // A Carrier library claims no registry scheme (Slice 8 owns library load), so a
     // later library is a new install: another library never holds a scheme against it.
     let requester_is_library =
@@ -1712,7 +1721,9 @@ pub(crate) async fn start_approved_provider_bundle_within(
     budget: elastos_bundle_identity::Budget,
 ) -> anyhow::Result<ApprovedProviderStart> {
     use crate::bundle_admission::{self, BundleKind};
-    use elastos_bundle_identity::{LabCid, MANIFEST_FILE};
+    use elastos_bundle_identity::LabCid;
+    #[cfg(not(unix))]
+    use elastos_bundle_identity::MANIFEST_FILE;
     use sha2::{Digest, Sha256};
     static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
     let mut held = lock_lifecycle(data_dir).await?;
@@ -1742,36 +1753,39 @@ pub(crate) async fn start_approved_provider_bundle_within(
         (&trust, &set),
     )?;
     #[cfg(unix)]
-    let release_pins = crate::setup::installed_launch_release_pins(data_dir)
-        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
-    #[cfg(unix)]
-    let admitted = match release_pins.as_deref() {
-        Some(pins) => bundle_admission::admit_capsule(
+    let admitted = {
+        let pins = crate::setup::installed_launch_release_pins(data_dir)
+            .map_err(bundle_admission::stage_release_refusal)?;
+        // A release binds the root and signer before reporting its kind.
+        // A standalone program is refused before opening its dependencies.
+        if pins.is_none() && walked.bundle.manifest_role() != "provider" {
+            return Err(ProviderBundleKindMismatch.into());
+        }
+        bundle_admission::admit_capsule(
             data_dir,
             bundle_admission::CapsuleSource::Supplied(&signed),
             bundle_admission::AdmissionPolicy::Store {
                 trust: (&trust, &set),
-                pins: Some(pins),
+                pins: pins.as_deref(),
             },
             bundle_admission::budget_after(budget, &walked.report),
             data_dir,
         )
         .await?
         .provider
-        .ok_or(ProviderBundleKindMismatch)?,
-        None => bundle_admission::admit_bundle_manifest(&walked.bundle)?,
+        .ok_or(ProviderBundleKindMismatch)?
     };
     #[cfg(not(unix))]
     let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
     if admitted.kind != BundleKind::Provider {
         return Err(ProviderBundleKindMismatch.into());
     }
-    let manifest_bytes = walked
-        .bundle
-        .entry(MANIFEST_FILE)
-        .context("provider manifest missing")?;
-    #[cfg(unix)]
-    if release_pins.is_none() {
+    #[cfg(not(unix))]
+    {
+        let manifest_bytes = walked
+            .bundle
+            .entry(MANIFEST_FILE)
+            .context("provider manifest missing")?;
         bundle_admission::admit_pinned_closure(
             &cid,
             &admitted.manifest.name,
@@ -1782,16 +1796,6 @@ pub(crate) async fn start_approved_provider_bundle_within(
         )
         .await?;
     }
-    #[cfg(not(unix))]
-    bundle_admission::admit_pinned_closure(
-        &cid,
-        &admitted.manifest.name,
-        manifest_bytes,
-        (&trust, &set),
-        bundle_admission::budget_after(budget, &walked.report),
-        data_dir,
-    )
-    .await?;
     drop(trust);
     let cid = cid.to_string();
     let expected =
@@ -3043,24 +3047,78 @@ mod startup_wiring_tests {
             include_str!("provider_install.rs"),
             "pub(crate) async fn start_approved_provider_bundle_within(",
         );
-        let closure = body.find("admit_pinned_closure(").expect("closure");
-        let release = body.find("admit_capsule(").expect("release admission");
+        let cid = body.find("provider_bundle_cid_mismatch").expect("slot CID");
+        let signed = body.find("signed_bundle(").expect("signature");
+        assert_eq!(body.matches("signed_bundle(").count(), 1);
+        assert!(!body.contains("check_bundle_signature("));
         let launch = body.find("installed_launch_release_pins(").expect("launch");
         assert!(!body.contains("installed_stage_release_pins("));
+        let kind = body.find("manifest_role()").expect("kind");
+        let unix_closure = body.find("admit_capsule(").expect("unix closure");
+        let pinned_closure = body
+            .find("admit_pinned_closure(")
+            .expect("non-unix closure");
         let unlock_trust = body.find("drop(trust)").expect("release trust guard");
+        let digest = body.find("Sha256::digest(").expect("executable digest");
         let lock_running = body
             .find("running_bundle_providers.lock()")
             .expect("running lock");
+        let approval = body.find("verify_approval(").expect("approval");
         let claim = body.find("claim_scheme_before_spawn(").expect("claim");
         let spawn = body.find("spawn_confined(").expect("spawn");
         assert!(
-            closure < unlock_trust
-                && release < unlock_trust
-                && launch < unlock_trust
-                && unlock_trust < lock_running
-                && lock_running < claim
+            cid < signed
+                && signed < launch
+                && launch < kind
+                && kind < unix_closure
+                && unix_closure < pinned_closure
+                && pinned_closure < unlock_trust
+                && unlock_trust < digest
+                && digest < lock_running
+                && lock_running < approval
+                && approval < claim
                 && claim < spawn
         );
+    }
+
+    #[test]
+    fn stored_surface_compares_and_does_not_launch() {
+        let text = include_str!("bundle_admission.rs");
+        let start = text.find("fn stored_provider_surface(").expect("surface");
+        let end = text[start..]
+            .find("const MODULE_RECORD_FILE")
+            .expect("record");
+        let body = &text[start..start + end];
+        assert!(body.contains("admit_staged_release_provider("));
+        assert!(body.contains("admit_bundle_manifest("));
+        assert!(body.contains(".record("));
+        assert!(body.contains("approval_may_move: false"));
+        assert!(!body.contains("admit_capsule("));
+        assert!(!body.contains("close_release("));
+    }
+
+    #[test]
+    fn signed_release_stage_fails_closed_off_unix() {
+        let text = include_str!("bundle_admission.rs");
+        let body = source_fn(text, "pub(crate) async fn close_staged_bundle(");
+        let gate = body
+            .find("non_unix_installed_release_blocks_stage(")
+            .expect("release guard");
+        let plain = body.find("staged_without_release(").expect("plain stage");
+        assert!(gate < plain, "a signed release is staged before it is seen");
+        let guard = source_fn(
+            text,
+            "pub(crate) fn non_unix_installed_release_blocks_stage(",
+        );
+        let source = guard
+            .find("installed_release_source(")
+            .expect("release source");
+        let arm = &guard[source..];
+        assert!(arm.contains("Ok(None)"));
+        assert!(arm.contains("Ok(Some(_))"));
+        assert!(arm.contains("Err(error)"));
+        assert!(arm.contains("BundleRefusal::Store"));
+        assert!(arm.contains("Signed capsule staging is unavailable"));
     }
 
     #[test]
