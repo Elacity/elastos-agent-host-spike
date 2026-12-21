@@ -524,6 +524,23 @@ impl ChainResolver {
         Ok(self.sampled())
     }
 
+    /// Ends every open chain request at once by replacing the helper that
+    /// holds it. Callers that meet here share one restart.
+    pub(super) async fn replace_now(&self, host: &ProviderBridge) -> Result<(), BridgeError> {
+        let seen = self.generation();
+        let live = self.live();
+        live.as_deref()
+            .unwrap_or(host)
+            .abandon_child_for_restart()
+            .await;
+        let prepared = super::os_entry::prepare_executable(&self.inputs.binary).await;
+        let _lock = self.restart.lock().await;
+        if self.off.load(Ordering::Acquire) || self.generation() != seen {
+            return Ok(());
+        }
+        self.restart_once(host, prepared).await
+    }
+
     fn needs_restart(&self) -> Result<bool, BridgeError> {
         if self.off.load(Ordering::Acquire) {
             return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
@@ -536,7 +553,7 @@ impl ChainResolver {
         (self.live(), self.generation())
     }
 
-    fn live(&self) -> Option<Arc<ProviderBridge>> {
+    pub(super) fn live(&self) -> Option<Arc<ProviderBridge>> {
         self.replacement
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -1136,6 +1153,56 @@ mod tests {
             let after = networks(&started.bridge).await.unwrap();
             assert_eq!(after["status"], "ok", "{after}");
             assert_eq!(started.bridge.chain_resolver_restarts(), 2);
+            started.bridge.shutdown().await.unwrap();
+        }
+
+        /// The owner withdraws an address: the open request ends with its
+        /// connection, and one clean helper answers what is still allowed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ending_chain_requests_replaces_the_helper_once() {
+            let _lock = tests_lock().lock().await;
+            let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", source.local_addr().unwrap());
+            let started = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let row = |id: &str, url: &str| {
+                serde_json::json!({"id":id, "display_name":id, "kind":"evm_json_rpc", "chain_id":1,
+                    "native_symbol":"T", "provider":"operator", "mainnet":false, "rpc_url":url})
+            };
+            let init = serde_json::json!({"op":"init", "config":{"networks":[row("slow", &url)]}});
+            let ready = started.bridge.send_raw(&init).await.unwrap();
+            assert_eq!(ready["status"], "ok", "{ready}");
+            assert_eq!(started.bridge.chain_addresses(Some("slow")), [url.clone()]);
+            assert_eq!(started.bridge.chain_addresses(None), [url]);
+            assert!(started.bridge.chain_addresses(Some("other")).is_empty());
+
+            let bridge = Arc::clone(&started.bridge);
+            let open = tokio::spawn(async move {
+                bridge
+                    .send_raw(&serde_json::json!({"op":"block_number", "network":"slow"}))
+                    .await
+            });
+            let (mut held, _) = tokio::task::spawn_blocking(move || source.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            held.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let (left, right) = tokio::join!(
+                started.bridge.end_chain_requests(),
+                started.bridge.end_chain_requests()
+            );
+            left.unwrap();
+            right.unwrap();
+            assert!(open.await.unwrap().is_err());
+            // The kernel closed the helper's connection: the read reaches its end.
+            let ended = tokio::task::spawn_blocking(move || {
+                std::io::Read::read_to_end(&mut held, &mut Vec::new())
+            });
+            ended.await.unwrap().unwrap();
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            let after = networks(&started.bridge).await.unwrap();
+            assert_eq!(after["data"]["networks"][0]["id"], "slow", "{after}");
+            assert_eq!(started.bridge.chain_addresses(None).len(), 1);
             started.bridge.shutdown().await.unwrap();
         }
 

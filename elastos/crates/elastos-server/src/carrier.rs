@@ -1380,6 +1380,21 @@ enum TrustedSourceBootstrapRefresh {
     Fresh(String),
 }
 
+/// The signed gateways of this source whose hosts the owner allows now.
+fn allowed_source_gateways(data_dir: &Path, source: &TrustedSource) -> Result<Vec<url::Url>> {
+    let publisher = source.publisher_node_id.parse::<iroh::PublicKey>()?;
+    let mut entries = web_gateway_policy::load_from_data_dir(data_dir)?;
+    let gateways = normalize_gateways(&source.gateways);
+    entries.retain(|entry| {
+        let origin = entry.origin.as_str().trim_end_matches('/');
+        let named = gateways.iter().any(|g| origin.eq_ignore_ascii_case(g));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let named = named && crate::carrier_www::check_allowed(data_dir, &entry.origin).is_ok();
+        named && did_to_public_key(&entry.gateway_did) == Some(publisher)
+    });
+    Ok(entries.into_iter().map(|entry| entry.origin).collect())
+}
+
 async fn refresh_trusted_source_replica_ticket(
     data_dir: &std::path::Path,
     holder_did: &str,
@@ -1397,6 +1412,11 @@ async fn refresh_trusted_source_replica_ticket(
     let Some(source) = config.source_named(Some(source_name.as_str())).cloned() else {
         return TrustedSourceBootstrapRefresh::NotConfigured;
     };
+    // With no gateway the owner allowed there was nothing to ask, so the read
+    // that failed stays retryable. A changed list is still a refusal.
+    if allowed_source_gateways(data_dir, &source).is_ok_and(|gateways| gateways.is_empty()) {
+        return TrustedSourceBootstrapRefresh::NotConfigured;
+    }
     let Some(live) = live_source_bootstrap_ticket(data_dir, &source).await else {
         return TrustedSourceBootstrapRefresh::Rejected;
     };
@@ -24056,6 +24076,34 @@ pub(crate) mod tests {
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].0, "kept.invalid");
         assert_eq!(refused[0].1, HostNotAllowed);
+        Ok(())
+    }
+
+    /// A read that failed on the way stays retryable when the owner allowed no
+    /// gateway to refresh from. Only a list that was changed is a refusal.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web1_refresh_without_an_allowed_gateway_is_not_a_refusal() -> Result<()> {
+        use crate::carrier_www::set_policy;
+        use TrustedSourceBootstrapRefresh::{Current, NotConfigured, Rejected};
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let source = web1_publisher(home).await;
+        let (ticket, did) = (
+            source.connect_ticket.clone(),
+            trusted_source_replica_did(&source).unwrap(),
+        );
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        sources.sources.push(source);
+        crate::sources::save_trusted_sources(home, &sources)?;
+        let refresh = || refresh_trusted_source_replica_ticket(home, &did, &ticket);
+        assert!(matches!(refresh().await, NotConfigured));
+        set_policy(home, true, Some(vec!["other.example".into()]))?;
+        assert!(matches!(refresh().await, NotConfigured));
+        set_policy(home, true, Some(vec!["localhost".into()]))?;
+        assert!(matches!(refresh().await, Current));
+        std::fs::write(home.join("carrier/web-gateway-policy.sig.json"), b"{}")?;
+        assert!(matches!(refresh().await, Rejected));
         Ok(())
     }
 

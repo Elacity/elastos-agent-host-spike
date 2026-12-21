@@ -247,6 +247,8 @@ fn build_http_client(
 ) -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .use_preconfigured_tls(tls_config)
+        // Runtime allowed the configured address, not one an answer names.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .expect("chain-provider HTTP client should initialize")

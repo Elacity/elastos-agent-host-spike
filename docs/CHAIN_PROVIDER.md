@@ -146,6 +146,15 @@ log them. The helper does not read them from its own environment. Capsules
 still never receive that URL or those credentials. `BITCOIN_REST_URL` in the
 same environment overrides the default Bitcoin REST backend the same way.
 
+A Home asks no chain address until its owner allows it. Runtime checks every
+host a request can reach against the list in System > Models > Web access, and
+refuses the request with `carrier_www_unavailable` before the helper sees it. A
+paid-content request also needs every host in its `evidence_rpc_urls`. A
+loopback node counts as an address too. The helper follows no redirect. When the
+owner removes a host, Runtime replaces the helper, which ends the open request
+and its connection. `elastos run chain-provider` serves no apps and has no owner to
+ask: the operator who starts it chooses its addresses.
+
 Additional local nodes should be added behind the same provider contract:
 
 - ELA mainchain node

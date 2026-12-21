@@ -180,6 +180,26 @@ fn evm_rpc_caps_a_long_retry_after_and_stops_after_two_retries() {
     );
 }
 
+/// Runtime allowed the configured address. An answer must not name another.
+#[test]
+fn a_redirect_is_an_error_and_its_address_is_never_asked() {
+    let (elsewhere, other) = spawn_scripted_rpc_server(vec![chain_id_reply()]);
+    let (url, counter) =
+        spawn_scripted_rpc_server(vec![ScriptedReply::Redirect(elsewhere.clone()); 2]);
+    let provider = rate_limited_provider(url);
+    let mut network = esc_network(&provider);
+    assert_eq!(
+        error_code_of(provider.evm_rpc(&network, "eth_chainId", json!([]))),
+        "upstream_http_error"
+    );
+    network.kind = ChainKind::BitcoinRest;
+    assert!(provider
+        .backend_get_text(&network, "blocks/tip/height")
+        .is_err());
+    assert_eq!(requests(&counter), 2);
+    assert_eq!(requests(&other), 0);
+}
+
 #[test]
 fn evm_rpc_does_not_retry_errors_other_than_429() {
     let (url, counter) = spawn_scripted_rpc_server(vec![ScriptedReply::Status(503)]);

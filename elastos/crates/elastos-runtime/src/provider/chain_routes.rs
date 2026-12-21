@@ -1,6 +1,6 @@
 use super::chain_resolver::PROTECTED;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 const BASE: &str = "base-mainnet";
 const BTC: &str = "btc-mainnet";
 const EVM: &str = "evm_json_rpc";
@@ -22,8 +22,15 @@ pub(super) struct ChainRouteState {
     full: bool,
     replaced: BTreeMap<String, (String, String)>,
     overrides: BTreeMap<&'static str, String>,
+    published: BTreeMap<String, String>,
 }
 impl ChainRouteState {
+    /// The accepted address of one network, or of every network.
+    pub(super) fn addresses(&self, network: Option<&str>) -> Vec<String> {
+        let named = |id: &&String| network.is_none_or(|n| n == id.as_str());
+        let rows = self.published.iter().filter(|(id, _)| named(id));
+        rows.map(|(_, url)| url.clone()).collect()
+    }
     pub(super) fn accept(&mut self, config: &Value, settings: &Value, reply: &Value) -> Option<()> {
         if reply["status"] != "ok" {
             return Some(());
@@ -55,13 +62,14 @@ impl ChainRouteState {
             }
         }
         let routes = &reply["data"]["routes"];
-        let mut seen = BTreeSet::new();
+        next.published.clear();
         for row in routes.as_array().filter(|r| r.len() <= 256)? {
             let id = row["network_id"].as_str()?;
             let url = normalized(row["url"].as_str().filter(|s| s.len() <= 4096)?);
             (row["index"] == 0 && row["source"] == json!({"kind":"network"})).then_some(())?;
-            (seen.insert(id) && !url.is_empty()).then_some(())?;
             next.permits(id, row["kind"].as_str()?, url).then_some(())?;
+            let first = next.published.insert(id.into(), url.into()).is_none();
+            (first && !url.is_empty()).then_some(())?;
         }
         *self = next;
         Some(())
@@ -172,5 +180,8 @@ mod tests {
         state.accept(&config, &Value::Null, &ok).unwrap();
         state.accept(&Value::Null, &Value::Null, &ok).unwrap();
         assert!(state.permits(BASE, EVM, NEW));
+        assert_eq!(state.addresses(Some(BASE)), [NEW]);
+        assert_eq!(state.addresses(None), [NEW]);
+        assert!(state.addresses(Some(BTC)).is_empty());
     }
 }

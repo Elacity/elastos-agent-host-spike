@@ -354,6 +354,8 @@ pub(super) enum ScriptedReply {
     RateLimited(Option<&'static str>),
     /// Any other non-success HTTP status.
     Status(u16),
+    /// HTTP 307, which asks the client to send the same request elsewhere.
+    Redirect(String),
     /// A JSON-RPC answer to a request that must carry this method and params.
     Rpc(&'static str, Value, RpcReply),
     /// A 200 answer with this exact JSON body, request not inspected (batches).
@@ -380,6 +382,10 @@ fn write_scripted_reply(stream: &mut std::net::TcpStream, body: &[u8], reply: Sc
         }
         ScriptedReply::Status(code) => {
             write_http_reply(stream, &format!("{code} Scripted"), "", "{}");
+        }
+        ScriptedReply::Redirect(url) => {
+            let extra = format!("Location: {url}\r\n");
+            write_http_reply(stream, "307 Temporary Redirect", &extra, "");
         }
         ScriptedReply::Rpc(method, params, reply) => {
             let rpc: Value = serde_json::from_slice(body).unwrap();

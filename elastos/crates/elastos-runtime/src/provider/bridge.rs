@@ -1845,6 +1845,26 @@ impl ProviderBridge {
             .map(|resolver| resolver.restart_plan())
     }
 
+    /// The addresses the live chain helper may contact for `network`, or for
+    /// every network, as accepted by `chain_routes`.
+    pub fn chain_addresses(&self, network: Option<&str>) -> Vec<String> {
+        let live = self.chain_resolver().and_then(|r| r.live());
+        let routes = &live.as_deref().unwrap_or(self).tail.chain_routes;
+        routes.as_ref().map_or_else(Vec::new, |routes| {
+            let routes = routes.lock().unwrap_or_else(|err| err.into_inner());
+            routes.addresses(network)
+        })
+    }
+
+    /// Ends every chain request in progress, with its connection, and starts
+    /// a clean helper. Other helpers have no replacement plan and are left.
+    pub async fn end_chain_requests(&self) -> Result<(), BridgeError> {
+        match self.chain_resolver() {
+            Some(resolver) => resolver.replace_now(self).await,
+            None => Ok(()),
+        }
+    }
+
     /// Kill the forked helper without a protocol shutdown. A call that is
     /// already on the pipe then ends, and the caller retries.
     pub(super) async fn abandon_child_for_restart(&self) {

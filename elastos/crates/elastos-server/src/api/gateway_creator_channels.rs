@@ -271,6 +271,7 @@ pub(in crate::api::gateway) async fn fetch_creator_channels(
     }
     let payload = CREATOR_CHANNEL_DIRECTORY
         .post_graphql(
+            data_dir,
             CREATOR_CHANNELS_QUERY,
             serde_json::json!({
                 "query": { "access": creator_channels_access_filter(creator) },

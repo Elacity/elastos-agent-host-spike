@@ -470,6 +470,11 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/chain_web_access.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/collaboration_discovery_runtime.rs",
       "name": "elacitylabs",
       "slice": 2

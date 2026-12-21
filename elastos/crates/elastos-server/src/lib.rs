@@ -27,6 +27,8 @@ pub mod carrier_service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod carrier_www;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod chain_web_access;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use carrier_www::set_policy as set_carrier_www_policy;
 pub mod collaboration_carrier;
 pub mod collaboration_config;

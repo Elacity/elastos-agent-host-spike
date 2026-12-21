@@ -1155,6 +1155,20 @@ fn rows() -> Vec<HeldRow> {
         mark("home-own", "Home network identity", "Home", "Carrier exit signs with this device"),
     ),
     row(
+        "elastos-server/src/carrier_web_gateway_policy.rs",
+        "load_section",
+        "load_existing_did",
+        1,
+        mark("home-own", "device DID", "Home", "Home accepts only a web gateway list signed by this device"),
+    ),
+    row(
+        "elastos-server/src/carrier_web_gateway_policy.rs",
+        "signed_with_trusted_gateways",
+        "load_existing_did",
+        1,
+        mark("home-own", "device key", "Home owner", "Home signs its trusted gateways after the owner's passkey allows their hosts in System"),
+    ),
+    row(
         "elastos-server/src/collaboration_presence_grant.rs",
         "set_presence_grant",
         "capability_manager.grant",

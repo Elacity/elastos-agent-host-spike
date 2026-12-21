@@ -792,7 +792,29 @@ fn approved_market_directory() -> tempfile::TempDir {
     MARKET_DIRECTORY
         .store_policy(dir.path(), "principal-directory-test", 1)
         .unwrap();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    crate::carrier_www::set_policy(dir.path(), true, Some(vec!["127.0.0.1".into()])).unwrap();
     dir
+}
+
+/// An approved source is still asked only at an address on the owner's web
+/// access list.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn test_directory_needs_its_address_on_the_web_access_list() {
+    let (endpoint, accepted) =
+        spawn_directory_server(vec![DirectoryReply::Answer(200, DIRECTORY_CATALOG_ANSWER)]).await;
+    let dir = approved_market_directory();
+    crate::carrier_www::set_policy(dir.path(), true, Some(vec!["other.example".into()])).unwrap();
+    let ask = || fetch_market_catalog_at(dir.path(), &[], &endpoint, short_directory_timeouts());
+    let error = ask().await.expect_err("the address is not on the list");
+    assert!(error
+        .to_string()
+        .contains("does not allow web access to 127.0.0.1"));
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    crate::carrier_www::set_policy(dir.path(), true, Some(vec!["127.0.0.1".into()])).unwrap();
+    ask().await.expect("the owner allowed the address");
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// R49: a read whose first request dies in transport -- here it times out,

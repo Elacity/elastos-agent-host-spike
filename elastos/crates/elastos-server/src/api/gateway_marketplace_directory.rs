@@ -467,6 +467,7 @@ pub(in crate::api::gateway) async fn fetch_market_catalog_at(
     MARKET_DIRECTORY.validate_source(data_dir)?;
     let payload = MARKET_DIRECTORY
         .post_graphql_at(
+            data_dir,
             endpoint,
             MARKET_CATALOG_QUERY,
             serde_json::json!({
@@ -882,6 +883,7 @@ pub(in crate::api::gateway) async fn fetch_market_channels(
     MARKET_DIRECTORY.validate_source(data_dir)?;
     let payload = MARKET_DIRECTORY
         .post_graphql(
+            data_dir,
             MARKET_CHANNELS_QUERY,
             serde_json::json!({
                 "query": {},
