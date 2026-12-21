@@ -1,3 +1,10 @@
+use std::path::{Path, PathBuf};
+
+pub fn run_capsule_init(name: String, dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let parent = dir.as_deref().unwrap_or_else(|| Path::new("."));
+    elastos_server::init::init_bus2_capsule_in(parent, &name)
+}
+
 pub fn run_init(name: String, capsule_type: String) -> anyhow::Result<()> {
     match capsule_type.as_str() {
         "wasm" => elastos_server::init::init_capsule(&name)?,
@@ -15,6 +22,138 @@ pub fn run_init(name: String, capsule_type: String) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    const CHILD: &str = "ELASTOS_TEST_CAPSULE_INIT_CHILD";
+
+    // One child owns the working directory. Keep optional compiler probes
+    // off PATH and reap the child before the temporary directory is removed.
+    async fn run_init_child(dir: &Path, test: &str) -> Result<String, &'static str> {
+        let log = dir.join("stdout");
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([test, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env("PATH", dir)
+            .current_dir(dir)
+            .stdout(std::fs::File::create(&log).unwrap())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().unwrap();
+        let Ok(status) = tokio::time::timeout(Duration::from_secs(30), child.wait()).await else {
+            #[cfg(unix)]
+            {
+                use nix::sys::signal::{killpg, Signal};
+                let group = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+                let _ = killpg(group, Signal::SIGKILL);
+            }
+            let _ = child.start_kill();
+            child.wait().await.unwrap();
+            return Err("capsule init child exceeded 30 seconds");
+        };
+        let stdout = std::fs::read_to_string(log).unwrap();
+        assert!(status.unwrap().success(), "{stdout}");
+        Ok(stdout)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capsule_init_child_timeout() {
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(31));
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let result =
+            run_init_child(temp.path(), "init_cmd::tests::capsule_init_child_timeout").await;
+        assert_eq!(
+            result.unwrap_err(),
+            "capsule init child exceeded 30 seconds"
+        );
+    }
+
+    #[tokio::test]
+    async fn capsule_init_cli_parses_and_scaffolds_bus2_project() {
+        use clap::Parser;
+
+        let cli = crate::Cli::try_parse_from(["elastos", "capsule", "init", "hello"]);
+        assert!(cli.is_ok(), "{}", cli.err().unwrap());
+        let launch = crate::Cli::try_parse_from(["elastos", "capsule", "my-app"]).unwrap();
+        assert!(matches!(
+            launch.command,
+            Some(crate::Commands::Capsule { command: None, name: Some(name), .. })
+                if name == "my-app"
+        ));
+
+        if std::env::var_os(CHILD).is_some() {
+            // Keep the three large CLI futures off the test thread's stack.
+            let run = |cli| Box::pin(crate::run_cli(cli));
+            run(cli.unwrap()).await.unwrap();
+            let custom = || {
+                crate::Cli::try_parse_from([
+                    "elastos",
+                    "capsule",
+                    "init",
+                    "hello",
+                    "--dir",
+                    "Sam's apps",
+                ])
+                .unwrap()
+            };
+            run(custom()).await.unwrap();
+            let error = run(custom()).await.unwrap_err();
+            assert_eq!(error.to_string(), "Directory 'hello' already exists");
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let stdout = run_init_child(
+            temp.path(),
+            "init_cmd::tests::capsule_init_cli_parses_and_scaffolds_bus2_project",
+        )
+        .await
+        .unwrap();
+        assert!(stdout.lines().any(|line| line == "  cd hello"), "{stdout}");
+        let hint = format!(r"  cd -- 'Sam'\''s apps{}hello'", std::path::MAIN_SEPARATOR);
+        assert!(stdout.lines().any(|line| line == hint), "{stdout}");
+        for project in ["hello", "Sam's apps/hello"] {
+            let dir = temp.path().join(project);
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("capsule.json")).unwrap()).unwrap();
+            assert_eq!(manifest["name"], "hello");
+            assert_eq!(
+                manifest["bus_contract"],
+                elastos_common::ELASTOS_BUS_V2_CONTRACT
+            );
+            assert!(dir.join("Cargo.lock").is_file());
+            assert!(dir.join("wit/elastos-bus-v2.wit").is_file());
+            assert!(dir.join("src/lib.rs").is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn capsule_init_rejects_invalid_name_before_creating_parent() {
+        use clap::Parser;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("new");
+        for name in ["../escape", &"a".repeat(65)] {
+            let cli = crate::Cli::try_parse_from([
+                "elastos",
+                "capsule",
+                "init",
+                name,
+                "--dir",
+                parent.to_str().unwrap(),
+            ])
+            .unwrap();
+            assert_eq!(
+                crate::run_cli(cli).await.unwrap_err().to_string(),
+                "Capsule name must be 1-64 lowercase letters, numbers, or hyphens, without a leading or trailing hyphen"
+            );
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn init_bus2_dispatch_writes_v2_project() {
@@ -54,6 +193,49 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(temp.path().join("hello/capsule.json").is_file());
+    }
+
+    #[test]
+    fn run_init_wasm_prints_bus_v1_removal_date_and_bus2_does_not() {
+        const CHILD: &str = "ELASTOS_INIT_REMOVAL_NOTICE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let kind = std::env::var("ELASTOS_INIT_REMOVAL_NOTICE_KIND").unwrap();
+            elastos_common::with_utc_ymd_override("2027-03-30", || {
+                run_init("sample".into(), kind).unwrap();
+            });
+            return;
+        }
+        let notice = elastos_common::bus_v1_deprecation_notice();
+        let date = elastos_common::BUS_V1_REMOVAL_DATE;
+        let test = concat!(
+            "init_cmd::tests::",
+            "run_init_wasm_prints_bus_v1_removal_date_and_bus2_does_not"
+        );
+        for kind in ["wasm", "bus2"] {
+            let temp = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .env("ELASTOS_INIT_REMOVAL_NOTICE_KIND", kind)
+                .env("RUSTUP_AUTO_INSTALL", "0")
+                .current_dir(temp.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{kind}\n{stdout}\n{stderr}");
+            if kind == "wasm" {
+                assert!(stdout.lines().any(|line| line == notice), "{stdout}");
+                assert!(stdout.contains(date), "{stdout}");
+            } else {
+                assert!(stdout.lines().all(|line| line != notice), "{stdout}");
+                assert!(
+                    !stdout.contains(date),
+                    "bus2 scaffold printed {date}: {stdout}"
+                );
+            }
+            assert!(temp.path().join("sample/capsule.json").is_file());
+        }
     }
 
     #[test]

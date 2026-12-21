@@ -82,6 +82,7 @@ pub(crate) fn require_home_runtime(data_dir: &Path, sign_in_store: &Path) -> any
 pub(crate) struct AdmissionContext {
     pub(crate) members: crate::bundle_admission::SignedMembers,
     actor: String,
+    actor_did: String,
     bundle_cid: String,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
@@ -98,6 +99,10 @@ impl AdmissionContext {
         &self.actor
     }
 
+    pub(crate) fn actor_did(&self) -> &str {
+        &self.actor_did
+    }
+
     pub(crate) fn bundle_cid(&self) -> &str {
         &self.bundle_cid
     }
@@ -108,7 +113,11 @@ impl AdmissionContext {
     }
 
     /// The exact manifest and entrypoint bytes admission walked. The loader
-    /// compiles these and reads neither back from the folder.
+    /// compiles these and reads neither back from the folder. `actor_did` is
+    /// set only by `admit_launch` after `verify_agent_signing_key` opens the
+    /// sealed key and matches the recorded DID; later units bind it onto
+    /// grants. Reading it here keeps the field live in non-test builds
+    /// without panicking on the launch path.
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -117,6 +126,7 @@ impl AdmissionContext {
         Vec<u8>,
         crate::bundle_admission::SignedMembers,
     ) {
+        let _ = self.actor_did();
         (
             self.manifest,
             self.entrypoint,
@@ -140,8 +150,10 @@ impl AdmissionContext {
             elastos_common::ELASTOS_BUS_V1_CONTRACT,
             elastos_common::elastos_bus_v1_wit_sha256()
         );
+        let test_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         Self {
             actor: actor.to_string(),
+            actor_did: crate::crypto::encode_signing_key_did(&test_key),
             bundle_cid: "test-cid".to_string(),
             members: Vec::new(),
             manifest: serde_json::from_str(&manifest).expect("test manifest"),
@@ -166,6 +178,9 @@ pub(crate) const NOT_THE_STORED_HOST: &str =
 /// fails closed.
 pub(crate) const NO_STORED_BYTES: &str =
     "this agent's stored Agent Host has no recorded byte identity, so no launch can name it";
+
+pub(crate) const NO_SIGNING_KEY: &str =
+    "this agent has no recorded signing key, so no launch can verify its identity";
 
 /// The refusal a launch gives for a package the Runtime cannot compile from the
 /// bytes it walked.
@@ -302,14 +317,24 @@ pub(crate) fn admit_launch(
     if stored.record.localhost_root != root {
         return Err(Refused("agent record's root is not the root its id owns".to_string()).into());
     }
-    let _key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
-        data_dir,
-        &stored.protection,
-    )?);
+    // One verified admission path. Signing is a separate helper and is
+    // tested on its own, so deleting this verifier fails admission.
+    #[cfg(unix)]
+    let actor_did = {
+        let key = zeroize::Zeroizing::new(crate::auth::open_agent_root_data_key(
+            data_dir,
+            &stored.protection,
+        )?);
+        crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &key)?
+    };
+    #[cfg(not(unix))]
+    let actor_did =
+        crate::agent_signing_key::verify_agent_signing_key(data_dir, &stored, &[0u8; 32])?;
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
         members: Vec::new(),
         actor: agent_id.to_string(),
+        actor_did,
         bundle_cid,
         manifest,
         entrypoint,
@@ -410,6 +435,10 @@ pub(crate) fn manifest_signed_by_release(
 /// An unpinned requirement is refused here. A launch grant is minted only
 /// after [`verify_agent_host`], which refuses that requirement, so a Home
 /// with no capsule records does not skip the name on this walk.
+///
+/// When the signed release lists this manifest name, the walked folder has to
+/// be that record's installed path. A release that lists only other capsules
+/// is not this host. [`admit_launch`] still requires the stored name and bundle.
 #[cfg(all(unix, not(elastos_unsupported_os_check)))]
 pub(crate) fn close_walked_launch(
     data_dir: &Path,
@@ -417,12 +446,16 @@ pub(crate) fn close_walked_launch(
 ) -> anyhow::Result<crate::bundle_admission::SignedMembers> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
-    if let Some(pins) = &release {
+    let recorded = if let Some(pins) = release.as_deref() {
+        let name = walked.manifest.name.as_str();
         let member = pins.resolve_installed_path(data_dir, &walked.directory);
-        if member.as_ref().map(|row| row.name()) != Some(walked.manifest.name.as_str()) {
+        if pins.component(name).is_some() && member.as_ref().map(|row| row.name()) != Some(name) {
             return Err(Refused(NOT_THE_STORED_HOST.to_string()).into());
         }
-    }
+        member.map(|_| pins)
+    } else {
+        None
+    };
     crate::bundle_admission::judge_release_closure(
         &walked.bundle_cid,
         &walked.manifest.name,
@@ -430,7 +463,7 @@ pub(crate) fn close_walked_launch(
         &trust,
         walked.left,
         data_dir,
-        crate::bundle_admission::RequirementRelease::from_pins(release.as_deref(), false),
+        crate::bundle_admission::RequirementRelease::from_pins(recorded, false),
     )
     .map_err(|refusal| anyhow::anyhow!("{refusal}"))
 }
@@ -922,6 +955,7 @@ pub(crate) mod tests {
         manifest.requires.push(elastos_common::CapsuleRequirement {
             name: "pinned-dep".to_string(),
             kind: elastos_common::RequirementKind::Capsule,
+            cid: None,
         });
         let release_key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
         let mut value = serde_json::to_value(&manifest).unwrap();
@@ -964,6 +998,24 @@ pub(crate) mod tests {
         assert_eq!(walked.bundle_cid, original.bundle_cid);
         let error = close_walked_launch(&home.data, &walked).unwrap_err();
         assert!(error.to_string().contains(NOT_THE_STORED_HOST), "{error}");
+        Ok(())
+    }
+
+    #[cfg(not(elastos_unsupported_os_check))]
+    #[test]
+    fn a_release_that_lists_another_capsule_keeps_the_walked_host() -> anyhow::Result<()> {
+        let home = installed_agent_host(Signed::ByPublisher);
+        let installed = home.data.join("capsules").join(AGENT_HOST);
+        let other = home.data.join("other-host");
+        crate::setup::copy_dir_recursive(&installed, &other)?;
+        let manifest_path = other.join("capsule.json");
+        let mut manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+        manifest.name = "route-capsule".to_string();
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let walked = walk_launch(&other)?;
+        assert_eq!(walked.manifest.name, "route-capsule");
+        close_walked_launch(&home.data, &walked)?;
         Ok(())
     }
 
@@ -1033,9 +1085,11 @@ pub(crate) mod tests {
             entrypoint: Vec<u8>,
             manifest_bytes: Vec<u8>,
         ) -> Self {
+            let test_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
             Self {
                 members: Vec::new(),
                 actor: "agent".to_string(),
+                actor_did: crate::crypto::encode_signing_key_did(&test_key),
                 bundle_cid,
                 manifest_bytes,
                 manifest,
@@ -1056,6 +1110,7 @@ pub(crate) mod tests {
         manifest.requires.push(elastos_common::CapsuleRequirement {
             name: "pinned-dep".to_string(),
             kind: elastos_common::RequirementKind::Capsule,
+            cid: None,
         });
         let existing: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("capsule.json")).unwrap()).unwrap();

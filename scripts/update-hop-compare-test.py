@@ -2175,6 +2175,262 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
                 path.write_bytes(original)
 
+    @contextlib.contextmanager
+    def private_exec_copy(self, root, suffix, content=b"old"):
+        directory = root / ("elastos-exec-" + suffix)
+        directory.mkdir(mode=0o700, parents=True)
+        image = directory / "executable"
+        image.write_bytes(content)
+        image.chmod(0o500)
+        lock = directory / ".exec-copy.lock"
+        with lock.open("xb") as stream:
+            lock.chmod(0o600)
+            observer.fcntl.flock(stream, observer.fcntl.LOCK_SH | observer.fcntl.LOCK_NB)
+            yield image, stream
+
+    def test_initial_home_accepts_held_macos_controller_and_host_copies(self):
+        home, _, process, status, identities, _, response = self.initial_home_fixture()
+        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        root = self.root / "Temp space: 🍎"
+        alias = self.root / "alias"
+        alias.symlink_to(root)
+        with self.private_exec_copy(root, "Aa1bB2") as (controller, _), \
+             self.private_exec_copy(root, "Xx8yY9") as (host, _), \
+             patch.object(sys, "platform", "darwin"), patch.object(tempfile, "gettempdir", return_value=str(alias)), \
+             patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_process_executable", side_effect={45001: str(controller), 45002: str(host)}.get), \
+             patch.object(observer, "cli_census", return_value=[]), patch.object(observer, "lock_state", return_value="held"), \
+             patch.object(observer, "cli_home_response", side_effect=response):
+            proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
+        self.assertTrue(proof["authenticated_health"])
+        manager.observe_providers.assert_called_once_with(45002)
+
+    def test_initial_home_refuses_invalid_private_copy_before_attach(self):
+        home, _, process, status, identities, installed, _ = self.initial_home_fixture()
+        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
+        paths = dict(installed)
+
+        def refused(pid, path):
+            paths[pid] = str(path)
+            with self.assertRaisesRegex(ValueError, "^controller or owned Home child identity differs: ") as error:
+                observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
+            self.assertNotIn(str(self.root), str(error.exception))
+            detail = json.loads(str(error.exception).split(": ", 1)[1])
+            self.assertEqual(detail["executable_matches"], {"controller": pid != 45001, "host": pid != 45002})
+            paths[pid] = installed[pid]
+
+        with patch.object(sys, "platform", "darwin"), patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
+             patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_process_executable", side_effect=paths.get), \
+             patch.object(observer, "cli_census", return_value=[]), patch.object(observer, "cli_home_response") as attach:
+            with self.private_exec_copy(self.root, "ABC123", b"bad") as (image, _):
+                refused(45001, image)
+                refused(45002, image)
+            with self.private_exec_copy(self.root, "abc124", b"old!") as (image, _):
+                refused(45002, image)
+            with self.private_exec_copy(self.root / "foreign", "AbC125") as (image, _):
+                refused(45002, image)
+                link = self.root / image.parent.name
+                link.symlink_to(image.parent)
+                refused(45002, link / image.name)
+            for suffix in ("", "12345", "1234567", "abc_12", "é12345", "abc?12", "abc#12"):
+                with self.subTest(suffix=suffix), self.private_exec_copy(self.root, suffix) as (image, _):
+                    refused(45002, image)
+            with self.private_exec_copy(self.root, "AbC126") as (image, stream):
+                lock = Path(stream.name)
+                with patch.object(sys, "platform", "linux"):
+                    refused(45002, image)
+                with patch.object(observer, "cli_process_executable", side_effect=[ValueError("private"), str(image)]):
+                    refused(45001, installed[45001])
+                binding = self.manifest["files"][self.manifest["publications"]["old"]["binary"]]
+                with patch.dict(binding, bytes=image.stat().st_size - 1):
+                    refused(45002, image)
+                for path in ("", "::1", "EXECUTABLE", "Executable", "executables", "execUtable",
+                             "executable?", "executable#", "/executable", "./executable", "../elastos-exec-AbC126/executable"):
+                    refused(45002, str(image.parent) + "/" + path)
+                for path, mode in ((image.parent, 0o755), (image, 0o700), (lock, 0o644)):
+                    original = path.stat().st_mode
+                    path.chmod(mode)
+                    refused(45002, image)
+                    path.chmod(original)
+                real_fstat = os.fstat
+                for path in (image.parent, image, lock):
+                    def foreign_owner(fd):
+                        info = real_fstat(fd)
+                        if info.st_ino == path.stat().st_ino:
+                            return SimpleNamespace(st_uid=info.st_uid + 1, st_mode=info.st_mode,
+                                                   st_nlink=info.st_nlink, st_size=info.st_size,
+                                                   st_ino=info.st_ino, st_dev=info.st_dev)
+                        return info
+                    with self.subTest(owner=path.name), patch.object(os, "fstat", side_effect=foreign_owner):
+                        refused(45002, image)
+                real_flock = observer.fcntl.flock
+                def replace_during_probe(fd, flags):
+                    replacement = image.with_suffix(".replacement")
+                    shutil.copy(image, replacement)
+                    replacement.replace(image)
+                    return real_flock(fd, flags)
+                with patch.object(observer.fcntl, "flock", side_effect=replace_during_probe):
+                    refused(45002, image)
+                def grow_during_probe(fd, flags):
+                    image.chmod(0o700)
+                    image.write_bytes(b"old!")
+                    image.chmod(0o500)
+                    return real_flock(fd, flags)
+                with patch.object(observer.fcntl, "flock", side_effect=grow_during_probe):
+                    refused(45002, image)
+                image.chmod(0o700)
+                image.write_bytes(b"old")
+                image.chmod(0o500)
+                for path in (image, lock):
+                    other = path.with_suffix(".other")
+                    os.link(path, other)
+                    refused(45002, image)
+                    path.unlink()
+                    path.symlink_to(other)
+                    refused(45002, image)
+                    path.unlink()
+                    other.rename(path)
+                observer.fcntl.flock(stream, observer.fcntl.LOCK_UN)
+                refused(45002, image)
+                lock.unlink()
+                refused(45002, image)
+            attach.assert_not_called()
+            manager.observe_providers.assert_not_called()
+            self.assertEqual(manager.roots, {})
+
+    def test_system_restarts_match_each_macos_copy_to_its_release(self):
+        home, directory, _, _, identities, installed, _ = self.initial_home_fixture()
+        binary = Path(installed[45002])
+        self.manifest["next"] = {"version": "3.0.1"}
+        self.manifest["publications"]["next"] = {"binary": self.add("next-bin", b"next")}
+        runtime_log = directory / "update-controller/runtime.log"
+        runtime_log.touch()
+        stage = self.root / "home-system"
+        browser = SimpleNamespace(poll=lambda: None)
+        def spawn(*args):
+            for name in ("up-to-date", "new-offer", "data-rollback", "retry-offer", "updated", "data-cutover",
+                         "refused", "installer-required", "post-update-item", "tampered-offer", "installer-offer",
+                         "next-offer", "next-updated"):
+                observer.write(stage / (name + ".json"), {})
+            return browser
+        manager = SimpleNamespace(output=self.root, roots={}, spawn=spawn, observe_providers=unittest.mock.Mock())
+        def observe(release):
+            if release in ("cutover", "next"):
+                binary.write_bytes(b"new" if release == "cutover" else b"next")
+                runtime_log.write_text("did-provider capsule from fixture")
+        def record(path):
+            if path.name != "status.json":
+                return {"pid": 45002, "generation": "same"}
+            return next(records)
+        records = iter([{"phase": "updated", "current_version": self.manifest["new"]["version"], "host_pid": 45002},
+                        {"phase": "failed"}, {"phase": "failed", "message": observer.CLI_INSTALL_COMMAND},
+                        {"phase": "updated", "current_version": "3.0.1", "host_pid": 45002}])
+        with self.private_exec_copy(self.root, "new123", b"new") as (new, _), \
+             self.private_exec_copy(self.root, "nxt123", b"next") as (following, _), \
+             patch.object(sys, "platform", "darwin"), patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
+             patch.dict(os.environ, PLAYWRIGHT_BROWSERS_PATH="fixture"), patch.object(shutil, "which", return_value="node"), \
+             patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_process_executable", side_effect=[str(new), str(following)]) as samples, \
+             patch.object(observer, "cli_private_json", side_effect=record), patch.object(observer, "cli_verify_setup_support"), \
+             patch.object(observer, "cli_home_snapshot", return_value={}), patch.object(observer, "files", return_value={}), \
+             patch.object(observer, "cli_install_gateway"), patch.object(observer, "source_for_home", side_effect=lambda home:
+                 {"installed_version": self.manifest[binary.read_text()]["version"]}):
+            proof, _ = observer.cli_home_system_journey(manager, self.manifest, home, lambda phase: None,
+                                                        self.root, observe, lambda: None)
+        self.assertEqual(proof["host"], identities[45002])
+        self.assertEqual(samples.call_args_list, [unittest.mock.call(45002)] * 2)
+
+    def test_initial_home_reports_wrong_parent_before_stop(self):
+        home, directory, process, _, identities, _, _ = self.initial_home_fixture()
+        identities[45002]["parent"] = 999
+        rows = [*identities.values(), {"pid": 45003, "parent": 45002, "group": 45003, "command": "private args"},
+                {"pid": 45004, "parent": 1, "group": 45004, "command": "unrelated"}]
+        process.wait = unittest.mock.Mock(return_value=0)
+        manager = SimpleNamespace(roots={}, spawn=lambda *args: process, signal_process=unittest.mock.Mock())
+
+        def census():
+            manager.signal_process.assert_not_called()
+            return rows
+
+        with patch.object(observer, "cli_process_identity", side_effect=identities.get) as sample, \
+             patch.object(observer, "cli_port_released"), patch.object(observer, "cli_census", side_effect=census), \
+             patch.object(observer.time, "time_ns", side_effect=[101, 102, 103]), \
+             self.assertRaises(ValueError) as refused:
+            observer.cli_initial_home(manager, self.manifest, home)
+        self.assertEqual(sample.call_args_list, [unittest.mock.call(45001), unittest.mock.call(45002)])
+        self.assertNotIn(str(directory / "update-controller/runtime"), manager.roots)
+        manager.signal_process.assert_called_once_with(45001, observer.signal.SIGTERM, group=True)
+        process.wait.assert_called_once_with(timeout=35)
+        prefix = "controller or owned Home child identity differs: "
+        self.assertTrue(str(refused.exception).startswith(prefix), str(refused.exception))
+        message, cleanup = str(refused.exception).rsplit("; ", 1)
+        self.assertEqual(cleanup, "controller exit 0")
+        detail = json.loads(message[len(prefix):])
+        self.assertEqual(detail["expected"], {"controller_pid": 45001, "controller_start": "macos:100:12",
+                                              "controller_group": 45001, "host_pid": 45002,
+                                              "host_parent": 45001, "host_group": 45002})
+        self.assertEqual(detail["controller"], identities[45001])
+        self.assertEqual(detail["host"], identities[45002])
+        self.assertEqual(detail["executable_matches"], {"controller": None, "host": None})
+        self.assertEqual((detail["release"], detail["phase"]), ("old", "ready"))
+        self.assertEqual(detail["sample_ns"], {"controller": 101, "host": 102, "tree": 103})
+        self.assertEqual(detail["tree"], [{k: row[k] for k in ("pid", "parent", "group")} for row in rows[:3]])
+        self.assertNotIn("private args", str(refused.exception))
+        self.assertEqual(detail["omitted"], 0)
+
+    def test_initial_home_identity_refusal_survives_census_failure(self):
+        home, _, process, status, identities, executables, _ = self.initial_home_fixture()
+        for fault in ("controller absent", "host absent", "controller group", "host group", "controller pid",
+                      "controller start", "controller executable", "host executable", "private status", "private pid"):
+            with self.subTest(fault=fault):
+                live, paths, reported = copy.deepcopy(identities), dict(executables), dict(status, phase="restored")
+                if fault.endswith("absent"):
+                    del live[45001 if fault.startswith("controller") else 45002]
+                elif fault.endswith("group"):
+                    live[45001 if fault.startswith("controller") else 45002]["group"] = 999
+                elif fault.endswith("executable"):
+                    paths[45001 if fault.startswith("controller") else 45002] = "/private/foreign"
+                elif fault == "controller pid":
+                    reported["controller_pid"] = 999
+                elif fault == "private pid":
+                    reported["controller_pid"] = "private text"
+                    reported["phase"] = "private phase"
+                else:
+                    reported["controller_start"] = "macos:2:3" if fault == "controller start" else "private text"
+                with patch.object(observer, "cli_process_identity", side_effect=live.get), \
+                     patch.object(observer, "cli_process_executable", side_effect=paths.get), \
+                     patch.object(observer, "cli_census", side_effect=subprocess.TimeoutExpired("private args", 5)), \
+                     self.assertRaisesRegex(ValueError, "^controller or owned Home child identity differs: ") as refused:
+                    observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest, home, process, reported,
+                                                      recovery_id="approved")
+                self.assertNotIn("private", str(refused.exception))
+                detail = json.loads(str(refused.exception).split(": ", 1)[1])
+                self.assertEqual(detail["tree"], "unavailable")
+                self.assertEqual(detail["phase"], "other" if fault == "private pid" else "restored")
+                self.assertEqual(detail["controller"], live.get(45001))
+                self.assertEqual(detail["host"], live.get(45002))
+                self.assertEqual(detail["expected"]["controller_start"],
+                                 "invalid" if fault == "private status" else reported["controller_start"])
+                self.assertEqual(detail["expected"]["controller_pid"],
+                                 "invalid" if fault == "private pid" else reported["controller_pid"])
+                if fault.endswith("executable"):
+                    self.assertEqual(detail["executable_matches"], {"controller": False, "host": True}
+                                     if fault == "controller executable" else {"controller": True, "host": False})
+
+    def test_initial_home_bounds_identity_failure_tree(self):
+        home, _, process, status, identities, _, _ = self.initial_home_fixture()
+        status["controller_start"] = "linux:01234567-89ab-cdef-0123-456789abcdef:123"
+        rows = [*identities.values(), *({"pid": n, "parent": n - 1, "group": 45002} for n in range(45003, 45034))]
+        with patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+             patch.object(observer, "cli_census", return_value=rows), \
+             self.assertRaisesRegex(ValueError, "^controller or owned Home child identity differs: ") as refused:
+            observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest, home, process, status)
+        detail = json.loads(str(refused.exception).split(": ", 1)[1])
+        self.assertEqual(detail["expected"]["controller_start"], status["controller_start"])
+        self.assertEqual([row["pid"] for row in detail["tree"]], list(range(45001, 45033)))
+        self.assertEqual(detail["omitted"], 1)
+
     def test_initial_home_refuses_substituted_signed_receipt_or_child_generation(self):
         home, directory, process, status, identities, executables, response = self.initial_home_fixture()
         receipt_path = directory / "update-controller/receipt.json"
@@ -2264,6 +2520,8 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(argv[1:], ["home", "--browser"])
         self.assertEqual(env["PATH"].split(":")[0], str(directory / "fixture-tools"))
         self.assertEqual(env["ELASTOS_CARRIER_MDNS"], "0")
+        if sys.platform == "darwin":
+            self.assertEqual(env.get("TMPDIR"), str(Path(tempfile.gettempdir()).resolve()))
 
     def test_initial_home_refuses_foreign_consumed_authority_before_spawn(self):
         home, directory, _, _, _, _, _ = self.initial_home_fixture()
@@ -2370,6 +2628,34 @@ class CliFixtureTests(unittest.TestCase):
                     self.assertIn("CI controller diagnostic is unavailable", str(raised.exception))
                 killed.assert_called_once()
 
+    def test_controller_replaces_status_between_open_and_fstat(self):
+        directory = self.root / "update-controller"
+        directory.mkdir()
+        path = directory / "status.json"
+        replacement = directory / "next.tmp"
+        real_open = os.open
+
+        def open_during_publish(*args):
+            descriptor = real_open(*args)
+            if replacement.exists():
+                replacement.replace(path)
+                self.assertEqual(os.fstat(descriptor).st_nlink, 0)
+            return descriptor
+
+        for mode in (0o600, 0o644):
+            with self.subTest(mode=mode):
+                path.write_text('{"phase":"ready"}')
+                path.chmod(0o600)
+                replacement.write_text('{"phase":"downloading"}')
+                replacement.chmod(mode)
+                with patch.object(observer.os, "open", side_effect=open_during_publish) as opened:
+                    if mode == 0o600:
+                        self.assertEqual(observer.cli_private_json(path), {"phase": "downloading"})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "ownership"):
+                            observer.cli_private_json(path)
+                    self.assertEqual(opened.call_count, 2)
+
     def test_initial_home_response_and_private_records_keep_their_bounds(self):
         with patch.object(observer.urllib.request, "build_opener") as opener:
             reply = opener.return_value.open.return_value.__enter__.return_value
@@ -2440,9 +2726,11 @@ class CliFixtureTests(unittest.TestCase):
                         patch.object(observer.signal, "signal"), contextlib.redirect_stderr(io.StringIO()) as error:
                     self.assertEqual(observer.main(), 2)
                     self.assertIn("configured hop target version differs", error.getvalue())
-        for fault in ("missing", "manifest", "build"):
+        for fault in ("signed head", "missing", "manifest", "build"):
             changed = copy.deepcopy(manifest)
-            if fault == "build":
+            if fault == "signed head":
+                changed["publications"]["unsigned-rollback"]["head"] = manifest["publications"]["old"]["head"]
+            elif fault == "build":
                 path = generated / manifest["build"]
                 observer.write(path, {**observer.cli_json(path), "target_version": "2.0.3"})
                 changed["files"][manifest["build"]].update(sha256=observer.digest(path), bytes=path.stat().st_size)
@@ -2454,7 +2742,7 @@ class CliFixtureTests(unittest.TestCase):
             sha = config["immutable"]["sha256"] = observer.digest(generated / "manifest.json")
             with self.subTest(fault=fault), patch.dict(observer.os.environ, {
                     "ELASTOS_CI_FIXTURE_MANIFEST_SHA256": sha, "ELASTOS_CI_FIXTURE_REFERENCE": ""}), \
-                    self.assertRaisesRegex(ValueError, "target version"):
+                    self.assertRaisesRegex(ValueError, "unsigned rollback" if fault == "signed head" else "target version"):
                 observer.cli_admit(config)
 
     def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False, target_version=None):
@@ -2554,7 +2842,7 @@ class CliFixtureTests(unittest.TestCase):
         self.assertFalse((generated / "generator").exists())
         generated_manifest = observer.cli_json(generated / "manifest.json")
         for phase, publication in generated_manifest["publications"].items():
-            if phase == "old":
+            if phase in ("old", "unsigned-rollback"):
                 continue
             release = observer.cli_json(generated / publication["release"])
             components = observer.cli_json(generated / publication["components"])
@@ -2596,7 +2884,20 @@ class CliFixtureTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     observer.cli_admit_model_fixture(generated, changed)
         catalogue_path.write_bytes(original_catalogue)
-        self.assertEqual(set(generated_manifest["publications"]), {*observer.CLI_PHASES, observer.CLI_SYSTEM_PHASE})
+        self.assertEqual(set(generated_manifest["publications"]), {*observer.CLI_PHASES, observer.CLI_SYSTEM_PHASE, "unsigned-rollback"})
+        unsigned = generated_manifest["publications"]["unsigned-rollback"]
+        pinned = generated_manifest["publications"]["old"]
+        for key in ("head", "release"):
+            envelope = observer.cli_json(generated / unsigned[key])
+            self.assertEqual(set(envelope), {"payload"})
+            self.assertEqual(envelope["payload"]["version"], old)
+            cid = generated_manifest["files"][unsigned[key]]["cid"]
+            self.assertEqual(generated_manifest["holder"]["content"][cid], unsigned[key])
+            observer.cli_metadata_cid(cid, (generated / unsigned[key]).read_bytes())
+        self.assertEqual(observer.cli_json(generated / unsigned["release"])["payload"],
+                         observer.cli_json(generated / pinned["release"])["payload"])
+        self.assertFalse(observer.cli_release_binds_holder(generated, generated_manifest, "unsigned-rollback",
+                         observer.digest(generated / pinned["binary"]), observer.digest(generated / pinned["components"])))
         components = observer.cli_json(generated / generated_manifest["publications"]["new"]["components"])
         qualified = observer.cli_json(support / "components.json")
         if metadata:
@@ -3143,12 +3444,30 @@ class CliFixtureTests(unittest.TestCase):
                                           "next-updated": {"current_version": following}}},
                     "undo": {"status": "passed", "version": new, "from": following,
                              "refused_plain_update": {"exit": 1}, "rollback": {"exit": 0},
+                             "refused_unsigned_rollback": {"exit": 1, "timed_out": False, "version": pinned,
+                                 "boundary": "Missing signer_did in envelope",
+                                 "release_files_unchanged": True, "home_kept": True},
                              "refused_pre_records": {"exit": 1, "timed_out": False, "version": pinned,
                                  "boundary": "update required: this Home's release predates signed capsule records",
                                  "release_files_unchanged": True, "home_kept": True}}}}},
                           "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                       observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
                                                                                  "update": {"from": new, "to": following}}}}}}
+
+    def test_check_result_requires_unsigned_rollback_refusal_after_cutover(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        result["target_version"] = "3.0.0"
+        self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
+        for change in (None, {"exit": 0}, {"exit": True}, {"timed_out": True}, {"version": "3.0.0"},
+                       {"boundary": "busy"}, {"release_files_unchanged": False}, {"home_kept": False}):
+            changed = copy.deepcopy(result)
+            undo = changed["paths"]["m1-install"]["checks"]["initial-home"]["undo"]
+            if change is None:
+                del undo["refused_unsigned_rollback"]
+            else:
+                undo["refused_unsigned_rollback"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                observer.cli_check_result(changed, "x86_64-linux")
 
     def test_user_data_sentinels_match_the_original_fixture(self):
         root, manifest = self.assert_generated_signed_fixture()
@@ -3375,7 +3694,7 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
         self.assertEqual((verdict["from"], verdict["to"], verdict["next"]), ("0.8.0-alpha.8", "0.8.0-alpha.9", "0.8.0-alpha.10"))
         self.assertEqual((verdict["cli_installer_required"], verdict["system_installer_required"]), (observer.CLI_INSTALLER_CASE,) * 2)
         self.assertEqual(verdict["undo"], {"version": "0.8.0-alpha.9", "plain_update_refused": True,
-                                          "pre_records_rollback_refused": "0.8.0-alpha.8"})
+                                          "pre_records_rollback_refused": "0.8.0-alpha.8", "unsigned_rollback_refused": "0.8.0-alpha.8"})
         # From 0.8.0-alpha.7 on, a published System installs changed support (#246), by version
         # precedence rather than text; an older pin cannot pass the journey at all.
         for pinned, new, following, installs in (("0.8.0-alpha.7", "0.8.0-alpha.8", "0.8.0-alpha.9", True),

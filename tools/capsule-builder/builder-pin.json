@@ -1,0 +1,10 @@
+{
+  "schema": "elastos.capsule-builder/v1",
+  "platform": "linux/amd64",
+  "rust_channel": "1.95.0",
+  "target": "wasm32-unknown-unknown",
+  "base_image_digest": "sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb",
+  "recipe_sha256": "db8ce89783cda9522becbcf5c8ce509ea7ea0bacfc77d345fe7cf51200dca132",
+  "builder_image": null,
+  "builder_image_status": "not-built"
+}

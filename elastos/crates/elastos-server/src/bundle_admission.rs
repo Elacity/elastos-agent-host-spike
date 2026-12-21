@@ -25,8 +25,8 @@ use elastos_bundle_identity::{
     MANIFEST_FILE,
 };
 use elastos_common::{
-    CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, ManifestAsk,
-    PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
+    localhost, CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType,
+    ManifestAsk, PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
     ELASTOS_BUS_V2_CONTRACT,
 };
 use elastos_runtime::capability::ResourceId;
@@ -127,6 +127,8 @@ pub enum BundleRefusal {
     /// The admitted component could not be compiled or started, or it ended
     /// in an error. Everything before this passed.
     StartFailed(String),
+    /// The admitted resident name belongs to a first-party or installed component.
+    ResidentNameReserved,
     /// A requirement's name has a character outside letters, digits, `.`,
     /// `_` and `-`, or is `.` or `..`.
     RequirementNameInvalid(String),
@@ -194,6 +196,7 @@ impl BundleRefusal {
             BundleRefusal::ManifestInvalid(_) => "bundle_manifest_invalid",
             BundleRefusal::NotAComponent(_) => "bundle_not_a_component",
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
+            BundleRefusal::ResidentNameReserved => "resident_name_reserved",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
@@ -256,6 +259,7 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::ManifestInvalid(why) => write!(f, "{code}: {why}"),
             BundleRefusal::NotAComponent(why) => write!(f, "{code}: {why}"),
             BundleRefusal::StartFailed(why) => write!(f, "{code}: {why}"),
+            BundleRefusal::ResidentNameReserved => write!(f, "{code}"),
             BundleRefusal::RequirementNameInvalid(name) => write!(f, "{code}: {name:?}"),
             BundleRefusal::RequirementUnpinned(name) => write!(f, "{code}: {name}"),
             BundleRefusal::RequirementMismatch(found) => {
@@ -611,6 +615,7 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
         Refusal::InvalidRootPath { .. } => "bundle_walk_invalid_root_path",
         Refusal::OverBudget { .. } => "bundle_walk_over_budget",
         Refusal::PinRefused { .. } => "bundle_walk_pin_refused",
+        Refusal::ManifestReplaced => "bundle_walk_manifest_replaced",
         Refusal::NotALabCid { .. } => "bundle_walk_not_a_cid",
         Refusal::NameMismatch { .. } => "bundle_walk_name_mismatch",
     };
@@ -624,6 +629,52 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
 pub(crate) struct WalkedBundle {
     pub bundle: CheckedBundle,
     pub report: WalkReport,
+}
+
+impl WalkedBundle {
+    pub(crate) fn admitted_cid(&mut self, expected: &str) -> Result<LabCid, BundleRefusal> {
+        let asked = expected
+            .parse()
+            .map_err(|error: Refusal| BundleRefusal::CidFormInvalid(error.to_string()))?;
+        crate::stage_cmd::identity_for_asked(
+            &self.bundle,
+            &mut self.report,
+            &asked,
+            BUNDLE_WALK_BUDGET,
+        )
+    }
+}
+
+/// Copy a bounded folder walk only when it still has its admitted identity.
+pub fn snapshot_admitted_folder(
+    source: &Path,
+    expected: &str,
+    destination: &Path,
+) -> anyhow::Result<()> {
+    let mut walked = walk_folder(
+        source,
+        crate::stage_cmd::folder_walk_budget(BUNDLE_WALK_BUDGET, true),
+    )?;
+    let cid = walked.admitted_cid(expected)?;
+    if cid.to_string() != expected {
+        return Err(BundleRefusal::CidMismatch {
+            asked: expected.to_owned(),
+            computed: cid.to_string(),
+        }
+        .into());
+    }
+    // The admitted identity omitted the transport manifest. The snapshot is
+    // those signed bytes, not the publication file beside them.
+    let omit_transport = cid != walked.bundle.cid();
+    for entry in walked.bundle.entries() {
+        if omit_transport && entry.path == crate::content::CONTENT_OBJECT_MANIFEST_PATH {
+            continue;
+        }
+        let path = destination.join(&entry.path);
+        std::fs::create_dir_all(path.parent().expect("bundle entry has a parent"))?;
+        std::fs::write(path, &entry.content)?;
+    }
+    Ok(())
 }
 
 struct SeenPin {
@@ -767,17 +818,19 @@ pub(crate) fn verify_bundle_closure(
     ))
 }
 
+/// Home supplies the pinned slots and revocations. During an update,
+/// `destination` is the stage where fetched dependencies will be published.
 pub(crate) async fn verify_bundle_closure_async(
     folder: &Path,
     trust: &SignatureVerifier,
     budget: Budget,
-    store: Option<&Path>,
+    home: Option<&Path>,
     release: RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
     destination: Option<&Path>,
 ) -> Result<WalkedBundle, BundleRefusal> {
     let walked = walk_folder(folder, budget)?;
-    if let Some(store) = store {
+    if let Some(home) = home {
         close_release(
             (
                 &walked.bundle.cid().to_string(),
@@ -787,12 +840,12 @@ pub(crate) async fn verify_bundle_closure_async(
                     .entry(MANIFEST_FILE)
                     .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
             ),
-            (trust, &store_revocations(store)?),
+            (trust, &store_revocations(home)?),
             budget_after(budget, &walked.report),
-            store,
+            home,
             release,
             fetch,
-            destination.unwrap_or(store),
+            destination.unwrap_or(home),
         )
         .await?;
     }
@@ -808,7 +861,7 @@ pub(crate) async fn verify_release_artifact_closure_async(
     folder: &Path,
     trust: &SignatureVerifier,
     budget: Budget,
-    store: &Path,
+    home: &Path,
     release: RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
     destination: Option<&Path>,
@@ -847,12 +900,12 @@ pub(crate) async fn verify_release_artifact_closure_async(
     let root_pin = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_bytes)));
     close_release(
         (&root_pin, &name, &manifest_bytes),
-        (trust, &store_revocations(store)?),
+        (trust, &store_revocations(home)?),
         budget,
-        store,
+        home,
         release,
         fetch,
-        destination.unwrap_or(store),
+        destination.unwrap_or(home),
     )
     .await
     .map(|_| ())
@@ -881,17 +934,88 @@ impl<'a> From<&'a LabCid> for CapsuleSource<'a> {
     }
 }
 
-/// Bind a root to its release row and close its requirements with the
-/// remaining walk budget. This check neither fetches nor publishes artifacts.
+/// The custody that authorizes the root. A standalone folder needs a
+/// detached signature over its entire walked CID.
+#[cfg(unix)]
+pub(crate) enum AdmissionPolicy<'a> {
+    Release {
+        pins: &'a crate::capsule_record::ReleasePins,
+        row: &'a crate::capsule_record::AdmittedRow,
+    },
+    Trusted {
+        trust: &'a SignatureVerifier,
+        expected_cid: Option<&'a LabCid>,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct AdmittedFolder {
+    pub(crate) cid: String,
+    pub(crate) manifest: Vec<u8>,
+    pub(crate) publisher: Option<String>,
+}
+
+/// Bind a root to its publisher and close requirements within the remaining
+/// walk budget. This check neither fetches nor publishes artifacts.
 #[cfg(unix)]
 pub(crate) async fn admit_capsule(
     data_dir: &Path,
     source: CapsuleSource<'_>,
-    pins: &crate::capsule_record::ReleasePins,
-    row: &crate::capsule_record::AdmittedRow,
+    policy: AdmissionPolicy<'_>,
     budget: Budget,
     store: &Path,
-) -> Result<(), BundleRefusal> {
+) -> Result<AdmittedFolder, BundleRefusal> {
+    let (pins, row) = match policy {
+        AdmissionPolicy::Release { pins, row } => (pins, row),
+        AdmissionPolicy::Trusted {
+            trust,
+            expected_cid,
+        } => {
+            let CapsuleSource::Folder(folder) = source else {
+                return Err(BundleRefusal::ManifestInvalid(
+                    "standalone admission requires a folder".into(),
+                ));
+            };
+            let mut walked = walk_folder(
+                folder,
+                crate::stage_cmd::folder_walk_budget(budget, expected_cid.is_some()),
+            )?;
+            let cid = match expected_cid {
+                Some(asked) => crate::stage_cmd::identity_for_asked(
+                    &walked.bundle,
+                    &mut walked.report,
+                    asked,
+                    budget,
+                )?,
+                None => walked.bundle.cid(),
+            };
+            let signature =
+                check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+            let revocations = store_revocations(data_dir)?;
+            check_bundle_not_revoked(&revocations, cid, &signature.signer_did)?;
+            admit_module_record(&walked.bundle, &signature.signer_did)?;
+            let manifest = walked
+                .bundle
+                .entry(MANIFEST_FILE)
+                .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
+            close_release(
+                (&cid.to_string(), walked.bundle.manifest_name(), manifest),
+                (trust, &revocations),
+                budget_after(budget, &walked.report),
+                store,
+                RequirementRelease::UnpinnedRefused,
+                None,
+                store,
+            )
+            .await?;
+            return Ok(AdmittedFolder {
+                cid: cid.to_string(),
+                manifest: manifest.to_vec(),
+                publisher: Some(signature.signer_did),
+            });
+        }
+    };
     let name = row.name();
     let record = pins
         .record(row)
@@ -930,7 +1054,13 @@ pub(crate) async fn admit_capsule(
     let (manifest, report) = match source {
         CapsuleSource::ReleaseFolder(folder) => {
             let install_path = row.info().install_path.as_deref().unwrap_or_default();
-            if install_path.is_empty() || store.join(install_path) != folder {
+            let installed = store.join(install_path);
+            if install_path.is_empty()
+                || (installed != folder
+                    && !std::fs::canonicalize(&installed).is_ok_and(|expected| {
+                        std::fs::canonicalize(folder).is_ok_and(|actual| actual == expected)
+                    }))
+            {
                 return Err(release_refusal(
                     name,
                     &anyhow::anyhow!("folder is outside its signed destination"),
@@ -946,7 +1076,7 @@ pub(crate) async fn admit_capsule(
                         _ => check_signature(&file, &cid)?,
                     }
                     admit_module_record(&walked.bundle, publisher)?;
-                    Some(walked.report)
+                    Some(walked)
                 }
                 FolderIdentity::Archive(cid) => {
                     compare_cid(&cid, "signed archive CID")?;
@@ -958,7 +1088,7 @@ pub(crate) async fn admit_capsule(
             // archive check for oversized release artifacts.
             let mut session = crate::release_closure::Session::new(store, None);
             let (manifest, entries) =
-                session.open_artifact(row, budget).await.map_err(|error| {
+                session.open_artifact(row, budget, walked.as_ref()).await.map_err(|error| {
                     release_refusal(
                         name,
                         &error.context(format!(
@@ -971,7 +1101,7 @@ pub(crate) async fn admit_capsule(
                     "a Carrier bundle was not walked, so its record cannot be checked".into(),
                 ));
             }
-            let report = walked.unwrap_or(WalkReport {
+            let report = walked.map(|walked| walked.report).unwrap_or(WalkReport {
                 entries,
                 bytes: manifest.len() as u64,
                 ..WalkReport::default()
@@ -1024,8 +1154,12 @@ pub(crate) async fn admit_capsule(
         None,
         store,
     )
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(AdmittedFolder {
+        cid: record.bundle_cid.clone(),
+        manifest,
+        publisher: None,
+    })
 }
 
 /// Requirements of a root already walked. `budget` is what the root walk left.
@@ -1081,7 +1215,7 @@ pub(crate) fn admit_staged_provider(
         return Ok(None);
     }
     let admitted = admit_bundle_manifest(bundle)?;
-    if admitted.kind != BundleKind::Provider {
+    if !admitted.kind.is_installable_provider() {
         return Err(misplaced(admitted.kind, Some(BundleKind::Provider)));
     }
     Ok(Some(admitted))
@@ -1116,9 +1250,6 @@ fn provides_is_carrier(provides: &str) -> bool {
 
 fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
     let bytes = bundle.entry(MANIFEST_FILE)?;
-    // `ordinary_manifest` is the reader `admit_bundle_manifest` uses. The
-    // plain `CapsuleManifest` parse refuses `requires[].cid`, so a pinned
-    // bundle would look like it had no manifest.
     ordinary_manifest(bytes).ok()
 }
 
@@ -1266,7 +1397,7 @@ async fn close_release(
                 // the bounded bundle walk and its separate identity check.
                 if closed.bundle_cid.is_none() {
                     let (manifest, entries) = session
-                        .open_artifact(&row, *budget)
+                        .open_artifact(&row, *budget, None)
                         .await
                         .map_err(|error| release_refusal(&name, &error))?;
                     budget.max_entries = budget.max_entries.saturating_sub(entries);
@@ -1715,6 +1846,9 @@ pub const PROVIDER_BUNDLE_MANIFEST_KEYS: [&str; 2] = ["provides", "authority"];
 pub enum BundleKind {
     /// An admitted native provider, held inert until installation is supported.
     Provider,
+    /// A signed in-process connection library (`elastos.carrier-library/v1`).
+    /// Staged for owner review; never started as a stdio child or capsule.
+    CarrierLibrary,
     /// An app component of the one contract: the only kind that runs.
     Program,
     /// Passive content: bytes that are described. It pins its viewer.
@@ -1723,10 +1857,18 @@ pub enum BundleKind {
     Page,
 }
 
+impl BundleKind {
+    /// Provider and connection-library bundles share the install/stage path.
+    pub(crate) fn is_installable_provider(self) -> bool {
+        matches!(self, Self::Provider | Self::CarrierLibrary)
+    }
+}
+
 /// How a refusal names a kind.
 pub fn kind_word(kind: BundleKind) -> &'static str {
     match kind {
         BundleKind::Provider => "a provider",
+        BundleKind::CarrierLibrary => "a library provider",
         BundleKind::Program => "a program",
         BundleKind::Content => "content",
         BundleKind::Page => "a page",
@@ -1753,7 +1895,10 @@ pub struct BundleAuthoritySurface {
 
 #[rustfmt::skip]
 impl BundleAuthoritySurface {
-    pub(crate) fn provider_scheme(&self) -> anyhow::Result<&str> { self.provides.as_deref().and_then(|s| s.strip_prefix("elastos://")).map(|s| s.strip_suffix("/*").unwrap_or(s)).ok_or_else(|| anyhow::anyhow!("provider scheme missing")) }
+    pub(crate) fn provider_scheme(&self) -> anyhow::Result<&str> {
+        let claim = self.provides.as_deref().ok_or_else(|| anyhow::anyhow!("provider scheme missing"))?;
+        provides_names_a_scoped_resource(claim).map_err(anyhow::Error::msg)
+    }
 }
 
 /// The manifest and the entrypoint of a bundle that a start by CID takes.
@@ -1774,16 +1919,17 @@ pub struct AdmittedBundle {
     pub pins: Vec<(String, String)>,
 }
 
-pub(crate) fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Error> {
-    if let Err(error) = PinnedManifest::parse(bytes) {
+pub fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Error> {
+    let pinned = PinnedManifest::parse(bytes).map_err(|error| {
         let text = match error {
             PinnedManifestError::Unparsed(text) | PinnedManifestError::Invalid(text) => text,
             PinnedManifestError::Pin { code, requirement } => format!("{code}: {requirement}"),
         };
-        return Err(serde_json::Error::custom(text));
-    }
-    if let Ok(manifest) = serde_json::from_slice(bytes) {
-        return Ok(manifest);
+        serde_json::Error::custom(text)
+    })?;
+    // Admission carries the checked pins separately from the execution manifest.
+    if pinned.pins().is_empty() {
+        return serde_json::from_slice(bytes);
     }
     let mut unpinned: serde_json::Value = serde_json::from_slice(bytes)?;
     let requires = unpinned
@@ -1837,17 +1983,16 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         })?
         .pins()
         .to_vec();
-    // The manifest that can start is read here, from the same bytes, by the
-    // ordinary type, which refuses a pin: so the pins, which that reader
-    // has checked and `pins` now holds, are taken off first. Without a pin
-    // the bytes are read as they are. `ordinary_manifest` is that read: it
-    // refuses a bad pin before it strips one, and a manifest with no pin is
-    // parsed as written.
     let manifest = ordinary_manifest(bytes).map_err(|error| invalid(error.to_string()))?;
-    let native_provider = manifest.role == CapsuleRole::Provider
+    let carrier_library = manifest.role == CapsuleRole::Provider
+        && manifest.capsule_type == CapsuleType::NativeProvider
+        && manifest.execution == Some(CapsuleExecution::NativeProvider)
+        && manifest.runtime_abi == Some(CapsuleRuntimeAbi::CarrierLibraryV1);
+    let stdio_provider = manifest.role == CapsuleRole::Provider
         && manifest.capsule_type == CapsuleType::NativeProvider
         && manifest.execution == Some(CapsuleExecution::NativeProvider)
         && manifest.runtime_abi == Some(CapsuleRuntimeAbi::ProviderStdioV1);
+    let native_provider = carrier_library || stdio_provider;
     if is_provider && !native_provider {
         return Err(BundleRefusal::NotAComponent(
             "provider shape is not native-provider".into(),
@@ -1884,28 +2029,25 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     // Whatever is neither is held to the program contract.
     let kind = if native_provider {
         let provides = manifest.provides.as_deref().unwrap_or_default();
-        if !provides_names_a_scoped_resource(provides) {
-            return Err(invalid(format!(
-                "provides {provides:?} must be elastos://<name> or elastos://<name>/*, \
-                 <name> matching [a-z][a-z0-9-]{{0,62}}"
-            )));
-        }
-        let scheme = provides
-            .strip_prefix("elastos://")
-            .map(|rest| rest.strip_suffix("/*").unwrap_or(rest))
-            .unwrap_or("");
-        if elastos_runtime::provider::scheme_is_reserved(scheme) {
-            return Err(invalid(format!("provider_scheme_reserved: {scheme}")));
+        provides_names_a_scoped_resource(provides).map_err(invalid)?;
+        // A stdio child must not squat on the home-connection claim. Only a
+        // signed `elastos.carrier-library/v1` library may provide it.
+        if stdio_provider && provides_is_carrier(provides) {
+            return Err(BundleRefusal::NotAComponent(
+                "elastos://carrier requires runtime_abi elastos.carrier-library/v1, not elastos.provider-stdio/v1"
+                    .into(),
+            ));
         }
         for ask in &manifest.asks {
             if ask_reaches_a_runtime_resource(&ask.resource) {
-                return Err(invalid(format!(
-                    "provider ask {:?} must use canonical allowlisted spelling outside Runtime-owned resources",
-                    ask.resource
-                )));
+                return Err(invalid(ask_refusal(&ask.resource)));
             }
         }
-        BundleKind::Provider
+        if carrier_library {
+            BundleKind::CarrierLibrary
+        } else {
+            BundleKind::Provider
+        }
     } else if manifest.role == CapsuleRole::Content {
         let mut active = manifest.active_fields().into_iter();
         if let Some(field) = active.find(|field| *field != "requires") {
@@ -1919,6 +2061,12 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         }
         BundleKind::Page
     } else if component_of_the_contract {
+        if let Some(ask) = manifest.asks.iter().find(|ask| {
+            ask.resource.starts_with("localhost://")
+                && (!ask_is_canonical(&ask.resource) || ask_matches_runtime_resource(&ask.resource))
+        }) {
+            return Err(invalid(ask_refusal(&ask.resource)));
+        }
         BundleKind::Program
     } else {
         return Err(BundleRefusal::NotAComponent(format!(
@@ -1952,20 +2100,17 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         BundleKind::Content | BundleKind::Page => walked
             .map(|it| (it.path.clone(), it.content.clone()))
             .collect(),
-        BundleKind::Program | BundleKind::Provider => BTreeMap::new(),
+        BundleKind::Program | BundleKind::Provider | BundleKind::CarrierLibrary => BTreeMap::new(),
     };
+    let installable = kind.is_installable_provider();
     let surface = BundleAuthoritySurface {
         needs: manifest.asks.clone(),
-        provides: (kind == BundleKind::Provider)
-            .then(|| manifest.provides.clone())
-            .flatten(),
-        authority: (kind == BundleKind::Provider)
-            .then(|| manifest.authority.clone())
-            .flatten(),
+        provides: installable.then(|| manifest.provides.clone()).flatten(),
+        authority: installable.then(|| manifest.authority.clone()).flatten(),
     };
     Ok(AdmittedBundle {
         surface,
-        component: if kind == BundleKind::Provider {
+        component: if installable {
             Vec::new()
         } else {
             component.to_vec()
@@ -2020,12 +2165,32 @@ fn ask_has_final_wildcard(rest: &str) -> bool {
 }
 
 fn ask_is_canonical(resource: &str) -> bool {
-    if resource.starts_with("elastos://") {
-        normalize_resource_path(resource) == resource
-    } else if resource.starts_with("localhost://") {
-        elastos_common::localhost::rooted_localhost_uri(resource).as_deref() == Some(resource)
+    if let Some(rest) = resource.strip_prefix("elastos://") {
+        return rest != "*" && !rest.is_empty() && normalize_resource_path(resource) == resource;
+    }
+    let Some(rest) = resource.strip_prefix("localhost://") else {
+        return false;
+    };
+    if rest.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return false;
+    }
+    localhost::rooted_localhost_uri(resource).as_deref() == Some(resource)
+        || (localhost::parse_local_service_uri(resource).is_some()
+            && !ask_has_query_or_fragment(rest)
+            && ask_has_final_wildcard(rest))
+}
+
+fn ask_refusal(resource: &str) -> String {
+    if resource
+        .strip_prefix("localhost://")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(localhost::is_elastos_network_name)
+    {
+        format!("ask {resource:?} requires elastos://")
+    } else if ask_matches_runtime_resource(resource) {
+        format!("ask {resource:?} names a resource reserved for Runtime")
     } else {
-        false
+        format!("ask {resource:?} must use a canonical resource name")
     }
 }
 
@@ -2049,30 +2214,46 @@ fn ask_reaches_a_runtime_resource(resource: &str) -> bool {
 }
 
 fn ask_matches_runtime_resource(resource: &str) -> bool {
-    if elastos_common::localhost::is_system_only_backend_resource(resource) {
+    if localhost::is_system_only_backend_resource(resource) {
         return true;
     }
-    let root = "localhost://elastos";
-    if let Some(prefix) = resource.strip_suffix("/*") {
-        root == prefix
-            || root.starts_with(&format!("{prefix}/"))
-            || prefix.starts_with(&format!("{root}/"))
-    } else {
-        resource == root || resource.starts_with(&format!("{root}/"))
-    }
+    resource.strip_prefix("localhost://").is_some_and(|rest| {
+        let name = rest.split('/').next().unwrap_or_default();
+        name == "*" || name.eq_ignore_ascii_case("elastos")
+    })
 }
 
-/// Whether a provider claim is one allowlisted `elastos://` name: exactly
-/// `elastos://<name>` or `elastos://<name>/*`, where `<name>` matches
-/// `[a-z][a-z0-9-]{0,62}`. No `.`, `..`, `*`, `%`, `?`, `#`, whitespace,
-/// control, uppercase, non-ASCII or sub-path spelling is on the list: the
-/// Runtime registers a provider by one name, so the claim names one name,
-/// or one name's wildcard, and anything else is refused.
-fn provides_names_a_scoped_resource(provides: &str) -> bool {
-    let Some(rest) = provides.strip_prefix("elastos://") else {
-        return false;
-    };
-    provider_name_grammar(rest.strip_suffix("/*").unwrap_or(rest))
+/// Admission and installation must agree on the single name a provider owns.
+/// Keep the signed spelling on the surface, including a legacy service alias.
+fn provides_names_a_scoped_resource(provides: &str) -> Result<&str, String> {
+    let invalid = || format!("provides {provides:?} must name one service, with an optional /*");
+    let rest = provides
+        .strip_prefix("localhost://")
+        .or_else(|| provides.strip_prefix("elastos://"))
+        .ok_or_else(invalid)?;
+    let name = rest.strip_suffix("/*").unwrap_or(rest);
+    if localhost::is_localhost_root_name(name) {
+        return Err(format!("provides {provides:?} names a Home folder"));
+    }
+    if provides.starts_with("localhost://") && localhost::is_elastos_network_name(name) {
+        return Err(format!("provides {provides:?} requires elastos://"));
+    }
+    if !provider_name_grammar(name) {
+        return Err(invalid());
+    }
+    if localhost::is_system_only_backend_resource(provides) {
+        return Err(format!("provides {provides:?} names a system-only service"));
+    }
+    if elastos_runtime::provider::scheme_is_reserved(name) {
+        return Err(format!("provider_scheme_reserved: {name}"));
+    }
+    if !provides_is_carrier(provides)
+        && localhost::parse_local_service_uri(&localhost::canonicalize_resource_uri(provides))
+            .is_none()
+    {
+        return Err(invalid());
+    }
+    Ok(name)
 }
 
 /// The provider-name grammar of the provides allowlist: one lowercase ASCII
@@ -2186,6 +2367,259 @@ pub(crate) mod tests {
         assert!(provider_name_grammar(&"a".repeat(63)));
     }
 
+    fn ns1_folder(provides: Option<&str>, ask: &str) -> tempfile::TempDir {
+        let mut manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1", "name": "demo", "version": "0.1.0",
+            "role": "app", "type": "wasm", "execution": "component",
+            "runtime_abi": "elastos.component/v1", "entrypoint": "demo.wasm",
+            "asks": [{"resource": ask, "actions": ["read"]}]
+        });
+        if let Some(claim) = provides {
+            manifest["role"] = "provider".into();
+            manifest["type"] = "native-provider".into();
+            manifest["execution"] = "native-provider".into();
+            manifest["runtime_abi"] = match claim {
+                "elastos://carrier" | "elastos://carrier/*" => "elastos.carrier-library/v1",
+                _ => "elastos.provider-stdio/v1",
+            }
+            .into();
+            manifest["provides"] = claim.into();
+            manifest["authority"] = serde_json::json!({
+                "reason": "Serve demo files", "audit_events": ["demo.read"],
+                "capabilities": [{"resource": claim, "actions": ["read"], "operations": ["get"]}]
+            });
+        } else {
+            manifest["bus_contract"] = ELASTOS_BUS_V1_CONTRACT.into();
+            manifest["wit_world_sha256"] = elastos_common::elastos_bus_v1_wit_sha256().into();
+        }
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
+        std::fs::write(folder.path().join("demo.wasm"), b"demo").unwrap();
+        folder
+    }
+
+    fn ns1_admit(provides: Option<&str>, ask: &str) -> Result<AdmittedBundle, BundleRefusal> {
+        let folder = ns1_folder(provides, ask);
+        admit_bundle_manifest(&walk_folder(folder.path(), BUNDLE_WALK_BUDGET)?.bundle)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ns1_signed_stage_checks_namespace_before_writing() {
+        let publisher = key(32);
+        let public = publisher.verifying_key();
+        let config = publisher_row(
+            &did(&public),
+            &crate::publisher_key::fingerprint(&public),
+            1_700_000_000,
+        );
+        let (runtime, home) = open_home(&config).await;
+        let data = home.path().join("data");
+        let signature = home.path().join("offer.sig.json");
+        for (claim, ask) in [
+            ("localhost://users/*", "localhost://inbox"),
+            ("localhost://chain/*", "localhost://inbox"),
+            ("localhost://demo-service/*", "localhost://peer/*"),
+            ("localhost://demo-service/*", "localhost://ipfs/*"),
+        ] {
+            let source = ns1_folder(Some(claim), ask);
+            let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+            std::fs::write(&signature, signed(&cid, &publisher)).unwrap();
+            let err = crate::stage_cmd::stage_bundle(&runtime, &data, source.path(), &signature)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "bundle_manifest_invalid", "{claim} {ask}");
+            assert!(!data.exists(), "{claim} {ask}");
+        }
+        let source = ns1_folder(Some("localhost://demo-service/*"), "elastos://inbox");
+        let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+        std::fs::write(&signature, signed(&cid, &publisher)).unwrap();
+        let staged = crate::stage_cmd::stage_bundle(&runtime, &data, source.path(), &signature)
+            .await
+            .unwrap();
+        assert!(staged.files_written);
+        let pending = crate::provider_install::pending(&data).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].scheme, "demo-service");
+        assert_eq!(pending[0].bundle_cid, cid);
+        assert_eq!(pending[0].asks, ["elastos://inbox (read)"]);
+    }
+
+    #[test]
+    fn ns1_bundle_admission_accepts_localhost_local_services() {
+        for claim in [
+            "localhost://demo-service/*",
+            "localhost://demo-service",
+            "elastos://demo-service/*",
+            "elastos://demo-service",
+        ] {
+            let result = ns1_admit(Some(claim), "elastos://other-service/*");
+            assert!(result.is_ok(), "{claim}: {result:?}");
+            assert_eq!(
+                result.unwrap().surface.provider_scheme().unwrap(),
+                "demo-service"
+            );
+        }
+        for claim in [
+            "localhost://Users/*",
+            "localhost://users/*",
+            "localhost://chain/*",
+        ] {
+            assert_eq!(
+                ns1_admit(Some(claim), "elastos://other-service/*")
+                    .unwrap_err()
+                    .code(),
+                "bundle_manifest_invalid",
+                "{claim}"
+            );
+        }
+    }
+
+    #[test]
+    fn ns1_provider_asks() {
+        let result = ns1_admit(
+            Some("elastos://demo-service/*"),
+            "localhost://other-service/*",
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn ns1_app_asks() {
+        let result = ns1_admit(None, "localhost://demo-service/*");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            ns1_admit(None, "localhost://ipfs/*").unwrap_err().code(),
+            "bundle_walk_manifest_invalid"
+        );
+        assert_eq!(
+            ns1_admit(None, "localhost://chain/*").unwrap_err().code(),
+            "bundle_manifest_invalid"
+        );
+    }
+
+    #[test]
+    fn ns1_home_root_claims() {
+        for name in localhost::ALL_ROOTS {
+            for scheme in ["localhost", "elastos"] {
+                let claim = format!("{scheme}://{}/*", name.to_ascii_lowercase());
+                let err = ns1_admit(Some(&claim), "elastos://other").unwrap_err();
+                assert_eq!(
+                    err,
+                    BundleRefusal::ManifestInvalid(format!(
+                        "provides {claim:?} names a Home folder"
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ns1_peer_and_chain_claims() {
+        for name in localhost::ELASTOS_NETWORK_NAMES {
+            let claim = format!("localhost://{name}/*");
+            let err = ns1_admit(Some(&claim), "elastos://other").unwrap_err();
+            assert_eq!(
+                err,
+                BundleRefusal::ManifestInvalid(format!("provides {claim:?} requires elastos://"))
+            );
+            assert!(!ask_is_canonical(&claim));
+            for provider in [None, Some("elastos://demo-service/*")] {
+                assert_eq!(
+                    ns1_admit(provider, &claim).unwrap_err(),
+                    BundleRefusal::ManifestInvalid(format!("ask {claim:?} requires elastos://"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ns1_claim_guards() {
+        for claim in [
+            "localhost://*",
+            "localhost://",
+            "localhost://demo/",
+            "localhost://demo///*",
+            "localhost://demo/.",
+            "localhost://demo/../x",
+            "localhost://demo?x",
+            "localhost://demo#x",
+            "localhost://[::1]",
+            "localhost://demoService",
+            "localhost://DEMO",
+            "localhost://WebSpaces/*",
+            "localhost://ipfs/*",
+            "elastos://kubo",
+            "localhost://gateway",
+            "localhost://demo/extra",
+            &format!("localhost://{CID_A}"),
+            &format!("elastos://{CID_A}"),
+            &format!("localhost://{}", "a".repeat(64)),
+        ] {
+            assert_eq!(
+                ns1_admit(Some(claim), "elastos://other")
+                    .unwrap_err()
+                    .code(),
+                "bundle_manifest_invalid",
+                "{claim}"
+            );
+        }
+        for suffix in ["", "/*"] {
+            let claim = format!("elastos://carrier{suffix}");
+            assert!(provides_is_carrier(&claim));
+            assert!(ns1_admit(Some(&claim), "elastos://other").is_ok());
+            assert!(!provides_is_carrier(&format!(
+                "localhost://carrier{suffix}"
+            )));
+        }
+    }
+
+    #[test]
+    fn ns1_ask_guards() {
+        for ask in [
+            "localhost://*",
+            "elastos://*",
+            "localhost://chain/*",
+            "localhost://peer",
+            "localhost://demo//file",
+            "localhost://demo/./file",
+            "localhost://demo/../file",
+            "localhost://demo/a?x",
+            "localhost://demo/a#x",
+            "localhost://demo/*/x",
+            "localhost://Users/../Public",
+            "elastos://",
+        ] {
+            assert!(!ask_is_canonical(ask), "{ask}");
+        }
+        for ask in [
+            "localhost://ElAsToS",
+            "localhost://ElastOS/*",
+            "localhost://ELASTOS/shared",
+            "localhost://ipfs/*",
+            "elastos://IPFS/*",
+        ] {
+            assert!(ask_matches_runtime_resource(ask), "{ask}");
+        }
+        for ask in ["localhost://ElastOS/*", "localhost://demo/a#x"] {
+            assert_eq!(
+                ns1_admit(None, ask).unwrap_err().code(),
+                "bundle_manifest_invalid"
+            );
+        }
+        for ask in [
+            "localhost://Users/My files: 📷",
+            "localhost://demo-service",
+            "localhost://demo-service/*",
+            "elastos://demo-service/*",
+            "elastos://chain/*",
+            "elastos://peer/*",
+        ] {
+            assert!(ask_is_canonical(ask), "{ask}");
+            assert_eq!(ns1_admit(None, ask).unwrap().surface.needs[0].resource, ask);
+        }
+    }
+
     /// A CID recorded by the lab for one of its fixtures (`web-app`); the
     /// tests here need a well-formed CID, not that bundle.
     pub(crate) const CID_A: &str = "bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q";
@@ -2256,8 +2690,6 @@ pub(crate) mod tests {
     }
 
     /// The archive guard sees a Carrier whose manifest pins a dependency.
-    /// The plain `CapsuleManifest` parse refuses that pin, so this assert
-    /// fails when `manifest_bytes_are_carrier` uses it.
     #[cfg(unix)]
     #[test]
     fn a_pinned_carrier_manifest_is_still_a_carrier() {
@@ -2290,10 +2722,8 @@ pub(crate) mod tests {
             "cid": CID_A
         }]);
         let pinned = serde_json::to_vec(&manifest).unwrap();
-        assert!(
-            serde_json::from_slice::<CapsuleManifest>(&pinned).is_err(),
-            "the plain parse refuses a pin"
-        );
+        let metadata: CapsuleManifest = serde_json::from_slice(&pinned).unwrap();
+        assert_eq!(metadata.requires[0].cid.as_deref(), Some(CID_A));
         assert!(
             manifest_bytes_are_carrier(&pinned),
             "a pin must not hide a Carrier from the archive record guard"

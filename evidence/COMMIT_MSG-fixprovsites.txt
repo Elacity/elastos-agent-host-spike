@@ -1,0 +1,6 @@
+Record the Carrier library provides read in the stand-in census.
+
+validate_execution_metadata reads .provides so a carrier-library manifest must name elastos://carrier or elastos://carrier/*. That read arrived in 6a72fb57d (CARRIER-1, merged in #2247) and the census still named the older set. The check stays an exact list.
+
+Built by Cursor (grok-4.7-xhigh).
+Co-authored-by: Claude <noreply@anthropic.com>

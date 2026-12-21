@@ -39,7 +39,14 @@ pub fn verify_ready_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<
         return Ok(());
     }
     crate::auth::verify_auth_audit_chain_ready(data_dir)?;
-    verify_principal_roots_ready_and_report(data_dir)
+    verify_principal_roots_ready_and_report(data_dir)?;
+    #[cfg(unix)]
+    if cfg!(feature = "passphrase-unlock")
+        && crate::auth::reads::archive_key_state(data_dir)?.locked
+    {
+        eprintln!("[gateway] Home is locked. Unlock Home to open protected files.");
+    }
+    Ok(())
 }
 
 pub fn verify_auth_audit_after_prepare(data_dir: &std::path::Path) -> anyhow::Result<()> {
@@ -108,6 +115,14 @@ where
     })?;
     crate::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "gateway");
     verify_ready_after_prepare(&data_dir)?;
+    // The host lock has admitted this process and its restart generation.
+    #[cfg(unix)]
+    let restart_archives =
+        if on_ready.is_some() && crate::update_controller::needs_restart_archives(&data_dir)? {
+            Some(crate::release_closure::RestartArchives::prepare(&data_dir).await?)
+        } else {
+            None
+        };
     let cache_path = cache_dir.unwrap_or_else(|| data_dir.join("gateway-cache"));
     std::fs::create_dir_all(&cache_path)?;
     let GatewayControlPlane {
@@ -127,15 +142,21 @@ where
         data_dir.clone(),
     );
     let shutdown_registry = provider_registry.clone();
-    let server_result = api::gateway::start_gateway_server_with_ready(
+    let server = api::gateway::start_gateway_server_with_ready(
         &addr,
         Some(provider_registry.clone()),
         collaboration_context,
         cache_path,
         data_dir.clone(),
         on_ready,
-    )
-    .await;
+    );
+    #[cfg(unix)]
+    let server_result = match restart_archives {
+        Some(archives) => archives.serve(server).await,
+        None => server.await,
+    };
+    #[cfg(not(unix))]
+    let server_result = server.await;
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }
@@ -194,6 +215,7 @@ where
 
     let components_data = tokio::fs::read_to_string(&components_path).await?;
     let registry: setup::ComponentsManifest = serde_json::from_str(&components_data)?;
+    let mut teardown = None;
 
     let GatewayControlPlane {
         provider_registry,
@@ -294,6 +316,7 @@ where
                 &sup,
                 supervisor::SupervisorRequest::LaunchCapsule {
                     name: cap.clone(),
+                    admitted_cid: None,
                     guest_payload: serde_json::json!({}),
                     interactive: false,
                     capsule_args: Vec::new(),
@@ -310,6 +333,7 @@ where
             handles.push(handle);
         }
 
+        let shutdown = api::gateway::shutdown_signal()?;
         let gateway_resp = supervisor_require_ok(
             &sup,
             supervisor::SupervisorRequest::StartGateway {
@@ -319,6 +343,7 @@ where
         )
         .await?;
         let effective_addr = gateway_resp.path.unwrap_or(bind_addr);
+        teardown = Some((sup, handles));
 
         println!("Gateway: http://{}", effective_addr);
 
@@ -388,15 +413,7 @@ where
         }
 
         eprintln!("[gateway] runtime gateway running; press Ctrl+C to stop");
-        tokio::signal::ctrl_c().await?;
-
-        for handle in handles.iter().rev() {
-            let _ = sup
-                .handle_request(supervisor::SupervisorRequest::StopCapsule {
-                    handle: handle.clone(),
-                })
-                .await;
-        }
+        shutdown.await;
         let _ = crate::browser_app_hosts::record_ephemeral_browser_app_urls(
             &data_dir,
             public_apps.iter().map(String::as_str),
@@ -405,6 +422,12 @@ where
         Ok(())
     }
     .await;
+    // Tunnel setup can also fail after the HTTP gateway starts.
+    let run_result = if let Some((sup, handles)) = teardown {
+        run_result.and(stop_public_gateway(&sup, &handles).await)
+    } else {
+        run_result
+    };
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }
@@ -420,6 +443,24 @@ where
         None,
     )
     .await
+}
+
+pub(crate) async fn stop_public_gateway(
+    sup: &supervisor::Supervisor,
+    handles: &[String],
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let result = sup.shutdown_gateway().await;
+    #[cfg(not(unix))]
+    let result = Ok(());
+    for handle in handles.iter().rev() {
+        let _ = sup
+            .handle_request(supervisor::SupervisorRequest::StopCapsule {
+                handle: handle.clone(),
+            })
+            .await;
+    }
+    result
 }
 
 /// The Home gateway's public IPFS supervisor, with what its stop needs.
