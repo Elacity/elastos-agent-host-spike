@@ -81,6 +81,108 @@ pub(super) fn parse_census_file(text: &str) -> File {
     syn::parse_file(text).unwrap_or_else(|err| panic!("unmatched delimiter: {err}"))
 }
 
+/// Mask comments and string/byte/C-string/char literals to spaces using
+/// `proc_macro2`'s Rust tokenizer, keeping exact byte offsets and newlines.
+/// Returns `None` only when `text` has unbalanced delimiters (such as a
+/// synthetic mutation test that comments out an opening `(`).
+pub(super) fn code_only_tokens(text: &str) -> Option<String> {
+    let mut offset = if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    if text[offset..].starts_with("#!") {
+        if let Ok(file) = syn::parse_file(&text[offset..]) {
+            if let Some(shebang) = &file.shebang {
+                if text[offset..].starts_with(shebang.as_str()) {
+                    offset += shebang.len();
+                }
+            }
+        }
+    }
+    let stream: TokenStream = text[offset..].parse().ok()?;
+    let mut out: Vec<u8> = text
+        .bytes()
+        .map(|byte| if byte == b'\n' { b'\n' } else { b' ' })
+        .collect();
+    copy_code_tokens(text, offset, stream, &mut out);
+    Some(String::from_utf8(out).expect("mask keeps UTF-8 positions"))
+}
+
+fn starts_at_comment(text: &str, range: &std::ops::Range<usize>) -> bool {
+    text.get(range.start..)
+        .is_some_and(|rest| rest.starts_with("//") || rest.starts_with("/*"))
+}
+
+fn copy_code_slice(text: &str, range: &std::ops::Range<usize>, out: &mut [u8]) {
+    if range.start < range.end {
+        if let Some(slice) = text.as_bytes().get(range.clone()) {
+            out[range.clone()].copy_from_slice(slice);
+        }
+    }
+}
+
+fn is_masked_literal(lit: &proc_macro2::Literal) -> bool {
+    match syn::parse_str::<Lit>(&lit.to_string()) {
+        Ok(Lit::Int(_) | Lit::Float(_) | Lit::Bool(_)) => false,
+        Ok(Lit::Str(_) | Lit::ByteStr(_) | Lit::CStr(_) | Lit::Char(_) | Lit::Byte(_)) => true,
+        _ => {
+            let text = lit.to_string();
+            text.starts_with('"')
+                || text.starts_with('\'')
+                || text.starts_with("b\"")
+                || text.starts_with("b'")
+                || text.starts_with("c\"")
+                || text.starts_with("r\"")
+                || text.starts_with("r#")
+                || text.starts_with("br\"")
+                || text.starts_with("br#")
+                || text.starts_with("cr\"")
+                || text.starts_with("cr#")
+        }
+    }
+}
+
+fn copy_code_tokens(text: &str, offset: usize, stream: TokenStream, out: &mut [u8]) {
+    for tree in stream {
+        match tree {
+            TokenTree::Group(group) => {
+                let whole = shift_range(group.span().byte_range(), offset);
+                if starts_at_comment(text, &whole) {
+                    continue;
+                }
+                let open = shift_range(group.span_open().byte_range(), offset);
+                let close = shift_range(group.span_close().byte_range(), offset);
+                if !starts_at_comment(text, &open) {
+                    copy_code_slice(text, &open, out);
+                }
+                if !starts_at_comment(text, &close) {
+                    copy_code_slice(text, &close, out);
+                }
+                copy_code_tokens(text, offset, group.stream(), out);
+            }
+            TokenTree::Ident(ident) => {
+                let range = shift_range(ident.span().byte_range(), offset);
+                if !starts_at_comment(text, &range) {
+                    copy_code_slice(text, &range, out);
+                }
+            }
+            TokenTree::Punct(punct) => {
+                let range = shift_range(punct.span().byte_range(), offset);
+                if !starts_at_comment(text, &range) {
+                    copy_code_slice(text, &range, out);
+                }
+            }
+            TokenTree::Literal(lit) => {
+                let range = shift_range(lit.span().byte_range(), offset);
+                if !starts_at_comment(text, &range) && !is_masked_literal(&lit) {
+                    copy_code_slice(text, &range, out);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn decoded_strings(text: &str) -> Vec<String> {
     let file = parse_census_file(text);
     let mut found = Vec::new();
@@ -1900,6 +2002,37 @@ struct PathWalk<'a> {
 }
 
 impl Visit<'_> for PathWalk<'_> {
+    fn visit_attribute(&mut self, attr: &Attribute) {
+        if path_is(attr.path(), "doc") {
+            return;
+        }
+        visit::visit_attribute(self, attr);
+    }
+
+    fn visit_meta(&mut self, meta: &Meta) {
+        if path_is(meta.path(), "doc") {
+            return;
+        }
+        visit::visit_meta(self, meta);
+    }
+
+    fn visit_meta_list(&mut self, list: &syn::MetaList) {
+        if path_is(&list.path, "doc") {
+            return;
+        }
+        if path_is(&list.path, "cfg_attr") {
+            let parser = Punctuated::<Meta, syn::Token![,]>::parse_terminated;
+            if let Ok(parts) = parser.parse2(list.tokens.clone()) {
+                for part in &parts {
+                    self.visit_meta(part);
+                }
+                return;
+            }
+        }
+        collect_paths_in_tokens(list.tokens.clone(), self.idents, self.paths);
+        visit::visit_meta_list(self, list);
+    }
+
     fn visit_path(&mut self, path: &syn::Path) {
         let segments: Vec<String> = path.segments.iter().map(|seg| unraw(&seg.ident)).collect();
         if let Some(first) = segments.first() {

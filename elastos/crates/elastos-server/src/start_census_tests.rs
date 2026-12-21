@@ -776,31 +776,11 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
 
 /// Keep byte positions, but remove strings and comments before looking for
 /// calls or item boundaries. A quoted example cannot become a caller.
+/// Valid Rust uses `proc_macro2`'s tokenizer (`syn_census::code_only_tokens`);
+/// only synthetic mutation tests with unbalanced delimiters fall back to
+/// comment/literal masking.
 pub(super) fn code_only(text: &str) -> String {
-    let mut code = text.as_bytes().to_vec();
-    for token in lex_rust_with_trivia(text) {
-        if matches!(token.kind, LexKind::Comment | LexKind::Str | LexKind::Char)
-            || is_byte_or_c_string(text, &token)
-        {
-            for byte in &mut code[token.span.clone()] {
-                if *byte != b'\n' {
-                    *byte = b' ';
-                }
-            }
-        }
-    }
-    String::from_utf8(code).expect("mask keeps UTF-8 positions")
-}
-
-fn is_byte_or_c_string(text: &str, token: &LexToken) -> bool {
-    if token.kind != LexKind::Other {
-        return false;
-    }
-    let span = text.get(token.span.clone()).unwrap_or("");
-    span.starts_with("b\"")
-        || span.starts_with("c\"")
-        || span.starts_with("br")
-        || span.starts_with("cr")
+    syn_census::code_only_tokens(text).unwrap_or_else(|| mask_comments_and_strings_unbalanced(text))
 }
 
 fn zero_argument_spawns(code: &str) -> Vec<usize> {
@@ -950,26 +930,150 @@ fn nearest_crate_manifest(base: &Path, path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn read_crate_manifest(crate_dir: &Path) -> toml::Value {
+    let path = crate_dir.join("Cargo.toml");
+    let text =
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    toml::from_str(&text).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()))
+}
+
+fn package_flag(manifest: &toml::Value, key: &str, default: bool) -> bool {
+    manifest
+        .get("package")
+        .and_then(|package| package.get(key))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(default)
+}
+
+fn push_existing_root(roots: &mut BTreeSet<PathBuf>, path: PathBuf) {
+    if path.is_file() {
+        roots.insert(path);
+    }
+}
+
+fn push_required_root(roots: &mut BTreeSet<PathBuf>, path: PathBuf) {
+    if !path.is_file() {
+        panic!("missing {}", path.display());
+    }
+    roots.insert(path);
+}
+
+fn default_bin_path(crate_dir: &Path, name: &str) -> PathBuf {
+    let named = crate_dir.join("src/bin").join(format!("{name}.rs"));
+    if named.is_file() {
+        return named;
+    }
+    let nested = crate_dir.join("src/bin").join(name).join("main.rs");
+    if nested.is_file() {
+        return nested;
+    }
+    let package_main = crate_dir.join("src/main.rs");
+    if package_main.is_file() {
+        return package_main;
+    }
+    named
+}
+
+fn collect_auto_bins(crate_dir: &Path, roots: &mut BTreeSet<PathBuf>) {
+    push_existing_root(roots, crate_dir.join("src/main.rs"));
+    let bin_dir = crate_dir.join("src/bin");
+    if !bin_dir.is_dir() {
+        return;
+    }
+    let entries =
+        fs::read_dir(&bin_dir).unwrap_or_else(|err| panic!("read {}: {err}", bin_dir.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| panic!("read {} entry: {err}", bin_dir.display()));
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            roots.insert(path);
+        } else if path.is_dir() {
+            push_existing_root(roots, path.join("main.rs"));
+        }
+    }
+}
+
+fn discover_crate_production_roots(crate_dir: &Path) -> BTreeSet<PathBuf> {
+    let manifest = read_crate_manifest(crate_dir);
+    let mut roots = BTreeSet::new();
+    if let Some(lib) = manifest.get("lib") {
+        if let Some(path) = lib.get("path").and_then(toml::Value::as_str) {
+            push_required_root(&mut roots, crate_dir.join(path));
+        } else {
+            // Cargo uses src/lib.rs when [lib] omits path, even if autolib is false.
+            push_required_root(&mut roots, crate_dir.join("src/lib.rs"));
+        }
+    } else if package_flag(&manifest, "autolib", true) {
+        push_existing_root(&mut roots, crate_dir.join("src/lib.rs"));
+    }
+    if let Some(bins) = manifest.get("bin").and_then(toml::Value::as_array) {
+        for bin in bins {
+            if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
+                push_required_root(&mut roots, crate_dir.join(path));
+            } else if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
+                push_required_root(&mut roots, default_bin_path(crate_dir, name));
+            }
+        }
+    }
+    if package_flag(&manifest, "autobins", true) {
+        collect_auto_bins(crate_dir, &mut roots);
+    }
+    roots
+}
+
+/// Library, binary, `src/bin`, and explicit Cargo target roots for one crate.
+pub(super) fn crate_production_roots(crate_dir: &Path) -> Vec<PathBuf> {
+    let roots = discover_crate_production_roots(crate_dir);
+    if roots.is_empty() {
+        panic!("no production roots in {}", crate_dir.display());
+    }
+    roots.into_iter().collect()
+}
+
+/// Production target roots for one Cargo package, each in its own singleton
+/// walker group so Rust compiles and walks every target with isolated aliases.
+pub(super) fn crate_target_roots(crate_dir: &Path) -> Vec<Vec<PathBuf>> {
+    crate_production_roots(crate_dir)
+        .into_iter()
+        .map(|root| vec![root])
+        .collect()
+}
+
+fn is_standalone_target_path(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("lib.rs" | "main.rs")
+    ) || path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        == Some("bin")
+}
+
 fn walk_crate_sources(
     base: &Path,
     roots: &[PathBuf],
     strip_tests: bool,
 ) -> BTreeMap<String, String> {
     let base = fs::canonicalize(base).unwrap_or_else(|_| panic!("missing {}", base.display()));
-    // Reject mixed-crate root lists in the single-crate walker so include
-    // aliases stay scoped to one compiling crate. Deleting this guard fails
-    // `census_keeps_include_aliases_isolated_per_crate`.
+    // Reject mixed-crate and multi-target root lists in the single-target
+    // walker so include aliases stay scoped to one Rust compilation target.
+    // Deleting these guards fails
+    // `census_keeps_include_aliases_isolated_per_crate` and
+    // `census_keeps_aliases_isolated_across_same_package_targets`.
     let mut crate_manifest: Option<Option<PathBuf>> = None;
+    let mut distinct_roots: BTreeSet<PathBuf> = BTreeSet::new();
     let mut queue: Vec<(PathBuf, ModDir)> = roots
         .iter()
         .map(|root| {
             let canonical =
                 fs::canonicalize(root).unwrap_or_else(|_| panic!("missing {}", root.display()));
+            distinct_roots.insert(canonical.clone());
             let manifest = nearest_crate_manifest(&base, &canonical);
             if let Some(expected) = &crate_manifest {
                 if expected != &manifest {
                     panic!(
-                        "single-crate census walk received roots from multiple crates: {:?} and {:?}",
+                        "single-target census walk received roots from multiple crates: {:?} and {:?}",
                         expected, manifest
                     );
                 }
@@ -990,6 +1094,26 @@ fn walk_crate_sources(
             )
         })
         .collect();
+    if distinct_roots.len() > 1 {
+        let mut target_roots: BTreeSet<PathBuf> = BTreeSet::new();
+        if let Some(Some(manifest_dir)) = &crate_manifest {
+            for target in discover_crate_production_roots(manifest_dir) {
+                if let Ok(canon) = fs::canonicalize(&target) {
+                    target_roots.insert(canon);
+                }
+            }
+        }
+        let has_target_root = distinct_roots
+            .iter()
+            .any(|canon| target_roots.contains(canon) || is_standalone_target_path(canon))
+            || roots.iter().any(|root| is_standalone_target_path(root));
+        if has_target_root {
+            panic!(
+                "single-target census walk received roots from multiple crates/targets: {:?}",
+                distinct_roots
+            );
+        }
+    }
     // Phase 1: walk production sources with `#[cfg(test)]` stripped so
     // test-only include aliases can never leak into production macro calls,
     // even during the declared-source walk. Deleting this phase separation
@@ -1153,78 +1277,52 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
 }
 
 /// The library and binary roots the start census walks from, grouped by
-/// compiling crate so include aliases stay within each crate.
+/// Rust compilation target so include aliases stay within each target crate.
+/// Deleting per-target separation fails
+/// `census_keeps_aliases_isolated_across_same_package_targets`.
 pub(super) fn start_census_crate_roots(crates: &Path) -> Vec<Vec<PathBuf>> {
     vec![
-        vec![
-            crates.join("elastos-server/src/lib.rs"),
-            crates.join("elastos-server/src/main.rs"),
-            // Count the staged Runtime composition even before the installer can select it.
-            crates.join("elastos-server/src/server_infra/managed.rs"),
-        ],
+        vec![crates.join("elastos-server/src/lib.rs")],
+        vec![crates.join("elastos-server/src/main.rs")],
+        // Count the staged Runtime composition even before the installer can select it.
+        vec![crates.join("elastos-server/src/server_infra/managed.rs")],
         vec![crates.join("elastos-runtime/src/lib.rs")],
-        vec![
-            crates.join("elastos-vz/src/lib.rs"),
-            crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
-        ],
+        vec![crates.join("elastos-vz/src/lib.rs")],
+        vec![crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs")],
         vec![crates.join("elastos-crosvm/src/lib.rs")],
     ]
 }
 
-/// One lexed Rust token, with the exact source span it occupies.
-#[derive(Clone, Debug)]
-pub(super) struct LexToken {
-    pub(super) kind: LexKind,
-    pub(super) span: std::ops::Range<usize>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum LexKind {
-    Ident,
-    Punct,
-    Str,
-    Char,
-    Comment,
-    Other,
-}
-
-fn ident_start(ch: char) -> bool {
-    ch == '_' || ch.is_alphabetic()
-}
-
-fn ident_continue(ch: char) -> bool {
-    ch == '_' || ch.is_alphanumeric()
-}
-
-fn next_char(text: &str, at: usize) -> Option<(char, usize)> {
-    text[at..].chars().next().map(|ch| (ch, ch.len_utf8()))
-}
-
-fn lex_rust_with_trivia(text: &str) -> Vec<LexToken> {
-    let mut tokens = Vec::new();
+/// Fallback comment/literal masker used only when `proc_macro2` rejects a
+/// synthetic mutation snippet with unbalanced delimiters (such as a test that
+/// comments out `call(` while leaving its closing `)`).
+fn mask_comments_and_strings_unbalanced(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
     let mut i = 0;
-    while i < text.len() {
-        let start = i;
-        let (ch, len) = next_char(text, i).expect("index inside text");
-        if ch.is_whitespace() {
-            i += len;
-            continue;
-        }
-        if text[i..].starts_with("//") {
-            i += 2;
-            while i < text.len() && !text[i..].starts_with('\n') {
-                i += next_char(text, i).map(|(_, n)| n).unwrap_or(1);
+    let blank = |buf: &mut [u8], start: usize, end: usize| {
+        for byte in &mut buf[start..end] {
+            if *byte != b'\n' {
+                *byte = b' ';
             }
-            tokens.push(LexToken {
-                kind: LexKind::Comment,
-                span: start..i,
-            });
+        }
+    };
+    while i < bytes.len() {
+        let rest = &text[i..];
+        if rest.starts_with("//") {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            blank(&mut out, start, i);
             continue;
         }
-        if text[i..].starts_with("/*") {
+        if rest.starts_with("/*") {
+            let start = i;
             i += 2;
             let mut depth = 1usize;
-            while i < text.len() && depth > 0 {
+            while i < bytes.len() && depth > 0 {
                 if text[i..].starts_with("/*") {
                     depth += 1;
                     i += 2;
@@ -1232,234 +1330,100 @@ fn lex_rust_with_trivia(text: &str) -> Vec<LexToken> {
                     depth -= 1;
                     i += 2;
                 } else {
-                    i += next_char(text, i).map(|(_, n)| n).unwrap_or(1);
+                    i += 1;
                 }
             }
-            tokens.push(LexToken {
-                kind: LexKind::Comment,
-                span: start..i,
-            });
+            blank(&mut out, start, i);
             continue;
         }
-        if let Some((kind, end)) = lex_string_like(text, i) {
-            tokens.push(LexToken {
-                kind,
-                span: start..end,
-            });
-            i = end;
-            continue;
-        }
-        if ch == '\'' || (ch == 'b' && text[i + 1..].starts_with('\'')) {
-            if let Some(end) = lex_char_literal(text, i) {
-                tokens.push(LexToken {
-                    kind: LexKind::Char,
-                    span: start..end,
-                });
-                i = end;
-                continue;
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let raw_prefix = if !prev_is_ident && (rest.starts_with("br") || rest.starts_with("cr")) {
+            Some(2)
+        } else if !prev_is_ident && rest.starts_with('r') {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(prefix) = raw_prefix {
+            let mut j = i + prefix;
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
             }
-            // Lifetime or raw lifetime: `'a` or `'r#async`.
-            i += 1;
-            if text[i..].starts_with("r#") {
-                i += 2;
-            }
-            while let Some((c, n)) = next_char(text, i) {
-                if ident_continue(c) {
-                    i += n;
-                } else {
-                    break;
-                }
-            }
-            tokens.push(LexToken {
-                kind: LexKind::Other,
-                span: start..i.max(start + 1),
-            });
-            continue;
-        }
-        if text[i..].starts_with("r#") {
-            let after = i + 2;
-            if next_char(text, after).is_some_and(|(c, _)| ident_start(c)) {
-                i = after;
-                while let Some((c, n)) = next_char(text, i) {
-                    if ident_continue(c) {
-                        i += n;
-                    } else {
+            if j < bytes.len() && bytes[j] == b'"' {
+                let start = i;
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"'
+                        && j + 1 + hashes <= bytes.len()
+                        && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+                    {
+                        j += 1 + hashes;
                         break;
                     }
+                    j += 1;
                 }
-                tokens.push(LexToken {
-                    kind: LexKind::Ident,
-                    span: start..i,
-                });
+                blank(&mut out, start, j);
+                i = j;
                 continue;
             }
         }
-        if ident_start(ch) {
-            i += len;
-            while let Some((c, n)) = next_char(text, i) {
-                if ident_continue(c) {
-                    i += n;
-                } else {
+        let quoted_prefix =
+            if !prev_is_ident && (rest.starts_with("b\"") || rest.starts_with("c\"")) {
+                Some(1)
+            } else if rest.starts_with('"') {
+                Some(0)
+            } else {
+                None
+            };
+        if let Some(prefix) = quoted_prefix {
+            let start = i;
+            let mut j = i + prefix + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    j += 1;
                     break;
                 }
+                j += 1;
             }
-            tokens.push(LexToken {
-                kind: LexKind::Ident,
-                span: start..i,
-            });
+            blank(&mut out, start, j);
+            i = j;
             continue;
         }
-        if ch.is_ascii_digit() {
-            i += len;
-            while let Some((c, n)) = next_char(text, i) {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
-                    i += n;
-                } else {
-                    break;
-                }
-            }
-            tokens.push(LexToken {
-                kind: LexKind::Other,
-                span: start..i,
-            });
-            continue;
-        }
-        tokens.push(LexToken {
-            kind: LexKind::Punct,
-            span: start..start + len,
-        });
-        i += len;
-    }
-    tokens
-}
-
-fn lex_string_like(text: &str, at: usize) -> Option<(LexKind, usize)> {
-    let rest = &text[at..];
-    let (prefix, raw) = if rest.starts_with("br") || rest.starts_with("cr") {
-        (2, true)
-    } else if rest.starts_with('r') {
-        (1, true)
-    } else if rest.starts_with("b\"") || rest.starts_with("c\"") {
-        (1, false)
-    } else if rest.starts_with('"') {
-        (0, false)
-    } else {
-        return None;
-    };
-    let mut j = at + prefix;
-    let mut hashes = 0usize;
-    if raw {
-        while text[j..].starts_with('#') {
-            hashes += 1;
-            j += 1;
-        }
-        if !text[j..].starts_with('"') {
-            return None;
-        }
-    }
-    if !text[j..].starts_with('"') {
-        return None;
-    }
-    let (_value, end) = string_body(text, j + 1, raw, hashes);
-    let kind = if rest.starts_with('b') || rest.starts_with('c') {
-        LexKind::Other
-    } else {
-        LexKind::Str
-    };
-    Some((kind, end))
-}
-
-fn string_body(text: &str, from: usize, raw: bool, hashes: usize) -> (String, usize) {
-    let mut value = String::new();
-    let mut j = from;
-    while j < text.len() {
-        if text[j..].starts_with('"') && (0..hashes).all(|n| text[j + 1 + n..].starts_with('#')) {
-            return (value, j + 1 + hashes);
-        }
-        if !raw && text[j..].starts_with('\\') {
-            let (decoded, next) = decode_escape(text, j);
-            value.push_str(&decoded);
-            j = next;
-            continue;
-        }
-        let (ch, n) = next_char(text, j).expect("index inside text");
-        value.push(ch);
-        j += n;
-    }
-    (value, text.len())
-}
-
-fn decode_escape(text: &str, at: usize) -> (String, usize) {
-    let after = at + 1;
-    let Some((ch, n)) = next_char(text, after) else {
-        return (String::new(), text.len());
-    };
-    match ch {
-        'n' => ("\n".to_string(), after + n),
-        'r' => ("\r".to_string(), after + n),
-        't' => ("\t".to_string(), after + n),
-        '0' => ("\0".to_string(), after + n),
-        '\\' => ("\\".to_string(), after + n),
-        '"' => ("\"".to_string(), after + n),
-        '\'' => ("'".to_string(), after + n),
-        '\n' => {
-            let mut j = after + n;
-            while next_char(text, j).is_some_and(|(c, _)| c.is_whitespace()) {
-                j += next_char(text, j).unwrap().1;
-            }
-            (String::new(), j)
-        }
-        'x' => {
-            let hex = text.get(after + n..after + n + 2).unwrap_or("");
-            if hex.len() == 2 {
-                if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                    return ((byte as char).to_string(), after + n + 2);
-                }
-            }
-            (ch.to_string(), after + n)
-        }
-        'u' if text[after + n..].starts_with('{') => {
-            if let Some(end) = text[after + n + 1..].find('}') {
-                let hex = &text[after + n + 1..after + n + 1 + end];
-                if let Ok(code) = u32::from_str_radix(hex, 16) {
-                    if let Some(decoded) = char::from_u32(code) {
-                        return (decoded.to_string(), after + n + 1 + end + 1);
+        if rest.starts_with('\'') || (!prev_is_ident && rest.starts_with("b'")) {
+            let start = i;
+            let q = if rest.starts_with("b'") { i + 2 } else { i + 1 };
+            let mut j = q;
+            if j < bytes.len() && bytes[j] == b'\\' {
+                j += 1;
+                if j < bytes.len() && bytes[j] == b'u' && text[j + 1..].starts_with('{') {
+                    if let Some(close) = text[j + 2..].find('}') {
+                        j += 2 + close + 1;
                     }
+                } else if j < bytes.len() && bytes[j] == b'x' {
+                    j = (j + 3).min(bytes.len());
+                } else if let Some(ch) = text[j..].chars().next() {
+                    j += ch.len_utf8();
+                }
+            } else if let Some(ch) = text[j..].chars().next() {
+                if ch != '\'' && ch != '\n' {
+                    j += ch.len_utf8();
                 }
             }
-            (ch.to_string(), after + n)
+            if j > q && j < bytes.len() && bytes[j] == b'\'' {
+                blank(&mut out, start, j + 1);
+                i = j + 1;
+                continue;
+            }
         }
-        other => (other.to_string(), after + n),
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
-}
-
-fn lex_char_literal(text: &str, at: usize) -> Option<usize> {
-    let start = if text[at..].starts_with("b'") {
-        at + 2
-    } else if text[at..].starts_with('\'') {
-        at + 1
-    } else {
-        return None;
-    };
-    if start >= text.len() {
-        return None;
-    }
-    let mut j = start;
-    if text[j..].starts_with('\\') {
-        let (_, next) = decode_escape(text, j);
-        j = next;
-    } else {
-        let (ch, n) = next_char(text, j)?;
-        if ch == '\'' || ch == '\n' {
-            return None;
-        }
-        j += n;
-    }
-    if text[j..].starts_with('\'') {
-        Some(j + 1)
-    } else {
-        None
-    }
+    String::from_utf8(out).expect("mask keeps UTF-8 positions")
 }
 
 pub(super) fn decoded_strings(text: &str) -> Vec<String> {
@@ -1719,17 +1683,19 @@ fn test_item_filter_strips_spaced_and_nested_cfg_test() {
 /// Failing-first: `code_only_masks_unicode_char_and_c_string_literals`.
 #[test]
 fn code_only_masks_unicode_char_and_c_string_literals() {
-    let source = "fn prod<'r#async>(_: &'r#async str) { let _ = ('\\x22', '\\u{7b}', 'é', b'\\''); let _ = c\"{\"; let _ = cr#\"{\"#; component.start_resident(&handle); }\n";
-    let masked = code_only(source);
+    let source = "fn prod<'r#async>(_: &'r#async str) { let _ = ('\\x22', '\\u{7b}', 'é', b'\\''); let _ = c\"{\"; let _ = cr#\"{\"#; /* nested /* { */ */ /// doc {\n component.start_resident(&handle); }\n";
+    let masked = syn_census::code_only_tokens(source)
+        .expect("valid Rust source must be tokenized by proc_macro2 without fallback");
+    assert_eq!(masked, code_only(source));
     assert_eq!(
         masked.matches('{').count(),
         1,
-        "char and C-string braces must be masked:\n{masked}"
+        "char, C-string, and comment braces must be masked:\n{masked}"
     );
     assert_eq!(
         masked.matches('}').count(),
         1,
-        "char and C-string braces must be masked:\n{masked}"
+        "char, C-string, and comment braces must be masked:\n{masked}"
     );
     let filtered = without_test_items(source);
     assert!(filtered.contains("component.start_resident"), "{filtered}");

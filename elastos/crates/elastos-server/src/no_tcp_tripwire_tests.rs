@@ -15,7 +15,8 @@ use crate::resource_bridge::{
 };
 use crate::start_census_tests::{
     census_extern_crates, census_idents_and_paths, census_use_items, code_only,
-    declared_sources_from, declared_sources_from_crates, decoded_strings, production_sources_from,
+    crate_production_roots, crate_target_roots, declared_sources_from,
+    declared_sources_from_crates, decoded_strings, production_sources_from,
     production_sources_from_crates, resolve_target_bindings, resolved_paths,
     start_census_crate_roots, without_test_items, CensusBindings, CensusUseItem,
 };
@@ -31,101 +32,6 @@ fn crates_dir() -> PathBuf {
         .parent()
         .expect("crates directory")
         .to_path_buf()
-}
-
-fn read_crate_manifest(crate_dir: &Path) -> toml::Value {
-    let path = crate_dir.join("Cargo.toml");
-    let text =
-        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-    toml::from_str(&text).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()))
-}
-
-fn package_flag(manifest: &toml::Value, key: &str, default: bool) -> bool {
-    manifest
-        .get("package")
-        .and_then(|package| package.get(key))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(default)
-}
-
-fn push_existing_root(roots: &mut BTreeSet<PathBuf>, path: PathBuf) {
-    if path.is_file() {
-        roots.insert(path);
-    }
-}
-
-fn push_required_root(roots: &mut BTreeSet<PathBuf>, path: PathBuf) {
-    if !path.is_file() {
-        panic!("missing {}", path.display());
-    }
-    roots.insert(path);
-}
-
-fn default_bin_path(crate_dir: &Path, name: &str) -> PathBuf {
-    let named = crate_dir.join("src/bin").join(format!("{name}.rs"));
-    if named.is_file() {
-        return named;
-    }
-    let nested = crate_dir.join("src/bin").join(name).join("main.rs");
-    if nested.is_file() {
-        return nested;
-    }
-    let package_main = crate_dir.join("src/main.rs");
-    if package_main.is_file() {
-        return package_main;
-    }
-    named
-}
-
-fn collect_auto_bins(crate_dir: &Path, roots: &mut BTreeSet<PathBuf>) {
-    push_existing_root(roots, crate_dir.join("src/main.rs"));
-    let bin_dir = crate_dir.join("src/bin");
-    if !bin_dir.is_dir() {
-        return;
-    }
-    let entries =
-        fs::read_dir(&bin_dir).unwrap_or_else(|err| panic!("read {}: {err}", bin_dir.display()));
-    for entry in entries {
-        let entry = entry.unwrap_or_else(|err| panic!("read {} entry: {err}", bin_dir.display()));
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-            roots.insert(path);
-        } else if path.is_dir() {
-            push_existing_root(roots, path.join("main.rs"));
-        }
-    }
-}
-
-/// Library, binary, `src/bin`, and explicit Cargo target roots for one crate.
-fn crate_production_roots(crate_dir: &Path) -> Vec<PathBuf> {
-    let manifest = read_crate_manifest(crate_dir);
-    let mut roots = BTreeSet::new();
-    if let Some(lib) = manifest.get("lib") {
-        if let Some(path) = lib.get("path").and_then(toml::Value::as_str) {
-            push_required_root(&mut roots, crate_dir.join(path));
-        } else {
-            // Cargo uses src/lib.rs when [lib] omits path, even if autolib is false.
-            push_required_root(&mut roots, crate_dir.join("src/lib.rs"));
-        }
-    } else if package_flag(&manifest, "autolib", true) {
-        push_existing_root(&mut roots, crate_dir.join("src/lib.rs"));
-    }
-    if let Some(bins) = manifest.get("bin").and_then(toml::Value::as_array) {
-        for bin in bins {
-            if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
-                push_required_root(&mut roots, crate_dir.join(path));
-            } else if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
-                push_required_root(&mut roots, default_bin_path(crate_dir, name));
-            }
-        }
-    }
-    if package_flag(&manifest, "autobins", true) {
-        collect_auto_bins(crate_dir, &mut roots);
-    }
-    if roots.is_empty() {
-        panic!("no production roots in {}", crate_dir.display());
-    }
-    roots.into_iter().collect()
 }
 
 /// Completeness trees for one crate: `src/` plus every production root
@@ -152,24 +58,27 @@ fn crate_completeness_trees(crate_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn tripwire_crate_specs(crates: &Path) -> Vec<(&'static str, Vec<PathBuf>)> {
-    vec![
-        (
-            "elastos-compute/Cargo.toml",
-            crate_production_roots(&crates.join("elastos-compute")),
-        ),
+    let mut specs = Vec::new();
+    for (manifest, crate_name) in [
+        ("elastos-compute/Cargo.toml", "elastos-compute"),
         (
             "elastos-component-worker/Cargo.toml",
-            crate_production_roots(&crates.join("elastos-component-worker")),
+            "elastos-component-worker",
         ),
-        (
-            "elastos-server/Cargo.toml",
-            vec![
-                crates.join("elastos-server/src/component.rs"),
-                crates.join("elastos-server/src/resource_bridge.rs"),
-                crates.join("elastos-server/src/provider_resource.rs"),
-            ],
-        ),
-    ]
+    ] {
+        for target_roots in crate_target_roots(&crates.join(crate_name)) {
+            specs.push((manifest, target_roots));
+        }
+    }
+    specs.push((
+        "elastos-server/Cargo.toml",
+        vec![
+            crates.join("elastos-server/src/component.rs"),
+            crates.join("elastos-server/src/resource_bridge.rs"),
+            crates.join("elastos-server/src/provider_resource.rs"),
+        ],
+    ));
+    specs
 }
 
 fn tripwire_crate_roots(crates: &Path) -> Vec<Vec<PathBuf>> {
@@ -1582,7 +1491,7 @@ fn crate_production_roots_include_src_bin_targets() {
         "src/bin/helper/main.rs missing from production roots: {root_names:?}"
     );
 
-    let sources = production_sources_from(&crate_dir, roots);
+    let sources = production_sources_from_crates(&crate_dir, &crate_target_roots(&crate_dir));
     let hits = scan_production_sources(&sources, &forbidden_source_needles());
     let sidecar = hits
         .get("src/bin/sidecar.rs")
@@ -1627,7 +1536,8 @@ fn crate_production_roots_include_src_bin_targets() {
             linked_roots.iter().any(|path| path.ends_with("linked.rs")),
             "symlinked src/bin target missing: {linked_roots:?}"
         );
-        let linked_sources = production_sources_from(&crate_dir, linked_roots);
+        let linked_sources =
+            production_sources_from_crates(&crate_dir, &crate_target_roots(&crate_dir));
         let linked_hits = scan_production_sources(&linked_sources, &forbidden_source_needles());
         let through_link = linked_hits
             .get("linked_target/only_here.rs")
@@ -1676,7 +1586,7 @@ fn crate_production_roots_include_explicit_bin_path() {
         !roots.iter().any(|path| path.ends_with("src/main.rs")),
         "autobins = false must not add src/main.rs: {roots:?}"
     );
-    let sources = production_sources_from(&crate_dir, roots);
+    let sources = production_sources_from_crates(&crate_dir, &crate_target_roots(&crate_dir));
     let hits = scan_production_sources(&sources, &forbidden_source_needles());
     let tool = hits
         .get("tools/tool.rs")
@@ -2177,7 +2087,7 @@ fn crate_production_roots_include_lib_without_path() {
         roots.iter().any(|path| path.ends_with("src/lib.rs")),
         "pathless [lib] must include src/lib.rs: {roots:?}"
     );
-    let sources = production_sources_from(&crate_dir, roots);
+    let sources = production_sources_from_crates(&crate_dir, &crate_target_roots(&crate_dir));
     let hits = scan_production_sources(&sources, &forbidden_source_needles());
     let lib = hits
         .get("src/lib.rs")
@@ -2240,35 +2150,50 @@ fn networking_bindings(bindings: &Bindings, needles: &[String]) -> Bindings {
     resolve_target_bindings(bindings, &BTreeSet::new(), needles)
 }
 
-/// Paths the code names once aliases are followed, one per line. A glob
-/// import of a module that holds a path needle adds that needle.
-fn resolved_use_text(code: &str, bindings: &Bindings, needles: &[String]) -> String {
-    let items = use_items(code);
-    let (idents, mut paths) = census_idents_and_paths(code);
-    paths.extend(
-        items
-            .iter()
-            .map(|item| item.path.split("::").map(str::to_string).collect()),
-    );
-    paths.extend(idents.into_iter().map(|name| vec![name]));
-    let mut out = String::new();
-    for segments in &paths {
-        for path in resolved_paths(segments, bindings) {
-            out.push_str(&path);
-            out.push('\n');
-        }
+fn ident_matches_needle(ident: &str, needle: &str) -> bool {
+    if ident == needle {
+        return true;
     }
-    for item in items.iter().filter(|item| item.glob) {
-        let segments: Vec<String> = item.path.split("::").map(str::to_string).collect();
-        for path in resolved_paths(&segments, bindings) {
-            let module = format!("{path}::");
-            for hit in needles.iter().filter(|n| n.starts_with(&module)) {
-                out.push_str(hit);
-                out.push('\n');
-            }
-        }
+    if needle == "SocketAddr" {
+        return matches!(ident, "SocketAddrV4" | "SocketAddrV6");
     }
-    out
+    if needle == "AF_INET" {
+        return ident == "AF_INET6";
+    }
+    if needle == "PF_INET" {
+        return ident == "PF_INET6";
+    }
+    if needle == "sockaddr_in" {
+        return ident == "sockaddr_in6";
+    }
+    if needle == "reqwest" {
+        return ident.starts_with("reqwest_");
+    }
+    false
+}
+
+fn resolved_path_matches_needle(segments: &[&str], needle: &str) -> bool {
+    let needle_segs: Vec<&str> = needle.split("::").collect();
+    if needle_segs.len() > 1 {
+        if segments.len() < needle_segs.len() {
+            return false;
+        }
+        let prefix_len = needle_segs.len() - 1;
+        if segments[..prefix_len] != needle_segs[..prefix_len] {
+            return false;
+        }
+        let last_seg = segments[prefix_len];
+        let last_needle = needle_segs[prefix_len];
+        return match needle_segs.as_slice() {
+            ["tokio", "net", "Tcp"] => last_seg.starts_with("Tcp"),
+            ["tokio", "net", "Udp"] => last_seg.starts_with("Udp"),
+            ["libc", "accept"] => last_seg == "accept" || last_seg == "accept4",
+            _ => last_seg == last_needle,
+        };
+    }
+    segments
+        .iter()
+        .any(|&seg| ident_matches_needle(seg, needle))
 }
 
 fn production_source_hits(production: &str, needles: &[String]) -> Vec<String> {
@@ -2281,28 +2206,57 @@ fn production_source_hits(production: &str, needles: &[String]) -> Vec<String> {
     )
 }
 
-/// Source hits with the census-wide networking bindings, so an alias
-/// re-exported from one file still resolves in another. Deleting the alias
-/// rewrite fails `census_resolves_networking_aliases`.
+/// Source hits with the target-wide networking bindings, matching `syn`-parsed
+/// paths, identifiers, `use` trees, and decoded literals structurally instead
+/// of running raw substring matches over lexed source. Deleting the alias
+/// rewrite fails `census_resolves_networking_aliases`; reverting to substring
+/// matching fails
+/// `census_scan_matches_rust_identifiers_structurally_without_substrings`.
 fn production_source_hits_with(
     production: &str,
     needles: &[String],
     bindings: &Bindings,
 ) -> Vec<String> {
-    let code = code_only(production);
-    let resolved = resolved_use_text(production, bindings, needles);
-    let mut rust_haystack = code;
-    rust_haystack.push('\n');
-    rust_haystack.push_str(&resolved);
-    let literals = decoded_strings(production).join("\n");
+    let items = use_items(production);
+    let (idents, mut paths) = census_idents_and_paths(production);
+    paths.extend(
+        items
+            .iter()
+            .map(|item| item.path.split("::").map(str::to_string).collect()),
+    );
+    paths.extend(idents.into_iter().map(|name| vec![name]));
+
+    let mut resolved_rust_paths: Vec<Vec<String>> = Vec::new();
+    for segments in &paths {
+        for path in resolved_paths(segments, bindings) {
+            resolved_rust_paths.push(path.split("::").map(str::to_string).collect());
+        }
+    }
+
+    let mut glob_hits: BTreeSet<String> = BTreeSet::new();
+    for item in items.iter().filter(|item| item.glob) {
+        let segments: Vec<String> = item.path.split("::").map(str::to_string).collect();
+        for path in resolved_paths(&segments, bindings) {
+            let module = format!("{path}::");
+            for hit in needles.iter().filter(|n| n.starts_with(&module)) {
+                glob_hits.insert(hit.clone());
+            }
+        }
+    }
+
+    let literals = decoded_strings(production);
     let mut found = Vec::new();
     for needle in needles {
-        let haystack = if needle.starts_with("wasi:") {
-            literals.as_str()
+        let matched = if needle.starts_with("wasi:") {
+            literals.iter().any(|lit| lit.contains(needle.as_str()))
         } else {
-            rust_haystack.as_str()
+            glob_hits.contains(needle)
+                || resolved_rust_paths.iter().any(|segs| {
+                    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                    resolved_path_matches_needle(&seg_refs, needle)
+                })
         };
-        if haystack.contains(needle.as_str()) {
+        if matched {
             found.push(needle.clone());
         }
     }
@@ -3548,9 +3502,9 @@ fn census_completeness_accepts_explicit_bin_outside_src() {
     fs::write(dir.path().join("src/lib.rs"), "pub fn quiet() {}\n").expect("lib");
     fs::write(dir.path().join("tools/tool.rs"), "fn main() {}\n").expect("tool");
     fs::write(dir.path().join("tools/orphan.rs"), "pub fn quiet() {}\n").expect("orphan");
-    let roots = crate_production_roots(dir.path());
-    let reached = production_sources_from(dir.path(), roots.clone());
-    let declared = declared_sources_from(dir.path(), roots);
+    let target_roots = crate_target_roots(dir.path());
+    let reached = production_sources_from_crates(dir.path(), &target_roots);
+    let declared = declared_sources_from_crates(dir.path(), &target_roots);
     assert!(
         reached.keys().any(|file| file.ends_with("tools/tool.rs")),
         "explicit bin tools/tool.rs must be a production root, got {reached:?}"
@@ -4872,4 +4826,363 @@ fn census_keeps_include_aliases_isolated_per_crate() {
         &["multiple crates"],
         "single-crate declared walk must reject roots from multiple crates",
     );
+}
+
+/// Include and networking alias resolution must stay separate for each Rust
+/// compilation target (library, `src/main.rs`, `src/bin/*`, explicit `[[bin]]`)
+/// even within the same Cargo package, while Cargo dependency renames from the
+/// package manifest still apply to every target in that package.
+/// Failing-first: `census_keeps_aliases_isolated_across_same_package_targets`.
+#[test]
+fn census_keeps_aliases_isolated_across_same_package_targets() {
+    // Live start-census root groups must keep each library and binary target
+    // in its own walker group.
+    let live_crates = crates_dir();
+    let live_start_groups = start_census_crate_roots(&live_crates);
+    for (lib, bin) in [
+        ("elastos-server/src/lib.rs", "elastos-server/src/main.rs"),
+        (
+            "elastos-vz/src/lib.rs",
+            "elastos-vz/src/bin/browser-vz-engine-supervisor.rs",
+        ),
+    ] {
+        let lib_path = live_crates.join(lib);
+        let bin_path = live_crates.join(bin);
+        assert!(
+            live_start_groups
+                .iter()
+                .any(|group| group == std::slice::from_ref(&lib_path)),
+            "{lib} must be walked in its own target group, got {live_start_groups:?}"
+        );
+        assert!(
+            live_start_groups
+                .iter()
+                .any(|group| group == std::slice::from_ref(&bin_path)),
+            "{bin} must be walked in its own target group, got {live_start_groups:?}"
+        );
+    }
+
+    let live_tripwire_specs = tripwire_crate_specs(&live_crates);
+    for (manifest, roots) in &live_tripwire_specs {
+        if *manifest != "elastos-server/Cargo.toml" {
+            assert_eq!(
+                roots.len(),
+                1,
+                "tripwire target spec for {manifest} must isolate each target root, got {roots:?}"
+            );
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pkg = dir.path().join("pkg-one");
+    fs::create_dir_all(pkg.join("src/bin")).expect("mkdir src/bin");
+    fs::create_dir_all(pkg.join("tools")).expect("mkdir tools");
+    let manifest = concat!(
+        "[package]\n",
+        "name = \"pkg-one\"\n",
+        "version = \"0.0.0\"\n",
+        "edition = \"2021\"\n\n",
+        "[[bin]]\n",
+        "name = \"tool\"\n",
+        "path = \"tools/tool.rs\"\n\n",
+        "[dependencies]\n",
+        "http = { package = \"reqwest\", version = \"0.12\" }\n",
+    );
+    fs::write(pkg.join("Cargo.toml"), manifest).expect("write Cargo.toml");
+
+    fs::write(
+        pkg.join("src/lib.rs"),
+        concat!(
+            "pub use std::include as pull;\n",
+            "pull!(\"lib_hidden.rs\");\n",
+            "pub use tokio::net as n;\n",
+            "pub mod part_a;\n",
+            "pub mod part_b;\n",
+            "#[cfg(test)]\n",
+            "mod lib_hidden;\n",
+        ),
+    )
+    .expect("write src/lib.rs");
+    fs::write(pkg.join("src/lib_hidden.rs"), planted_tcp_child()).expect("write lib_hidden.rs");
+    fs::write(pkg.join("src/part_a.rs"), "pub fn a() {}\n").expect("write part_a.rs");
+    fs::write(pkg.join("src/part_b.rs"), "pub fn b() {}\n").expect("write part_b.rs");
+
+    fs::write(
+        pkg.join("src/main.rs"),
+        concat!(
+            "macro_rules! pull { ($x:expr) => { $x }; }\n",
+            "macro_rules! wrap_pull { () => { pull!(\"not_a_file\") }; }\n",
+            "mod n { pub fn lookup_host(_: &str) {} }\n",
+            "fn main() {\n",
+            "    let _ = pull!(concat!(\"not\", \"_a_file\"));\n",
+            "    let _ = pull!(\"missing_file.rs\");\n",
+            "    let _ = pull!(\"main_test_only.rs\");\n",
+            "    let _ = wrap_pull!();\n",
+            "    n::lookup_host(\"local\");\n",
+            "}\n",
+            "use core::include as grab;\n",
+            "grab!(\"main_hidden.rs\");\n",
+            "#[cfg(test)]\n",
+            "mod main_test_only;\n",
+            "#[cfg(test)]\n",
+            "mod main_hidden;\n",
+        ),
+    )
+    .expect("write src/main.rs");
+    fs::write(pkg.join("src/main_test_only.rs"), planted_tcp_child())
+        .expect("write main_test_only.rs");
+    fs::write(pkg.join("src/main_hidden.rs"), planted_tcp_child()).expect("write main_hidden.rs");
+
+    fs::write(
+        pkg.join("src/bin/sidecar.rs"),
+        concat!(
+            "macro_rules! pull { ($x:expr) => { $x }; }\n",
+            "fn main() {\n",
+            "    let _ = pull!(concat!(\"side\", \"car\"));\n",
+            "    let _ = http::Client::new();\n",
+            "}\n",
+        ),
+    )
+    .expect("write src/bin/sidecar.rs");
+
+    fs::write(
+        pkg.join("tools/tool.rs"),
+        concat!(
+            "macro_rules! pull { ($x:expr) => { $x }; }\n",
+            "fn main() {\n",
+            "    let _ = pull!(\"not_a_file\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write tools/tool.rs");
+
+    let target_roots = crate_target_roots(&pkg);
+    assert_eq!(
+        target_roots.len(),
+        4,
+        "expected lib + 3 bin targets: {target_roots:?}"
+    );
+
+    let reached = production_sources_from_crates(dir.path(), &target_roots);
+    assert!(
+        reached.contains_key("pkg-one/src/lib_hidden.rs"),
+        "{reached:?}"
+    );
+    assert!(
+        reached.contains_key("pkg-one/src/main_hidden.rs"),
+        "{reached:?}"
+    );
+    assert!(
+        !reached.contains_key("pkg-one/src/main_test_only.rs"),
+        "lib include alias must not pull main.rs's test-only file into production: {:?}",
+        reached.keys().collect::<Vec<_>>()
+    );
+
+    let declared = declared_sources_from_crates(dir.path(), &target_roots);
+    assert!(declared.contains_key("pkg-one/src/main_test_only.rs"));
+
+    let scan_specs: Vec<(Vec<PathBuf>, &str)> = target_roots
+        .iter()
+        .map(|roots| (roots.clone(), manifest))
+        .collect();
+    let hits = scan_tripwire_crate_roots(dir.path(), &reached, &scan_specs, None);
+    let tcp = needle(&["Tcp", "Stream"]);
+    let reqwest = needle(&["req", "west"]);
+    assert!(
+        hits.get("pkg-one/src/lib_hidden.rs")
+            .is_some_and(|found| found.contains(&tcp)),
+        "lib_hidden.rs must report TcpStream, got {hits:?}"
+    );
+    assert!(
+        hits.get("pkg-one/src/main_hidden.rs")
+            .is_some_and(|found| found.contains(&tcp)),
+        "main_hidden.rs must report TcpStream, got {hits:?}"
+    );
+    assert!(
+        hits.get("pkg-one/src/bin/sidecar.rs")
+            .is_some_and(|found| found.contains(&reqwest)),
+        "package Cargo rename must still apply to binary target sidecar.rs, got {hits:?}"
+    );
+    assert!(
+        !hits.contains_key("pkg-one/src/main.rs")
+            && !hits.contains_key("pkg-one/tools/tool.rs")
+            && !hits.contains_key("pkg-one/src/main_test_only.rs"),
+        "lib aliases must not leak into sibling binary targets, got {hits:?}"
+    );
+
+    let trees = crate_completeness_trees(&pkg);
+    assert_census_complete(
+        dir.path(),
+        &trees,
+        &reached,
+        &declared,
+        &[(
+            "pkg-one/src/main_test_only.rs",
+            "named by ordinary production macro argument in main.rs, not an include",
+        )],
+    );
+
+    // Passing multiple targets from the SAME Cargo package into the
+    // single-target walker must fail closed instead of sharing aliases.
+    for (label, mixed) in [
+        (
+            "lib + main",
+            vec![pkg.join("src/lib.rs"), pkg.join("src/main.rs")],
+        ),
+        (
+            "lib + src/bin",
+            vec![pkg.join("src/lib.rs"), pkg.join("src/bin/sidecar.rs")],
+        ),
+        (
+            "lib + explicit [[bin]]",
+            vec![pkg.join("src/lib.rs"), pkg.join("tools/tool.rs")],
+        ),
+        (
+            "src/bin + explicit [[bin]]",
+            vec![pkg.join("src/bin/sidecar.rs"), pkg.join("tools/tool.rs")],
+        ),
+    ] {
+        let failed_prod = std::panic::catch_unwind(|| {
+            let _ = production_sources_from(dir.path(), mixed.clone());
+        });
+        let _ = expect_panic_with(
+            failed_prod,
+            &["multiple crates"],
+            &format!("{label}: single-target production walk must reject multiple targets"),
+        );
+        let failed_decl = std::panic::catch_unwind(|| {
+            let _ = declared_sources_from(dir.path(), mixed);
+        });
+        let _ = expect_panic_with(
+            failed_decl,
+            &["multiple crates"],
+            &format!("{label}: single-target declared walk must reject multiple targets"),
+        );
+    }
+
+    // Positive control: multiple non-target submodule roots of the same target
+    // (the shape used for elastos-server's three Bus modules) remain allowed.
+    let partial = production_sources_from(
+        dir.path(),
+        vec![pkg.join("src/part_a.rs"), pkg.join("src/part_b.rs")],
+    );
+    assert!(partial.contains_key("pkg-one/src/part_a.rs"));
+    assert!(partial.contains_key("pkg-one/src/part_b.rs"));
+}
+
+/// Rust production-source scanning must match `syn`-parsed identifiers and
+/// paths structurally rather than running substring matches over lexed text,
+/// so unrelated identifiers that contain a forbidden crate or primitive name
+/// as a substring stay allowed while genuine primitives still trip.
+/// Failing-first: `census_scan_matches_rust_identifiers_structurally_without_substrings`.
+#[test]
+fn census_scan_matches_rust_identifiers_structurally_without_substrings() {
+    let needles = forbidden_source_needles();
+
+    // Unrelated identifiers whose spelling contains a forbidden needle as a
+    // substring must not produce false positives.
+    for (label, snippet) in [
+        ("noq substring", "fn noqueue_policy() { let noq_note = 1; }\n"),
+        ("iroh substring", "struct Viroh; fn mirohost_status() {}\n"),
+        (
+            "TcpStream substring",
+            "struct MyTcpStreamNote; fn fake_TcpListener() {}\n",
+        ),
+        (
+            "std::net prefix substring",
+            "mod my_std { pub mod net { pub fn ok() {} } }\nfn f() { my_std::net::ok(); }\n",
+        ),
+        (
+            "libc::socket prefix/suffix substring",
+            "mod my_libc { pub fn socket_helper() {} }\nfn f() { my_libc::socket_helper(); let _ = libc::socketpair; }\n",
+        ),
+        (
+            "reqwest substring",
+            "fn my_unreqwested_note() { let not_reqwest = 1; }\n",
+        ),
+        (
+            "sockaddr_in and getaddrinfo substrings",
+            "fn sockaddr_in_notes() { let getaddrinfo_doc = 1; }\n",
+        ),
+        (
+            "crate-name substrings",
+            "fn axum_server_notes() { let tokio_tungstenite_notes = 1; let iroh_relay_doc = 1; let iroh_gossip_doc = 1; }\n",
+        ),
+        (
+            "comments and non-wasi strings",
+            "// noq::connect()\nconst S: &str = \"std::net::TcpStream\";\nfn ok() {}\n",
+        ),
+    ] {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.is_empty(),
+            "{label} must not trigger false positives, got {hits:?} for {snippet:?}"
+        );
+    }
+
+    // Positive controls: real forbidden paths, families, raw idents, macro
+    // bodies, and attribute token lists must still trip.
+    for (label, snippet, expected) in [
+        (
+            "noq crate path",
+            "fn f() { let _ = noq::connect(); }\n",
+            needle(&["no", "q"]),
+        ),
+        (
+            "raw ident noq",
+            "fn f() { let _ = r#noq::connect(); }\n",
+            needle(&["no", "q"]),
+        ),
+        (
+            "macro body noq",
+            "wrap! { noq::connect() }\n",
+            needle(&["no", "q"]),
+        ),
+        (
+            "attribute token list path",
+            "#[custom_attr(std::net::TcpStream)]\nfn f() {}\n",
+            needle(&["std", "::", "net"]),
+        ),
+        (
+            "SocketAddrV4 family",
+            "fn f(a: SocketAddrV4) { let _ = a; }\n",
+            needle(&["Socket", "Addr"]),
+        ),
+        (
+            "SocketAddrV6 family",
+            "fn f(a: SocketAddrV6) { let _ = a; }\n",
+            needle(&["Socket", "Addr"]),
+        ),
+        (
+            "AF_INET6 family",
+            "fn f() { let _ = libc::AF_INET6; }\n",
+            needle(&["AF_", "INET"]),
+        ),
+        (
+            "PF_INET6 family",
+            "fn f() { let _ = libc::PF_INET6; }\n",
+            needle(&["PF_", "INET"]),
+        ),
+        (
+            "sockaddr_in6 family",
+            "fn f(_: *const libc::sockaddr_in6) {}\n",
+            needle(&["sockaddr_", "in"]),
+        ),
+        (
+            "libc::accept4 family",
+            "fn f() { let _ = libc::accept4; }\n",
+            needle(&["libc", "::", "accept"]),
+        ),
+        (
+            "reqwest_client helper",
+            "fn f() { let _ = crate::tls_provider::reqwest_client(); }\n",
+            needle(&["req", "west"]),
+        ),
+    ] {
+        let hits = source_hits(snippet, &needles);
+        assert!(
+            hits.contains(&expected),
+            "{label} must trip {expected}, got {hits:?}"
+        );
+    }
 }
