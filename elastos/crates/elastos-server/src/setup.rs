@@ -7167,8 +7167,10 @@ impl BrowserAdmissionSnapshot {
                     self.restart_archives.push(std::sync::Arc::downgrade(&copy));
                 }
             }
-            if let Ok(cid) = record.bundle_cid.parse() {
-                self.capture(&crate::bundle_admission::bundle_signature_path(data, &cid))?;
+            if let Some(path) =
+                crate::bundle_admission::canonical_signature_path(data, &record.bundle_cid)
+            {
+                self.capture(&path)?;
             }
             self.tree(folder.clone(), &mut budget)?;
             let manifest =

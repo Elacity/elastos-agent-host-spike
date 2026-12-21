@@ -428,17 +428,7 @@ pub(crate) fn manifest_signed_by_release(
 pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
-    let recorded = if let Some(pins) = release.as_deref() {
-        let name = walked.manifest.name.as_str();
-        let member = pins.resolve_installed_path(data_dir, &walked.directory);
-        if pins.component(name).is_some() && member.as_ref().map(|row| row.name()) != Some(name) {
-            return Err(Refused(NOT_THE_STORED_HOST.to_string()).into());
-        }
-        member.map(|_| pins)
-    } else {
-        None
-    };
-    crate::bundle_admission::judge_release_closure(
+    let closure = crate::bundle_admission::judge_release_closure(
         &walked.bundle_cid,
         &walked.manifest.name,
         &walked.manifest_bytes,
@@ -446,9 +436,8 @@ pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> any
         walked.left,
         data_dir,
         crate::bundle_admission::RequirementRelease::from_pins(recorded, false),
-    )
-    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    Ok(())
+    );
+    futures_lite::future::block_on(closure).map_err(|refusal| anyhow::anyhow!("{refusal}"))
 }
 
 /// Checks the Agent Host named by a create request. See the module rules.

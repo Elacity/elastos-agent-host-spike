@@ -338,9 +338,11 @@
 # python3 scripts/core-size.py --report, 15 Dec 2026.
 # #2210 adds 28 macOS stderr lines to main's 18208. python3 scripts/core-size.py measured 18236 on the merged tree.
 # #2089 keeps CLI folder admission in elastos-server. python3 scripts/core-size.py measured 18236 Runtime code lines (+0).
+# CORE-1 G2a (#2169) adds only server admission checks. python3 scripts/core-size.py measured 18236 Runtime code lines (+0) on the merged tree.
 # Merge of origin/spike/agent-host into P2-10 S6 (#1992). The base stays 18236.
 # S6 growth is the core-budget.d delta: 7 for the owner snapshot and 31 for claim transfer.
 # python3 scripts/core-size.py measured 18274 code lines on the merged tree.
 # #2179 adds no Runtime lines. python3 scripts/core-size.py measured 18236 + 0 = 18236 on the merged tree.
 # #2231 adds no Runtime lines. python3 scripts/core-size.py measured 18236 + 0 = 18236 on the merged tree.
+# #2169 refresh changes only server code (+0 Runtime lines). python3 scripts/core-size.py measured 18616 lines = 18236 base + 380 from core-budget.d.
 18236

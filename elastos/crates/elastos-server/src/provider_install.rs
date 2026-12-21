@@ -543,9 +543,7 @@ pub(crate) fn ensure_scheme_free(
     use crate::bundle_admission::BundleKind::CarrierLibrary;
     // A bundle whose surface cannot be read is not taken for a library, so it
     // still holds its scheme.
-    let library = |cid: &str| {
-        matches!(stored_provider_surface(data, cid), Ok(Some(b)) if b.admitted.kind == CarrierLibrary)
-    };
+    let library = |cid: &str| matches!(stored_provider_surface(data, cid), Ok(Some(b)) if b.admitted.kind == CarrierLibrary);
     // A Carrier library claims no registry scheme (Slice 8 owns library load), so a
     // later library is a new install: another library never holds a scheme against it.
     let requester_is_library =

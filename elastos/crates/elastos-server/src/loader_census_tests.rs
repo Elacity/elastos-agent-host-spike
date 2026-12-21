@@ -719,7 +719,7 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/runtime.rs",
             "run_signer",
             "component.load_admitted",
-            "WASM component; folder closure is the root, requires refused",
+            "WASM component; admitted release closure or signed local root",
             "CID+DID+closure",
             "P2-8",
             1,
@@ -2113,6 +2113,7 @@ fn binds() -> Vec<Bind> {
         "requirement.name",
         "verify_capsule_signature(",
         "accept_folder_start(",
+        "admit_capsule(",
     ] {
         binds.push(Bind {
             file: "elastos-server/src/runtime.rs",
@@ -2225,8 +2226,9 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    // Slice 7 leaves 50. G1a adds its two stored-bundle `admit_capsule` binds.
-    assert_eq!(closure, 52, "a closure row was added or dropped");
+    // Slice 7 leaves 50. G1a adds its two stored-bundle `admit_capsule` binds
+    // and G2a adds the shared admission call of `run_signer`.
+    assert_eq!(closure, 53, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2234,7 +2236,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        52,
+        53,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2293,11 +2295,11 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
     // The CLI adds 13 binds, the browser adds 3, native admission adds 29,
-    // viewer storage adds 1 and stored-bundle admission adds 2 to the
-    // original 43.
+    // viewer storage adds 1, stored-bundle admission adds 2 and component
+    // admission adds 1 to the original 43.
     assert_eq!(
         binds.len(),
-        91,
+        92,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

@@ -20279,6 +20279,65 @@ impl DocumentOpen<'_> {
 }
 
 #[cfg(unix)]
+async fn install_documents_resident(
+    fixture: &mut crate::installed_release::tests::Fixture,
+    key: &SigningKey,
+) -> elastos_common::CapsuleManifest {
+    use elastos_runtime::signature::{hash_content, sign_capsule};
+
+    let source = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
+        .replace(
+            "    ;; A blocked async read",
+            r#"    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.eq
+      if
+        global.get $out i32.const 77 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+        global.get $out i32.const 136 i32.load i32.add global.set $out
+        global.get $out i32.const 124 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+      end
+      i32.const 128 i32.load8_u i32.const 3 i32.eq
+      if
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+        )
+        .replace(
+            "        local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
+            r#"        local.get $code i32.const 15 i32.and i32.eqz
+        if
+          call $observe if i32.const 0 return end
+          br $again
+        end)"#,
+        )
+        .replace(
+            "          call $next return",
+            "          call $observe if i32.const 0 return end call $next return",
+        );
+
+    let bytes = wat::parse_str(source).unwrap();
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json("documents")).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    manifest.projections.clear();
+    sign_capsule(key, &mut manifest, &hash_content(&bytes)).unwrap();
+    let archive = crate::setup::tests::pack_manifest(
+        &serde_json::to_value(&manifest).unwrap(),
+        &[(&manifest.entrypoint, &bytes)],
+    );
+    crate::setup::release_closure_tests::install_recorded_component(fixture, "documents", archive)
+        .await;
+    manifest
+}
+
+#[cfg(unix)]
 async fn document_launch_gateway_to_resident_case(http: bool) {
     use elastos_compute::{providers::ComponentProvider, ComputeProvider};
     use elastos_runtime::signature::{hash_content, sign_capsule};
@@ -20296,8 +20355,11 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         crate::installed_release::tests::Fixture::new()
     };
     let state = test_state(&fixture.data);
-    // Documents is installed locally below, not shipped by this release.
-    fixture.bind_components_with_records(true);
+    let key = SigningKey::from_bytes(&[71; 32]);
+    let manifest = install_documents_resident(&mut fixture, &key).await;
+    let folder = fixture.data.join("capsules/documents");
+    let manifest_path = folder.join("capsule.json");
+    let signed_manifest = std::fs::read(&manifest_path).unwrap();
     let dir = fixture.data.as_path();
     let child_data_dir = crate::runtime_control::managed_home_child_data_dir(dir);
     std::fs::create_dir_all(&child_data_dir).unwrap();
@@ -20363,59 +20425,6 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         b"owner document",
     )
     .unwrap();
-    let source = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
-        .replace(
-            "    ;; A blocked async read",
-            r#"    (global $out (mut i32) (i32.const 4096))
-    (func $observe (result i32)
-      i32.const 128 i32.load8_u i32.const 2 i32.eq
-      if
-        global.get $out i32.const 77 i32.store8
-        global.get $out i32.const 1 i32.add global.set $out
-        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
-        global.get $out i32.const 136 i32.load i32.add global.set $out
-        global.get $out i32.const 124 i32.store8
-        global.get $out i32.const 1 i32.add global.set $out
-      end
-      i32.const 128 i32.load8_u i32.const 3 i32.eq
-      if
-        i32.const 1 i32.const 0 i32.const 4096
-        global.get $out i32.const 4096 i32.sub call $done
-        i32.const 1 return
-      end
-      i32.const 0)
-    ;; A blocked async read"#,
-        )
-        .replace(
-            "        local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
-            r#"        local.get $code i32.const 15 i32.and i32.eqz
-        if
-          call $observe if i32.const 0 return end
-          br $again
-        end)"#,
-        )
-        .replace(
-            "          call $next return",
-            "          call $observe if i32.const 0 return end call $next return",
-        );
-
-    let bytes = wat::parse_str(source).unwrap();
-    let folder = dir.join("capsules/documents");
-    std::fs::create_dir_all(&folder).unwrap();
-    let mut manifest: elastos_common::CapsuleManifest =
-        serde_json::from_str(&crate::runtime::tests::component_manifest_json("documents")).unwrap();
-    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
-    manifest.projections.clear();
-    let key = SigningKey::from_bytes(&[71; 32]);
-    sign_capsule(&key, &mut manifest, &hash_content(&bytes)).unwrap();
-    std::fs::write(
-        folder.join("capsule.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(folder.join(&manifest.entrypoint), bytes).unwrap();
-    crate::setup::record_install_cid(dir, &folder, &folder);
     let foreign_root =
         crate::auth::store_test_principal_root_protection(dir, &foreign.principal_id)
             .localhost_root;
@@ -20464,10 +20473,22 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             secret: "document-fixture".into(),
             shells: Default::default(),
         });
+    // Home verifies the signed package before forwarding a launch. Apply
+    // the second change at the Runtime boundary to test its own refusal.
+    let pending_change = Arc::new(std::sync::Mutex::new(None::<(std::path::PathBuf, Vec<u8>)>));
+    let on_launch = pending_change.clone();
     let server = Router::new()
+        .route("/api/capsules", post(crate::api::routes::launch_capsule))
+        .route_layer(axum::middleware::map_request(
+            move |request: axum::extract::Request| {
+                if let Some((path, bytes)) = on_launch.lock().unwrap().take() {
+                    std::fs::write(path, bytes).unwrap();
+                }
+                std::future::ready(request)
+            },
+        ))
         .route("/api/health", get(crate::api::routes::health))
         .merge(attach)
-        .route("/api/capsules", post(crate::api::routes::launch_capsule))
         .layer(Extension(runtime.clone()))
         .layer(Extension(audit))
         .layer(Extension(Some(child_data_dir)));
@@ -20614,11 +20635,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         "{body:?}"
     );
     assert!(runtime.list_capsules().await.is_empty());
-    std::fs::write(
-        folder.join("capsule.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(&manifest_path, &signed_manifest).unwrap();
     let approved = crate::documents::authorize_launch_uri(dir, &owner.principal_id, &uri).unwrap();
     let other_folder = dir.join("capsules/other-app");
     std::fs::create_dir_all(&other_folder).unwrap();
@@ -20695,8 +20712,6 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     let original = std::fs::read(&component).unwrap();
     let ledger = dir.join("capsules/install-cids.json");
     let installed = std::fs::read(&ledger).unwrap();
-    let manifest_path = folder.join("capsule.json");
-    let signed_manifest = std::fs::read(&manifest_path).unwrap();
     let mut unsigned: Value = serde_json::from_slice(&signed_manifest).unwrap();
     assert!(unsigned
         .as_object_mut()
@@ -20706,37 +20721,67 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     let mut tampered = original.clone();
     tampered.push(0);
     let unsigned = serde_json::to_vec(&unsigned).unwrap();
-    for (path, replacement, refusal) in [
-        (
-            &component,
-            Some(tampered.as_slice()),
-            "signature verification failed",
-        ),
-        (&ledger, None, "no install recorded it"),
-        (
-            &manifest_path,
-            Some(unsigned.as_slice()),
-            "is unsigned and not from the installed signed release",
-        ),
+    let recorded = crate::setup::recorded_install_cid(dir, &folder).unwrap();
+    assert_eq!(recorded, crate::stage_cmd::bundle_cid(&folder).unwrap());
+    crate::setup::verify_installed_launch_closure(dir, "documents")
+        .await
+        .unwrap();
+    let signature_calls = super::super::gateway_home_token::home_launch_signature_calls_for_test;
+    let home_request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/apps/home/launch")
+            .header("x-elastos-home-token", &home)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"target":"documents","query":{"uri":uri}}).to_string(),
+            ))
+            .unwrap()
+    };
+    for (path, replacement) in [
+        (&component, Some(tampered)),
+        (&ledger, None),
+        (&manifest_path, Some(unsigned)),
     ] {
-        if let Some(bytes) = replacement {
-            std::fs::write(path, bytes).unwrap();
+        let mismatch;
+        let refusal = if let Some(bytes) = replacement {
+            let clean = std::fs::read(path).unwrap();
+            std::fs::write(path, &bytes).unwrap();
+            let changed = crate::stage_cmd::bundle_cid(&folder).unwrap();
+            assert_ne!(changed, recorded);
+            mismatch = format!(
+                "bundle_cid_mismatch: installed folder differs from the signed capsule record bundle CID for documents: record {recorded}, folder {changed}"
+            );
+            let before = signature_calls(dir);
+            let response = app.clone().oneshot(home_request()).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+            assert_eq!(reply["code"], "capsule_admission_refused", "{reply}");
+            assert_eq!(signature_calls(dir), before, "Home signed a launch token");
+            assert!(
+                reply["error"].as_str().unwrap().contains(&mismatch),
+                "{reply}"
+            );
+            assert!(reply.get("capsule_id").is_none(), "{reply}");
+            assert!(runtime.list_capsules().await.is_empty());
+
+            std::fs::write(path, clean).unwrap();
+            *pending_change.lock().unwrap() = Some((path.clone(), bytes));
+            if path == &component {
+                "signature verification failed"
+            } else {
+                mismatch.as_str()
+            }
         } else {
             std::fs::remove_file(path).unwrap();
-        }
+            "no install recorded it"
+        };
         let (router, request) = if http {
-            (
-                &app,
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/apps/home/launch")
-                    .header("x-elastos-home-token", &home)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({"target":"documents","query":{"uri":uri}}).to_string(),
-                    ))
-                    .unwrap(),
-            )
+            (&app, home_request())
         } else {
             let grant =
                 issue_home_projection_launch_token_with_context(dir, &uri, "documents", &context)

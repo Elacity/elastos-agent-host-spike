@@ -390,6 +390,24 @@ fn by_cid(data_dir: &Path) -> PathBuf {
     data_dir.join("capsules").join(crate::setup::BUNDLE_STORE)
 }
 
+/// `by-cid/<cid>.sig.json` when `text` is a CID this check accepts.
+///
+/// The text must parse as `cid::Cid`, print back as itself, use raw (`0x55`)
+/// or dag-pb (`0x70`), and name a 32-byte SHA-256. A lab folder CID is dag-pb
+/// and is included. A raw archive CID and a UnixFS CIDv0 are included too.
+#[cfg(unix)]
+pub(crate) fn canonical_signature_path(data_dir: &Path, text: &str) -> Option<PathBuf> {
+    let cid = cid::Cid::try_from(text).ok()?;
+    if cid.to_string() != text
+        || !matches!(cid.codec(), 0x55 | 0x70)
+        || cid.hash().code() != 0x12
+        || cid.hash().size() != 32
+    {
+        return None;
+    }
+    Some(by_cid(data_dir).join(format!("{cid}.sig.json")))
+}
+
 /// Read a signature file of at most [`MAX_SIGNATURE_FILE_BYTES`]. The read
 /// takes one byte more than that, which is how it learns that a file is over
 /// the cap; no more of such a file is read. Only [`check_bundle_signature`]
@@ -486,6 +504,14 @@ pub(crate) fn check_bundle_not_revoked(
 pub fn check_bundle_signature(
     file: &Path,
     cid: &LabCid,
+    verifier: &SignatureVerifier,
+) -> Result<AcceptedSignature, BundleRefusal> {
+    check_signature_text(file, &cid.to_string(), verifier)
+}
+
+fn check_signature_text(
+    file: &Path,
+    cid: &str,
     verifier: &SignatureVerifier,
 ) -> Result<AcceptedSignature, BundleRefusal> {
     let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
@@ -1013,6 +1039,8 @@ pub(crate) async fn verify_release_child(
 /// a detached signature from the same publisher as the signed release row.
 #[cfg(unix)]
 pub(crate) enum CapsuleSource<'a> {
+    HeldWalk(&'a Path, Box<WalkedBundle>),
+    HeldArchive(&'a crate::release_closure::VerifiedArchiveComponent),
     ReleaseFolder(&'a Path),
     Folder(&'a Path),
     LocalSlot(&'a LabCid),
@@ -1042,6 +1070,7 @@ impl<'a> From<&'a LabCid> for CapsuleSource<'a> {
 pub(crate) enum AdmissionPolicy<'a> {
     /// One member of a start by CID. The start judges the whole graph.
     ClosureNode(crate::runtime::ClosureNode<'a>),
+    Local(&'a str, crate::runtime::FolderProof),
     Release {
         pins: &'a crate::capsule_record::ReleasePins,
         row: &'a crate::capsule_record::AdmittedRow,
@@ -1087,6 +1116,8 @@ pub(crate) async fn admit_capsule(
     budget: Budget,
     store: &Path,
 ) -> Result<AdmittedFolder, BundleRefusal> {
+    #[cfg(all(unix, test))]
+    tests::DECISIONS.set(tests::DECISIONS.get() + 1);
     let finish_node = |bundle: &CheckedBundle, signer: &str, release| {
         admit_module_record(bundle, signer)?;
         let provider = Some(admit_bundle_manifest_in(bundle, release)?);
@@ -1133,20 +1164,38 @@ pub(crate) async fn admit_capsule(
         AdmissionPolicy::Store { trust, pins } => {
             return admit_stored_bundle(source, trust, pins, budget, store).await;
         }
+        AdmissionPolicy::Local(did, proof) => {
+            let CapsuleSource::HeldWalk(_, walked) = source else {
+                return Err(BundleRefusal::Unsigned);
+            };
+            let cid = walked.bundle.cid();
+            use crate::runtime::FolderProof::{Recorded, SignedSlot};
+            let (Recorded(accepted) | SignedSlot(accepted)) = proof;
+            if accepted != cid {
+                return Err(BundleRefusal::Unsigned);
+            }
+            admit_module_record(&walked.bundle, did)?;
+            return Ok(AdmittedFolder {
+                cid: cid.to_string(),
+                manifest: walked
+                    .bundle
+                    .entry(MANIFEST_FILE)
+                    .ok_or_else(|| walk_refusal(Refusal::NoManifest))?
+                    .to_vec(),
+                publisher: Some(did.to_owned()),
+                provider: None,
+            });
+        }
         AdmissionPolicy::Release { pins, row } => (pins, row),
         AdmissionPolicy::Trusted {
             trust,
             expected_cid,
         } => {
-            let CapsuleSource::Folder(folder) = source else {
+            let CapsuleSource::HeldWalk(_, mut walked) = source else {
                 return Err(BundleRefusal::ManifestInvalid(
                     "standalone admission requires a folder".into(),
                 ));
             };
-            let mut walked = walk_folder(
-                folder,
-                crate::stage_cmd::folder_walk_budget(budget, expected_cid.is_some()),
-            )?;
             let cid = match expected_cid {
                 Some(asked) => crate::stage_cmd::identity_for_asked(
                     &walked.bundle,
@@ -1199,12 +1248,22 @@ pub(crate) async fn admit_capsule(
     root_trust
         .add_trusted_key(publisher_key)
         .map_err(|error| release_refusal(name, &error.into()))?;
-    let check_signature = |file: &Path, cid: &LabCid| {
-        let signature = check_bundle_signature(file, cid, &root_trust)?;
+    let check_signature = |file: &Path, cid: &str| {
+        let signature = check_signature_text(file, cid, &root_trust)?;
         if &signature.signer_did != publisher {
-            return Err(not_accepted(&cid.to_string()));
+            return Err(not_accepted(cid));
         }
         Ok(())
+    };
+    let archive_signature = |text: &str| {
+        let Some(file) = canonical_signature_path(store, text) else {
+            return Err(BundleRefusal::SignatureNotAccepted);
+        };
+        match std::fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(meta) if meta.is_file() => check_signature(&file, text),
+            _ => Err(BundleRefusal::SignatureNotAccepted),
+        }
     };
     let compare_cid = |actual: &str, identity: &str| {
         if actual != record.bundle_cid {
@@ -1218,7 +1277,7 @@ pub(crate) async fn admit_capsule(
         }
         Ok(())
     };
-    let (manifest, report) = match source {
+    let (manifest, left) = match source {
         CapsuleSource::ReleaseChild(child) => {
             let bundle = &child.walked.bundle;
             let cid = bundle.cid();
@@ -1226,11 +1285,20 @@ pub(crate) async fn admit_capsule(
             let file = bundle_signature_path(store, &cid);
             match std::fs::symlink_metadata(&file) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => check_signature(&file, &cid)?,
+                _ => check_signature(&file, &cid.to_string())?,
             }
             return finish_node(bundle, publisher, ManifestRelease::Member(pins));
         }
-        CapsuleSource::ReleaseFolder(folder) => {
+        CapsuleSource::HeldArchive(archive) => {
+            compare_cid(&archive.cid, "signed archive CID")?;
+            archive_signature(&archive.cid)?;
+            check_archive_record(&archive.manifest_bytes)?;
+            (
+                archive.manifest_bytes.clone(),
+                archive.remaining_closure_budget,
+            )
+        }
+        CapsuleSource::ReleaseFolder(folder) | CapsuleSource::HeldWalk(folder, _) => {
             let install_path = row.info().install_path.as_deref().unwrap_or_default();
             let installed = store.join(install_path);
             if install_path.is_empty()
@@ -1244,20 +1312,25 @@ pub(crate) async fn admit_capsule(
                     &anyhow::anyhow!("folder is outside its signed destination"),
                 ));
             }
-            let walked = match walk_folder_or_archive(folder, Some(row), budget)? {
+            let identity = match source {
+                CapsuleSource::HeldWalk(_, walked) => FolderIdentity::Walked(*walked),
+                _ => walk_folder_or_archive(folder, Some(row), budget)?,
+            };
+            let walked = match identity {
                 FolderIdentity::Walked(walked) => {
                     let cid = walked.bundle.cid();
                     compare_cid(&cid.to_string(), "folder")?;
                     let file = bundle_signature_path(store, &cid);
                     match std::fs::symlink_metadata(&file) {
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        _ => check_signature(&file, &cid)?,
+                        _ => check_signature(&file, &cid.to_string())?,
                     }
                     admit_module_record(&walked.bundle, publisher)?;
                     Some(walked)
                 }
                 FolderIdentity::Archive(cid) => {
                     compare_cid(&cid, "signed archive CID")?;
+                    archive_signature(&cid)?;
                     None
                 }
             };
@@ -1274,17 +1347,15 @@ pub(crate) async fn admit_capsule(
                         )),
                     )
                 })?;
-            if walked.is_none() && manifest_bytes_are_carrier(&manifest) {
-                return Err(BundleRefusal::RecordUnparsed(
-                    "a Carrier bundle was not walked, so its record cannot be checked".into(),
-                ));
+            if walked.is_none() {
+                check_archive_record(&manifest)?;
             }
             let report = walked.map(|walked| walked.report).unwrap_or(WalkReport {
                 entries,
                 bytes: manifest.len() as u64,
                 ..WalkReport::default()
             });
-            (manifest, report)
+            (manifest, budget_after(budget, &report))
         }
         CapsuleSource::Folder(_) | CapsuleSource::LocalSlot(_) | CapsuleSource::Supplied(_) => {
             let (folder, asked) = match source {
@@ -1317,20 +1388,20 @@ pub(crate) async fn admit_capsule(
                 });
             }
             compare_cid(&actual, "folder")?;
-            check_signature(&bundle_signature_path(store, &cid), &cid)?;
+            check_signature(&bundle_signature_path(store, &cid), &actual)?;
             admit_module_record(&walked.bundle, publisher)?;
             let manifest = walked
                 .bundle
                 .entry(MANIFEST_FILE)
                 .ok_or_else(|| walk_refusal(Refusal::NoManifest))?
                 .to_vec();
-            (manifest, walked.report)
+            (manifest, budget_after(budget, &walked.report))
         }
     };
     close_release(
         (&record.bundle_cid, name, &manifest),
         (&trust, &store_revocations(data_dir)?),
-        budget_after(budget, &report),
+        left,
         store,
         RequirementRelease::Pins(pins),
         None,
@@ -1340,7 +1411,7 @@ pub(crate) async fn admit_capsule(
     Ok(AdmittedFolder {
         cid: record.bundle_cid.clone(),
         manifest,
-        publisher: None,
+        publisher: Some(publisher.clone()),
         provider: None,
     })
 }
@@ -1434,7 +1505,7 @@ fn not_a_release_row(name: &str) -> BundleRefusal {
 
 /// Requirements of a root already walked. `budget` is what the root walk left.
 #[cfg(unix)]
-pub(crate) fn judge_release_closure(
+pub(crate) async fn judge_release_closure(
     root_pin: &str,
     root_name: &str,
     manifest: &[u8],
@@ -1443,7 +1514,7 @@ pub(crate) fn judge_release_closure(
     store: &Path,
     release: RequirementRelease<'_>,
 ) -> Result<(), BundleRefusal> {
-    futures_lite::future::block_on(close_release(
+    close_release(
         (root_pin, root_name, manifest),
         (trust, &store_revocations(store)?),
         budget,
@@ -1451,7 +1522,8 @@ pub(crate) fn judge_release_closure(
         release,
         None,
         store,
-    ))
+    )
+    .await
 }
 
 /// Close the CID pins of a signed store bundle without release records.
@@ -1614,9 +1686,19 @@ fn provides_is_carrier(provides: &str) -> bool {
     provides == "elastos://carrier" || provides == "elastos://carrier/*"
 }
 
-fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
+pub(crate) fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
     let bytes = bundle.entry(MANIFEST_FILE)?;
     ordinary_manifest(bytes).ok()
+}
+
+#[cfg(unix)]
+fn check_archive_record(manifest: &[u8]) -> Result<(), BundleRefusal> {
+    if manifest_bytes_are_carrier(manifest) {
+        return Err(BundleRefusal::RecordUnparsed(
+            "a Carrier bundle was not walked, so its record cannot be checked".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2887,6 +2969,10 @@ pub(crate) mod tests {
         }
     }
 
+    // These launch fixtures each run on their own current-thread executor.
+    #[cfg(unix)]
+    thread_local!(pub(crate) static DECISIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
     #[test]
     fn provider_ask_allowlist_guards() {
         assert!(ask_path_characters("network/a_1-b.c/*"));
@@ -3421,6 +3507,42 @@ pub(crate) mod tests {
         let accepted = check_bundle_signature(&path, &cid(cid_text), verifier)?;
         assert_eq!(Some(accepted.file.as_slice()), file);
         Ok(accepted.signer_did)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_signature_path_names_a_lab_cid_and_an_archive_cid() {
+        let root = std::path::Path::new("home");
+        let lab_cid: elastos_bundle_identity::LabCid = CID_A.parse().expect("lab cid");
+        assert_eq!(
+            canonical_signature_path(root, CID_A).expect("lab signature path"),
+            bundle_signature_path(root, &lab_cid)
+        );
+        let hash = cid::multihash::Multihash::<64>::wrap(0x12, &[0xab; 32]).expect("sha2-256");
+        let raw = cid::Cid::new_v1(0x55, hash).to_string();
+        assert!(
+            raw.parse::<elastos_bundle_identity::LabCid>().is_err(),
+            "{raw}"
+        );
+        let archived = canonical_signature_path(root, &raw).expect("raw archive signature path");
+        assert_eq!(
+            archived,
+            root.join("capsules")
+                .join(crate::setup::BUNDLE_STORE)
+                .join(format!("{raw}.sig.json"))
+        );
+        let unixfs = cid::Cid::new_v0(hash).expect("CIDv0").to_string();
+        assert!(unixfs.starts_with("Qm"), "{unixfs}");
+        let unixfs_path =
+            canonical_signature_path(root, &unixfs).expect("unixfs archive signature path");
+        assert!(
+            unixfs_path.ends_with(format!("by-cid/{unixfs}.sig.json")),
+            "{unixfs_path:?}"
+        );
+        assert!(canonical_signature_path(root, "not-a-cid").is_none());
+        let mut shortened = raw.clone();
+        assert!(shortened.pop().is_some());
+        assert!(canonical_signature_path(root, &shortened).is_none());
     }
 
     #[test]
