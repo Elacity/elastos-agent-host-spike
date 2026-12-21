@@ -4418,6 +4418,7 @@ async function checkUpdateDocument(page, root, create) {
 async function checkSystemUpdate(page, passkey) {
   assert(SYSTEM_UPDATE_CURRENT && SYSTEM_UPDATE_NEW && SYSTEM_UPDATE_NEXT && SYSTEM_UPDATE_INSTALL_COMMAND,
     "System update check needs the published, new and next version and the publisher's install command");
+  const signedPage = page.url();
   let shownFrame = null;
   // Home may remount System after a restart; always read the live System window.
   const read = async () => {
@@ -4441,15 +4442,20 @@ async function checkSystemUpdate(page, passkey) {
   };
   // System polls every 5 s, Runtime caches a Carrier check for 30 s, and an
   // approved update restarts Home.
-  const reach = async (name, predicate, message, seconds = 150) => {
-    const deadline = Date.now() + seconds * 1_000;
-    let state = await read();
-    while (!predicate(state) && Date.now() < deadline) {
+  const observe = async (name, predicate, message, seconds = 150, sample = read) => {
+    const deadline = performance.now() + seconds * 1_000;
+    let state = await sample();
+    while (!predicate(state) && performance.now() < deadline) {
       await delay(1_000);
-      state = await read();
+      if (performance.now() < deadline) state = await sample();
     }
+    const reached = predicate(state) && performance.now() < deadline;
     await page.screenshot({ path: join(SYSTEM_UPDATE_DIR, `${name}.png`) }).catch(() => {});
-    assert(predicate(state), `${message}: ${JSON.stringify(state)}`, state);
+    assert(reached, `${message} within ${seconds}s, observed ${JSON.stringify(state)}`, state);
+    return state;
+  };
+  const reach = async (name, predicate, message, seconds) => {
+    const state = await observe(name, predicate, message, seconds);
     // The fixture runner takes its next step when it sees this file.
     record(name, state);
     return state;
@@ -4477,8 +4483,47 @@ async function checkSystemUpdate(page, passkey) {
     const current = await currentPasskey(page, refreshed.homeToken);
     same_passkey = Boolean(passkey.proof_binding_id) && current?.proof_binding_id === passkey.proof_binding_id;
     same_principal = Boolean(passkey.principal_id) && current?.principal_id === passkey.principal_id;
-    assert(same_passkey && same_principal, "Home changed account: " + message);
+    assert(same_passkey && same_principal, `Home changed account: ${message}. Expected both to match, observed `
+      + `binding match ${same_passkey}, principal match ${same_principal}`);
     return refreshed.homeToken;
+  };
+  // The controller publishes "updated" after Home starts. System can disappear
+  // with the old shell. Check the signed page before opening System once through
+  // the desktop. Never reload Home, sign in again or send another approval.
+  // The runner allows 480 s / 420 s. System has 300 s / 150 s to match,
+  // including any pre-open check. Signed Home then has a separate 60 s wait.
+  const reconnected = async (name, version, seconds, accountMessage) => {
+    const ready = join(SYSTEM_UPDATE_DIR, `controller-${name}.json`);
+    let opened = false;
+    const verifyHome = async () => {
+      await waitForSignedHome(page, 60_000);
+      const currentToken = await sameAccount(accountMessage);
+      const observedPage = page.url();
+      // The URL can contain a Home token. Compare it exactly and log only digests.
+      assert(observedPage === signedPage, "Home moved away during the update", {
+        expected_url_sha256: createHash("sha256").update(signedPage).digest("hex"),
+        observed_url_sha256: createHash("sha256").update(observedPage).digest("hex"),
+      });
+      return currentToken;
+    };
+    // The shell can restore System before the first sample. A fresh window
+    // shows the controller message. A reload asks the person to reload Home.
+    const matches = state => state.current_version === version && (updatedTo(version)(state)
+      || (state.same_window === false && upToDate(version)(state)));
+    const sample = async () => {
+      if (!existsSync(ready)) return { controller: "pending" };
+      if (!opened && !capsuleFrameForTarget(page, "system")) {
+        // openDesktopAppWindow would navigate back to Home from another page.
+        await verifyHome();
+        opened = true;
+        await openDesktopAppWindow(page, "system");
+      }
+      return read();
+    };
+    const state = await observe(name, matches, `System did not reconnect, expected ${version}`, seconds, sample);
+    const token = await verifyHome();
+    record(name, state);
+    return { state, token };
   };
   // The runner stopped Home, changed the installed release and started Home again:
   // open Home again, as a person does, and find the same account.
@@ -4568,10 +4613,9 @@ async function checkSystemUpdate(page, passkey) {
     await waitForRunner("retry");
     await approve();
   }
-  const updated = await reach("updated", updatedTo(SYSTEM_UPDATE_NEW),
-    "System did not reconnect on the new release", 300);
-  await waitForSignedHome(page, 60_000);
-  await checkData("cutover", await sameAccount("Home lost the account after cutover"));
+  const { state: updated, token: cutover } = await reconnected("updated", SYSTEM_UPDATE_NEW, 300,
+    "Home lost the account after cutover");
+  await checkData("cutover", cutover);
   const tampered = await reach("tampered-offer", offered("tampered-binary", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
     "System did not offer the tampered fixture");
   await approve();
@@ -4595,10 +4639,8 @@ async function checkSystemUpdate(page, passkey) {
   const nextOffer = await reach("next-offer", offered("next", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
     "System did not offer the next signed version");
   await approve();
-  const nextUpdated = await reach("next-updated", updatedTo(SYSTEM_UPDATE_NEXT), "System did not reconnect on the next version");
-  // Home reconnected by itself: no navigation, and the same account is signed in.
-  await waitForSignedHome(page, 60_000);
-  const token = await sameAccount("Home session did not survive the System update");
+  const { state: nextUpdated, token } = await reconnected("next-updated", SYSTEM_UPDATE_NEXT, 150,
+    "Home session did not survive the System update");
   await checkData("next", token);
   const stored = await browserApi(page, token, "/api/apps/home/appearance/preferences",
     { method: "POST", body: { theme: "light" } });

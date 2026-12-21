@@ -4362,12 +4362,38 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     for path in (binary, home_path / CLI_DATA / "update-controller/runtime"):
         processes.roots[str(path)] = {binding["sha256"] for binding in binaries.values()}
 
-    def reached(stage, seconds, message):
+    def reached(stage, seconds, message, update=None):
         deadline = time.monotonic() + seconds
-        while browser.poll() is None and not (output / (stage + ".json")).exists() and time.monotonic() < deadline:
+        result = output / (stage + ".json")
+        if update:
+            name, version = update
+            signal = output / ("controller-" + name + ".json")
+
+            def failure(observed):
+                return ValueError(message + f"; expected controller updated {version}, observed {observed}, "
+                                  f"browser stage {stage} absent or stopped"
+                                  + cli_ci_stderr_detail(processes, manifest, label, "System"))
+
+            def controller_state():
+                try:
+                    status = cli_private_json(status_path)
+                    return status["phase"], status["current_version"]
+                except FileNotFoundError:
+                    return None
+                except (ValueError, KeyError, TypeError) as error:
+                    raise failure("invalid status") from error
+
+        while browser.poll() is None and not result.exists() and time.monotonic() < deadline:
+            # A System frame can disappear while Home restarts. Only the controller
+            # knows when this release has finished. The browser still proves the account.
+            if update and not signal.exists() and controller_state() == ("updated", version):
+                write(signal, {"version": version})
             time.sleep(.2)
-        need((output / (stage + ".json")).exists() and (browser.poll() is None or stage == "data-cli"),
-             message + cli_ci_stderr_detail(processes, manifest, label, "System"))
+        if not result.exists() or (browser.poll() is not None and stage != "data-cli"):
+            if update:
+                state = controller_state()
+                raise failure(f"{state[0]} {state[1]}" if state else "status absent")
+            raise ValueError(message + cli_ci_stderr_detail(processes, manifest, label, "System"))
 
     def installed(release):
         return digest(binary) == binaries[release]["sha256"] and source() == manifest[release]["version"]
@@ -4393,7 +4419,8 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     # The published release's System installs a release whose support changed (#246): it
     # stages it while Home runs, restarts Home once and the page reconnects the same account.
     write(output / "retry-ready.json", {"version": source()})
-    reached("updated", 480, "the published release's System did not install the release with changed support and reconnect the same account")
+    reached("updated", 480, "the published release's System did not install the release with changed support and reconnect the same account",
+            ("updated", manifest["new"]["version"]))
     reached("data-cutover", 300, "Home lost user data after cutover")
     observe_data("cutover")
     published = cli_private_json(status_path)
@@ -4452,7 +4479,8 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     # The next release's update writes these gateways back; Undo and shutdown compare sources.json.
     cli_install_gateway(home_path, False)
     publish(CLI_SYSTEM_PHASE)
-    reached("post-update-item", 420, "System did not update to the next release, reconnect and store the account preference")
+    reached("post-update-item", 420, "System did not update to the next release, reconnect and store the account preference",
+            ("next-updated", manifest[CLI_SYSTEM_PHASE]["version"]))
     observe_data("next")
     status = cli_private_json(status_path)
     host = cli_process_identity(status["host_pid"]) if status.get("host_pid") else None
