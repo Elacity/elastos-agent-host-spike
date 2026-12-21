@@ -558,6 +558,7 @@ struct AgentModelCeiling {
 }
 
 struct AdmittedComponentStart {
+    signer: Option<Signer>,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
     manifest_bytes: Vec<u8>,
@@ -4799,12 +4800,14 @@ impl Runtime {
                 })?;
         }
         let cid = admission.bundle_cid().to_string();
+        let signer = admission.signer();
         let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
         self.run_signer(
             path,
             args,
             (Some(actor), None, None, FolderLaunchPolicy::RuntimeDefault),
             Some(AdmittedComponentStart {
+                signer,
                 manifest,
                 entrypoint,
                 manifest_bytes,
@@ -4832,7 +4835,7 @@ impl Runtime {
             Option<LaunchInput>,
             FolderLaunchPolicy<'_>,
         ),
-        admitted: Option<AdmittedComponentStart>,
+        mut admitted: Option<AdmittedComponentStart>,
         mode: LaunchMode,
         walk_hooks: (
             impl FnOnce(&Path) + Send,
@@ -4852,6 +4855,7 @@ impl Runtime {
         };
         let (before_folder_walk, after_folder_walk) = walk_hooks;
         let admitted_launch = admitted.is_some();
+        let agent_signer = admitted.as_mut().and_then(|a| a.signer.take());
         let source_home = matches!(
             *self.unsigned_capsules.read().await,
             UnsignedCapsules::Allowed(_)
@@ -4873,6 +4877,7 @@ impl Runtime {
                     model_admission,
                     live_run,
                     cid,
+                    ..
                 }) => (
                     Some(manifest),
                     Some(entrypoint),
@@ -5028,11 +5033,10 @@ impl Runtime {
         let archive_verified = folder_start
             .as_ref()
             .is_some_and(|start| start.cid.archive_verified());
-        // The archive path already compared the installed files and retains
-        // the authenticated entrypoint. Other starts keep their disk check.
+        // Archive and agent admission already checked and retained the entrypoint.
         #[cfg(test)]
         self.live_run_await("entrypoint").await;
-        if !archive_verified && serve_wasm.is_none() {
+        if !archive_verified && serve_wasm.is_none() && agent_signer.is_none() {
             check_entrypoint_file(path, &manifest.entrypoint).await?;
         }
 
@@ -5104,7 +5108,11 @@ impl Runtime {
         };
 
         // Defer unsigned release identity until the held root has passed.
-        let signer = if let Some(signer) = folder_signer {
+        let signer = if let Some(signer) = agent_signer {
+            #[cfg(test)]
+            self.live_run_await("signature").await;
+            Some(signer)
+        } else if let Some(signer) = folder_signer {
             Some(signer)
         } else if folder_cid.is_some()
             && manifest.signature.is_none()
@@ -5186,7 +5194,7 @@ impl Runtime {
                 }
             };
             let release = matches!(policy, AdmissionPolicy::Release { .. });
-            let admitted = admit_capsule(source, policy, budget, data)
+            let admitted = admit_capsule(data, source, policy, budget, data)
                 .await
                 .map_err(invalid)?;
             // Local admission consumed its proof. Release walks still need one.
@@ -7011,7 +7019,7 @@ impl Runtime {
                 &verifier,
                 bytes,
                 &content_hash,
-                &pinned_keys,
+                Some(&pinned_keys),
             ) else {
                 return Err(ElastosError::InvalidManifest(
                     "Capsule signature verification failed".into(),
@@ -9448,7 +9456,7 @@ pub(crate) mod tests {
         std::fs::rename(&foreign, &slot).unwrap();
         let file = bundle_signature_path(&home.data, &cid);
         std::fs::write(file, signed(&cid.to_string(), &key)).unwrap();
-        assert!(runtime.by_cid_slot_accepts(&home.data, &cid).await);
+        assert!(runtime.by_cid_slot_accepts(&home.data, &cid).await.unwrap());
         let local = before_load(&runtime, &slot).await;
         let serve = runtime.admit_folder_with_signer(&slot, None).await;
         let cid = walked_cid(&dest);

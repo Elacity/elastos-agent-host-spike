@@ -96,14 +96,19 @@ impl SignatureVerifier {
         // Build the message that was signed
         let message = build_signing_message(manifest, content_hash)?;
 
-        // Try each trusted key
-        for key in &self.trusted_keys {
-            if key.verify_strict(&message, &signature).is_ok() {
-                return Ok(Some(*key));
-            }
-        }
+        Ok(self.verify_signed_message(&message, &signature))
+    }
 
-        Ok(None)
+    /// Also used for manifests whose signing text includes explicit dependency CIDs.
+    pub fn verify_signed_message(
+        &self,
+        message: &[u8],
+        signature: &Signature,
+    ) -> Option<VerifyingKey> {
+        self.trusted_keys
+            .iter()
+            .copied()
+            .find(|key| key.verify_strict(message, signature).is_ok())
     }
 
     /// Whether `key` is one of the trusted keys. Membership only: this is NOT

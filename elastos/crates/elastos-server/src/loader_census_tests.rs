@@ -1986,6 +1986,18 @@ fn binds() -> Vec<Bind> {
         call: String::new(),
         needle: "close_walked_launch(".to_owned(),
     });
+    for needle in [
+        "admit_capsule(",
+        "manifest_signed_by_release(",
+        "CapsuleSource::HeldWalk(",
+    ] {
+        binds.push(Bind {
+            file: "elastos-server/src/agent_admission.rs",
+            function: "close_walked_launch",
+            call: String::new(),
+            needle: needle.to_owned(),
+        });
+    }
     for (function, needle) in [
         ("admit_browser_capsule_folder", "judge_installed_closure("),
         (
@@ -2226,9 +2238,10 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    // Slice 7 leaves 50. G1a adds its two stored-bundle `admit_capsule` binds
-    // and G2a adds the shared admission call of `run_signer`.
-    assert_eq!(closure, 53, "a closure row was added or dropped");
+    // Slice 7 leaves 50. G1a adds its two stored-bundle `admit_capsule` binds,
+    // G2a the shared admission call of `run_signer` and G2b that of
+    // `close_walked_launch`.
+    assert_eq!(closure, 54, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2236,7 +2249,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        53,
+        54,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2295,11 +2308,11 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
     // The CLI adds 13 binds, the browser adds 3, native admission adds 29,
-    // viewer storage adds 1, stored-bundle admission adds 2 and component
-    // admission adds 1 to the original 43.
+    // viewer storage adds 1, stored-bundle admission adds 2, component
+    // admission adds 1 and the agent route adds 3 to the original 43.
     assert_eq!(
         binds.len(),
-        92,
+        95,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
