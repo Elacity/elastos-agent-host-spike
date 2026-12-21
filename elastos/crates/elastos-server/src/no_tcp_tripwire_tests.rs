@@ -2995,7 +2995,15 @@ fn census_completeness_pins_must_be_live() {
             ],
         )
     });
-    assert!(stale.is_err(), "a stale pin must fail the check");
+    let message = expect_panic_with(
+        stale,
+        &["stale census pin src/seen.rs"],
+        "a stale pin must fail the check",
+    );
+    assert!(
+        !message.contains("src/orphan.rs"),
+        "live pin src/orphan.rs must not be reported as stale, got {message}"
+    );
 }
 
 /// `include ! (..)`, a path-qualified `include!` and a comment between the
@@ -3265,10 +3273,16 @@ fn census_completeness_rejects_equivalent_production_path_spellings() {
                 &[],
             );
         });
+        let expected_file = resolved.to_string_lossy().replace('\\', "/");
+        let expected_gap = format!("unreached source file {expected_file}");
+        let message = expect_panic_with(
+            failed,
+            &[expected_gap.as_str()],
+            &format!("spelling {spelling} must keep {expected_file} unreached"),
+        );
         assert!(
-            failed.is_err(),
-            "spelling {spelling} must keep {} unreached",
-            resolved.display()
+            !message.contains("src/seen.rs"),
+            "spelling {spelling} must not report reached src/seen.rs, got {message}"
         );
     }
 }
@@ -3513,10 +3527,10 @@ fn census_completeness_accepts_explicit_bin_outside_src() {
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         assert_census_complete(dir.path(), &trees, &reached, &declared, &[]);
     }));
-    let message = panic_message(failed.expect_err("tools/orphan.rs must be reported unreached"));
-    assert!(
-        message.contains("tools/orphan.rs"),
-        "completeness must name tools/orphan.rs, got {message}"
+    let message = expect_panic_with(
+        failed,
+        &["unreached source file tools/orphan.rs"],
+        "tools/orphan.rs must be reported unreached",
     );
     assert!(
         !message.contains("tools/tool.rs"),
@@ -3534,6 +3548,71 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         return (*text).to_string();
     }
     "non-string panic".to_string()
+}
+
+/// Assert that a planted case panicked for its intended diagnostic and
+/// affected filename, not an unrelated parse or filesystem failure.
+/// Failing-first: `census_panic_assertion_rejects_unrelated_panic`.
+fn expect_panic_with<T>(
+    result: std::thread::Result<T>,
+    expected_parts: &[&str],
+    context: &str,
+) -> String {
+    assert!(
+        !expected_parts.is_empty(),
+        "{context}: expected_parts must not be empty"
+    );
+    let payload = result.err().unwrap_or_else(|| panic!("{context}"));
+    let message = panic_message(payload);
+    for part in expected_parts {
+        assert!(
+            message.contains(part),
+            "{context}: expected panic containing {part:?}, got {message}"
+        );
+    }
+    message
+}
+
+/// Deleting the diagnostic check in `expect_panic_with` lets an unrelated
+/// panic satisfy planted cases.
+/// Failing-first: `census_panic_assertion_rejects_unrelated_panic`.
+#[test]
+fn census_panic_assertion_rejects_unrelated_panic() {
+    let unrelated = std::panic::catch_unwind(|| {
+        let wrong: std::thread::Result<()> =
+            Err(Box::new("unrelated filesystem error".to_string()));
+        let _ = expect_panic_with(wrong, &["stale census pin src/seen.rs"], "stale pin check");
+    });
+    let unrelated_msg = panic_message(
+        unrelated.expect_err("an unrelated panic must not satisfy a planted-case assertion"),
+    );
+    assert!(
+        unrelated_msg.contains("expected panic containing \"stale census pin src/seen.rs\""),
+        "expected diagnostic mismatch message, got {unrelated_msg}"
+    );
+    let wrong_file = std::panic::catch_unwind(|| {
+        let wrong: std::thread::Result<()> = Err(Box::new(
+            "census misses files:\nstale census pin src/other.rs".to_string(),
+        ));
+        let _ = expect_panic_with(wrong, &["stale census pin src/seen.rs"], "stale pin check");
+    });
+    let wrong_file_msg = panic_message(
+        wrong_file
+            .expect_err("a panic naming the wrong file must not satisfy a planted-case assertion"),
+    );
+    assert!(
+        wrong_file_msg.contains("expected panic containing \"stale census pin src/seen.rs\""),
+        "expected filename mismatch message, got {wrong_file_msg}"
+    );
+    let intended: std::thread::Result<()> = Err(Box::new(
+        "census misses files:\nstale census pin src/seen.rs".to_string(),
+    ));
+    let message = expect_panic_with(
+        intended,
+        &["stale census pin src/seen.rs"],
+        "stale pin check",
+    );
+    assert!(message.contains("stale census pin src/seen.rs"));
 }
 
 /// Failing-first: `census_completeness_keeps_live_pin_for_dual_referenced_file`.
@@ -3572,9 +3651,14 @@ fn census_completeness_keeps_live_pin_for_dual_referenced_file() {
             &[("src/hidden.rs", "named by production and declared for test")],
         );
     });
+    let message = expect_panic_with(
+        stale,
+        &["stale census pin src/hidden.rs"],
+        "pin must go stale after the production name is removed",
+    );
     assert!(
-        stale.is_err(),
-        "pin must go stale after the production name is removed"
+        !message.contains("unreached source file"),
+        "test-only src/hidden.rs must fail only as a stale pin, got {message}"
     );
 }
 
@@ -3634,9 +3718,14 @@ fn census_completeness_rejects_symlink_to_production_named_file() {
     let failed = std::panic::catch_unwind(|| {
         assert_census_complete(dir.path(), &[src], &reached, &declared, &[]);
     });
+    let message = expect_panic_with(
+        failed,
+        &["unreached source file src/hidden.rs"],
+        "a production symlink to hidden.rs must keep that file unreached",
+    );
     assert!(
-        failed.is_err(),
-        "a production symlink to hidden.rs must keep that file unreached"
+        !message.contains("src/seen.rs"),
+        "reached src/seen.rs must not be reported unreached, got {message}"
     );
 }
 
@@ -3687,13 +3776,11 @@ fn census_disk_walk_panics_when_inspection_fails() {
             let mut out = BTreeSet::new();
             rust_files_on_disk(&bad_path, &mut out);
         });
-        let payload = failed
-            .err()
-            .unwrap_or_else(|| panic!("{label} must panic in rust_files_on_disk"));
-        let message = panic_message(payload);
-        assert!(
-            message.contains("inspect"),
-            "{label} failure must name inspect, got {message}"
+        let bad_display = bad_path.display().to_string();
+        let _ = expect_panic_with(
+            failed,
+            &["inspect", bad_display.as_str()],
+            &format!("{label} must panic in rust_files_on_disk"),
         );
     }
 }
@@ -3712,10 +3799,10 @@ fn census_reference_collector_panics_when_canonicalize_fails() {
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         production_referenced_paths(dir.path(), &reached)
     }));
-    let message = panic_message(failed.expect_err("a dangling production path must panic"));
-    assert!(
-        message.contains("canonicalize"),
-        "canonicalize failure must name canonicalize, got {message}"
+    let _ = expect_panic_with(
+        failed,
+        &["canonicalize", "dangling.rs"],
+        "a dangling production path must panic",
     );
 }
 
