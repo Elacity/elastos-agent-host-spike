@@ -1,5 +1,6 @@
 //! A private stream for one admitted generation. Runtime verifies the
 //! authority for each list and committed removal. Storage errors stay here.
+use super::enrollment::{Enrollment, Enrollments, Handle};
 use super::Peer;
 use crate::api::auth_gateway::{managed_passkey_list, CredentialReadError, PasskeyListResponse};
 use anyhow::{ensure, Context, Result};
@@ -18,6 +19,9 @@ use tokio::sync::Mutex;
 #[serde(deny_unknown_fields)]
 enum Query {
     Status,
+    BeginEnrollment(Enrollment),
+    FinishEnrollment(Enrollment, Box<RegistrationResponse>),
+    CancelEnrollment(Enrollment),
     RegistrationChallenge(RegistrationScope),
     VerifyRegistration(RegistrationScope, Box<RegistrationResponse>),
     List { session: String, grant: String },
@@ -28,6 +32,8 @@ enum Query {
 #[serde(deny_unknown_fields)]
 enum Reply {
     Status(bool),
+    Candidate(Handle),
+    Cancelled,
     Challenge(String),
     Verified(RegistrationFacts),
     List(PasskeyListResponse),
@@ -51,8 +57,8 @@ fn send(stream: &mut BufReader<UnixStream>, value: impl Serialize) -> Result<()>
 
 pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStream) -> Result<()> {
     Peer::check_pair(runtime, home)?;
-    let mut store = ManagedCredentials::open(root, did)?;
-    serve_stream(root, runtime, home, stream, &mut store)
+    let mut enrollments = Enrollments::open(root, did)?;
+    serve_stream(root, runtime, home, stream, &mut enrollments)
 }
 
 fn serve_stream(
@@ -60,17 +66,34 @@ fn serve_stream(
     runtime: Peer,
     home: Peer,
     stream: UnixStream,
-    store: &mut ManagedCredentials,
+    enrollments: &mut Enrollments,
 ) -> Result<()> {
     let mut stream = BufReader::new(stream);
     while !stream.fill_buf()?.is_empty() {
         let ((sender, query), size) = receive::<(Peer, Query)>(&mut stream, 64 << 10)?;
         ensure!(
-            size <= 4096 || matches!(query, Query::VerifyRegistration(..)),
+            size <= 4096
+                || matches!(
+                    query,
+                    Query::VerifyRegistration(..) | Query::FinishEnrollment(..)
+                ),
             "oversized credential request"
         );
         ensure!(sender == home, "wrong credential peer");
+        let store = &mut enrollments.store;
         let reply = match query {
+            Query::BeginEnrollment(request) => enrollments
+                .begin(&request)
+                .map(Reply::Challenge)
+                .map_err(|_| CredentialReadError::Failed("enrollment challenge")),
+            Query::FinishEnrollment(request, response) => enrollments
+                .verify(request, &response)
+                .map(Reply::Candidate)
+                .map_err(|_| CredentialReadError::Failed("enrollment verification")),
+            Query::CancelEnrollment(request) => enrollments
+                .cancel(&request)
+                .map(|()| Reply::Cancelled)
+                .map_err(|_| CredentialReadError::Failed("enrollment cancellation")),
             Query::RegistrationChallenge(scope) => store
                 .registration_challenge(&scope)
                 .map(Reply::Challenge)
@@ -116,7 +139,9 @@ pub(crate) fn serve_revoke_fixture(
 ) -> Result<()> {
     Peer::check_pair(runtime, home)?;
     elastos_identity::webauthn::managed::check_revocation_challenge(root, did, rp_id, |store| {
-        serve_stream(root, runtime, home, stream, store)
+        let mut enrollments = Enrollments::from_store(store, did);
+        serve_stream(root, runtime, home, stream, &mut enrollments)?;
+        Ok(enrollments.store)
     })
 }
 
@@ -166,6 +191,9 @@ impl Client {
             ensure!(sender == runtime, "wrong credential response");
             match (&query, &reply) {
                 (Query::Status, Reply::Status(_))
+                | (Query::BeginEnrollment(_), Reply::Challenge(_))
+                | (Query::FinishEnrollment(..), Reply::Candidate(_))
+                | (Query::CancelEnrollment(_), Reply::Cancelled)
                 | (Query::RegistrationChallenge(_), Reply::Challenge(_))
                 | (Query::VerifyRegistration(..), Reply::Verified(_))
                 | (Query::RemoveRevoked { .. }, Reply::Removed)
@@ -177,6 +205,34 @@ impl Client {
             Ok(reply)
         })
         .await?
+    }
+
+    pub async fn begin_enrollment(&self, request: Enrollment) -> Result<String> {
+        match self.request(Query::BeginEnrollment(request)).await {
+            Ok(Reply::Challenge(value)) => Ok(value),
+            _ => anyhow::bail!("enrollment challenge failed"),
+        }
+    }
+
+    pub async fn finish_enrollment(
+        &self,
+        request: Enrollment,
+        response: RegistrationResponse,
+    ) -> Result<Handle> {
+        match self
+            .request(Query::FinishEnrollment(request, Box::new(response)))
+            .await
+        {
+            Ok(Reply::Candidate(handle)) => Ok(handle),
+            _ => anyhow::bail!("enrollment verification failed"),
+        }
+    }
+
+    pub async fn cancel_enrollment(&self, request: Enrollment) -> Result<()> {
+        match self.request(Query::CancelEnrollment(request)).await {
+            Ok(Reply::Cancelled) => Ok(()),
+            _ => anyhow::bail!("enrollment cancellation failed"),
+        }
     }
 
     pub async fn registration_challenge(&self, scope: RegistrationScope) -> Result<String> {

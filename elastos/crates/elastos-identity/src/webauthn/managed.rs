@@ -2,10 +2,11 @@
 use super::RegistrationResponse;
 use super::{IdentityManager, IdentityStore, RegistrationCandidate, StoredCredential};
 use crate::store::GuestCredentialHistory;
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::Instant;
 
 pub struct ManagedCredentials(IdentityManager);
 
@@ -21,12 +22,12 @@ pub fn check_revocation_challenge(
     root: &Path,
     did: &str,
     rp_id: &str,
-    serve: impl FnOnce(&mut ManagedCredentials) -> Result<()>,
+    serve: impl FnOnce(ManagedCredentials) -> Result<ManagedCredentials>,
 ) -> Result<()> {
     let mut store = ManagedCredentials::open(root, did)?;
     store.0.begin_authentication("before-revoke", rp_id)?;
     assert!(store.0.challenges.contains_key("before-revoke"));
-    serve(&mut store)?;
+    let mut store = serve(store)?;
     assert!(
         !store.0.cancel_challenge("before-revoke"),
         "the challenge issued before revocation was still pending"
@@ -34,7 +35,7 @@ pub fn check_revocation_challenge(
     Ok(())
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationScope {
     pub ceremony: String,
@@ -121,6 +122,91 @@ impl ManagedCredentials {
         self.0
             .take_registration_candidate(&scope.ceremony, response, &scope.rp_id, &scope.origin)
             .map(Into::into)
+    }
+
+    pub fn begin_enrollment(
+        &mut self,
+        scope: &RegistrationScope,
+        binding: [u8; 32],
+    ) -> Result<String> {
+        self.status()?;
+        let options = self.0.begin_bound_principal_registration(
+            &scope.ceremony,
+            &scope.rp_id,
+            &scope.origin,
+            binding,
+        )?;
+        Ok(options.public_key.challenge)
+    }
+
+    pub fn cancel_enrollment(
+        &mut self,
+        scope: &RegistrationScope,
+        binding: [u8; 32],
+    ) -> Result<()> {
+        let pending = self
+            .0
+            .challenges
+            .get(&scope.ceremony)
+            .context("missing enrollment")?;
+        ensure!(
+            pending.registration_binding == Some(binding),
+            "wrong enrollment"
+        );
+        self.0.cancel_challenge(&scope.ceremony);
+        Ok(())
+    }
+
+    pub fn take_enrollment(
+        &mut self,
+        scope: &RegistrationScope,
+        binding: [u8; 32],
+        reply: &RegistrationResponse,
+        require_new: bool,
+    ) -> Result<(
+        Instant,
+        RegistrationCandidate,
+        Option<GuestCredentialHistory>,
+    )> {
+        let id = &scope.ceremony;
+        let created = self
+            .0
+            .challenges
+            .get(id)
+            .context("missing enrollment")?
+            .created;
+        // Exclusive access covers verification and retirement, including errors.
+        let result = self.status().and_then(|_| {
+            self.0
+                .verify_bound_registration(id, reply, &scope.rp_id, &scope.origin, binding)
+        });
+        self.0.cancel_challenge(id);
+        let candidate = result?;
+        if require_new {
+            ensure!(
+                !self
+                    .0
+                    .credentials()
+                    .iter()
+                    .any(|key| key.credential_id == candidate.credential.credential_id),
+                "credential already registered"
+            );
+        }
+        let history = self
+            .0
+            .has_credential_history()
+            .then(|| self.0.guest_credential_history())
+            .transpose()?;
+        Ok((created, candidate, history))
+    }
+
+    // Return the counter from the same locked snapshot, including a resumed owner.
+    pub fn commit_owner(&mut self, candidate: &RegistrationCandidate) -> Result<StoredCredential> {
+        self.persist_enrollment_candidate(candidate)?;
+        self.0
+            .credentials()
+            .pop()
+            .context("missing owner credential")
     }
 
     /// Runtime supplies the exact key from a committed Auth revocation.

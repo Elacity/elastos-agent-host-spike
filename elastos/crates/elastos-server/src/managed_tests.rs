@@ -612,6 +612,79 @@ pub(crate) mod registration {
             return;
         }
 
+        run_pair("registration_verify_owner");
+    }
+
+    struct Guided([u8; 32]);
+
+    // S17 resolves these calls to the public bound path. On S18 the inherent
+    // methods in the enrollment fixture take precedence. The control calls
+    // the legacy implementation explicitly on both revisions.
+    trait LegacyBound {
+        fn begin(&self, root: &std::path::Path) -> (IdentityManager, String);
+        fn submit(
+            &self,
+            manager: &mut IdentityManager,
+            reply: &RegistrationResponse,
+        ) -> anyhow::Result<RegistrationCandidate>;
+    }
+
+    impl LegacyBound for Guided {
+        fn begin(&self, root: &std::path::Path) -> (IdentityManager, String) {
+            let mut manager = IdentityManager::new(root.into()).unwrap();
+            let challenge = manager
+                .begin_bound_principal_registration("guided", RP, ORIGIN, self.0)
+                .unwrap()
+                .public_key
+                .challenge;
+            (manager, challenge)
+        }
+
+        fn submit(
+            &self,
+            manager: &mut IdentityManager,
+            reply: &RegistrationResponse,
+        ) -> anyhow::Result<RegistrationCandidate> {
+            manager.verify_bound_registration("guided", reply, RP, ORIGIN, self.0)
+        }
+    }
+
+    #[test]
+    fn guided_candidate_is_one_use() {
+        let root = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(root.path()).unwrap();
+        let guided = Guided([7; 32]);
+        let (mut runtime, challenge) = guided.begin(root.path());
+        let reply = response(&challenge, true);
+        let _first = guided.submit(&mut runtime, &reply).unwrap();
+        let second = guided.submit(&mut runtime, &reply);
+        assert!(!root.path().join("identity/credentials.json").exists());
+        assert_eq!(
+            1 + usize::from(second.is_ok()),
+            1,
+            "verified candidates before admission"
+        );
+        assert!(second.is_err());
+    }
+
+    #[test]
+    fn legacy_bound_verification_stays_under_auth_control() {
+        let root = tempfile::tempdir().unwrap();
+        let guided = Guided([7; 32]);
+        let (mut manager, challenge) = LegacyBound::begin(&guided, root.path());
+        let reply = response(&challenge, true);
+        for _ in 0..2 {
+            let candidate = LegacyBound::submit(&guided, &mut manager, &reply).unwrap();
+            assert_eq!(
+                candidate.credential.credential_id,
+                B64.encode(b"synthetic-owner")
+            );
+        }
+        assert!(manager.cancel_challenge("guided"));
+        assert!(!root.path().join("identity/credentials.json").exists());
+    }
+
+    fn run_pair(test: &str) {
         let root = tempfile::tempdir().unwrap();
         let private = tempfile::tempdir().unwrap();
         elastos_identity::load_or_create_did(root.path()).unwrap();
@@ -620,7 +693,7 @@ pub(crate) mod registration {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "managed_tests::registration::registration_verify_owner",
+                    &format!("managed_tests::registration::{test}"),
                     "--nocapture",
                 ])
                 .current_dir(dir)
@@ -653,5 +726,275 @@ pub(crate) mod registration {
             worker.wait().unwrap().success(),
             "Runtime registration check failed"
         );
+    }
+
+    mod enrollment {
+        use super::*;
+        use crate::managed::enrollment::{Enrollment, Enrollments, Handle, Purpose, Verified};
+        use elastos_identity::store::IdentityStore;
+        use elastos_identity::webauthn::managed::ManagedCredentials;
+        use elastos_identity::StoredCredential;
+
+        impl Guided {
+            fn request(&self) -> Enrollment {
+                Enrollment {
+                    binding: self.0,
+                    ..enrollment(Purpose::FirstOwner)
+                }
+            }
+
+            pub(super) fn begin(&self, root: &std::path::Path) -> (Enrollments, String) {
+                let (_, did) = elastos_identity::load_existing_did(root).unwrap();
+                let mut runtime = Enrollments::open(root, &did).unwrap();
+                let challenge = runtime.begin(&self.request()).unwrap();
+                (runtime, challenge)
+            }
+
+            pub(super) fn submit(
+                &self,
+                runtime: &mut Enrollments,
+                reply: &RegistrationResponse,
+            ) -> anyhow::Result<Handle> {
+                runtime.verify(self.request(), reply)
+            }
+        }
+
+        #[tokio::test]
+        async fn guided_candidate_channel_returns_only_one_handle() {
+            let Ok(role) = std::env::var(CHILD) else {
+                return run_pair("enrollment::guided_candidate_channel_returns_only_one_handle");
+            };
+            let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+            let (runtime, home) = peers();
+            if role == "runtime" {
+                let root = std::path::Path::new(".");
+                let (_, did) = elastos_identity::load_existing_did(root).unwrap();
+                credentials::serve(root, &did, runtime, home, stream).unwrap();
+                assert!(!root.join("identity/credentials.json").exists());
+                return;
+            }
+            assert_eq!(role, "home");
+            let client = Client::connect(runtime, home, stream).unwrap();
+            assert!(!client.registered().await.unwrap());
+            let request = enrollment(Purpose::FirstOwner);
+            let challenge = client.begin_enrollment(request.clone()).await.unwrap();
+            let bytes = serde_json::to_vec(&response(&challenge, true)).unwrap();
+            let submit = || {
+                client.finish_enrollment(request.clone(), serde_json::from_slice(&bytes).unwrap())
+            };
+            let first = submit().await.unwrap();
+            assert_eq!(
+                serde_json::to_value(first)
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                32
+            );
+            let second = submit().await;
+            assert!(!client.registered().await.unwrap());
+            assert_eq!(
+                1 + usize::from(second.is_ok()),
+                1,
+                "verified candidates before admission"
+            );
+            assert!(second.is_err());
+        }
+
+        fn enrollment(purpose: Purpose) -> Enrollment {
+            Enrollment {
+                scope: scope("guided", ""),
+                purpose,
+                binding: [7; 32],
+            }
+        }
+
+        struct Fixture {
+            root: tempfile::TempDir,
+            did: String,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let root = tempfile::tempdir().unwrap();
+                let (_, did) = elastos_identity::load_or_create_did(root.path()).unwrap();
+                Self { root, did }
+            }
+
+            fn open(&self) -> Enrollments {
+                Enrollments::open(self.root.path(), &self.did).unwrap()
+            }
+
+            fn credentials(&self) -> Vec<StoredCredential> {
+                ManagedCredentials::open(self.root.path(), &self.did)
+                    .unwrap()
+                    .credentials()
+                    .unwrap()
+            }
+
+            fn admit(&self, request: &Enrollment, id: &[u8]) -> (Verified, [u8; 32]) {
+                let mut runtime = self.open();
+                let before = self.credentials();
+                let (handle, digest) = verify_once(&mut runtime, request, id);
+                let path = self.root.path().join("verified.json");
+                let key = runtime
+                    .admit(handle, request, digest, |record| {
+                        assert_eq!(self.credentials(), before, "credential written before save");
+                        assert_eq!(record.candidate().credential.credential_id, B64.encode(id));
+                        std::fs::write(&path, serde_json::to_vec(record)?)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(runtime
+                    .admit(handle, request, digest, |_| panic!("handle reused"))
+                    .is_err());
+                let saved: Verified =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(key, saved.candidate().credential);
+                let mut expected = before;
+                expected.push(key);
+                assert_eq!(self.credentials(), expected);
+                (saved, digest)
+            }
+        }
+
+        fn verify_once(
+            runtime: &mut Enrollments,
+            request: &Enrollment,
+            id: &[u8],
+        ) -> (Handle, [u8; 32]) {
+            let challenge = runtime.begin(request).unwrap();
+            let reply =
+                crate::auth::passkey_attestation_with_id_for_test(&challenge, RP, ORIGIN, id);
+            let handle = runtime.verify(request.clone(), &reply).unwrap();
+            assert!(runtime.verify(request.clone(), &reply).is_err());
+            (
+                handle,
+                Sha256::digest(serde_json::to_vec(&reply).unwrap()).into(),
+            )
+        }
+
+        fn check_addition(purpose: Purpose, changed: Purpose, require_new: bool) {
+            let fixture = Fixture::new();
+            fixture.admit(&enrollment(Purpose::FirstOwner), b"owner");
+            let request = enrollment(purpose);
+            let (saved, digest) = fixture.admit(&request, b"additional");
+            let committed = fixture.credentials();
+            let mut runtime = fixture.open();
+            assert!(runtime.resume(&saved, &request, None).is_err());
+            assert!(runtime.resume(&saved, &request, Some([0; 32])).is_err());
+            assert!(runtime
+                .resume(&saved, &enrollment(changed), Some(digest))
+                .is_err());
+            assert_eq!(
+                runtime.resume(&saved, &request, Some(digest)).unwrap(),
+                saved.candidate().credential
+            );
+
+            // A fresh ceremony for the same key distinguishes new principals
+            // from reconciliation of an added or recovered credential.
+            let challenge = runtime.begin(&request).unwrap();
+            let reply = crate::auth::passkey_attestation_with_id_for_test(
+                &challenge,
+                RP,
+                ORIGIN,
+                b"additional",
+            );
+            let result = runtime.verify(request.clone(), &reply);
+            if require_new {
+                assert!(
+                    matches!(result, Err(error) if error.to_string() == "credential already registered")
+                );
+            } else {
+                let digest = Sha256::digest(serde_json::to_vec(&reply).unwrap()).into();
+                let key = runtime
+                    .admit(result.unwrap(), &request, digest, |_| Ok(()))
+                    .unwrap();
+                assert_eq!(key, saved.candidate().credential);
+            }
+            assert_eq!(fixture.credentials(), committed);
+
+            // A saved addition cannot restore a credential after removal.
+            let key = &saved.candidate().credential;
+            ManagedCredentials::open(fixture.root.path(), &fixture.did)
+                .unwrap()
+                .remove_revoked(&key.credential_id, &key.rp_id, &key.public_key)
+                .unwrap();
+            assert!(runtime.resume(&saved, &request, Some(digest)).is_err());
+            assert_eq!(fixture.credentials(), committed[..1]);
+        }
+
+        #[test]
+        fn ordinary_registration_requires_a_new_key() {
+            check_addition(Purpose::Ordinary, Purpose::Guest, true);
+        }
+
+        #[test]
+        fn guest_registration_requires_a_new_key() {
+            check_addition(Purpose::Guest, Purpose::Ordinary, true);
+        }
+
+        #[test]
+        fn added_key_reconciles_only_for_the_bound_session() {
+            let add_key = |session: &str| Purpose::AddKey {
+                principal: "owner".into(),
+                session: session.into(),
+                proof: "proof".into(),
+            };
+            check_addition(add_key("current"), add_key("other"), false);
+        }
+
+        #[test]
+        fn recovery_reconciles_only_for_the_saved_intent() {
+            check_addition(Purpose::Recovery, Purpose::Guest, false);
+        }
+
+        #[test]
+        fn first_owner_resumes_only_the_exact_saved_credential() {
+            let fixture = Fixture::new();
+            let request = enrollment(Purpose::FirstOwner);
+            let mut runtime = fixture.open();
+            let (handle, digest) = verify_once(&mut runtime, &request, b"owner");
+            let file = fixture.root.path().join("identity/credentials.json");
+            let error = runtime
+                .admit(handle, &request, digest, |_| {
+                    assert!(!file.exists());
+                    anyhow::bail!("save failed")
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "save failed");
+            assert!(runtime
+                .admit(handle, &request, digest, |_| panic!("failed handle reused"))
+                .is_err());
+            assert!(!file.exists());
+            drop(runtime);
+
+            let (saved, digest) = fixture.admit(&request, b"owner");
+            let mut runtime = fixture.open();
+            let mut changed = request.clone();
+            changed.binding[0] ^= 1;
+            assert!(runtime.resume(&saved, &changed, None).is_err());
+            assert!(runtime.resume(&saved, &request, Some([0; 32])).is_err());
+
+            let mut store = IdentityStore::new(fixture.root.path()).unwrap();
+            store.load().unwrap();
+            let mut owner = saved.candidate().credential.clone();
+            owner.sign_count += 1;
+            store.update_sign_count(&owner.credential_id, owner.sign_count);
+            store.save().unwrap();
+            let committed = std::fs::read(&file).unwrap();
+            for response in [None, Some(digest)] {
+                assert_eq!(runtime.resume(&saved, &request, response).unwrap(), owner);
+                assert_eq!(std::fs::read(&file).unwrap(), committed);
+            }
+            assert_eq!(fixture.credentials(), [owner.clone()]);
+
+            assert!(store.remove_credential(&owner.credential_id));
+            owner.public_key.push('x');
+            store.add_credential(owner.clone());
+            store.save().unwrap();
+            assert!(runtime.resume(&saved, &request, None).is_err());
+            assert_eq!(fixture.credentials(), [owner]);
+        }
     }
 }
