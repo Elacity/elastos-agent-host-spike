@@ -36,7 +36,7 @@ struct RawEntry {
 }
 
 /// A validated gateway origin with its identity and optional certificate pins.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowlistEntry {
     pub(super) origin: Url,
     pub(super) host: String,
@@ -46,8 +46,10 @@ pub struct AllowlistEntry {
     pub(super) peer_dids: Vec<String>,
 }
 
-/// Empty or missing `[carrier.web_gateway]` disables egress. A malformed
-/// allow-list fails closed so startup cannot ignore it.
+const DOMAIN: &str = "elastos.web-gateway-policy.v1";
+const FILE: &str = "web-gateway-policy.sig.json";
+
+/// Home signs the JSON web gateway section. Absence disables gateway dials.
 pub fn load_from_data_dir(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
     load_allowlist(data_dir, false)
 }
@@ -58,16 +60,39 @@ pub(super) fn load_from_data_dir_for_fixture(data_dir: &Path) -> Result<Vec<Allo
 }
 
 fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<AllowlistEntry>> {
-    let table = crate::config_file::read(data_dir)?;
-    let Some(web) = table
-        .get("carrier")
-        .and_then(|carrier| carrier.get("web_gateway"))
-    else {
+    use crate::signature_envelope::{verify_envelope, SignaturePolicy};
+    let dir = data_dir.join("carrier");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let bytes = crate::carrier_www::read_policy_bytes(&dir, FILE)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let bytes: Option<Vec<u8>> = {
+        anyhow::ensure!(
+            !dir.join(FILE).try_exists()?,
+            "Web gateways are unavailable on this system."
+        );
+        None
+    };
+    let Some(bytes) = bytes else {
+        anyhow::ensure!(
+            crate::config_file::read(data_dir)?
+                .get("carrier")
+                .and_then(|c| c.get("web_gateway"))
+                .is_none(),
+            "Sign the web gateway policy with this Home."
+        );
         return Ok(Vec::new());
     };
-    let section: WebGatewaySection = web
-        .clone()
-        .try_into()
+    let policy = SignaturePolicy {
+        required: &["ed25519"],
+        optional: &[],
+    };
+    let (payload, signer) = verify_envelope(&bytes, DOMAIN, &policy)
+        .context("The web gateway signature is invalid.")?;
+    anyhow::ensure!(
+        signer == elastos_identity::load_existing_did(data_dir)?.1,
+        "Another Home signed the web gateway policy."
+    );
+    let section: WebGatewaySection = serde_json::from_slice(&payload)
         .map_err(|error| anyhow::anyhow!("web gateway allow-list is invalid: {error}"))?;
     anyhow::ensure!(
         section.allowlist.len() <= MAX_ALLOWLIST_ENTRIES,
@@ -317,15 +342,72 @@ impl ServerCertVerifier for PinnedGatewayCert {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn write_config(dir: &Path, body: &str) {
+    pub(in crate::carrier) fn write_config(dir: &Path, body: &str) {
         std::fs::write(dir.join("config.toml"), body).unwrap();
+        let config: toml::Table = body.parse().unwrap();
+        let Some(section) = config.get("carrier").and_then(|c| c.get("web_gateway")) else {
+            return;
+        };
+        let (key, _) = elastos_identity::load_or_create_did(dir).unwrap();
+        let payload = serde_json::to_vec(section).unwrap();
+        let bytes = crate::signature_envelope::sign_envelope(&key, &payload, DOMAIN).unwrap();
+        let folder = dir.join("carrier");
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(&folder).unwrap();
+        let file = tempfile::NamedTempFile::new_in(&folder).unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        file.persist(folder.join(FILE)).unwrap();
     }
 
     fn sample_did(seed: u8) -> String {
         crate::crypto::encode_signing_key_did(&ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+    }
+
+    #[test]
+    fn web1_refuses_unsigned_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            gateway("https://gateway.example"),
+        )
+        .unwrap();
+        assert_eq!(
+            load_from_data_dir(dir.path()).unwrap_err().to_string(),
+            "Sign the web gateway policy with this Home."
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn web1_requires_this_home_and_a_bounded_regular_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let path = home.join("carrier").join(FILE);
+        write_config(home, &gateway("https://gateway.example"));
+        let load = || load_from_data_dir(home).unwrap_err().to_string();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[22; 32]);
+        let sign =
+            |domain| crate::signature_envelope::sign_envelope(&key, br#"{"allowlist":[]}"#, domain);
+        std::fs::write(&path, sign(DOMAIN)?)?;
+        assert_eq!(load(), "Another Home signed the web gateway policy.");
+        std::fs::write(&path, sign("elastos.home.launch.v4")?)?;
+        assert_eq!(load(), "The web gateway signature is invalid.");
+        std::fs::write(
+            &path,
+            vec![0; crate::signature_envelope::MAX_ENVELOPE_BYTES + 1],
+        )?;
+        assert_eq!(load(), "Web access settings exceed 64 KiB.");
+        write_config(home, &gateway("https://gateway.example"));
+        let copy = home.join("other");
+        std::fs::rename(&path, &copy)?;
+        std::os::unix::fs::symlink(copy, path)?;
+        assert!(load_from_data_dir(home).is_err());
+        Ok(())
     }
 
     #[test]
@@ -514,7 +596,7 @@ mod tests {
             .resolve("localhost", "127.0.0.2:1".parse().unwrap())
     }
 
-    fn tls_fixture() -> (tokio_rustls::TlsAcceptor, String, String) {
+    pub(in crate::carrier) fn tls_fixture() -> (tokio_rustls::TlsAcceptor, String, String) {
         use rustls::pki_types::PrivatePkcs8KeyDer;
         use sha2::Digest as _;
 

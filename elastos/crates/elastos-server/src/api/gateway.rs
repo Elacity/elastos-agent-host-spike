@@ -1258,6 +1258,14 @@ fn gateway_routes(
             "/api/apps/system/community/presence",
             get(system_community_presence_get).post(system_community_presence_update),
         )
+        .route("/api/home/system/carrier-www", {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let route = post(gateway_home_system_www::save)
+                .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let route = post(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
         .route("/api/apps/system/www-policy", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let route = get(gateway_home_system_www::read)

@@ -34,6 +34,70 @@ impl Drop for Serve {
     }
 }
 
+#[tokio::test]
+async fn web1_binary_home_accepts_only_intact_gateway_policy() -> anyhow::Result<()> {
+    use elastos_server::{carrier::web_gateway_policy::load_from_data_dir, signature_envelope::*};
+    let home = tempfile::tempdir()?;
+    #[cfg(target_os = "macos")]
+    let data = home.path().join("Library/Application Support/elastos");
+    #[cfg(not(target_os = "macos"))]
+    let data = home.path().join(".local/share/elastos");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos"))
+        .env_clear()
+        .env("HOME", home.path())
+        .args(["identity", "show"])
+        .stdout(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child.id().unwrap() as i32;
+    let Ok(status) = tokio::time::timeout(Duration::from_secs(20), child.wait()).await else {
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        child.wait().await?;
+        anyhow::bail!("Home identity setup exceeded 20 seconds");
+    };
+    assert!(status?.success());
+    let (key, did) = elastos_identity::load_existing_did(&data)?;
+    let payload =
+        serde_json::json!({"allowlist":[{"origin":"https://gateway.example","gateway_did":did}]});
+    let bytes = sign_envelope(
+        &key,
+        &serde_json::to_vec(&payload)?,
+        "elastos.web-gateway-policy.v1",
+    )?;
+    let mut envelope: EnvelopeV1 = serde_json::from_slice(&bytes)?;
+    elastos_server::set_carrier_www_policy(&data, true, Some(vec!["gateway.example".into()]))?;
+    let path = data.join("carrier/web-gateway-policy.sig.json");
+    let file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    std::fs::write(file.path(), bytes)?;
+    file.persist(&path)?;
+    assert_eq!(load_from_data_dir(&data)?.len(), 1);
+    let sig = &mut envelope.signatures[0].sig;
+    sig.replace_range(..1, if sig.starts_with('0') { "1" } else { "0" });
+    std::fs::write(&path, serde_json::to_vec(&envelope)?)?;
+    assert_eq!(
+        load_from_data_dir(&data).unwrap_err().to_string(),
+        "The web gateway signature is invalid."
+    );
+    Ok(())
+}
+
+#[test]
+fn web1_live_owner_route_requires_passkey() {
+    let temp = tempfile::tempdir().unwrap();
+    let (serve, addr) = start_serve(temp.path());
+    let token =
+        elastos_server::api::gateway::issue_local_runtime_home_launch_token(&serve.data, "home")
+            .unwrap();
+    let body = r#"{"enabled":true,"allowed_hosts":["example.org"]}"#;
+    let (status, _) = http(&addr, &format!(
+        "POST /api/home/system/carrier-www HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Elastos-Home-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )).unwrap();
+    assert_eq!(status, 403);
+    assert!(!serve.data.join("carrier/www-policy.json").exists());
+}
+
 #[test]
 fn unreadable_users_file_keeps_serve_up_and_storage_answers_503() {
     let temp = tempfile::tempdir().unwrap();
