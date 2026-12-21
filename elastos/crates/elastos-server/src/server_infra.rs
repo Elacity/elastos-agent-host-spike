@@ -1014,9 +1014,10 @@ fn startup_data_dir() -> PathBuf {
     default_data_dir()
 }
 
-// Only the fixture supplies a verified endpoint until the installer handoff exists.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 mod managed;
+#[cfg(unix)]
+pub(crate) mod managed_launcher;
 #[cfg(all(test, unix))]
 mod managed_tests;
 

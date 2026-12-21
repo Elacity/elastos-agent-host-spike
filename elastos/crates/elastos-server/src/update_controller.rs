@@ -143,6 +143,21 @@ fn managed_install(data: &Path) -> Result<bool> {
     )
 }
 
+/// Only a managed installation with a selected source reaches the service.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ManagedHomeRequired;
+
+#[cfg(unix)]
+impl std::fmt::Display for ManagedHomeRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Managed Home requires the ElastOS system service. Ask your administrator to set up the service before opening Home.")
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for ManagedHomeRequired {}
+
 #[cfg(unix)]
 fn require_legacy_home_launch(data: &Path) -> Result<()> {
     if !managed_install(data)? {
@@ -152,9 +167,8 @@ fn require_legacy_home_launch(data: &Path) -> Result<()> {
     let sources = load_trusted_sources(data).context(setup)?;
     sources.default_source().context(setup)?;
 
-    // The managed service client is introduced separately. A legacy controller
-    // child flag cannot grant access to a managed root.
-    bail!("Managed Home requires the ElastOS system service. Ask your administrator to set up the service before opening Home.");
+    // Only the binary can dispatch this refusal to the managed launcher.
+    Err(ManagedHomeRequired.into())
 }
 
 /// Standalone Runtime commands use a separate root and identity.

@@ -1823,7 +1823,7 @@ impl Drop for ClearHeld {
 fn migrate_localhost_files_to_file_key(
     data_dir: &Path,
     device_key: &[u8; 32],
-    #[cfg(test)] managed_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
+    managed_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
 ) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
     let _clear_held = ClearHeld;
@@ -1919,7 +1919,6 @@ fn migrate_localhost_files_to_file_key(
         }
         #[cfg(test)]
         run_before_marker();
-        #[cfg(test)]
         if let Some(create_roots) = managed_roots {
             // Host -> migration lock -> file-move claim. Keep the claim
             // through folder creation and the final rename. Auth runs later.
@@ -1962,12 +1961,7 @@ pub(crate) fn localhost_provider_bridge_config(
     #[cfg(unix)]
     let (device_key_hex, given_file_key) = {
         use zeroize::Zeroize;
-        migrate_localhost_files_to_file_key(
-            data_dir,
-            device_key,
-            #[cfg(test)]
-            None,
-        )?;
+        migrate_localhost_files_to_file_key(data_dir, device_key, None)?;
         let mut file_key = localhost_file_key(device_key)?;
         let file_key_hex = hex::encode(file_key);
         file_key.zeroize();
@@ -2021,14 +2015,14 @@ fn refused(data_dir: &Path, fresh: String) -> LocalhostBringup {
 
 /// A completed write belongs to this startup. A deferred migration still
 /// needs a separate read of the original marker for the startup decision.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 pub(crate) enum StartupMarker {
     Published,
     Checked(MarkerPlan),
     Deferred(MarkerPlan),
 }
 
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
     let identity = data_dir.join("identity");
     identity_is_directory_or_absent(&identity)?;
@@ -2051,7 +2045,7 @@ fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<Mark
 
 /// Runtime already verified the installed identity. Run only the migration,
 /// without building a provider configuration or exporting the file key.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 pub(crate) fn prepare_managed_localhost_files(
     data_dir: &Path,
     device_key: &[u8; 32],

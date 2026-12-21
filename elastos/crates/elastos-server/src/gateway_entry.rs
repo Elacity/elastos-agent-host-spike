@@ -21,7 +21,9 @@ pub async fn run_gateway(
 }
 
 pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
-    elastos_server::update_controller::enter_browser_home(no_open).await?;
+    if let Err(error) = elastos_server::update_controller::enter_browser_home(no_open).await {
+        return browser_home_refusal(error).await;
+    }
     let port = elastos_server::update_controller::BROWSER_HOME_PORT;
     // The controller checks before it starts Home; a source Home and an update
     // restart are checked here, after the earlier Home has stopped.
@@ -39,6 +41,16 @@ pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
         Some(browser_home_ready_callback(no_open)),
     )
     .await
+}
+
+// Recovery runs before host authorization. A direct gateway start has the
+// same managed boundary. Neither entry can resume legacy startup here.
+pub(crate) async fn browser_home_refusal(error: anyhow::Error) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if error.is::<elastos_server::update_controller::ManagedHomeRequired>() {
+        crate::server_infra::managed_launcher::enter_managed_home().await?;
+    }
+    Err(error)
 }
 
 fn browser_home_ready_callback(no_open: bool) -> fn(&str) {
@@ -105,6 +117,62 @@ mod tests {
 
     pub(super) fn record_open(url: &str) {
         OPENED.with_borrow_mut(|opened| opened.push(url.into()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_browser_home_requires_installer_identity() {
+        let Some(home) = std::env::var_os("WIRE_U02_TEST_HOME") else {
+            let root = tempfile::tempdir().unwrap();
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gateway_entry::tests::managed_browser_home_requires_installer_identity",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", root.path())
+                .env("XDG_DATA_HOME", root.path())
+                .env("WIRE_U02_TEST_HOME", root.path())
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
+                Ok(status) => assert!(status.unwrap().success()),
+                Err(_) => {
+                    unsafe {
+                        libc::killpg(pid as i32, libc::SIGKILL);
+                    }
+                    child.wait().await.unwrap();
+                    panic!("managed browser start did not refuse within 15 seconds");
+                }
+            }
+            assert!(root.path().read_dir().unwrap().next().is_some());
+            return;
+        };
+        let data = elastos_server::sources::default_data_dir();
+        assert!(data.starts_with(home));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir(data.join("managed-install")).unwrap();
+        let missing_source = super::run_browser_home(true).await.unwrap_err();
+        assert_eq!(
+            missing_source.to_string(),
+            "Managed Home needs its trusted source. Ask your administrator to restore it and retry setup."
+        );
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
+        std::fs::write(
+            data.join("sources.json"),
+            br#"{"default_source":"local","sources":[{"name":"local"}]}"#,
+        )
+        .unwrap();
+        let refused = super::run_browser_home(true).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "Managed Home cannot start because the installer did not provide a trusted identity. Ask your administrator to complete setup."
+        );
+        assert_eq!(std::fs::read_dir(data).unwrap().count(), 2);
     }
 
     #[test]

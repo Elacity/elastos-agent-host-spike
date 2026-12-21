@@ -1548,7 +1548,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     });
     if matches!(&command, Commands::Home { browser: true, .. }) {
         // A pending Home restart belongs to the retained controller; this execs it.
-        elastos_server::update_controller::resume_restart_recovery()?;
+        if let Err(error) = elastos_server::update_controller::resume_restart_recovery() {
+            return gateway_entry::browser_home_refusal(error).await;
+        }
     }
     if matches!(
         &command,
