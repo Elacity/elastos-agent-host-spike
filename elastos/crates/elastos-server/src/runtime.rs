@@ -4827,13 +4827,10 @@ impl Runtime {
             *self.unsigned_capsules.read().await,
             UnsignedCapsules::Allowed(_)
         );
+        let launcher_id = principal_id.as_ref().map(BridgePrincipal::principal_str);
         if !admitted_launch {
-            crate::agent_admission::refuse_unadmitted_agent_principal(
-                principal_id
-                    .as_ref()
-                    .map(crate::resource_bridge::BridgePrincipal::principal_str),
-            )
-            .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
+            crate::agent_admission::refuse_unadmitted_agent_principal(launcher_id)
+                .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
         let (manifest, walked, mut manifest_bytes, admitted_model, live_run, admitted_cid) =
             match admitted {
@@ -4950,8 +4947,7 @@ impl Runtime {
             None => (None, None),
             Some(LaunchInput::Document(uri)) => (Some(uri), None),
             Some(LaunchInput::Selector(selector)) => {
-                let principal = principal_id
-                    .as_ref()
+                let principal = launcher_id
                     .filter(|_| {
                         manifest.is_component_capsule()
                             && manifest.agent.is_none()
@@ -4963,7 +4959,7 @@ impl Runtime {
                         ElastosError::InvalidManifest("invalid launch selector".into())
                     })?;
                 let message = serde_json::to_vec(&selector).expect("string selector");
-                (None, Some((principal.principal_str(), message)))
+                (None, Some((principal, message)))
             }
         };
         if document_uri.is_some()
@@ -11999,12 +11995,16 @@ pub(crate) mod tests {
         assert!(runtime.list_capsules().await.is_empty());
     }
 
-    #[cfg(all(unix, feature = "prototype-agents"))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn paid_agent_refused_before_opening_model_budget() {
+        if !crate::agents::build_allows() {
+            return;
+        }
         let (runtime, _temp, folder) = paid_folder("agent-host", b"not-valid-wasm").await;
         let cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
-        let (home, agents) = crate::agents::tests::home_with_agents(1, &cid);
+        let (home, agents) = crate::agents::tests::home_with_agents_if_built(1, &cid)
+            .expect("paid agent test requires agents in this build");
         runtime.model_budget.mark_bind_failed();
         for mode in [LaunchMode::Bounded, LaunchMode::Detached] {
             let admission = crate::agent_admission::admit_launch(
