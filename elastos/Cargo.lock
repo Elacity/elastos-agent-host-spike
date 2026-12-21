@@ -1879,6 +1879,7 @@ dependencies = [
  "elastos-crosvm",
  "elastos-identity",
  "elastos-model-contract",
+ "elastos-module-record",
  "elastos-namespace",
  "elastos-protected-content-contracts",
  "elastos-protected-content-custody",
