@@ -14,7 +14,7 @@ use elastos_runtime::primitives::SecureTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::resource_bridge::BridgePrincipal;
-use crate::runtime::Runtime;
+use crate::runtime::{LaunchInput, Runtime};
 
 const SERVER_VERSION: &str = env!("ELASTOS_VERSION");
 
@@ -143,15 +143,14 @@ pub(crate) struct ResidentFrameQuery {
 /// One stored frame. The shell token returns the frame for the principal
 /// stored when it was minted. The query principal is ignored.
 ///
-/// The holder of the attach secret can POST any principal to
-/// `/api/auth/attach`. The gateway mint, `home_attach_frame_shell`, posts only
-/// the principal on the verified Home launch context. A presenter of the
-/// resulting shell token reads that stored principal's frame. Home launch
-/// records do not reach attach: AttachState has the session registry, the
-/// secret, and the shell notes, and the session is owned by the device DID.
-/// A second process that holds the secret can still name a principal those
-/// records do not. A guest session, a Home app session, and no session are
-/// refused by name.
+/// Attach refuses a posted principal. The gateway mint posts only the attach
+/// secret, shell scope, and verified Home launch token. Runtime verifies
+/// that token before binding a signed-in person to a frame shell. Attach
+/// reads the principal from that token and binds the shell to it. The shell
+/// keeps that principal for each read and press. A presenter of the
+/// resulting shell token reads that stored principal's frame. An ordinary
+/// device shell has no frame principal. A guest session, a Home app
+/// session, and no session are refused by name.
 pub(crate) async fn resident_frame(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
@@ -199,12 +198,9 @@ pub(crate) async fn resident_press(
     let Some(provider) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
-    let Some(app) = resident_app_id(&runtime, &request.app, &principal).await else {
-        return (
-            StatusCode::CONFLICT,
-            "the app has stopped or has multiple activations",
-        )
-            .into_response();
+    let app = match resolve_app(&runtime, &request.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
     };
     match provider
         .press_v2_frame(Some(&principal), &app, request.revision, &request.action)
@@ -328,10 +324,14 @@ pub(crate) async fn resident_frame_submit(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let app = match resolve_app(&runtime, &submit.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
     match guests
         .submit_v2_frame(
             Some(&principal),
-            &submit.app,
+            &app,
             submit.revision,
             &submit.action,
             &submit.text,
@@ -382,10 +382,14 @@ pub(crate) async fn resident_frame_change(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let app = match resolve_app(&runtime, &change.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
     match guests
         .change_v2_frame(
             Some(&principal),
-            &change.app,
+            &app,
             change.revision,
             &change.action,
             &change.value,
@@ -418,8 +422,12 @@ pub(crate) async fn resident_frame_press(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let app = match resolve_app(&runtime, &press.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
+    };
     match guests
-        .press_v2_frame(Some(&principal), &press.app, press.revision, &press.action)
+        .press_v2_frame(Some(&principal), &app, press.revision, &press.action)
         .await
     {
         Ok(()) => Json(serde_json::json!({ "pressed": true })).into_response(),
@@ -471,18 +479,40 @@ fn home_app_session_token(token: &str) -> bool {
         == Some("elastos.home.launch-token/v4")
 }
 
-/// The public Documents name selects exactly one live activation owned by this principal.
 async fn resident_app_id(runtime: &Runtime, app: &str, principal: &str) -> Option<String> {
-    if app != "documents" {
-        return Some(app.to_string());
+    resolve_app(runtime, app, principal).await.ok()
+}
+
+/// A public name selects one live activation. An exact id still requires ownership.
+async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<String, &'static str> {
+    let capsules = runtime.list_capsules().await;
+    let live = |c: &crate::runtime::RunningCapsuleInfo| {
+        c.ended_at.is_none()
+            && matches!(c.status.as_str(), "starting" | "running")
+            && !runtime.activation_is_stopping(&c.id)
+    };
+    let mut named = capsules
+        .iter()
+        .filter(|c| c.name == app && c.principal.as_deref() == Some(caller) && live(c));
+    if let Some(first) = named.next() {
+        if named.next().is_some() {
+            return Err("the app has multiple activations");
+        }
+        return Ok(first.id.clone());
     }
-    let mut owned = runtime.list_capsules().await.into_iter().filter(|capsule| {
-        capsule.name == "documents"
-            && capsule.principal.as_deref() == Some(principal)
-            && matches!(capsule.status.as_str(), "starting" | "running")
-    });
-    let id = owned.next()?.id;
-    owned.next().is_none().then_some(id)
+    if let Some(exact) = capsules.iter().find(|c| c.id == app) {
+        if exact.principal.as_deref() != Some(caller) {
+            return Err("the frame belongs to another principal");
+        }
+        if !live(exact) {
+            return Err("the app is not running");
+        }
+        return Ok(exact.id.clone());
+    }
+    // A component started directly by the provider has only its bound frame.
+    let host = runtime.host_state();
+    host.try_read_v2_frame(Some(caller), app)?;
+    Ok(app.to_owned())
 }
 
 async fn resident_frame_body(
@@ -520,6 +550,8 @@ pub struct LaunchRequest {
     principal_id: Option<String>,
     #[serde(default)]
     launch_grant: Option<String>,
+    #[serde(default)]
+    launch_selector: Option<crate::runtime::LaunchSelector>,
     /// A stored agent of the launch grant's person. The id is a request field,
     /// never a manifest field: the manifest decides only whether this capsule
     /// may run as an agent.
@@ -537,11 +569,10 @@ pub struct LaunchResponse {
     session_id: String,
 }
 
-/// A launch closure is checked on Unix. Elsewhere a requirement is refused
-/// rather than started unchecked.
+/// The host needs a platform that can check the full launch closure.
 #[cfg(any(not(unix), elastos_unsupported_os_check))]
-const AGENT_LAUNCH_REQUIREMENTS_UNCHECKED: &str =
-    "agent launch requirements cannot be checked on this operating system";
+const AGENT_LAUNCH_UNCHECKED: &str =
+    "Bundle revocations and agent launch requirements cannot be checked on this operating system";
 /// Set by the router that serves [`launch_capsule`]. The agent plane's
 /// router sets it. A Home router leaves it clear.
 #[derive(Clone, Copy)]
@@ -610,16 +641,14 @@ pub async fn launch_capsule(
             let walked = crate::agent_admission::walk_launch(path)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-            if !walked.manifest.requires.is_empty() {
-                crate::agent_admission::close_walked_launch(data_dir, &walked)
-                    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-            }
+            crate::agent_admission::close_walked_launch(data_dir, &walked)
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(any(not(unix), elastos_unsupported_os_check))]
-            if !walked.manifest.requires.is_empty() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    AGENT_LAUNCH_REQUIREMENTS_UNCHECKED.to_string(),
-                ));
+            if !walked.manifest.requires.is_empty()
+                || !crate::bundle_admission::store_revocations(data_dir)
+                    .is_ok_and(|set| set.is_empty())
+            {
+                return Err((StatusCode::BAD_REQUEST, AGENT_LAUNCH_UNCHECKED.to_string()));
             }
             let host_cid = walked.bundle_cid.clone();
             let (launcher, launch_id, expires_at) =
@@ -640,6 +669,11 @@ pub async fn launch_capsule(
             (Some(launcher), Some(admission), None, None, Some(audit))
         }
     };
+    if req.launch_selector.is_some()
+        && (launcher.is_none() || admission.is_some() || grant_name.as_deref() == Some("documents"))
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid launch selector".into()));
+    }
     if document_uri.is_none() && grant_name.as_deref() == Some("documents") {
         let Some(launcher) = launcher.as_ref() else {
             return Err((
@@ -696,7 +730,9 @@ pub async fn launch_capsule(
                     vec![],
                     launcher,
                     grant_name.as_deref(),
-                    document_uri,
+                    document_uri
+                        .map(LaunchInput::Document)
+                        .or_else(|| req.launch_selector.map(LaunchInput::Selector)),
                 )
                 .await
         }
@@ -704,6 +740,14 @@ pub async fn launch_capsule(
 
     match started {
         Ok((handle, signer)) => {
+            if let crate::runtime::Signer::Reused(status) = signer {
+                return Ok(Json(LaunchResponse {
+                    id: handle.id.0.clone(),
+                    name: handle.manifest.name,
+                    status,
+                    session_id: handle.id.0,
+                }));
+            }
             let status = if handle.manifest.is_component_capsule() {
                 crate::runtime::CAPSULE_STARTING
             } else {
@@ -895,16 +939,12 @@ fn prepare_launch_principal(
             ))
         }
     };
-    // A grantless start refuses a pin before the launch entry.
-    if launch_grant.is_none() {
-        if let Err(err) =
-            serde_json::from_slice::<elastos_common::CapsuleManifest>(walked.manifest_bytes())
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("launch_name_not_walked: parse the launching capsule's manifest: {err}"),
-            ));
-        }
+    if launch_grant.is_none() && crate::agent_admission::manifest_has_pins(walked.manifest_bytes())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "launch_name_not_walked: pinned requirements need a launch grant".into(),
+        ));
     }
     let capsule_name = walked.manifest.name;
     let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
@@ -928,6 +968,13 @@ fn archive_launch_principal(
                 format!("launch_name_not_walked: {error:#}"),
             )
         })?;
+    if launch_grant.is_none() && crate::agent_admission::manifest_has_pins(&verified.manifest_bytes)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "launch_name_not_walked: pinned requirements need a launch grant".into(),
+        ));
+    }
     let capsule_name = verified.manifest.name;
     let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
     Ok((principal, Some(capsule_name), document))
@@ -1645,6 +1692,84 @@ pub(crate) mod tests {
     use crate::api::gateway;
     use std::future::Future;
 
+    pub(crate) const PEOPLE_INPUTS: [(&str, &str); 3] = [
+        (
+            "submit",
+            r#"{"app":"people","revision":1,"action":"submit","text":"Kim"}"#,
+        ),
+        ("press", r#"{"app":"people","revision":1,"action":"press"}"#),
+        (
+            "change",
+            r#"{"app":"people","revision":1,"action":"change","value":true}"#,
+        ),
+    ];
+
+    #[tokio::test]
+    async fn people_guest_resolves_only_owned_live_activations() {
+        use axum::{body::Body, http::Request};
+        use elastos_compute::providers::ComponentProvider;
+        use elastos_runtime::session::{SessionRegistry, SessionType};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = elastos_storage::providers::LocalFSProvider::new(dir.path())
+            .await
+            .unwrap();
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            Arc::new(storage),
+            Vec::new(),
+            Some(Arc::new(ComponentProvider::new())),
+        ));
+        let guest = "person:guest";
+        let resolve = |app| resident_app_id(&runtime, app, guest);
+        let entry = |id: &str, principal: &str, status: &str| crate::runtime::RunningCapsuleInfo {
+            id: id.into(),
+            name: "people".into(),
+            status: status.into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: id.into(),
+            principal: Some(principal.into()),
+            cause: None,
+            ended_at: None,
+        };
+        for row in [
+            entry("foreign", "owner", "running"),
+            entry("foreign-ended", "owner", "stopped"),
+            entry("ended", guest, "stopped"),
+            entry("mine", guest, "running"),
+        ] {
+            runtime.register_capsule(row).await;
+        }
+        assert_eq!(resolve("people").await.as_deref(), Some("mine"));
+        assert_eq!(resolve("mine").await.as_deref(), Some("mine"));
+        for app in ["foreign", "foreign-ended", "ended", "unknown"] {
+            assert_eq!(resolve(app).await, None);
+        }
+
+        // A press must report ownership before it reports the stopped state.
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let shells = crate::api::handlers::attach::AttachShells::default();
+        shells.note_frame(&shell.token, guest);
+        let app = crate::api::server::resident_frame_routes(runtime.clone(), sessions, shells);
+        let request = Request::post("/api/residents/frame/press")
+            .header("authorization", format!("Bearer {}", shell.token))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"app":"foreign-ended","revision":1,"action":"press"}"#,
+            ))
+            .unwrap();
+        let reply = app.oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(reply.into_body(), 256).await.unwrap();
+        assert_eq!(body, "the frame belongs to another principal");
+
+        let starting = entry("new", guest, "starting");
+        runtime.register_capsule(starting).await;
+        assert_eq!(resolve("people").await, None);
+    }
+
     #[tokio::test]
     async fn documents_public_name_selects_only_one_live_owner_activation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1780,6 +1905,30 @@ pub(crate) mod tests {
         capsule_dir
     }
 
+    #[test]
+    fn launch_request_accepts_a_chat_selector() {
+        let request = serde_json::from_value::<LaunchRequest>(serde_json::json!({
+            "path": "chat-room", "launch_selector": {"conversation_id": "direct:42"}
+        }));
+        assert!(request.is_ok(), "{request:?}");
+    }
+
+    #[test]
+    fn launch_selector_checks_actor_and_value() {
+        use crate::runtime::LaunchSelector::{ConversationId, Did, NotificationId};
+        let chat = ConversationId("direct:42".into());
+        assert!(chat.valid_for("chat-room"));
+        assert!(!chat.valid_for("inbox"));
+        assert!(!Did("did:key:invalid".into()).valid_for("people"));
+        assert!(!ConversationId("room/other".into()).valid_for("chat-room"));
+        assert!(NotificationId("contact:42".into()).valid_for("inbox"));
+        assert!(!NotificationId("x".repeat(257)).valid_for("inbox"));
+        assert!(serde_json::from_str::<LaunchRequest>(
+            r#"{"path":"people","launch_selector":{"did":"a","principal_id":"b"}}"#
+        )
+        .is_err());
+    }
+
     /// A5-S2b forged-kind row: a request naming an agent kind is refused.
     #[test]
     fn launch_request_carrying_an_agent_kind_is_refused() {
@@ -1890,6 +2039,77 @@ pub(crate) mod tests {
         );
     }
 
+    async fn refuse_selector(
+        rt: Arc<Runtime>,
+        data: &std::path::Path,
+        mut body: serde_json::Value,
+    ) {
+        body["launch_selector"] = serde_json::json!({"notification_id": "42"});
+        let request = serde_json::from_value(body);
+        assert!(request.is_ok(), "{request:?}");
+        let result = launch_capsule(
+            Extension(rt),
+            Extension(Arc::new(AuditLog::new())),
+            Extension(Some(data.to_owned())),
+            None,
+            Json(request.unwrap()),
+        )
+        .await;
+        let (status, reason) = result.err().expect("selector refused");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reason, "invalid launch selector");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn people_launch_route_reuses_the_running_session_and_audits_once() {
+        use crate::runtime::tests::{people_runtime, wait_v2_status};
+        use axum::{body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+
+        let (runtime, dir) = people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let audit = Arc::new(AuditLog::new());
+        let data = dir.path();
+        let context = gateway::bind_device_session_grant(data, &["people", "documents"]).unwrap();
+        let grantless = serde_json::json!({"path": data.join("people")});
+        refuse_selector(runtime.clone(), data, grantless).await;
+        let docs = write_test_capsule(data, "documents");
+        let grant =
+            gateway::issue_home_launch_token_with_context(data, "documents", &context).unwrap();
+        let body = serde_json::json!({"path": docs, "launch_grant": grant});
+        refuse_selector(runtime.clone(), data, body).await;
+        let app = axum::Router::new()
+            .route("/api/capsules", post(launch_capsule))
+            .layer(Extension(Some(data.to_owned())))
+            .layer(Extension(audit.clone()))
+            .layer(Extension(runtime.clone()));
+        let launch = async || {
+            let grant =
+                gateway::issue_home_launch_token_with_context(data, "people", &context).unwrap();
+            let body = serde_json::json!({"path": data.join("people"), "launch_grant": grant});
+            let request = Request::post("/api/capsules")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (status, text) = answer_of(app.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        let first = launch().await;
+        let id = first["id"].as_str().unwrap();
+        assert_eq!(first["status"], "starting");
+        assert_eq!(first["session_id"], id);
+        assert_eq!(wait_v2_status(&runtime, id, true).await.status, "running");
+        let reused = launch().await;
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        assert_eq!(reused["status"], "running");
+        assert_eq!(reused["id"], id);
+        assert_eq!(reused["session_id"], id);
+        assert!(matches!(audit.recent_events(2).as_slice(),
+            [AuditEvent::CapsuleLaunch { capsule_id, .. }] if capsule_id == id));
+    }
+
     #[cfg(unix)]
     #[test]
     fn launch_route_passes_the_authorized_name_to_runtime() {
@@ -1936,6 +2156,7 @@ pub(crate) mod tests {
                         path: capsule_dir.to_str().unwrap().to_string(),
                         principal_id: None,
                         launch_grant: Some(grant),
+                        launch_selector: None,
                         agent_id: None,
                     }),
                 ));
@@ -2043,6 +2264,7 @@ pub(crate) mod tests {
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
+                launch_selector: None,
                 agent_id: None,
             }),
         )
@@ -2079,6 +2301,7 @@ pub(crate) mod tests {
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
+                launch_selector: None,
                 agent_id: None,
             }),
         )
@@ -2087,8 +2310,7 @@ pub(crate) mod tests {
             panic!("a pinned manifest was launched");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let expected =
-            "launch_name_not_walked: parse the launching capsule's manifest: unknown field `cid`";
+        let expected = "launch_name_not_walked: pinned requirements need a launch grant";
         assert!(message.starts_with(expected), "{message}");
         assert!(audit_log.recent_events(2).is_empty());
     }
@@ -2137,6 +2359,7 @@ pub(crate) mod tests {
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
+                launch_selector: None,
                 agent_id: None,
             }),
         )
@@ -2187,6 +2410,7 @@ pub(crate) mod tests {
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
+                launch_selector: None,
                 agent_id: None,
             }),
         )
@@ -3326,6 +3550,7 @@ pub(crate) mod tests {
                         path,
                         principal_id: None,
                         launch_grant: Some(grant),
+                        launch_selector: None,
                         agent_id: Some(agent_id),
                     }),
                 )
@@ -3712,12 +3937,12 @@ pub(crate) mod tests {
 
     /// A5 row 2, on disk. The same launch as row 1, then the Home's whole
     /// `UsersAI` area is walked: each of two stored agents' format-2 journal
-    /// entry and `memory/notes.md` sits under the writing agent's own root,
-    /// and the area holds nothing else. No copy sits under the other agent's
-    /// root, and no stray file sits at the area root. Each file is the sealed
-    /// object its own agent wrote: its envelope names that agent, that root
-    /// and that URI, so the bytes under one root cannot be the other agent's
-    /// object.
+    /// entry, `memory/notes.md`, and sealed `signing-key.json` sits under the
+    /// writing agent's own root, and the area holds nothing else. No copy
+    /// sits under the other agent's root, and no stray file sits at the area
+    /// root. Each file is the sealed object its own agent wrote: its envelope
+    /// names that agent, that root and that URI, so the bytes under one root
+    /// cannot be the other agent's object.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_agents_journal_and_memory_sit_only_under_its_own_root_on_disk() {
@@ -3744,6 +3969,7 @@ pub(crate) mod tests {
         let suffixes = [
             "/.AppData/Agents/agent-host/tasks/t1/journal",
             "/memory/notes.md",
+            "/.AppData/ElastOS/Agent/signing-key.json",
         ];
         let mut expected: Vec<(String, String, String, String)> = Vec::new();
         for agent in &agents {
@@ -3771,6 +3997,12 @@ pub(crate) mod tests {
                 .unwrap_or_else(|err| panic!("{name} is not on disk under its own root: {err}"));
             let envelope: serde_json::Value = serde_json::from_slice(&bytes)
                 .unwrap_or_else(|err| panic!("{name} is not a sealed object: {err}"));
+            assert!(
+                !bytes
+                    .windows(b"signing_seed_hex".len())
+                    .any(|window| window == b"signing_seed_hex"),
+                "{name} holds a plaintext signing seed"
+            );
             for (field, want) in [
                 ("principal_id", agent.as_str()),
                 ("localhost_root", root.as_str()),
@@ -3792,7 +4024,7 @@ pub(crate) mod tests {
         wanted.sort();
         assert_eq!(
             names, wanted,
-            "the UsersAI area holds each agent's own journal and notes, and nothing else"
+            "the UsersAI area holds each agent's own journal, notes, and signing key, and nothing else"
         );
     }
 
@@ -4143,6 +4375,7 @@ pub(crate) mod tests {
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
+                launch_selector: None,
                 agent_id: Some(agent_id),
             }),
         )
@@ -8323,6 +8556,7 @@ pub(crate) mod tests {
                 path: forged_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
+                launch_selector: None,
                 agent_id: Some(agent),
             }),
         )
@@ -8377,6 +8611,7 @@ pub(crate) mod tests {
                 path: home.capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
+                launch_selector: None,
                 agent_id: Some(agent),
             }),
         )
@@ -8533,6 +8768,7 @@ pub(crate) mod tests {
                     path: folder.to_string_lossy().into_owned(),
                     principal_id: None,
                     launch_grant: Some(grant.clone()),
+                    launch_selector: None,
                     agent_id: None,
                 }),
             )
@@ -8589,10 +8825,7 @@ pub(crate) mod tests {
         // The real strict parser accepts the older shape.
         crate::agents::parse_strict(&bytes)
             .expect("an older record parses as this Runtime writes it");
-        let owner = gateway::local_home_launch_token_context(&home.data_dir)
-            .unwrap()
-            .principal_id()
-            .to_string();
+        let owner = home.owner.clone();
         let loaded = crate::agents::stored_agent(&home.data_dir, &owner, &agent)
             .expect("the older record still loads");
         assert!(loaded
@@ -8655,12 +8888,11 @@ pub(crate) mod tests {
         // A Home whose owner has a stored agent, so the launch reaches the
         // manifest rule instead of stopping at the lookup.
         let home = ProbeLaunch::new(&["a"]).await;
-        let context = gateway::local_home_launch_token_context(&home.data_dir).unwrap();
         let agent = home.agents.first().expect("one agent").clone();
         let error = admit_agent_launch(
             Some(home.data_dir.as_path()),
             walked,
-            Some(context.principal_id()),
+            Some(&home.owner),
             &agent,
         )
         .unwrap_err();
@@ -8703,6 +8935,67 @@ pub(crate) mod tests {
         .unwrap_err();
         assert_eq!(error.0, StatusCode::BAD_REQUEST);
         assert_eq!(error.1, "an agent launch needs this Home's data directory");
+    }
+
+    /// Admission verifies the sealed key. Launch does not open the key again.
+    /// A missing bundle still refuses the launch. With agents off the launch
+    /// is refused by name before any record is read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn admit_agent_launch_refuses_a_missing_signing_key() {
+        if !crate::agents::build_allows() {
+            let dir = tempfile::tempdir().unwrap();
+            let capsule_dir = write_test_capsule(dir.path(), "missing-signing-key");
+            let walked =
+                crate::agent_admission::walk_launch(&capsule_dir).expect("the capsule walks");
+            let error = admit_agent_launch(
+                Some(dir.path()),
+                walked,
+                Some("person:local:a5-owner"),
+                "agent:v2:cccccccccccccccccccccccccccccccc",
+            )
+            .unwrap_err();
+            assert_eq!(error.0, StatusCode::BAD_REQUEST);
+            assert_eq!(error.1, crate::agents::FEATURE_OFF);
+            return;
+        }
+        let home = ProbeLaunch::new(&["a"]).await;
+        let agent = home.agents.first().expect("one agent").clone();
+        let walked = crate::agent_admission::walk_launch(&home.capsule_dir).unwrap();
+        let admission = admit_agent_launch(
+            Some(home.data_dir.as_path()),
+            walked,
+            Some(&home.owner),
+            &agent,
+        )
+        .expect("the stored agent is admitted");
+        assert!(
+            admission.actor_did().starts_with("did:key:z6Mk"),
+            "admission binds the verified agent DID"
+        );
+
+        let root =
+            crate::auth::principal_kind_localhost_root(&agent, crate::auth::PrincipalKind::Agent);
+        let key_path = elastos_common::localhost::rooted_localhost_fs_path(
+            &home.data_dir,
+            &crate::agent_signing_key::agent_signing_key_uri(&root),
+        )
+        .unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+        let walked = crate::agent_admission::walk_launch(&home.capsule_dir).unwrap();
+        let error = admit_agent_launch(
+            Some(home.data_dir.as_path()),
+            walked,
+            Some(&home.owner),
+            &agent,
+        )
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(
+            error.1.contains("signing key"),
+            "missing key must refuse launch: {}",
+            error.1
+        );
     }
 
     /// Row 8: the record of a real bridge call from an admitted agent is the
@@ -8781,6 +9074,7 @@ pub(crate) mod tests {
                     path: home.capsule_dir.to_string_lossy().into_owned(),
                     principal_id: None,
                     launch_grant: None,
+                    launch_selector: None,
                     agent_id,
                 }),
             )
@@ -10001,6 +10295,10 @@ pub(crate) mod tests {
             )
             .unwrap()
         };
+        let body = serde_json::json!({
+            "path": home.capsule_dir, "agent_id": a, "launch_grant": bound(a)
+        });
+        refuse_selector(home.runtime.clone(), &home.data_dir, body).await;
         let other_agent = bound(b);
         let host_only = gateway::issue_home_launch_token_with_context(
             &home.data_dir,
@@ -10430,6 +10728,170 @@ pub(crate) mod tests {
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
+    async fn launch_refuses_a_revoked_admitted_agent() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&["a"]).await;
+        let cid = crate::stage_cmd::bundle_cid(&home.capsule_dir).unwrap();
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        crate::bundle_revocation::record_revocations(&home.data_dir, &[notice]).unwrap();
+        let Err((status, text)) = home.launch(&home.agents[0]).await else {
+            panic!("the revoked agent started");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            text.contains("bundle_revoked") && text.contains(&cid),
+            "{text}"
+        );
+        assert!(home.runtime.list_capsules().await.is_empty());
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    fn active_release_agent(
+        data: &std::path::Path,
+        context: &gateway::HomeLaunchTokenContext,
+    ) -> String {
+        let caller = crate::agents::Caller {
+            principal_id: context.principal_id(),
+            proof_binding_id: context.proof_binding_id().unwrap(),
+            session_id: context.session_id(),
+        };
+        crate::agents::set_enabled(data, &caller, true, 1).unwrap();
+        let agent = crate::agents::create(
+            data,
+            &caller,
+            &crate::agents::CreateRequest {
+                display_name: "Probe".into(),
+                agent_host: "agent-host".into(),
+                request_id: "probe-create".into(),
+            },
+            |name| crate::agent_admission::verify_agent_host(data, name),
+            1,
+        )
+        .unwrap()
+        .agent_id;
+        crate::agents::set_active(data, &caller, &agent, true, 1).unwrap();
+        agent
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn http_agent_launch_refuses_a_revoked_host_without_requirements() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = install_probe_as_signed_agent_host();
+        let folder = home.data.join("capsules/agent-host");
+        let walked = crate::agent_admission::walk_launch(&folder).unwrap();
+        assert!(walked.manifest.requires.is_empty());
+        crate::agent_admission::close_walked_launch(&home.data, &walked).unwrap();
+        let (_, token, context) = route_owner(&home.data);
+        let agent = active_release_agent(&home.data, &context);
+        let grant = gateway::issue_home_agent_launch_token_with_context(
+            &home.data,
+            &agent,
+            "agent-host",
+            &context,
+        )
+        .unwrap();
+        let publisher = crate::bundle_admission::tests::key(71);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &walked.bundle_cid);
+        crate::bundle_revocation::record_revocations(&home.data, &[notice]).unwrap();
+
+        let (runtime, _temp) = crate::runtime::tests::test_runtime().await;
+        runtime
+            .configure_capsule_admission(
+                &home.data,
+                &[hex::encode(publisher.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let runtime = Arc::new(runtime);
+        let app = axum::Router::new()
+            .route("/api/capsules", axum::routing::post(launch_capsule))
+            .layer(Extension(Some(home.data.clone())))
+            .layer(Extension(Arc::new(AuditLog::new())))
+            .layer(Extension(runtime.clone()));
+        let body = serde_json::json!({"path": folder, "agent_id": agent, "launch_grant": grant});
+        let (status, text) = post_system(&app, "/api/capsules", &token, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            text.contains("bundle_revoked") && text.contains(&walked.bundle_cid),
+            "{text}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+
+    /// A host with no requirements, installed from the signed release, still
+    /// launches. The same bytes copied outside that release path are refused.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn a_third_party_host_without_requirements_launches_from_its_release() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home_files = install_probe_as_signed_agent_host();
+        let data_dir = home_files.data.clone();
+        let folder = data_dir.join("capsules/agent-host");
+        let walked = crate::agent_admission::walk_launch(&folder).unwrap();
+        assert!(
+            walked.manifest.requires.is_empty(),
+            "the third-party host declares no requirements"
+        );
+        let (owner, _, context) = route_owner(&data_dir);
+        let agent = active_release_agent(&data_dir, &context);
+        let home = Arc::new(
+            ProbeLaunch::over_home(
+                data_dir.clone(),
+                &owner,
+                context.proof_binding_id().unwrap(),
+                context.session_id(),
+                &context,
+                &[],
+            )
+            .await,
+        );
+        let grants =
+            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grant = gateway::issue_home_agent_launch_token_with_context(
+            &data_dir,
+            &agent,
+            "agent-host",
+            &context,
+        )
+        .unwrap();
+        let started = launch_installed(home.clone(), folder.clone(), grant, agent.clone())
+            .await
+            .expect("the stored release host launches");
+        assert_eq!(started.0.name, "agent-host");
+        assert_eq!(started.0.status, "starting");
+        let ended = home.wait_ended(&started.0.id).await;
+        assert_eq!(ended.cause.as_deref(), Some("completed"));
+        grants.abort();
+
+        let copy = data_dir.join("copied-agent-host");
+        crate::setup::copy_dir_recursive(&folder, &copy).unwrap();
+        let grant = gateway::issue_home_agent_launch_token_with_context(
+            &data_dir,
+            &agent,
+            "agent-host",
+            &context,
+        )
+        .unwrap();
+        let refused = launch_installed(home, copy, grant, agent).await;
+        let (status, message) = match refused {
+            Err(error) => error,
+            Ok(_) => panic!("a copy outside the stored release must be refused"),
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(message, crate::agent_admission::NOT_THE_STORED_HOST);
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
     async fn http_agent_launch_refuses_a_missing_pinned_dependency() {
         if crate::agents::require_build().is_err() {
             return;
@@ -10677,6 +11139,7 @@ pub(crate) mod tests {
                 path: "unused".to_string(),
                 principal_id: None,
                 launch_grant: None,
+                launch_selector: None,
                 agent_id: Some(agent.to_string()),
             }),
         )
@@ -10835,6 +11298,7 @@ pub(crate) mod tests {
                 path: "unused".to_string(),
                 principal_id: None,
                 launch_grant: None,
+                launch_selector: None,
                 agent_id: Some(agent.to_string()),
             }),
         )
@@ -11085,6 +11549,7 @@ pub(crate) mod tests {
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant.to_string()),
+                launch_selector: None,
                 agent_id: Some(agent.to_string()),
             }),
         )

@@ -691,10 +691,10 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
-        "local_home_launch_token_context",
+        "local_device_root",
         "load_or_create_did",
         1,
-        mark("home-own", "device DID root", "Home", "The device DID is Home's own principal, and this context is only for home and home-cli"),
+        mark("home-own", "device DID root", "Home", "The device DID is Home's own principal, and local_device_root resolves it for the home and home-cli launch context"),
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
@@ -702,6 +702,18 @@ fn rows() -> Vec<HeldRow> {
         "HomeLaunchTokenContext {",
         1,
         mark("delegated", "resolved launch context", "caller", "The constructor stores the root its caller already resolved"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_token.rs",
+        "verify_frame_principal",
+        "require_carried_home_launch_token",
+        1,
+        mark(
+            "home-own",
+            "carried Home token",
+            "Home frame",
+            "Runtime reads the frame principal from the verified Home token",
+        ),
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
@@ -772,6 +784,18 @@ fn rows() -> Vec<HeldRow> {
         "require_runtime_wallet_authority",
         1,
         mark("delegated", "Inbox launch token", "inbox", "The Inbox summary requires the Inbox launch token"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_inbox.rs",
+        "release_preview_shell",
+        "bearer_auth",
+        1,
+        mark(
+            "home-own",
+            "preview shell token",
+            "Inbox",
+            "The Inbox detaches its own preview shell session with the token it attached",
+        ),
     ),
     row(
         "elastos-server/src/api/gateway_model_service.rs",
@@ -1433,10 +1457,10 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/provider_install.rs",
-        "verify_saved_approval",
+        "verify_signed_grant",
         "load_existing_did",
         1,
-        mark("home-own", "provider install approval", "Home", "Home checks the saved approval against this device key"),
+        mark("home-own", "provider install approval", "Home", "Home checks the saved approval against this device key, including the bundle CID and the granting principal"),
     ),
     row(
         "elastos-server/src/provider_host.rs",
@@ -1554,6 +1578,13 @@ fn rows() -> Vec<HeldRow> {
         "load_existing_device_key",
         1,
         mark("runtime-own", "device key", "Home", "Runtime verifies the installed identity before Home starts and returns only its public DID."),
+    ),
+    row(
+        "elastos-server/src/server_infra/managed/localhost.rs",
+        "prepare_localhost",
+        "load_existing_device_key",
+        1,
+        mark("runtime-own", "device key", "Home", "Runtime rechecks the admitted identity for each guarded localhost preparation."),
     ),
     row(
         "elastos-server/src/server_infra.rs",

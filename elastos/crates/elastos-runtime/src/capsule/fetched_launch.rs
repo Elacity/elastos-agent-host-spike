@@ -113,6 +113,9 @@ fn try_prepare_bundle(
     manifest
         .validate()
         .map_err(|err| format!("Fetched capsule manifest failed validation: {}", err))?;
+    if manifest.has_pinned_requirements() {
+        return Err("pinned requirements need signed bundle admission".to_string());
+    }
 
     let entrypoint_path = manifest_dir.join(&manifest.entrypoint);
     if !entrypoint_path.is_file() {

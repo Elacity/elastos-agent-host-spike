@@ -253,7 +253,15 @@ async fn stage_bundle_observed(
     Ok(files_written)
     };
     let files_written = if let Some(provider) = provider {
-        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &provider.surface, Some(&provider.manifest.name), persist)
+        crate::provider_install::stage_provider(
+            data_dir,
+            &cid.to_string(),
+            &accepted.signer_did,
+            &provider.surface,
+            Some(&provider.manifest.name),
+            provider.kind,
+            persist,
+        )
     } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
         Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
     })?;
@@ -573,6 +581,73 @@ mod tests {
             !data.exists(),
             "signature refusal created a Home or lifecycle lock"
         );
+    }
+
+    #[tokio::test]
+    async fn stage_carrier_library_for_review_and_refuse_stdio_claims() {
+        use sha2::{Digest, Sha256};
+
+        let publisher = key(215);
+        let signer = did(&publisher.verifying_key());
+        let home = Home::trusting(&[&publisher], false).await;
+        let source = home.dir.path().join("library");
+        fs::create_dir(&source).unwrap();
+        let bytes = b"test library";
+        fs::write(source.join("module"), bytes).unwrap();
+        let mut record = serde_json::json!({
+            "creator_did": signer, "dependencies": [],
+            "module_sha256": hex::encode(Sha256::digest(bytes)),
+            "name": "example", "schema": "elastos.module.v1"
+        });
+        record["signature"] =
+            sign_by_hand(&publisher, "elastos.module.v1", &record.to_string()).into();
+        fs::write(source.join("record.json"), record.to_string()).unwrap();
+        let offer = |abi: &str, claim: &str| {
+            let manifest = serde_json::json!({
+                "schema": "elastos.capsule/v1", "name": "example", "version": "0.1.0",
+                "role": "provider", "type": "native-provider", "execution": "native-provider",
+                "runtime_abi": abi, "entrypoint": "module", "provides": claim,
+                "authority": {"reason": "Serve the example", "capabilities": [
+                    {"resource": "elastos://carrier/*", "actions": ["read"], "operations": ["get"]}
+                ], "audit_events": ["example.read"]}
+            });
+            fs::write(source.join("capsule.json"), manifest.to_string()).unwrap();
+            let cid = bundle_cid(&source).unwrap();
+            let sig = home.write("offered.sig.json", &signed(&cid, &publisher));
+            (cid, sig)
+        };
+
+        let (cid, sig) = offer("elastos.carrier-library/v1", "elastos://carrier");
+        let result = stage_bundle(&home.runtime, &home.data(), &source, &sig).await;
+        assert!(result.is_ok(), "{result:?}");
+        let staged = result.unwrap();
+        assert!(staged.files_written);
+        assert_eq!(staged.cid, cid);
+        assert_eq!(staged.signer_did, signer);
+        assert_eq!(files_of(&home.store().join(&cid)), files_of(&source));
+        let pending = crate::provider_install::pending(&home.data()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].bundle_cid, cid);
+        assert_eq!(pending[0].publisher_did, signer);
+        assert_eq!(pending[0].scheme, "carrier");
+        assert_eq!(pending[0].operations, ["get"]);
+
+        let stored = home.store_names();
+        for claim in ["elastos://carrier", "elastos://carrier/*"] {
+            let (_, sig) = offer("elastos.provider-stdio/v1", claim);
+            let refusal = home.stage(&source, &sig).await.unwrap_err();
+            assert_eq!(
+                refusal.to_string(),
+                "bundle_not_a_component: elastos://carrier requires runtime_abi \
+                 elastos.carrier-library/v1, not elastos.provider-stdio/v1",
+                "{claim}: {refusal}"
+            );
+            assert_eq!(home.store_names(), stored);
+            assert_eq!(
+                crate::provider_install::pending(&home.data()).unwrap(),
+                pending
+            );
+        }
     }
 
     #[tokio::test]
