@@ -14,11 +14,12 @@ use crate::resource_bridge::{
     handle_component_resource_request, handle_remote_request, BridgeContext,
 };
 use crate::start_census_tests::{
-    census_extern_crates, census_idents_and_paths, census_use_items, code_only,
+    census_extern_crates, census_use_items, code_only, collect_file_scope_and_data,
     crate_production_roots, crate_target_roots, declared_sources_from,
-    declared_sources_from_crates, decoded_strings, production_sources_from,
-    production_sources_from_crates, resolve_target_bindings, resolved_paths,
-    start_census_crate_roots, without_test_items, CensusBindings, CensusUseItem,
+    declared_sources_from_crates, decoded_strings, in_memory_file_links, inferred_mod_path,
+    parse_census_file, production_sources_from, production_sources_from_crates,
+    start_census_crate_roots, walk_production_target, without_test_items, CensusBindings,
+    CensusUseItem, FileScanData, ModPath, ResolvedScopeGraph, ScopeGraph,
 };
 use elastos_runtime::capability::token::{ResourceId, TokenConstraints};
 use elastos_runtime::capability::Action;
@@ -742,24 +743,29 @@ fn scan_tripwire_prefixed_sources(
 /// Scan each crate's walked production roots with only that crate's Cargo
 /// rename map, and assert that the scanned set covers every file in
 /// `reached`. Canonical files reached through symlinks or `#[path]` outside
-/// a crate's folder stay owned by the compiling crate. Deleting the coverage
-/// assertion fails `census_crate_scan_covers_canonical_files_and_refuses_unowned`.
+/// a crate's folder stay owned by the compiling crate, and each file keeps
+/// the exact Rust module/include scope established during the target walk.
+/// Deleting the coverage assertion fails
+/// `census_crate_scan_covers_canonical_files_and_refuses_unowned`.
 fn scan_tripwire_crate_roots(
     base: &Path,
     reached: &BTreeMap<String, String>,
     crates: &[(Vec<PathBuf>, &str)],
     workspace: Option<&str>,
 ) -> BTreeMap<String, Vec<String>> {
+    let needles = forbidden_source_needles();
     let mut hits = BTreeMap::new();
     let mut scanned = BTreeSet::new();
     for (roots, manifest) in crates {
-        let crate_sources = production_sources_from(base, roots.clone());
-        scanned.extend(crate_sources.keys().cloned());
+        let mut target = walk_production_target(base, roots);
+        scanned.extend(target.sources.keys().cloned());
         let mut renames = Bindings::new();
         manifest_rename_bindings(manifest, workspace, &mut renames);
+        target.graph.add_extern_renames(&renames);
+        let resolved = target.graph.resolve_for_targets(&needles);
         merge_source_hits(
             &mut hits,
-            scan_production_sources_with(&crate_sources, &forbidden_source_needles(), &renames),
+            scan_resolved_target(&target.sources, &target.file_scans, &resolved, &needles),
         );
     }
     let reached_keys: BTreeSet<String> = reached.keys().cloned().collect();
@@ -775,27 +781,78 @@ fn scan_tripwire_crate_roots(
     hits
 }
 
-/// Scan with every alias the census files declare, plus `seed` (manifest
-/// renames), so `pub use tokio::net as n;` in one file still resolves where
-/// another file writes `crate::a::n::TcpSocket`.
+fn resolve_in_memory_key(from_file: &str, relative: &str) -> String {
+    let from = Path::new(from_file);
+    let candidate = from
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(relative.replace('\\', "/"));
+    lexical_normalize_path(&candidate)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Scan production sources with Rust module-, visibility-, and block-scoped
+/// alias resolution plus `seed` (manifest renames). A private or unimported
+/// alias in one module does not rewrite unrelated local names in sibling
+/// modules, while visible re-exports (`pub use tokio::net as n;` in `a.rs`
+/// referenced as `crate::a::n::TcpSocket` in `b.rs`) still resolve.
+/// Deleting per-module scoping fails
+/// `census_keeps_aliases_isolated_across_sibling_modules`.
 fn scan_production_sources_with(
     sources: &BTreeMap<String, String>,
     needles: &[String],
     seed: &Bindings,
 ) -> BTreeMap<String, Vec<String>> {
-    let mut bindings = seed.clone();
-    for production in sources.values() {
-        collect_bindings(production, &mut bindings);
-    }
-    let bindings = networking_bindings(&bindings, needles);
-    let mut hits = BTreeMap::new();
-    for (file, production) in sources {
-        let found = production_source_hits_with(production, needles, &bindings);
-        if !found.is_empty() {
-            hits.insert(file.clone(), found);
+    let parsed_files: BTreeMap<String, syn::File> = sources
+        .iter()
+        .map(|(file, text)| (file.clone(), parse_census_file(text)))
+        .collect();
+    let mut mod_paths: BTreeMap<String, ModPath> = sources
+        .keys()
+        .map(|file| (file.clone(), inferred_mod_path(file)))
+        .collect();
+    let file_links: BTreeMap<String, _> = parsed_files
+        .iter()
+        .map(|(file, parsed)| (file.clone(), in_memory_file_links(parsed)))
+        .collect();
+    for (file, links) in &file_links {
+        let base_mod = mod_paths[file].clone();
+        for (inline, mod_name, rel) in &links.path_mods {
+            let target_key = resolve_in_memory_key(file, rel);
+            if mod_paths.contains_key(&target_key) {
+                let mut child_mod = base_mod.clone();
+                child_mod.extend(inline.iter().cloned());
+                child_mod.push(mod_name.clone());
+                mod_paths.insert(target_key, child_mod);
+            }
         }
     }
-    hits
+    let mut include_links: Vec<(ModPath, String)> = Vec::new();
+    for (file, links) in &file_links {
+        let base_mod = mod_paths[file].clone();
+        for (inline, rel) in &links.includes {
+            let target_key = resolve_in_memory_key(file, rel);
+            if sources.contains_key(&target_key) {
+                let mut host_mod = base_mod.clone();
+                host_mod.extend(inline.iter().cloned());
+                include_links.push((host_mod, target_key));
+            }
+        }
+    }
+    for (host_mod, target_key) in include_links {
+        mod_paths.insert(target_key, host_mod);
+    }
+
+    let mut graph = ScopeGraph::new(seed);
+    let mut file_scans: BTreeMap<String, Vec<FileScanData>> = BTreeMap::new();
+    for (file, parsed) in &parsed_files {
+        let scope = graph.ensure_module_scope(&mod_paths[file]);
+        let scan = collect_file_scope_and_data(parsed, scope, &mut graph);
+        file_scans.entry(file.clone()).or_default().push(scan);
+    }
+    let resolved = graph.resolve_for_targets(needles);
+    scan_resolved_target(sources, &file_scans, &resolved, needles)
 }
 
 struct ManifestDep {
@@ -2110,17 +2167,6 @@ fn extern_crate_bindings(code: &str) -> Vec<(String, String)> {
 /// and Cargo dependency renames.
 type Bindings = CensusBindings;
 
-fn collect_bindings(code: &str, bindings: &mut Bindings) {
-    for item in use_items(code) {
-        if let (false, Some(name)) = (item.glob, item.binding) {
-            bindings.entry(name).or_default().insert(item.path);
-        }
-    }
-    for (alias, target) in extern_crate_bindings(code) {
-        bindings.entry(alias).or_default().insert(target);
-    }
-}
-
 /// Production dependencies renamed in a manifest, as Rust names: a
 /// `net2 = { package = "tokio" }` entry makes `net2::net` mean `tokio::net`.
 fn manifest_rename_bindings(manifest: &str, workspace: Option<&str>, bindings: &mut Bindings) {
@@ -2142,12 +2188,6 @@ fn manifest_rename_bindings(manifest: &str, workspace: Option<&str>, bindings: &
                 .insert(canonical_ident);
         }
     }
-}
-
-/// The bindings that can name a forbidden path, computed by the shared
-/// fixed-point resolver used for both networking and include aliases.
-fn networking_bindings(bindings: &Bindings, needles: &[String]) -> Bindings {
-    resolve_target_bindings(bindings, &BTreeSet::new(), needles)
 }
 
 fn ident_matches_needle(ident: &str, needle: &str) -> bool {
@@ -2197,70 +2237,65 @@ fn resolved_path_matches_needle(segments: &[&str], needle: &str) -> bool {
 }
 
 fn production_source_hits(production: &str, needles: &[String]) -> Vec<String> {
-    let mut bindings = Bindings::new();
-    collect_bindings(production, &mut bindings);
-    production_source_hits_with(
-        production,
-        needles,
-        &networking_bindings(&bindings, needles),
-    )
+    let mut sources = BTreeMap::new();
+    sources.insert("lib.rs".to_string(), production.to_string());
+    scan_production_sources_with(&sources, needles, &Bindings::new())
+        .remove("lib.rs")
+        .unwrap_or_default()
 }
 
-/// Source hits with the target-wide networking bindings, matching `syn`-parsed
-/// paths, identifiers, `use` trees, and decoded literals structurally instead
-/// of running raw substring matches over lexed source. Deleting the alias
-/// rewrite fails `census_resolves_networking_aliases`; reverting to substring
-/// matching fails
+/// Evaluate collected file scans against a resolved `ScopeGraph`, matching
+/// `syn`-parsed paths, identifiers, `use` trees, and decoded literals
+/// structurally inside each item's Rust scope. Deleting the alias rewrite fails
+/// `census_resolves_networking_aliases`; reverting to substring matching fails
 /// `census_scan_matches_rust_identifiers_structurally_without_substrings`.
-fn production_source_hits_with(
-    production: &str,
+fn scan_resolved_target(
+    sources: &BTreeMap<String, String>,
+    file_scans: &BTreeMap<String, Vec<FileScanData>>,
+    resolved: &ResolvedScopeGraph,
     needles: &[String],
-    bindings: &Bindings,
-) -> Vec<String> {
-    let items = use_items(production);
-    let (idents, mut paths) = census_idents_and_paths(production);
-    paths.extend(
-        items
-            .iter()
-            .map(|item| item.path.split("::").map(str::to_string).collect()),
-    );
-    paths.extend(idents.into_iter().map(|name| vec![name]));
-
-    let mut resolved_rust_paths: Vec<Vec<String>> = Vec::new();
-    for segments in &paths {
-        for path in resolved_paths(segments, bindings) {
-            resolved_rust_paths.push(path.split("::").map(str::to_string).collect());
-        }
-    }
-
-    let mut glob_hits: BTreeSet<String> = BTreeSet::new();
-    for item in items.iter().filter(|item| item.glob) {
-        let segments: Vec<String> = item.path.split("::").map(str::to_string).collect();
-        for path in resolved_paths(&segments, bindings) {
-            let module = format!("{path}::");
-            for hit in needles.iter().filter(|n| n.starts_with(&module)) {
-                glob_hits.insert(hit.clone());
+) -> BTreeMap<String, Vec<String>> {
+    let mut hits = BTreeMap::new();
+    for (file, production) in sources {
+        let Some(scans) = file_scans.get(file) else {
+            continue;
+        };
+        let mut resolved_rust_paths: Vec<Vec<String>> = Vec::new();
+        let mut glob_hits: BTreeSet<String> = BTreeSet::new();
+        for scan in scans {
+            for (scope, raw_path) in &scan.paths {
+                resolved_rust_paths.extend(resolved.resolve_path(*scope, raw_path));
+            }
+            for &scope in &scan.scopes {
+                for ext in resolved.scope_external_globs(scope) {
+                    let module = format!("{}::", ext.join("::"));
+                    for hit in needles.iter().filter(|n| n.starts_with(&module)) {
+                        glob_hits.insert(hit.clone());
+                    }
+                }
             }
         }
-    }
-
-    let literals = decoded_strings(production);
-    let mut found = Vec::new();
-    for needle in needles {
-        let matched = if needle.starts_with("wasi:") {
-            literals.iter().any(|lit| lit.contains(needle.as_str()))
-        } else {
-            glob_hits.contains(needle)
-                || resolved_rust_paths.iter().any(|segs| {
-                    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-                    resolved_path_matches_needle(&seg_refs, needle)
-                })
-        };
-        if matched {
-            found.push(needle.clone());
+        let literals = decoded_strings(production);
+        let mut found = Vec::new();
+        for needle in needles {
+            let matched = if needle.starts_with("wasi:") {
+                literals.iter().any(|lit| lit.contains(needle.as_str()))
+            } else {
+                glob_hits.contains(needle)
+                    || resolved_rust_paths.iter().any(|segs| {
+                        let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+                        resolved_path_matches_needle(&seg_refs, needle)
+                    })
+            };
+            if matched {
+                found.push(needle.clone());
+            }
+        }
+        if !found.is_empty() {
+            hits.insert(file.clone(), found);
         }
     }
-    found
+    hits
 }
 
 fn source_hits(raw: &str, needles: &[String]) -> Vec<String> {
@@ -3287,19 +3322,90 @@ fn census_resolves_reqwest_rename_and_alias() {
     let manifest = "[dependencies]\nhttp = { package = \"reqwest\", version = \"0.12\" }\n";
     let mut renames = Bindings::new();
     manifest_rename_bindings(manifest, None, &mut renames);
-    for snippet in [
-        "fn f() { let _ = http::Client::new(); }\n",
-        "use http as hc;\nfn f() { let _ = hc::get(\"x\"); }\n",
-    ] {
-        let mut sources = BTreeMap::new();
-        sources.insert("lib.rs".to_string(), snippet.to_string());
-        let hits = scan_production_sources_with(&sources, &forbidden_source_needles(), &renames);
-        assert!(
-            hits.get("lib.rs")
-                .is_some_and(|found| found.contains(&reqwest)),
-            "{snippet} must report reqwest, got {hits:?}"
-        );
-    }
+
+    // Direct renamed-dependency use without any `use` alias.
+    let mut direct = BTreeMap::new();
+    direct.insert(
+        "lib.rs".to_string(),
+        "fn f() { let _ = http::Client::new(); }\n".to_string(),
+    );
+    let direct_hits = scan_production_sources_with(&direct, &forbidden_source_needles(), &renames);
+    assert!(
+        direct_hits
+            .get("lib.rs")
+            .is_some_and(|found| found.contains(&reqwest)),
+        "direct renamed dep must report reqwest, got {direct_hits:?}"
+    );
+
+    // Separate the import (`a.rs`) from the alias use (`b.rs`) so `b.rs`
+    // cannot pass via the import line alone, while an unimported local `hc`
+    // in sibling `c.rs` stays clean.
+    let mut split = BTreeMap::new();
+    split.insert("lib.rs".to_string(), "mod a;\nmod b;\nmod c;\n".to_string());
+    split.insert("a.rs".to_string(), "pub use http as hc;\n".to_string());
+    split.insert(
+        "b.rs".to_string(),
+        "fn f() { let _ = crate::a::hc::get(\"x\"); }\n".to_string(),
+    );
+    split.insert(
+        "c.rs".to_string(),
+        "mod hc { pub fn get(_: &str) {} }\nfn f() { hc::get(\"x\"); }\n".to_string(),
+    );
+    let split_hits = scan_production_sources_with(&split, &forbidden_source_needles(), &renames);
+    assert!(
+        split_hits
+            .get("a.rs")
+            .is_some_and(|found| found.contains(&reqwest)),
+        "re-export import in a.rs must report reqwest, got {split_hits:?}"
+    );
+    assert!(
+        split_hits
+            .get("b.rs")
+            .is_some_and(|found| found.contains(&reqwest)),
+        "resolved alias use in b.rs must report reqwest independently of the import, got {split_hits:?}"
+    );
+    assert!(
+        !split_hits.contains_key("c.rs"),
+        "sibling c.rs must not inherit a.rs's hc alias, got {split_hits:?}"
+    );
+
+    // Independent same-file alias-use proof with a benign-import rename:
+    // `use net_io::net as n;` alone triggers no needle (`UnixStream` is
+    // allowed), so only resolving `n::lookup_host` can produce the hit.
+    let tokio_manifest = format!(
+        "[dependencies]\nnet_io = {{ package = \"{}\", version = \"1\" }}\n",
+        needle(&["tok", "io"])
+    );
+    let mut tokio_renames = Bindings::new();
+    manifest_rename_bindings(&tokio_manifest, None, &mut tokio_renames);
+    let lookup = needle(&["tokio", "::", "net", "::", "lookup_host"]);
+
+    let mut benign = BTreeMap::new();
+    benign.insert(
+        "lib.rs".to_string(),
+        "use net_io::net as n;\nfn f() { let _ = n::UnixStream::connect(\"/tmp/x\"); }\n"
+            .to_string(),
+    );
+    let benign_hits =
+        scan_production_sources_with(&benign, &forbidden_source_needles(), &tokio_renames);
+    assert!(
+        benign_hits.is_empty(),
+        "benign alias import with UnixStream use must not hit, got {benign_hits:?}"
+    );
+
+    let mut bad_use = BTreeMap::new();
+    bad_use.insert(
+        "lib.rs".to_string(),
+        "use net_io::net as n;\nfn f() { let _ = n::lookup_host(\"x\"); }\n".to_string(),
+    );
+    let bad_hits =
+        scan_production_sources_with(&bad_use, &forbidden_source_needles(), &tokio_renames);
+    assert!(
+        bad_hits
+            .get("lib.rs")
+            .is_some_and(|found| found.contains(&lookup)),
+        "renamed dep alias use must resolve to tokio::net::lookup_host, got {bad_hits:?}"
+    );
 }
 
 /// Cargo feature forwarding names the dependency key, not the package.
@@ -3449,20 +3555,29 @@ fn census_extern_crate_underscore_is_not_a_binding() {
         "extern crate tokio as _ must not produce an extern binding, got {:?}",
         extern_crate_bindings(snippet)
     );
+    let items = use_items(snippet);
+    assert_eq!(
+        items.len(),
+        1,
+        "use tokio as _ must still be parsed as a use item"
+    );
+    assert_eq!(items[0].path, "tokio");
+    assert!(!items[0].glob);
     assert!(
-        use_items(snippet).iter().all(|item| item.binding.is_none()),
+        items[0].binding.is_none(),
         "use tokio as _ must not produce a binding"
     );
-    let mut bindings = Bindings::new();
-    collect_bindings(snippet, &mut bindings);
+    let mut graph = ScopeGraph::new(&Bindings::new());
+    let parsed = parse_census_file(snippet);
+    let _ = collect_file_scope_and_data(&parsed, 0, &mut graph);
     assert!(
-        !bindings.contains_key("_"),
-        "underscore rename must not enter bindings, got {bindings:?}"
+        !graph.has_binding_named("_"),
+        "underscore rename must not enter scope bindings, got {graph:?}"
     );
-    let resolved = networking_bindings(&bindings, &forbidden_source_needles());
+    let resolved = graph.resolve_for_targets(&forbidden_source_needles());
     assert!(
-        !resolved.contains_key("_"),
-        "underscore rename must not enter networking bindings, got {resolved:?}"
+        !resolved.has_binding_named("_"),
+        "underscore rename must not enter resolved bindings, got {resolved:?}"
     );
     let hits = source_hits(snippet, &forbidden_source_needles());
     assert!(
@@ -3481,11 +3596,12 @@ fn census_extern_crate_underscore_is_not_a_binding() {
             ("tk2".to_string(), "tokio".to_string()),
         ]
     );
-    let mut named_bindings = Bindings::new();
-    collect_bindings(named, &mut named_bindings);
-    assert!(named_bindings.contains_key("tk"), "{named_bindings:?}");
-    assert!(named_bindings.contains_key("tk2"), "{named_bindings:?}");
-    assert!(named_bindings.contains_key("t"), "{named_bindings:?}");
+    let mut named_graph = ScopeGraph::new(&Bindings::new());
+    let named_parsed = parse_census_file(named);
+    let _ = collect_file_scope_and_data(&named_parsed, 0, &mut named_graph);
+    assert!(named_graph.has_binding_named("tk"), "{named_graph:?}");
+    assert!(named_graph.has_binding_named("tk2"), "{named_graph:?}");
+    assert!(named_graph.has_binding_named("t"), "{named_graph:?}");
 }
 
 /// Failing-first: `census_completeness_accepts_explicit_bin_outside_src`.
@@ -5183,6 +5299,289 @@ fn census_scan_matches_rust_identifiers_structurally_without_substrings() {
         assert!(
             hits.contains(&expected),
             "{label} must trip {expected}, got {hits:?}"
+        );
+    }
+}
+
+/// Alias resolution must preserve Rust module, visibility, and block scope
+/// within a single compilation target: a private or unimported alias in one
+/// module (file, inline `mod`, or function block) must not rewrite unrelated
+/// local names or macros in a sibling module, while visible re-exports,
+/// child-module `super::` access, `pub(super)` sibling access, and spliced
+/// `include!` files must still resolve.
+/// Failing-first: `census_keeps_aliases_isolated_across_sibling_modules`.
+#[test]
+fn census_keeps_aliases_isolated_across_sibling_modules() {
+    let needles = forbidden_source_needles();
+    let tcp = needle(&["Tcp", "Stream"]);
+    let tokio_tcp = needle(&["tokio", "::", "net", "::", "Tcp"]);
+    let lookup = needle(&["tokio", "::", "net", "::", "lookup_host"]);
+    let socket = needle(&["Tcp", "Socket"]);
+
+    // 1. Sibling file modules within ONE target: both networking and include
+    //    aliases stay isolated across modules unless explicitly imported with
+    //    sufficient visibility.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("a")).expect("mkdir src/a");
+    fs::create_dir_all(src.join("outer")).expect("mkdir src/outer");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"scoped\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+
+    fs::write(
+        src.join("lib.rs"),
+        "mod a;\nmod b;\nmod c;\nmod d;\nmod e;\nmod outer;\n",
+    )
+    .expect("write lib.rs");
+
+    // `a` declares private and public aliases, an `include!` spliced into `a`,
+    // and a child module `a::child` that can legally see `a`'s private alias.
+    fs::write(
+        src.join("a.rs"),
+        concat!(
+            "use tokio::net as priv_net;\n",
+            "pub use tokio::net as pub_net;\n",
+            "use std::include as pull;\n",
+            "pub use core::include as pub_pull;\n",
+            "mod child;\n",
+            "pull!(\"a_hidden.rs\");\n",
+            "include!(\"a_part.rs\");\n",
+            "pub fn ok() {\n",
+            "    let _ = priv_net::UnixStream::connect(\"/tmp/x\");\n",
+            "    let _ = pub_net::UnixStream::connect(\"/tmp/x\");\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "#[path = \"a_hidden.rs\"]\n",
+            "mod a_hidden;\n",
+        ),
+    )
+    .expect("write a.rs");
+    fs::write(src.join("a_hidden.rs"), planted_tcp_child()).expect("write a_hidden.rs");
+    fs::write(
+        src.join("a_part.rs"),
+        format!("pub fn spliced() {{ let _ = priv_net::{socket}::new_v4(); }}\n"),
+    )
+    .expect("write a_part.rs");
+    fs::write(
+        src.join("a/child.rs"),
+        format!("pub fn from_child() {{ let _ = super::priv_net::{socket}::new_v4(); }}\n"),
+    )
+    .expect("write a/child.rs");
+
+    // Sibling `b` defines unrelated local modules and macros with the exact
+    // same names (`priv_net`, `pub_net`, `pull!`, `pub_pull!`). Neither `a`'s
+    // private aliases nor `a`'s unimported `pub` aliases may rewrite `b`.
+    fs::write(
+        src.join("b.rs"),
+        concat!(
+            "mod priv_net { pub fn lookup_host(_: &str) {} }\n",
+            "mod pub_net { pub fn lookup_host(_: &str) {} }\n",
+            "macro_rules! pull { ($x:expr) => { $x }; }\n",
+            "macro_rules! pub_pull { ($x:expr) => { $x }; }\n",
+            "macro_rules! wrap_pull { () => { pull!(\"not_a_file\"); pub_pull!(\"not_a_file\"); }; }\n",
+            "pub fn ok() -> &'static str {\n",
+            "    priv_net::lookup_host(\"local\");\n",
+            "    pub_net::lookup_host(\"local\");\n",
+            "    let _ = pull!(concat!(\"not\", \"_a_file\"));\n",
+            "    let _ = pub_pull!(concat!(\"not\", \"_a_file\"));\n",
+            "    let _ = pull!(\"missing_file.rs\");\n",
+            "    let _ = pull!(\"b_test_only.rs\");\n",
+            "    wrap_pull!();\n",
+            "    \"ok\"\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "#[path = \"b_test_only.rs\"]\n",
+            "mod b_test_only;\n",
+        ),
+    )
+    .expect("write b.rs");
+    fs::write(src.join("b_test_only.rs"), planted_tcp_child()).expect("write b_test_only.rs");
+
+    // Sibling `c` glob-imports `crate::a::*`, which brings in `pub_net` (not
+    // called dangerously here) and must NOT bring in `a`'s private `priv_net`,
+    // nor may `crate::a::priv_net` or `crate::outer::inner_a::semi_net`
+    // (`pub(super)` to `outer`) resolve from outside their visibility root.
+    fs::write(
+        src.join("c.rs"),
+        concat!(
+            "use crate::a::*;\n",
+            "mod priv_net { pub fn lookup_host(_: &str) {} }\n",
+            "pub fn ok() {\n",
+            "    priv_net::lookup_host(\"local\");\n",
+            "    crate::a::priv_net::lookup_host(\"local\");\n",
+            "    crate::outer::inner_a::semi_net::lookup_host(\"local\");\n",
+            "}\n",
+        ),
+    )
+    .expect("write c.rs");
+
+    // Positive controls in siblings `d` and `e`: visible `pub` re-exports from
+    // `a` via `super::` and `use crate::a::*;` MUST resolve for both includes
+    // and networking paths.
+    fs::write(
+        src.join("d.rs"),
+        concat!(
+            "super::a::pub_pull!(\"d_hidden.rs\");\n",
+            "pub fn bad() { let _ = super::a::pub_net::lookup_host(\"x\"); }\n",
+            "#[cfg(test)]\n",
+            "#[path = \"d_hidden.rs\"]\n",
+            "mod d_hidden;\n",
+        ),
+    )
+    .expect("write d.rs");
+    fs::write(src.join("d_hidden.rs"), planted_tcp_child()).expect("write d_hidden.rs");
+
+    fs::write(
+        src.join("e.rs"),
+        concat!(
+            "use crate::a::*;\n",
+            "pub fn bad() { let _ = pub_net::lookup_host(\"x\"); }\n",
+        ),
+    )
+    .expect("write e.rs");
+
+    // `pub(super)` visibility inside `outer`: `outer::inner_b` sees
+    // `outer::inner_a`'s `pub(super)` alias while `c` outside `outer` does not.
+    fs::write(src.join("outer.rs"), "pub mod inner_a;\nmod inner_b;\n").expect("write outer.rs");
+    fs::write(
+        src.join("outer/inner_a.rs"),
+        "pub(super) use tokio::net as semi_net;\n",
+    )
+    .expect("write outer/inner_a.rs");
+    fs::write(
+        src.join("outer/inner_b.rs"),
+        format!("pub fn bad() {{ let _ = super::inner_a::semi_net::{socket}::new_v4(); }}\n"),
+    )
+    .expect("write outer/inner_b.rs");
+
+    let roots = vec![src.join("lib.rs")];
+    let reached = production_sources_from(dir.path(), roots.clone());
+    assert!(
+        reached.contains_key("src/a_hidden.rs"),
+        "a's private include alias must reach a_hidden.rs: {:?}",
+        reached.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        reached.contains_key("src/a_part.rs"),
+        "a's literal include must reach a_part.rs: {:?}",
+        reached.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        reached.contains_key("src/d_hidden.rs"),
+        "d's call to super::a::pub_pull! must reach d_hidden.rs: {:?}",
+        reached.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !reached.contains_key("src/b_test_only.rs"),
+        "a's include aliases must not pull b's test-only file into production: {:?}",
+        reached.keys().collect::<Vec<_>>()
+    );
+
+    let declared = declared_sources_from(dir.path(), roots.clone());
+    assert!(declared.contains_key("src/b_test_only.rs"));
+    assert_census_complete(
+        dir.path(),
+        std::slice::from_ref(&src),
+        &reached,
+        &declared,
+        &[(
+            "src/b_test_only.rs",
+            "named by ordinary production macro argument in b.rs, not an include",
+        )],
+    );
+
+    let manifest = "[package]\nname = \"scoped\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+    let hits = scan_tripwire_crate_roots(dir.path(), &reached, &[(roots, manifest)], None);
+    assert!(
+        hits.get("src/a_hidden.rs")
+            .is_some_and(|found| found.contains(&tcp)),
+        "src/a_hidden.rs must report TcpStream, got {hits:?}"
+    );
+    assert!(
+        hits.get("src/d_hidden.rs")
+            .is_some_and(|found| found.contains(&tcp)),
+        "src/d_hidden.rs must report TcpStream, got {hits:?}"
+    );
+    assert!(
+        hits.get("src/a_part.rs")
+            .is_some_and(|found| found.contains(&tokio_tcp)),
+        "spliced include src/a_part.rs must inherit a.rs's private alias, got {hits:?}"
+    );
+    assert!(
+        hits.get("src/a/child.rs")
+            .is_some_and(|found| found.contains(&tokio_tcp)),
+        "child module src/a/child.rs must see parent a.rs's private alias via super::, got {hits:?}"
+    );
+    assert!(
+        hits.get("src/d.rs")
+            .is_some_and(|found| found.contains(&lookup)),
+        "src/d.rs using super::a::pub_net must report lookup_host, got {hits:?}"
+    );
+    assert!(
+        hits.get("src/e.rs")
+            .is_some_and(|found| found.contains(&lookup)),
+        "src/e.rs glob-importing crate::a::* must resolve pub_net, got {hits:?}"
+    );
+    assert!(
+        hits.get("src/outer/inner_b.rs")
+            .is_some_and(|found| found.contains(&tokio_tcp)),
+        "src/outer/inner_b.rs must see pub(super) alias from outer::inner_a, got {hits:?}"
+    );
+    for clean in ["src/a.rs", "src/b.rs", "src/c.rs", "src/lib.rs"] {
+        assert!(
+            !hits.contains_key(clean),
+            "{clean} must have no false positives from sibling aliases, got {hits:?}"
+        );
+    }
+
+    // 2. Inline sibling modules and function-local `use` bindings in a single
+    //    file must stay isolated to their own lexical/module scope.
+    let inline_clean = concat!(
+        "mod a {\n",
+        "    use tokio::net as n;\n",
+        "    pub fn ok() { let _ = n::UnixStream::connect(\"/tmp/x\"); }\n",
+        "}\n",
+        "mod b {\n",
+        "    mod n { pub fn lookup_host(_: &str) {} }\n",
+        "    pub fn ok() { n::lookup_host(\"local\"); }\n",
+        "}\n",
+        "fn f1() {\n",
+        "    use tokio::net as fn_net;\n",
+        "    let _ = fn_net::UnixStream::connect(\"/tmp/x\");\n",
+        "}\n",
+        "mod fn_net { pub fn lookup_host(_: &str) {} }\n",
+        "fn f2() {\n",
+        "    fn_net::lookup_host(\"local\");\n",
+        "}\n",
+    );
+    let inline_clean_hits = source_hits(inline_clean, &needles);
+    assert!(
+        inline_clean_hits.is_empty(),
+        "inline sibling modules and fn-local uses must not leak, got {inline_clean_hits:?}"
+    );
+
+    // Positive controls for inline modules and fn-local uses.
+    for (label, snippet, expected) in [
+        (
+            "child inline mod using super::* on parent private alias",
+            format!(
+                "mod a {{\n    use tokio::net as n;\n    mod child {{\n        use super::*;\n        pub fn bad() {{ let _ = n::{socket}::new_v4(); }}\n    }}\n}}\n"
+            ),
+            &tokio_tcp,
+        ),
+        (
+            "fn-local alias used in same function",
+            format!("fn bad() {{\n    use tokio::net as fn_net;\n    let _ = fn_net::{socket}::new_v4();\n}}\n"),
+            &tokio_tcp,
+        ),
+    ] {
+        let found = source_hits(&snippet, &needles);
+        assert!(
+            found.contains(expected),
+            "{label} must trip {expected}, got {found:?}"
         );
     }
 }

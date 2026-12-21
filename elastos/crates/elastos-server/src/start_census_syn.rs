@@ -22,6 +22,87 @@ use syn::{
 use super::{resolve_module_files, unparsed_module, unresolved_include, CensusUseItem, ModDir};
 
 pub(crate) type CensusBindings = BTreeMap<String, BTreeSet<String>>;
+pub(crate) type ModPath = Vec<String>;
+pub(crate) type ScopeId = usize;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ScopedRawPath {
+    pub(crate) leading_colon: bool,
+    pub(crate) segments: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ScopeVis {
+    /// Visible within `root` and every descendant module or block.
+    /// `pub` / `pub(crate)` => `vec![]`, private in `M` => `M`,
+    /// `pub(super)` in `M` => `parent(M)`.
+    ModuleSubtree(ModPath),
+    /// Visible only inside `owner` and its lexically nested blocks.
+    BlockOnly(ScopeId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TargetPath {
+    External(Vec<String>),
+    Internal(Vec<String>),
+    Relative(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ScopedTarget {
+    path: TargetPath,
+    vis: ScopeVis,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopeNode {
+    module_path: ModPath,
+    /// Lexical parent for block scopes; `None` for module scopes (inline
+    /// `mod` does not inherit its parent's unqualified `use` bindings).
+    lexical_parent: Option<ScopeId>,
+    bindings: BTreeMap<String, BTreeSet<ScopedTarget>>,
+    globs: BTreeSet<ScopedTarget>,
+}
+
+/// Module-, visibility-, and block-scoped alias graph for one Rust
+/// compilation target. Both the networking tripwire and the module/include
+/// walker resolve aliases through this single graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScopeGraph {
+    scopes: Vec<ScopeNode>,
+    module_scopes: BTreeMap<ModPath, ScopeId>,
+    extern_prelude: BTreeMap<String, BTreeSet<TargetPath>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedScopeGraph {
+    graph: ScopeGraph,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IncludeMacroCall {
+    pub(crate) scope: ScopeId,
+    pub(crate) mod_path: ModPath,
+    pub(crate) path: ScopedRawPath,
+    pub(crate) tokens: TokenStream,
+    pub(crate) in_test: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MacroDefCheck {
+    pub(crate) scope: ScopeId,
+    pub(crate) has_mod: bool,
+    pub(crate) macro_paths: Vec<ScopedRawPath>,
+    pub(crate) in_test: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FileScanData {
+    pub(crate) paths: Vec<(ScopeId, ScopedRawPath)>,
+    pub(crate) scopes: Vec<ScopeId>,
+    pub(crate) include_calls: Vec<IncludeMacroCall>,
+    pub(crate) macro_defs: Vec<MacroDefCheck>,
+}
 
 /// Alias passes before resolution must have settled. Each pass doubles the
 /// chain length it follows, so a real tree settles in a handful.
@@ -77,7 +158,7 @@ fn parse_census_file_with_offset(text: &str) -> (usize, File) {
     (offset, file)
 }
 
-pub(super) fn parse_census_file(text: &str) -> File {
+pub(crate) fn parse_census_file(text: &str) -> File {
     syn::parse_file(text).unwrap_or_else(|err| panic!("unmatched delimiter: {err}"))
 }
 
@@ -883,414 +964,907 @@ fn cfg_pred_is_test_only(meta: &Meta) -> bool {
     }
 }
 
-pub(super) fn mod_children(path: &Path, kind: ModDir, file: &File) -> Vec<(PathBuf, ModDir)> {
+pub(super) fn mod_children(
+    path: &Path,
+    kind: ModDir,
+    base_mod: &ModPath,
+    file: &File,
+) -> Vec<(PathBuf, ModDir, ModPath)> {
     let mut found = Vec::new();
-    collect_mod_children(path, kind, &file.items, &[], &mut found);
+    collect_mod_children(path, kind, base_mod, &file.items, &[], &mut found);
     found
+}
+
+/// Infer a Rust module path from a relative source file key when scanning an
+/// in-memory `BTreeMap<String, String>` (or a non-target submodule root).
+pub(crate) fn inferred_mod_path(file: &str) -> ModPath {
+    let normalized = file.replace('\\', "/");
+    let within_src = normalized
+        .rsplit_once("/src/")
+        .map(|(_, rest)| rest)
+        .or_else(|| normalized.strip_prefix("src/"))
+        .unwrap_or(normalized.as_str());
+    let without_ext = within_src.strip_suffix(".rs").unwrap_or(within_src);
+    let mut segs: Vec<String> = without_ext
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(str::to_string)
+        .collect();
+    if segs.len() == 1 && matches!(segs[0].as_str(), "lib" | "main") {
+        return Vec::new();
+    }
+    if segs.last().map(String::as_str) == Some("mod")
+        || (segs.len() > 1 && segs.last().map(String::as_str) == Some("main"))
+    {
+        segs.pop();
+    }
+    segs
 }
 
 /// True when a `use` imports an item with the same name as its own leading
 /// crate/module (`use anyhow::anyhow;`, `use log::log;`,
 /// `pub use model_provider_config::model_provider_config;`). That names a
 /// value/macro inside `name`, not a module alias rewriting `name::*`.
-fn is_self_item_import(name: &str, path: &str) -> bool {
-    path == name || (path.starts_with(&format!("{name}::")) && path.ends_with(&format!("::{name}")))
+fn is_self_item_import_segs(name: &str, segs: &[String]) -> bool {
+    match segs {
+        [only] => only == name,
+        [first, .., last] => first == name && last == name,
+        [] => true,
+    }
 }
 
-pub(super) fn collect_file_bindings(
-    file: &File,
-    bindings: &mut CensusBindings,
-    globs: &mut BTreeSet<String>,
-) {
-    for item in census_use_items_from_file(file) {
-        if item.glob {
-            globs.insert(item.path);
-        } else if let Some(name) = item.binding {
-            if !is_self_item_import(&name, &item.path) {
-                bindings.entry(name).or_default().insert(item.path);
+fn append_target_segs(base: &TargetPath, tail: &[String]) -> TargetPath {
+    match base {
+        TargetPath::External(segs) => {
+            let mut out = segs.clone();
+            out.extend(tail.iter().cloned());
+            TargetPath::External(out)
+        }
+        TargetPath::Internal(segs) => {
+            let mut out = segs.clone();
+            out.extend(tail.iter().cloned());
+            TargetPath::Internal(out)
+        }
+        TargetPath::Relative(segs) => {
+            let mut out = segs.clone();
+            out.extend(tail.iter().cloned());
+            TargetPath::Relative(out)
+        }
+    }
+}
+
+fn target_path_len(path: &TargetPath) -> usize {
+    match path {
+        TargetPath::External(segs) | TargetPath::Internal(segs) | TargetPath::Relative(segs) => {
+            segs.len()
+        }
+    }
+}
+
+fn path_names_any_target(segs: &[String], targets: &[String]) -> bool {
+    if segs.is_empty() {
+        return false;
+    }
+    let joined = segs.join("::");
+    targets.iter().any(|t| {
+        if t.starts_with("wasi:") {
+            return false;
+        }
+        if t == &joined
+            || t.starts_with(&format!("{joined}::"))
+            || joined.starts_with(&format!("{t}::"))
+        {
+            return true;
+        }
+        if let Some(prefix) = t.strip_suffix("::Tcp") {
+            if let Some(rest) = joined.strip_prefix(&format!("{prefix}::")) {
+                if rest.starts_with("Tcp") {
+                    return true;
+                }
+            }
+        }
+        if let Some(prefix) = t.strip_suffix("::Udp") {
+            if let Some(rest) = joined.strip_prefix(&format!("{prefix}::")) {
+                if rest.starts_with("Udp") {
+                    return true;
+                }
+            }
+        }
+        if t == "libc::accept"
+            && (joined == "libc::accept4" || joined.starts_with("libc::accept4::"))
+        {
+            return true;
+        }
+        !t.contains("::") && segs.iter().any(|seg| seg == t)
+    })
+}
+
+fn scope_vis_from_syn(
+    vis: &syn::Visibility,
+    module_path: &ModPath,
+    block_owner: Option<ScopeId>,
+) -> ScopeVis {
+    if let Some(owner) = block_owner {
+        return ScopeVis::BlockOnly(owner);
+    }
+    match vis {
+        syn::Visibility::Public(_) => ScopeVis::ModuleSubtree(Vec::new()),
+        syn::Visibility::Inherited => ScopeVis::ModuleSubtree(module_path.clone()),
+        syn::Visibility::Restricted(restricted) => {
+            let segs: Vec<String> = restricted
+                .path
+                .segments
+                .iter()
+                .map(|seg| unraw(&seg.ident))
+                .collect();
+            match segs.first().map(String::as_str) {
+                Some("crate") => ScopeVis::ModuleSubtree(segs[1..].to_vec()),
+                Some("self") => {
+                    let mut root = module_path.clone();
+                    root.extend(segs[1..].iter().cloned());
+                    ScopeVis::ModuleSubtree(root)
+                }
+                Some("super") => {
+                    let supers = segs
+                        .iter()
+                        .take_while(|seg| seg.as_str() == "super")
+                        .count();
+                    let keep = module_path.len().saturating_sub(supers);
+                    let mut root = module_path[..keep].to_vec();
+                    root.extend(segs[supers..].iter().cloned());
+                    ScopeVis::ModuleSubtree(root)
+                }
+                _ => ScopeVis::ModuleSubtree(Vec::new()),
             }
         }
     }
-    for (alias, target) in census_extern_crates_from_file(file) {
-        if !is_self_item_import(&alias, &target) {
-            bindings.entry(alias).or_default().insert(target);
+}
+
+fn token_visibility_before(
+    trees: &[TokenTree],
+    idx: usize,
+    module_path: &ModPath,
+    block_owner: Option<ScopeId>,
+) -> ScopeVis {
+    if let Some(owner) = block_owner {
+        return ScopeVis::BlockOnly(owner);
+    }
+    if idx >= 1 && matches!(&trees[idx - 1], TokenTree::Ident(id) if id == "pub") {
+        return ScopeVis::ModuleSubtree(Vec::new());
+    }
+    if idx >= 2 && matches!(&trees[idx - 2], TokenTree::Ident(id) if id == "pub") {
+        if let TokenTree::Group(group) = &trees[idx - 1] {
+            if group.delimiter() == proc_macro2::Delimiter::Parenthesis {
+                let mut stream = TokenStream::new();
+                stream.extend([trees[idx - 2].clone(), trees[idx - 1].clone()]);
+                if let Ok(vis) = syn::parse2::<syn::Visibility>(stream) {
+                    return scope_vis_from_syn(&vis, module_path, None);
+                }
+            }
         }
     }
+    ScopeVis::ModuleSubtree(module_path.clone())
 }
 
-fn joined_path(head: &str, tail: &[&str]) -> String {
-    std::iter::once(head)
-        .chain(tail.iter().copied())
-        .collect::<Vec<_>>()
-        .join("::")
-}
+impl ScopeGraph {
+    pub(crate) fn new(seed_renames: &CensusBindings) -> Self {
+        let mut graph = Self {
+            scopes: vec![ScopeNode {
+                module_path: Vec::new(),
+                lexical_parent: None,
+                bindings: BTreeMap::new(),
+                globs: BTreeSet::new(),
+            }],
+            module_scopes: BTreeMap::from([(Vec::new(), 0)]),
+            extern_prelude: BTreeMap::new(),
+        };
+        graph.add_extern_renames(seed_renames);
+        graph
+    }
 
-/// `segments` joined, plus each rewrite of a resolved binding in it.
-pub(crate) fn resolved_paths(segments: &[String], bindings: &CensusBindings) -> Vec<String> {
-    let mut out = vec![segments.join("::")];
-    for (k, segment) in segments.iter().enumerate() {
-        for head in bindings.get(segment).into_iter().flatten() {
-            let tail: Vec<&str> = segments[k + 1..].iter().map(String::as_str).collect();
-            out.push(joined_path(head, &tail));
+    pub(crate) fn add_extern_renames(&mut self, seed_renames: &CensusBindings) {
+        for (alias, targets) in seed_renames {
+            if alias == "_" {
+                continue;
+            }
+            for target in targets {
+                let segs: Vec<String> = target.split("::").map(str::to_string).collect();
+                if is_self_item_import_segs(alias, &segs) {
+                    continue;
+                }
+                let path = if segs.as_slice() == ["crate"] {
+                    TargetPath::Internal(Vec::new())
+                } else {
+                    TargetPath::External(segs)
+                };
+                self.extern_prelude
+                    .entry(alias.clone())
+                    .or_default()
+                    .insert(path);
+            }
         }
     }
-    out
-}
 
-fn resolved_paths_with_filter(
-    segments: &[String],
-    bindings: &CensusBindings,
-    matching: &BTreeSet<String>,
-) -> Vec<String> {
-    let mut out = vec![segments.join("::")];
-    for (k, segment) in segments.iter().enumerate() {
-        if k > 0 && !matching.contains(segment) {
-            continue;
-        }
-        for head in bindings.get(segment).into_iter().flatten() {
-            let tail: Vec<&str> = segments[k + 1..].iter().map(String::as_str).collect();
-            out.push(joined_path(head, &tail));
-        }
+    pub(crate) fn is_block_scope(&self, scope: ScopeId) -> bool {
+        self.scopes[scope].lexical_parent.is_some()
     }
-    out
-}
 
-/// The bindings that can name a target path: their target, after alias chains
-/// such as `use tokio as t; use t::net as n;` or `use std as s; use s::include
-/// as pull;` are followed to a fixed point, is a prefix of a target path. Both
-/// the networking tripwire and the module/include walker use this single
-/// fixed-point resolver. Stopping early fails
-/// `census_follows_long_alias_chains_to_a_fixed_point`,
-/// `census_panics_on_cyclic_aliases`, and
-/// `production_sources_from_follows_qualified_and_reexported_include_aliases`.
-pub(crate) fn resolve_target_bindings(
-    bindings: &CensusBindings,
-    globs: &BTreeSet<String>,
-    targets: &[String],
-) -> CensusBindings {
-    let names_a_target = |target: &String| {
-        targets.iter().any(|t| {
-            !t.starts_with("wasi:") && (t == target || t.starts_with(&format!("{target}::")))
-        })
-    };
-    let mut resolved: CensusBindings = bindings
-        .iter()
-        .map(|(name, target_set)| {
-            let filtered: BTreeSet<String> = target_set
+    pub(crate) fn has_binding_named(&self, name: &str) -> bool {
+        self.extern_prelude.contains_key(name)
+            || self
+                .scopes
                 .iter()
-                .filter(|target| !is_self_item_import(name, target))
-                .cloned()
-                .collect();
-            (name.clone(), filtered)
-        })
-        .filter(|(_, target_set)| !target_set.is_empty())
-        .collect();
-    let mut changing = Vec::new();
-    for _ in 0..ALIAS_PASSES {
-        let matching: BTreeSet<String> = resolved
-            .iter()
-            .filter(|(_, target_set)| target_set.iter().any(names_a_target))
-            .map(|(name, _)| name.clone())
-            .collect();
-        let mut next = resolved.clone();
-        for (name, target_set) in next.iter_mut() {
-            let mut grown = target_set.clone();
-            for target in target_set.iter() {
-                let segments: Vec<&str> = target.split("::").collect();
-                for (k, segment) in segments.iter().enumerate() {
-                    if *segment == name.as_str() || (k > 0 && !matching.contains(*segment)) {
-                        continue;
+                .any(|scope| scope.bindings.contains_key(name))
+    }
+
+    pub(crate) fn ensure_module_scope(&mut self, mod_path: &ModPath) -> ScopeId {
+        if let Some(&id) = self.module_scopes.get(mod_path) {
+            return id;
+        }
+        let id = self.scopes.len();
+        self.scopes.push(ScopeNode {
+            module_path: mod_path.clone(),
+            lexical_parent: None,
+            bindings: BTreeMap::new(),
+            globs: BTreeSet::new(),
+        });
+        self.module_scopes.insert(mod_path.clone(), id);
+        id
+    }
+
+    fn add_block_scope(&mut self, parent: ScopeId) -> ScopeId {
+        let id = self.scopes.len();
+        let module_path = self.scopes[parent].module_path.clone();
+        self.scopes.push(ScopeNode {
+            module_path,
+            lexical_parent: Some(parent),
+            bindings: BTreeMap::new(),
+            globs: BTreeSet::new(),
+        });
+        id
+    }
+
+    fn add_inline_mod_scope(
+        &mut self,
+        parent: ScopeId,
+        name: &str,
+        vis: ScopeVis,
+        in_block: bool,
+    ) -> ScopeId {
+        let mut child_mod = self.scopes[parent].module_path.clone();
+        child_mod.push(name.to_string());
+        if in_block {
+            let id = self.scopes.len();
+            self.scopes.push(ScopeNode {
+                module_path: child_mod,
+                lexical_parent: None,
+                bindings: BTreeMap::new(),
+                globs: BTreeSet::new(),
+            });
+            return id;
+        }
+        let child_scope = self.ensure_module_scope(&child_mod);
+        self.add_binding(
+            parent,
+            name.to_string(),
+            TargetPath::Internal(child_mod),
+            vis,
+        );
+        child_scope
+    }
+
+    fn add_binding(&mut self, scope: ScopeId, name: String, path: TargetPath, vis: ScopeVis) {
+        if name == "_" {
+            return;
+        }
+        self.scopes[scope]
+            .bindings
+            .entry(name)
+            .or_default()
+            .insert(ScopedTarget { path, vis });
+    }
+
+    fn add_glob(&mut self, scope: ScopeId, path: TargetPath, vis: ScopeVis) {
+        self.scopes[scope].globs.insert(ScopedTarget { path, vis });
+    }
+
+    /// Synthesize missing parent-to-child module links for ancestor modules
+    /// whose own file was not included in the scan set (such as scanning
+    /// `a.rs` and `b.rs` without `lib.rs`). Explicit `mod` declarations already
+    /// in a parent scope keep their exact declared visibility.
+    pub(crate) fn ensure_ancestor_links(&mut self) {
+        let known_mods: Vec<ModPath> = self.module_scopes.keys().cloned().collect();
+        for mod_path in known_mods {
+            for i in 0..mod_path.len() {
+                let parent_mod = mod_path[..i].to_vec();
+                let child_name = mod_path[i].clone();
+                let child_mod = mod_path[..=i].to_vec();
+                let parent_scope = self.ensure_module_scope(&parent_mod);
+                let expected = TargetPath::Internal(child_mod.clone());
+                let already_linked = self.scopes[parent_scope]
+                    .bindings
+                    .get(&child_name)
+                    .is_some_and(|entries| entries.iter().any(|entry| entry.path == expected));
+                if !already_linked {
+                    self.add_binding(
+                        parent_scope,
+                        child_name,
+                        expected,
+                        ScopeVis::ModuleSubtree(Vec::new()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn is_visible_from(&self, vis: &ScopeVis, caller: ScopeId) -> bool {
+        match vis {
+            ScopeVis::ModuleSubtree(root) => {
+                self.scopes[caller].module_path.starts_with(root.as_slice())
+            }
+            ScopeVis::BlockOnly(owner) => {
+                let mut cur = Some(caller);
+                while let Some(id) = cur {
+                    if id == *owner {
+                        return true;
                     }
-                    for head in resolved.get(*segment).into_iter().flatten() {
-                        grown.insert(joined_path(head, &segments[k + 1..]));
+                    cur = self.scopes[id].lexical_parent;
+                }
+                false
+            }
+        }
+    }
+
+    fn raw_to_target(&self, scope: ScopeId, raw: &ScopedRawPath) -> Option<TargetPath> {
+        if raw.segments.is_empty() {
+            return None;
+        }
+        if raw.leading_colon {
+            return Some(TargetPath::External(raw.segments.clone()));
+        }
+        match raw.segments[0].as_str() {
+            "crate" => Some(TargetPath::Internal(raw.segments[1..].to_vec())),
+            "self" => {
+                let mut segs = self.scopes[scope].module_path.clone();
+                segs.extend(raw.segments[1..].iter().cloned());
+                Some(TargetPath::Internal(segs))
+            }
+            "super" => {
+                let supers = raw
+                    .segments
+                    .iter()
+                    .take_while(|seg| seg.as_str() == "super")
+                    .count();
+                let m = &self.scopes[scope].module_path;
+                if supers > m.len() {
+                    return None;
+                }
+                let mut segs = m[..m.len() - supers].to_vec();
+                segs.extend(raw.segments[supers..].iter().cloned());
+                Some(TargetPath::Internal(segs))
+            }
+            _ => Some(TargetPath::Relative(raw.segments.clone())),
+        }
+    }
+
+    fn has_lexical_binding(&self, scope: ScopeId, name: &str) -> bool {
+        let mut cur = Some(scope);
+        while let Some(id) = cur {
+            if self.scopes[id].bindings.contains_key(name) {
+                return true;
+            }
+            cur = self.scopes[id].lexical_parent;
+        }
+        false
+    }
+
+    /// Anchor any `Relative(segs)` whose head is not locally bound in `scope`'s
+    /// lexical chain as `External(segs)` so cross-module exports never carry
+    /// unresolved scope-relative names into another module.
+    fn anchor_external_relative(&self, scope: ScopeId, path: &TargetPath) -> TargetPath {
+        match path {
+            TargetPath::Relative(segs)
+                if !segs.is_empty() && !self.has_lexical_binding(scope, &segs[0]) =>
+            {
+                TargetPath::External(segs.clone())
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn expand_target_once(
+        &self,
+        caller: ScopeId,
+        target: &TargetPath,
+        skip_self_binding: Option<&str>,
+    ) -> Vec<TargetPath> {
+        let mut out = Vec::new();
+        match target {
+            TargetPath::External(segs) => {
+                if let Some(first) = segs.first() {
+                    for ext in self.extern_prelude.get(first).into_iter().flatten() {
+                        out.push(append_target_segs(ext, &segs[1..]));
                     }
                 }
             }
-            *target_set = grown;
-        }
-        for glob in globs {
-            let segments: Vec<String> = glob.split("::").map(str::to_string).collect();
-            for path in resolved_paths_with_filter(&segments, &resolved, &matching) {
-                let prefix = format!("{path}::");
-                for t in targets {
-                    if let Some(rest) = t.strip_prefix(&prefix) {
-                        if let Some(child) = rest.split("::").next() {
-                            if !child.is_empty() {
-                                next.entry(child.to_string())
-                                    .or_default()
-                                    .insert(format!("{path}::{child}"));
+            TargetPath::Relative(segs) => {
+                let Some(first) = segs.first() else {
+                    return out;
+                };
+                let mut cur = Some(caller);
+                let mut bound_locally = false;
+                while let Some(id) = cur {
+                    let skip = id == caller && skip_self_binding == Some(first.as_str());
+                    if !skip {
+                        if let Some(entries) = self.scopes[id].bindings.get(first) {
+                            bound_locally = true;
+                            for entry in entries {
+                                out.push(append_target_segs(&entry.path, &segs[1..]));
                             }
+                        }
+                    }
+                    cur = self.scopes[id].lexical_parent;
+                }
+                if !bound_locally {
+                    out.push(TargetPath::External(segs.clone()));
+                }
+                for ext in self.extern_prelude.get(first).into_iter().flatten() {
+                    out.push(append_target_segs(ext, &segs[1..]));
+                }
+            }
+            TargetPath::Internal(segs) => {
+                let mut cur_mod = Vec::new();
+                for (i, seg) in segs.iter().enumerate() {
+                    let Some(&cur_scope) = self.module_scopes.get(&cur_mod) else {
+                        break;
+                    };
+                    let rest = &segs[i + 1..];
+                    let mut next_mod_visible = false;
+                    let mut expected_child = cur_mod.clone();
+                    expected_child.push(seg.clone());
+                    let expected_target = TargetPath::Internal(expected_child.clone());
+                    if let Some(entries) = self.scopes[cur_scope].bindings.get(seg) {
+                        for entry in entries {
+                            if !self.is_visible_from(&entry.vis, caller) {
+                                continue;
+                            }
+                            if entry.path == expected_target {
+                                next_mod_visible = true;
+                            }
+                            // Never leak an un-anchored Relative path across scopes.
+                            let anchored = self.anchor_external_relative(cur_scope, &entry.path);
+                            if !matches!(anchored, TargetPath::Relative(_)) {
+                                out.push(append_target_segs(&anchored, rest));
+                            }
+                        }
+                    }
+                    for glob in &self.scopes[cur_scope].globs {
+                        if !self.is_visible_from(&glob.vis, caller) {
+                            continue;
+                        }
+                        if let TargetPath::External(ext) = &glob.path {
+                            let mut expanded = ext.clone();
+                            expanded.push(seg.clone());
+                            expanded.extend(rest.iter().cloned());
+                            out.push(TargetPath::External(expanded));
+                        }
+                    }
+                    if next_mod_visible && self.module_scopes.contains_key(&expected_child) {
+                        cur_mod = expected_child;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve every module-, visibility-, and block-scoped alias chain and
+    /// glob in this compilation target to a fixed point. Both the networking
+    /// tripwire and the module/include walker use this single fixed-point
+    /// resolver. Stopping early or crossing module boundaries fails
+    /// `census_follows_long_alias_chains_to_a_fixed_point`,
+    /// `census_panics_on_cyclic_aliases`,
+    /// `production_sources_from_follows_qualified_and_reexported_include_aliases`,
+    /// and `census_keeps_aliases_isolated_across_sibling_modules`.
+    pub(crate) fn resolve_for_targets(&self, targets: &[String]) -> ResolvedScopeGraph {
+        let mut resolved = self.clone();
+        resolved.ensure_ancestor_links();
+
+        // Anchor unshadowed Relative paths to External before iterating.
+        for s in 0..resolved.scopes.len() {
+            let anchored_bindings: BTreeMap<String, BTreeSet<ScopedTarget>> = resolved.scopes[s]
+                .bindings
+                .iter()
+                .map(|(name, set)| {
+                    let mapped = set
+                        .iter()
+                        .map(|entry| ScopedTarget {
+                            path: resolved.anchor_external_relative(s, &entry.path),
+                            vis: entry.vis.clone(),
+                        })
+                        .collect();
+                    (name.clone(), mapped)
+                })
+                .collect();
+            let anchored_globs: BTreeSet<ScopedTarget> = resolved.scopes[s]
+                .globs
+                .iter()
+                .map(|entry| ScopedTarget {
+                    path: resolved.anchor_external_relative(s, &entry.path),
+                    vis: entry.vis.clone(),
+                })
+                .collect();
+            resolved.scopes[s].bindings = anchored_bindings;
+            resolved.scopes[s].globs = anchored_globs;
+        }
+
+        let mut changing = Vec::new();
+        for _ in 0..ALIAS_PASSES {
+            let mut next = resolved.clone();
+            for s in 0..resolved.scopes.len() {
+                for (name, entries) in &resolved.scopes[s].bindings {
+                    let target_set = next.scopes[s].bindings.entry(name.clone()).or_default();
+                    for entry in entries {
+                        for expanded in
+                            resolved.expand_target_once(s, &entry.path, Some(name.as_str()))
+                        {
+                            let anchored = resolved.anchor_external_relative(s, &expanded);
+                            target_set.insert(ScopedTarget {
+                                path: anchored,
+                                vis: entry.vis.clone(),
+                            });
+                        }
+                    }
+                }
+                for glob in &resolved.scopes[s].globs {
+                    let mut glob_paths = vec![glob.path.clone()];
+                    for expanded in resolved.expand_target_once(s, &glob.path, None) {
+                        let anchored = resolved.anchor_external_relative(s, &expanded);
+                        next.scopes[s].globs.insert(ScopedTarget {
+                            path: anchored.clone(),
+                            vis: glob.vis.clone(),
+                        });
+                        glob_paths.push(anchored);
+                    }
+                    for cand in glob_paths {
+                        match cand {
+                            TargetPath::External(ext) => {
+                                let prefix = format!("{}::", ext.join("::"));
+                                for t in targets {
+                                    if let Some(rest) = t.strip_prefix(&prefix) {
+                                        if let Some(child) = rest.split("::").next() {
+                                            if !child.is_empty() {
+                                                let mut full = ext.clone();
+                                                full.push(child.to_string());
+                                                next.scopes[s]
+                                                    .bindings
+                                                    .entry(child.to_string())
+                                                    .or_default()
+                                                    .insert(ScopedTarget {
+                                                        path: TargetPath::External(full),
+                                                        vis: glob.vis.clone(),
+                                                    });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            TargetPath::Internal(target_mod) => {
+                                if let Some(&target_scope) = resolved.module_scopes.get(&target_mod)
+                                {
+                                    for (bname, bset) in &resolved.scopes[target_scope].bindings {
+                                        for bentry in bset {
+                                            if !resolved.is_visible_from(&bentry.vis, s) {
+                                                continue;
+                                            }
+                                            let anchored = resolved.anchor_external_relative(
+                                                target_scope,
+                                                &bentry.path,
+                                            );
+                                            if !matches!(anchored, TargetPath::Relative(_)) {
+                                                next.scopes[s]
+                                                    .bindings
+                                                    .entry(bname.clone())
+                                                    .or_default()
+                                                    .insert(ScopedTarget {
+                                                        path: anchored,
+                                                        vis: glob.vis.clone(),
+                                                    });
+                                            }
+                                        }
+                                    }
+                                    for tglob in &resolved.scopes[target_scope].globs {
+                                        if !resolved.is_visible_from(&tglob.vis, s) {
+                                            continue;
+                                        }
+                                        if matches!(&tglob.path, TargetPath::External(_)) {
+                                            next.scopes[s].globs.insert(ScopedTarget {
+                                                path: tglob.path.clone(),
+                                                vis: glob.vis.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            TargetPath::Relative(_) => {}
                         }
                     }
                 }
             }
-        }
-        changing = next
-            .iter()
-            .filter(|(name, target_set)| resolved.get(*name) != Some(*target_set))
-            .map(|(name, _)| name.clone())
-            .collect();
-        resolved = next;
-        if changing.is_empty() {
-            break;
-        }
-        let runaway = resolved.values().any(|target_set| {
-            target_set.len() > ALIAS_TARGETS
-                || target_set
-                    .iter()
-                    .any(|t| t.matches("::").count() >= ALIAS_PASSES)
-        });
-        if runaway {
-            break;
-        }
-    }
-    if !changing.is_empty() {
-        panic!(
-            "alias resolution did not settle within {ALIAS_PASSES} passes and {ALIAS_TARGETS} targets: {changing:?}"
-        );
-    }
-    resolved
-        .into_iter()
-        .filter_map(|(name, target_set)| {
-            let kept: BTreeSet<String> = target_set.into_iter().filter(names_a_target).collect();
-            (!kept.is_empty()).then_some((name, kept))
-        })
-        .collect()
-}
 
-pub(super) fn resolve_include_bindings(
-    bindings: &CensusBindings,
-    globs: &BTreeSet<String>,
-) -> CensusBindings {
-    let targets: Vec<String> = INCLUDE_TARGETS.iter().map(|s| (*s).to_string()).collect();
-    resolve_target_bindings(bindings, globs, &targets)
-}
-
-pub(super) fn include_children(
-    path: &Path,
-    file: &File,
-    include_bindings: &CensusBindings,
-) -> Vec<(PathBuf, ModDir)> {
-    refuse_macro_include_or_mod(path, file, include_bindings);
-    let mut found = Vec::new();
-    collect_includes(path, file, include_bindings, &mut found);
-    found
-}
-
-/// Scan only `#[cfg(test)]`-gated subtrees of a production file for `include!`
-/// and macro-generated `mod`/`include!` declarations, using `include_bindings`
-/// (which may include test-only aliases). Production items outside `#[cfg(test)]`
-/// are skipped so a test-only include alias cannot misinterpret an unrelated
-/// production macro with the same name. Deleting this isolation fails
-/// `census_excludes_test_only_generics_and_verbatim_items`.
-pub(super) fn test_only_include_children(
-    path: &Path,
-    file: &File,
-    include_bindings: &CensusBindings,
-) -> Vec<(PathBuf, ModDir)> {
-    if attrs_are_test_only(&file.attrs) {
-        return include_children(path, file, include_bindings);
-    }
-    let mut found = Vec::new();
-    TestOnlyIncludeWalk {
-        path,
-        bindings: include_bindings,
-        found: &mut found,
-    }
-    .visit_file(file);
-    found
-}
-
-struct TestOnlyIncludeWalk<'a> {
-    path: &'a Path,
-    bindings: &'a CensusBindings,
-    found: &'a mut Vec<(PathBuf, ModDir)>,
-}
-
-impl TestOnlyIncludeWalk<'_> {
-    fn scan_with<F>(&mut self, visit_refuse: impl FnOnce(&mut MacroRefuse<'_>), visit_inc: F)
-    where
-        F: FnOnce(&mut IncludeWalk<'_>),
-    {
-        let mut refuse = MacroRefuse {
-            path: self.path,
-            bindings: self.bindings,
-        };
-        visit_refuse(&mut refuse);
-        let mut inc = IncludeWalk {
-            path: self.path,
-            bindings: self.bindings,
-            found: self.found,
-        };
-        visit_inc(&mut inc);
-    }
-}
-
-impl Visit<'_> for TestOnlyIncludeWalk<'_> {
-    fn visit_item(&mut self, item: &Item) {
-        if attrs_are_test_only(&item_attrs(item)) {
-            self.scan_with(|r| r.visit_item(item), |i| i.visit_item(item));
-            return;
-        }
-        visit::visit_item(self, item);
-    }
-
-    fn visit_impl_item(&mut self, item: &ImplItem) {
-        if attrs_are_test_only(&impl_item_attrs(item)) {
-            self.scan_with(|r| r.visit_impl_item(item), |i| i.visit_impl_item(item));
-            return;
-        }
-        visit::visit_impl_item(self, item);
-    }
-
-    fn visit_trait_item(&mut self, item: &TraitItem) {
-        if attrs_are_test_only(&trait_item_attrs(item)) {
-            self.scan_with(|r| r.visit_trait_item(item), |i| i.visit_trait_item(item));
-            return;
-        }
-        visit::visit_trait_item(self, item);
-    }
-
-    fn visit_foreign_item(&mut self, item: &ForeignItem) {
-        if attrs_are_test_only(&foreign_item_attrs(item)) {
-            self.scan_with(
-                |r| r.visit_foreign_item(item),
-                |i| i.visit_foreign_item(item),
-            );
-            return;
-        }
-        visit::visit_foreign_item(self, item);
-    }
-
-    fn visit_generic_param(&mut self, param: &syn::GenericParam) {
-        if attrs_are_test_only(generic_param_attrs(param)) {
-            self.scan_with(
-                |r| r.visit_generic_param(param),
-                |i| i.visit_generic_param(param),
-            );
-            return;
-        }
-        visit::visit_generic_param(self, param);
-    }
-
-    fn visit_field(&mut self, field: &Field) {
-        if attrs_are_test_only(&field.attrs) {
-            self.scan_with(|r| r.visit_field(field), |i| i.visit_field(field));
-            return;
-        }
-        visit::visit_field(self, field);
-    }
-
-    fn visit_variant(&mut self, variant: &Variant) {
-        if attrs_are_test_only(&variant.attrs) {
-            self.scan_with(|r| r.visit_variant(variant), |i| i.visit_variant(variant));
-            return;
-        }
-        visit::visit_variant(self, variant);
-    }
-
-    fn visit_fn_arg(&mut self, arg: &FnArg) {
-        if attrs_are_test_only(fn_arg_attrs(arg)) {
-            self.scan_with(|r| r.visit_fn_arg(arg), |i| i.visit_fn_arg(arg));
-            return;
-        }
-        visit::visit_fn_arg(self, arg);
-    }
-
-    fn visit_local(&mut self, local: &Local) {
-        if attrs_are_test_only(&local.attrs) {
-            self.scan_with(|r| r.visit_local(local), |i| i.visit_local(local));
-            return;
-        }
-        visit::visit_local(self, local);
-    }
-
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        let is_test = match stmt {
-            Stmt::Macro(mac) => attrs_are_test_only(&mac.attrs),
-            Stmt::Expr(expr, _) => attrs_are_test_only(&expr_attrs(expr)),
-            _ => false,
-        };
-        if is_test {
-            self.scan_with(|r| r.visit_stmt(stmt), |i| i.visit_stmt(stmt));
-            return;
-        }
-        visit::visit_stmt(self, stmt);
-    }
-
-    fn visit_arm(&mut self, arm: &Arm) {
-        if attrs_are_test_only(&arm.attrs) {
-            self.scan_with(|r| r.visit_arm(arm), |i| i.visit_arm(arm));
-            return;
-        }
-        visit::visit_arm(self, arm);
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        if attrs_are_test_only(&expr_attrs(expr)) {
-            self.scan_with(|r| r.visit_expr(expr), |i| i.visit_expr(expr));
-            return;
-        }
-        visit::visit_expr(self, expr);
-    }
-
-    fn visit_pat(&mut self, pat: &Pat) {
-        if attrs_are_test_only(&pat_attrs(pat)) {
-            self.scan_with(|r| r.visit_pat(pat), |i| i.visit_pat(pat));
-            return;
-        }
-        visit::visit_pat(self, pat);
-    }
-
-    fn visit_field_value(&mut self, field: &FieldValue) {
-        if attrs_are_test_only(&field.attrs) {
-            self.scan_with(
-                |r| r.visit_field_value(field),
-                |i| i.visit_field_value(field),
-            );
-            return;
-        }
-        visit::visit_field_value(self, field);
-    }
-
-    fn visit_field_pat(&mut self, field: &FieldPat) {
-        if attrs_are_test_only(&field.attrs) {
-            self.scan_with(|r| r.visit_field_pat(field), |i| i.visit_field_pat(field));
-            return;
-        }
-        visit::visit_field_pat(self, field);
-    }
-}
-
-fn refuse_macro_include_or_mod(path: &Path, file: &File, bindings: &CensusBindings) {
-    MacroRefuse { path, bindings }.visit_file(file);
-}
-
-struct MacroRefuse<'a> {
-    path: &'a Path,
-    bindings: &'a CensusBindings,
-}
-
-impl Visit<'_> for MacroRefuse<'_> {
-    fn visit_item_macro(&mut self, item: &syn::ItemMacro) {
-        if path_is(&item.mac.path, "macro_rules")
-            && tokens_have_mod_or_include(item.mac.tokens.clone(), self.bindings)
-        {
-            unparsed_module(self.path, 0);
-        }
-        visit::visit_item_macro(self, item);
-    }
-
-    fn visit_item(&mut self, item: &Item) {
-        if let Item::Verbatim(tokens) = item {
-            if tokens_define_macro2(tokens.clone())
-                && tokens_have_mod_or_include(tokens.clone(), self.bindings)
-            {
-                unparsed_module(self.path, 0);
+            changing.clear();
+            for s in 0..next.scopes.len() {
+                for (name, target_set) in &next.scopes[s].bindings {
+                    if resolved.scopes[s].bindings.get(name) != Some(target_set) {
+                        changing.push(name.clone());
+                    }
+                }
+                if resolved.scopes[s].globs != next.scopes[s].globs {
+                    changing.push(format!("glob@{}", next.scopes[s].module_path.join("::")));
+                }
+            }
+            resolved = next;
+            if changing.is_empty() {
+                break;
+            }
+            let runaway = resolved.scopes.iter().any(|scope| {
+                scope.bindings.values().any(|set| {
+                    set.len() > ALIAS_TARGETS
+                        || set
+                            .iter()
+                            .any(|entry| target_path_len(&entry.path) > ALIAS_PASSES)
+                }) || scope.globs.len() > ALIAS_TARGETS
+                    || scope
+                        .globs
+                        .iter()
+                        .any(|entry| target_path_len(&entry.path) > ALIAS_PASSES)
+            });
+            if runaway {
+                break;
             }
         }
-        visit::visit_item(self, item);
+        if !changing.is_empty() {
+            panic!(
+                "alias resolution did not settle within {ALIAS_PASSES} passes and {ALIAS_TARGETS} targets: {changing:?}"
+            );
+        }
+
+        // Retain only target-matching External entries and Internal module links.
+        for scope in &mut resolved.scopes {
+            scope.bindings.retain(|_, set| {
+                set.retain(|entry| match &entry.path {
+                    TargetPath::External(segs) => path_names_any_target(segs, targets),
+                    TargetPath::Internal(_) => true,
+                    TargetPath::Relative(_) => false,
+                });
+                !set.is_empty()
+            });
+            scope.globs.retain(|entry| match &entry.path {
+                TargetPath::External(segs) => path_names_any_target(segs, targets),
+                TargetPath::Internal(_) | TargetPath::Relative(_) => false,
+            });
+        }
+        resolved.extern_prelude.retain(|_, set| {
+            set.retain(|path| match path {
+                TargetPath::External(segs) => path_names_any_target(segs, targets),
+                TargetPath::Internal(_) => true,
+                TargetPath::Relative(_) => false,
+            });
+            !set.is_empty()
+        });
+        ResolvedScopeGraph { graph: resolved }
     }
+}
+
+impl ResolvedScopeGraph {
+    fn step_internal(
+        &self,
+        caller: ScopeId,
+        segs: &[String],
+        depth: usize,
+        out: &mut Vec<Vec<String>>,
+    ) {
+        if depth >= ALIAS_PASSES {
+            return;
+        }
+        let mut cur_mod = Vec::new();
+        for (i, seg) in segs.iter().enumerate() {
+            let Some(&cur_scope) = self.graph.module_scopes.get(&cur_mod) else {
+                break;
+            };
+            let rest = &segs[i + 1..];
+            let mut next_mod_visible = false;
+            let mut expected_child = cur_mod.clone();
+            expected_child.push(seg.clone());
+            if let Some(entries) = self.graph.scopes[cur_scope].bindings.get(seg) {
+                for entry in entries {
+                    if !self.graph.is_visible_from(&entry.vis, caller) {
+                        continue;
+                    }
+                    match &entry.path {
+                        TargetPath::External(ext) => {
+                            let mut full = ext.clone();
+                            full.extend(rest.iter().cloned());
+                            out.push(full);
+                        }
+                        TargetPath::Internal(target_mod) => {
+                            if *target_mod == expected_child {
+                                next_mod_visible = true;
+                            } else {
+                                let mut full = target_mod.clone();
+                                full.extend(rest.iter().cloned());
+                                self.step_internal(caller, &full, depth + 1, out);
+                            }
+                        }
+                        TargetPath::Relative(_) => {}
+                    }
+                }
+            }
+            for glob in &self.graph.scopes[cur_scope].globs {
+                if !self.graph.is_visible_from(&glob.vis, caller) {
+                    continue;
+                }
+                if let TargetPath::External(ext) = &glob.path {
+                    let mut full = ext.clone();
+                    full.push(seg.clone());
+                    full.extend(rest.iter().cloned());
+                    out.push(full);
+                }
+            }
+            if next_mod_visible && self.graph.module_scopes.contains_key(&expected_child) {
+                cur_mod = expected_child;
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn resolve_path(&self, caller: ScopeId, raw: &ScopedRawPath) -> Vec<Vec<String>> {
+        let mut out = vec![raw.segments.clone()];
+        let Some(target) = self.graph.raw_to_target(caller, raw) else {
+            return out;
+        };
+        match target {
+            TargetPath::External(segs) => {
+                if let Some(first) = segs.first() {
+                    for ext in self.graph.extern_prelude.get(first).into_iter().flatten() {
+                        match ext {
+                            TargetPath::External(head) => {
+                                let mut full = head.clone();
+                                full.extend(segs[1..].iter().cloned());
+                                out.push(full);
+                            }
+                            TargetPath::Internal(head) => {
+                                let mut full = head.clone();
+                                full.extend(segs[1..].iter().cloned());
+                                self.step_internal(caller, &full, 0, &mut out);
+                            }
+                            TargetPath::Relative(_) => {}
+                        }
+                    }
+                }
+            }
+            TargetPath::Relative(segs) => {
+                if let Some(first) = segs.first() {
+                    let mut cur = Some(caller);
+                    while let Some(id) = cur {
+                        if let Some(entries) = self.graph.scopes[id].bindings.get(first) {
+                            for entry in entries {
+                                match &entry.path {
+                                    TargetPath::External(head) => {
+                                        let mut full = head.clone();
+                                        full.extend(segs[1..].iter().cloned());
+                                        out.push(full);
+                                    }
+                                    TargetPath::Internal(head) => {
+                                        let mut full = head.clone();
+                                        full.extend(segs[1..].iter().cloned());
+                                        self.step_internal(caller, &full, 0, &mut out);
+                                    }
+                                    TargetPath::Relative(_) => {}
+                                }
+                            }
+                        }
+                        cur = self.graph.scopes[id].lexical_parent;
+                    }
+                    for ext in self.graph.extern_prelude.get(first).into_iter().flatten() {
+                        match ext {
+                            TargetPath::External(head) => {
+                                let mut full = head.clone();
+                                full.extend(segs[1..].iter().cloned());
+                                out.push(full);
+                            }
+                            TargetPath::Internal(head) => {
+                                let mut full = head.clone();
+                                full.extend(segs[1..].iter().cloned());
+                                self.step_internal(caller, &full, 0, &mut out);
+                            }
+                            TargetPath::Relative(_) => {}
+                        }
+                    }
+                }
+            }
+            TargetPath::Internal(segs) => {
+                self.step_internal(caller, &segs, 0, &mut out);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn scope_external_globs(&self, scope: ScopeId) -> Vec<Vec<String>> {
+        self.graph.scopes[scope]
+            .globs
+            .iter()
+            .filter_map(|entry| match &entry.path {
+                TargetPath::External(segs) => Some(segs.clone()),
+                TargetPath::Internal(_) | TargetPath::Relative(_) => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn path_is_include(&self, caller: ScopeId, raw: &ScopedRawPath) -> bool {
+        self.resolve_path(caller, raw)
+            .iter()
+            .any(|segs| INCLUDE_TARGETS.contains(&segs.join("::").as_str()))
+    }
+
+    pub(crate) fn has_binding_named(&self, name: &str) -> bool {
+        self.graph.has_binding_named(name)
+    }
+}
+
+pub(super) fn resolve_include_graph(graph: &ScopeGraph) -> ResolvedScopeGraph {
+    let targets: Vec<String> = INCLUDE_TARGETS.iter().map(|s| (*s).to_string()).collect();
+    graph.resolve_for_targets(&targets)
+}
+
+/// Evaluate collected `macro_rules!` / macro 2.0 definitions and macro
+/// invocations for one file against `resolved`. `test_only_filter`:
+/// - `None`: check all items (whole file is production or whole file is test)
+/// - `Some(true)`: check only `#[cfg(test)]`-gated subtrees (Phase 2 on a
+///   production file, so test-only include aliases never misinterpret
+///   unrelated production macros)
+pub(super) fn check_file_includes(
+    path: &Path,
+    scan: &FileScanData,
+    resolved: &ResolvedScopeGraph,
+    test_only_filter: Option<bool>,
+) -> Vec<(PathBuf, ModDir, ScopeId, ModPath)> {
+    for mac_def in &scan.macro_defs {
+        if let Some(want_test) = test_only_filter {
+            if mac_def.in_test != want_test {
+                continue;
+            }
+        }
+        if mac_def.has_mod
+            || mac_def
+                .macro_paths
+                .iter()
+                .any(|raw| resolved.path_is_include(mac_def.scope, raw))
+        {
+            unparsed_module(path, 0);
+        }
+    }
+    let mut found = Vec::new();
+    for call in &scan.include_calls {
+        if let Some(want_test) = test_only_filter {
+            if call.in_test != want_test {
+                continue;
+            }
+        }
+        if resolved.path_is_include(call.scope, &call.path) {
+            let relative = literal_include_arg(call.tokens.clone(), path);
+            found.push((
+                existing_include(path, &relative),
+                ModDir::Either,
+                call.scope,
+                call.mod_path.clone(),
+            ));
+        }
+    }
+    found
 }
 
 fn tokens_define_macro2(tokens: TokenStream) -> bool {
@@ -1299,10 +1873,21 @@ fn tokens_define_macro2(tokens: TokenStream) -> bool {
         .any(|tree| matches!(tree, TokenTree::Ident(ident) if ident == "macro"))
 }
 
-fn macro_path_at(trees: &[TokenTree], i: usize) -> Option<(Vec<String>, usize)> {
+fn has_leading_colon_before(trees: &[TokenTree], i: usize) -> bool {
+    i >= 2
+        && matches!(trees.get(i - 2), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+        && matches!(trees.get(i - 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+        && !matches!(
+            i.checked_sub(3).and_then(|k| trees.get(k)),
+            Some(TokenTree::Ident(_))
+        )
+}
+
+fn macro_path_at(trees: &[TokenTree], i: usize) -> Option<(ScopedRawPath, usize)> {
     let TokenTree::Ident(first) = &trees[i] else {
         return None;
     };
+    let leading_colon = has_leading_colon_before(trees, i);
     let mut segments = vec![unraw(first)];
     let mut j = i + 1;
     while matches!(trees.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ':')
@@ -1317,53 +1902,55 @@ fn macro_path_at(trees: &[TokenTree], i: usize) -> Option<(Vec<String>, usize)> 
     if matches!(trees.get(j), Some(TokenTree::Punct(p)) if p.as_char() == '!')
         && !matches!(trees.get(j + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=')
     {
-        Some((segments, j))
+        Some((
+            ScopedRawPath {
+                leading_colon,
+                segments,
+            },
+            j,
+        ))
     } else {
         None
     }
 }
 
-fn path_is_include(segments: &[String], bindings: &CensusBindings) -> bool {
-    resolved_paths(segments, bindings)
-        .iter()
-        .any(|path| INCLUDE_TARGETS.contains(&path.as_str()))
-}
-
-fn tokens_have_mod_or_include(tokens: TokenStream, bindings: &CensusBindings) -> bool {
+fn scan_macro_def_tokens(
+    tokens: TokenStream,
+    has_mod: &mut bool,
+    macro_paths: &mut Vec<ScopedRawPath>,
+) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     for (i, tree) in trees.iter().enumerate() {
         match tree {
-            TokenTree::Group(group) if tokens_have_mod_or_include(group.stream(), bindings) => {
-                return true;
+            TokenTree::Group(group) => {
+                scan_macro_def_tokens(group.stream(), has_mod, macro_paths);
             }
             TokenTree::Ident(ident) => {
                 if ident_is(ident, "mod") {
-                    return true;
+                    *has_mod = true;
                 }
-                if let Some((segments, _)) = macro_path_at(&trees, i) {
-                    if path_is_include(&segments, bindings) {
-                        return true;
-                    }
+                if let Some((raw, _)) = macro_path_at(&trees, i) {
+                    macro_paths.push(raw);
                 }
             }
             _ => {}
         }
     }
-    false
 }
 
 fn collect_mod_children(
     path: &Path,
     kind: ModDir,
+    base_mod: &ModPath,
     items: &[Item],
     inline: &[String],
-    found: &mut Vec<(PathBuf, ModDir)>,
+    found: &mut Vec<(PathBuf, ModDir, ModPath)>,
 ) {
     for item in items {
         match item {
-            Item::Mod(module) => collect_one_mod(path, kind, module, inline, found),
+            Item::Mod(module) => collect_one_mod(path, kind, base_mod, module, inline, found),
             Item::Macro(mac) if !path_is(&mac.mac.path, "macro_rules") => {
-                collect_mods_in_tokens(path, kind, mac.mac.tokens.clone(), inline, found);
+                collect_mods_in_tokens(path, kind, base_mod, mac.mac.tokens.clone(), inline, found);
             }
             _ => {}
         }
@@ -1373,9 +1960,10 @@ fn collect_mod_children(
 fn collect_one_mod(
     path: &Path,
     kind: ModDir,
+    base_mod: &ModPath,
     module: &ItemMod,
     inline: &[String],
-    found: &mut Vec<(PathBuf, ModDir)>,
+    found: &mut Vec<(PathBuf, ModDir, ModPath)>,
 ) {
     let name = unraw(&module.ident);
     let (path_attr, cfg_paths) = module_path_attributes(path, &module.attrs);
@@ -1385,35 +1973,41 @@ fn collect_one_mod(
         }
         let mut nested = inline.to_vec();
         nested.push(name);
-        collect_mod_children(path, kind, items, &nested, found);
+        collect_mod_children(path, kind, base_mod, items, &nested, found);
         return;
     }
     if module.semi.is_none() {
         unparsed_module(path, 0);
     }
     let inline_refs: Vec<&str> = inline.iter().map(String::as_str).collect();
-    found.extend(resolve_module_files(
+    let mut child_mod = base_mod.clone();
+    child_mod.extend(inline.iter().cloned());
+    child_mod.push(name.clone());
+    for (file_path, mod_dir) in resolve_module_files(
         path,
         kind,
         &inline_refs,
-        &unraw(&module.ident),
+        &name,
         path_attr.as_deref(),
         &cfg_paths,
-    ));
+    ) {
+        found.push((file_path, mod_dir, child_mod.clone()));
+    }
 }
 
 fn collect_mods_in_tokens(
     path: &Path,
     kind: ModDir,
+    base_mod: &ModPath,
     tokens: TokenStream,
     inline: &[String],
-    found: &mut Vec<(PathBuf, ModDir)>,
+    found: &mut Vec<(PathBuf, ModDir, ModPath)>,
 ) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     let mut i = 0;
     while i < trees.len() {
         if let TokenTree::Group(group) = &trees[i] {
-            collect_mods_in_tokens(path, kind, group.stream(), inline, found);
+            collect_mods_in_tokens(path, kind, base_mod, group.stream(), inline, found);
         }
         if let TokenTree::Ident(ident) = &trees[i] {
             if ident_is(ident, "mod") {
@@ -1423,14 +2017,15 @@ fn collect_mods_in_tokens(
                 match trees.get(i + 2) {
                     Some(TokenTree::Punct(punct)) if punct.as_char() == ';' => {
                         let inline_refs: Vec<&str> = inline.iter().map(String::as_str).collect();
-                        found.extend(resolve_module_files(
-                            path,
-                            kind,
-                            &inline_refs,
-                            &unraw(name),
-                            None,
-                            &[],
-                        ));
+                        let mod_name = unraw(name);
+                        let mut child_mod = base_mod.clone();
+                        child_mod.extend(inline.iter().cloned());
+                        child_mod.push(mod_name.clone());
+                        for (file_path, mod_dir) in
+                            resolve_module_files(path, kind, &inline_refs, &mod_name, None, &[])
+                        {
+                            found.push((file_path, mod_dir, child_mod.clone()));
+                        }
                     }
                     Some(TokenTree::Group(_)) => {}
                     _ => unparsed_module(path, 0),
@@ -1438,6 +2033,78 @@ fn collect_mods_in_tokens(
             }
         }
         i += 1;
+    }
+}
+
+pub(crate) struct InMemoryFileLinks {
+    pub(crate) path_mods: Vec<(ModPath, String, String)>,
+    pub(crate) includes: Vec<(ModPath, String)>,
+}
+
+/// Extract in-memory `#[path = "..."] mod name;` and literal `include!("...")`
+/// links from a parsed file so direct `BTreeMap<String, String>` scans keep
+/// explicit `#[path]` module names and spliced `include!` scopes accurate.
+pub(crate) fn in_memory_file_links(file: &File) -> InMemoryFileLinks {
+    let mut path_mods = Vec::new();
+    let mut includes = Vec::new();
+    collect_in_memory_links(&file.items, &[], &mut path_mods, &mut includes);
+    InMemoryFileLinks {
+        path_mods,
+        includes,
+    }
+}
+
+fn collect_in_memory_links(
+    items: &[Item],
+    inline: &[String],
+    path_mods: &mut Vec<(ModPath, String, String)>,
+    includes: &mut Vec<(ModPath, String)>,
+) {
+    for item in items {
+        match item {
+            Item::Mod(module) => {
+                let name = unraw(&module.ident);
+                if let Some((_, inner)) = &module.content {
+                    let mut nested = inline.to_vec();
+                    nested.push(name);
+                    collect_in_memory_links(inner, &nested, path_mods, includes);
+                } else {
+                    for attr in &module.attrs {
+                        if path_is(attr.path(), "path") {
+                            if let Meta::NameValue(nv) = &attr.meta {
+                                if let syn::Expr::Lit(expr) = &nv.value {
+                                    if let Lit::Str(lit) = &expr.lit {
+                                        path_mods.push((
+                                            inline.to_vec(),
+                                            name.clone(),
+                                            lit.value(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Item::Macro(mac) => {
+                let segs: Vec<String> = mac
+                    .mac
+                    .path
+                    .segments
+                    .iter()
+                    .map(|seg| unraw(&seg.ident))
+                    .collect();
+                if INCLUDE_TARGETS.contains(&segs.join("::").as_str()) {
+                    let trees: Vec<TokenTree> = mac.mac.tokens.clone().into_iter().collect();
+                    if let [TokenTree::Literal(lit)] = trees.as_slice() {
+                        if let Ok(val) = syn::parse_str::<syn::LitStr>(&lit.to_string()) {
+                            includes.push((inline.to_vec(), val.value()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1489,114 +2156,6 @@ fn attribute_paths(
     }
 }
 
-fn collect_includes(
-    path: &Path,
-    file: &File,
-    bindings: &CensusBindings,
-    found: &mut Vec<(PathBuf, ModDir)>,
-) {
-    IncludeWalk {
-        path,
-        bindings,
-        found,
-    }
-    .visit_file(file);
-}
-
-struct IncludeWalk<'a> {
-    path: &'a Path,
-    bindings: &'a CensusBindings,
-    found: &'a mut Vec<(PathBuf, ModDir)>,
-}
-
-impl Visit<'_> for IncludeWalk<'_> {
-    fn visit_macro(&mut self, mac: &Macro) {
-        if macro_is_include(mac, self.bindings) {
-            self.found
-                .push((resolve_include(self.path, mac), ModDir::Either));
-        } else {
-            collect_includes_in_tokens(self.path, mac.tokens.clone(), self.bindings, self.found);
-        }
-        visit::visit_macro(self, mac);
-    }
-
-    fn visit_item(&mut self, item: &Item) {
-        if let Item::Verbatim(tokens) = item {
-            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
-        }
-        visit::visit_item(self, item);
-    }
-
-    fn visit_impl_item(&mut self, item: &ImplItem) {
-        if let ImplItem::Verbatim(tokens) = item {
-            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
-        }
-        visit::visit_impl_item(self, item);
-    }
-
-    fn visit_trait_item(&mut self, item: &TraitItem) {
-        if let TraitItem::Verbatim(tokens) = item {
-            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
-        }
-        visit::visit_trait_item(self, item);
-    }
-
-    fn visit_foreign_item(&mut self, item: &ForeignItem) {
-        if let ForeignItem::Verbatim(tokens) = item {
-            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
-        }
-        visit::visit_foreign_item(self, item);
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        if let Expr::Verbatim(tokens) = expr {
-            collect_includes_in_tokens(self.path, tokens.clone(), self.bindings, self.found);
-        }
-        visit::visit_expr(self, expr);
-    }
-}
-
-fn collect_includes_in_tokens(
-    path: &Path,
-    tokens: TokenStream,
-    bindings: &CensusBindings,
-    found: &mut Vec<(PathBuf, ModDir)>,
-) {
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
-    let mut i = 0;
-    while i < trees.len() {
-        if let Some((segments, bang)) = macro_path_at(&trees, i) {
-            if path_is_include(&segments, bindings) {
-                let relative = match trees.get(bang + 1) {
-                    Some(TokenTree::Group(group)) => literal_include_arg(group.stream(), path),
-                    _ => unresolved_include(path, 0),
-                };
-                found.push((existing_include(path, &relative), ModDir::Either));
-                i = bang + 2;
-                continue;
-            }
-        }
-        if let TokenTree::Group(group) = &trees[i] {
-            collect_includes_in_tokens(path, group.stream(), bindings, found);
-        }
-        i += 1;
-    }
-}
-
-fn macro_is_include(mac: &Macro, bindings: &CensusBindings) -> bool {
-    let segs: Vec<String> = mac
-        .path
-        .segments
-        .iter()
-        .map(|seg| unraw(&seg.ident))
-        .collect();
-    path_is_include(&segs, bindings)
-}
-
-fn resolve_include(path: &Path, mac: &Macro) -> PathBuf {
-    existing_include(path, &literal_include_arg(mac.tokens.clone(), path))
-}
-
 fn literal_include_arg(tokens: TokenStream, path: &Path) -> String {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     match trees.as_slice() {
@@ -1621,121 +2180,79 @@ fn existing_include(path: &Path, relative: &str) -> PathBuf {
 }
 
 pub(super) fn census_use_items(text: &str) -> Vec<CensusUseItem> {
-    census_use_items_from_file(&parse_census_file(text))
-}
-
-fn census_use_items_from_file(file: &File) -> Vec<CensusUseItem> {
-    let mut out = Vec::new();
-    UseWalk { out: &mut out }.visit_file(file);
-    out
+    let file = parse_census_file(text);
+    let mut scoped = Vec::new();
+    let vis = ScopeVis::ModuleSubtree(Vec::new());
+    UseWalk {
+        vis: &vis,
+        out: &mut scoped,
+    }
+    .visit_file(&file);
+    scoped
+        .into_iter()
+        .map(|item| CensusUseItem {
+            path: item.raw_path.segments.join("::"),
+            binding: item.binding,
+            glob: item.glob,
+        })
+        .collect()
 }
 
 struct UseWalk<'a> {
-    out: &'a mut Vec<CensusUseItem>,
+    vis: &'a ScopeVis,
+    out: &'a mut Vec<ScopedUseItem>,
 }
 
 impl Visit<'_> for UseWalk<'_> {
     fn visit_item_use(&mut self, item: &syn::ItemUse) {
-        collect_use_tree(&item.tree, "", self.out);
+        collect_scoped_use_tree(
+            &item.tree,
+            &[],
+            item.leading_colon.is_some(),
+            self.vis,
+            self.out,
+        );
         visit::visit_item_use(self, item);
     }
 
     fn visit_macro(&mut self, mac: &Macro) {
-        collect_uses_in_tokens(mac.tokens.clone(), self.out);
+        collect_scoped_uses_in_tokens(mac.tokens.clone(), &Vec::new(), None, self.out);
         visit::visit_macro(self, mac);
     }
 
     fn visit_item(&mut self, item: &Item) {
         if let Item::Verbatim(tokens) = item {
-            collect_uses_in_tokens(tokens.clone(), self.out);
+            collect_scoped_uses_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
         }
         visit::visit_item(self, item);
     }
 
     fn visit_impl_item(&mut self, item: &ImplItem) {
         if let ImplItem::Verbatim(tokens) = item {
-            collect_uses_in_tokens(tokens.clone(), self.out);
+            collect_scoped_uses_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
         }
         visit::visit_impl_item(self, item);
     }
 
     fn visit_trait_item(&mut self, item: &TraitItem) {
         if let TraitItem::Verbatim(tokens) = item {
-            collect_uses_in_tokens(tokens.clone(), self.out);
+            collect_scoped_uses_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
         }
         visit::visit_trait_item(self, item);
     }
 
     fn visit_foreign_item(&mut self, item: &ForeignItem) {
         if let ForeignItem::Verbatim(tokens) = item {
-            collect_uses_in_tokens(tokens.clone(), self.out);
+            collect_scoped_uses_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
         }
         visit::visit_foreign_item(self, item);
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
         if let Expr::Verbatim(tokens) = expr {
-            collect_uses_in_tokens(tokens.clone(), self.out);
+            collect_scoped_uses_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
         }
         visit::visit_expr(self, expr);
-    }
-}
-
-fn collect_use_tree(tree: &UseTree, prefix: &str, out: &mut Vec<CensusUseItem>) {
-    match tree {
-        UseTree::Path(path) => {
-            let next = join_use_path(prefix, &unraw(&path.ident));
-            collect_use_tree(&path.tree, &next, out);
-        }
-        UseTree::Name(name) => {
-            let ident = unraw(&name.ident);
-            let path = join_use_path(prefix, &ident);
-            let binding = if ident == "self" && !prefix.is_empty() {
-                prefix.rsplit("::").next().map(str::to_string)
-            } else {
-                Some(ident)
-            };
-            out.push(CensusUseItem {
-                path,
-                binding,
-                glob: false,
-            });
-        }
-        UseTree::Rename(rename) => {
-            let ident = unraw(&rename.ident);
-            let path = join_use_path(prefix, &ident);
-            let alias = unraw(&rename.rename);
-            out.push(CensusUseItem {
-                path,
-                binding: (alias != "_").then_some(alias),
-                glob: false,
-            });
-        }
-        UseTree::Glob(_) => {
-            if !prefix.is_empty() {
-                out.push(CensusUseItem {
-                    path: prefix.to_string(),
-                    binding: None,
-                    glob: true,
-                });
-            }
-        }
-        UseTree::Group(group) => {
-            for item in &group.items {
-                collect_use_tree(item, prefix, out);
-            }
-        }
-    }
-}
-
-fn join_use_path(prefix: &str, name: &str) -> String {
-    let name = name.trim_start_matches("r#");
-    if prefix.is_empty() {
-        name.to_string()
-    } else if name == "self" {
-        prefix.to_string()
-    } else {
-        format!("{prefix}::{name}")
     }
 }
 
@@ -1749,28 +2266,191 @@ fn strip_leading_colons(trees: &[TokenTree]) -> (&[TokenTree], bool) {
     }
 }
 
-/// Parse a Rust `use` tree directly from tokens, including grouped absolute
-/// paths (`use {::tokio::net as n};`) that `syn` emits as `Item::Verbatim`.
-/// Any syntax this parser cannot prove fails closed (`Err(())`). Deleting the
-/// `Verbatim` / absolute-group handling fails
-/// `census_handles_verbatim_grouped_absolute_imports_and_paths`.
-fn parse_use_tree_tokens(
+pub(super) fn census_extern_crates(text: &str) -> Vec<(String, String)> {
+    let file = parse_census_file(text);
+    let mut scoped = Vec::new();
+    ExternWalk { out: &mut scoped }.visit_file(&file);
+    scoped
+        .into_iter()
+        .filter(|(alias, _, _)| alias != "_")
+        .map(|(alias, name, _)| {
+            let target = if name == "self" {
+                "crate".to_string()
+            } else {
+                name
+            };
+            (alias, target)
+        })
+        .collect()
+}
+
+struct ExternWalk<'a> {
+    out: &'a mut Vec<(String, String, ScopeVis)>,
+}
+
+impl Visit<'_> for ExternWalk<'_> {
+    fn visit_item_extern_crate(&mut self, item: &syn::ItemExternCrate) {
+        let name = unraw(&item.ident);
+        let alias = item
+            .rename
+            .as_ref()
+            .map(|(_, ident)| unraw(ident))
+            .unwrap_or_else(|| name.clone());
+        self.out
+            .push((alias, name, ScopeVis::ModuleSubtree(Vec::new())));
+        visit::visit_item_extern_crate(self, item);
+    }
+
+    fn visit_macro(&mut self, mac: &Macro) {
+        collect_scoped_externs_in_tokens(mac.tokens.clone(), &Vec::new(), None, self.out);
+        visit::visit_macro(self, mac);
+    }
+
+    fn visit_item(&mut self, item: &Item) {
+        if let Item::Verbatim(tokens) = item {
+            collect_scoped_externs_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &ImplItem) {
+        if let ImplItem::Verbatim(tokens) = item {
+            collect_scoped_externs_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &TraitItem) {
+        if let TraitItem::Verbatim(tokens) = item {
+            collect_scoped_externs_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_foreign_item(&mut self, item: &ForeignItem) {
+        if let ForeignItem::Verbatim(tokens) = item {
+            collect_scoped_externs_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Verbatim(tokens) = expr {
+            collect_scoped_externs_in_tokens(tokens.clone(), &Vec::new(), None, self.out);
+        }
+        visit::visit_expr(self, expr);
+    }
+}
+
+struct ScopedUseItem {
+    raw_path: ScopedRawPath,
+    binding: Option<String>,
+    glob: bool,
+    vis: ScopeVis,
+}
+
+fn collect_scoped_use_tree(
+    tree: &UseTree,
+    prefix: &[String],
+    leading_colon: bool,
+    vis: &ScopeVis,
+    out: &mut Vec<ScopedUseItem>,
+) {
+    match tree {
+        UseTree::Path(path) => {
+            let next = join_use_segs(prefix, &unraw(&path.ident));
+            collect_scoped_use_tree(&path.tree, &next, leading_colon, vis, out);
+        }
+        UseTree::Name(name) => {
+            let ident = unraw(&name.ident);
+            let segments = join_use_segs(prefix, &ident);
+            let binding = if ident == "self" && !prefix.is_empty() {
+                prefix.last().cloned()
+            } else {
+                Some(ident)
+            };
+            out.push(ScopedUseItem {
+                raw_path: ScopedRawPath {
+                    leading_colon,
+                    segments,
+                },
+                binding,
+                glob: false,
+                vis: vis.clone(),
+            });
+        }
+        UseTree::Rename(rename) => {
+            let ident = unraw(&rename.ident);
+            let segments = join_use_segs(prefix, &ident);
+            let alias = unraw(&rename.rename);
+            out.push(ScopedUseItem {
+                raw_path: ScopedRawPath {
+                    leading_colon,
+                    segments,
+                },
+                binding: (alias != "_").then_some(alias),
+                glob: false,
+                vis: vis.clone(),
+            });
+        }
+        UseTree::Glob(_) => {
+            if !prefix.is_empty() {
+                out.push(ScopedUseItem {
+                    raw_path: ScopedRawPath {
+                        leading_colon,
+                        segments: prefix.to_vec(),
+                    },
+                    binding: None,
+                    glob: true,
+                    vis: vis.clone(),
+                });
+            }
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                collect_scoped_use_tree(item, prefix, leading_colon, vis, out);
+            }
+        }
+    }
+}
+
+fn join_use_segs(prefix: &[String], name: &str) -> Vec<String> {
+    let name = name.trim_start_matches("r#");
+    if prefix.is_empty() {
+        vec![name.to_string()]
+    } else if name == "self" {
+        prefix.to_vec()
+    } else {
+        let mut out = prefix.to_vec();
+        out.push(name.to_string());
+        out
+    }
+}
+
+fn parse_scoped_use_tree_tokens(
     trees: &[TokenTree],
-    prefix: &str,
-    out: &mut Vec<CensusUseItem>,
+    prefix: &[String],
+    leading_colon: bool,
+    vis: &ScopeVis,
+    out: &mut Vec<ScopedUseItem>,
 ) -> Result<(), ()> {
     let (trees, had_leading_colon) = strip_leading_colons(trees);
-    if (had_leading_colon && !prefix.is_empty()) || trees.is_empty() {
+    if (had_leading_colon && (!prefix.is_empty() || leading_colon)) || trees.is_empty() {
         return Err(());
     }
+    let leading_colon = leading_colon || had_leading_colon;
     if matches!(&trees[0], TokenTree::Punct(p) if p.as_char() == '*') {
         if trees.len() != 1 || prefix.is_empty() {
             return Err(());
         }
-        out.push(CensusUseItem {
-            path: prefix.to_string(),
+        out.push(ScopedUseItem {
+            raw_path: ScopedRawPath {
+                leading_colon,
+                segments: prefix.to_vec(),
+            },
             binding: None,
             glob: true,
+            vis: vis.clone(),
         });
         return Ok(());
     }
@@ -1786,7 +2466,7 @@ fn parse_use_tree_tokens(
             if is_comma || i == inner.len() {
                 let slice = &inner[start..i];
                 if !slice.is_empty() {
-                    parse_use_tree_tokens(slice, prefix, out)?;
+                    parse_scoped_use_tree_tokens(slice, prefix, leading_colon, vis, out)?;
                 } else if is_comma {
                     return Err(());
                 }
@@ -1801,16 +2481,20 @@ fn parse_use_tree_tokens(
     let ident_str = unraw(ident);
     match trees.get(1) {
         None => {
-            let path = join_use_path(prefix, &ident_str);
+            let segments = join_use_segs(prefix, &ident_str);
             let binding = if ident_str == "self" && !prefix.is_empty() {
-                prefix.rsplit("::").next().map(str::to_string)
+                prefix.last().cloned()
             } else {
                 Some(ident_str)
             };
-            out.push(CensusUseItem {
-                path,
+            out.push(ScopedUseItem {
+                raw_path: ScopedRawPath {
+                    leading_colon,
+                    segments,
+                },
                 binding,
                 glob: false,
+                vis: vis.clone(),
             });
             Ok(())
         }
@@ -1818,8 +2502,8 @@ fn parse_use_tree_tokens(
             if !matches!(trees.get(2), Some(TokenTree::Punct(p2)) if p2.as_char() == ':') {
                 return Err(());
             }
-            let next = join_use_path(prefix, &ident_str);
-            parse_use_tree_tokens(&trees[3..], &next, out)
+            let next = join_use_segs(prefix, &ident_str);
+            parse_scoped_use_tree_tokens(&trees[3..], &next, leading_colon, vis, out)
         }
         Some(TokenTree::Ident(kw)) if kw == "as" => {
             if trees.len() != 3 {
@@ -1828,12 +2512,16 @@ fn parse_use_tree_tokens(
             let TokenTree::Ident(rename) = &trees[2] else {
                 return Err(());
             };
-            let path = join_use_path(prefix, &ident_str);
+            let segments = join_use_segs(prefix, &ident_str);
             let alias = unraw(rename);
-            out.push(CensusUseItem {
-                path,
+            out.push(ScopedUseItem {
+                raw_path: ScopedRawPath {
+                    leading_colon,
+                    segments,
+                },
                 binding: (alias != "_").then_some(alias),
                 glob: false,
+                vis: vis.clone(),
             });
             Ok(())
         }
@@ -1841,7 +2529,12 @@ fn parse_use_tree_tokens(
     }
 }
 
-fn collect_uses_in_tokens(tokens: TokenStream, out: &mut Vec<CensusUseItem>) {
+fn collect_scoped_uses_in_tokens(
+    tokens: TokenStream,
+    module_path: &ModPath,
+    block_owner: Option<ScopeId>,
+    out: &mut Vec<ScopedUseItem>,
+) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     let mut i = 0;
     while i < trees.len() {
@@ -1860,98 +2553,30 @@ fn collect_uses_in_tokens(tokens: TokenStream, out: &mut Vec<CensusUseItem>) {
             if j >= trees.len() {
                 panic!("unparsed use tree");
             }
-            parse_use_tree_tokens(&trees[i + 1..j], "", out)
+            let vis = token_visibility_before(&trees, i, module_path, block_owner);
+            parse_scoped_use_tree_tokens(&trees[i + 1..j], &[], false, &vis, out)
                 .unwrap_or_else(|()| panic!("unparsed use tree"));
             i = j + 1;
             continue;
         }
         if let TokenTree::Group(group) = &trees[i] {
-            collect_uses_in_tokens(group.stream(), out);
+            collect_scoped_uses_in_tokens(group.stream(), module_path, block_owner, out);
         }
         i += 1;
     }
 }
 
-pub(super) fn census_extern_crates(text: &str) -> Vec<(String, String)> {
-    census_extern_crates_from_file(&parse_census_file(text))
-}
-
-fn census_extern_crates_from_file(file: &File) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    ExternWalk { out: &mut out }.visit_file(file);
-    out
-}
-
-struct ExternWalk<'a> {
-    out: &'a mut Vec<(String, String)>,
-}
-
-impl Visit<'_> for ExternWalk<'_> {
-    fn visit_item_extern_crate(&mut self, item: &syn::ItemExternCrate) {
-        let name = unraw(&item.ident);
-        let alias = item
-            .rename
-            .as_ref()
-            .map(|(_, ident)| unraw(ident))
-            .unwrap_or_else(|| name.clone());
-        let target = if name == "self" {
-            "crate".to_string()
-        } else {
-            name
-        };
-        if alias != "_" {
-            self.out.push((alias, target));
-        }
-        visit::visit_item_extern_crate(self, item);
-    }
-
-    fn visit_macro(&mut self, mac: &Macro) {
-        collect_extern_in_tokens(mac.tokens.clone(), self.out);
-        visit::visit_macro(self, mac);
-    }
-
-    fn visit_item(&mut self, item: &Item) {
-        if let Item::Verbatim(tokens) = item {
-            collect_extern_in_tokens(tokens.clone(), self.out);
-        }
-        visit::visit_item(self, item);
-    }
-
-    fn visit_impl_item(&mut self, item: &ImplItem) {
-        if let ImplItem::Verbatim(tokens) = item {
-            collect_extern_in_tokens(tokens.clone(), self.out);
-        }
-        visit::visit_impl_item(self, item);
-    }
-
-    fn visit_trait_item(&mut self, item: &TraitItem) {
-        if let TraitItem::Verbatim(tokens) = item {
-            collect_extern_in_tokens(tokens.clone(), self.out);
-        }
-        visit::visit_trait_item(self, item);
-    }
-
-    fn visit_foreign_item(&mut self, item: &ForeignItem) {
-        if let ForeignItem::Verbatim(tokens) = item {
-            collect_extern_in_tokens(tokens.clone(), self.out);
-        }
-        visit::visit_foreign_item(self, item);
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        if let Expr::Verbatim(tokens) = expr {
-            collect_extern_in_tokens(tokens.clone(), self.out);
-        }
-        visit::visit_expr(self, expr);
-    }
-}
-
-fn collect_extern_in_tokens(tokens: TokenStream, out: &mut Vec<(String, String)>) {
+fn collect_scoped_externs_in_tokens(
+    tokens: TokenStream,
+    module_path: &ModPath,
+    block_owner: Option<ScopeId>,
+    out: &mut Vec<(String, String, ScopeVis)>,
+) {
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     let mut i = 0;
     while i < trees.len() {
         if let TokenTree::Group(group) = &trees[i] {
-            collect_extern_in_tokens(group.stream(), out);
+            collect_scoped_externs_in_tokens(group.stream(), module_path, block_owner, out);
         }
         if matches!(&trees[i], TokenTree::Ident(ident) if ident == "extern")
             && matches!(trees.get(i + 1), Some(TokenTree::Ident(ident)) if ident == "crate")
@@ -1959,7 +2584,8 @@ fn collect_extern_in_tokens(tokens: TokenStream, out: &mut Vec<(String, String)>
             let Some(TokenTree::Ident(name)) = trees.get(i + 2) else {
                 panic!("unparsed extern crate");
             };
-            let mut alias = unraw(name);
+            let raw_name = unraw(name);
+            let mut alias = raw_name.clone();
             let mut cursor = i + 3;
             if matches!(trees.get(cursor), Some(TokenTree::Ident(ident)) if ident == "as") {
                 let Some(TokenTree::Ident(renamed)) = trees.get(cursor + 1) else {
@@ -1971,37 +2597,247 @@ fn collect_extern_in_tokens(tokens: TokenStream, out: &mut Vec<(String, String)>
             if !matches!(trees.get(cursor), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
                 panic!("unparsed extern crate");
             }
-            let target = if unraw(name) == "self" {
-                "crate".to_string()
-            } else {
-                unraw(name)
+            let vis = token_visibility_before(&trees, i, module_path, block_owner);
+            out.push((alias, raw_name, vis));
+        }
+        i += 1;
+    }
+}
+
+fn collect_scoped_paths_in_tokens(
+    tokens: TokenStream,
+    scope: ScopeId,
+    out: &mut Vec<(ScopeId, ScopedRawPath)>,
+) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        if let TokenTree::Group(group) = &trees[i] {
+            collect_scoped_paths_in_tokens(group.stream(), scope, out);
+        }
+        if let TokenTree::Ident(ident) = &trees[i] {
+            let leading_colon = has_leading_colon_before(&trees, i);
+            let mut segments = vec![unraw(ident)];
+            let mut j = i + 1;
+            while matches!(trees.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                && matches!(trees.get(j + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+            {
+                let Some(TokenTree::Ident(next)) = trees.get(j + 2) else {
+                    break;
+                };
+                segments.push(unraw(next));
+                j += 3;
+            }
+            out.push((
+                scope,
+                ScopedRawPath {
+                    leading_colon,
+                    segments,
+                },
+            ));
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn collect_include_calls_in_tokens(
+    tokens: TokenStream,
+    scope: ScopeId,
+    mod_path: &ModPath,
+    in_test: bool,
+    out: &mut Vec<IncludeMacroCall>,
+) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        if let Some((path, bang)) = macro_path_at(&trees, i) {
+            let arg_tokens = match trees.get(bang + 1) {
+                Some(TokenTree::Group(group)) => group.stream(),
+                _ => TokenStream::new(),
             };
-            if alias != "_" {
-                out.push((alias, target));
+            out.push(IncludeMacroCall {
+                scope,
+                mod_path: mod_path.clone(),
+                path,
+                tokens: arg_tokens.clone(),
+                in_test,
+            });
+            collect_include_calls_in_tokens(arg_tokens, scope, mod_path, in_test, out);
+            i = bang + 2;
+            continue;
+        }
+        if let TokenTree::Group(group) = &trees[i] {
+            collect_include_calls_in_tokens(group.stream(), scope, mod_path, in_test, out);
+        }
+        i += 1;
+    }
+}
+
+fn collect_mod_decls_in_tokens(
+    tokens: TokenStream,
+    scope: ScopeId,
+    module_path: &ModPath,
+    block_owner: Option<ScopeId>,
+    graph: &mut ScopeGraph,
+) {
+    if block_owner.is_some() {
+        return;
+    }
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        if let TokenTree::Group(group) = &trees[i] {
+            collect_mod_decls_in_tokens(group.stream(), scope, module_path, block_owner, graph);
+        }
+        if let TokenTree::Ident(ident) = &trees[i] {
+            if ident_is(ident, "mod") {
+                if let Some(TokenTree::Ident(name)) = trees.get(i + 1) {
+                    if matches!(trees.get(i + 2), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
+                        let vis = token_visibility_before(&trees, i, module_path, None);
+                        let mod_name = unraw(name);
+                        let mut child_mod = module_path.clone();
+                        child_mod.push(mod_name.clone());
+                        graph.ensure_module_scope(&child_mod);
+                        graph.add_binding(scope, mod_name, TargetPath::Internal(child_mod), vis);
+                    }
+                }
             }
         }
         i += 1;
     }
 }
 
-pub(super) fn census_idents_and_paths(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
-    let file = parse_census_file(text);
-    let mut idents = Vec::new();
-    let mut paths = Vec::new();
-    PathWalk {
-        idents: &mut idents,
-        paths: &mut paths,
+fn block_may_declare_items(block: &syn::Block) -> bool {
+    block.stmts.iter().any(|stmt| match stmt {
+        Stmt::Item(_) | Stmt::Macro(_) => true,
+        Stmt::Expr(expr, _) => matches!(expr, Expr::Verbatim(_) | Expr::Macro(_)),
+        Stmt::Local(_) => false,
+    })
+}
+
+/// Walk one parsed Rust file mounted at `root_scope`, populating `graph` with
+/// module-, visibility-, and block-scoped bindings/globs while collecting
+/// every path, `include!` candidate, and `macro_rules!`/macro 2.0 check at its
+/// exact `ScopeId`.
+pub(crate) fn collect_file_scope_and_data(
+    file: &File,
+    root_scope: ScopeId,
+    graph: &mut ScopeGraph,
+) -> FileScanData {
+    let root_is_block = graph.is_block_scope(root_scope);
+    let mut walk = FileScopeWalk {
+        graph,
+        scope_stack: vec![(root_scope, root_is_block)],
+        test_depth: usize::from(attrs_are_test_only(&file.attrs)),
+        data: FileScanData {
+            scopes: vec![root_scope],
+            ..FileScanData::default()
+        },
+    };
+    walk.visit_file(file);
+    walk.data
+}
+
+struct FileScopeWalk<'a> {
+    graph: &'a mut ScopeGraph,
+    scope_stack: Vec<(ScopeId, bool)>,
+    test_depth: usize,
+    data: FileScanData,
+}
+
+impl FileScopeWalk<'_> {
+    fn current_scope(&self) -> (ScopeId, bool) {
+        *self.scope_stack.last().expect("scope stack non-empty")
     }
-    .visit_file(&file);
-    (idents, paths)
+
+    fn in_test(&self) -> bool {
+        self.test_depth > 0
+    }
+
+    fn record_scoped_use(&mut self, scope: ScopeId, item: ScopedUseItem) {
+        self.data.paths.push((scope, item.raw_path.clone()));
+        let Some(target) = self.graph.raw_to_target(scope, &item.raw_path) else {
+            return;
+        };
+        if item.glob {
+            self.graph.add_glob(scope, target, item.vis);
+        } else if let Some(name) = item.binding {
+            if !is_self_item_import_segs(&name, &item.raw_path.segments) {
+                self.graph.add_binding(scope, name, target, item.vis);
+            }
+        }
+    }
+
+    fn record_scoped_extern(
+        &mut self,
+        scope: ScopeId,
+        is_block: bool,
+        alias: String,
+        name: String,
+        vis: ScopeVis,
+    ) {
+        self.data.paths.push((
+            scope,
+            ScopedRawPath {
+                leading_colon: false,
+                segments: vec![name.clone()],
+            },
+        ));
+        if alias == "_" {
+            return;
+        }
+        let target = if name == "self" {
+            TargetPath::Internal(Vec::new())
+        } else {
+            TargetPath::External(vec![name.clone()])
+        };
+        if !is_self_item_import_segs(&alias, std::slice::from_ref(&name)) {
+            let is_crate_root = !is_block && self.graph.scopes[scope].module_path.is_empty();
+            if is_crate_root {
+                self.graph
+                    .extern_prelude
+                    .entry(alias.clone())
+                    .or_default()
+                    .insert(target.clone());
+            }
+            self.graph.add_binding(scope, alias, target, vis);
+        }
+    }
+
+    fn visit_token_stream_items(&mut self, tokens: TokenStream, collect_includes: bool) {
+        let (scope, is_block) = self.current_scope();
+        let mod_path = self.graph.scopes[scope].module_path.clone();
+        let block_owner = is_block.then_some(scope);
+
+        let mut uses = Vec::new();
+        collect_scoped_uses_in_tokens(tokens.clone(), &mod_path, block_owner, &mut uses);
+        for item in uses {
+            self.record_scoped_use(scope, item);
+        }
+
+        let mut externs = Vec::new();
+        collect_scoped_externs_in_tokens(tokens.clone(), &mod_path, block_owner, &mut externs);
+        for (alias, name, vis) in externs {
+            self.record_scoped_extern(scope, is_block, alias, name, vis);
+        }
+
+        collect_mod_decls_in_tokens(tokens.clone(), scope, &mod_path, block_owner, self.graph);
+        collect_scoped_paths_in_tokens(tokens.clone(), scope, &mut self.data.paths);
+        if collect_includes {
+            collect_include_calls_in_tokens(
+                tokens,
+                scope,
+                &mod_path,
+                self.in_test(),
+                &mut self.data.include_calls,
+            );
+        }
+    }
 }
 
-struct PathWalk<'a> {
-    idents: &'a mut Vec<String>,
-    paths: &'a mut Vec<Vec<String>>,
-}
-
-impl Visit<'_> for PathWalk<'_> {
+impl Visit<'_> for FileScopeWalk<'_> {
     fn visit_attribute(&mut self, attr: &Attribute) {
         if path_is(attr.path(), "doc") {
             return;
@@ -2029,120 +2865,380 @@ impl Visit<'_> for PathWalk<'_> {
                 return;
             }
         }
-        collect_paths_in_tokens(list.tokens.clone(), self.idents, self.paths);
+        let (scope, _) = self.current_scope();
+        collect_scoped_paths_in_tokens(list.tokens.clone(), scope, &mut self.data.paths);
         visit::visit_meta_list(self, list);
+    }
+
+    fn visit_item(&mut self, item: &Item) {
+        let entered_test = attrs_are_test_only(&item_attrs(item));
+        if entered_test {
+            self.test_depth += 1;
+        }
+        match item {
+            Item::Verbatim(tokens) => {
+                let is_macro2 = tokens_define_macro2(tokens.clone());
+                if is_macro2 {
+                    let (scope, _) = self.current_scope();
+                    let mut has_mod = false;
+                    let mut macro_paths = Vec::new();
+                    scan_macro_def_tokens(tokens.clone(), &mut has_mod, &mut macro_paths);
+                    self.data.macro_defs.push(MacroDefCheck {
+                        scope,
+                        has_mod,
+                        macro_paths,
+                        in_test: self.in_test(),
+                    });
+                }
+                self.visit_token_stream_items(tokens.clone(), !is_macro2);
+            }
+            Item::Mod(item_mod) => {
+                for attr in &item_mod.attrs {
+                    self.visit_attribute(attr);
+                }
+                let name = unraw(&item_mod.ident);
+                let (scope, is_block) = self.current_scope();
+                self.data.paths.push((
+                    scope,
+                    ScopedRawPath {
+                        leading_colon: false,
+                        segments: vec![name.clone()],
+                    },
+                ));
+                let cur_mod = self.graph.scopes[scope].module_path.clone();
+                let vis = scope_vis_from_syn(&item_mod.vis, &cur_mod, is_block.then_some(scope));
+                if let Some((_, items)) = &item_mod.content {
+                    let child_scope = self.graph.add_inline_mod_scope(scope, &name, vis, is_block);
+                    self.data.scopes.push(child_scope);
+                    self.scope_stack.push((child_scope, false));
+                    for child in items {
+                        self.visit_item(child);
+                    }
+                    self.scope_stack.pop();
+                } else if !is_block {
+                    let mut child_mod = cur_mod;
+                    child_mod.push(name.clone());
+                    self.graph.ensure_module_scope(&child_mod);
+                    self.graph
+                        .add_binding(scope, name, TargetPath::Internal(child_mod), vis);
+                }
+            }
+            _ => visit::visit_item(self, item),
+        }
+        if entered_test {
+            self.test_depth -= 1;
+        }
+    }
+
+    fn visit_item_use(&mut self, item: &syn::ItemUse) {
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
+        let (scope, is_block) = self.current_scope();
+        let cur_mod = self.graph.scopes[scope].module_path.clone();
+        let vis = scope_vis_from_syn(&item.vis, &cur_mod, is_block.then_some(scope));
+        let mut uses = Vec::new();
+        collect_scoped_use_tree(
+            &item.tree,
+            &[],
+            item.leading_colon.is_some(),
+            &vis,
+            &mut uses,
+        );
+        for u in uses {
+            self.record_scoped_use(scope, u);
+        }
+    }
+
+    fn visit_item_extern_crate(&mut self, item: &syn::ItemExternCrate) {
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
+        let (scope, is_block) = self.current_scope();
+        let cur_mod = self.graph.scopes[scope].module_path.clone();
+        let vis = scope_vis_from_syn(&item.vis, &cur_mod, is_block.then_some(scope));
+        let name = unraw(&item.ident);
+        let alias = item
+            .rename
+            .as_ref()
+            .map(|(_, ident)| unraw(ident))
+            .unwrap_or_else(|| name.clone());
+        self.record_scoped_extern(scope, is_block, alias, name, vis);
+    }
+
+    fn visit_item_macro(&mut self, item: &syn::ItemMacro) {
+        if path_is(&item.mac.path, "macro_rules") {
+            for attr in &item.attrs {
+                self.visit_attribute(attr);
+            }
+            let (scope, _) = self.current_scope();
+            let mut has_mod = false;
+            let mut macro_paths = Vec::new();
+            scan_macro_def_tokens(item.mac.tokens.clone(), &mut has_mod, &mut macro_paths);
+            self.data.macro_defs.push(MacroDefCheck {
+                scope,
+                has_mod,
+                macro_paths,
+                in_test: self.in_test(),
+            });
+            self.visit_token_stream_items(item.mac.tokens.clone(), false);
+            return;
+        }
+        visit::visit_item_macro(self, item);
+    }
+
+    fn visit_macro(&mut self, mac: &Macro) {
+        let (scope, _) = self.current_scope();
+        let mod_path = self.graph.scopes[scope].module_path.clone();
+        let segments: Vec<String> = mac
+            .path
+            .segments
+            .iter()
+            .map(|seg| unraw(&seg.ident))
+            .collect();
+        self.data.include_calls.push(IncludeMacroCall {
+            scope,
+            mod_path,
+            path: ScopedRawPath {
+                leading_colon: mac.path.leading_colon.is_some(),
+                segments,
+            },
+            tokens: mac.tokens.clone(),
+            in_test: self.in_test(),
+        });
+        self.visit_token_stream_items(mac.tokens.clone(), true);
+        visit::visit_macro(self, mac);
+    }
+
+    fn visit_block(&mut self, block: &syn::Block) {
+        if block_may_declare_items(block) {
+            let (parent, _) = self.current_scope();
+            let block_scope = self.graph.add_block_scope(parent);
+            self.data.scopes.push(block_scope);
+            self.scope_stack.push((block_scope, true));
+            visit::visit_block(self, block);
+            self.scope_stack.pop();
+        } else {
+            visit::visit_block(self, block);
+        }
     }
 
     fn visit_path(&mut self, path: &syn::Path) {
         let segments: Vec<String> = path.segments.iter().map(|seg| unraw(&seg.ident)).collect();
-        if let Some(first) = segments.first() {
-            self.idents.push(first.clone());
+        if !segments.is_empty() {
+            let (scope, _) = self.current_scope();
+            self.data.paths.push((
+                scope,
+                ScopedRawPath {
+                    leading_colon: path.leading_colon.is_some(),
+                    segments,
+                },
+            ));
         }
-        if segments.len() > 1 {
-            self.paths.push(segments);
+        for seg in &path.segments {
+            self.visit_path_arguments(&seg.arguments);
         }
-        visit::visit_path(self, path);
     }
 
     fn visit_ident(&mut self, ident: &proc_macro2::Ident) {
-        self.idents.push(unraw(ident));
-    }
-
-    fn visit_macro(&mut self, mac: &Macro) {
-        collect_paths_in_tokens(mac.tokens.clone(), self.idents, self.paths);
-        visit::visit_macro(self, mac);
-    }
-
-    fn visit_item(&mut self, item: &Item) {
-        if let Item::Verbatim(tokens) = item {
-            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
-        }
-        visit::visit_item(self, item);
+        let (scope, _) = self.current_scope();
+        self.data.paths.push((
+            scope,
+            ScopedRawPath {
+                leading_colon: false,
+                segments: vec![unraw(ident)],
+            },
+        ));
     }
 
     fn visit_impl_item(&mut self, item: &ImplItem) {
+        let entered_test = attrs_are_test_only(&impl_item_attrs(item));
+        if entered_test {
+            self.test_depth += 1;
+        }
         if let ImplItem::Verbatim(tokens) = item {
-            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+            self.visit_token_stream_items(tokens.clone(), true);
         }
         visit::visit_impl_item(self, item);
+        if entered_test {
+            self.test_depth -= 1;
+        }
     }
 
     fn visit_trait_item(&mut self, item: &TraitItem) {
+        let entered_test = attrs_are_test_only(&trait_item_attrs(item));
+        if entered_test {
+            self.test_depth += 1;
+        }
         if let TraitItem::Verbatim(tokens) = item {
-            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+            self.visit_token_stream_items(tokens.clone(), true);
         }
         visit::visit_trait_item(self, item);
+        if entered_test {
+            self.test_depth -= 1;
+        }
     }
 
     fn visit_foreign_item(&mut self, item: &ForeignItem) {
+        let entered_test = attrs_are_test_only(&foreign_item_attrs(item));
+        if entered_test {
+            self.test_depth += 1;
+        }
         if let ForeignItem::Verbatim(tokens) = item {
-            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+            self.visit_token_stream_items(tokens.clone(), true);
         }
         visit::visit_foreign_item(self, item);
+        if entered_test {
+            self.test_depth -= 1;
+        }
+    }
+
+    fn visit_generic_param(&mut self, param: &syn::GenericParam) {
+        let entered_test = attrs_are_test_only(generic_param_attrs(param));
+        if entered_test {
+            self.test_depth += 1;
+        }
+        visit::visit_generic_param(self, param);
+        if entered_test {
+            self.test_depth -= 1;
+        }
+    }
+
+    fn visit_field(&mut self, field: &Field) {
+        let entered_test = attrs_are_test_only(&field.attrs);
+        if entered_test {
+            self.test_depth += 1;
+        }
+        visit::visit_field(self, field);
+        if entered_test {
+            self.test_depth -= 1;
+        }
+    }
+
+    fn visit_variant(&mut self, variant: &Variant) {
+        let entered_test = attrs_are_test_only(&variant.attrs);
+        if entered_test {
+            self.test_depth += 1;
+        }
+        visit::visit_variant(self, variant);
+        if entered_test {
+            self.test_depth -= 1;
+        }
+    }
+
+    fn visit_fn_arg(&mut self, arg: &FnArg) {
+        let entered_test = attrs_are_test_only(fn_arg_attrs(arg));
+        if entered_test {
+            self.test_depth += 1;
+        }
+        visit::visit_fn_arg(self, arg);
+        if entered_test {
+            self.test_depth -= 1;
+        }
+    }
+
+    fn visit_local(&mut self, local: &Local) {
+        let entered_test = attrs_are_test_only(&local.attrs);
+        if entered_test {
+            self.test_depth += 1;
+        }
+        visit::visit_local(self, local);
+        if entered_test {
+            self.test_depth -= 1;
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        let entered_test = match stmt {
+            Stmt::Macro(mac) => attrs_are_test_only(&mac.attrs),
+            Stmt::Expr(expr, _) => attrs_are_test_only(&expr_attrs(expr)),
+            _ => false,
+        };
+        if entered_test {
+            self.test_depth += 1;
+        }
+        visit::visit_stmt(self, stmt);
+        if entered_test {
+            self.test_depth -= 1;
+        }
+    }
+
+    fn visit_arm(&mut self, arm: &Arm) {
+        let entered_test = attrs_are_test_only(&arm.attrs);
+        if entered_test {
+            self.test_depth += 1;
+        }
+        visit::visit_arm(self, arm);
+        if entered_test {
+            self.test_depth -= 1;
+        }
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
+        let entered_test = attrs_are_test_only(&expr_attrs(expr));
+        if entered_test {
+            self.test_depth += 1;
+        }
         if let Expr::Verbatim(tokens) = expr {
-            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+            self.visit_token_stream_items(tokens.clone(), true);
         }
         visit::visit_expr(self, expr);
+        if entered_test {
+            self.test_depth -= 1;
+        }
     }
 
     fn visit_pat(&mut self, pat: &Pat) {
+        let entered_test = attrs_are_test_only(&pat_attrs(pat));
+        if entered_test {
+            self.test_depth += 1;
+        }
         if let Pat::Verbatim(tokens) = pat {
-            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+            let (scope, _) = self.current_scope();
+            collect_scoped_paths_in_tokens(tokens.clone(), scope, &mut self.data.paths);
         }
         visit::visit_pat(self, pat);
+        if entered_test {
+            self.test_depth -= 1;
+        }
     }
 
     fn visit_type(&mut self, ty: &syn::Type) {
         if let syn::Type::Verbatim(tokens) = ty {
-            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+            let (scope, _) = self.current_scope();
+            collect_scoped_paths_in_tokens(tokens.clone(), scope, &mut self.data.paths);
         }
         visit::visit_type(self, ty);
     }
 
     fn visit_type_param_bound(&mut self, bound: &syn::TypeParamBound) {
         if let syn::TypeParamBound::Verbatim(tokens) = bound {
-            collect_paths_in_tokens(tokens.clone(), self.idents, self.paths);
+            let (scope, _) = self.current_scope();
+            collect_scoped_paths_in_tokens(tokens.clone(), scope, &mut self.data.paths);
         }
         visit::visit_type_param_bound(self, bound);
     }
-}
 
-fn collect_paths_in_tokens(
-    tokens: TokenStream,
-    idents: &mut Vec<String>,
-    paths: &mut Vec<Vec<String>>,
-) {
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
-    let mut i = 0;
-    while i < trees.len() {
-        if let TokenTree::Group(group) = &trees[i] {
-            collect_paths_in_tokens(group.stream(), idents, paths);
+    fn visit_field_value(&mut self, field: &FieldValue) {
+        let entered_test = attrs_are_test_only(&field.attrs);
+        if entered_test {
+            self.test_depth += 1;
         }
-        if let TokenTree::Ident(ident) = &trees[i] {
-            idents.push(unraw(ident));
-            let mut segments = vec![unraw(ident)];
-            let mut j = i + 1;
-            while matches!(trees.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ':')
-                && matches!(trees.get(j + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
-            {
-                let Some(TokenTree::Ident(next)) = trees.get(j + 2) else {
-                    break;
-                };
-                let next_name = unraw(next);
-                idents.push(next_name.clone());
-                segments.push(next_name);
-                j += 3;
-            }
-            if segments.len() > 1 {
-                paths.push(segments);
-            }
-            i = j;
-            continue;
+        visit::visit_field_value(self, field);
+        if entered_test {
+            self.test_depth -= 1;
         }
-        i += 1;
+    }
+
+    fn visit_field_pat(&mut self, field: &FieldPat) {
+        let entered_test = attrs_are_test_only(&field.attrs);
+        if entered_test {
+            self.test_depth += 1;
+        }
+        visit::visit_field_pat(self, field);
+        if entered_test {
+            self.test_depth -= 1;
+        }
     }
 }
 

@@ -42,7 +42,10 @@ pub(super) struct CensusUseItem {
     pub(super) glob: bool,
 }
 
-pub(super) use syn_census::{resolve_target_bindings, resolved_paths, CensusBindings};
+pub(super) use syn_census::{
+    collect_file_scope_and_data, in_memory_file_links, inferred_mod_path, parse_census_file,
+    CensusBindings, FileScanData, ModPath, ResolvedScopeGraph, ScopeGraph,
+};
 
 pub(super) fn census_use_items(text: &str) -> Vec<CensusUseItem> {
     syn_census::census_use_items(text)
@@ -50,10 +53,6 @@ pub(super) fn census_use_items(text: &str) -> Vec<CensusUseItem> {
 
 pub(super) fn census_extern_crates(text: &str) -> Vec<(String, String)> {
     syn_census::census_extern_crates(text)
-}
-
-pub(super) fn census_idents_and_paths(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
-    syn_census::census_idents_and_paths(text)
 }
 
 /// A listed caller: the file, the function that makes the call, the call as a
@@ -1050,11 +1049,38 @@ fn is_standalone_target_path(path: &Path) -> bool {
         == Some("bin")
 }
 
+/// Walked production target sources together with their exact Rust module-,
+/// visibility-, and block-scoped alias graph and collected file paths.
+pub(super) struct WalkedTarget {
+    pub(super) sources: BTreeMap<String, String>,
+    pub(super) graph: ScopeGraph,
+    pub(super) file_scans: BTreeMap<String, Vec<FileScanData>>,
+}
+
+/// Walk one compiling target's production roots and retain its scoped alias
+/// graph (including explicit `#[path]` module bindings and spliced `include!`
+/// scopes) so networking tripwire scans preserve exact Rust module scope.
+pub(super) fn walk_production_target(base: &Path, roots: &[PathBuf]) -> WalkedTarget {
+    walk_crate_sources_detailed(base, roots, true)
+        .expect("production target walk returns WalkedTarget")
+}
+
 fn walk_crate_sources(
     base: &Path,
     roots: &[PathBuf],
     strip_tests: bool,
 ) -> BTreeMap<String, String> {
+    match walk_crate_sources_detailed(base, roots, strip_tests) {
+        Ok(target) => target.sources,
+        Err(declared) => declared,
+    }
+}
+
+fn walk_crate_sources_detailed(
+    base: &Path,
+    roots: &[PathBuf],
+    strip_tests: bool,
+) -> Result<WalkedTarget, BTreeMap<String, String>> {
     let base = fs::canonicalize(base).unwrap_or_else(|_| panic!("missing {}", base.display()));
     // Reject mixed-crate and multi-target root lists in the single-target
     // walker so include aliases stay scoped to one Rust compilation target.
@@ -1063,46 +1089,45 @@ fn walk_crate_sources(
     // `census_keeps_aliases_isolated_across_same_package_targets`.
     let mut crate_manifest: Option<Option<PathBuf>> = None;
     let mut distinct_roots: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut queue: Vec<(PathBuf, ModDir)> = roots
-        .iter()
-        .map(|root| {
-            let canonical =
-                fs::canonicalize(root).unwrap_or_else(|_| panic!("missing {}", root.display()));
-            distinct_roots.insert(canonical.clone());
-            let manifest = nearest_crate_manifest(&base, &canonical);
-            if let Some(expected) = &crate_manifest {
-                if expected != &manifest {
-                    panic!(
-                        "single-target census walk received roots from multiple crates: {:?} and {:?}",
-                        expected, manifest
-                    );
-                }
-            } else {
-                crate_manifest = Some(manifest);
+    let mut parsed_roots: Vec<(PathBuf, PathBuf, ModDir)> = Vec::new();
+    for root in roots {
+        let canonical =
+            fs::canonicalize(root).unwrap_or_else(|_| panic!("missing {}", root.display()));
+        distinct_roots.insert(canonical.clone());
+        let manifest = nearest_crate_manifest(&base, &canonical);
+        if let Some(expected) = &crate_manifest {
+            if expected != &manifest {
+                panic!(
+                    "single-target census walk received roots from multiple crates: {:?} and {:?}",
+                    expected, manifest
+                );
             }
-            let beside = matches!(
-                root.file_name().and_then(|name| name.to_str()),
-                Some("lib.rs" | "main.rs" | "mod.rs")
-            );
-            (
-                root.clone(),
-                if beside {
-                    ModDir::Beside
-                } else {
-                    ModDir::Either
-                },
-            )
-        })
-        .collect();
-    if distinct_roots.len() > 1 {
-        let mut target_roots: BTreeSet<PathBuf> = BTreeSet::new();
-        if let Some(Some(manifest_dir)) = &crate_manifest {
-            for target in discover_crate_production_roots(manifest_dir) {
-                if let Ok(canon) = fs::canonicalize(&target) {
-                    target_roots.insert(canon);
-                }
+        } else {
+            crate_manifest = Some(manifest);
+        }
+        let beside = matches!(
+            root.file_name().and_then(|name| name.to_str()),
+            Some("lib.rs" | "main.rs" | "mod.rs")
+        );
+        parsed_roots.push((
+            root.clone(),
+            canonical,
+            if beside {
+                ModDir::Beside
+            } else {
+                ModDir::Either
+            },
+        ));
+    }
+    let mut target_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(Some(manifest_dir)) = &crate_manifest {
+        for target in discover_crate_production_roots(manifest_dir) {
+            if let Ok(canon) = fs::canonicalize(&target) {
+                target_roots.insert(canon);
             }
         }
+    }
+    if distinct_roots.len() > 1 {
         let has_target_root = distinct_roots
             .iter()
             .any(|canon| target_roots.contains(canon) || is_standalone_target_path(canon))
@@ -1114,25 +1139,43 @@ fn walk_crate_sources(
             );
         }
     }
+
+    // Queue entries: (file path, module dir mode, explicit ScopeId for `include!`, ModPath).
+    let mut queue: Vec<(PathBuf, ModDir, Option<usize>, ModPath)> = parsed_roots
+        .into_iter()
+        .map(|(root, canon, kind)| {
+            let is_target_root = target_roots.contains(&canon)
+                || is_standalone_target_path(&canon)
+                || is_standalone_target_path(&root);
+            let mod_path = if is_target_root {
+                Vec::new()
+            } else {
+                canon
+                    .strip_prefix(&base)
+                    .ok()
+                    .map(|rel| inferred_mod_path(&rel.to_string_lossy()))
+                    .unwrap_or_default()
+            };
+            (root, kind, None, mod_path)
+        })
+        .collect();
+
     // Phase 1: walk production sources with `#[cfg(test)]` stripped so
     // test-only include aliases can never leak into production macro calls,
     // even during the declared-source walk. Deleting this phase separation
     // fails `census_excludes_test_only_generics_and_verbatim_items`.
     let mut prod_sources = BTreeMap::new();
-    let mut prod_raw_files: BTreeMap<String, (PathBuf, ModDir, String)> = BTreeMap::new();
-    let mut prod_files: BTreeMap<String, (PathBuf, syn::File)> = BTreeMap::new();
+    let mut prod_raw_mounts: Vec<(String, PathBuf, ModDir, ModPath, String)> = Vec::new();
+    let mut prod_mounts: Vec<(String, PathBuf, FileScanData)> = Vec::new();
+    let mut visited_mounts: BTreeSet<(PathBuf, usize)> = BTreeSet::new();
     let mut visited_paths = BTreeSet::new();
-    let mut prod_bindings = CensusBindings::new();
-    let mut prod_globs = BTreeSet::new();
-    let mut last_include_bindings: Option<CensusBindings> = None;
-    let mut checked_files = BTreeSet::new();
+    let mut prod_graph = ScopeGraph::new(&CensusBindings::new());
+    let mut last_include_graph: Option<ResolvedScopeGraph> = None;
+    let mut checked_mounts = BTreeSet::new();
     loop {
-        while let Some((path, kind)) = queue.pop() {
+        while let Some((path, kind, explicit_scope, mod_path)) = queue.pop() {
             let path =
                 fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
-            if !visited_paths.insert(path.clone()) {
-                continue;
-            }
             let Ok(relative) = path.strip_prefix(&base) else {
                 // Only test code may reach outside the census base: the
                 // completeness check needs nothing from there.
@@ -1141,45 +1184,53 @@ fn walk_crate_sources(
                 }
                 continue;
             };
-            let file = relative.to_string_lossy().replace('\\', "/");
-            if prod_sources.contains_key(&file) {
+            let scope_id =
+                explicit_scope.unwrap_or_else(|| prod_graph.ensure_module_scope(&mod_path));
+            if !visited_mounts.insert((path.clone(), scope_id)) {
                 continue;
             }
+            visited_paths.insert(path.clone());
+            let file = relative.to_string_lossy().replace('\\', "/");
             // A Windows checkout may use CRLF line endings; the census needles are LF.
             let raw = fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
                 .replace("\r\n", "\n");
             let text = without_test_items(&raw);
             let parsed = syn_census::parse_census_file(&text);
-            queue.extend(syn_census::mod_children(&path, kind, &parsed));
-            syn_census::collect_file_bindings(&parsed, &mut prod_bindings, &mut prod_globs);
-            prod_files.insert(file.clone(), (path.clone(), parsed));
-            if !strip_tests {
-                prod_raw_files.insert(file.clone(), (path, kind, raw));
+            for (child_path, child_kind, child_mod) in
+                syn_census::mod_children(&path, kind, &mod_path, &parsed)
+            {
+                queue.push((child_path, child_kind, None, child_mod));
             }
-            prod_sources.insert(file, text);
+            let scan = collect_file_scope_and_data(&parsed, scope_id, &mut prod_graph);
+            prod_mounts.push((file.clone(), path.clone(), scan));
+            if !strip_tests {
+                prod_raw_mounts.push((file.clone(), path, kind, mod_path, raw));
+            }
+            prod_sources.entry(file).or_insert(text);
         }
         // Resolve include aliases across all discovered production files in
-        // this crate using the same fixed-point resolver as the networking
-        // tripwire, then re-scan includes until both bindings and reached files
-        // settle. Deleting this crate-wide pass fails
-        // `production_sources_from_follows_qualified_and_reexported_include_aliases`.
-        let include_bindings = syn_census::resolve_include_bindings(&prod_bindings, &prod_globs);
-        if last_include_bindings.as_ref() != Some(&include_bindings) {
-            checked_files.clear();
-            last_include_bindings = Some(include_bindings.clone());
+        // this target using the scoped fixed-point resolver shared with the
+        // networking tripwire, then re-scan includes until both bindings and
+        // reached files settle. Deleting this pass fails
+        // `production_sources_from_follows_qualified_and_reexported_include_aliases`
+        // and `census_keeps_aliases_isolated_across_sibling_modules`.
+        let include_graph = syn_census::resolve_include_graph(&prod_graph);
+        if last_include_graph.as_ref() != Some(&include_graph) {
+            checked_mounts.clear();
+            last_include_graph = Some(include_graph.clone());
         }
-        for (file, (path, parsed)) in &prod_files {
-            if !checked_files.insert(file.clone()) {
+        for (idx, (_file, path, scan)) in prod_mounts.iter().enumerate() {
+            if !checked_mounts.insert(idx) {
                 continue;
             }
-            for (inc_path, inc_kind) in
-                syn_census::include_children(path, parsed, &include_bindings)
+            for (inc_path, inc_kind, inc_scope, inc_mod) in
+                syn_census::check_file_includes(path, scan, &include_graph, None)
             {
                 let canon = fs::canonicalize(&inc_path)
                     .unwrap_or_else(|_| panic!("missing {}", inc_path.display()));
-                if !visited_paths.contains(&canon) {
-                    queue.push((inc_path, inc_kind));
+                if !visited_mounts.contains(&(canon, inc_scope)) {
+                    queue.push((inc_path, inc_kind, Some(inc_scope), inc_mod));
                 }
             }
         }
@@ -1188,75 +1239,96 @@ fn walk_crate_sources(
         }
     }
     if strip_tests {
-        return prod_sources;
+        let mut file_scans: BTreeMap<String, Vec<FileScanData>> = BTreeMap::new();
+        for (file, _path, scan) in prod_mounts {
+            file_scans.entry(file).or_default().push(scan);
+        }
+        return Ok(WalkedTarget {
+            sources: prod_sources,
+            graph: prod_graph,
+            file_scans,
+        });
     }
 
     // Phase 2 (declared walk): extend the production set with modules and
-    // includes declared under `#[cfg(test)]`. Test-only include aliases apply
-    // only to `#[cfg(test)]` subtrees of production files and to test-only
-    // files, never to production code.
+    // includes declared under `#[cfg(test)]`. Test-only include aliases stay
+    // scoped to their own Rust module/block and apply only to `#[cfg(test)]`
+    // subtrees of production files and to test-only files, never to production
+    // code.
     let mut sources = BTreeMap::new();
-    let mut test_files: BTreeMap<String, (PathBuf, syn::File, bool)> = BTreeMap::new();
-    let mut all_bindings = prod_bindings;
-    let mut all_globs = prod_globs;
-    let mut test_queue: Vec<(PathBuf, ModDir)> = Vec::new();
-    for (file, (path, kind, raw)) in prod_raw_files {
+    let mut test_mounts: Vec<(PathBuf, FileScanData, bool)> = Vec::new();
+    let mut all_graph = ScopeGraph::new(&CensusBindings::new());
+    let mut visited_test_mounts: BTreeSet<(PathBuf, usize)> = BTreeSet::new();
+    let mut test_queue: Vec<(PathBuf, ModDir, Option<usize>, ModPath)> = Vec::new();
+    for (file, path, kind, mod_path, raw) in prod_raw_mounts {
         let parsed = syn_census::parse_census_file(&raw);
-        for (child_path, child_kind) in syn_census::mod_children(&path, kind, &parsed) {
+        for (child_path, child_kind, child_mod) in
+            syn_census::mod_children(&path, kind, &mod_path, &parsed)
+        {
             let canon = fs::canonicalize(&child_path)
                 .unwrap_or_else(|_| panic!("missing {}", child_path.display()));
             if !visited_paths.contains(&canon) {
-                test_queue.push((child_path, child_kind));
+                test_queue.push((child_path, child_kind, None, child_mod));
             }
         }
-        syn_census::collect_file_bindings(&parsed, &mut all_bindings, &mut all_globs);
-        test_files.insert(file.clone(), (path, parsed, false));
-        sources.insert(file, raw);
+        let scope_id = all_graph.ensure_module_scope(&mod_path);
+        visited_test_mounts.insert((path.clone(), scope_id));
+        let scan = collect_file_scope_and_data(&parsed, scope_id, &mut all_graph);
+        test_mounts.push((path, scan, false));
+        sources.entry(file).or_insert(raw);
     }
-    let mut last_all_include_bindings: Option<CensusBindings> = None;
-    let mut checked_test_files = BTreeSet::new();
+    let mut last_all_include_graph: Option<ResolvedScopeGraph> = None;
+    let mut checked_test_mounts = BTreeSet::new();
     loop {
-        while let Some((path, kind)) = test_queue.pop() {
+        while let Some((path, kind, explicit_scope, mod_path)) = test_queue.pop() {
             let path =
                 fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));
-            if !visited_paths.insert(path.clone()) {
-                continue;
-            }
             let Ok(relative) = path.strip_prefix(&base) else {
                 continue;
             };
-            let file = relative.to_string_lossy().replace('\\', "/");
-            if sources.contains_key(&file) {
+            let scope_id =
+                explicit_scope.unwrap_or_else(|| all_graph.ensure_module_scope(&mod_path));
+            if !visited_test_mounts.insert((path.clone(), scope_id)) {
                 continue;
             }
+            if !visited_paths.insert(path.clone()) && explicit_scope.is_none() {
+                continue;
+            }
+            let file = relative.to_string_lossy().replace('\\', "/");
             let raw = fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
                 .replace("\r\n", "\n");
             let parsed = syn_census::parse_census_file(&raw);
-            test_queue.extend(syn_census::mod_children(&path, kind, &parsed));
-            syn_census::collect_file_bindings(&parsed, &mut all_bindings, &mut all_globs);
-            test_files.insert(file.clone(), (path, parsed, true));
-            sources.insert(file, raw);
+            for (child_path, child_kind, child_mod) in
+                syn_census::mod_children(&path, kind, &mod_path, &parsed)
+            {
+                test_queue.push((child_path, child_kind, None, child_mod));
+            }
+            let scan = collect_file_scope_and_data(&parsed, scope_id, &mut all_graph);
+            test_mounts.push((path, scan, true));
+            sources.entry(file).or_insert(raw);
         }
-        let all_include_bindings = syn_census::resolve_include_bindings(&all_bindings, &all_globs);
-        if last_all_include_bindings.as_ref() != Some(&all_include_bindings) {
-            checked_test_files.clear();
-            last_all_include_bindings = Some(all_include_bindings.clone());
+        let all_include_graph = syn_census::resolve_include_graph(&all_graph);
+        if last_all_include_graph.as_ref() != Some(&all_include_graph) {
+            checked_test_mounts.clear();
+            last_all_include_graph = Some(all_include_graph.clone());
         }
-        for (file, (path, parsed, whole_file_is_test)) in &test_files {
-            if !checked_test_files.insert(file.clone()) {
+        for (idx, (path, scan, whole_file_is_test)) in test_mounts.iter().enumerate() {
+            if !checked_test_mounts.insert(idx) {
                 continue;
             }
-            let children = if *whole_file_is_test {
-                syn_census::include_children(path, parsed, &all_include_bindings)
+            let filter = if *whole_file_is_test {
+                None
             } else {
-                syn_census::test_only_include_children(path, parsed, &all_include_bindings)
+                Some(true)
             };
-            for (inc_path, inc_kind) in children {
+            for (inc_path, inc_kind, inc_scope, inc_mod) in
+                syn_census::check_file_includes(path, scan, &all_include_graph, filter)
+            {
                 let canon = fs::canonicalize(&inc_path)
                     .unwrap_or_else(|_| panic!("missing {}", inc_path.display()));
-                if !visited_paths.contains(&canon) {
-                    test_queue.push((inc_path, inc_kind));
+                if !visited_test_mounts.contains(&(canon, inc_scope)) {
+                    test_queue.push((inc_path, inc_kind, Some(inc_scope), inc_mod));
                 }
             }
         }
@@ -1264,7 +1336,7 @@ fn walk_crate_sources(
             break;
         }
     }
-    sources
+    Err(sources)
 }
 
 /// A map of every file each crate compiles for production, keyed from the
