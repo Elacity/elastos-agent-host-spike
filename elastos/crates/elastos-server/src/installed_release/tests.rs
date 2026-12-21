@@ -163,6 +163,24 @@ fn installed_host_only_component_starts_with_unrelated_capsule_folders() {
     }
 }
 
+#[test]
+fn chain_restart_requires_a_member_even_with_a_signed_host_binary() {
+    let (home, binary, marker) = native_executable_fixture("chain-provider", true);
+    let pin = crate::binaries::checked_native_provider_with_data_dir(&home.data, &binary);
+    let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+        "../../../../../capsules/chain-provider/capsule.json"
+    ))
+    .unwrap();
+    let error = pin
+        .recheck_chain_restart(&home.data, &manifest.authority.unwrap())
+        .unwrap_err();
+    assert!(
+        error.contains("requires a signed chain-provider capsule member"),
+        "{error}"
+    );
+    assert!(!marker.exists());
+}
+
 fn shell_capsule_fixture() -> (Fixture, std::path::PathBuf, std::path::PathBuf) {
     let (mut fixture, binary, marker) = start_fixture();
     let folder = fixture.data.join("capsules/shell");

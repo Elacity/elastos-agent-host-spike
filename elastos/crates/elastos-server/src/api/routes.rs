@@ -10831,6 +10831,7 @@ pub(crate) mod tests {
             manifest.requires.push(elastos_common::CapsuleRequirement {
                 name: "dep".into(),
                 kind: elastos_common::RequirementKind::Capsule,
+                cid: None,
             });
             let seed = [0x44; 32];
             sign_capsule(

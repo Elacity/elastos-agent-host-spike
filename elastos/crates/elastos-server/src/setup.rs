@@ -1407,6 +1407,37 @@ fn checked_installed_component_start(
     name: &str,
     path: &Path,
 ) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
+    checked_native_snapshot(data_dir, name, path).map(|(pin, _)| pin)
+}
+
+#[cfg(unix)]
+pub(crate) fn check_chain_restart(
+    data: &Path,
+    path: &Path,
+    authority: &elastos_common::ProviderAuthority,
+) -> Result<elastos_runtime::provider::CheckedExecutable, String> {
+    let (pin, member) = checked_native_snapshot(data, "chain-provider", path)
+        .map_err(|error| format!("chain restart admission refused: {error:#}"))?;
+    let bytes = member.ok_or("chain restart requires a signed chain-provider capsule member")?;
+    let manifest: elastos_common::CapsuleManifest =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    manifest.validate()?;
+    if manifest.name != "chain-provider" || manifest.authority.as_ref() != Some(authority) {
+        return Err("chain restart authority differs from the original authority".into());
+    }
+    Ok(pin)
+}
+
+/// Bind both the executable and any capsule manifest to one signed release read.
+#[cfg(unix)]
+fn checked_native_snapshot(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+) -> anyhow::Result<(
+    elastos_runtime::provider::CheckedExecutable,
+    Option<Vec<u8>>,
+)> {
     let source = installed_release_source(data_dir)?.ok_or_else(|| {
         if name.ends_with("-provider") {
             anyhow::anyhow!("No trusted source configured. {name} requires a signed release.")
@@ -1422,7 +1453,7 @@ fn checked_installed_component_start(
         file_matches_checksum(&path, &checksum)?,
         "installed executable differs from signed release digest"
     );
-    admit_installed_native_component(
+    let member = admit_installed_native_component(
         data_dir,
         name,
         &path,
@@ -1431,7 +1462,7 @@ fn checked_installed_component_start(
     let checked = elastos_runtime::provider::CheckedExecutable::pinned(&path, &checksum)
         .map_err(anyhow::Error::msg)?
         .with_home_data_dir(data_dir);
-    Ok(checked)
+    Ok((checked, member))
 }
 
 fn verify_installed_component_with_entry(
