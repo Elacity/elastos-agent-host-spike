@@ -699,7 +699,8 @@ done
 # Compile under the remaining wall clock, then bound the start. `send_raw`
 # waits forever when a helper never answers. Nested deadlines, inner first:
 # the host-test runner is 180s with --kill-after=5s; the start timeout is
-# 600s with --kill-after=20s; both sit inside the 39m step wall clock.
+# 600s with --kill-after=20s. Each host command gets at most 39m of the
+# remaining 64m script budget, inside the 65m step and 90m job.
 # `timeout` signals the cargo process group, and a deadline here also kills
 # the command's whole session, so a wedged test cannot outlive this bound.
 log="$(mktemp)"
@@ -715,14 +716,27 @@ status=0
   # including synchronous launch and reap calls a Tokio timer cannot interrupt.
   host="$(rustc -vV | awk '/^host: / {print $2}' | tr '[:lower:]-' '[:upper:]_')"
   export "CARGO_TARGET_${host:?missing Rust host}_RUNNER=timeout --verbose --kill-after=5s $limit"
+  # The test profile inherits opt-level 1 for dependencies from profile.dev.
+  # On ARM64, skip that work even on a cache miss. Both host calls need
+  # identical options so the bounded start reuses the just-built test.
+  set --
+  if [[ "$target" == aarch64-unknown-linux-musl ]]; then
+    set -- --config 'profile.test.package."*".opt-level=0'
+  fi
   echo "musl helper fence: building host test ($limit execution limit)"
   # The caller captures this subshell's status with ||, so errexit is inactive.
+  compile_started=$SECONDS
+  compile_status=0
   run_with_budget 39m "host test compile for $target" \
-    cargo test --locked -p elastos-server --lib --no-run || exit $?
+    cargo test --locked -p elastos-server --lib "$@" --no-run || compile_status=$?
+  echo "musl helper fence: host test compile took $((SECONDS - compile_started))s (status $compile_status)"
+  if (( compile_status != 0 )); then
+    exit "$compile_status"
+  fi
   echo "musl helper fence: bounding the start at 600s" >&2
   run_with_budget 39m "host test compile and run for $target" \
     bash -c "$start_under" 600 \
-    cargo test --locked -p elastos-server --lib -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence
+    cargo test --locked -p elastos-server --lib "$@" -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence
 ) >"$log" 2>&1 || status=$?
 # A regular file, not a pipe: a rustc or helper left behind by a killed cargo
 # cannot hold this step open after its deadline. Show what was written.

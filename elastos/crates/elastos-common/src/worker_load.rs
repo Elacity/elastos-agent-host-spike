@@ -445,6 +445,7 @@ pub struct HomeRun {
 impl HomeRun {
     pub fn write_stop(&mut self, output: &mut impl Write) -> Result<(), WireError> {
         let seq = self.stop_seq.ok_or(WireError::Field("stop"))?;
+        // A failed write leaves the next reply in place so Home can drain it.
         if self.next.is_none() {
             return Err(WireError::Field("ended"));
         }
@@ -711,6 +712,85 @@ mod tests {
     }
 
     #[test]
+    fn write_run_selects_bus_v2_and_refuses_unknown_contracts_before_writing() {
+        let mut manifest = v1_manifest();
+        manifest.bus_contract = Some(crate::ELASTOS_BUS_V2_CONTRACT.into());
+        let mut frames = Vec::new();
+        ack().write_run(&mut frames, 1, &manifest).unwrap();
+        let run = read_frame(&mut frames.as_slice()).unwrap().unwrap();
+        assert_eq!(ack().run_bus(&run, 1).unwrap(), 2);
+
+        for contract in [Some("unknown".into()), None] {
+            manifest.bus_contract = contract;
+            frames.clear();
+            assert!(matches!(
+                ack().write_run(&mut frames, 1, &manifest),
+                Err(WireError::Field("bus"))
+            ));
+            assert!(frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn control_records_enforce_bus_and_sequence_bounds() {
+        let ack = ack();
+        let mut run = ack.control("run", 2);
+        for bus in [0, 3] {
+            run["bus"] = json!(bus);
+            assert!(matches!(screen(&run), Err(WireError::Field("run"))));
+        }
+        // With total = 2, Home can send one or two Load chunks.
+        for (op, first, last) in [
+            ("run", 2, 3),
+            ("stop", 3, 4),
+            ("guest_ready", 2, 2),
+            ("ended", 2, 3),
+        ] {
+            let mut record = ack.control(op, first);
+            match op {
+                "run" => record["bus"] = json!(1),
+                "ended" => record["outcome"] = json!("trapped"),
+                _ => {}
+            }
+            for seq in [first - 1, first, last, last + 1] {
+                record["seq"] = json!(seq);
+                assert_eq!(
+                    screen(&record).is_ok(),
+                    (first..=last).contains(&seq),
+                    "{record}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn returned_requires_guest_ready() {
+        let mut home = ack().write_run(&mut Vec::new(), 1, &v1_manifest()).unwrap();
+        let mut end = ack().control("ended", 2);
+        end["outcome"] = json!("returned");
+        assert!(matches!(
+            home.receive(&serde_json::to_vec(&end).unwrap()),
+            Err(WireError::Field("ended"))
+        ));
+    }
+
+    #[test]
+    fn home_refuses_its_own_controls_at_the_expected_reply_sequence() {
+        let mut frames = Vec::new();
+        let mut home = ack().write_run(&mut frames, 1, &v1_manifest()).unwrap();
+        home.write_stop(&mut frames).unwrap();
+        let mut frames = frames.as_slice();
+        let run = read_frame(&mut frames).unwrap().unwrap();
+        let stop = read_frame(&mut frames).unwrap().unwrap();
+        assert!(home.receive(&run).is_err());
+
+        let mut home = ack().write_run(&mut Vec::new(), 1, &v1_manifest()).unwrap();
+        let ready = serde_json::to_vec(&ack().control("guest_ready", 2)).unwrap();
+        assert_eq!(home.receive(&ready).unwrap(), Event::GuestReady);
+        assert!(home.receive(&stop).is_err());
+    }
+
+    #[test]
     fn home_binds_run_stop_and_terminal_replies() {
         let manifest = v1_manifest();
         let mut frames = Vec::new();
@@ -775,6 +855,42 @@ mod tests {
             before_ready.receive(&returned).unwrap(),
             Event::Ended(Outcome::Returned)
         );
+    }
+
+    #[test]
+    fn stop_write_error_keeps_the_next_reply() {
+        let mut home = ack().write_run(&mut Vec::new(), 2, &v1_manifest()).unwrap();
+        let error = home.write_stop(&mut BrokenWrite).unwrap_err();
+        assert!(
+            matches!(error, WireError::Io(ref io) if io.kind() == io::ErrorKind::BrokenPipe),
+            "stop write must report the I/O error, got {error:?}"
+        );
+        let ready = serde_json::to_vec(&ack().control("guest_ready", 2)).unwrap();
+        assert_eq!(home.receive(&ready).unwrap(), Event::GuestReady);
+        let mut end = ack().control("ended", 3);
+        end["outcome"] = json!("returned");
+        assert_eq!(
+            home.receive(&serde_json::to_vec(&end).unwrap()).unwrap(),
+            Event::Ended(Outcome::Returned)
+        );
+        let mut output = Vec::new();
+        assert!(matches!(
+            home.write_stop(&mut output),
+            Err(WireError::Field("ended"))
+        ));
+        assert!(output.is_empty());
+    }
+
+    struct BrokenWrite;
+
+    impl Write for BrokenWrite {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "worker exited"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
