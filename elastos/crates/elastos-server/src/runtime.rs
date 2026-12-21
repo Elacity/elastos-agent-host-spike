@@ -3521,6 +3521,10 @@ impl Runtime {
 
     async fn open_start(&self, agent_id: &str, data_dir: &Path) -> Result<StartStamp> {
         let epoch = self.start_epoch.lock().await;
+        #[cfg(unix)]
+        if crate::home_key_custody::locked(data_dir) {
+            return Err(ElastosError::InvalidManifest("home_locked".into()));
+        }
         let stamp = StartStamp {
             plane: epoch.plane,
             agent: epoch.agents.get(agent_id).copied().unwrap_or(0),
@@ -7034,6 +7038,22 @@ impl Runtime {
             marks.requested.insert(agent_id);
         }
         ticket.commit();
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn lock_active_home_state(&self) -> bool {
+        // One stop per active app in this snapshot. Release the registry
+        // before provider calls and attempt every stop even after a failure.
+        let snapshot = self.list_capsules().await;
+        let live = snapshot
+            .iter()
+            .filter(|row| row.ended_at.is_none() && row.principal.is_some());
+        futures_util::future::join_all(
+            live.map(|row| self.stop_capsule_with_reason(&row.id, "Home locked")),
+        )
+        .await
+        .into_iter()
+        .all(|stop| stop.is_ok_and(|end| end.is_none_or(|r| r.ended_at.is_some())))
     }
 
     /// Stop a capsule by its ID, with the reason `user`: the route without a

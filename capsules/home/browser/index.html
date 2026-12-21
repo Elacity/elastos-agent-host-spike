@@ -210,6 +210,15 @@
         </div>
       </section>
 
+      <dialog id="home-keys" class="home-prompt-card" aria-labelledby="keys-title">
+        <form method="dialog">
+          <h1 id="keys-title">Home keys</h1>
+          <label>Home passphrase <input type="password" required minlength="12" maxlength="128" autocomplete="off"></label>
+          <p role="status"></p>
+          <button class="home-prompt-button" disabled>Continue</button>
+          <button type="button" class="home-prompt-button home-prompt-button-secondary">Cancel</button>
+        </form>
+      </dialog>
       <dialog id="home-transaction" class="home-prompt-card" aria-labelledby="transaction-title">
         <h1 id="transaction-title">Continue to MetaMask?</h1>
         <p id="transaction-fields"></p>

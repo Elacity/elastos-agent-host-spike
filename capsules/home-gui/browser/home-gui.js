@@ -1199,6 +1199,7 @@ export function bindHomeGuiInteractions(options = {}) {
     toggleShortcutsOverlay();
   });
 
+  document.querySelector("#identity-menu-keys")?.addEventListener("click", () => options.homeKeys?.());
   document.querySelector("#identity-menu-lock")?.addEventListener("click", () => {
     homeGuiHostActions.requestHomeUnlock?.();
   });

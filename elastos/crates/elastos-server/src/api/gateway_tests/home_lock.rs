@@ -152,11 +152,16 @@ async fn wrap_keys_preserves_the_object_provider_key() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(text.contains("wrap-keys"), "{text}");
     assert!(!plain.with_extension("key.enc").exists());
+    let grant =
+        crate::auth::load_active_session_grant(dir, &owner.session_id, crate::auth::now_ts())
+            .unwrap();
+    let wallet = crate::auth::wallet_signin::tests::enabled_session_for_actor(dir, &grant);
+    let token = super::issue_home_launch_token_for_auth_grant(dir, "home", &wallet).unwrap();
     let (status, _) = send(
         dir,
         "POST",
         "/api/auth/home/wrap-keys",
-        Some(&owner.home_token),
+        Some(&token),
         Some(GOOD),
     )
     .await;
@@ -1070,4 +1075,84 @@ async fn stopped_gateway_refuses_all_key_changes_without_touching_the_next_vault
     }
     assert!(crate::HomeKeyVault::is_unlocked(dir));
     crate::HomeKeyVault::lock(dir);
+}
+
+#[tokio::test]
+async fn wire_u10_browser_wrap_requires_the_owner_passkey() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    let owner = passkey_authority(dir);
+    let plain = plain_key(dir);
+    crate::auth_state_files::write_secret_bytes_atomic(&plain, &[9; 32]).unwrap();
+    let wrap = "/api/auth/home/wrap-keys";
+    let (status, body) = send(dir, "POST", wrap, Some(&owner.home_token), Some(GOOD)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(plain.with_extension("key.enc").is_file());
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+}
+
+#[tokio::test]
+async fn wire_u10_lock_and_last_sign_out_stop_the_resident() {
+    use crate::runtime::tests::{people_runtime, wait_v2_status};
+    for action in ["/api/auth/home/lock", "/api/auth/sessions/sign-out"] {
+        let (runtime, home) = people_runtime().await;
+        let runtime = std::sync::Arc::new(runtime);
+        let dir = home.path();
+        prepare(dir);
+        unlock_phrase(dir);
+        let owner = passkey_authority(dir);
+        let folder = dir.join("people");
+        let person = crate::resource_bridge::BridgePrincipal::for_test(&owner.principal_id);
+        let id = runtime
+            .start_local_with_signer(&folder, vec![], Some(person), Some("people"), None)
+            .await
+            .unwrap()
+            .0
+            .id;
+        assert_eq!(
+            wait_v2_status(&runtime, id.as_str(), true).await.status,
+            "running"
+        );
+        crate::api::agent_plane::plant_retiring_runtime(dir, runtime.clone());
+        let (status, text) = send(dir, "POST", action, Some(&owner.home_token), None).await;
+        let row = runtime.get_capsule(id.as_str()).await.unwrap();
+        runtime.stop_capsule_by_id(id.as_str()).await.unwrap();
+        crate::api::agent_plane::release_idle_retiring(dir).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(row.status, "stopped", "{action}");
+        assert_eq!(row.cause.as_deref(), Some("stopped: Home locked"));
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    }
+}
+
+#[tokio::test]
+async fn wire_u10_unconfirmed_stop_stays_locked_and_refuses_launch() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    prepare(dir);
+    unlock_phrase(dir);
+    let owner = passkey_authority(dir);
+    std::fs::write(crate::runtime_control::home_runtime_coord_path(dir), b"{}").unwrap();
+    let token = Some(owner.home_token.as_str());
+    let (status, text) = send(dir, "POST", "/api/auth/home/lock", token, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        text,
+        "Home locked, but Runtime could not confirm that all apps stopped."
+    );
+    assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    for uri in [
+        "/api/apps/home/launch",
+        "/api/home/launch/content",
+        "/api/apps/home/launch/open",
+        "/api/apps/home/launch/resident",
+    ] {
+        let (status, text) = send(dir, "POST", uri, token, Some(r#"{"target":"people"}"#)).await;
+        assert_eq!(status, StatusCode::LOCKED, "{uri} {text}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["code"],
+            "home_locked"
+        );
+    }
 }

@@ -668,6 +668,45 @@ function handleHomeUiPreferenceMessage(event, context, data) {
     .catch((error) => replyToShellRequest(event, requestId, null, error));
 }
 
+async function manageHomeKeys() {
+  const dialog = document.querySelector("#home-keys");
+  if (dialog.open) return;
+  const form = dialog.querySelector("form"), field = form.querySelector("input");
+  const info = form.querySelector("p"), button = form.querySelector("button");
+  const current = createHomeAuthorityCheck();
+  const change = async (action, body) => {
+    if (!current()) return dialog.close();
+    button.disabled = true;
+    field.value = "";
+    try {
+      const response = await fetch("/api/auth/home/" + action, {
+        method: body ? "POST" : "GET", body: JSON.stringify(body), cache: "no-store", redirect: "error", signal: AbortSignal.timeout(60000),
+        headers: { "content-type": "application/json", "x-elastos-home-token": homeAuthorityToken },
+      });
+      if (!current() || !dialog.open) return;
+      if (!response.ok) {
+        info.textContent = response.status === 403 ? "Sign in with the owner passkey." : await response.text();
+        button.disabled = !body || response.status === 403;
+        return;
+      }
+      const { locked, kek_backend } = await response.json();
+      if (body) return reloadHomeShellHost();
+      const setup = kek_backend === "legacy-plaintext";
+      if (!setup && kek_backend !== "passphrase-argon2id") return void (info.textContent = "Home keys are unavailable.");
+      field.parentElement.hidden = field.disabled = !setup && !locked;
+      info.textContent = setup ? "Set a passphrase of 12 to 128 characters. Home will lock." : locked ? "Home is locked." : "Locking Home stops running apps.";
+      button.textContent = setup ? "Set passphrase" : locked ? "Unlock Home" : "Lock Home";
+      button.disabled = false;
+      form.onsubmit = e => { e.preventDefault(); void change(setup ? "wrap-keys" : locked ? "unlock" : "lock", field.disabled ? {} : { passphrase: field.value }); };
+      (field.disabled ? button : field).focus();
+    } catch { info.textContent = "Home did not respond. Reopen Home keys to check its state."; }
+  };
+  form.querySelector('[type="button"]').onclick = () => dialog.close();
+  dialog.onclose = () => { form.reset(); form.onsubmit = null; };
+  dialog.showModal();
+  await change("lock-status");
+}
+
 async function showHostAuthGate(options = {}) {
   enterHostAuthGate();
   const personName = options?.preserveSignedProfileLabel ? currentSignedProfileDisplayName() : "";
@@ -2196,6 +2235,10 @@ window.addEventListener("message", (event) => {
       return;
     }
     replyToShellRequest(event, requestId, true);
+    if (data.vault === true && context.targetId === HOME_GUI_SHELL_ID) {
+      void manageHomeKeys();
+      return;
+    }
     showHostAuthGate({
       presentation: "prompt",
       preserveSignedProfileLabel: true,

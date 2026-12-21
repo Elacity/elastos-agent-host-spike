@@ -412,6 +412,22 @@ pub(super) async fn gateway_admission(
             Err(_) => return refused(),
         }
     }
+    #[cfg(unix)]
+    if matches!(
+        path,
+        "/api/home/launch/content"
+            | "/api/apps/home/launch/open"
+            | "/api/apps/home/launch/resident"
+    ) && crate::home_key_custody::locked(&state.data_dir)
+    {
+        return (
+            StatusCode::LOCKED,
+            Json(serde_json::json!({
+                "code":"home_locked", "error":"Unlock Home to open an app."
+            })),
+        )
+            .into_response();
+    }
     if (sign_in || home_keys) && method == Method::POST {
         let peer = request
             .extensions()

@@ -39,13 +39,58 @@ impl KeyTasks {
         // receiver drops, so the final lock follows the last signed change.
         self.0.send_replace(true);
         self.0.closed().await;
-        if custody::lock_and_record(dir, None, "gateway shutdown").is_err() {
-            tracing::warn!("Home locked but its shutdown audit record could not be saved");
+        let home = dir.to_owned();
+        let close = move || custody::lock_and_record(&home, None, "gateway shutdown");
+        if !matches!(tokio::task::spawn_blocking(close).await, Ok(Ok(()))) {
+            tracing::warn!("Home shutdown could not confirm all stops and the lock audit");
         }
     }
 }
 
 const STOPPING: &str = "The Home gateway is shutting down";
+const STOP_FAILED: &str = "Home locked, but Runtime could not confirm that all apps stopped.";
+
+// Only the shell session middleware admits this internal Runtime request.
+pub(super) async fn lock_residents(
+    Extension(runtime): Extension<std::sync::Arc<crate::runtime::Runtime>>,
+) -> StatusCode {
+    if runtime.lock_active_home_state().await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+pub(crate) async fn stop_managed(dir: &Path) -> Result<()> {
+    use crate::runtime_control::{home_runtime_coord_path, RUNTIME_KIND_MANAGED_HOME};
+    if !home_runtime_coord_path(dir).try_exists()? {
+        return Ok(());
+    }
+    let coords = gateway::load_live_runtime_coords(dir)
+        .await
+        .context(STOP_FAILED)?;
+    anyhow::ensure!(
+        coords.runtime_kind == RUNTIME_KIND_MANAGED_HOME,
+        STOP_FAILED
+    );
+    // The child waits up to 40 s for an activation. The HTTP deadline is
+    // 45 s. The CLI gives the complete lock request 60 s.
+    let client = crate::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(45))
+        .build()?;
+    let (url, secret) = (&coords.api_url, &coords.attach_secret);
+    let token = gateway::gateway_attach_runtime_token(&client, url, secret, "shell").await?;
+    let response = client
+        .post(format!("{url}/api/capsules/lock-home"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    anyhow::ensure!(response.status() == StatusCode::NO_CONTENT, STOP_FAILED);
+    Ok(())
+}
+
 const LOCK_AUDIT_FAILED: &str = "Home locked, but its audit record could not be saved";
 const OWNER_REQUIRED: &str = "A signed-in Home owner is required";
 const NO_PLAINTEXT: &str = "This Home has no plaintext recovery key to wrap";
@@ -67,6 +112,7 @@ pub fn is_displayable_home_lock_error(text: &str) -> bool {
             | LENGTH
             | FAILED
             | STOPPING
+            | STOP_FAILED
             | LOCK_AUDIT_FAILED
             | CHECK_FAILED
             | PASSPHRASE_UNLOCK_DISABLED
@@ -113,7 +159,7 @@ pub(in crate::api) fn owner_session(
             && principal.kind == auth::PrincipalKind::Human
             && principal.retired_at.is_none()
             && auth::is_admin(&principal)
-            && (!wrap || cli)
+            && (!wrap || !proof.starts_with("proof:signin-wallet:"))
             && (auth::active_passkey(&principal)
                 || (!cli && proof.starts_with("proof:signin-wallet:"))),
         OWNER_REQUIRED
@@ -152,10 +198,15 @@ pub(crate) async fn lock(
             let Ok(owner) = owner_session(&dir, &headers, false) else {
                 return (StatusCode::FORBIDDEN, OWNER_REQUIRED).into_response();
             };
-            if custody::lock_and_record(&dir, Some(owner.principal_id()), "owner locked home")
-                .is_err()
+            if let Err(error) =
+                custody::lock_and_record(&dir, Some(owner.principal_id()), "owner locked home")
             {
-                return (StatusCode::SERVICE_UNAVAILABLE, LOCK_AUDIT_FAILED).into_response();
+                let message = if error.is::<custody::StopFailed>() {
+                    STOP_FAILED
+                } else {
+                    LOCK_AUDIT_FAILED
+                };
+                return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
             }
             status_response(&dir)
         })
@@ -209,6 +260,9 @@ fn change_keys(
 }
 
 fn refusal(error: anyhow::Error) -> Response {
+    if error.is::<custody::StopFailed>() {
+        return (StatusCode::SERVICE_UNAVAILABLE, STOP_FAILED).into_response();
+    }
     if error.is::<custody::HomePassphraseMismatch>() {
         return (StatusCode::UNAUTHORIZED, FAILED).into_response();
     }

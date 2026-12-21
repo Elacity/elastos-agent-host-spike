@@ -551,6 +551,11 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         capsule_mgmt_routes =
             capsule_mgmt_routes.route("/api/capsules/stop-agent", post(routes::stop_agent_session));
     }
+    #[cfg(unix)]
+    let capsule_mgmt_routes = capsule_mgmt_routes.route(
+        "/api/capsules/lock-home",
+        post(super::home_lock_gateway::lock_residents),
+    );
     let capsule_mgmt_routes = capsule_mgmt_routes
         .route("/api/capsules/:id", delete(routes::stop_capsule))
         .route("/api/launch/open", post(routes::open_launch))

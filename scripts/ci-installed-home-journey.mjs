@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { withBrowserLaunchRecovery } from "./lib/browser-launch-recovery.mjs";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { appendFileSync, readFileSync, statfsSync, writeFileSync, renameSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, readdirSync, readFileSync, statfsSync, writeFileSync, renameSync } from "node:fs";
+import { basename, join } from "node:path";
 import { applyRunEventsPage, terminalOutputText } from "../capsules/assistant/browser/model-contract.js";
 import { assertJourneyEqual, publicJourneyFailure } from "./ci-installed-home-failure.mjs";
 import { stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
@@ -417,6 +418,63 @@ function observeDisk() {
 async function app(target) {
   return openInstalledApp(page, target);
 }
+async function checkHomeLock(owner) {
+  const read = path => JSON.parse(readFileSync(join(data, path)));
+  assert(owner);
+  const call = async (path, body, token = owner, expected = 200) => {
+    const response = await page.request.fetch(base + "/api/" + path, {
+      method: body ? "POST" : "GET", data: body, maxRedirects: 0, timeout: 60000,
+      headers: { ...(token === owner ? { origin: base, referer: base + "/home/", "sec-fetch-site": "same-origin" } : { origin: "null" }), "x-elastos-home-token": token },
+    });
+    assert.equal(response.status(), expected, path);
+    return expected === 200 ? response.json() : response.text();
+  };
+  const key = { passphrase: randomBytes(12).toString("base64") };
+  assert.equal((await call("auth/home/wrap-keys", key)).locked, true);
+  assert.equal((await call("auth/home/unlock", key)).locked, false);
+  const launch = target => call("apps/home/launch", { target });
+  const wallet = new URL((await launch("wallet")).route, base);
+  const token = new URLSearchParams(wallet.hash.slice(1)).get("home_token");
+  assert(token);
+  const managed = status => call("apps/wallet/wallet/managed", { chain_namespace: "eip155:1" }, token, status);
+  const account = (await managed(200)).accounts[0].address;
+  assert(account);
+  await call("apps/home/state", { layout: { desktopIconsVisible: false } });
+  const layout = async () => (await call("apps/home/summary")).browser_state.layout;
+  assert.equal((await layout()).desktopIconsVisible, false);
+  assert((await launch("documents")).capsule_id, "Documents launch accepted");
+  const { api_url, attach_secret } = read("home-runtime-coords.json");
+  const runtime = new URL(api_url);
+  assert(runtime.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(runtime.hostname));
+  const api = runtime.origin;
+  const shell = await page.request.post(api + "/api/auth/attach", {
+    data: { secret: attach_secret, scope: "shell" }, maxRedirects: 0,
+  });
+  const headers = { authorization: "Bearer " + (await shell.json()).token };
+  const rows = async () => (await (await page.request.get(api + "/api/capsules", { headers, maxRedirects: 0 })).json()).capsules;
+  const resident = (await rows()).find(r => r.name === "documents" && ["running", "starting"].includes(r.status));
+  assert(resident, "Documents has a live activation");
+  assert.equal((await call("auth/home/lock", {})).locked, true);
+  const status = await call("auth/home/lock-status");
+  assert.equal(status.locked, true);
+  await page.frameLocator("#active-shell-frame").locator("#identity-menu-keys").evaluate(button => button.click());
+  await page.locator("#home-keys").getByRole("button", { name: "Unlock Home" }).waitFor({ timeout: 10000 });
+  await page.locator("#home-keys").getByRole("button", { name: "Cancel" }).click();
+  assert.equal(status.legacy_plaintext_keys_present, false);
+  const stopped = (await rows()).find(r => r.id === resident.id);
+  assert.deepEqual([stopped?.status, stopped?.cause], ["stopped", "stopped: Home locked"]);
+  assert.equal(await managed(409), "Unlock Home first.");
+  assert.equal(await layout(), null);
+  assert.equal(read("vault/wallet-key.enc").key_purpose, "wallet-storage");
+  assert(!readdirSync(data, { recursive: true }).some(p => ["wallet-key.hex", "recovery-archive.key"].includes(basename(p))));
+  assert(read("ElastOS/System/Auth/auth-state.json").audit.some(e => e.event_type === "auth.setup_key.destroyed" && e.signature));
+  assert.equal((await call("auth/home/unlock", key)).locked, false);
+  assert.equal((await managed(200)).accounts[0].address, account);
+  assert.equal((await layout()).desktopIconsVisible, false);
+  assert((await launch("documents")).capsule_id, "Documents launch accepted");
+  assert((await rows()).some(r => r.name === "documents" && r.id !== resident.id && ["running", "starting"].includes(r.status)));
+  console.log("Home lock stopped Documents and withheld Wallet and layout. Unlock restored access.");
+}
 async function projection(frame, path) {
   return frame.evaluate(async path => {
     const token = new URLSearchParams(location.hash.slice(1)).get("home_token");
@@ -463,6 +521,11 @@ try {
   await page.screenshot({ path: join(evidence, "home-phone.png"), fullPage: true });
   results.home_screenshots = "passed";
   await resizeInstalledHome(page, { width: 1440, height: 900 });
+  if (process.env.ELASTOS_TEST_HOME_LOCK === "1") {
+    stage = "home_lock";
+    await checkHomeLock((await (await completed).json()).home_token);
+    results.home_lock = "passed";
+  }
   stage = "model_package_admission";
   const marketplace = await app("marketplace");
   const initialCatalog = await projection(marketplace, "/api/capsules/catalog");

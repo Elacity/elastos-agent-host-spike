@@ -1149,7 +1149,11 @@ pub async fn revoke_session(
                 let _ = crate::auth::revoke_session_grant(&state.data_dir, &session_id, now);
             }
             #[cfg(unix)]
-            crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
+            crate::home_key_custody::recheck_sessions(
+                &state.data_dir,
+                Some(context.principal_id()),
+            )
+            .await;
             let _ = crate::auth::append_audit_event(
                 &auth_data_dir,
                 audit_event(AuditEventInput {
@@ -1181,6 +1185,8 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
     let secure = super::gateway::request_uses_tls(&headers);
     let mut http_response = match sign_out_session_inner(&state, &headers) {
         Ok((response, principal)) => {
+            #[cfg(unix)]
+            crate::home_key_custody::recheck_sessions(&state.data_dir, Some(&principal)).await;
             super::gateway::drop_frame_shells_for(&principal).await;
             match super::gateway::retire_inactive_walletconnect_attempts(&state).await {
                 Ok(()) => Json(response).into_response(),
@@ -1219,8 +1225,6 @@ fn sign_out_session_inner(
             ..AuditEventInput::default()
         }),
     );
-    #[cfg(unix)]
-    crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
     let response = AuthRevokeResponse {
         status: "signed_out".to_string(),
         session_id: context.session_id().to_string(),
@@ -1637,7 +1641,7 @@ async fn passkey_revoke_scoped_inner(
     drop(gate);
     drop(manager);
     #[cfg(unix)]
-    crate::home_key_custody::check_sessions(&state.data_dir, Some(context.principal_id()));
+    crate::home_key_custody::recheck_sessions(&state.data_dir, Some(context.principal_id())).await;
     // The revocation is committed: the revoked person's cached frame shells go
     // now, before any later step that can fail returns its error.
     super::gateway::drop_frame_shells_for(&revoked.principal_id).await;

@@ -377,29 +377,74 @@ fn active_owner(dir: &Path, unlocked_by: Option<(String, u64)>) -> Result<bool> 
     Ok(false)
 }
 
+pub(crate) fn locked(dir: &Path) -> bool {
+    !crate::api::home_lock_gateway::home_lock_status(dir).is_ok_and(|s| !s.locked)
+}
+
+#[derive(Debug)]
+pub(crate) struct StopFailed;
+impl std::error::Error for StopFailed {}
+impl std::fmt::Display for StopFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Home could not confirm all app stops")
+    }
+}
+
+// Called on a blocking worker after releasing the Home lifecycle guard.
+// The epoch gate invalidates in-flight agent registrations before the snapshot.
+// The hold carries a flag only. No vault or registry mutex spans an await.
+fn stop_apps(dir: &Path) -> Result<()> {
+    use crate::api::{agent_plane, home_lock_gateway};
+    let managed = crate::runtime_control::home_runtime_coord_path(dir)
+        .try_exists()
+        .unwrap_or(true);
+    if !managed && agent_plane::watched_runtimes(dir).is_empty() {
+        return Ok(());
+    }
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| StopFailed)?;
+    handle.block_on(async {
+        let _hold = agent_plane::hold_off(dir, None).await;
+        let planes = agent_plane::watched_runtimes(dir);
+        let local =
+            futures_util::future::join_all(planes.iter().map(|r| r.lock_active_home_state()));
+        let (local, managed) = tokio::join!(local, home_lock_gateway::stop_managed(dir));
+        ensure!(
+            local.into_iter().all(|ok| ok) && managed.is_ok(),
+            StopFailed
+        );
+        Ok(())
+    })
+}
+
 pub(crate) fn lock_and_record(dir: &Path, principal: Option<&str>, reason: &str) -> Result<()> {
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
     let _guard = home_mutex(&LOCKS, dir)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if HomeKeyVault::remove(&home_key(dir)) {
-        record_home_audit(&auth, "auth.home.locked", principal, reason)?;
-    }
-    Ok(())
+    let audit = HomeKeyVault::remove(&home_key(dir))
+        .then(|| record_home_audit(&auth, "auth.home.locked", principal, reason));
+    drop(_guard);
+    stop_apps(dir)?;
+    audit.unwrap_or(Ok(()))
 }
 
 pub(crate) async fn watch_sessions(home: PathBuf) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         if HomeKeyVault::is_unlocked(&home) {
-            let dir = home.clone();
-            if tokio::task::spawn_blocking(move || check_sessions(&dir, None))
-                .await
-                .is_err()
-            {
-                HomeKeyVault::lock(&home);
-            }
+            recheck_sessions(&home, None).await;
         }
+    }
+}
+
+pub(crate) async fn recheck_sessions(dir: &Path, principal: Option<&str>) {
+    let home = dir.to_owned();
+    let owner = principal.map(str::to_owned);
+    if tokio::task::spawn_blocking(move || check_sessions(&home, owner.as_deref()))
+        .await
+        .is_err()
+    {
+        HomeKeyVault::lock(dir);
     }
 }
 
@@ -431,6 +476,10 @@ pub(crate) fn check_sessions(dir: &Path, principal: Option<&str>) {
     {
         tracing::warn!("Home locked but its audit record could not be saved");
     }
+    drop(_guard);
+    if stop_apps(dir).is_err() {
+        tracing::warn!("Home could not confirm all app stops");
+    }
 }
 
 pub(crate) fn wrap(
@@ -456,6 +505,8 @@ pub(crate) fn wrap(
     )?);
     let was_open = HomeKeyVault::remove(&home_key(dir));
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
+    drop(_guard);
+    stop_apps(dir)?;
     if was_open {
         record_home_audit(
             &auth,
