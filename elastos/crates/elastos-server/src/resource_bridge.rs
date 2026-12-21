@@ -6116,7 +6116,12 @@ pub(crate) mod tests {
         ctx.principal_id = Some(person.into());
         ctx.manifest_capabilities = tables.manifest_capabilities;
         ctx.stop = tables.stop;
-        ctx.data_dir = Some(dir.into());
+        let child = tempfile::tempdir().unwrap();
+        let child_did = elastos_identity::load_or_create_did(child.path())
+            .unwrap()
+            .1;
+        let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(dir);
+        ctx.data_dir = Some(child.path().into());
         assert_eq!(
             launch_grant(&ctx, URI, "read").await.unwrap_err(),
             "not_found"
@@ -6158,6 +6163,7 @@ pub(crate) mod tests {
             "invalid_resource_invoke"
         );
         let signer = elastos_identity::load_existing_did(dir).unwrap().1;
+        assert_ne!(child_did, signer);
         for size in [16, 64] {
             let nonce = vec![7; size];
             let data = launch_data(&ctx, &ask(nonce.clone())).await.unwrap();
@@ -6190,6 +6196,50 @@ pub(crate) mod tests {
             launch_data(&ctx, &ask(vec![7; 16])).await.unwrap_err(),
             "not_found"
         );
+    }
+
+    #[tokio::test]
+    async fn localhost_launch_names_stay_on_both_bridges() {
+        let mut ctx = bridge_context();
+        for tail in [
+            "*",
+            "",
+            "ACCESS-PROOF",
+            "Access-Proof",
+            "accessProof",
+            "access-proofs",
+            "access-proof?",
+            "access-proof#",
+            "[::1]",
+            "./access-proof",
+            "/access-proof",
+        ] {
+            let name = format!("localhost://launch/{tail}");
+            ctx.manifest_capabilities = any_action(vec![name.clone()]);
+            let line = launch_request(&name, "read");
+            let local = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_request(&line, &Some(ctx.clone())),
+            )
+            .await
+            .expect("launch names cannot wait for shell approval")
+            .unwrap();
+            let remote = handle_remote_request(
+                &line,
+                "http://127.0.0.1:9",
+                "token",
+                "app",
+                &ctx.manifest_capabilities,
+                None,
+            )
+            .await
+            .unwrap();
+            for answer in [local, remote] {
+                assert_eq!(answer["response"]["code"], "not_found", "{name}: {answer}");
+                assert_eq!(answer["response"]["message"], NO_LAUNCH);
+            }
+        }
+        assert!(ctx.pending_store.list_pending().await.is_empty());
     }
 
     /// The bytes a read returns, or the refusal's code.
