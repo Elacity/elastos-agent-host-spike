@@ -615,12 +615,16 @@ mod tests {
             use {elastos_provider_fence::GroupChild as G, std::fs::*, tokio::time::timeout as t};
             let (f, p) = (tempfile::NamedTempFile::new().unwrap(), std::process::id());
             let mut c = tokio::process::Command::new(std::env::current_exe().unwrap());
-            c.arg("list_and_the_store").stdout(f.reopen().unwrap());
-            let mut ch = G::new(c.env(m, p.to_string()).process_group(0).spawn().unwrap());
+            let (o, g) = (f.reopen().unwrap(), || read_to_string(f.path()));
+            c.arg("list_and_the_store").env(m, p.to_string());
+            c.stdout(o.try_clone().unwrap()).stderr(o);
+            let mut ch = G::new(c.process_group(0).spawn().unwrap());
             let Ok(Ok(st)) = t(ms(30_000), ch.wait()).await else {
-                panic!("30s:{:?}", (ch.start_kill(), t(ms(5_000), ch.wait()).await));
+                let k = (ch.start_kill(), t(ms(5_000), ch.wait()).await);
+                panic!("30s:{k:?}\n{}", g().unwrap_or_default());
             };
-            return assert!(st.success() && read_to_string(f.path()).unwrap().contains("1 passed"));
+            let out = g().unwrap_or_default();
+            return assert!(st.success() && out.contains("1 passed"), "{st:?}\n{out}");
         }
         let key = [0x54; 32];
         let dir = tempfile::tempdir().unwrap();

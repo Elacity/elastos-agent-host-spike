@@ -78,10 +78,9 @@ impl CapabilityStore {
     pub fn advance_epoch(&self) -> u64 {
         let _g = self.epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (c, r) = (self.current_epoch(), self.storage_path.as_deref());
-        match r.map_or_else(|| Ok(c.saturating_add(1)), |p| write_epoch(p, c, true)) {
-            Ok(n) => (self.set_epoch(n), n).1,
-            Err((p, e)) => (tracing::error!("epoch: {e}"), self.set_epoch(p), c).2,
-        }
+        let r = r.map_or_else(|| Ok(c.saturating_add(1)), |p| write_epoch(p, c, true));
+        self.set_epoch(r.as_ref().map_or_else(|(p, _)| *p, |n| *n));
+        r.map_err(|(_, e)| tracing::error!(epoch = %e)).unwrap_or(c)
     }
 
     /// Set the epoch to a specific value (for initialization/loading)
@@ -200,19 +199,20 @@ fn bad(p: &Path, w: impl std::fmt::Display) -> Error {
 }
 /// Lock order: epoch_lock -> store lock (dir fd on Unix, store.lock on Windows).
 fn write_epoch(d: &Path, cur: u64, adv: bool) -> Result<u64, (u64, Error)> {
-    let (mut k, tmp, mut o) = (cur, d.join("epoch.tmp"), fs::OpenOptions::new());
-    let mut stage = || -> IoResult<(_, u64)> {
-        let fd = (open_store_dir(d)?, k = cur.max(epoch_of(d)?)).0;
+    let (dir, _lock) = open_store_dir(d).map_err(|e| (cur, e))?;
+    let k = cur.max(epoch_of(d).map_err(|e| (cur, e))?);
+    let (tmp, mut o) = (d.join("epoch.tmp"), fs::OpenOptions::new());
+    let mut stage = || -> IoResult<u64> {
         let e = || bad(&d.join("epoch"), if adv { "overflow" } else { "backwards" });
         let next = [(k <= cur).then_some(cur), k.checked_add(1)][adv as usize].ok_or_else(e)?;
         let mut f = open_reg(&tmp, o.write(true).create(true).truncate(true))?;
         #[cfg(unix)]
         f.set_permissions(PermissionsExt::from_mode(0o600))?;
         write!(f, "{next}").and_then(|()| f.sync_all())?;
-        fs::rename(&tmp, d.join("epoch")).map(|()| (fd, next))
+        fs::rename(&tmp, d.join("epoch")).map(|()| next)
     };
-    let (fd, next) = stage().map_err(|e| (k, e))?;
-    fd.0.sync_all().map(|()| next).map_err(|e| (next, e))
+    let next = stage().map_err(|e| (k, e))?;
+    dir.sync_all().map(|()| next).map_err(|e| (next, e))
 }
 fn epoch_of(d: &Path) -> IoResult<u64> {
     let parse = |(s, p): (String, PathBuf)| s.trim().parse().map_err(|_| bad(&p, "malformed"));
@@ -370,49 +370,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn persist_refuses_epoch_symlink_and_leaves_target() {
-        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-        // 15s supervisor wait; 5s process-group kill+reap cleanup on timeout.
-        const WORKER_ENV: &str = "ELASTOS_STORE_FIFO_W";
-        const WORKER_DIR_ENV: &str = "ELASTOS_STORE_FIFO_DIR";
-        if std::env::var(WORKER_ENV).ok() != Some(std::os::unix::process::parent_id().to_string()) {
-            use {elastos_provider_fence::GroupChild, std::time::Duration, tokio::time::timeout};
-            let dir = tempdir().unwrap();
-            let out = tempfile::NamedTempFile::new().unwrap();
-            let stdout_file = out.reopen().unwrap();
-            let stderr_file = stdout_file.try_clone().unwrap();
-            let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args([
-                "--exact",
-                "capability::store::tests::persist_refuses_epoch_symlink_and_leaves_target",
-            ])
-            .env(WORKER_ENV, std::process::id().to_string())
-            .env(WORKER_DIR_ENV, dir.path())
-            .stdout(stdout_file)
-            .stderr(stderr_file)
-            .process_group(0);
-            rt(async {
-                let mut child = GroupChild::new(cmd.spawn().unwrap());
-                let wait = timeout(Duration::from_secs(15), child.wait()).await;
-                let Ok(Ok(status)) = wait else {
-                    let kill = child.start_kill();
-                    let reap = timeout(Duration::from_secs(5), child.wait()).await;
-                    let log = fs::read_to_string(out.path()).unwrap_or_default();
-                    panic!(
-                        "fifo worker timed out or failed (wait={wait:?}, kill={kill:?}, reap={reap:?}):\n{log}"
-                    );
-                };
-                let log = fs::read_to_string(out.path()).unwrap_or_default();
-                assert!(
-                    status.success() && log.contains("1 passed"),
-                    "fifo worker failed (status={status:?}):\n{log}"
-                );
-            });
-            return;
-        }
-        let dir = PathBuf::from(std::env::var_os(WORKER_DIR_ENV).unwrap());
-        let p = dir.as_path();
-        let a = fs::Permissions::from_mode(0o644);
-        let (s, u) = (open(p), p.join("o"));
+        let (d, a) = (tempdir().unwrap(), fs::Permissions::from_mode(0o644));
+        let (p, s, u) = (d.path(), open(d.path()), d.path().join("o"));
         let (w, e, t) = (fs::write(&u, "7"), p.join("epoch"), p.join("epoch.tmp"));
         let m = || e.metadata().unwrap().mode() & 0o777 == 0o600 && fs::read(&u).unwrap() == b"7";
         for n in ["epoch", "epoch.tmp", "revoked_tokens"] {
@@ -426,38 +385,27 @@ mod tests {
             let c = std::ffi::CString::new(p.join(n).as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         }
-        assert!(err_is(p, "regular file") && s.advance_epoch() == 1 && fs::remove_file(&e).is_ok());
-        assert!(fs::remove_file(p.join("revoked_tokens")).is_ok() && fs::create_dir(&e).is_ok());
-        assert!(
-            rt(s.revoke_token(TokenId::new())).is_err_and(|e| {
-                e.kind() == Id
-                    && e.to_string()
-                        .contains("revoked_tokens.tmp: not a regular file")
-            }),
-            "revoke_token must refuse FIFO temp file"
-        );
-        assert!(err_is(p, "epoch: not a regular"));
+        let ((tx, rx), q, rm) = (std::sync::mpsc::channel(), p.to_path_buf(), fs::remove_file);
+        let h = std::thread::spawn(move || {
+            assert!(err_is(&q, "regular file") && s.advance_epoch() == 1 && rm(e.clone()).is_ok());
+            assert!(rm(q.join("revoked_tokens")).is_ok() && fs::create_dir(&e).is_ok());
+            let r = rt(s.revoke_token(TokenId::new())).unwrap_err();
+            assert!(r.kind() == Id && r.to_string().contains("revoked_tokens.tmp: not a regular"));
+            assert!(err_is(&q, "epoch: not a regular") && tx.send(()).is_ok());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(15)).is_ok() && h.join().is_ok());
     }
     #[cfg(any(unix, windows))]
     #[test]
     fn advance_epoch_and_separate_stores_preserve_progression() {
-        use {std::process::Command, std::thread::sleep, std::time::*};
-        if let Some(p) = std::env::var_os("E_EPOCH").map(PathBuf::from) {
-            return assert!(fs::write(p.join("r"), "").is_ok() && open(&p).advance_epoch() == 1);
-        }
-        let (d, e) = (tempdir().unwrap(), std::env::current_exe().unwrap());
-        let (p, a1, a2, t) = (d.path(), open(d.path()), open(d.path()), Instant::now());
-        let (mut m, l) = (Command::new(e), open_store_dir(p).unwrap());
-        let mut c = m.arg("separate_stores").env("E_EPOCH", p).spawn().unwrap();
-        let s = |d| (sleep(Duration::from_millis(9)), t.elapsed().as_secs() >= d).1;
-        while !p.join("r").exists() && c.try_wait().unwrap().is_none() && !s(15) {}
-        let g = (0..15).all(|_| !s(15)) && p.join("r").exists() && !p.join("epoch").exists();
-        let _ = (drop(l), while c.try_wait().unwrap().is_none() && !s(15) {});
-        if !g || c.try_wait().unwrap().is_none_or(|x| !x.success()) || epoch_of(p).ok() != Some(1) {
-            let (k, d) = (c.kill(), t.elapsed().as_secs() + 6);
-            while c.try_wait().is_ok_and(|x| x.is_none()) && !s(d) {}
-            panic!("epoch: g={g} k={k:?} w={:?}", c.try_wait());
-        }
+        let (d, (tx, rx)) = (tempdir().unwrap(), std::sync::mpsc::channel());
+        let (p, a1, a2, b) = (d.path(), open(d.path()), open(d.path()), open(d.path()));
+        let l = open_store_dir(p).unwrap();
+        let j = std::thread::spawn(move || tx.send(0).and_then(|()| tx.send(b.advance_epoch())));
+        let w = |ms| rx.recv_timeout(std::time::Duration::from_millis(ms));
+        assert!(w(15_000) == Ok(0) && w(120).is_err() && !p.join("epoch").exists());
+        drop(l);
+        assert!(w(15_000) == Ok(1) && j.join().is_ok() && epoch_of(p).ok() == Some(1));
         assert!(a1.advance_epoch() == 2 && a2.advance_epoch() == 3 && rt(a2.persist()).is_ok());
         assert!(fs::create_dir(p.join("revoked_tokens.tmp")).is_ok() && rt(a2.persist()).is_err());
         let b = rt(a1.persist()).is_err_and(|e| e.to_string().contains("backwards"));
