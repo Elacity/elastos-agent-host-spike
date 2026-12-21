@@ -6557,12 +6557,9 @@ fn installed_bytes_differ(
             return false;
         };
         let mut session = crate::release_closure::Session::new(data, None);
-        futures_lite::future::block_on(session.open_artifact(
-            &row,
-            crate::bundle_admission::BUNDLE_WALK_BUDGET,
-            None,
-        ))
-        .is_err()
+        use crate::bundle_admission::BUNDLE_WALK_BUDGET;
+        futures_lite::future::block_on(session.open_artifact(&row, BUNDLE_WALK_BUDGET, None))
+            .is_err()
     }
     #[cfg(not(unix))]
     {

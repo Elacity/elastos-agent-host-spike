@@ -348,8 +348,9 @@ impl<'a> Session<'a> {
         &mut self,
         row: &AdmittedRow,
         budget: Budget,
-        walked_installed: Option<&WalkedBundle>,
+        walked: Option<&WalkedBundle>,
     ) -> anyhow::Result<(Vec<u8>, usize)> {
+        anyhow::ensure!(walked.is_none() || self.fetch.is_none(), "local walks only");
         anyhow::ensure!(
             budget.max_entries > 0,
             "bundle_walk_over_budget: {} passes the entry limit",
@@ -374,7 +375,7 @@ impl<'a> Session<'a> {
         let (expected, entries) = artifact_files(&folder, budget, None)?;
         if self.fetch.is_none() {
             let receipts = marker_receipts(row);
-            let actual = if let Some(walked) = walked_installed {
+            let actual = if let Some(walked) = walked {
                 artifact_files_from_walk(walked, budget, &receipts)?
             } else {
                 let installed = self.data.join(row.info().install_path.as_ref().unwrap());

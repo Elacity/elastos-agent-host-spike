@@ -327,6 +327,7 @@
 # Merge of origin/spike/agent-host (fed5b7cd6) into P2-10 S6. scripts/core-size.py measured 17766 + 38 = 17804 code lines.
 # #2023: P2-13 S3a worker pipe channel and Linux launcher recovery add 431 lines; main is now 17766. Measured 17766 -> 18197 with python3 scripts/core-size.py.
 # G1b: the Runtime count is unchanged (18,197) for this slice.
+# G1c: the Runtime count is unchanged (18,197) for this slice.
 # #2123: Home toggle and select handling stays outside elastos-runtime. scripts/core-size.py measured 18197 + 0 = 18197.
 # #1992: python3 scripts/core-size.py measured 18235 lines on the merged tree.
 # Main contributes 18197 lines. S6 adds 7 for the owner snapshot and 31 for claim transfer.
@@ -341,4 +342,5 @@
 # S6 growth is the core-budget.d delta: 7 for the owner snapshot and 31 for claim transfer.
 # python3 scripts/core-size.py measured 18274 code lines on the merged tree.
 # #2179 adds no Runtime lines. python3 scripts/core-size.py measured 18236 + 0 = 18236 on the merged tree.
+# #2231 adds no Runtime lines. python3 scripts/core-size.py measured 18236 + 0 = 18236 on the merged tree.
 18236

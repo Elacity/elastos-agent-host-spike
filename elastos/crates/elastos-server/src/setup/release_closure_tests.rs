@@ -6778,6 +6778,48 @@ async fn non_unix_installed_release_stage_error_names_the_platform() {
         .expect("a Home with no signed release");
 }
 
+/// A signed install path of `""` is not a destination. The refusal names that
+/// fact. A requirement mismatch would mean the bundle carries another name.
+#[tokio::test]
+async fn an_empty_signed_destination_names_that_fact() {
+    let archive = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, _) = signed_closure_with_paths(
+        &[("dep".into(), archive)],
+        &[],
+        &[],
+        Some([71; 32]),
+        &[("dep", "")],
+        &[],
+        ClosureExtras::default(),
+    );
+    let pins = admission.pins.as_deref().expect("pins");
+    let outcome = crate::bundle_admission::verify_release_child(
+        pins,
+        "dep",
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        &home.data,
+    )
+    .await;
+    let Err(refused) = outcome else {
+        panic!("an empty destination was walked");
+    };
+    assert_eq!(refused.code(), "bundle_release_bytes", "{refused}");
+    assert_ne!(refused.code(), "bundle_requirement_mismatch");
+    let text = refused.to_string();
+    assert!(
+        text.contains("the signed row names no destination"),
+        "{text}"
+    );
+    let source = include_str!("../bundle_admission.rs");
+    let marker = "pub(crate) async fn verify_release_child(";
+    let start = source.find(marker).expect("verify_release_child");
+    let body = &source[start..];
+    let end = body.find("\n/// A release folder").expect("next item");
+    let body = &body[..end];
+    assert!(!body.contains("RequirementMismatch"), "{body}");
+    assert_eq!(body.matches("no_signed_destination(").count(), 2);
+}
+
 /// An installed release that predates signed capsule records cannot stage.
 #[tokio::test]
 async fn stored_stage_refuses_a_release_without_signed_records() {
@@ -7201,7 +7243,7 @@ async fn stored_stage_refuses_a_passive_explicit_cid() {
 
 /// Place a signed member's archive and installed tree without running its
 /// closure, so a later stage can open that manifest and refuse a bad pin.
-fn plant_release_tree(
+pub(crate) fn plant_release_tree(
     home: &crate::installed_release::tests::Fixture,
     admission: &crate::capsule_record::Admission,
     name: &str,
@@ -7561,7 +7603,7 @@ pub(crate) fn recorded_member_cid(name: &str, archive: &[u8]) -> String {
         .bundle_cid
         .clone()
 }
-fn sign_slot(data: &Path, dir: &Path, key: &ed25519_dalek::SigningKey) -> String {
+pub(crate) fn sign_slot(data: &Path, dir: &Path, key: &ed25519_dalek::SigningKey) -> String {
     let cid = crate::stage_cmd::bundle_cid(dir).unwrap();
     let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
     copy_dir_recursive(dir, &crate::bundle_admission::bundle_slot(data, &parsed)).unwrap();
