@@ -236,10 +236,55 @@ const EXIT_HOST_MAX_STREAMS: usize = 256;
 const SERVICE_MESSAGE_DOMAIN: &str = "elastos.services.access-message.v1";
 const MAX_SERVICE_MESSAGE_BYTES: usize = 16 * 1024;
 
-pub(crate) fn sign_service_message(data_dir: &std::path::Path, payload: &mut Value) -> Result<()> {
-    let (key, did) =
+pub(crate) fn sign_service_message<'a>(
+    data_dir: &std::path::Path,
+    message: impl Into<crate::managed::services::ServiceMessage<'a>>,
+) -> Result<()> {
+    let crate::managed::services::ServiceMessage(payload, identity) = message.into();
+    #[cfg(all(test, unix))]
+    if let Some(result) = crate::managed::RESTORE_SERVICE
+        .with_borrow(|restore| restore.as_ref().and_then(|operation| operation(payload)))
+    {
+        return result;
+    }
+    #[cfg(test)]
+    let data_dir = {
+        crate::managed::SERVICE_OPENS.set(crate::managed::SERVICE_OPENS.get() + 1);
+        let home = identity.is_none();
+        if home {
+            crate::managed::HOME_SERVICE_OPENS.set(crate::managed::HOME_SERVICE_OPENS.get() + 1);
+        }
+        // The fault denies the Home signer: legacy calls carry no admitted
+        // Runtime identity. Runtime's own checked identity load stays
+        // available, so a denied Home path fails before delivery.
+        if home && crate::managed::DENY_SERVICE_KEY.get() {
+            std::path::Path::new("unavailable-service-identity")
+        } else {
+            data_dir
+        }
+    };
+    // The managed Runtime signing path reads the key through the checked
+    // existing-identity store, which keeps the identity lock, ownership,
+    // link and credential checks. Legacy Home callers keep the raw
+    // signing-key read.
+    let (key, did) = if identity.is_some() {
+        elastos_identity::load_existing_did(data_dir)?
+    } else {
         crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
-            .context("Services requires the existing Runtime signing identity")?;
+            .context("Services requires the existing Runtime signing identity")?
+    };
+    if let Some(expected) = identity {
+        let peer = super::did_to_public_key(&did).context("invalid Services identity")?;
+        anyhow::ensure!(
+            did == expected.did()
+                && payload
+                    .get("provider_peer_id")
+                    .or_else(|| payload.get("requester_peer_id"))
+                    .and_then(Value::as_str)
+                    == Some(peer.to_string().as_str()),
+            "Services identity changed"
+        );
+    }
     let object = payload
         .as_object_mut()
         .context("Services message must be an object")?;

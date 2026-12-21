@@ -594,6 +594,13 @@ fn rows() -> Vec<HeldRow> {
         mark("delegated", "System launch token", "system", "The System summary requires the System launch token"),
     ),
     row(
+        "elastos-server/src/api/gateway_home_system.rs",
+        "verify_service_identity",
+        "load_existing_did",
+        1,
+        mark("runtime-own", "device DID", "Home", "Runtime rechecks the admitted Services identity against the installed device before it saves or signs"),
+    ),
+    row(
         "elastos-server/src/api/gateway_home_token.rs",
         "home_launch_context",
         "HomeLaunchTokenContext::resolved",
@@ -1153,6 +1160,13 @@ fn rows() -> Vec<HeldRow> {
         "load_existing_device_signing_key",
         1,
         mark("home-own", "Home network identity", "Home", "Carrier exit signs with this device"),
+    ),
+    row(
+        "elastos-server/src/carrier_exit.rs",
+        "sign_service_message",
+        "load_existing_did",
+        1,
+        mark("runtime-own", "device signing key", "Home", "Runtime signs the Services message through the checked installed identity instead of Home"),
     ),
     row(
         "elastos-server/src/collaboration_presence_grant.rs",

@@ -4,6 +4,8 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
+pub mod services;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
     Home,
@@ -565,3 +567,20 @@ pub fn change_fixture_membership(
     port.set_community_joined(joined)?;
     Ok(port.local_device_did())
 }
+
+#[cfg(test)]
+thread_local! {
+    // Every Services signer open on this thread, and the subset that opens
+    // the Home signer (a signing call with no admitted Runtime identity).
+    pub(crate) static SERVICE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static HOME_SERVICE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DENY_SERVICE_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(crate) static RESTORE_SERVICE: std::cell::RefCell<Option<ServiceFault>> = const {std::cell::RefCell::new(None)};
+}
+
+#[cfg(all(test, unix))]
+type ServiceFault = Box<dyn Fn(&mut serde_json::Value) -> Option<anyhow::Result<()>>>;
