@@ -54,7 +54,7 @@ pub fn load_from_data_dir(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
     load_allowlist(data_dir, false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(super) fn load_from_data_dir_for_fixture(data_dir: &Path) -> Result<Vec<AllowlistEntry>> {
     load_allowlist(data_dir, true)
 }
@@ -78,7 +78,7 @@ fn load_allowlist(data_dir: &Path, allow_loopback_fixture: bool) -> Result<Vec<A
                 .get("carrier")
                 .and_then(|c| c.get("web_gateway"))
                 .is_none(),
-            "Sign the web gateway policy with this Home."
+            "Unsigned [carrier.web_gateway] settings are refused. Remove that section from config.toml or replace it with carrier/web-gateway-policy.sig.json signed by this Home."
         );
         return Ok(Vec::new());
     };
@@ -345,6 +345,7 @@ impl ServerCertVerifier for PinnedGatewayCert {
 pub(super) mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(in crate::carrier) fn write_config(dir: &Path, body: &str) {
         std::fs::write(dir.join("config.toml"), body).unwrap();
         let config: toml::Table = body.parse().unwrap();
@@ -378,8 +379,22 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(
             load_from_data_dir(dir.path()).unwrap_err().to_string(),
-            "Sign the web gateway policy with this Home."
+            "Unsigned [carrier.web_gateway] settings are refused. Remove that section from config.toml or replace it with carrier/web-gateway-policy.sig.json signed by this Home."
         );
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn web1_unsupported_system_refuses_gateway_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("carrier");
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join(FILE), b"{}")?;
+        assert_eq!(
+            load_from_data_dir(dir.path()).unwrap_err().to_string(),
+            "Web gateways are unavailable on this system."
+        );
+        Ok(())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -414,10 +429,11 @@ pub(super) mod tests {
     fn missing_web_gateway_section_disables_egress() {
         let dir = tempfile::tempdir().unwrap();
         assert!(load_from_data_dir(dir.path()).unwrap().is_empty());
-        write_config(dir.path(), "dev_mode = true\n");
+        std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
         assert!(load_from_data_dir(dir.path()).unwrap().is_empty());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn http_and_ip_origins_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
@@ -447,6 +463,7 @@ pub(super) mod tests {
         )
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn startup_admits_offline_gateways_without_resolution() {
         let dir = tempfile::tempdir().unwrap();
@@ -460,6 +477,7 @@ pub(super) mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn only_bare_https_origins_are_admitted() {
         let dir = tempfile::tempdir().unwrap();
@@ -499,6 +517,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn allowlist_limits_and_canonical_duplicates() {
         let dir = tempfile::tempdir().unwrap();
@@ -525,6 +544,7 @@ pub(super) mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn allowlist_rejects_unknown_keys_invalid_dids_and_pins() {
         let dir = tempfile::tempdir().unwrap();
@@ -575,6 +595,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn gateway_dial_rejects_localhost_without_fixture_ca() {
         let dir = tempfile::tempdir().unwrap();
@@ -665,6 +686,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn gateway_tls_pins_addresses_bypasses_proxy_and_returns_redirect() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -725,6 +747,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn ipv6_fixture_resolves_without_url_brackets() {
         let dir = tempfile::tempdir().unwrap();
@@ -737,6 +760,7 @@ pub(super) mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn fixture_loader_accepts_loopback_https() {
         let dir = tempfile::tempdir().unwrap();

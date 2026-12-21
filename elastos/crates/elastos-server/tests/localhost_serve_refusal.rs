@@ -34,68 +34,268 @@ impl Drop for Serve {
     }
 }
 
-#[tokio::test]
-async fn web1_binary_home_accepts_only_intact_gateway_policy() -> anyhow::Result<()> {
-    use elastos_server::{carrier::web_gateway_policy::load_from_data_dir, signature_envelope::*};
-    let home = tempfile::tempdir()?;
-    #[cfg(target_os = "macos")]
-    let data = home.path().join("Library/Application Support/elastos");
-    #[cfg(not(target_os = "macos"))]
-    let data = home.path().join(".local/share/elastos");
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos"))
-        .env_clear()
-        .env("HOME", home.path())
-        .args(["identity", "show"])
-        .stdout(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()?;
-    let pid = child.id().unwrap() as i32;
-    let Ok(status) = tokio::time::timeout(Duration::from_secs(20), child.wait()).await else {
-        unsafe { libc::kill(-pid, libc::SIGKILL) };
-        child.wait().await?;
-        anyhow::bail!("Home identity setup exceeded 20 seconds");
-    };
-    assert!(status?.success());
-    let (key, did) = elastos_identity::load_existing_did(&data)?;
-    let payload =
-        serde_json::json!({"allowlist":[{"origin":"https://gateway.example","gateway_did":did}]});
-    let bytes = sign_envelope(
-        &key,
-        &serde_json::to_vec(&payload)?,
-        "elastos.web-gateway-policy.v1",
-    )?;
-    let mut envelope: EnvelopeV1 = serde_json::from_slice(&bytes)?;
-    elastos_server::set_carrier_www_policy(&data, true, Some(vec!["gateway.example".into()]))?;
-    let path = data.join("carrier/web-gateway-policy.sig.json");
-    let file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    std::fs::write(file.path(), bytes)?;
-    file.persist(&path)?;
-    assert_eq!(load_from_data_dir(&data)?.len(), 1);
-    let sig = &mut envelope.signatures[0].sig;
-    sig.replace_range(..1, if sig.starts_with('0') { "1" } else { "0" });
-    std::fs::write(&path, serde_json::to_vec(&envelope)?)?;
-    assert_eq!(
-        load_from_data_dir(&data).unwrap_err().to_string(),
-        "The web gateway signature is invalid."
-    );
-    Ok(())
-}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod web1 {
+    use super::*;
+    use anyhow::{ensure, Result};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use elastos_server::signature_envelope::{sign_envelope, EnvelopeV1};
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::fs;
 
-#[test]
-fn web1_live_owner_route_requires_passkey() {
-    let temp = tempfile::tempdir().unwrap();
-    let (serve, addr) = start_serve(temp.path());
-    let token =
-        elastos_server::api::gateway::issue_local_runtime_home_launch_token(&serve.data, "home")
-            .unwrap();
-    let body = r#"{"enabled":true,"allowed_hosts":["example.org"]}"#;
-    let (status, _) = http(&addr, &format!(
-        "POST /api/home/system/carrier-www HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Elastos-Home-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )).unwrap();
-    assert_eq!(status, 403);
-    assert!(!serve.data.join("carrier/www-policy.json").exists());
+    const POLICY: &str = "carrier/web-gateway-policy.sig.json";
+    const SAVE: &str = "/api/home/system/carrier-www";
+
+    fn prepare(home: &Path) -> Result<PathBuf> {
+        #[cfg(target_os = "macos")]
+        let data = home.join("Library/Application Support/elastos");
+        #[cfg(target_os = "linux")]
+        let data = home.join(".local/share/elastos");
+        let system = data.join("capsules/system");
+        fs::create_dir_all(system.join("browser"))?;
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/system");
+        for name in ["capsule.json", "browser/index.html"] {
+            fs::copy(source.join(name), system.join(name))?;
+        }
+        fs::create_dir_all(data.join("bin"))?;
+        fs::write(data.join("bin/localhost-provider"), STUB)?;
+        write_manifest(&data);
+        let manifest = data.join("components.json");
+        let mut components: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        components["external"]["system"] = json!({"install_path":"capsules/system","platforms":{}});
+        fs::write(manifest, serde_json::to_vec(&components)?)?;
+        // An explicit bind makes gateway startup propagate a rejected policy.
+        fs::write(
+            data.join("config.toml"),
+            "dev_mode = true\ncarrier_bind_addr = '127.0.0.1:0'\n",
+        )?;
+        let (key, did) = elastos_identity::load_or_create_did(&data)?;
+        let payload = json!({"allowlist":[{"origin":"https://gateway.example","gateway_did":did}]});
+        let bytes = sign_envelope(
+            &key,
+            &serde_json::to_vec(&payload)?,
+            "elastos.web-gateway-policy.v1",
+        )?;
+        let dir = data.join("carrier");
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let file = tempfile::NamedTempFile::new_in(dir)?;
+        fs::write(file.path(), bytes)?;
+        file.persist(data.join(POLICY))?;
+        Ok(data)
+    }
+
+    fn gateway(home: &Path, data: PathBuf) -> Result<Serve> {
+        let child = Command::new(env!("CARGO_BIN_EXE_elastos"))
+            .args(["gateway", "--addr", "127.0.0.1:0"])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("ELASTOS_COLLABORATION_STARTUP_MODE", "isolated")
+            .env("ELASTOS_CARRIER_NETWORK", "direct")
+            .env("ELASTOS_CARRIER_MDNS", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(home.join("gateway.log"))?)
+            .process_group(0)
+            .spawn()?;
+        let mut process = Serve {
+            child,
+            data,
+            output: Arc::default(),
+        };
+        // Startup has 60 s to publish the bound port or exit with a refusal.
+        // Serve::drop kills the whole group on any error or timeout.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !process
+            .data
+            .join("gateway-runtime-coords.json")
+            .try_exists()?
+            && process.child.try_wait()?.is_none()
+        {
+            ensure!(
+                Instant::now() < deadline,
+                "Gateway startup exceeded 60 seconds"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(process)
+    }
+
+    #[test]
+    fn web1_binary_home_accepts_only_intact_gateway_policy() -> Result<()> {
+        use elastos_server::carrier::web_gateway_policy::load_from_data_dir;
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let data = prepare(home)?;
+        assert_eq!(load_from_data_dir(&data)?.len(), 1);
+        let path = data.join(POLICY);
+        let mut envelope: EnvelopeV1 = serde_json::from_slice(&fs::read(&path)?)?;
+        let sig = &mut envelope.signatures[0].sig;
+        sig.replace_range(..1, if sig.starts_with('0') { "1" } else { "0" });
+        fs::write(path, serde_json::to_vec(&envelope)?)?;
+        let expected = "The web gateway signature is invalid.";
+        assert_eq!(load_from_data_dir(&data).unwrap_err().to_string(), expected);
+        let mut process = gateway(home, data)?;
+        let status = process
+            .child
+            .try_wait()?
+            .expect("Gateway accepted the changed signature");
+        assert!(!status.success());
+        let log = fs::read_to_string(home.join("gateway.log"))?;
+        assert!(
+            log.contains(expected),
+            "Expected a signature refusal, got {status}"
+        );
+        Ok(())
+    }
+
+    // A fresh, disposable WebAuthn credential for this Home. Register the
+    // public key with fmt=none and sign the gateway's own step-up challenge.
+    fn credential(key: &SigningKey, origin: &str, begin: &Value, register: bool) -> Result<Value> {
+        let id = b"web1-owner";
+        let client = json!({
+            "type": if register { "webauthn.create" } else { "webauthn.get" },
+            "challenge":begin["options"]["publicKey"]["challenge"], "origin":origin, "crossOrigin":false
+        }).to_string();
+        let mut auth = Sha256::digest(b"localhost").to_vec();
+        let mut response = json!({"clientDataJson": B64.encode(&client)});
+        if register {
+            auth.push(0x45);
+            auth.extend_from_slice(&[0; 20]);
+            auth.extend_from_slice(&u16::try_from(id.len())?.to_be_bytes());
+            auth.extend_from_slice(id);
+            let point = key.verifying_key().to_encoded_point(false);
+            auth.extend(hex::decode("a5010203262001215820")?);
+            auth.extend_from_slice(point.x().unwrap());
+            auth.extend([0x22, 0x58, 0x20]);
+            auth.extend_from_slice(point.y().unwrap());
+            let mut attestation =
+                hex::decode("a363666d74646e6f6e656761747453746d74a068617574684461746158")?;
+            attestation.push(u8::try_from(auth.len())?);
+            attestation.extend(auth);
+            response["attestationObject"] = json!(B64.encode(attestation));
+        } else {
+            auth.extend([0x05, 0, 0, 0, 1]);
+            response["authenticatorData"] = json!(B64.encode(&auth));
+            auth.extend(Sha256::digest(client.as_bytes()));
+            let signature: Signature = key.sign(&auth);
+            response["signature"] = json!(B64.encode(signature.to_der().as_bytes()));
+        }
+        Ok(
+            json!({"id":B64.encode(id), "rawId":B64.encode(id), "type":"public-key","response":response}),
+        )
+    }
+
+    #[test]
+    fn web1_live_owner_route_requires_passkey() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let data = prepare(home)?;
+        let mut process = gateway(home, data)?;
+        ensure!(
+            process.child.try_wait()?.is_none(),
+            "Gateway exited before readiness"
+        );
+        let coords = process.data.join("gateway-runtime-coords.json");
+        let info: Value = serde_json::from_slice(&fs::read(coords)?)?;
+        assert_eq!(info["pid"], process.child.id());
+        let url = url::Url::parse(info["home_url"].as_str().unwrap())?;
+        let port = url.port().unwrap();
+        let origin = format!("http://localhost:{port}");
+        let client = elastos_server::tls_provider::reqwest_blocking_client_builder()
+            .no_proxy()
+            .resolve("localhost", ([127, 0, 0, 1], port).into())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        assert_eq!(
+            client.get(format!("{origin}/healthz")).send()?.status(),
+            200
+        );
+        let post = |path: &str| {
+            client
+                .post(format!("{origin}{path}"))
+                .header("origin", &origin)
+        };
+        let mut intent = json!({"enabled":true,"allowed_hosts":["gateway.example"]});
+        let saved = process.data.join("carrier/www-policy.json");
+        assert_eq!(post(SAVE).json(&intent).send()?.status(), 403);
+        assert!(!saved.exists());
+
+        let key = SigningKey::random(&mut rand::rngs::OsRng);
+        let enrollment = json!({"purpose":"create","public_name":"Web Owner"});
+        let begin = post("/api/auth/passkey/register/begin")
+            .json(&json!({"intent":enrollment}))
+            .send()?
+            .error_for_status()?;
+        let cookie = begin.headers()["set-cookie"]
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let begin: Value = begin.json()?;
+        let owner: Value = post("/api/auth/passkey/register/complete")
+            .header("cookie", cookie)
+            .json(
+                &json!({"intent":enrollment, "ceremony_id":begin["ceremony_id"],
+                "response":credential(&key, &origin, &begin, true)?}),
+            )
+            .send()?
+            .error_for_status()?
+            .json()?;
+        let authorized = |path: &str| {
+            post(path).header(
+                "x-elastos-home-token",
+                owner["home_token"].as_str().unwrap(),
+            )
+        };
+        let launch: Value = authorized("/api/apps/home/launch")
+            .header("referer", format!("{origin}/home/"))
+            .header("sec-fetch-site", "same-origin")
+            .json(&json!({"target":"system"}))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        let route = url::Url::parse(&origin)?.join(launch["route"].as_str().unwrap())?;
+        let system = url::form_urlencoded::parse(route.fragment().unwrap().as_bytes())
+            .find(|(k, _)| k == "home_token")
+            .unwrap()
+            .1;
+        let save = |body: &Value| {
+            client
+                .post(format!("{origin}{SAVE}"))
+                .header("origin", "null")
+                .header("x-elastos-home-token", system.as_ref())
+                .json(body)
+                .send()
+        };
+        assert_eq!(save(&intent)?.status(), 403);
+        assert!(!saved.exists());
+        let begin: Value = authorized("/api/auth/passkey-step-up/begin")
+            .json(
+                &json!({"schema":"elastos.auth.passkey-step-up.begin.request/v1",
+                "app_token":system,"operation":"system.www.set","request":intent}),
+            )
+            .send()?
+            .error_for_status()?
+            .json()?;
+        let approval: Value = authorized("/api/auth/passkey-step-up/complete")
+            .json(&json!({"schema":"elastos.auth.passkey-step-up.complete.request/v1",
+                "ceremony_id":begin["ceremony_id"],"response":credential(&key, &origin, &begin, false)?}))
+            .send()?.error_for_status()?.json()?;
+        intent["step_up_token"] = approval["step_up_token"].clone();
+        assert_eq!(save(&intent)?.status(), 200);
+        let policy: Value = serde_json::from_slice(&fs::read(saved)?)?;
+        assert_eq!(policy["enabled"], true);
+        assert_eq!(policy["allowed_hosts"], intent["allowed_hosts"]);
+        assert_eq!(save(&intent)?.status(), 403);
+        Ok(())
+    }
 }
 
 #[test]
