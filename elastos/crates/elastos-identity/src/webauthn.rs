@@ -523,14 +523,13 @@ impl IdentityManager {
         Ok(options)
     }
 
-    /// Complete registration flow
-    pub fn complete_registration(
+    fn take_registration_candidate(
         &mut self,
         session_token: &str,
         response: &RegistrationResponse,
         rp_id: &str,
         rp_origin: &str,
-    ) -> anyhow::Result<RegistrationOutcome> {
+    ) -> anyhow::Result<RegistrationCandidate> {
         if self
             .challenges
             .get(session_token)
@@ -557,12 +556,24 @@ impl IdentityManager {
             anyhow::bail!("Registration ceremony RP or origin mismatch");
         }
 
-        let candidate = Self::verify_registration_candidate(
+        Self::verify_registration_candidate(
             response,
             &saved_rp_id,
             &saved_origin,
             &URL_SAFE_NO_PAD.encode(pending.challenge),
-        )?;
+        )
+    }
+
+    /// Complete registration flow
+    pub fn complete_registration(
+        &mut self,
+        session_token: &str,
+        response: &RegistrationResponse,
+        rp_id: &str,
+        rp_origin: &str,
+    ) -> anyhow::Result<RegistrationOutcome> {
+        let candidate =
+            self.take_registration_candidate(session_token, response, rp_id, rp_origin)?;
         let user_id = self.store.add_credential(candidate.credential.clone());
         self.store.save()?;
         Ok(RegistrationOutcome {
@@ -667,6 +678,7 @@ impl IdentityManager {
         let public_key = URL_SAFE_NO_PAD.encode(cose_key_bytes);
 
         // Verify the COSE key uses an algorithm this runtime can validate.
+        tracing::trace!(target: "elastos_identity::registration_key", "verify COSE key");
         parse_cose_public_key(cose_key_bytes)?;
 
         let stored = StoredCredential {

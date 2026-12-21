@@ -1,7 +1,10 @@
 //! Credential operations for a Runtime that has already admitted an installation.
+use super::RegistrationResponse;
 use super::{IdentityManager, IdentityStore, RegistrationCandidate, StoredCredential};
 use crate::store::GuestCredentialHistory;
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub struct ManagedCredentials(IdentityManager);
@@ -29,6 +32,40 @@ pub fn check_revocation_challenge(
         "the challenge issued before revocation was still pending"
     );
     Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationScope {
+    pub ceremony: String,
+    pub rp_id: String,
+    pub origin: String,
+}
+
+/// A public comparison result. Only Runtime holds the candidate for persistence.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationFacts {
+    pub credential_id: String,
+    pub rp_id: String,
+    pub origin: String,
+    pub user_verified: bool,
+    pub sign_count: u32,
+    pub key_digest: [u8; 32],
+}
+
+impl From<RegistrationCandidate> for RegistrationFacts {
+    fn from(candidate: RegistrationCandidate) -> Self {
+        let key = candidate.credential;
+        Self {
+            credential_id: key.credential_id,
+            rp_id: key.rp_id,
+            origin: candidate.origin,
+            user_verified: candidate.user_verified,
+            sign_count: key.sign_count,
+            key_digest: Sha256::digest(key.public_key.as_bytes()).into(),
+        }
+    }
 }
 
 impl ManagedCredentials {
@@ -62,6 +99,28 @@ impl ManagedCredentials {
     pub fn credentials(&mut self) -> Result<Vec<StoredCredential>> {
         self.with_store(IdentityManager::reload_credentials)?;
         Ok(self.0.credentials())
+    }
+
+    pub fn registration_challenge(&mut self, scope: &RegistrationScope) -> Result<String> {
+        self.status()?;
+        let options =
+            self.0
+                .begin_principal_registration(&scope.ceremony, &scope.rp_id, &scope.origin)?;
+        Ok(options.public_key.challenge)
+    }
+
+    pub fn verify_registration(
+        &mut self,
+        scope: &RegistrationScope,
+        response: &RegistrationResponse,
+    ) -> Result<RegistrationFacts> {
+        if let Err(error) = self.status() {
+            self.0.cancel_challenge(&scope.ceremony);
+            return Err(error);
+        }
+        self.0
+            .take_registration_candidate(&scope.ceremony, response, &scope.rp_id, &scope.origin)
+            .map(Into::into)
     }
 
     /// Runtime supplies the exact key from a committed Auth revocation.

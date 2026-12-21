@@ -356,3 +356,302 @@ fn named_protocol_default(file: &syn::File, path: &str) -> Option<serde_json::Va
     }
     None
 }
+
+#[cfg(unix)]
+pub(crate) mod registration {
+    use super::peers;
+    use crate::managed::credentials::{self, Client};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use elastos_identity::webauthn::RegistrationCandidate;
+    use elastos_identity::{IdentityManager, RegistrationResponse};
+    use sha2::{Digest, Sha256};
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tracing_subscriber::prelude::*;
+
+    const RP: &str = "home.example";
+    const ORIGIN: &str = "https://home.example";
+    const CHILD: &str = "ELASTOS_TEST_REGISTRATION_ROLE";
+
+    #[derive(Clone, Default)]
+    struct Parses(Arc<AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Parses {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "elastos_identity::registration_key" {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn response(challenge: &str, valid: bool) -> RegistrationResponse {
+        let mut response = crate::auth::owner_attestation_for_test(challenge, RP, ORIGIN);
+        if !valid {
+            // Preserve the complete attestation up to the P-256 point.
+            let object = &mut response.response.attestation_object;
+            let mut bytes = B64.decode(&*object).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            *object = B64.encode(bytes);
+        }
+        response
+    }
+
+    pub(crate) struct FixtureScope<'a> {
+        pub(crate) ceremony: &'a str,
+        pub(crate) rp_id: &'a str,
+        pub(crate) origin: &'a str,
+        challenge: &'a str,
+    }
+
+    fn scope<'a, S: From<FixtureScope<'a>>>(ceremony: &'a str, challenge: &'a str) -> S {
+        FixtureScope {
+            ceremony,
+            rp_id: RP,
+            origin: ORIGIN,
+            challenge,
+        }
+        .into()
+    }
+
+    // On S16, method lookup reaches this trait. On S17, Client's inherent
+    // methods take precedence and Runtime keeps the challenge. Explicit
+    // trait calls exercise the local control on both revisions.
+    trait LocalRegistration {
+        async fn registration_challenge(&self, scope: FixtureScope<'_>) -> anyhow::Result<String> {
+            assert!(!scope.ceremony.is_empty());
+            Ok(B64.encode(rand::random::<[u8; 32]>()))
+        }
+
+        async fn verify_registration(
+            &self,
+            scope: FixtureScope<'_>,
+            reply: RegistrationResponse,
+        ) -> anyhow::Result<serde_json::Value> {
+            IdentityManager::verify_registration_candidate(
+                &reply,
+                scope.rp_id,
+                scope.origin,
+                scope.challenge,
+            )
+            .map(public_facts)
+        }
+    }
+
+    impl LocalRegistration for Client {}
+
+    fn public_facts(candidate: RegistrationCandidate) -> serde_json::Value {
+        let key = candidate.credential;
+        serde_json::json!({
+            "credential_id": key.credential_id,
+            "rp_id": key.rp_id,
+            "origin": candidate.origin,
+            "user_verified": candidate.user_verified,
+            "sign_count": key.sign_count,
+            "key_digest": Sha256::digest(key.public_key.as_bytes()).to_vec(),
+        })
+    }
+
+    async fn challenge(client: &Client, ceremony: &str) -> String {
+        let scope = scope(ceremony, "");
+        client.registration_challenge(scope).await.unwrap()
+    }
+
+    async fn verify(
+        client: &Client,
+        ceremony: &str,
+        challenge: &str,
+        reply: RegistrationResponse,
+    ) -> anyhow::Result<serde_json::Value> {
+        let scope = scope(ceremony, challenge);
+        Ok(serde_json::to_value(
+            client.verify_registration(scope, reply).await?,
+        )?)
+    }
+
+    async fn home_check(client: Client, parses: Parses) {
+        assert!(!client.registered().await.unwrap());
+        let first = challenge(&client, "control").await;
+        let control = LocalRegistration::registration_challenge(&client, scope("legacy", ""))
+            .await
+            .unwrap();
+        assert_ne!(first, control);
+        let local = |valid| {
+            LocalRegistration::verify_registration(
+                &client,
+                scope("control", &first),
+                response(&first, valid),
+            )
+        };
+        let expected = local(true).await.unwrap();
+        assert!(local(false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid EC public key"));
+        let baseline = parses.0.load(Ordering::SeqCst);
+        assert_eq!(baseline, 2, "legacy control");
+
+        let actual = verify(&client, "control", &first, response(&first, true))
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+        let second = challenge(&client, "invalid").await;
+        assert_ne!(first, second);
+        assert_eq!(B64.decode(&second).unwrap().len(), 32);
+        assert!(
+            verify(&client, "invalid", &second, response(&second, false))
+                .await
+                .is_err()
+        );
+        assert!(!client.registered().await.unwrap());
+        assert_eq!(
+            parses.0.load(Ordering::SeqCst) - baseline,
+            0,
+            "Home COSE verifier calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_rs256_and_verification_flags() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, did) = elastos_identity::load_or_create_did(root.path()).unwrap();
+        let (runtime, home) = peers();
+        let (server, channel) = UnixStream::pair().unwrap();
+        let client = Client::connect(runtime, home, channel).unwrap();
+        let worker = std::thread::spawn(move || {
+            credentials::serve(root.path(), &did, runtime, home, server).unwrap();
+            assert!(!root.path().join("identity/credentials.json").exists());
+        });
+
+        for flags in [0x41, 0x44, 0x45] {
+            let challenge = challenge(&client, "rsa").await;
+            let mut reply = response(&challenge, true);
+            // A legal clientDataJSON near its limit makes this request larger
+            // than the 4 KiB frames used for status, lists and removals.
+            let json = &mut reply.response.client_data_json;
+            let mut bytes = B64.decode(&*json).unwrap();
+            bytes.resize(3072, b' ');
+            *json = B64.encode(bytes);
+            let mut data = Sha256::digest(RP.as_bytes()).to_vec();
+            data.push(flags);
+            data.extend_from_slice(&[0; 20]);
+            let id = B64.decode(&reply._raw_id).unwrap();
+            data.extend_from_slice(&(id.len() as u16).to_be_bytes());
+            data.extend(id);
+            // RSA, RS256, 2048-bit modulus from the identity verification vector, e=65537.
+            data.extend(
+                hex::decode(concat!(
+                    "a401030339010020590100",
+                    "b46062899be0b9f25018e81494c3889573c1acdd27db80f03609ebd92f",
+                    "95419036edc31052283ae0367602e40e710621b02e4dbf1d44954966eb86",
+                    "208c114f2cd885629cbe2a89598469e12ded100969065156e2de32ea3f72",
+                    "041c6e36a8e7b9b77d58ec7ff7ad5d4e9dff37d3c0ef976ab358ee64f1b3",
+                    "1af35d65a01362bc64c8b6aec7e4959f192c3263a38f4f6c012797d6041f",
+                    "870ffed7ab8a4653b89d75b3997a7cb13cc08775ba779652c9c4316cb03a",
+                    "797244d257b4571b8bf928eb6d735b15f7a8d20239867844891664500a2c",
+                    "0d8b416c402d931f2664701a8d024a7f9d2911283f1ee487e8e43798a394",
+                    "dc2165e448003c8fb61aad773e109ceed3",
+                    "2143010001"
+                ))
+                .unwrap(),
+            );
+            let mut attestation = hex::decode("a168617574684461746159").unwrap();
+            attestation.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            attestation.extend(data);
+            reply.response.attestation_object = B64.encode(attestation);
+            let local =
+                IdentityManager::verify_registration_candidate(&reply, RP, ORIGIN, &challenge);
+            let actual = verify(&client, "rsa", &challenge, reply).await;
+            if flags == 0x45 {
+                let verified = actual.unwrap();
+                assert_eq!(verified["credential_id"], B64.encode(b"synthetic-owner"));
+                assert_eq!(verified["origin"], ORIGIN);
+                assert_eq!(verified["rp_id"], RP);
+                assert_eq!(verified["user_verified"], true);
+                assert_eq!(verified, public_facts(local.unwrap()));
+            } else {
+                assert!(local.unwrap_err().to_string().contains("flag not set"));
+                assert!(actual.is_err());
+            }
+        }
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn registration_verify_owner() {
+        let (runtime, home) = peers();
+        if let Ok(role) = std::env::var(CHILD) {
+            // Observe all threads, including the blocking client, in each isolated process.
+            let parses = Parses::default();
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(parses.clone()),
+            )
+            .unwrap();
+            let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+            if role == "home" {
+                home_check(Client::connect(runtime, home, stream).unwrap(), parses).await;
+            } else {
+                assert_eq!(role, "runtime");
+                let path = std::path::Path::new(".");
+                let (_, did) = elastos_identity::load_existing_did(path).unwrap();
+                credentials::serve(path, &did, runtime, home, stream).unwrap();
+                assert_eq!(
+                    parses.0.load(Ordering::SeqCst),
+                    2,
+                    "Runtime COSE verifier calls"
+                );
+            }
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(root.path()).unwrap();
+        let (server, browser) = UnixStream::pair().unwrap();
+        let spawn = |role: &str, dir: &std::path::Path, socket: UnixStream| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "managed_tests::registration::registration_verify_owner",
+                    "--nocapture",
+                ])
+                .current_dir(dir)
+                .env(CHILD, role)
+                .stdin(OwnedFd::from(socket))
+                .spawn()
+                .unwrap()
+        };
+        let mut worker = spawn("runtime", root.path(), server);
+        let mut browser = spawn("home", private.path(), browser);
+        assert_ne!(worker.id(), browser.id());
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while browser.try_wait().unwrap().is_none() || worker.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                for child in [&mut browser, &mut worker] {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                panic!("registration fixture timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!root.path().join("identity/credentials.json").exists());
+        assert!(!private.path().join("identity").exists());
+        assert!(
+            browser.wait().unwrap().success(),
+            "Home registration check failed"
+        );
+        assert!(
+            worker.wait().unwrap().success(),
+            "Runtime registration check failed"
+        );
+    }
+}
