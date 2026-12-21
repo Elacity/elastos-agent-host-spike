@@ -3731,6 +3731,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn carrier_www_stream_end_uses_the_single_marker() -> io::Result<()> {
+        use www::WwwRefusal::*;
+        for (reason, marker) in [
+            (None, "ended"),
+            (Some(WwwOff), "carrier_www_unavailable"),
+            (Some(HostNotAllowed), "carrier_www_unavailable"),
+            (Some(PolicyUnavailable), "carrier_www_unavailable"),
+        ] {
+            let error = match reason {
+                Some(refusal) => anyhow::Error::new(refusal),
+                None => anyhow::anyhow!("hosted access ended"),
+            };
+            let (mut broker, mut peer) = UnixStream::pair()?;
+            let result = end_stream_for_lost_access(&mut broker, true, error).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            drop(broker);
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).await?;
+            assert_eq!(reply.matches("elastos-hosted-access").count(), 1, "{reply}");
+            assert!(
+                reply.contains(&format!(": elastos-hosted-access {marker}\n\n")),
+                "{reply}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn carrier_www_cancels_silent_upstream() -> anyhow::Result<()> {
         let denied = streamed_reply_fixture().await;
         check_refusals(&denied).await?;
@@ -3935,6 +3963,7 @@ mod tests {
             for part in [
                 &b"data: {\"choices\":[{\"delta\":{\"content\":\"Once\"}}]}\n\n"[..],
                 b": elastos-hosted-access ended\r\n\r\n",
+                b": elastos-hosted-access carrier_www_unavailable\r\n\r\n",
                 b": elastos-hosted-access ended\n\n",
                 b"data: {\"choices\":[{\"delta\":{\"content\":\" upon\"}}]}\n\ndata: [DONE]\n\n",
             ] {

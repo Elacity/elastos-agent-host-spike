@@ -224,7 +224,43 @@ struct ContentFetchResult {
     transfer: Option<Value>,
 }
 
+// The file stays local to a single availability call. Only a successful
+// holder answer can put a file here, after verification and receipt checks.
+tokio::task_local! {
+    static AVAILABLE_FILE: std::cell::RefCell<Option<tokio::fs::File>>;
+}
+
+pub(crate) fn hand_off_file(file: tokio::fs::File) -> Option<tokio::fs::File> {
+    let mut file = Some(file);
+    let _ = AVAILABLE_FILE.try_with(|slot| slot.replace(file.take()));
+    file
+}
+
+pub(crate) async fn receive_file(
+    fetch: impl std::future::Future<Output = Result<Value, ProviderError>>,
+) -> Result<(Value, Option<tokio::fs::File>), ProviderError> {
+    AVAILABLE_FILE
+        .scope(Default::default(), async {
+            Ok((fetch.await?, AVAILABLE_FILE.with(|slot| slot.take())))
+        })
+        .await
+}
+
+// Only a final JSON byte response requires a complete base64 string.
+pub(crate) async fn encode_file(file: tokio::fs::File) -> Result<String, ProviderError> {
+    let mut file = file.into_std().await;
+    tokio::task::spawn_blocking(move || {
+        let mut out =
+            base64::write::EncoderStringWriter::new(&base64::engine::general_purpose::STANDARD);
+        std::io::copy(&mut file, &mut out)?;
+        Ok(out.into_inner())
+    })
+    .await
+    .map_err(|e| ProviderError::Provider(e.to_string()))?
+}
+
 enum ContentFetchPayload {
+    File(tokio::fs::File),
     Bytes(String),
     Stream(Value),
 }
@@ -3246,23 +3282,41 @@ async fn fetch_bytes_via_content(
         request["known_holders_only"] = Value::Bool(true);
     }
 
+    let mut invocation = ProviderInvocation {
+        source: "runtime-content-consumer".to_string(),
+        target: "content".to_string(),
+        op: "fetch".to_string(),
+        request,
+        transfer: ProviderTransfer::Stream,
+        range,
+        progress: Some(ProviderProgress {
+            request_id: format!("content-fetch:{cid}:{}", path.unwrap_or("root")),
+            expected_bytes: None,
+        }),
+        transport: ProviderInvocationTransport::Local,
+    };
+    if range.is_none() && local_max_bytes.is_none() {
+        // Content still asks the local backend for its validated stream.
+        // A remote file moves by handle until this caller needs owned bytes.
+        invocation.transfer = ProviderTransfer::Bytes;
+        let (response, file) = receive_file(registry.invoke_provider(invocation)).await?;
+        provider_response_ok(&response, "content provider stream unavailable")?;
+        if let Some(mut file) = file {
+            let mut bytes = Vec::new();
+            tokio::io::copy(&mut file, &mut bytes).await?;
+            return Ok(bytes);
+        }
+        if let Some(stream) = response.pointer("/data/stream") {
+            return Ok(elastos_runtime::provider::decode_provider_stream_payload(
+                stream,
+                elastos_common::MAX_WHOLE_CONTENT_BYTES,
+            )?);
+        }
+        return Ok(base64::engine::general_purpose::STANDARD
+            .decode(provider_response_data(&response, "content")?)?);
+    }
     let mut session = registry
-        .open_provider_stream(
-            ProviderInvocation {
-                source: "runtime-content-consumer".to_string(),
-                target: "content".to_string(),
-                op: "fetch".to_string(),
-                request,
-                transfer: ProviderTransfer::Stream,
-                range,
-                progress: Some(ProviderProgress {
-                    request_id: format!("content-fetch:{cid}:{}", path.unwrap_or("root")),
-                    expected_bytes: None,
-                }),
-                transport: ProviderInvocationTransport::Local,
-            },
-            ProviderStreamOptions::default(),
-        )
+        .open_provider_stream(invocation, ProviderStreamOptions::default())
         .await
         .map_err(|err| anyhow::anyhow!("content provider stream unavailable: {err}"))?;
     session
@@ -3310,6 +3364,12 @@ pub(crate) async fn content_pinned_here(registry: &ProviderRegistry, cid: &str) 
     crate::carrier::local_cid_pinned(registry, cid).await == Some(true)
 }
 
+// Only the local get may pass an already verified handle to import_exact.
+// The peer and the JSON caller cannot supply a filesystem path.
+tokio::task_local! {
+    static IMPORT_FILE: std::cell::RefCell<Option<tokio::fs::File>>;
+}
+
 /// Gets `cid` from the Home at `peer_did` with its existing local-only
 /// `content/fetch`, waiting at most `reply_wait` for the answer, then imports
 /// it with `import_exact`: added unpinned, compared with `cid`, pinned only on
@@ -3326,8 +3386,8 @@ pub(crate) async fn get_shared_content_from_peer(
     let reply_wait_ms = u64::try_from(reply_wait.as_millis())
         .unwrap_or(u64::MAX)
         .max(1);
-    let fetched = registry
-        .invoke_provider(ProviderInvocation {
+    let fetched =
+        crate::carrier::fetch_peer_content(registry.invoke_provider(ProviderInvocation {
             source: HOME_SHARED_CONTENT_SOURCE.to_string(),
             target: "content".to_string(),
             op: "fetch".to_string(),
@@ -3335,10 +3395,10 @@ pub(crate) async fn get_shared_content_from_peer(
                 "op": "fetch",
                 "cid": cid,
                 "local_only": true,
-                "transfer": "stream",
+                "transfer": "bytes",
                 "whole_max_bytes": HOME_SHARED_CONTENT_MAX_BYTES,
             }),
-            transfer: ProviderTransfer::Stream,
+            transfer: ProviderTransfer::Bytes,
             range: None,
             progress: None,
             transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
@@ -3346,9 +3406,9 @@ pub(crate) async fn get_shared_content_from_peer(
                 timeout_ms: Some(HOME_SHARED_CONTENT_CONNECT_MS),
                 reply_wait_ms: Some(reply_wait_ms),
             }),
-        })
+        }))
         .await;
-    let mut response = match fetched {
+    let (mut response, staged) = match fetched {
         Ok(response) => response,
         Err(ProviderError::Unavailable(_)) => return Ok(SharedContentGet::SenderOffline),
         Err(ProviderError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
@@ -3359,7 +3419,13 @@ pub(crate) async fn get_shared_content_from_peer(
             return Ok(
                 if text.ends_with(crate::carrier::CARRIER_CONTENT_TOO_LARGE) {
                     SharedContentGet::TooLarge
-                } else if text.ends_with(crate::carrier::PEER_ROUTE_IN_TRANSIT) {
+                } else if matches!(
+                    text.rsplit(' ').next(),
+                    Some(
+                        crate::carrier::PEER_ROUTE_IN_TRANSIT
+                            | crate::carrier::CARRIER_CONTENT_BUSY
+                    )
+                ) {
                     SharedContentGet::SenderOffline
                 } else {
                     SharedContentGet::NotShared
@@ -3367,30 +3433,38 @@ pub(crate) async fn get_shared_content_from_peer(
             );
         }
     };
+    if response["code"] == "cid_mismatch" {
+        return Ok(SharedContentGet::Mismatch);
+    }
     if response.get("status").and_then(Value::as_str) != Some("ok") {
         return Ok(SharedContentGet::NotShared);
     }
     // Move the payload out so only one copy of the bytes is held at a time.
     let mut import = json!({ "op": "import_exact", "cid": cid, "filename": filename });
-    match response.get_mut("data") {
-        Some(data) if data.get("stream").is_some() => import["stream"] = data["stream"].take(),
-        Some(data) if data.get("data").is_some_and(Value::is_string) => {
-            import["data"] = data["data"].take()
+    if staged.is_none() {
+        match response.get_mut("data") {
+            Some(data) if data.get("stream").is_some() => import["stream"] = data["stream"].take(),
+            Some(data) if data.get("data").is_some_and(Value::is_string) => {
+                import["data"] = data["data"].take()
+            }
+            _ => return Ok(SharedContentGet::NotShared),
         }
-        _ => return Ok(SharedContentGet::NotShared),
     }
     drop(response);
-    let imported = registry
-        .invoke_provider(ProviderInvocation {
-            source: HOME_SHARED_CONTENT_SOURCE.to_string(),
-            target: "content".to_string(),
-            op: "import_exact".to_string(),
-            request: import,
-            transfer: ProviderTransfer::Json,
-            range: None,
-            progress: None,
-            transport: ProviderInvocationTransport::Local,
-        })
+    let imported = IMPORT_FILE
+        .scope(
+            staged.into(),
+            registry.invoke_provider(ProviderInvocation {
+                source: HOME_SHARED_CONTENT_SOURCE.to_string(),
+                target: "content".to_string(),
+                op: "import_exact".to_string(),
+                request: import,
+                transfer: ProviderTransfer::Json,
+                range: None,
+                progress: None,
+                transport: ProviderInvocationTransport::Local,
+            }),
+        )
         .await;
     match imported {
         Ok(response) if response.get("status").and_then(Value::as_str) == Some("ok") => {
@@ -3866,6 +3940,11 @@ impl ContentProvider {
             "availability": availability,
         });
         match result.payload {
+            ContentFetchPayload::File(file) => {
+                if let Some(file) = hand_off_file(file) {
+                    response["data"] = encode_file(file).await?.into();
+                }
+            }
             ContentFetchPayload::Bytes(data) => {
                 response["data"] = Value::String(data);
             }
@@ -3974,20 +4053,31 @@ impl ContentProvider {
             hop.progress = None;
         }
 
-        let mut response = match registry
-            .invoke_provider(ProviderInvocation {
-                source: source.to_string(),
-                target: "availability".to_string(),
-                op: "fetch".to_string(),
-                request,
-                transfer: hop.transfer,
-                range: hop.range,
-                progress: hop.progress.clone(),
-                transport: ProviderInvocationTransport::Local,
-            })
-            .await
-        {
-            Ok(response) => response,
+        let by_file = !transfer.bounded_read
+            && transfer.range.is_none()
+            && (transfer.transfer == ProviderTransfer::Bytes
+                || AVAILABLE_FILE.try_with(|_| ()).is_ok());
+        if by_file {
+            // The registry leaves an un-ranged byte response intact. Content
+            // owns the final output, including any stream requested above it.
+            hop.transfer = ProviderTransfer::Bytes;
+        }
+        let fetch = registry.invoke_provider(ProviderInvocation {
+            source: source.to_string(),
+            target: "availability".to_string(),
+            op: "fetch".to_string(),
+            request,
+            transfer: hop.transfer,
+            range: hop.range,
+            progress: hop.progress.clone(),
+            transport: ProviderInvocationTransport::Local,
+        });
+        let (mut response, file) = match if by_file {
+            receive_file(fetch).await
+        } else {
+            fetch.await.map(|reply| (reply, None))
+        } {
+            Ok(pair) => pair,
             Err(ProviderError::NoProvider(_)) => return Ok(AvailabilityFallback::Unavailable),
             Err(err) => return Err(err),
         };
@@ -4043,8 +4133,8 @@ impl ContentProvider {
             check_bounded_availability_payload(&response, transfer)?;
         }
         let whole_object = path.is_empty() && !transfer.bounded_read && transfer.range.is_none();
-        if whole_object {
-            let verified = match transfer.transfer {
+        if whole_object && file.is_none() {
+            let verified = match hop.transfer {
                 ProviderTransfer::Stream => verify_carrier_content_cid_stream(
                     cid,
                     response.pointer("/data/stream").ok_or_else(|| {
@@ -4069,8 +4159,11 @@ impl ContentProvider {
                 return Err(ProviderError::Provider("availability CID mismatch".into()));
             }
         }
-        let payload =
-            provider_response_payload_owned(&mut response, "availability provider", transfer)?;
+        let payload = if let Some(file) = file {
+            ContentFetchPayload::File(file)
+        } else {
+            provider_response_payload_owned(&mut response, "availability provider", &hop)?
+        };
         let mut availability = response
             .get("data")
             .and_then(|data| data.get("availability"))
@@ -4766,7 +4859,20 @@ impl ContentProvider {
                 "content import_exact requires a valid CID",
             ));
         }
-        let bytes = import_exact_payload_bytes(request)?;
+        let staged = IMPORT_FILE.try_with(|slot| slot.take()).ok().flatten();
+        let mut inline = Vec::new();
+        let size = if let Some(file) = &staged {
+            let size = file.metadata().await.map_err(ProviderError::Io)?.len();
+            if size > IMPORT_EXACT_MAX_BYTES as u64 {
+                return Err(ProviderError::Provider(format!(
+                    "content import_exact payload exceeds {IMPORT_EXACT_MAX_BYTES} bytes"
+                )));
+            }
+            size
+        } else {
+            inline = import_exact_payload_bytes(request)?;
+            inline.len() as u64
+        };
         let requirements = AvailabilityRequirements::from_request(request);
         let publisher_did = request
             .get("publisher_did")
@@ -4776,7 +4882,7 @@ impl ContentProvider {
         let storage_quota = self.principal_storage_quota_for_request(
             publisher_did.as_deref().unwrap_or_default(),
             &requirements,
-            Some(bytes.len() as u64),
+            Some(size),
             Some(cid),
         )?;
         if storage_quota.get("status").and_then(|value| value.as_str()) == Some("quota_exceeded") {
@@ -4791,7 +4897,32 @@ impl ContentProvider {
             .filter(|filename| !filename.trim().is_empty())
             .unwrap_or("content.bin");
         let registry = self.registry()?;
-        if !verify_exact_content_cid_with_filename(&registry, cid, &bytes, filename).await? {
+        let matches = if let Some(mut file) = staged {
+            // IPFS accepts the system temp directory even when its data root
+            // differs from Content's. Keep the private file until add_path ends.
+            let named = tempfile::NamedTempFile::new().map_err(ProviderError::Io)?;
+            let mut dest = tokio::fs::File::from_std(named.reopen().map_err(ProviderError::Io)?);
+            tokio::io::copy(&mut file, &mut dest)
+                .await
+                .map_err(ProviderError::Io)?;
+            tokio::io::AsyncWriteExt::flush(&mut dest)
+                .await
+                .map_err(ProviderError::Io)?;
+            let added = self
+                .invoke_provider(
+                    &registry,
+                    "ipfs",
+                    "add_path",
+                    json!({"op":"add_path","path":named.path(),"pin":false}),
+                    ProviderTransfer::Json,
+                )
+                .await?;
+            provider_response_ok(&added, "content exact-CID check")?;
+            provider_response_cid(&added)? == cid
+        } else {
+            verify_exact_content_cid_with_filename(&registry, cid, &inline, filename).await?
+        };
+        if !matches {
             return Ok(provider_error(
                 "cid_mismatch",
                 "content import_exact produced a different CID; exact-CID import requires block-level compatible bytes",
@@ -4835,7 +4966,7 @@ impl ContentProvider {
                 "carrier_exact_import",
                 ContentAccountingObservation {
                     files: Some(1),
-                    bytes: Some(bytes.len() as u64),
+                    bytes: Some(size),
                 },
                 outcome.replicas,
                 storage_quota,
@@ -4852,7 +4983,7 @@ impl ContentProvider {
             "import": {
                 "schema": "elastos.content.import-exact/v1",
                 "method": "carrier_provider_stream",
-                "bytes": bytes.len(),
+                "bytes": size,
                 "verified_cid": true,
             }
         })))
@@ -10030,6 +10161,33 @@ fn verify_carrier_content_cid_base64(cid: &str, data: &str) -> Result<bool, Prov
     verify_carrier_content_cid_reader(cid, reader)
 }
 
+// The stream digest identifies raw blocks directly, including single blocks
+// larger than a UnixFS leaf. Check DAG-PB roots with the existing file reducer.
+pub(crate) async fn verified_peer_file(
+    cid: &str,
+    mut file: tokio::fs::File,
+    digest: [u8; 32],
+) -> anyhow::Result<Option<tokio::fs::File>> {
+    use tokio::io::AsyncSeekExt;
+    file.rewind().await?;
+    let requested = cid::Cid::try_from(cid)?;
+    if requested.codec() == 0x55 {
+        return Ok((requested.to_string() == cid
+            && requested.hash().code() == 0x12
+            && requested.hash().digest() == digest)
+            .then_some(file));
+    }
+    let mut file = file.into_std().await;
+    let cid = cid.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Seek;
+        let matches = verify_carrier_content_cid_reader(&cid, &mut file)?;
+        file.rewind()?;
+        Ok(matches.then(|| tokio::fs::File::from_std(file)))
+    })
+    .await?
+}
+
 fn verify_carrier_content_cid_reader(
     cid: &str,
     mut reader: impl Read,
@@ -13308,6 +13466,13 @@ mod tests {
         async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
             self.requests.lock().await.push(request.clone());
             let mut answer = self.response.lock().await.clone();
+            if answer["__test_file"] == true {
+                let mut file = tempfile::tempfile()?;
+                file.write_all(b"remote content")?;
+                std::io::Seek::rewind(&mut file)?;
+                assert!(hand_off_file(tokio::fs::File::from_std(file)).is_none());
+                return Ok(provider_ok(json!({})));
+            }
             if let Some(requester_did) = answer
                 .get("__test_requester_did")
                 .and_then(Value::as_str)
@@ -16266,6 +16431,30 @@ mod tests {
             response["data"]["transfer"]["progress"]["expected_bytes"],
             5
         );
+    }
+
+    #[tokio::test]
+    async fn availability_file_reaches_consumer_without_inline_data() {
+        let cid = crate::carrier::tests::raw_bytes_cid(b"remote content");
+        let (_dir, registry, ipfs, content) = registry_with_content_and_ipfs().await;
+        ipfs.missing_paths.lock().await.push(String::new());
+        let availability = Arc::new(MockAvailabilityProvider {
+            requests: Mutex::new(Vec::new()),
+            response: Mutex::new(json!({"__test_file":true})),
+        });
+        crate::provider_claims::replace_builtin(&registry, "test", availability)
+            .await
+            .unwrap();
+        let request = json!({"op":"fetch","cid":cid});
+        let (reply, file) = receive_file(content.send_raw(&request)).await.unwrap();
+        assert!(reply.pointer("/data/data").is_none() && reply.pointer("/data/stream").is_none());
+        assert_eq!(file.unwrap().metadata().await.unwrap().len(), 14);
+        let bytes = fetch_bytes_via_provider(&registry, &cid, None)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"remote content");
+        let reply = content.send_raw(&request).await.unwrap();
+        assert_eq!(reply["data"]["data"], "cmVtb3RlIGNvbnRlbnQ=");
     }
 
     #[tokio::test]

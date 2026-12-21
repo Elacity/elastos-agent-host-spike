@@ -21241,3 +21241,229 @@ async fn child_runtime_home_v2_frame_admits_parent_passkey() {
     assert_child_frame_refuses_proof_binding(&app, &guest.home_token, "mismatched proof binding")
         .await;
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn carrier_www_owner_control() -> anyhow::Result<()> {
+    const PATH: &str = "/api/apps/system/www-policy";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let owner = passkey_authority(home);
+    let token = &owner.system_token;
+    let guest = passkey_authority_with_name_role(
+        home,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let wallet = ai_provider_wallet_grant(home, &owner);
+    let wallet = issue_home_launch_token_for_auth_grant(home, SYSTEM_CAPSULE_ID, &wallet)?;
+    let off = json!({"enabled":false,"allowed_hosts":null});
+    let sign = |mut intent: Value| {
+        let proof = step_up_token_for_app_context(home, "system", token, "system.www.set", &intent);
+        intent["step_up_token"] = json!(proof);
+        intent
+    };
+    let file = home.join("carrier/www-policy.json");
+    let post = async |body| {
+        ai_provider_raw(&app, "POST", PATH, token, Some(body))
+            .await
+            .0
+    };
+    for other in [
+        &guest.system_token,
+        &owner.people_token,
+        &agent_home_token(home),
+        &wallet,
+    ] {
+        for (method, body) in [("GET", None), ("POST", Some(off.clone()))] {
+            let (status, _) = ai_provider_raw(&app, method, PATH, other, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+    }
+    assert_eq!(post(off.clone()).await, StatusCode::FORBIDDEN);
+    let mut altered = sign(off.clone());
+    altered["enabled"] = json!(true);
+    assert_eq!(post(altered).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(json!({"enabled":false,"allowed_hosts":null,"extra":1})).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        post(json!({"enabled":true,"allowed_hosts":["x".repeat(64 * 1024)]})).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert!(!file.exists());
+    let (status, body) = home_test_get_json(&app, PATH, token, "null").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"enabled":true,"allowed_hosts":null,"can_change":true})
+    );
+    use crate::carrier_www::{check_allowed, recent_refusals, WwwRefusal::*};
+    let url = url::Url::parse("https://provider.example/x?secret")?;
+    let signed = sign(off);
+    let (router, key, copy) = (app.clone(), token.clone(), signed.clone());
+    let race = tokio::spawn(async move {
+        ai_provider_raw(&router, "POST", PATH, &key, Some(copy))
+            .await
+            .0
+    });
+    let mut results = [post(signed).await, race.await?];
+    results.sort();
+    assert_eq!(results, [StatusCode::OK, StatusCode::FORBIDDEN]);
+    let mut cursor = String::new();
+    home_inbox_changed(&app, &owner.home_token, &mut cursor).await;
+    assert_eq!(check_allowed(home, &url), Err(WwwOff));
+    assert!(home_inbox_changed(&app, &owner.home_token, &mut cursor).await);
+    let on = sign(json!({"enabled":true,"allowed_hosts":["EXAMPLE.org","example.org"]}));
+    assert_eq!(post(on).await, StatusCode::OK);
+    let restarted = gateway_router(test_state(home));
+    let (_, body) = home_test_get_json(&restarted, PATH, token, "null").await;
+    assert_eq!(
+        body,
+        json!({"enabled":true,"allowed_hosts":["example.org"],"can_change":true})
+    );
+    check_allowed(home, &url::Url::parse("https://example.org")?)?;
+    assert_eq!(check_allowed(home, &url), Err(HostNotAllowed));
+    for (user, admin) in [(&owner, true), (&guest, false)] {
+        let inbox = app_token_for_authority(home, INBOX_CAPSULE_ID, user);
+        let (_, summary) =
+            home_test_get_json(&app, "/api/apps/inbox/summary", &inbox, "null").await;
+        let entries = summary["notifications"]["entries"].to_string();
+        for text in [
+            "carrier_www_refusal",
+            "www is off",
+            "provider.example is not allowed",
+            "System > Models > Web access",
+        ] {
+            assert_eq!(entries.contains(text), admin, "{text}");
+        }
+        assert!(!entries.contains("secret"));
+    }
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for n in 0..40 {
+        let blocked = url::Url::parse(&format!("https://host{n}.example"))?;
+        assert_eq!(check_allowed(home, &blocked), Err(HostNotAllowed));
+    }
+    assert_eq!(recent_refusals(home).len(), 32);
+    let unavailable = async || {
+        assert_eq!(check_allowed(home, &url), Err(PolicyUnavailable));
+        let (status, _) = ai_provider_raw(&app, "GET", PATH, token, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let mut oversized = std::fs::read(&file)?;
+    oversized.resize(65537, b' ');
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
+    unavailable().await;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+    for bytes in [oversized, vec![b'{']] {
+        std::fs::write(&file, bytes)?;
+        unavailable().await;
+    }
+    std::fs::remove_file(&file)?;
+    symlink("missing", &file)?;
+    unavailable().await;
+    let invalid = sign(json!({"enabled":true,"allowed_hosts":["bad..org"]}));
+    assert_eq!(post(invalid).await, StatusCode::BAD_REQUEST);
+    let dir = home.join("carrier");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))?;
+    let all = json!({"enabled":true,"allowed_hosts":null});
+    assert_eq!(
+        post(sign(all.clone())).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::remove_file(&file)?;
+    std::fs::create_dir(&file)?;
+    assert_eq!(post(sign(all)).await, StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn carrier_www_full_host_list_round_trip() -> anyhow::Result<()> {
+    const PATH: &str = "/api/apps/system/www-policy";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let token = &passkey_authority(home).system_token;
+    let prefix = format!("{}.", "a".repeat(63)).repeat(3);
+    let hosts: Vec<_> = (0..64).map(|i| format!("{prefix}{i:061}")).collect();
+    assert!(hosts.iter().all(|h| h.len() == 253));
+    let mut body = json!({"enabled":true,"allowed_hosts":hosts});
+    body["step_up_token"] = json!(step_up_token_for_app_context(
+        home,
+        "system",
+        token,
+        "system.www.set",
+        &body
+    ));
+    let (status, _) = ai_provider_raw(&app, "POST", PATH, token, Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, saved) = home_test_get_json(&app, PATH, token, "null").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["allowed_hosts"], json!(hosts));
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn carrier_www_change_refuses_a_non_owner_with_a_valid_step_up_token() -> anyhow::Result<()> {
+    const PATH: &str = "/api/apps/system/www-policy";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let _owner = passkey_authority(home);
+    let guest = passkey_authority_with_name_role(
+        home,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let intent = json!({"enabled":false,"allowed_hosts":null});
+    let mut body = intent.clone();
+    body["step_up_token"] = json!(step_up_token_for_app_context(
+        home,
+        "system",
+        &guest.system_token,
+        "system.www.set",
+        &intent
+    ));
+    let (status, _) = ai_provider_raw(&app, "POST", PATH, &guest.system_token, Some(body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!home.join("carrier/www-policy.json").exists());
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn carrier_www_save_reports_a_storage_failure_during_approval() -> anyhow::Result<()> {
+    const PATH: &str = "/api/apps/system/www-policy";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let owner = passkey_authority(home);
+    let token = &owner.system_token;
+    let intent = json!({"enabled":false,"allowed_hosts":null});
+    let mut body = intent.clone();
+    body["step_up_token"] = json!(step_up_token_for_app_context(
+        home,
+        "system",
+        token,
+        "system.www.set",
+        &intent
+    ));
+    use std::os::unix::fs::PermissionsExt;
+    let auth_root = crate::auth::auth_state_path(home)?
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    std::fs::set_permissions(&auth_root, std::fs::Permissions::from_mode(0o500))?;
+    let status = ai_provider_raw(&app, "POST", PATH, token, Some(body))
+        .await
+        .0;
+    std::fs::set_permissions(&auth_root, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!home.join("carrier/www-policy.json").exists());
+    Ok(())
+}

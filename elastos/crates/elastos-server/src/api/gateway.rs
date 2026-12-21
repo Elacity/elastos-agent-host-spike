@@ -92,6 +92,9 @@ mod gateway_home_shared_content;
 mod gateway_home_system;
 #[path = "gateway_home_system_ai_provider.rs"]
 mod gateway_home_system_ai_provider;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "gateway_home_system_www.rs"]
+mod gateway_home_system_www;
 #[path = "gateway_home_terminal.rs"]
 mod gateway_home_terminal;
 #[path = "gateway_home_token.rs"]
@@ -1256,6 +1259,16 @@ fn gateway_routes(
             "/api/apps/system/community/presence",
             get(system_community_presence_get).post(system_community_presence_update),
         )
+        .route("/api/apps/system/www-policy", {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let route = get(gateway_home_system_www::read)
+                .post(gateway_home_system_www::save)
+                .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let route = get(|| async { StatusCode::NOT_IMPLEMENTED })
+                .post(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
         .route(
             "/api/apps/system/ai-provider",
             get(gateway_home_system_ai_provider::system_ai_provider_get)
