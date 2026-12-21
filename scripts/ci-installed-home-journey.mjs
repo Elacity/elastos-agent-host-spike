@@ -5,9 +5,9 @@ import { createRequire } from "node:module";
 import { appendFileSync, readFileSync, statfsSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { applyRunEventsPage, terminalOutputText } from "../capsules/assistant/browser/model-contract.js";
-import { assertJourneyEqual, publicJourneyFailure } from "./ci-installed-home-failure.mjs";
+import { assertJourneyEqual, publicJourneyFailure, recordJourneyFailure } from "./ci-installed-home-failure.mjs";
 import { stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
-import { openInstalledApp, openInstalledAssistant, reopenInstalledAssistant, resizeInstalledHome, returnInstalledHome } from "./ci-installed-home-navigation.mjs";
+import { openInstalledApp, openInstalledAssistant, readyInstalledDesktop, reopenInstalledAssistant, resizeInstalledHome, returnInstalledHome, waitForInstalledAssistant } from "./ci-installed-home-navigation.mjs";
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
 const { chromium } = withBrowserLaunchRecovery(require("playwright"));
 const [base, evidence, data, mode, resourceControl] = process.argv.slice(2);
@@ -352,9 +352,8 @@ async function repairJourney(assistant, offer) {
   if (await page.locator("#home-unlock").isVisible()) await page.locator("#home-unlock-primary").click();
   subcheck = "restarted_signed_in";
   await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
-  const shell = page.frameLocator("#active-shell-frame");
   subcheck = "restarted_desktop";
-  await shell.locator("#desktop").waitFor({ state: "visible", timeout: 60000 });
+  await readyInstalledDesktop(page);
   subcheck = "restarted_marketplace";
   marketplace = await app("marketplace");
   subcheck = "restarted_model_detail";
@@ -450,13 +449,7 @@ try {
   await page.locator("#home-unlock-primary").click();
   assert((await completed).ok(), "new isolated Home passkey registration");
   await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
-  const shell = page.frameLocator("#active-shell-frame");
-  await shell.locator("#desktop").waitFor({ state: "visible", timeout: 30000 });
-  const setupReminder = shell.locator("#setup-sheet");
-  if (await setupReminder.isVisible()) {
-    await shell.locator("#setup-sheet-close").click();
-    await setupReminder.waitFor({ state: "hidden", timeout: 5000 });
-  }
+  const shell = await readyInstalledDesktop(page);
   await page.screenshot({ path: join(evidence, "home-desktop.png"), fullPage: true });
   await resizeInstalledHome(page, { width: 390, height: 844 });
   await shell.locator("#desktop").waitFor({ state: "visible" });
@@ -464,7 +457,9 @@ try {
   results.home_screenshots = "passed";
   await resizeInstalledHome(page, { width: 1440, height: 900 });
   stage = "model_package_admission";
+  subcheck = "open_marketplace";
   const marketplace = await app("marketplace");
+  subcheck = "catalog";
   const initialCatalog = await projection(marketplace, "/api/capsules/catalog");
   assert.equal(initialCatalog.model_catalog_state, "verified");
   const initialModel = initialCatalog.capsules.find(row => row.cid === cid);
@@ -474,10 +469,12 @@ try {
     assert.equal(initialModel?.model_memory_fit, "fits", "signed minimum fits; dynamic run admission remains separate");
   }
   assert.equal(initialModel?.model_runtime?.dispatch_ready, false, "fresh Home starts before model admission");
-  await marketplace.locator(`[data-action="model-detail"][data-app="model:${cid}"]`).click();
+  subcheck = "model_detail";
+  await showModelDetail(marketplace, cid);
   const get = marketplace.locator('[data-model-control="use"]');
   await get.waitFor({ state: "visible", timeout: 30000 });
   assert.equal((await get.textContent()).trim(), "Get");
+  subcheck = "get";
   disk.before_content_use = observeDisk();
   const useResponse = page.waitForResponse(response => {
     if (!response.url().endsWith("/api/capsules/interfaces/invoke") || response.request().frame() !== marketplace) return false;
@@ -491,6 +488,7 @@ try {
   assert.equal((await usedResponse.json()).status, "ok");
   if (mode === "--home-only") {
     stage = "engine_absent_refusal";
+    subcheck = "first_refusal";
     const recovery = "This source Home needs its local model engine. Install the engine through source setup, then Retry.";
     // Get returns before model preparation finishes. The first refusal uses
     // the same bounded preparation window as the model-ready journey.
@@ -503,6 +501,7 @@ try {
     assert.equal(await marketplace.locator('[data-model-control="open-assistant"]').count(), 0);
     assert.equal((await get.textContent()).trim(), "Retry");
     await page.screenshot({ path: join(evidence, "engine-absent-refusal.png"), fullPage: true });
+    subcheck = "retry";
     const retried = page.waitForResponse(response => {
       if (!response.url().endsWith("/api/capsules/interfaces/invoke") || response.request().frame() !== marketplace) return false;
       const body = response.request().postDataJSON();
@@ -513,12 +512,15 @@ try {
     const retryResponse = await retried;
     assert(retryResponse.ok());
     assert.equal((await retryResponse.json()).status, "ok");
+    subcheck = "retry_refusal";
     await marketplace.getByText(recovery, { exact: true }).waitFor({ state: "visible", timeout: 90000 });
     const retained = (await projection(marketplace, "/api/capsules/catalog")).capsules.find(row => row.cid === cid)?.model_runtime;
     assert.equal(retained?.admitted, true);
     assert.equal(retained?.dispatch_ready, false);
     assert.equal(retained?.dispatch_unavailable_reason, "source_engine_required");
+    subcheck = "open_assistant";
     const assistant = await app("assistant");
+    subcheck = "composer";
     await assistant.locator("#agent-composer-input").waitFor({ state: "visible", timeout: 30000 });
     assert.equal(await page.getAttribute("body", "data-home-status"), "ready");
     results.engine_absent_refusal = "passed";
@@ -528,6 +530,7 @@ try {
       journey: "signed Get with optional engine absent, clear Use refusal, Retry and usable Home",
     }, null, 2));
   } else {
+    subcheck = "model_ready";
     const openAssistant = marketplace.locator('[data-model-control="open-assistant"]');
     await openAssistant.waitFor({ state: "visible", timeout: readyMs });
     const catalog = await projection(marketplace, "/api/capsules/catalog");
@@ -538,11 +541,9 @@ try {
     results.model_package_admission = "passed";
     await page.screenshot({ path: join(evidence, "model-ready.png"), fullPage: true });
     stage = "installed_runtime_reply";
+    subcheck = null;
     await openAssistant.click();
-    const assistantElement = page.frameLocator("#active-shell-frame").locator("#assistant-space-frame");
-    await assistantElement.waitFor({ state: "visible", timeout: 30000 });
-    const assistant = await (await assistantElement.elementHandle()).contentFrame();
-    await assistant.waitForURL(url => url.pathname.startsWith("/apps/assistant/"));
+    const assistant = await waitForInstalledAssistant(page);
     await assistant.locator('#agent-model-picker[aria-label^="Model: "]').waitFor({ state: "visible", timeout: 30000 });
     await assistant.locator("#agent-model-picker").click();
     const selection = assistant.locator(`#agent-model-menu [role="option"][data-model-cid="${cid}"]`);
@@ -657,15 +658,20 @@ try {
   results[stage] = "failed";
   disk.at_failure = observeDisk();
   const failure = publicJourneyFailure(error, stage, subcheck);
-  writeFileSync(join(data, "journey-browser.private.log"), String(error?.stack ?? error), { mode: 0o600 });
+  recordJourneyFailure(process.env.HOME, join(data, "journey-browser.private.log"), error);
   writeFileSync(join(evidence, "home-journey.json"), JSON.stringify({ results, disk, resource_turns: resourceTurns, ...(mode === "--model-repair" ? { model_repair: modelRepair } : {}), ...failure }, null, 2));
   await page?.screenshot({ path: join(evidence, "home-failure.png"), fullPage: true }).catch(() => {});
   throw new Error(`Installed Home journey failed: stage=${failure.failure_stage} code=${failure.failure}${failure.failure_check ? ` check=${failure.failure_check}` : ""}${failure.failure_assertion ? ` assert=${failure.failure_assertion} observed=${JSON.stringify(failure.observed)} expected=${JSON.stringify(failure.expected)}` : ""}`);
 } finally {
   try { await closeBrowser(); }
   catch (error) {
-    try { appendFileSync(join(data, "journey-browser.private.log"), `\nBrowser cleanup failed:\n${String(error?.stack ?? error)}`, { mode: 0o600 }); }
-    catch { /* The fixed public failure still applies if private logging fails. */ }
+    const log = join(data, "journey-browser.private.log");
+    if (journeyFailed) {
+      try { appendFileSync(log, `\nBrowser cleanup failed:\n${String(error?.stack ?? error)}`, { mode: 0o600 }); }
+      catch { /* The fixed public failure still applies if private logging fails. */ }
+    } else {
+      recordJourneyFailure(process.env.HOME, log, error);
+    }
     try {
       const path = join(evidence, "home-journey.json");
       const receipt = JSON.parse(readFileSync(path, "utf8"));

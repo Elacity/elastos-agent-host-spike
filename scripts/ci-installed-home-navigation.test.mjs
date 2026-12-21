@@ -429,6 +429,19 @@ test("installed navigation waits for real Home GUI restoration and preserves app
                 assert.equal(await marketplace.locator("p").textContent(), "Restored app");
                 assert.equal(await shell.locator("body").evaluate(() => window.marketplaceClicks), 0);
               });
+              await navigation.test("a later signed summary can cover a restored Marketplace with setup", async () => {
+                await page.evaluate(summary => {
+                  summary.identity.recovery_readiness.status = "setup_required";
+                  document.querySelector("#active-shell-frame").contentWindow.postMessage({ type: "home:shell-summary", summary }, "*");
+                }, summary);
+                const sheet = shell.locator("#setup-sheet");
+                await sheet.waitFor({ state: "visible", timeout: 3000 });
+                assert.equal(await marketplaceFrame.isVisible(), true, "the frame behind the sheet still has a layout box");
+                const marketplace = await openInstalledApp(page, "marketplace", 3000);
+                assert.equal(await sheet.isVisible(), false, "the restored window is usable");
+                assert.equal(await marketplace.locator("p").textContent(), "Restored app");
+                assert.equal(await shell.locator("body").evaluate(() => window.marketplaceClicks), 0);
+              });
               // Restore the same precondition if the active-window regression failed.
               await waitForTaskbarAction();
               if (!await marketplaceFrame.isVisible()) await shell.locator('.taskbar-item[data-target="marketplace"]').click({ timeout: 1500 });
