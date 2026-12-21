@@ -898,7 +898,7 @@ fn a_child_runtime_starts_its_providers_only_from_the_signed_home() {
         read()
     };
     let started = |log: &str, name: &str| match name {
-        "did-provider" => log.contains("schemes=[\"did\"]"),
+        "did-provider" => log.contains("did-provider capsule from"),
         _ => log.contains("wallet-provider v2 capsule from"),
     };
 
@@ -916,11 +916,8 @@ fn a_child_runtime_starts_its_providers_only_from_the_signed_home() {
         ("did-provider", "wallet-provider"),
         ("wallet-provider", "did-provider"),
     ] {
-        let program = if name == "did-provider" {
-            child.join("bin").join(name)
-        } else {
-            home.data.join("bin").join(name)
-        };
+        // The child looks in the owner's `bin` first, for both.
+        let program = home.data.join("bin").join(name);
         let manifest = home.data.join("capsules").join(name).join("capsule.json");
         for path in [program, manifest] {
             with_change(&path, flip, || {
