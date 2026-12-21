@@ -321,39 +321,51 @@ mod tests {
         target_task.abort();
     }
 
+    const PROXY_TEST_CHILD_ORIGIN_ENV: &str = "ELASTOS_LOOPBACK_PROXY_TEST_ORIGIN";
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    async fn kill_child_process_group(child: &mut tokio::process::Child, pid: Option<u32>) {
+        #[cfg(unix)]
+        if let Some(pid) = pid.and_then(|raw| i32::try_from(raw).ok()) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
     /// Failing-first: `loopback_http_client_ignores_environment_proxy`.
-    /// The inner deadline is the 2 second request timeout. This test holds
-    /// `PROXY_ENV` for the whole run so another test cannot observe the
-    /// planted proxy variables.
+    /// Runs the client request in an isolated child process with planted proxy
+    /// environment variables so the shared test runner process environment is
+    /// never mutated. Inner child request deadline is 2 s; outer parent wait
+    /// deadline is 10 s.
     #[tokio::test]
     async fn loopback_http_client_ignores_environment_proxy() {
-        static PROXY_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        // One lock covers the planted proxy environment for the whole
-        // request. The inner deadline is the 2 second request timeout.
-        let _guard = PROXY_ENV.lock().await;
-        let saved = [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ]
-        .map(|key| (key, std::env::var(key).ok()));
-        struct RestoreEnv([(&'static str, Option<String>); 8]);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                for (key, value) in &self.0 {
-                    match value {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
+        if let Ok(origin_url) = std::env::var(PROXY_TEST_CHILD_ORIGIN_ENV) {
+            let client = LoopbackHttpClient::new(&origin_url).expect("client");
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.get("/health").expect("relative get").send(),
+            )
+            .await
+            .expect("proxied request hung")
+            .expect("send");
+            assert_eq!(response.status().as_u16(), 200);
+            let body = response.text().await.expect("response body");
+            assert_eq!(body, "ok");
+            return;
         }
-        let _restore = RestoreEnv(saved);
 
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -361,7 +373,7 @@ mod tests {
         let proxy_addr = proxy.local_addr().expect("proxy addr");
         let proxy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits = proxy_hits.clone();
-        let proxy_task = tokio::spawn(async move {
+        let _proxy_task = AbortOnDrop(tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = proxy.accept().await else {
                     break;
@@ -369,10 +381,11 @@ mod tests {
                 hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut buf = vec![0u8; 1024];
                 let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
-                let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let response =
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
             }
-        });
+        }));
 
         let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -380,7 +393,7 @@ mod tests {
         let origin_addr = origin.local_addr().expect("origin addr");
         let origin_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let origin_count = origin_hits.clone();
-        let origin_task = tokio::spawn(async move {
+        let _origin_task = AbortOnDrop(tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = origin.accept().await else {
                     break;
@@ -392,44 +405,76 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
             }
+        }));
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let proxy_url = format!("http://{proxy_addr}");
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.arg("--exact")
+            .arg("local_http::tests::loopback_http_client_ignores_environment_proxy")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .env(PROXY_TEST_CHILD_ORIGIN_ENV, format!("http://{origin_addr}"))
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn().expect("spawn isolated proxy test child");
+        let child_pid = child.id();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
+            }
+            buf
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
+            }
+            buf
         });
 
-        let proxy_url = format!("http://{proxy_addr}");
-        for key in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            std::env::set_var(key, &proxy_url);
-        }
-        std::env::remove_var("NO_PROXY");
-        std::env::remove_var("no_proxy");
+        // Outer deadline (10 s) exceeds the child's inner 2 s request timeout.
+        let status =
+            match tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await {
+                Ok(result) => result.expect("wait on isolated proxy test child"),
+                Err(_) => {
+                    kill_child_process_group(&mut child, child_pid).await;
+                    panic!("isolated proxy test child timed out after 10s");
+                }
+            };
+        let stdout = String::from_utf8_lossy(&stdout_task.await.unwrap_or_default()).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_task.await.unwrap_or_default()).into_owned();
 
-        let client = LoopbackHttpClient::new(&format!("http://{origin_addr}")).expect("client");
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            client.get("/health").expect("relative get").send(),
-        )
-        .await
-        .expect("proxied request hung")
-        .expect("send");
-        assert_eq!(response.status().as_u16(), 200);
-        assert_eq!(
-            origin_hits.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "loopback origin must receive the request"
-        );
         assert_eq!(
             proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "environment proxy must receive zero hits"
+            "environment proxy must receive zero hits (stdout={stdout}, stderr={stderr})"
         );
-
-        origin_task.abort();
-        proxy_task.abort();
+        assert_eq!(
+            origin_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "loopback origin must receive the request (stdout={stdout}, stderr={stderr})"
+        );
+        assert!(
+            status.success(),
+            "isolated proxy test child failed ({status}): stdout={stdout}\nstderr={stderr}"
+        );
     }
 
     /// Failing-first: `loopback_http_request_sends_without_exposing_the_client`.

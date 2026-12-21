@@ -3365,7 +3365,32 @@ fn census_needles_include_server_network_crates() {
 /// Failing-first: `census_extern_crate_underscore_is_not_a_binding`.
 #[test]
 fn census_extern_crate_underscore_is_not_a_binding() {
-    let snippet = "extern crate tokio as _;\nfn f() {}\n";
+    let snippet = concat!(
+        "extern crate tokio as _;\n",
+        "use tokio as _;\n",
+        "wrap! { extern crate tokio as _; }\n",
+        "fn f() { let _ = 1; }\n",
+    );
+    assert!(
+        extern_crate_bindings(snippet).is_empty(),
+        "extern crate tokio as _ must not produce an extern binding, got {:?}",
+        extern_crate_bindings(snippet)
+    );
+    assert!(
+        use_items(snippet).iter().all(|item| item.binding.is_none()),
+        "use tokio as _ must not produce a binding"
+    );
+    let mut bindings = Bindings::new();
+    collect_bindings(snippet, &mut bindings);
+    assert!(
+        !bindings.contains_key("_"),
+        "underscore rename must not enter bindings, got {bindings:?}"
+    );
+    let resolved = networking_bindings(&bindings, &forbidden_source_needles());
+    assert!(
+        !resolved.contains_key("_"),
+        "underscore rename must not enter networking bindings, got {resolved:?}"
+    );
     let hits = source_hits(snippet, &forbidden_source_needles());
     assert!(
         !hits
@@ -3373,6 +3398,21 @@ fn census_extern_crate_underscore_is_not_a_binding() {
             .any(|hit| hit.contains("tokio") || hit.contains("Tcp")),
         "extern crate tokio as _ must not bind `_`, got {hits:?}"
     );
+    // Positive control: named extern crate and use renames still bind.
+    let named =
+        "extern crate tokio as tk;\nwrap! { extern crate tokio as tk2; }\nuse tokio as t;\n";
+    assert_eq!(
+        extern_crate_bindings(named),
+        vec![
+            ("tk".to_string(), "tokio".to_string()),
+            ("tk2".to_string(), "tokio".to_string()),
+        ]
+    );
+    let mut named_bindings = Bindings::new();
+    collect_bindings(named, &mut named_bindings);
+    assert!(named_bindings.contains_key("tk"), "{named_bindings:?}");
+    assert!(named_bindings.contains_key("tk2"), "{named_bindings:?}");
+    assert!(named_bindings.contains_key("t"), "{named_bindings:?}");
 }
 
 /// Failing-first: `census_completeness_accepts_explicit_bin_outside_src`.
@@ -3475,7 +3515,7 @@ fn census_filter_keeps_tcp_after_comma_less_cfg_test_constructs() {
         "fn prod() { match (1, #[cfg(test)] 2) { _ => { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); } } }\n",
         "fn prod(x: [u8; 2]) { if x == [1, #[cfg(test)] 2] { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); } }\n",
         "fn prod() { let _ = |a: i32, #[cfg(test)] b: i32| { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }; }\n",
-        "fn prod() { let _ = ('r', '\\x22', '\\u{7b}', 'é', b'\\''); let _ = c\"{\"; let _ = cr#\"{\"#; let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+        "fn prod<'r#async>(_: &'r#async str) { let _ = ('\\x22', '\\u{7b}', 'é', b'\\''); let _ = c\"{\"; let _ = cr#\"{\"#; let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
     ] {
         let hits = source_hits(source, &forbidden_source_needles());
         assert!(
@@ -3547,43 +3587,42 @@ fn census_disk_walk_skips_missing_optional_directory() {
     );
 }
 
-#[cfg(unix)]
-struct RestoreUnixMode {
-    path: PathBuf,
-}
-
-#[cfg(unix)]
-impl Drop for RestoreUnixMode {
-    fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755));
-    }
-}
-
-/// An existing entry that cannot be inspected fails closed.
+/// An existing entry that cannot be inspected fails closed regardless of
+/// process privileges. Both a non-directory path prefix (`ENOTDIR`) and a
+/// symlink loop (`ELOOP`) make `symlink_metadata` return a non-`NotFound`
+/// error even under root or `CAP_DAC_OVERRIDE`.
 /// Failing-first: `census_disk_walk_panics_when_inspection_fails`.
 #[cfg(unix)]
 #[test]
 fn census_disk_walk_panics_when_inspection_fails() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("tempdir");
-    let locked = dir.path().join("locked");
-    fs::create_dir(&locked).expect("mkdir locked");
-    let file = locked.join("hidden.rs");
-    fs::write(&file, "pub fn quiet() {}\n").expect("write hidden.rs");
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod locked");
-    let _restore = RestoreUnixMode {
-        path: locked.clone(),
-    };
-    let failed = std::panic::catch_unwind(|| {
-        let mut out = BTreeSet::new();
-        rust_files_on_disk(&file, &mut out);
-    });
-    let message = panic_message(failed.expect_err("an unreadable census entry must panic"));
-    assert!(
-        message.contains("inspect"),
-        "inspection failure must name inspect, got {message}"
-    );
+    let regular = dir.path().join("not_a_dir");
+    fs::write(&regular, "pub fn quiet() {}\n").expect("write regular file");
+    let under_file = regular.join("hidden.rs");
+
+    let loop_a = dir.path().join("loop_a");
+    let loop_b = dir.path().join("loop_b");
+    std::os::unix::fs::symlink("loop_b", &loop_a).expect("symlink loop_a");
+    std::os::unix::fs::symlink("loop_a", &loop_b).expect("symlink loop_b");
+    let under_loop = loop_a.join("hidden.rs");
+
+    for (label, bad_path) in [
+        ("non-directory prefix", under_file),
+        ("symlink loop", under_loop),
+    ] {
+        let failed = std::panic::catch_unwind(|| {
+            let mut out = BTreeSet::new();
+            rust_files_on_disk(&bad_path, &mut out);
+        });
+        let payload = failed
+            .err()
+            .unwrap_or_else(|| panic!("{label} must panic in rust_files_on_disk"));
+        let message = panic_message(payload);
+        assert!(
+            message.contains("inspect"),
+            "{label} failure must name inspect, got {message}"
+        );
+    }
 }
 
 /// A referenced path that exists but cannot be canonicalized fails closed.

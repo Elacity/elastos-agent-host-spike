@@ -1522,7 +1522,7 @@ fn test_item_filter_strips_spaced_and_nested_cfg_test() {
 /// Failing-first: `code_only_masks_unicode_char_and_c_string_literals`.
 #[test]
 fn code_only_masks_unicode_char_and_c_string_literals() {
-    let source = "fn prod() { let _ = ('\\x22', '\\u{7b}', 'é', b'\\'', 'r#async); let _ = c\"{\"; let _ = cr#\"{\"#; component.start_resident(&handle); }\n";
+    let source = "fn prod<'r#async>(_: &'r#async str) { let _ = ('\\x22', '\\u{7b}', 'é', b'\\''); let _ = c\"{\"; let _ = cr#\"{\"#; component.start_resident(&handle); }\n";
     let masked = code_only(source);
     assert_eq!(
         masked.matches('{').count(),
@@ -1534,8 +1534,7 @@ fn code_only_masks_unicode_char_and_c_string_literals() {
         1,
         "char and C-string braces must be masked:\n{masked}"
     );
-    let parsed = "fn prod() { let _ = ('\\x22', '\\u{7b}', 'é', b'\\'', 'r'); let _ = c\"{\"; let _ = cr#\"{\"#; component.start_resident(&handle); }\n";
-    let filtered = without_test_items(parsed);
+    let filtered = without_test_items(source);
     assert!(filtered.contains("component.start_resident"), "{filtered}");
 }
 
