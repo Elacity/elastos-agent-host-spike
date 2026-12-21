@@ -13,8 +13,8 @@ use axum::{
 use serde_json::Value;
 
 use crate::provider_resource::{
-    agents_area_refusal, build_capability_resource, ensure_generic_wallet_capability,
-    in_agents_area, provider_operation_action,
+    agent_signing_custody_refusal, agents_area_refusal, build_capability_resource,
+    ensure_generic_wallet_capability, in_agents_area, provider_operation_action,
 };
 use crate::resource_bridge::reject_localhost_user_area_path;
 use elastos_runtime::capability::{Action, CapabilityManager, CapabilityToken, ResourceId};
@@ -125,9 +125,12 @@ pub async fn provider_proxy(
     })?;
     ensure_generic_wallet_capability(&resource, required_action)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-    // The one Agents rule, for every session, before any token is looked at:
-    // the localhost resource is the rooted path the provider will use.
+    // Agent journals and the signing-key directory, for every session, before
+    // any token is looked at: the localhost resource is the rooted path.
     if scheme == "localhost" {
+        if let Some((code, message)) = agent_signing_custody_refusal(&resource, &op) {
+            return Err((StatusCode::FORBIDDEN, format!("{code}: {message}")));
+        }
         if let Some((code, message)) = agents_area_refusal(&resource, &op) {
             return Err((StatusCode::FORBIDDEN, format!("{code}: {message}")));
         }
@@ -610,6 +613,100 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::FORBIDDEN, "{kind:?} {path}");
+            }
+            assert!(provider.requests.lock().await.is_empty(), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_proxy_refuses_agent_signing_custody_with_operation_not_allowed() {
+        for kind in [SessionType::Shell, SessionType::Capsule] {
+            let registry = Arc::new(ProviderRegistry::new());
+            let provider = Arc::new(CapturingSchemeProvider::new("localhost"));
+            crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+                .await
+                .expect("test provider claim");
+            let app = Router::new()
+                .route("/api/provider/:scheme/:op", post(provider_proxy))
+                .layer(Extension(Session::new(kind, None)))
+                .with_state(ProviderProxyState {
+                    data_dir: std::path::PathBuf::new(),
+                    registry,
+                    capability_manager: None,
+                });
+
+            for path in [
+                "localhost://UsersAI/agent-root/.AppData/ElastOS/Agent/signing-key.json",
+                "UsersAI/agent-root/.appdata/ELASTOS/agent/signing-key.json",
+                "localhost://UsersAI/agent-root/./.AppData//ElastOS/Agent",
+            ] {
+                for op in [
+                    "read", "list", "write", "delete", "stat", "mkdir", "exists", "resolve",
+                ] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/provider/localhost/{op}"))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::json!({"path": path, "data": "x"}).to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::FORBIDDEN,
+                        "{kind:?} {op} {path}"
+                    );
+                    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let text = String::from_utf8_lossy(&body);
+                    assert!(
+                        text.starts_with("operation_not_allowed:")
+                            && text.contains("Runtime protects this agent's signing key"),
+                        "{kind:?} {op} {path}: {text}"
+                    );
+                }
+            }
+
+            for ancestor in [
+                "localhost://UsersAI/agent-root",
+                "localhost://UsersAI/agent-root/.AppData",
+                "UsersAI/agent-root/.appdata/ELASTOS",
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/provider/localhost/delete")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({"path": ancestor}).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{kind:?} delete {ancestor}"
+                );
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let text = String::from_utf8_lossy(&body);
+                let expected = "This folder holds an agent's signing key and cannot be deleted";
+                assert!(
+                    text.starts_with("operation_not_allowed:") && text.contains(expected),
+                    "{kind:?} delete {ancestor}: {text}"
+                );
             }
             assert!(provider.requests.lock().await.is_empty(), "{kind:?}");
         }
