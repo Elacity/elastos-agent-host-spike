@@ -1233,15 +1233,15 @@ fn profile(full: bool) -> LocalhostProfile {
     }
 }
 
-async fn initial_check(stream: UnixStream, full: bool) -> Selection {
-    let (_, registry, cid) = Endpoint {
+async fn initial_check(stream: UnixStream, full: bool) -> (AdmittedIdentity, Selection) {
+    let (identity, registry, cid) = Endpoint {
         peer: RUNTIME,
         stream,
     }
     .request_check(HOME, profile(full), &super::default_data_dir())
     .await
     .unwrap();
-    (registry, cid)
+    (identity, (registry, cid))
 }
 
 fn serve_check(startup: ManagedStartup, full: bool, root: &Path, did: &str) {
@@ -1275,16 +1275,22 @@ async fn home_check_probe() {
     let did = readable_install(&root);
     let full = Path::new("full").exists();
     let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
-    let (registry, cid) = if Path::new("control").exists() || Path::new("standalone").exists() {
-        receive(stream).unwrap();
-        legacy_check(full).await
-    } else {
-        initial_check(stream, full).await
-    };
+    let (identity, (registry, cid)) =
+        if Path::new("control").exists() || Path::new("standalone").exists() {
+            (receive(stream).unwrap(), legacy_check(full).await)
+        } else {
+            initial_check(stream, full).await
+        };
     assert_checking(&root, &registry).await;
+    assert_ne!(identity.did(), did);
     assert_eq!(cid, full.then(|| provider_digest(FIXTURE_PROVIDER)));
     assert_eq!(elastos_identity::load_existing_did(&root).unwrap().1, did);
-    let report = (std::process::id(), ARGUMENTS.get(), COPIES.get());
+    let report = (
+        std::process::id(),
+        ARGUMENTS.get(),
+        COPIES.get(),
+        identity.did(),
+    );
     fs::write("counts", serde_json::to_vec(&report).unwrap()).unwrap();
 }
 
@@ -1312,9 +1318,10 @@ fn checking_case(control: Option<&str>, full: bool) -> (usize, usize) {
         serve_check(startup, full, root, &did);
     }
     wait_child(child);
-    let (observer, args, copies): (u32, usize, usize) =
+    let (observer, args, copies, admitted): (u32, usize, usize, String) =
         serde_json::from_slice(&fs::read(home.path().join("counts")).unwrap()).unwrap();
     assert_eq!(observer, pid);
+    assert_eq!(admitted, did);
     assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
     (args, copies)
 }
@@ -1408,6 +1415,9 @@ async fn checking_binds_the_profile_and_validates_only_the_selected_helper() {
         error.to_string().contains("checksum verification"),
         "{error}"
     );
+    assert!(elastos_server::host_lock::active_host_process(root)
+        .unwrap()
+        .is_none());
     let (startup, _peer) = request(HOME, false);
     assert!(startup
         .start_check("fixture", profile(false))
@@ -1415,4 +1425,91 @@ async fn checking_binds_the_profile_and_validates_only_the_selected_helper() {
         .unwrap()
         .helper
         .is_none());
+
+    let binary = root.join("bin/localhost-provider");
+    fs::remove_file(&binary).unwrap();
+    let (startup, _peer) = request(HOME, true);
+    let error = startup
+        .start_check("fixture", profile(true))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        concat!(
+            "Home does not start without localhost-provider. ",
+            "Run `elastos setup --with localhost-provider`."
+        )
+    );
+    assert!(elastos_server::host_lock::active_host_process(root)
+        .unwrap()
+        .is_none());
+
+    fs::write(&binary, FIXTURE_PROVIDER).unwrap();
+    let (startup, peer) = request(HOME, true);
+    let check = startup.start_check("fixture", profile(true)).await.unwrap();
+    assert_eq!(check.helper.unwrap().path(), binary);
+    let reply: elastos_server::managed::LocalhostChecking = serde_json::from_reader(peer).unwrap();
+    assert_eq!(reply.helper_cid, Some(provider_digest(FIXTURE_PROVIDER)));
+    if let Some(dir) = std::env::var_os("ELASTOS_TEST_LOCALHOST_OVERRIDE_PROBE") {
+        fs::File::create_new(Path::new(&dir).join("passed")).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn checking_uses_installed_helper_despite_bin_override() {
+    // Keep the empty override private to one process. The named test runs
+    // both profiles against a damaged helper and then the restored helper.
+    let empty = tempfile::tempdir().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    let probe = "server_infra::managed_tests::checking_binds_the_profile_and_validates_only_the_selected_helper";
+    command
+        .args(["--exact", probe])
+        .env("ELASTOS_TEST_LOCALHOST_OVERRIDE_PROBE", empty.path())
+        .env("ELASTOS_CAPSULE_BIN_DIR", empty.path());
+    run_override_probe(command).await.unwrap();
+    assert!(empty.path().join("passed").is_file(), "{probe} did not run");
+}
+
+async fn run_override_probe(mut command: Command) -> Result<(), &'static str> {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    match tokio::time::timeout(LIMIT, child.wait()).await {
+        Ok(status) => {
+            assert!(status.unwrap().success());
+            Ok(())
+        }
+        Err(_) => {
+            // The child's group is private and its PID is held until wait.
+            let group = Pid::from_raw(child.id().unwrap().try_into().unwrap());
+            killpg(group, Signal::SIGKILL).unwrap();
+            child.wait().await.unwrap();
+            Err("localhost override probe exceeded 10 seconds")
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn override_probe_stops_after_ten_seconds() {
+    // Keep the identity request open. Advance the test clock past the limit
+    // without waiting for a real startup or leaving a child behind.
+    let (_runtime, home) = UnixStream::pair().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", PROBE])
+        .env("ELASTOS_TEST_MANAGED_HOME", "1")
+        .stdin(Stdio::from(OwnedFd::from(home)));
+    let probe = tokio::spawn(run_override_probe(command));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert_eq!(
+        probe.await.unwrap(),
+        Err("localhost override probe exceeded 10 seconds")
+    );
 }

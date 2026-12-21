@@ -176,25 +176,17 @@ impl ManagedStartup {
         let (helper, helper_cid) = match expected {
             LocalhostProfile::NoHelper => (None, None),
             LocalhostProfile::CheckedHelper => {
-                let path = binaries::resolve_verified_native_provider_binary_with_data_dir(
-                    &startup.root,
-                    "localhost-provider",
-                )?
-                .context(concat!(
-                    "Home does not start without localhost-provider. ",
-                    "Run `elastos setup --with localhost-provider`."
-                ))?;
+                let (path, cid) =
+                    binaries::resolve_installed_localhost(&startup.root)?.context(concat!(
+                        "Home does not start without localhost-provider. ",
+                        "Run `elastos setup --with localhost-provider`."
+                    ))?;
                 ensure!(
                     path == startup.root.join("bin/localhost-provider"),
                     "unexpected localhost helper"
                 );
                 let binary = binaries::checked_native_provider_with_data_dir(&startup.root, &path);
-                let bytes = std::fs::read(binary.path())?;
-                let digest = elastos_runtime::signature::hash_content(&bytes);
-                (
-                    Some(binary),
-                    Some(format!("sha256:{}", hex::encode(digest))),
-                )
+                (Some(binary), Some(cid))
             }
         };
         let check = InitialCheck {

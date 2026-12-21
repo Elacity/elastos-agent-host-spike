@@ -317,6 +317,27 @@ fn resolve_verified_native_row_with_bin_dir(
     }))
 }
 
+/// Managed startup selects only this installation's localhost helper.
+#[cfg(unix)]
+pub fn resolve_installed_localhost(data_dir: &Path) -> anyhow::Result<Option<(PathBuf, String)>> {
+    resolve_verified_native_row_with_bin_dir(data_dir, "localhost-provider", None)?
+        .map(localhost_selection)
+        .transpose()
+}
+
+#[cfg(unix)]
+fn localhost_selection(row: VerifiedNativeRow) -> anyhow::Result<(PathBuf, String)> {
+    use setup::verified_executable::VerifiedExecutable;
+    // SHA-512 rows need the SHA-256 of a hold verified against that row.
+    let cid = if row.checksum.starts_with("sha256:") {
+        row.checksum.to_ascii_lowercase()
+    } else {
+        let held = VerifiedExecutable::prepare_in_place(&row.path, &row.checksum)?;
+        format!("sha256:{}", held.held_content_sha256())
+    };
+    Ok((row.path, cid))
+}
+
 pub fn resolve_verified_native_provider_binary(
     name: &str,
 ) -> anyhow::Result<Option<CheckedExecutable>> {
@@ -1110,6 +1131,46 @@ ns['main']()
         let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)));
         write_components_manifest(&data_dir, key, &checksum, Some(native_runtime(provides)));
         (temp, data_dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_localhost_cid_stays_bound_to_the_verified_row() {
+        let name = "localhost-provider";
+        let (_temp, data) = helper_home(name, "localhost://*");
+        let path = data.join("bin").join(name);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let expected = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
+        let verified = || {
+            resolve_verified_native_row_with_bin_dir(&data, name, None)
+                .unwrap()
+                .unwrap()
+        };
+        let stamp = |checksum: &str| {
+            write_components_manifest(&data, name, checksum, Some(native_runtime("localhost://*")))
+        };
+
+        stamp(&format!("sha256:{:X}", sha2::Sha256::digest(&bytes)));
+        let row = verified();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_eq!(
+            localhost_selection(row).unwrap(),
+            (path.clone(), expected.clone())
+        );
+
+        std::fs::write(&path, &bytes).unwrap();
+        stamp(&format!("sha512:{:x}", sha2::Sha512::digest(&bytes)));
+        assert_eq!(
+            resolve_installed_localhost(&data).unwrap(),
+            Some((path.clone(), expected))
+        );
+        let row = verified();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_eq!(
+            localhost_selection(row).unwrap_err().to_string(),
+            "installed executable differs from signed release digest"
+        );
     }
 
     #[cfg(unix)]

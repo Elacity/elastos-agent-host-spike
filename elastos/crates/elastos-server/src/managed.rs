@@ -116,10 +116,9 @@ impl LocalhostChecking {
         match (profile, self.helper_cid.as_deref()) {
             (LocalhostProfile::NoHelper, None) => {}
             (LocalhostProfile::CheckedHelper, Some(cid))
-                if cid
-                    .strip_prefix("sha256:")
-                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) => {
-            }
+                if cid.strip_prefix("sha256:").is_some_and(|s| {
+                    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }) => {}
             _ => anyhow::bail!("wrong localhost selection"),
         }
         Ok((identity, self.helper_cid))
