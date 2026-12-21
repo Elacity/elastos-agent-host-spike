@@ -190,6 +190,10 @@ mod web1 {
         )
     }
 
+    // This binary check covers the owner's settings. web1_https_owner_journey
+    // exercises refusal, approval and tampering with a loopback publisher in
+    // process. Proving those outbound requests in the release binary still
+    // requires a public HTTPS publisher with a trusted certificate.
     #[test]
     fn web1_live_owner_route_requires_passkey() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -266,6 +270,16 @@ mod web1 {
             .find(|(k, _)| k == "home_token")
             .unwrap()
             .1;
+        let read = || {
+            client
+                .get(format!("{origin}/api/apps/system/www-policy"))
+                .header("origin", "null")
+                .header("x-elastos-home-token", system.as_ref())
+                .send()?
+                .error_for_status()?
+                .json::<Value>()
+        };
+        let signed = fs::read(process.data.join(POLICY))?;
         let save = |body: &Value| {
             client
                 .post(format!("{origin}{SAVE}"))
@@ -275,6 +289,10 @@ mod web1 {
                 .send()
         };
         assert_eq!(save(&intent)?.status(), 403);
+        assert_eq!(
+            read()?,
+            json!({"enabled":false,"allowed_hosts":[],"can_change":true})
+        );
         assert!(!saved.exists());
         let begin: Value = authorized("/api/auth/passkey-step-up/begin")
             .json(
@@ -294,6 +312,12 @@ mod web1 {
         assert_eq!(policy["enabled"], true);
         assert_eq!(policy["allowed_hosts"], intent["allowed_hosts"]);
         assert_eq!(save(&intent)?.status(), 403);
+        assert_eq!(
+            read()?,
+            json!({"enabled":true,"allowed_hosts":["gateway.example"],"can_change":true})
+        );
+        // The owner grants host access separately from signing gateway identities.
+        assert_eq!(fs::read(process.data.join(POLICY))?, signed);
         Ok(())
     }
 }
