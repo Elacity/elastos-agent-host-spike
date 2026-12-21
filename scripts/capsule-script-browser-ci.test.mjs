@@ -14,10 +14,11 @@ const PREBUILD = 'build the elastos-server lib-test alone';
 const CAP = "cap Rust compile memory below the runner's";
 const REMOVE = 'remove the lib-test swap';
 const JOIN = 'if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi';
+const retry = 'python3 -I ../scripts/ci-rerun-failed-tests.py ';
 const capped = {
   [PREBUILD]: 'cargo test --locked -p elastos-server --lib --no-run',
-  'cargo test': 'cargo test --workspace --no-fail-fast',
-  'cargo test with prototype-agents': 'cargo test --locked -p elastos-server --lib --features prototype-agents',
+  'cargo test': retry + 'cargo test --workspace --no-fail-fast',
+  'cargo test with prototype-agents': retry + 'cargo test --locked -p elastos-server --lib --features prototype-agents',
 };
 const separateSelections = [
   PREBUILD,
@@ -148,12 +149,30 @@ function assertWorkspaceSelection(source) {
 test('capsule browser CI and recipe reuse the workspace test build', () => {
   assertWorkspaceSelection(shared);
   assertWorkspaceSelection(recipe);
-  const unit = job.indexOf('\n          cargo test --workspace --no-fail-fast\n');
+  const unit = job.indexOf(`\n          ${capped['cargo test']}\n`);
   const install = job.indexOf('- name: install content boundary browser fixture');
   const browser = job.indexOf('run: node ../scripts/run-browser-launch-harness.mjs cargo test --workspace content_sandbox_browser -- --ignored --nocapture');
   assert.ok(unit >= 0 && install > unit && browser > install, 'unit build, engine install, then cached browser tests');
   assert.match(recipe, /node \.\.\/scripts\/run-browser-launch-harness\.mjs cargo test --workspace content_sandbox_browser_capsule_scripts -- --ignored --nocapture/,
     'the recipe also shares one visible relaunch budget');
+});
+
+test('CI retains the retry commands, behaviour checks and flaky list', () => {
+  const behaviour = workflow.split('  test-behaviour:\n')[1].split('  cargo-audit:')[0];
+  for (const [source, required] of [
+    [behaviour, '        run: python3 -I scripts/ci-rerun-failed-tests-test.py\n'],
+    [behaviour, '        run: python3 -I scripts/ci-rerun-failed-tests.py ./scripts/test-behaviour.sh\n'],
+    [job, '        if: always()\n        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5\n' +
+      '        with:\n          name: flaky-tests\n          path: ${{ runner.temp }}/flaky-tests.txt\n          if-no-files-found: ignore\n'],
+  ]) {
+    const check = text => assert.equal(text.split(required).length, 2);
+    check(source);
+    assert.throws(() => check(source.replace(required, '')), assert.AssertionError);
+  }
+  for (const name of ['cargo test', 'cargo test with prototype-agents']) {
+    assert.throws(() => assertJoins(job.replace(capped[name], capped[name].slice(retry.length)), capped),
+      /joins the compile cgroup/);
+  }
 });
 
 test('only the four named separate selections leave the shared build', () => {
@@ -165,7 +184,7 @@ test('only the four named separate selections leave the shared build', () => {
   const prebuild = job.split(STEP).filter(step => step.startsWith(`name: ${PREBUILD}\n`))[0];
   assert.match(prebuild, /\n        run: \|\n {10}[^\n]+\n {10}cargo test --locked -p elastos-server --lib --no-run\n?$/,
     'the pre-build only compiles the lib-test, with no extra features, and runs nothing');
-  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf('\n          cargo test --workspace --no-fail-fast\n'),
+  assert.ok(job.indexOf(`name: ${PREBUILD}\n`) < job.indexOf(`\n          ${capped['cargo test']}\n`),
     'the pre-build runs before the workspace step');
   assertMemoryCap(job);
   assertSwapRemoval(job);

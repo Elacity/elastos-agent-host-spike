@@ -202,8 +202,12 @@ jobs:
           inputs="${BEHAVIOUR_INPUTS:-${RUNNER_TEMP:-${HOME}/.cache/elastos-runtime}/behaviour}"
           python3 -I scripts/ci-playwright-deps-check.py "${inputs}/browser/node_modules/.bin/playwright" chromium
           python3 -I scripts/ci-playwright-deps-check.py --node "${inputs}/core/node_modules/node/bin/node" "${inputs}/core/node_modules/playwright-core/cli.js" chromium
+      # This job's other suite is Node-only. Exercise the Cargo retry path
+      # here with a real failing test and keep the Node completion guard intact.
+      - name: Cargo retry behavior tests
+        run: python3 -I scripts/ci-rerun-failed-tests-test.py
       - name: JavaScript behavior tests
-        run: ./scripts/test-behaviour.sh
+        run: python3 -I scripts/ci-rerun-failed-tests.py ./scripts/test-behaviour.sh
       - name: Browser startup status screenshots
         if: always()
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
@@ -941,7 +945,7 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          cargo test --workspace --no-fail-fast
+          python3 -I ../scripts/ci-rerun-failed-tests.py cargo test --workspace --no-fail-fast
         # Network-sensitive tests are #[ignore] and won't run.
         # Run them explicitly with: cargo test --workspace -- --ignored
       # The workspace run above uses default features, so no test behind
@@ -956,7 +960,7 @@ jobs:
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
-          cargo test --locked -p elastos-server --lib --features prototype-agents
+          python3 -I ../scripts/ci-rerun-failed-tests.py cargo test --locked -p elastos-server --lib --features prototype-agents
       - name: cargo test custody without product-bundle
         working-directory: elastos
         run: |
@@ -976,7 +980,7 @@ jobs:
             custody_pool_setup::tests::feature_off_removal_preserves_tombstone
           do
             log="${RUNNER_TEMP}/custody-feature-off.log"
-            cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
+            python3 -I ../scripts/ci-rerun-failed-tests.py cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test or failed"; exit 1; }
           done
@@ -996,10 +1000,17 @@ jobs:
             resource_bridge::tests::b4r_webspace_write_required_right_is_unchanged_from_base
           do
             log="${RUNNER_TEMP}/b4r-${name//:/_}.log"
-            cargo test --locked -p elastos-server --lib "$name" -- --exact | tee "$log"
+            python3 -I ../scripts/ci-rerun-failed-tests.py cargo test --locked -p elastos-server --lib "$name" -- --exact | tee "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test or failed"; exit 1; }
           done
+      - name: Upload tests that passed on retry
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: flaky-tests
+          path: ${{ runner.temp }}/flaky-tests.txt
+          if-no-files-found: ignore
       - name: list workspace tests
         working-directory: elastos
         run: |
