@@ -3652,6 +3652,14 @@ class CliFixtureTests(unittest.TestCase):
                     "user_data_zero_loss": data,
                     "post_update_rollback": {"event": "update.rollback.automatic", "from": following, "to": new,
                                        "elapsed_ms": 1000, "authenticated_health": True, "preserved": True},
+                    "v3_migration": {
+                        "admission": {"cid": "bafyfixture", "untrusted_refused": "bundle_trust_set_empty",
+                                      "changed_refused": "bundle_signature_names_another_cid",
+                                      "accepted": True, "kept_after_rollback": True},
+                        "key_custody": {"did_unchanged": True, "device_key_private": True, "locked": False, "kek_backend": "legacy-plaintext"},
+                        "workers": {"did_provider_started": True, "component_worker_installed": True},
+                        "app_kit": {"signed_app_ended": "ok", "library_document_stages": sorted(
+                            ("before", "rollback", "cutover", "next", "undo"))}},
                     "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
                     "system": {"did_provider_started": True, "provider_warnings": {"new": []},
                                "published_system": {"phase": "updated", "from": pinned, "to": new},
@@ -4051,6 +4059,113 @@ class CliFixtureTests(unittest.TestCase):
             row[key] = wrong
             with self.subTest(key=key, wrong=wrong), self.assertRaisesRegex(ValueError, "automatic rollback proof differs"):
                 observer.cli_check_result(result, result["platform"])
+
+    def test_check_result_requires_v3_protections_after_the_upgrade(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        result["target_version"] = "3.0.0"
+
+        def check():
+            return observer.cli_check_result(result, "x86_64-linux")
+
+        self.assertEqual(check()["status"], "passed")
+        home = result["paths"]["m1-install"]["checks"]["initial-home"]
+        proof = home["v3_migration"]
+        with patch.dict(home), self.assertRaisesRegex(ValueError, "v3 protections"):
+            del home["v3_migration"]
+            check()
+        for group, fields in proof.items():
+            with self.subTest(missing=group), patch.dict(proof), self.assertRaisesRegex(ValueError, "v3 protections"):
+                del proof[group]
+                check()
+            for field, value in list(fields.items()):
+                wrong = not value if isinstance(value, bool) else None
+                with self.subTest(wrong=group + "." + field), patch.dict(fields, {field: wrong}), \
+                     self.assertRaisesRegex(ValueError, "v3 protections"):
+                    check()
+
+    def v3_protection_fixture(self, answers):
+        """The commands an upgraded Home answers, with one answer replaced per test."""
+        home, directory, *_ = self.initial_home_fixture()
+        worker = directory / "bin/elastos-component-worker"
+        self.manifest["preserve"]["support"] = ["fixture-tools"]
+        config, store = directory / "config.toml", directory / observer.CLI_BUNDLE_STORE
+        did = "did:key:z" + observer.cli_base58(b"\xed\x01" + b"k" * 32)
+        (directory / "identity/device.key").chmod(0o600)
+        calls = []
+
+        def command(label, args):
+            calls.append((label, args, config.read_text() if config.exists() else ""))
+            reply = {"exit": 0, "timed_out": False}
+            if label == "v3-bundle-sign":
+                Path(args[-1]).write_text("{}")
+                out = json.dumps({"cid": "bafyfixture", "signer_did": did})
+            elif label == "v3-trust-mode":
+                config.write_text("dev_mode = false\n")
+                out = "Set dev_mode in " + str(config)
+            elif label == "v3-bundle-stage":
+                (store / "bafyfixture").mkdir(parents=True)
+                (store / "bafyfixture/capsule.json").write_text("{}")
+                (store / "bafyfixture.sig.json").write_text("{}")
+                out = json.dumps({"cid": "bafyfixture", "signer_did": did, "files_written": True})
+            elif label == "v3-bundle-run":
+                out = json.dumps({"cid": "bafyfixture", "ended": "ok"})
+            elif label == "v3-bundle-untrusted":
+                reply["exit"], out = 1, "Error: bundle_trust_set_empty: no publisher"
+            elif label == "v3-bundle-changed":
+                reply["exit"], out = 1, "Error: bundle_signature_names_another_cid: changed"
+            else:
+                out = {"v3-did": "did:key:zowner"}[label]
+            if label in answers:
+                reply["exit"], out = answers[label]
+            texts[label] = out
+            return reply
+        texts = {}
+        manager = SimpleNamespace(output=self.root, text=lambda label, stream="stdout": texts[label])
+        return home, directory, worker, manager, command, calls
+
+    def test_v3_protections_stage_one_signed_app_and_refuse_the_others(self):
+        home, directory, _, manager, command, calls = self.v3_protection_fixture({})
+        before = observer.cli_home_snapshot(self.manifest, home)
+        proof = observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
+        self.assertEqual(proof["admission"], {"cid": "bafyfixture", "untrusted_refused": "bundle_trust_set_empty",
+                                              "changed_refused": "bundle_signature_names_another_cid", "accepted": True})
+        self.assertEqual(proof["app_kit"], {"signed_app_ended": "ok"})
+        # The next rollback must keep the staged app: the baseline now names its files.
+        self.assertIn(observer.CLI_BUNDLE_STORE, before["preserved"]["data"])
+        self.assertEqual(observer.cli_home_snapshot(self.manifest, home), before)
+        (directory / observer.CLI_BUNDLE_STORE / "bafyfixture/capsule.json").write_text("changed")
+        self.assertNotEqual(observer.cli_home_snapshot(self.manifest, home), before)
+        labels = [label for label, *_ in calls]
+        self.assertLess(labels.index("v3-bundle-untrusted"), labels.index("v3-trust-mode"))
+        trusted = next(text for label, _, text in calls if label == "v3-bundle-stage")
+        self.assertIn('trusted_keys = ["' + (b"k" * 32).hex() + '"]', trusted)
+
+    def test_v3_protections_refuse_a_home_without_them(self):
+        for label, answer, message in (
+                ("v3-bundle-untrusted", (0, "{}"), "untrusted"),
+                ("v3-bundle-untrusted", (1, "Error: disk full"), "untrusted"),
+                ("v3-bundle-changed", (0, "{}"), "changed"),
+                ("v3-bundle-stage", (1, "Error: refused"), "accept the signed app"),
+                ("v3-bundle-run", (1, "Error: refused"), "run the signed app"),
+                ("v3-bundle-run", (0, '{"cid":"bafyfixture","ended":"failed"}'), "end well"),
+                ("v3-did", (0, "did:key:zother"), "identity")):
+            with self.subTest(label=label, answer=answer):
+                self.setUp()
+                home, _, _, manager, command, _ = self.v3_protection_fixture({label: answer})
+                before = observer.cli_home_snapshot(self.manifest, home)
+                with self.assertRaisesRegex(ValueError, message):
+                    observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
+
+    def test_v3_protections_require_a_private_device_key_and_the_signed_worker(self):
+        home, directory, worker, manager, command, _ = self.v3_protection_fixture({})
+        before = observer.cli_home_snapshot(self.manifest, home)
+        (directory / "identity/device.key").chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "device key"):
+            observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
+        (directory / "identity/device.key").chmod(0o600)
+        worker.unlink()
+        with self.assertRaisesRegex(ValueError, "component worker"):
+            observer.cli_v3_protections(manager, self.manifest, home, command, before, "did:key:zowner")
 
     def test_check_result_requires_unsigned_rollback_refusal_after_cutover(self):
         result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")

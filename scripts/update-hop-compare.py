@@ -83,7 +83,10 @@ update code refuses them. Through the pages, old's System installs new although 
 support changed (#246) and Home reconnects on it; new's System refuses a tampered
 offer, shows the install command for a release with an unknown component kind (#89)
 and applies next. After a plain update to old is refused, explicit Undo restores
-new from next. An explicit rollback to old is refused because old has no signed
+new from next. There v3's own protections are checked with the installed commands: an app
+from an unknown publisher and a changed app are refused, the signed app is staged and
+runs, the Home keeps its identity, and a crashed update to next keeps all of it. An
+explicit rollback to old is refused because old has no signed
 capsule records. A second rollback to an unsigned copy of old fails the signer
 check. The running Home and its installed files stay unchanged.
 check-result is the CI verdict on result.json.
@@ -1404,8 +1407,15 @@ CLI_PROTECTED_PROVIDERS = ("protected-content-protect-provider", "protected-cont
 # The installed Home must start its confined DID helper on each release host.
 CLI_DID_SETUP = ("did-provider",)
 CLI_OPTIONAL_ON_PREVIOUS = (*CLI_DID_SETUP, "elastos-component-worker")
+CLI_BUNDLE_STORE = "capsules/by-cid"
 CLI_V3_DATA = ("ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.enc",
-               "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json", "capsules/by-cid")
+               "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json", CLI_BUNDLE_STORE)
+CLI_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+# A signed component app that asks for nothing and ends by itself.
+CLI_SIGNED_APP = Path(__file__).resolve().parents[1] / "elastos/tests/fixtures/components/asks-nothing/bundle"
+CLI_UNTRUSTED_REFUSALS = ("bundle_trust_set_empty", "bundle_signature_not_accepted")
+CLI_KEY_BACKENDS = ("legacy-plaintext", "passphrase-argon2id")
+CLI_CHANGED_REFUSAL = "bundle_signature_names_another_cid"
 CLI_DOCUMENT_SHA256 = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
 CLI_DATA_PROVIDERS = ("object-provider", "wallet-provider")
 CLI_NATIVE_SETUP = ("ipfs-provider", "kubo", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_OPTIONAL_ON_PREVIOUS, *CLI_PROTECTED_PROVIDERS)
@@ -4100,6 +4110,106 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
     return proof
 
 
+def cli_base58(raw):
+    value, text = int.from_bytes(raw, "big"), ""
+    while value:
+        value, digit = divmod(value, 58)
+        text = CLI_BASE58[digit] + text
+    return "1" * (len(raw) - len(raw.lstrip(b"\0"))) + text
+
+
+def cli_did_public_key(did):
+    """The Ed25519 key a did:key names, as config.toml lists it."""
+    prefix = "did:key:z"
+    need(isinstance(did, str) and did.startswith(prefix), "unexpected publisher identity")
+    value = 0
+    for letter in did[len(prefix):]:
+        digit = CLI_BASE58.find(letter)
+        need(digit >= 0, "unexpected publisher identity")
+        value = value * 58 + digit
+    raw = value.to_bytes(34, "big")
+    need(raw[:2] == b"\xed\x01" and prefix + cli_base58(raw) == did, "unexpected publisher identity")
+    return raw[2:].hex()
+
+
+def cli_v3_protections(processes, manifest, home_path, command, before, did):
+    """With Home stopped on the upgraded release, use its own commands to check what v3
+    adds: only a signed app from an accepted publisher enters, and it runs. The staged app
+    then joins `before`, so the automatic rollback that follows must keep it."""
+    directory = home_path / CLI_DATA
+    store = cli_path(directory, CLI_BUNDLE_STORE)
+    need(not store.exists() or not any(store.iterdir()), "the upgraded Home already holds a staged app")
+    identity = command("v3-did", ["keys", "node-id"])
+    need(identity["exit"] == 0 and processes.text("v3-did").strip() == did, "the upgrade changed this Home's identity")
+    key = cli_path(directory, "identity/device.key").lstat()
+    need(stat.S_ISREG(key.st_mode) and key.st_uid == os.geteuid() and stat.S_IMODE(key.st_mode) == 0o600,
+         "the device key is not private to its owner")
+    worker = cli_path(directory, "bin/elastos-component-worker")
+    need(worker.is_file() and os.access(worker, os.X_OK), "the upgraded Home has no component worker")
+    work = processes.output / "v3-signed-app"
+    work.mkdir(mode=0o700)
+    app, changed, signature = work / "app", work / "changed", work / "app.sig.json"
+    shutil.copytree(CLI_SIGNED_APP, app)
+    shutil.copytree(CLI_SIGNED_APP, changed)
+    with (changed / "capsule.json").open("a") as stream:
+        stream.write("\n")
+
+    def answer(label):
+        return cli_json_text(processes.text(label))
+
+    def refused(label, folder, codes):
+        result = command(label, ["stage-bundle", str(folder), "--signature", str(signature)])
+        output = processes.text(label, "stderr") + processes.text(label)
+        code = next((code for code in codes if code + ":" in output), None)
+        need(result["exit"] > 0 and not result["timed_out"] and code
+             and (not store.exists() or not any(store.iterdir())), "the upgraded Home did not refuse the "
+             + label.removeprefix("v3-bundle-") + " app" + cli_ci_stderr_detail(processes, manifest, label, "stage"))
+        return code
+
+    signed = command("v3-bundle-sign", ["sign-bundle", str(app), "--out", str(signature)])
+    need(signed["exit"] == 0, "the upgraded Home could not sign an app")
+    named = answer("v3-bundle-sign")
+    untrusted = refused("v3-bundle-untrusted", app, CLI_UNTRUSTED_REFUSALS)
+    trust = command("v3-trust-mode", ["config", "set", "dev_mode", "false"])
+    config = Path(processes.text("v3-trust-mode").strip().removeprefix("Set dev_mode in "))
+    need(trust["exit"] == 0 and config == directory / "config.toml" and "trusted_keys" not in config.read_text(),
+         "the upgraded Home keeps its settings somewhere else")
+    with config.open("a") as stream:
+        stream.write('trusted_keys = ["' + cli_did_public_key(named["signer_did"]) + '"]\n')
+    altered = refused("v3-bundle-changed", changed, (CLI_CHANGED_REFUSAL,))
+    staged = command("v3-bundle-stage", ["stage-bundle", str(app), "--signature", str(signature)])
+    need(staged["exit"] == 0 and answer("v3-bundle-stage").get("cid") == named["cid"],
+         "the upgraded Home did not accept the signed app")
+    ran = command("v3-bundle-run", ["run", "--bundle", named["cid"]])
+    need(ran["exit"] == 0, "the upgraded Home did not run the signed app"
+         + cli_ci_stderr_detail(processes, manifest, "v3-bundle-run", "run"))
+    ended = answer("v3-bundle-run")
+    need(ended.get("cid") == named["cid"] and ended.get("ended") == "ok", "the signed app did not end well")
+    after = cli_home_snapshot(manifest, home_path)
+    held = after["preserved"]["data"].pop(CLI_BUNDLE_STORE, None)
+    need(held and after == before, "staging an app changed the installed release or user data")
+    before["preserved"]["data"][CLI_BUNDLE_STORE] = held
+    return {"admission": {"cid": named["cid"], "untrusted_refused": untrusted, "changed_refused": altered, "accepted": True},
+            "key_custody": {"did_unchanged": True, "device_key_private": True},
+            "workers": {"component_worker_installed": True}, "app_kit": {"signed_app_ended": ended["ended"]}}
+
+
+def cli_check_v3_migration(home):
+    proof, message = home.get("v3_migration"), "missing or invalid v3 protections after the upgrade: "
+    need(isinstance(proof, dict) and set(proof) == {"admission", "key_custody", "workers", "app_kit"}
+         and all(isinstance(row, dict) for row in proof.values()), message + "groups")
+    admission, keys, workers, apps = (proof[name] for name in ("admission", "key_custody", "workers", "app_kit"))
+    need(isinstance(admission.get("cid"), str) and admission["cid"].startswith("baf")
+         and admission.get("untrusted_refused") in CLI_UNTRUSTED_REFUSALS
+         and admission.get("changed_refused") == CLI_CHANGED_REFUSAL
+         and admission.get("accepted") is True and admission.get("kept_after_rollback") is True, message + "admission")
+    need(keys.get("did_unchanged") is True and keys.get("device_key_private") is True
+         and keys.get("locked") is False and keys.get("kek_backend") in CLI_KEY_BACKENDS, message + "key custody")
+    need(workers.get("did_provider_started") is True and workers.get("component_worker_installed") is True, message + "workers")
+    need(apps.get("signed_app_ended") == "ok" and apps.get("library_document_stages")
+         == sorted(("before", "rollback", "cutover", "next", "undo")), message + "apps")
+
+
 def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None, *, cli_only=False):
     """Run the installed entrypoint; Runtime alone admits and owns its child. A real-runtime
     fixture then runs the supported update path through the pages (cli_home_system_journey)
@@ -4195,7 +4305,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         write(stages / ("restart-" + name + ".json"), {"version": manifest[release]["version"], "generation": ready["generation"]})
         return ready
 
-    user_data = {}
+    user_data, home_did = {}, None
     existing = set(directory.glob(".tmp*"))
 
     def recover_home():
@@ -4304,6 +4414,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         expect("new")
         need(cli_home_snapshot(manifest, home_path) == before, "Undo changed user data or installed another release")
         cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
+        protections = proof["v3_migration"] = cli_v3_protections(processes, manifest, home_path, command, before, home_did)
         ready = restart("undo", "undo-home-start", "new")
         deadline = time.monotonic() + 420
         while browser.poll() is None and not (stages / "undone.json").exists() and time.monotonic() < deadline:
@@ -4313,6 +4424,13 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
              + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
         observe_data("undo")
         need(cli_home_snapshot(manifest, home_path) == before, "the previous release changed data written after the update")
+        lock = command("v3-lock-status", ["security", "status"])
+        need(lock["exit"] == 0, "the upgraded Home did not report its key status"
+             + cli_ci_stderr_detail(processes, manifest, "v3-lock-status", "security status"))
+        state = cli_json_text(processes.text("v3-lock-status"))
+        need(state.get("locked") is False and state.get("kek_backend") in CLI_KEY_BACKENDS,
+             "the upgraded Home reported unusable keys")
+        protections["key_custody"].update(locked=False, kek_backend=state["kek_backend"])
 
         def refused_rollback(phase, label, boundary):
             publish(phase)
@@ -4337,11 +4455,15 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
                 "refused_plain_update": {"boundary": "older than installed release", **refused}, "rollback": rollback,
                 "refused_pre_records": legacy, "refused_unsigned_rollback": unsigned,
                 "readiness": {key: ready[key] for key in ("generation", "controller_sha256", "authenticated_health")},
-                "user_data": {"before_update": sorted(relative for group in before["preserved"].values() for relative in group),
-                              "after_update": ["state/written-after-update"]},
+                "user_data": {"before_update": sorted(relative for group in before["preserved"].values() for relative in group
+                                                      if relative != CLI_BUNDLE_STORE),
+                              "after_update": ["state/written-after-update", CLI_BUNDLE_STORE]},
                 "account": {"written": cli_json(stages / "post-update-item.json"), "after_undo": cli_json(stages / "undone.json")}}
 
     try:
+        if manifest["proof_kind"] == "real-runtime" and not cli_only:
+            need(command("previous-did", ["keys", "node-id"])["exit"] == 0, "the published release did not show its identity")
+            home_did = processes.text("previous-did").strip()
         proof = start(label, "old")
         need(cli_home_snapshot(manifest, home_path) == before, "initial Home changed installed trust, identity or preserved data")
         if cli_only:
@@ -4360,6 +4482,12 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
                 row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256 for row in user_data.values())
             cli_check_user_data(user_data, proof["system"]["stages"])
             proof["user_data_zero_loss"] = user_data
+            # The rollback above compared the staged app's files with `before`.
+            protections = proof["v3_migration"]
+            protections["admission"]["kept_after_rollback"] = CLI_BUNDLE_STORE in before["preserved"]["data"]
+            protections["workers"]["did_provider_started"] = proof["system"]["did_provider_started"]
+            protections["app_kit"]["library_document_stages"] = sorted(
+                name for name, row in user_data.items() if isinstance(row, dict))
     except Exception as error:
         failure = error
         # Before the stop below rewrites controller status: the failed start as it was.
@@ -4563,6 +4691,13 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
             "did_provider_started": did_provider_started,
             "provider_warnings": {"before": warnings_before, "after": warnings_after,
                                   "new": new_warnings}}, browser
+
+
+def cli_json_text(text):
+    """The one JSON object a command printed."""
+    value = json.loads(text)
+    need(isinstance(value, dict), "command did not print one JSON object")
+    return value
 
 
 def cli_provider_warnings(home_path):
@@ -5093,6 +5228,7 @@ def cli_check_result(result, platform):
          and crash.get("to") == target and type(crash.get("elapsed_ms")) is int and 0 <= crash["elapsed_ms"] <= 15000
          and crash.get("authenticated_health") is True and crash.get("preserved") is True, "automatic rollback proof differs")
     cli_check_user_data(home.get("user_data_zero_loss"), stages)
+    cli_check_v3_migration(home)
     cli_check_crash_rollback(result.get("crash_rollback"), previous["version"], target)
     cleanup = result.get("cleanup")
     need(isinstance(cleanup, dict) and cleanup.get("passed") is True and cleanup.get("remaining_pids") == [],
