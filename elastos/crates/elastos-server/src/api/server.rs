@@ -586,7 +586,16 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
                 && crate::host_lock::process_holds_host_lock(&dir)
                 && !crate::runtime_control::serve_is_subordinate_runtime() =>
         {
-            super::gateway_local_control::home_key_router(dir)
+            let (routes, _) = super::gateway_local_control::home_key_router(dir.clone());
+            #[cfg(unix)]
+            let routes = {
+                // The last standalone route clone drops the set and aborts its
+                // watcher. The gateway owns its watcher separately.
+                let mut idle = tokio::task::JoinSet::new();
+                idle.spawn(crate::home_key_custody::watch_sessions(dir));
+                routes.layer(Extension(Arc::new(idle)))
+            };
+            routes
                 .layer(axum_middleware::from_fn(shell_only_middleware))
                 .layer(axum_middleware::from_fn_with_state(
                     api_state.clone(),

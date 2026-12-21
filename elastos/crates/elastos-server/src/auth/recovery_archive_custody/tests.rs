@@ -6,6 +6,112 @@ use zeroize::Zeroizing;
 
 const PHRASE: &str = "test Home passphrase";
 
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn cancelled_wrap_skips_derivation_and_file_creation() -> Result<()> {
+    struct UnexpectedDerivation;
+    impl HomeKekBackend for UnexpectedDerivation {
+        fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
+            anyhow::bail!("cancelled request reached key derivation")
+        }
+    }
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let cancel = CancellationFlag::new();
+    cancel.cancel();
+    let error = HomeKeyVault::wrap_keys(dir, UnexpectedDerivation, Some(&cancel)).unwrap_err();
+    assert_eq!(error.to_string(), "Home unlock was cancelled");
+    assert_no_archive_key_files(dir)?;
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn cancelled_wrap_preserves_fresh_legacy_and_interrupted_files() -> Result<()> {
+    struct CancelDuringDerivation(CancellationFlag);
+    impl HomeKekBackend for CancelDuringDerivation {
+        fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key> {
+            let key = Zeroizing::new(PHRASE.to_owned()).derive_passphrase_kek(salt)?;
+            self.0.cancel();
+            Ok(key)
+        }
+    }
+    for (legacy, interrupted) in [(false, false), (true, false), (true, true)] {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        elastos_identity::load_or_create_did(dir)?;
+        let plain = recovery_archive_key_path(dir)?;
+        let enc = plain.with_extension("key.enc");
+        if legacy {
+            plant_legacy_key(dir)?;
+        }
+        if interrupted {
+            unlock_home(dir)?;
+            HomeKeyVault::lock(dir);
+            plant_legacy_key(dir)?;
+        }
+        let saved = interrupted.then(|| fs::read(&enc)).transpose()?;
+        let cancel = CancellationFlag::new();
+        let backend = CancelDuringDerivation(cancel.clone());
+        let error = HomeKeyVault::wrap_keys(dir, backend, Some(&cancel)).unwrap_err();
+        assert_eq!(error.to_string(), "Home unlock was cancelled");
+        assert!(!HomeKeyVault::is_unlocked(dir));
+        assert_eq!(enc.try_exists()?, interrupted);
+        if let Some(bytes) = saved {
+            assert_eq!(fs::read(&enc)?, bytes);
+        }
+        assert_eq!(plain.try_exists()?, legacy);
+        if legacy {
+            assert_eq!(fs::read(&plain)?, [7; 32]);
+        }
+        unlock_home(dir)?;
+        assert!(enc.is_file() && !plain.try_exists()?);
+        HomeKeyVault::lock(dir);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn unlocked_home_with_plaintext_in_place_of_envelope_reports_conflict() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    unlock_home(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    fs::remove_file(plain.with_extension("key.enc"))?;
+    plant_legacy_key(dir)?;
+    let status = || {
+        crate::api::gateway_local_control::home_security_command(
+            dir.to_owned(),
+            "status".into(),
+            Zeroizing::new(Vec::new()),
+            None,
+        )
+    };
+    assert_eq!(
+        status(),
+        Err((
+            axum::http::StatusCode::CONFLICT,
+            RECOVERY_ARCHIVE_KEY_MISSING.into()
+        ))
+    );
+    for error in [
+        load_existing_recovery_archive_key(dir).unwrap_err(),
+        load_or_create_recovery_archive_key(dir).unwrap_err(),
+    ] {
+        assert!(error.is::<CustodyError>());
+        assert_eq!(error.to_string(), RECOVERY_ARCHIVE_KEY_MISSING);
+    }
+    assert!(HomeKeyVault::is_unlocked(dir));
+    HomeKeyVault::lock(dir);
+    assert_eq!(status(), Ok(false));
+    assert_eq!(fs::read(plain)?, [7; 32]);
+    Ok(())
+}
+
 fn unlock_home(dir: &Path) -> Result<()> {
     HomeKeyVault::unlock_with_kek(dir, Zeroizing::new(PHRASE.to_owned()))
 }

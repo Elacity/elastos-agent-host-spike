@@ -300,9 +300,12 @@ impl std::fmt::Display for HomePassphraseMismatch {
     }
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug)]
 pub(crate) struct HomeLockedError;
+#[cfg(any(unix, test))]
 impl std::error::Error for HomeLockedError {}
+#[cfg(any(unix, test))]
 impl std::fmt::Display for HomeLockedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("home_locked")
@@ -466,8 +469,8 @@ tokio::task_local! {
     static CHECKING: (PathBuf, Key, String, Key);
 }
 
-/// Dropping the HTTP handler future sets this flag. Unlock checks it under
-/// `LOCKS` immediately before publishing the vault.
+/// Dropping the HTTP handler cancels derivation, disk changes and publication
+/// at their next checkpoint under the Home transition lock.
 #[derive(Clone)]
 pub(crate) struct CancellationFlag(Arc<AtomicBool>);
 
@@ -613,7 +616,8 @@ impl HomeKeyVault {
         let _note_done = NoteUnlockCommitDone;
         let dir = dir.canonicalize()?;
         let _guard = transition(&dir)?;
-        let (mut vault, directory) = crate::auth::archive_custody::unlock(&dir, backend, wrap)?;
+        let (mut vault, directory) =
+            crate::auth::archive_custody::unlock(&dir, backend, wrap, cancel)?;
         let held = if let Some(check) = check {
             // Readiness takes the directory lock itself. Only this task
             // can use the candidate until the session and audit pass.
@@ -889,6 +893,7 @@ pub(crate) fn wrap(
         backend,
         true,
         Some(&check),
+        None,
     )?);
     let was_open = HomeKeyVault::remove(&home_key(dir));
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
@@ -1109,6 +1114,54 @@ fn unlock_finishes_deferred_startup_inspect_without_deadlock() {
         .expect("deferred published CID reconcile deadlocked during unlock")
         .expect("unlock after locked published CID reconcile");
     assert!(unlocked, "unlock left Home locked");
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[tokio::test]
+async fn standalone_serve_expires_operator_only_while_mounted() -> Result<()> {
+    use crate::api::server::{build_router, tests::server_config};
+    use axum::{body::Body, http::Request};
+    use std::time::{Duration, Instant};
+    use tower::ServiceExt;
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let _lock = crate::host_lock::acquire_host_process_lock(dir, "serve", "fixture")?;
+    elastos_identity::load_or_create_did(dir)?;
+    let mut config = server_config(&home).await;
+    config.local_apps_dir = Some(dir.into());
+    config.attach_secret = Some("fixture-secret".into());
+    let shell = config
+        .session_registry
+        .create_session(elastos_runtime::session::SessionType::Shell, None)
+        .await;
+    let app = build_router(config)?;
+    let request = Request::post("/api/security/wrap-keys")
+        .header("Authorization", format!("Bearer {}", shell.token))
+        .body(Body::from("twelve chars"))?;
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let expire = || {
+        let mut vaults = VAULTS.lock().unwrap();
+        let vault = vaults.get_mut(&home_key(dir)).unwrap();
+        let Some(UnlockOwner::Operator(start)) = &mut vault.unlocked_by else {
+            panic!("expected operator unlock")
+        };
+        *start = Instant::now() - Duration::from_secs(crate::auth::AUTH_SESSION_TTL_SECS);
+    };
+    expire();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !HomeKeyVault::is_unlocked(dir),
+        "standalone operator did not expire"
+    );
+    drop(app);
+    HomeKeyVault::unlock_existing(dir, HomePassphrase::from_exact("twelve chars")?, None)?;
+    expire();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let still_open = HomeKeyVault::is_unlocked(dir);
+    HomeKeyVault::lock(dir);
+    assert!(still_open, "the old watcher locked the next vault");
+    Ok(())
 }
 
 #[cfg(all(test, unix, feature = "passphrase-unlock"))]

@@ -12,7 +12,7 @@ use elastos_runtime::primitives::audit::AuditLog;
 use elastos_runtime::provider::ProviderRegistry;
 use elastos_runtime::session::SessionRegistry;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::{handlers, middleware, routes};
 
@@ -23,6 +23,7 @@ struct GatewayPeerControlState {
 
 pub(crate) struct GatewayLocalControl {
     shutdown: Option<oneshot::Sender<()>>,
+    key_tasks: watch::Sender<()>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     _coords: crate::runtime_control::GatewayRuntimeCoordsGuard,
     _browser_operators: Arc<super::gateway::BrowserOperatorService>,
@@ -53,9 +54,10 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     let session_registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
     let browser_operators =
         super::gateway::register_browser_operator_sessions(data_dir, session_registry.clone());
-    let app = gateway_local_control_router(data_dir, registry, session_registry, &attach_secret);
+    let (app, key_tasks) =
+        gateway_local_control_router(data_dir, registry, session_registry, &attach_secret);
     let (shutdown, shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
+    let serve = async move {
         let connections = axum_server::Handle::new();
         let server = axum_server::Server::<std::net::SocketAddr>::from_listener(listener)
             .handle(connections.clone())
@@ -73,7 +75,7 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
             tokio::task::yield_now().await;
         }
         result
-    });
+    };
 
     let coords = crate::runtime_control::RuntimeCoords {
         api_url: format!("http://{address}"),
@@ -88,18 +90,14 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
             .unwrap_or_default(),
         home_url,
     };
-    let coords_guard =
-        match crate::runtime_control::publish_gateway_runtime_coords(data_dir, coords) {
-            Ok(guard) => guard,
-            Err(error) => {
-                let _ = shutdown.send(());
-                let _ = task.await;
-                return Err(error);
-            }
-        };
+    // The listener is bound. Start accepting commands only after publication
+    // succeeds, so a failed start cannot leave a worker to drain.
+    let coords_guard = crate::runtime_control::publish_gateway_runtime_coords(data_dir, coords)?;
+    let task = tokio::spawn(serve);
 
     Ok(GatewayLocalControl {
         shutdown: Some(shutdown),
+        key_tasks,
         task: Some(task),
         _coords: coords_guard,
         _browser_operators: browser_operators,
@@ -116,6 +114,10 @@ impl GatewayLocalControl {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
+        // The listener owns the router until its 2 s HTTP drain ends. A queued
+        // or running command keeps its own receiver even after disconnect.
+        // Wait without the Home lock, including when the listener failed.
+        self.key_tasks.closed().await;
         if let Some(task) = self.task.take() {
             task.await??;
         }
@@ -173,7 +175,7 @@ fn gateway_local_control_router(
     registry: Arc<ProviderRegistry>,
     session_registry: Arc<SessionRegistry>,
     attach_secret: &str,
-) -> Router {
+) -> (Router, watch::Sender<()>) {
     let attach = attach_router(
         Some(data_dir.into()),
         session_registry.clone(),
@@ -185,45 +187,52 @@ fn gateway_local_control_router(
     let peer = Router::new()
         .route("/api/provider/peer/get_ticket", post(peer_get_ticket))
         .with_state(GatewayPeerControlState { registry });
-    let peer = peer.merge(home_key_router(data_dir.to_owned()));
+    let (keys, key_tasks) = home_key_router(data_dir.to_owned());
+    let peer = peer.merge(keys);
     let peer = peer
         .layer(axum_middleware::from_fn(middleware::shell_only_middleware))
         .layer(axum_middleware::from_fn_with_state(
             middleware::ApiState { session_registry },
             middleware::auth_middleware,
         ));
-    Router::new()
+    let app = Router::new()
         .route("/api/health", get(routes::health))
         .merge(community_status)
         .merge(attach)
-        .merge(peer)
+        .merge(peer);
+    (app, key_tasks)
 }
 
 /// Shell route for this process's Home key. The caller supplies no path.
-pub(crate) fn home_key_router(data_dir: std::path::PathBuf) -> Router {
-    Router::new()
+pub(crate) fn home_key_router(data_dir: std::path::PathBuf) -> (Router, watch::Sender<()>) {
+    let (tasks, active) = watch::channel(());
+    let router = Router::new()
         .route("/api/security/:action", post(home_security))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
-        .with_state(data_dir)
+        .with_state((data_dir, active));
+    (router, tasks)
 }
 
 async fn home_security(
-    State(dir): State<std::path::PathBuf>,
+    State((dir, active)): State<(std::path::PathBuf, watch::Receiver<()>)>,
     axum::extract::Path(action): axum::extract::Path<String>,
     body: axum::body::Bytes,
 ) -> Result<Json<bool>, (StatusCode, String)> {
     let cancel = crate::home_key_custody::CancellationFlag::new();
     let _cancel_on_drop = crate::home_key_custody::CancelOnDrop(cancel.clone());
     let phrase = zeroize::Zeroizing::new(Vec::<u8>::from(body));
-    tokio::task::spawn_blocking(move || home_security_command(dir, action, phrase, Some(&cancel)))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Home could not finish the security command.".to_string(),
-            )
-        })?
-        .map(Json)
+    tokio::task::spawn_blocking(move || {
+        let _active = active;
+        home_security_command(dir, action, phrase, Some(&cancel))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Home could not finish the security command.".to_string(),
+        )
+    })?
+    .map(Json)
 }
 
 pub(crate) fn home_security_command(
@@ -374,7 +383,7 @@ mod tests {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
         let home = tempfile::tempdir().unwrap();
-        let router = home_key_router(home.path().into());
+        let (router, _) = home_key_router(home.path().into());
         for (size, expected) in [
             (4096, StatusCode::BAD_REQUEST),
             (4097, StatusCode::PAYLOAD_TOO_LARGE),
@@ -887,7 +896,7 @@ mod tests {
         let shell = sessions
             .create_session(elastos_runtime::session::SessionType::Shell, None)
             .await;
-        let router = gateway_local_control_router(
+        let (router, _) = gateway_local_control_router(
             dir,
             Arc::new(ProviderRegistry::new()),
             sessions,
@@ -1152,6 +1161,110 @@ mod tests {
         assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error.1, "Home unlock was cancelled");
         assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn cancelled_local_wrap_keeps_the_original_plaintext() {
+        use std::io::Write;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        let plain = dir.join("ElastOS/System/Auth/recovery-archive.key");
+        std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        crate::auth_state_files::open_new_secret_file(&plain)
+            .unwrap()
+            .write_all(&[7; 32])
+            .unwrap();
+        let cancel = crate::home_key_custody::CancellationFlag::new();
+        cancel.cancel();
+        let result = home_security_command(
+            dir.into(),
+            "wrap-keys".into(),
+            zeroize::Zeroizing::new(b"twelve chars".to_vec()),
+            Some(&cancel),
+        );
+        assert_eq!(
+            result,
+            Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Home unlock was cancelled".into()
+            ))
+        );
+        assert!(!plain.with_extension("key.enc").try_exists().unwrap());
+        assert_eq!(std::fs::read(plain).unwrap(), [7; 32]);
+        assert!(!crate::HomeKeyVault::is_unlocked(dir));
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn local_drain_waits_for_detached_security_command() {
+        use axum::{body::Body, http::Request};
+        use std::time::Duration;
+        use tower::ServiceExt;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path();
+            elastos_identity::load_or_create_did(dir).unwrap();
+            crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+            let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+            let shell = sessions
+                .create_session(elastos_runtime::session::SessionType::Shell, None)
+                .await;
+            let operators =
+                super::super::gateway::register_browser_operator_sessions(dir, sessions.clone());
+            let (app, key_tasks) = gateway_local_control_router(
+                dir,
+                Arc::new(ProviderRegistry::new()),
+                sessions,
+                "fixture-secret",
+            );
+            let coords = serde_json::from_value(serde_json::json!({
+                "api_url": "http://127.0.0.1:61180", "pid": std::process::id(),
+                "attach_secret": "fixture-secret", "runtime_kind": "gateway"
+            }))
+            .unwrap();
+            let mut control = GatewayLocalControl {
+                shutdown: None,
+                key_tasks,
+                task: Some(tokio::spawn(async {
+                    Err(std::io::Error::other("listener stopped"))
+                })),
+                _coords: crate::runtime_control::publish_gateway_runtime_coords(dir, coords)
+                    .unwrap(),
+                _browser_operators: operators,
+            };
+            let request = Request::post("/api/security/lock")
+                .header("Authorization", format!("Bearer {}", shell.token))
+                .body(Body::empty())
+                .unwrap();
+            // The single worker stays occupied for at most 5 s. Give the
+            // completed listener 100 ms to return early, then release the lock job.
+            let (release, held) = std::sync::mpsc::sync_channel(1);
+            let blocker =
+                tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(5)));
+            {
+                let mut pending = Box::pin(app.oneshot(request));
+                assert!(futures_util::poll!(&mut pending).is_pending());
+            }
+            let mut drain = Box::pin(control.drain());
+            let early = tokio::time::timeout(Duration::from_millis(100), &mut drain).await;
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let result = match early {
+                Ok(_) => panic!("drain returned before the detached command"),
+                Err(_) => tokio::time::timeout(Duration::from_secs(5), drain)
+                    .await
+                    .unwrap(),
+            };
+            assert_eq!(result.unwrap_err().to_string(), "listener stopped");
+            assert!(!crate::HomeKeyVault::is_unlocked(dir));
+        });
     }
 
     #[cfg(all(unix, feature = "passphrase-unlock"))]

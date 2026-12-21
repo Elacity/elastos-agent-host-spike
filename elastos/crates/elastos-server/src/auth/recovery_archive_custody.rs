@@ -100,7 +100,7 @@ pub(crate) fn inspect_locked(dir: &Path) -> Result<HomeKeyState> {
     }
     if plain {
         if HomeKeyVault::is_unlocked(dir) {
-            return Err(HomeLockedError.into());
+            return Err(custody(RECOVERY_ARCHIVE_KEY_MISSING));
         }
         return Ok(HomeKeyState::LockedLegacyNeedsWrap);
     }
@@ -142,8 +142,9 @@ pub(crate) fn unlock(
     dir: &Path,
     backend: impl HomeKekBackend,
     wrap: bool,
+    cancel: Option<&CancellationFlag>,
 ) -> Result<(HomeKeyVault, File)> {
-    unlock_checked(dir, backend, wrap, None)
+    unlock_checked(dir, backend, wrap, None, cancel)
 }
 
 pub(crate) fn unlock_checked(
@@ -151,12 +152,21 @@ pub(crate) fn unlock_checked(
     backend: impl HomeKekBackend,
     wrap: bool,
     authorize: Option<&dyn Fn() -> Result<()>>,
+    cancel: Option<&CancellationFlag>,
 ) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process(), "only Runtime can unlock Home");
     ensure!(
         passphrase_unlock_compiled() || fixture_unlock_allowed(),
         PASSPHRASE_UNLOCK_DISABLED
     );
+    let check_active = || -> Result<()> {
+        ensure!(
+            !cancel.is_some_and(CancellationFlag::is_cancelled),
+            "Home unlock was cancelled"
+        );
+        Ok(())
+    };
+    check_active()?;
     let did = elastos_identity::load_existing_did(dir)?.1;
     let path = recovery_archive_key_path(dir)?;
     ensure_no_symlink_components(dir, &path)?;
@@ -209,7 +219,10 @@ pub(crate) fn unlock_checked(
         key
     } else {
         let key = key_for_first_unlock(&path, legacy)?;
-        write_secret_json_atomic(&enc, &Envelope::wrap((PURPOSE, &did), salt, &kek, &key)?)?;
+        let wrapped = Envelope::wrap((PURPOSE, &did), salt, &kek, &key)?;
+        // The Auth directory flock still covers both migration steps.
+        check_active()?;
+        write_secret_json_atomic(&enc, &wrapped)?;
         let verified = Envelope::read(&enc, PURPOSE)?.open(&did, &kek)?;
         ensure!(
             key.ct_eq(&verified),
@@ -218,6 +231,8 @@ pub(crate) fn unlock_checked(
         key
     };
     if legacy {
+        // A resumed migration can reach the unlink without writing an envelope.
+        check_active()?;
         remove_verified_archive_key(&path, &archive)?;
     }
     Ok((
@@ -502,6 +517,7 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
         dir,
         zeroize::Zeroizing::new(String::from("twelve chars")),
         true,
+        None,
     )?;
     let reader = File::open(recovery_archive_key_path(dir)?.parent().unwrap())?;
     assert!(matches!(
