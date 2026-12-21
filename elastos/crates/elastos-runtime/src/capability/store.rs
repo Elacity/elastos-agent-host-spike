@@ -7,11 +7,75 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::RwLock;
 
 use super::token::TokenId;
+
+pub(super) fn directory(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    options.read(true).open(path)
+}
+
+pub(super) fn stage(dir: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let mut options = fs::File::options();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = tempfile::Builder::new().make_in(dir, |path| options.open(path))?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+fn read_epoch(dir: &Path) -> io::Result<u64> {
+    let path = dir.join("epoch");
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected a regular epoch file",
+            ))
+        }
+        Ok(_) => {}
+    }
+    let mut options = fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    // Up to 20 decimal digits and CRLF. Read one extra byte to detect overflow.
+    let mut value = String::new();
+    options
+        .read(true)
+        .open(path)?
+        .take(23)
+        .read_to_string(&mut value)?;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid capability epoch");
+    if value.len() > 22 {
+        return Err(invalid());
+    }
+    value.trim().parse().map_err(|_| invalid())
+}
+
+pub(super) fn next_epoch(value: u64) -> io::Result<u64> {
+    value
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Capability epoch exhausted"))
+}
 
 /// Capability store - manages token state
 ///
@@ -68,38 +132,39 @@ impl CapabilityStore {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    /// Advance the epoch (mass revocation)
-    ///
-    /// All tokens with epoch < new_epoch will be rejected.
-    /// Persists BEFORE updating in-memory to prevent crash-revive:
-    /// if the process dies after persist but before in-memory update,
-    /// the next startup loads the higher epoch and tokens stay revoked.
-    /// Returns the new epoch value.
+    pub(super) fn rotation_dir(&self, root: &Path) -> PathBuf {
+        self.storage_path
+            .clone()
+            .unwrap_or_else(|| root.join("capability_store"))
+    }
+
+    pub(super) fn lock_epoch(&self, path: &Path) -> io::Result<(fs::File, u64)> {
+        let dir = directory(path)?;
+        dir.try_lock()?;
+        Ok((dir, read_epoch(path)?.max(self.current_epoch())))
+    }
+
+    // An older process saving its state at shutdown cannot undo a rotation.
+    fn save_epoch(&self, path: &Path, advance: bool) -> io::Result<u64> {
+        let (dir, epoch) = self.lock_epoch(path)?;
+        let epoch = if advance { next_epoch(epoch)? } else { epoch };
+        stage(path, epoch.to_string().as_bytes())?.persist(path.join("epoch"))?;
+        dir.sync_all()?;
+        self.set_epoch(epoch);
+        Ok(epoch)
+    }
+
+    /// Advance the epoch only after the revocation is durable.
     pub fn advance_epoch(&self) -> u64 {
-        let new_epoch = self.epoch.load(Ordering::SeqCst) + 1;
-
-        // Persist FIRST — crash-safe ordering
-        if let Some(path) = &self.storage_path {
-            let epoch_path = path.join("epoch");
-            let tmp_path = path.join("epoch.tmp");
-            if let Err(e) = fs::write(&tmp_path, new_epoch.to_string())
-                .and_then(|_| fs::rename(&tmp_path, &epoch_path))
-            {
-                tracing::error!(
-                    "CRITICAL: Failed to persist epoch to {}: {}. Epoch advance aborted.",
-                    epoch_path.display(),
-                    e
-                );
-                // Do NOT advance in-memory if persistence failed —
-                // better to fail the revocation than to have in-memory
-                // and on-disk diverge.
-                return self.epoch.load(Ordering::SeqCst);
-            }
-        }
-
-        // Only update in-memory after successful persistence
-        self.epoch.store(new_epoch, Ordering::SeqCst);
-        new_epoch
+        let Some(path) = &self.storage_path else {
+            let epoch = self.current_epoch().saturating_add(1);
+            self.set_epoch(epoch);
+            return epoch;
+        };
+        self.save_epoch(path, true).unwrap_or_else(|e| {
+            tracing::error!("Failed to persist capability epoch: {e}");
+            self.current_epoch()
+        })
     }
 
     /// Set the epoch to a specific value (for initialization/loading)
@@ -166,8 +231,7 @@ impl CapabilityStore {
     pub async fn persist(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
             // Persist epoch
-            let epoch_path = path.join("epoch");
-            fs::write(epoch_path, self.current_epoch().to_string())?;
+            self.save_epoch(path, false)?;
 
             // Persist revoked tokens
             self.persist_revoked_tokens(&*self.revoked_tokens.write().await)?;
@@ -178,15 +242,7 @@ impl CapabilityStore {
     /// Load state from disk
     async fn load_state(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
-            // Load epoch
-            let epoch_path = path.join("epoch");
-            if epoch_path.exists() {
-                if let Ok(content) = fs::read_to_string(&epoch_path) {
-                    if let Ok(epoch) = content.trim().parse::<u64>() {
-                        self.set_epoch(epoch);
-                    }
-                }
-            }
+            self.set_epoch(read_epoch(path)?);
 
             // Load revoked tokens
             let revoked_path = path.join("revoked_tokens");

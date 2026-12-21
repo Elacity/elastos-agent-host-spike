@@ -208,20 +208,6 @@ working copies, revisions, heads, keys, and replicas.
 
 The following security-relevant findings remain open in the current runtime and are documented here for transparency.
 
-### Capability state and key rotation are not restart safe
-
-**Severity:** Medium
-**Files:** `elastos/crates/elastos-runtime/src/capability/manager.rs`, `elastos/crates/elastos-server/src/security_cmd.rs`
-**Status:** Open
-
-Capability signing-key creation and `elastos emergency rotate` log persistence
-errors but continue with in-memory state. The emergency command can therefore
-report success even when the new key was not written. Rotation also advances a
-fresh in-process capability store rather than a durable epoch record. Until the
-key and revocation state are committed atomically, operators must verify the
-persisted key and restart result instead of treating command completion as a
-durable rotation receipt.
-
 ### Runtime owns Carrier admission
 
 **Severity:** Medium
@@ -311,6 +297,25 @@ stops all requests.
 ## Resolved Findings
 
 These findings are resolved in source but remain listed as security history because they shaped the runtime contract.
+
+### Capability state and key rotation are not restart safe
+
+**Severity:** High
+**Status:** Fixed in source for rotation
+
+`elastos emergency rotate` reports success after Runtime saves the key and
+epoch. Runtime creates private temporary files beside each destination,
+syncs their contents, then replaces the key and syncs its directory first.
+If power fails before the epoch changes, the new key already rejects all
+old signatures. Runtime restores the previous files on a write error and
+keeps the active key and epoch until both directory syncs succeed.
+Restart the running Home to load the new key. Initial key creation can
+still use an ephemeral key if storage is unavailable.
+
+The capability manager tests cover failed writes
+(`rotation_write_failure_preserves_authority`, `rotation_rolls_back_after_rename`),
+restart (`rotation_survives_restart`), links (`rotation_refuses_key_symlink`)
+and file permissions (`rotation_replaces_inode_with_private_file`).
 
 ### I/O bridge parse-size check
 
