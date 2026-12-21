@@ -375,10 +375,28 @@ test("installed navigation waits for real Home GUI restoration and preserves app
             await assert.rejects(opening, error => error.name === "TimeoutError");
             assert.deepEqual(await shell.locator("body").evaluate(() => window.assistantClicks), []);
           } else {
+            if (mode === "window_refused") {
+              // Land a real summary after the desktop check, inside the dock action.
+              const shellFrame = await (await shell.locator("body").elementHandle()).ownerFrame();
+              const prototype = Object.getPrototypeOf(shell.locator("#assistant-toggle"));
+              const click = prototype.click;
+              navigation.mock.method(prototype, "click", async function (options) {
+                assert.equal(await this.getAttribute("id"), "assistant-toggle");
+                await page.evaluate(summary => {
+                  summary.identity.recovery_readiness.status = "setup_required";
+                  document.querySelector("#active-shell-frame").contentWindow.postMessage({ type: "home:shell-summary", summary }, "*");
+                }, summary);
+                // A locator wait would run the overlay handler before the actual click.
+                await shellFrame.waitForFunction(() => document.querySelector("#setup-sheet")?.hidden === false,
+                  null, { timeout: 3000 });
+                return click.call(this, options);
+              }, { times: 1 });
+            }
             await page.evaluate(() => window.releaseSavedWindows());
             if (mode === "window_refused") {
               // A saved window that cannot reopen is skipped; Home still becomes ready.
               const assistant = await opening;
+              assert.equal(await shell.locator("#setup-sheet").isVisible(), false);
               await assistant.locator('#agent-harness.is-visible[aria-hidden="false"]').waitFor({ state: "visible", timeout: 5000 });
               assert.equal(await shell.locator("body").getAttribute("data-home-status"), "ready");
             } else if (mode === "launch_refused") {

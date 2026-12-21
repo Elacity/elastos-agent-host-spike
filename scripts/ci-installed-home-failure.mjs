@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { closeSync, constants, fstatSync, openSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Only these bounded observations may leave the private journey log.
@@ -38,7 +38,7 @@ export function publicJourneyFailure(error, stage, subcheck) {
   const checks = {
     model_package_admission: ["open_marketplace", "catalog", "model_detail", "get", "model_ready"],
     engine_absent_refusal: ["first_refusal", "retry", "retry_refusal", "open_assistant", "composer"],
-    installed_runtime_reply: ["request_cap", "request_authority", "terminal_status", "terminal_output", "reply_display", "reply_bounds"],
+    installed_runtime_reply: ["open_assistant", "room", "request_cap", "request_authority", "terminal_status", "terminal_output", "reply_display", "reply_bounds"],
     finite_resource_lifecycle: ["owner_configure", "contender_launch", "open_assistant", "contender_configure", "owner_start", "busy", "stop", "stop_recovery", "idle", "idle_recovery", "crash", "crash_recovery"],
     model_stop_get_different: ["stop_real_stream", "get_other_model", "open_assistant", "other_model_reply"],
     model_interrupted_get_retry: ["fresh_get_precondition", "partial_get", "restarted_page_load", "restarted_home_ready", "restarted_signed_in",
@@ -64,7 +64,10 @@ function publicLogEvent(line) {
 }
 
 function homeLogTail(home) {
-  const fd = openSync(join(home, "journey-runtime.private.log"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const path = join(home, "journey-runtime.private.log");
+  // Windows lacks O_NOFOLLOW. Keep the atomic open flags where available.
+  if (!lstatSync(path).isFile()) return { summary: "unavailable" };
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) return { summary: "unavailable" };

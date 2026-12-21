@@ -170,8 +170,20 @@ test("failure prints a bounded Home log tail and keeps raw lines private", async
   assert.equal(events.pop(), "Home log tail: private gateway_running");
   const other = join(home, "other");
   mkdirSync(other);
-  symlinkSync(runtime, join(other, "journey-runtime.private.log"));
-  recordJourneyFailure(other, browser, new Error(secret), line => events.push(line));
+  const link = join(other, "journey-runtime.private.log");
+  symlinkSync(runtime, link);
+  // Refuse the link before open, including on platforms without O_NOFOLLOW.
+  const { default: fs } = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const opens = t.mock.method(fs, "openSync");
+  syncBuiltinESMExports();
+  try {
+    recordJourneyFailure(other, browser, new Error(secret), line => events.push(line));
+    assert.equal(opens.mock.calls.some(call => call.arguments[0] === link), false);
+  } finally {
+    opens.mock.restore();
+    syncBuiltinESMExports();
+  }
   assert.deepEqual(events, ["Home log tail: unavailable"]);
   unlinkSync(runtime);
   mkdirSync(runtime);
