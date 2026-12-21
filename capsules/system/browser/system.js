@@ -388,7 +388,8 @@ function activateSettingsTab(settings, focus) {
   if (container) {
     container.scrollTop = 0;
   }
-  if (tab === "models") loadWebAccess(focus === "www");
+  if (tab === "models" && focus === "www") loadWebAccess(true);
+  else document.querySelector("#www").hidden = true;
   if (tab === "agents") loadAgents();
   syncSearchHit(tab);
 }
@@ -951,6 +952,7 @@ async function updateCommunityPresence(mode) {
 function configureAiProvider() {
   const instancesNode = document.querySelector("#ai-provider-instances");
   const addButton = document.querySelector("#ai-provider-add");
+  const webAccessButton = document.querySelector("#www-open");
   const formNode = document.querySelector("#ai-provider-form");
   const nameInput = document.querySelector("#ai-provider-name");
   const providerSelect = document.querySelector("#ai-provider-kind");
@@ -1232,7 +1234,9 @@ function configureAiProvider() {
     latestStatus = status;
     canChangeHosted = status?.can_change === true;
     addButton.hidden = !canChangeHosted;
+    webAccessButton.hidden = !canChangeHosted;
     if (!canChangeHosted) {
+      document.querySelector("#www").hidden = true;
       hideForm();
       showState(readOnlyMessage, "");
     } else if (wasReadOnly) {
@@ -1294,6 +1298,7 @@ function configureAiProvider() {
   addButton.addEventListener("click", () => {
     showForm(null);
   });
+  webAccessButton.addEventListener("click", () => loadWebAccess(true));
   cancelButton.addEventListener("click", () => {
     hideForm();
     addButton.focus();
