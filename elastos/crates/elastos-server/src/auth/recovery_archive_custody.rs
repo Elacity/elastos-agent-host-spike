@@ -27,6 +27,7 @@ fn legacy_or_new(path: &Path, persist: bool) -> Result<Key> {
         return read_legacy(path);
     }
     ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
+    elastos_identity::ensure_key_access()?;
     let mut key = Key::default();
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut *key);
     if persist {

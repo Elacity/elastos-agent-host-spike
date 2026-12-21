@@ -1,17 +1,54 @@
 #!/bin/bash
-# Check the missing installer identity refusal during recovery, before gateway startup.
+# Start an installed managed Home and watch, from outside, the files each
+# process opens. Only the Runtime process may open a key file. Home must not
+# start when Runtime cannot take custody of the installed key.
 set -eu
 exec python3 -IB - "$0" "$@" <<'PY'
-import contextlib, json, os, re, runpy, shutil, signal, subprocess, sys, tempfile
+import contextlib, json, os, re, runpy, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
-if len(sys.argv) != 4:
-    raise SystemExit("usage: v3-process-key-separation-smoke.sh ELASTOS BUNDLE_CID")
-script, runtime, bundle_cid = sys.argv[1:]
+if len(sys.argv) != 5:
+    raise SystemExit("usage: v3-process-key-separation-smoke.sh ELASTOS BUNDLE_CID LOCALHOST_PROVIDER")
+script, runtime, bundle_cid, localhost = sys.argv[1:]
 root = Path(script).resolve().parents[1]
 fixture = runpy.run_path(str(root / "scripts/holder-canary-fixture.py"))
 mac = sys.platform == "darwin"
 os.umask(0o077)
+PORT = 8090
+URL = f"http://localhost:{PORT}/home/"
+# Names of every secret file an install can hold, in any folder.
+KEYS = re.compile(r"(\.key|\.key\.enc|key\.hex|/credentials\.json)$|/identity/")
+
+WITNESS = r"""
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/param.h>
+#include <unistd.h>
+static void note(int dir, const char *path) {
+    static int log = -1;
+    char base[MAXPATHLEN] = "", line[2 * MAXPATHLEN + 32];
+    if (log < 0) {
+        const char *name = getenv("KEY_WITNESS_LOG");
+        if (!name || (log = open(name, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600)) < 0) _exit(97);
+    }
+    if (path[0] != '/' && dir != AT_FDCWD) fcntl(dir, F_GETPATH, base);
+    int n = snprintf(line, sizeof line, "%d %s/%s\n", getpid(), base, path);
+    if (write(log, line, n) != n) _exit(98);
+}
+static int w_open(const char *path, int flags, ...) {
+    va_list a; va_start(a, flags); int mode = flags & O_CREAT ? va_arg(a, int) : 0; va_end(a);
+    int fd = open(path, flags, mode); note(AT_FDCWD, path); return fd;
+}
+static int w_openat(int dir, const char *path, int flags, ...) {
+    va_list a; va_start(a, flags); int mode = flags & O_CREAT ? va_arg(a, int) : 0; va_end(a);
+    int fd = openat(dir, path, flags, mode); note(dir, path); return fd;
+}
+#define SWAP(a, b) __attribute__((used, section("__DATA,__interpose"))) static struct { const void *n, *o; } s_##b = { (void *)a, (void *)b }
+SWAP(w_open, open); SWAP(w_openat, openat);
+"""
 
 
 def environment(home):
@@ -29,54 +66,205 @@ def process(args, **options):
         child.wait(timeout=5)
 
 
-def managed_home_refuses_missing_installer_identity(home, binary, data):
-    expected = ("Error: Managed Home cannot start because the installer did not provide a trusted identity. "
-                "Ask your administrator to complete setup.")
+class Witness:
+    """Record every open with its process, outside the program under test."""
+
+    def __init__(self, work):
+        self.work, self.count = work, 0
+        if mac:
+            source = work / "witness.c"
+            source.write_text(WITNESS)
+            self.library = work / "witness.dylib"
+            subprocess.run(["/usr/bin/cc", "-dynamiclib", "-o", self.library, source], check=True)
+
+    def start(self, args, env):
+        self.count += 1
+        self.log = self.work / f"opens-{self.count}"
+        if mac:
+            env = dict(env, DYLD_INSERT_LIBRARIES=str(self.library), KEY_WITNESS_LOG=str(self.log))
+            return args, env
+        return ["strace", "-f", "-qq", "-y", "-e", "trace=open,openat,openat2", "-o", str(self.log), *args], env
+
+    def opens(self):
+        """pid -> the paths it tried to open, including refused opens."""
+        found = {}
+        for line in self.log.read_text(errors="replace").splitlines():
+            pid, rest = line.split(maxsplit=1)
+            if not mac:
+                call = re.search(r'open(?:at2?)?\((?:[A-Z_]+|\d+)?(?:<([^>]*)>)?(?:, )?"([^"]*)"', rest)
+                if not call:
+                    continue
+                rest = f"{call[1] or ''}/{call[2]}"
+            found.setdefault(int(pid), []).append(re.sub("/+", "/", rest))
+        return found
+
+
+def keys(paths, data):
+    return sorted({p for p in paths if p.startswith((str(data), str(data.resolve()))) and KEYS.search(p)})
+
+
+def listening():
+    with socket.socket() as probe:
+        return probe.connect_ex(("127.0.0.1", PORT)) == 0
+
+
+def wait_page(child, seconds=90):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        assert child.poll() is None, f"Home exited with {child.returncode} before it answered"
+        with contextlib.suppress(OSError):
+            with urllib.request.urlopen(URL, timeout=5) as page:
+                assert page.status == 200
+                return page.read()
+        time.sleep(0.2)
+    raise AssertionError("Home did not answer")
+
+
+def tree():
+    rows = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, check=True).stdout
+    return [(int(pid), int(parent), command) for pid, parent, command in
+            (row.split(maxsplit=2) for row in rows.splitlines() if len(row.split(maxsplit=2)) == 3)]
+
+
+def home_children(binary, parent=None):
+    """The program's own processes, not the helpers they start."""
+    return {pid: ppid for pid, ppid, command in tree()
+            if command.startswith(f"{binary} home --browser") and (parent is None or ppid == parent)}
+
+
+def gone(pids, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not {pid for pid, *_ in tree()} & set(pids):
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"still running: {pids}")
+
+
+def refuses(witness, binary, data, home, expected, may_read=True):
+    """No page, no Home process, and nothing recreated or repaired."""
     key = data / "identity/device.key"
-    assert key.is_file()
+    before = key.lstat() if os.path.lexists(key) else None
+    args, env = witness.start([str(binary), "home", "--browser", "--no-open"], environment(home))
+    with tempfile.TemporaryFile(dir=home) as log, process(
+            args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
+        status = child.wait(timeout=60)
+        log.seek(0)
+        output = log.read().decode(errors="replace")
+    assert status == 1 and expected in output, (status, output)
+    assert not listening(), "a refused start left the page open"
+    assert "Home: http" not in output
+    after = key.lstat() if os.path.lexists(key) else None
+    assert (before and (before.st_ino, before.st_size, before.st_mtime_ns)) == \
+        (after and (after.st_ino, after.st_size, after.st_mtime_ns)), "the refusal changed the key"
+    processes = witness.opens()
+    # A second process of this program would have opened its own library files.
+    assert len([p for p in processes if processes[p]]) <= 1 or not mac, sorted(processes)
+    if not may_read:
+        assert not any(keys(paths, data) for paths in processes.values())
+    print("refused:", output.strip().splitlines()[-1])
 
-    def snapshot():
-        # Compare metadata without reading the key or following links.
-        return {p: (st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
-                for p in data.rglob("*") for st in [p.lstat()]}
 
-    line = (expected + "\n").encode()
-    for host, state in [("0", "installed"), ("1", "installed"), ("1", "missing"), ("0", "link")]:
-        if state == "missing":
-            key.unlink()
-        elif state == "link":
-            key.symlink_to("device.key")
-        before = snapshot()
-        env = dict(environment(home), ELASTOS_UPDATE_CONTROLLER_HOST=host)
-        # Read one byte beyond the exact refusal to catch any extra output.
-        with tempfile.TemporaryFile(dir=home) as log, process(
-                [binary, "home", "--browser", "--no-open"], cwd=home, env=env,
-                stdout=log, stderr=subprocess.STDOUT) as child:
-            status = child.wait(timeout=15)
-            log.seek(0)
-            result = log.read(len(line) + 1)
-            assert status == 1 and result == line, (status, result)
-        assert snapshot() == before, "managed refusal changed the installation"
-        print(f"managed_home_refuses_missing_installer_identity (host={host}, key={state}): {expected}")
+def managed_start(witness, binary, data, home):
+    args, env = witness.start([str(binary), "home", "--browser", "--no-open"], environment(home))
+    with open(home / "managed.log", "wb") as log, process(
+            args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
+        try:
+            page = wait_page(child)
+        except AssertionError:
+            print((home / "managed.log").read_text(errors="replace")[-4000:], file=sys.stderr)
+            raise
+        assert b"<html" in page.lower()
+        pair = home_children(binary)
+        (runtime_pid, home_pid), = [(parent, pid) for pid, parent in pair.items() if parent in pair]
+        owner = subprocess.run(["lsof", "-nP", "-a", "-p", str(home_pid), f"-iTCP:{PORT}", "-sTCP:LISTEN", "-t"],
+                               capture_output=True, text=True).stdout.split()
+        assert owner == [str(home_pid)], f"the page belongs to {owner}, not Home {home_pid}"
+        for path in ["/home/", "/api/auth/passkey/status", "/api/health"]:
+            with contextlib.suppress(urllib.error.HTTPError):
+                urllib.request.urlopen(f"http://localhost:{PORT}{path}", timeout=10).read()
+        opened = witness.opens()
+        assert any(p.endswith("/identity/device.key") for p in opened[runtime_pid]), \
+            "the witness did not see Runtime open the key"
+        assert opened.get(home_pid), "the witness did not see Home"
+        assert keys(opened[home_pid], data) == [], f"Home opened {keys(opened[home_pid], data)}"
+        yield runtime_pid, home_pid
+        opened = witness.opens()
+        assert keys(opened[home_pid], data) == [], f"Home opened {keys(opened[home_pid], data)}"
+        print(f"Runtime {runtime_pid} opened {len(keys(opened[runtime_pid], data))} key files, "
+              f"Home {home_pid} opened none of its {len(opened[home_pid])} files")
 
+
+managed = contextlib.contextmanager(managed_start)
 
 with tempfile.TemporaryDirectory(dir=root) as work:
-    home = Path(work)
+    home = Path(work).resolve()
     data = home / ("Library/Application Support/elastos" if mac else ".local/share/elastos")
     data.mkdir(parents=True)
     binary = home / "elastos"
     shutil.copy(runtime, binary)
     helper = fixture["fixture_records_module"]().stage_bundle_helper(bundle_cid, parent=home)
     shutil.copytree(root / "capsules/home", data / "capsules/home")
-    component = dict(install_path="capsules/home", platforms={"*": {}})
+    (data / "bin").mkdir()
+    provider = data / "bin/localhost-provider"
+    shutil.copy(localhost, provider)
+    provider.chmod(0o755)
+    component = json.loads((root / "components.json").read_text())["external"]["localhost-provider"]
+    row = component["platforms"][fixture["component_platform"]()]
+    row.update(checksum="sha256:" + fixture["sha"](provider), size=provider.stat().st_size)
     (data / "components.json").write_text(json.dumps(dict(schema="elastos.components/v1",
-        external=dict(home=component), capsules={}, profiles={})))
+        external={"home": dict(install_path="capsules/home", platforms={"*": {}}),
+                  "localhost-provider": component}, capsules={}, profiles={})))
     fixture["sign_install"](home, data, binary, environment, bundle_cid_bin=helper)
-    with process([binary, "identity", "show"], cwd=home, env=environment(home),
-                 stdout=subprocess.PIPE) as child:
-        profile, _ = child.communicate(timeout=15)
-        assert child.returncode == 0 and re.search(rb"^DID:\s+did:key:\S+", profile, re.M)
+    assert not listening(), f"port {PORT} is in use on this computer"
+    witness = Witness(home)
+    start = [str(binary), "home", "--browser", "--no-open"]
+
+    # The control: an unmanaged Home is one process and opens the key itself.
+    args, env = witness.start(start, environment(home))
+    with open(home / "unmanaged.log", "wb") as log, process(
+            args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
+        wait_page(child)
+        (only, _), = home_children(binary).items()
+        assert any(p.endswith("/identity/device.key") for p in witness.opens()[only])
+        os.kill(only, signal.SIGTERM)
+        gone([only])
+    print("control: an unmanaged Home opens identity/device.key in its own process")
+
     marker = data / "managed-install"
     marker.mkdir()
-    managed_home_refuses_missing_installer_identity(home, binary, data)
+    refuses(witness, binary, data, home,
+            "Managed Home cannot start because the installer did not provide a trusted identity. "
+            "Ask your administrator to complete setup.", may_read=False)
+    subprocess.run([binary, "managed-enroll", "--data-dir", data], cwd=home, env=environment(home),
+                   check=True, timeout=30)
+
+    with managed(witness, binary, data, home) as (runtime_pid, home_pid):
+        os.kill(runtime_pid, signal.SIGTERM)
+        gone([runtime_pid, home_pid])
+    assert not listening()
+    # Home cannot outlive the process that holds its keys.
+    with managed(witness, binary, data, home) as (runtime_pid, home_pid):
+        os.kill(runtime_pid, signal.SIGKILL)
+        gone([home_pid])
+    assert not listening()
+
+    key = data / "identity/device.key"
+    saved = home / "saved.key"
+    key.rename(saved)
+    refuses(witness, binary, data, home, "Error: ")
+    assert not key.exists(), "a refused start created a new key"
+    key.write_bytes(os.urandom(32))
+    refuses(witness, binary, data, home, "installed identity changed")
+    key.unlink()
+    key.symlink_to(saved)
+    refuses(witness, binary, data, home, "Error: ")
+    key.unlink()
+    saved.rename(key)
+    key.chmod(0o000)
+    refuses(witness, binary, data, home, "Error: ")
+    key.chmod(0o600)
+    with managed(witness, binary, data, home):
+        pass
+print("managed Home key separation: PASS")
 PY

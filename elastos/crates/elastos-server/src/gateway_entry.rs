@@ -22,7 +22,7 @@ pub async fn run_gateway(
 
 pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
     if let Err(error) = elastos_server::update_controller::enter_browser_home(no_open).await {
-        return browser_home_refusal(error).await;
+        return browser_home_refusal(error, no_open).await;
     }
     let port = elastos_server::update_controller::BROWSER_HOME_PORT;
     // The controller checks before it starts Home; a source Home and an update
@@ -45,11 +45,17 @@ pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
 
 // Recovery runs before host authorization. A direct gateway start has the
 // same managed boundary. Neither entry can resume legacy startup here.
-pub(crate) async fn browser_home_refusal(error: anyhow::Error) -> anyhow::Result<()> {
+pub(crate) async fn browser_home_refusal(
+    error: anyhow::Error,
+    no_open: bool,
+) -> anyhow::Result<()> {
     #[cfg(unix)]
     if error.is::<elastos_server::update_controller::ManagedHomeRequired>() {
-        crate::server_infra::managed_launcher::enter_managed_home().await?;
+        let ready = browser_home_ready_callback(no_open);
+        return crate::server_infra::managed_launcher::enter_managed_home(ready, no_open).await;
     }
+    #[cfg(not(unix))]
+    let _ = no_open;
     Err(error)
 }
 

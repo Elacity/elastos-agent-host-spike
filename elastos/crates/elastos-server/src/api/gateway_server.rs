@@ -17,6 +17,9 @@ pub struct GatewayCollaborationContext {
         Option<crate::collaboration_presence::CollaborationPresenceProductPort>,
     pub discovery_service:
         Option<crate::collaboration_discovery_runtime::CollaborationDiscoveryService>,
+    /// On a managed install the Runtime owns the passkey store.
+    #[cfg(unix)]
+    pub credentials: Option<crate::managed::credentials::Client>,
 }
 
 pub(in crate::api::gateway) fn browser_internet_service(
@@ -47,8 +50,7 @@ pub async fn start_gateway_server(
             capability_manager,
             chat_product_port: collaboration_chat_product_port,
             presence_product_port: collaboration_presence_product_port,
-            discovery_service: None,
-            carrier_endpoint: None,
+            ..Default::default()
         },
         cache_dir,
         data_dir,
@@ -128,6 +130,14 @@ pub(crate) async fn start_gateway_server_with_shutdown(
         collaboration_discovery_service: collaboration.discovery_service,
         browser_internet,
         walletconnect: Default::default(),
+        #[cfg(unix)]
+        identity_manager: Arc::new(
+            collaboration
+                .credentials
+                .map(super::GatewayIdentity::Managed)
+                .map_or_else(OnceLock::new, OnceLock::from),
+        ),
+        #[cfg(not(unix))]
         identity_manager: Arc::new(OnceLock::new()),
         cache_dir,
         data_dir: data_dir.clone(),

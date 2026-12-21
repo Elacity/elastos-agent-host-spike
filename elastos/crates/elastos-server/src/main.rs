@@ -17,6 +17,10 @@ mod init_cmd;
 mod isolated_test_subscriber;
 mod localhost_file_migration;
 #[cfg(test)]
+macro_rules! library_only {
+    ($($item:item)*) => {};
+}
+#[cfg(test)]
 mod managed_tests;
 mod node_cmd;
 #[cfg(all(test, unix))]
@@ -675,6 +679,13 @@ enum Commands {
     },
 
     /// Admit and install the installer's verified release through the shared writer
+    /// The installer names the identity of a managed install.
+    #[command(name = "managed-enroll", hide = true)]
+    ManagedEnroll {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
+
     #[command(name = "install-release", hide = true)]
     InstallRelease {
         /// Runtime data root of this installation
@@ -1548,10 +1559,15 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         json: false,
         cli_launch_token: false,
     });
-    if matches!(&command, Commands::Home { browser: true, .. }) {
+    if let Commands::Home {
+        browser: true,
+        no_open,
+        ..
+    } = &command
+    {
         // A pending Home restart belongs to the retained controller; this execs it.
         if let Err(error) = elastos_server::update_controller::resume_restart_recovery() {
-            return gateway_entry::browser_home_refusal(error).await;
+            return gateway_entry::browser_home_refusal(error, *no_open).await;
         }
     }
     if matches!(
@@ -1935,6 +1951,13 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             println!(
                 "Removed {removed} verified migration backup payload file(s). Receipts retained."
             );
+        }
+
+        Commands::ManagedEnroll { data_dir } => {
+            #[cfg(unix)]
+            return server_infra::managed_launcher::record::enroll(&data_dir);
+            #[cfg(not(unix))]
+            anyhow::bail!("Managed Home is not available for {}", data_dir.display());
         }
 
         Commands::InstallRelease {

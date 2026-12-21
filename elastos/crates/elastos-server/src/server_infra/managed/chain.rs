@@ -74,6 +74,7 @@ impl ChainConfig {
 }
 
 impl ManagedStartup {
+    #[cfg(test)]
     fn chain_config(&self) -> Result<Option<ChainConfig>> {
         ChainConfig::load(&self.root, &self.did)
     }

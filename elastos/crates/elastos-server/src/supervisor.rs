@@ -1518,6 +1518,7 @@ impl Supervisor {
                         presence_product_port: collaboration_presence_product_port,
                         discovery_service: collaboration_discovery_service,
                         carrier_endpoint,
+                        ..Default::default()
                     },
                     cache_path,
                     data_dir,

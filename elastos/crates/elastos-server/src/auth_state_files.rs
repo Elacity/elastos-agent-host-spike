@@ -493,6 +493,7 @@ pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
             path.display()
         )
     };
+    elastos_identity::ensure_key_access()?;
     let mut options = OpenOptions::new();
     options.read(true);
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
@@ -580,6 +581,8 @@ pub(crate) fn write_secret_bytes_atomic(
             || (name.starts_with(".audit-chain-required.json.") && name.ends_with(".tmp"));
         anyhow::bail!(if checkpoint { OBJECT_HELPER_CHECKPOINT_REFUSAL } else { OBJECT_HELPER_AUTH_WRITE_REFUSAL });
     }
+    // Home cannot sign these records. A record it wrote would fail the next check.
+    if auth_sign_in_family(path) { elastos_identity::ensure_key_access()?; }
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())

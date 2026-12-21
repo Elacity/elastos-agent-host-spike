@@ -189,6 +189,28 @@ where
     result
 }
 
+/// Serve Home's pages on a managed install. The Runtime that started this
+/// process holds the host lock and has already checked the files.
+#[cfg(unix)]
+pub async fn serve_managed_home(
+    addr: &str,
+    plane: GatewayControlPlane,
+    on_ready: fn(&str),
+) -> anyhow::Result<()> {
+    let data_dir = default_data_dir();
+    let cache = data_dir.join("gateway-cache");
+    std::fs::create_dir_all(&cache)?;
+    api::gateway::start_gateway_server_with_ready(
+        addr,
+        Some(plane.provider_registry),
+        plane.collaboration_context,
+        cache,
+        data_dir,
+        Some(on_ready),
+    )
+    .await
+}
+
 async fn run_gateway_public<F, Fut, P>(
     addr: String,
     cache_dir: Option<PathBuf>,

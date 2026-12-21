@@ -24,6 +24,9 @@ pub use store::{
     save_nickname_with_storage_key, validate_canonical_ed25519_verifying_key_bytes,
     validate_nickname, IdentityData, IdentityStore, StoredCredential,
 };
+pub use store::{ensure_key_access, managed_home_process};
+#[cfg(unix)]
+pub use store::{enter_managed_home, install_managed_home_did};
 pub use store::{object_helper_installed_runtime_did, object_helper_process};
 /// Nickname files stay under the expanded storage key.
 ///

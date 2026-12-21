@@ -167,8 +167,7 @@ pub struct Client {
 }
 
 impl Client {
-    #[cfg(test)]
-    pub(crate) fn connect(runtime: Peer, home: Peer, stream: UnixStream) -> Result<Self> {
+    pub fn connect(runtime: Peer, home: Peer, stream: UnixStream) -> Result<Self> {
         Peer::check_pair(runtime, home)?;
         let limit = Some(std::time::Duration::from_secs(10));
         stream.set_read_timeout(limit)?;

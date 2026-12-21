@@ -332,6 +332,7 @@ fn read_or_create_publisher_key(
     directory: &std::fs::File,
     path: &Path,
 ) -> anyhow::Result<SigningKey> {
+    elastos_identity::ensure_key_access()?;
     run_before_publisher_key_open();
     match read_publisher_key(directory)? {
         Some(signing_key) => Ok(signing_key),

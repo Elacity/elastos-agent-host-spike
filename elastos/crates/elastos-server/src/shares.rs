@@ -676,6 +676,7 @@ pub fn load_or_create_share_key_at(
         std::io::ErrorKind::Unsupported,
         "share signing key custody is unsupported on Windows",
     ))?;
+    elastos_identity::ensure_key_access()?;
     if path.exists() {
         let hex_str = std::fs::read_to_string(path)?;
         let bytes = hex::decode(hex_str.trim())

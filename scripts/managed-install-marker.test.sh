@@ -29,7 +29,10 @@ if installer_mark_managed "$root/unsafe" true; then
     exit 1
 fi
 DATA_DIR="$root/managed" INSTALL_DIR="$root/no-runtime" INSTALL_ONLY=false finish_install >"$root/completion"
-if [[ "$(cat "$root/completion")" != *"set up the ElastOS system service"* ]]; then
-    echo "Managed install did not say to set up the system service" >&2
-    exit 1
-fi
+# Runtime now starts Home itself, so no system service is named.
+for step in "run: elastos setup" "open Home with: elastos home --browser"; do
+    if [[ "$(cat "$root/completion")" != *"$step"* ]]; then
+        echo "Managed install did not say: $step" >&2
+        exit 1
+    fi
+done

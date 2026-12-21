@@ -171,6 +171,16 @@ fn require_legacy_home_launch(data: &Path) -> Result<()> {
     Err(ManagedHomeRequired.into())
 }
 
+/// Managed Home starts only from the program its installer recorded.
+#[cfg(unix)]
+pub fn managed_home_binary(data: &Path) -> Result<PathBuf> {
+    let sources = load_trusted_sources(data)?;
+    sources
+        .default_source()
+        .and_then(|source| installed_runtime(&source.install_path, std::env::current_exe()))
+        .context("Managed Home starts only from its installed program. Run the installed elastos command.")
+}
+
 /// Standalone Runtime commands use a separate root and identity.
 #[cfg(unix)]
 pub fn refuse_standalone_on_managed_install(data: &Path) -> Result<()> {

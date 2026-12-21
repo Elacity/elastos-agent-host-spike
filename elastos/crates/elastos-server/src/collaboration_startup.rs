@@ -493,6 +493,7 @@ impl CollaborationRuntimeService {
             chat_product_port: Some(self.chat_product_port()),
             presence_product_port: Some(self.presence_product_port()),
             discovery_service: Some(self.discovery_service()),
+            ..Default::default()
         }
     }
 

@@ -280,6 +280,54 @@ fn object_helper_runtime_did() -> anyhow::Result<(ed25519_dalek::SigningKey, Str
     ))
 }
 
+/// Set once in the Home process of a managed install, and never cleared.
+#[cfg(unix)]
+static MANAGED_HOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The public DID that Home's Runtime admitted.
+#[cfg(unix)]
+static MANAGED_HOME_DID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Refuse every key file for the rest of this process. The launcher calls
+/// this before any other startup work.
+#[cfg(unix)]
+pub fn enter_managed_home() {
+    MANAGED_HOME.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Remember the public DID from this Home's Runtime for later checks.
+#[cfg(unix)]
+pub fn install_managed_home_did(did: &str) -> anyhow::Result<()> {
+    decode_did_key(did)?;
+    anyhow::ensure!(
+        managed_home_process() && MANAGED_HOME_DID.set(did.to_owned()).is_ok(),
+        "this Home already has its Runtime identity"
+    );
+    Ok(())
+}
+
+/// Every key-file reader calls this first. Runtime keeps all keys of a
+/// managed install, so its Home process refuses before any open.
+pub fn ensure_key_access() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !managed_home_process(),
+        "Runtime holds this Home's keys. Home does not open a key file."
+    );
+    Ok(())
+}
+
+/// True in the browser-facing process of a managed install.
+pub fn managed_home_process() -> bool {
+    #[cfg(unix)]
+    {
+        MANAGED_HOME.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Read the existing device identity for authority checks. Initialization and
 /// recovery own creation and durability; this path only validates current files.
 pub fn load_existing_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::SigningKey, String)> {
@@ -309,12 +357,26 @@ pub fn load_authority_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::Sig
     if object_helper_process() {
         return object_helper_runtime_did();
     }
+    // Checks need only the public DID. The zero key cannot sign as this DID,
+    // and Home refuses every sign-in record write before it reaches a file.
+    #[cfg(unix)]
+    if managed_home_process() {
+        let did = MANAGED_HOME_DID
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Home has no identity from its Runtime yet"))?;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0u8; 32]);
+        return Ok((key, did.clone()));
+    }
     load_existing_did(data_dir)
 }
 
 /// Read a public device DID through the checked identity descriptors. A launch
 /// can omit a missing identity; initialization alone owns its creation.
 pub fn load_optional_existing_did(data_dir: &Path) -> anyhow::Result<Option<String>> {
+    #[cfg(unix)]
+    if let Some(did) = MANAGED_HOME_DID.get() {
+        return Ok(Some(did.clone()));
+    }
     let Some(files) = IdentityFiles::open_existing_optional(data_dir)? else {
         return Ok(None);
     };

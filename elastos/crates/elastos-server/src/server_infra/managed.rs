@@ -2,11 +2,13 @@
 //! inherited socket pair. Home receives the public identity and helper selection.
 use crate::localhost_file_migration::StartupMarker;
 use anyhow::{ensure, Result};
+#[cfg(test)]
 use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
 use elastos_server::host_lock::{acquire_host_process_lock, FileLock};
 use elastos_server::managed::{AdmittedIdentity, Peer, Role};
 #[cfg(test)]
 use elastos_server::managed::{StartupRequest, StartupResult};
+#[cfg(test)]
 pub(super) use events::CarrierSession;
 pub(super) use localhost::LocalRoots;
 use serde::{de::DeserializeOwned, Serialize};
@@ -62,6 +64,8 @@ impl Endpoint {
     }
 }
 
+// Only the server API uses sessions, and a managed install refuses `serve`.
+#[cfg(test)]
 pub(super) async fn session_registry(
     identity: &AdmittedIdentity,
     audit: Arc<AuditLog>,

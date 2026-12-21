@@ -100,10 +100,10 @@ impl Endpoint {
                 return LegacyHome::follow_carrier(self, home).await;
             }
         }
-        self.follow(home, false).await
+        self.follow_events(home, false).await
     }
 
-    async fn follow(self, home: Peer, subscribe: bool) -> Result<Option<CarrierSession>> {
+    async fn follow_events(self, home: Peer, subscribe: bool) -> Result<Option<CarrierSession>> {
         let runtime = self.peer;
         let channel = self.open_carrier(home).await?;
         // Keep the same read across the deadline, including any partial frame.
@@ -144,7 +144,7 @@ impl Endpoint {
         let runtime = self.peer;
         Peer::check_pair(runtime, home)?;
         let session = self
-            .follow(home, true)
+            .follow_events(home, true)
             .await?
             .context("Community subscription unavailable")?;
         #[cfg(test)]

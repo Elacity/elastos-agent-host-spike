@@ -1254,7 +1254,8 @@ finish_install() {
     local runtime_bin="${INSTALL_DIR}/elastos"
     if installer_is_managed "$DATA_DIR"; then
         info "Managed Runtime installed: ${runtime_bin}"
-        info "Ask your administrator to set up the ElastOS system service before opening Home."
+        info "Next, run: elastos setup"
+        info "Then open Home with: elastos home --browser"
         return 0
     fi
     if [[ "$INSTALL_ONLY" == true || "$INSTALL_ONLY" == 1 ]]; then
@@ -1809,6 +1810,13 @@ info "Verifying and upgrading configured protected roots while Runtime is stoppe
     --data-dir "${DATA_DIR}" \
     --backup-dir "${PRINCIPAL_ROOT_BACKUP_DIR}" >/dev/null
 ok "Protected roots are ready"
+# The verified Runtime creates or checks this install's identity and records it
+# beside the marker. Every managed start compares its key with that record.
+if installer_is_managed "$DATA_DIR"; then
+    "${INSTALL_DIR}/elastos" managed-enroll --data-dir "${DATA_DIR}" \
+        || die "Cannot record this managed installation's identity. Run the installer again."
+    ok "Recorded this installation's identity"
+fi
 ok "Saved trusted source config to $(display_path "${DATA_DIR}/sources.json")"
 ok "Saved verified release inputs for Runtime setup and updates"
 add_install_dir_to_login_profile

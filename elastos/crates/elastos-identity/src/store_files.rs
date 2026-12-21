@@ -50,6 +50,7 @@ impl IdentityFiles {
         if super::object_helper_process() {
             anyhow::bail!("the object helper does not open identity/");
         }
+        super::ensure_key_access()?;
         if create {
             std::fs::create_dir_all(data_dir)?;
         }

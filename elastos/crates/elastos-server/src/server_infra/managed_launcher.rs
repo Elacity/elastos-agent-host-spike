@@ -1,29 +1,41 @@
-//! Runtime prepares the install. Home receives only the public identity.
-//! The installer is the only source of checked peers and inherited endpoints.
+//! Runtime holds the keys and starts first. It admits the installed identity,
+//! then starts the browser-facing Home process with one inherited stream per
+//! operation. Home receives only the public identity and opens no key file.
 use super::managed::{
     self, localhost::InitialCheck, Endpoint, LocalRoots, ManagedStartup, VerifiedInstall,
 };
 use crate::localhost_file_migration::MarkerPlan;
 use anyhow::{Context, Result};
 use elastos_runtime::{
-    primitives::audit::AuditLog,
+    capability::CapabilityManager,
+    primitives::{audit::AuditLog, metrics::MetricsManager},
     provider::{CapsuleProvider, ProviderRegistry},
-    session::SessionRegistry,
 };
 use elastos_server::{
+    api::gateway::GatewayCollaborationContext,
     binaries,
-    host_lock::FileLock,
+    collaboration_startup::load_and_accept_collaboration_startup_configuration,
+    documents::DocumentsProvider,
+    gateway_cmd::{serve_managed_home, GatewayControlPlane},
+    host_lock::{authorize_host_process_start, FileLock},
     local_apps,
-    managed::{AdmittedIdentity, LocalhostProfile, Peer, Role},
+    managed::{credentials, AdmittedIdentity, LocalhostProfile, Peer},
     protected_content_runtime::protected_content_enabled,
+    provider_claims,
     sources::default_data_dir,
+    update_controller::{managed_home_binary, refuse_browser_home_port_in_use, BROWSER_HOME_PORT},
 };
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::task::spawn_blocking;
+use tokio::{io::AsyncReadExt, task::spawn_blocking};
+
+mod channel;
+pub(crate) mod record;
+
+use channel::Links;
 
 #[derive(Debug)]
 struct MissingInstallerIdentity;
@@ -36,78 +48,106 @@ impl std::fmt::Display for MissingInstallerIdentity {
 
 impl std::error::Error for MissingInstallerIdentity {}
 
-// The installer does not yet supply a verified identity or endpoint.
-// A source record, controller flag or local key cannot stand in for them.
-pub(crate) async fn enter_managed_home() -> Result<()> {
-    let addr = format!(
-        "localhost:{}",
-        elastos_server::update_controller::BROWSER_HOME_PORT
-    );
+/// The launching process becomes the Runtime. The process it starts finds its
+/// inherited streams and becomes Home. Neither can resume a legacy start.
+pub(crate) async fn enter_managed_home(on_ready: fn(&str), no_open: bool) -> Result<()> {
     let root = default_data_dir();
-    // Keep this future small inside the command dispatcher.
-    let prepared = Box::pin(prepare(None, None, &root, &addr)).await?;
-    let _guard = Box::pin(prepared.run()).await?;
+    if let Some((local, links)) = channel::inherited()? {
+        return Box::pin(run_home(local, links, &root, on_ready)).await;
+    }
+    Box::pin(run_runtime(&root, no_open)).await
+}
+
+fn home_addr() -> String {
+    format!("localhost:{BROWSER_HOME_PORT}")
+}
+
+async fn run_runtime(root: &Path, no_open: bool) -> Result<()> {
+    let record = record::load(root)?.context(MissingInstallerIdentity)?;
+    let binary = managed_home_binary(root)?;
+    authorize_host_process_start(root)?;
+    refuse_browser_home_port_in_use(root, BROWSER_HOME_PORT)?;
+    // Take the signals before Home exists, so a stop always reaches it.
+    let mut stop = StopSignals::new()?;
+    let (runtime, home) = channel::generation(record.install)?;
+    let (links, inherited) = channel::pairs(runtime, home)?;
+    let install = VerifiedInstall {
+        id: record.install,
+        root,
+        did: &record.did,
+    };
+    // Custody comes first. Without the installed key no Home process starts.
+    let admitted = admit(runtime, links, install).await?;
+    let mut child = channel::spawn_home(&binary, no_open, home, inherited)?;
+    let result = tokio::select! {
+        result = serve_home(admitted, root) => result.and(Err(anyhow::anyhow!("Runtime stopped serving Home"))),
+        status = child.wait() => return home_result(status?),
+        () = stop.next() => Ok(()),
+    };
+    stop_home(&mut child).await?;
+    result
+}
+
+fn home_result(status: std::process::ExitStatus) -> Result<()> {
+    anyhow::ensure!(status.success(), "Home stopped: {status}");
     Ok(())
 }
 
-/// One inherited stream per claim. Each operation consumes its own stream,
-/// so none can be reused for another request or generation.
-pub(super) struct Links {
-    pub check: Endpoint,
-    pub localhost: Endpoint,
-    pub decrypt: Endpoint,
+async fn stop_home(child: &mut tokio::process::Child) -> Result<()> {
+    if let Some(pid) = child.id() {
+        let pid = nix::unistd::Pid::from_raw(pid.try_into()?);
+        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+    }
+    if tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .is_err()
+    {
+        child.kill().await?;
+    }
+    Ok(())
 }
 
-pub(super) struct HomeStart {
-    local: Peer,
-    root: PathBuf,
-    registry: Arc<ProviderRegistry>,
-    // The gateway takes these sessions once the installer hand-over exists.
-    _sessions: Arc<SessionRegistry>,
+struct StopSignals(tokio::signal::unix::Signal, tokio::signal::unix::Signal);
+
+impl StopSignals {
+    fn new() -> Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self(
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        ))
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.0.recv() => (),
+            _ = self.1.recv() => (),
+        }
+    }
+}
+
+/// Everything the admitted Runtime serves to this one Home.
+struct Admitted {
+    check: ManagedStartup,
+    decrypt: Option<ManagedStartup>,
+    chain: ManagedStartup,
+    did: ManagedStartup,
+    carrier: ManagedStartup,
     localhost: Endpoint,
+    credentials: ManagedStartup,
+    // Home reads this stream only to notice that Runtime is gone.
+    life: Endpoint,
 }
 
-pub(super) enum Prepared {
-    Runtime {
-        check: Box<InitialCheck>,
-        localhost: Endpoint,
-    },
-    Home(HomeStart),
-}
-
-/// Runtime admits the identity, prepares the files and selects the helpers.
-/// Home opens no key file. It waits for the checked answer on each stream.
-pub(super) async fn prepare(
-    channel: Option<(Peer, Links)>,
-    install: Option<VerifiedInstall<'_>>,
-    home_root: &Path,
-    addr: &str,
-) -> Result<Prepared> {
-    let (local, links) = channel.context(MissingInstallerIdentity)?;
-    // Bound each socket operation on both ends before starting the exchange.
-    let limit = Some(Duration::from_secs(5));
-    for endpoint in [&links.check, &links.localhost, &links.decrypt] {
-        endpoint.stream.set_read_timeout(limit)?;
-        endpoint.stream.set_write_timeout(limit)?;
-    }
-    match local.role {
-        Role::Runtime => prepare_runtime(local, links, install, addr).await,
-        Role::Home => prepare_home(local, links, home_root).await,
-    }
-}
-
-async fn prepare_runtime(
-    local: Peer,
-    links: Links,
-    install: Option<VerifiedInstall<'_>>,
-    addr: &str,
-) -> Result<Prepared> {
-    let VerifiedInstall { id, root, did } = install.context(MissingInstallerIdentity)?;
-    for endpoint in [&links.check, &links.localhost, &links.decrypt] {
-        Peer::check_pair(local, endpoint.peer)?;
-    }
+/// Open the installed key and compare it with the installer's record.
+async fn admit(local: Peer, links: Links, install: VerifiedInstall<'_>) -> Result<Admitted> {
+    links.check_peers(local)?;
+    links.bound_requests()?;
+    // Runtime waits on this stream between requests. Home's exit ends the wait.
+    links.credentials.stream.set_read_timeout(None)?;
+    let VerifiedInstall { id, root, did } = install;
     let (root, did) = (root.to_owned(), did.to_owned());
-    let (check, decrypt) = spawn_blocking(move || {
+    spawn_blocking(move || {
         let admit = |endpoint| {
             let install = VerifiedInstall {
                 id,
@@ -116,13 +156,35 @@ async fn prepare_runtime(
             };
             ManagedStartup::admit(install, local.generation, local.role, endpoint)
         };
-        let check = admit(links.check)?;
-        let decrypt = protected_content_enabled(&root)
-            .then(|| admit(links.decrypt))
-            .transpose()?;
-        Ok::<_, anyhow::Error>((check, decrypt))
+        Ok(Admitted {
+            check: admit(links.check)?,
+            decrypt: protected_content_enabled(&root)
+                .then(|| admit(links.decrypt))
+                .transpose()?,
+            chain: admit(links.chain)?,
+            did: admit(links.did)?,
+            carrier: admit(links.carrier)?,
+            localhost: links.localhost,
+            credentials: admit(links.credentials)?,
+            life: links.life,
+        })
     })
-    .await??;
+    .await?
+}
+
+/// The checked part of the start. Home can serve pages from here on.
+struct Checked {
+    check: InitialCheck,
+    localhost: Endpoint,
+}
+
+/// Prepare the files under the host guard, answer Home and start the helpers.
+async fn check_home(
+    check: ManagedStartup,
+    decrypt: Option<ManagedStartup>,
+    localhost: Endpoint,
+    addr: &str,
+) -> Result<Checked> {
     let check = check
         .start_check(addr, LocalhostProfile::CheckedHelper)
         .await?;
@@ -137,38 +199,218 @@ async fn prepare_runtime(
             tracing::warn!("protected content stays off: {error:#}");
         }
     }
-    Ok(Prepared::Runtime {
-        check: Box::new(check),
-        localhost: links.localhost,
-    })
+    Ok(Checked { check, localhost })
 }
 
-async fn prepare_home(local: Peer, links: Links, root: &Path) -> Result<Prepared> {
-    let (identity, registry, _) = links
-        .check
+impl Checked {
+    /// Serve local files until Home closes the stream. Keep the host guard
+    /// after a delivered refusal, because Home is still up.
+    async fn run(self) -> Result<FileLock> {
+        let (host, outcome) = self.check.serve_localhost(self.localhost).await?;
+        if let Err(error) = outcome {
+            tracing::warn!("local apps stay off: {error:#}");
+        }
+        Ok(host)
+    }
+}
+
+async fn serve_home(admitted: Admitted, root: &Path) -> Result<()> {
+    let Admitted {
+        check,
+        decrypt,
+        chain,
+        did,
+        carrier,
+        localhost,
+        credentials,
+        life,
+    } = admitted;
+    let checked = check_home(check, decrypt, localhost, &home_addr()).await?;
+    let registry = Arc::new(ProviderRegistry::new());
+    let audit = Arc::new(AuditLog::new());
+    let store = super::serve_capability_store(root).await?;
+    let manager = Arc::new(CapabilityManager::load_or_generate(
+        root,
+        store,
+        audit,
+        Arc::new(MetricsManager::new()),
+    ));
+    std::thread::Builder::new()
+        .name("passkey-store".into())
+        .spawn(move || {
+            if let Err(error) = credentials.serve_credentials() {
+                tracing::warn!("passkeys stay off: {error:#}");
+            }
+        })?;
+    let optional = |name: &'static str, result: Result<()>| {
+        if let Err(error) = result {
+            tracing::warn!("{name} stays off: {error:#}");
+        }
+    };
+    // Home's object helper reads the recovery key itself. Home never opens it.
+    let data = root.to_owned();
+    let prepared =
+        spawn_blocking(move || elastos_server::library::prepare_object_helper(&data)).await?;
+    optional("recovery key check", prepared);
+    let helpers = async {
+        tokio::join!(
+            async { optional("chain", chain.serve_chain(&registry).await) },
+            async { optional("identity helper", did.serve_did(&registry).await) },
+            async {
+                optional(
+                    "messaging",
+                    carrier.serve_carrier(registry.clone(), None, manager).await,
+                )
+            },
+        );
+    };
+    let files = async {
+        let _guard = checked.run().await?;
+        // The guard lasts as long as this Home does.
+        std::future::pending::<Result<()>>().await
+    };
+    let result = tokio::select! {
+        result = files => result,
+        () = async { helpers.await; std::future::pending().await } => Ok(()),
+    };
+    drop(life);
+    result
+}
+
+/// Hold the stream for this Home's lifetime. Runtime owns the listener, the
+/// identity and every message. Home learns only the public state.
+async fn follow_messaging(channel: Endpoint, local: Peer, root: &Path) -> Result<()> {
+    let data = root.to_owned();
+    let config = spawn_blocking(move || load_and_accept_collaboration_startup_configuration(&data))
+        .await??;
+    if config.community_bootstrap_node_ids().is_empty() {
+        let Some(session) = channel.follow_carrier(local).await? else {
+            tracing::info!("messaging is unavailable");
+            return Ok(());
+        };
+        tracing::info!(did = ?session.did(), "messaging is up");
+        return std::future::pending().await;
+    }
+    let mut community = channel.follow_collaboration(local).await?;
+    let (did, mut joined, _) = community.snapshot().await?;
+    loop {
+        tracing::info!(did, joined, "Community messaging is up");
+        joined = community.next().await?;
+    }
+}
+
+struct HomeStart {
+    local: Peer,
+    root: PathBuf,
+    registry: Arc<ProviderRegistry>,
+    localhost: Endpoint,
+}
+
+/// Wait for the checked answer, then claim only what Runtime serves.
+async fn prepare_home(
+    local: Peer,
+    check: Endpoint,
+    decrypt: Endpoint,
+    localhost: Endpoint,
+    root: &Path,
+) -> Result<(HomeStart, AdmittedIdentity)> {
+    let (identity, registry, _) = check
         .request_check(local, LocalhostProfile::CheckedHelper, root)
         .await?;
-    let sessions = managed::session_registry(&identity, Arc::new(AuditLog::new())).await;
     if protected_content_enabled(root) {
-        if let Err(error) = links
-            .decrypt
-            .register_decrypt_provider(local, &registry)
-            .await
-        {
+        if let Err(error) = decrypt.register_decrypt_provider(local, &registry).await {
             tracing::warn!("protected content stays off: {error:#}");
         }
     }
+    let home = HomeStart {
+        local,
+        root: root.to_owned(),
+        registry,
+        localhost,
+    };
+    Ok((home, identity))
+}
+
+impl HomeStart {
+    async fn follow_files(self) -> Result<()> {
+        self.localhost
+            .follow_profile(
+                self.local,
+                &self.root,
+                &self.registry,
+                LocalhostProfile::CheckedHelper,
+            )
+            .await
+    }
+}
+
+async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) -> Result<()> {
+    // This process refuses every key file before opening it.
+    elastos_identity::enter_managed_home();
+    links.check_peers(local)?;
+    links.bound_requests()?;
+    let (home, identity) =
+        prepare_home(local, links.check, links.decrypt, links.localhost, root).await?;
+    elastos_identity::install_managed_home_did(identity.did())?;
+    let registry = home.registry.clone();
     // Runtime leaves ElastOS unmade while the first check is deferred.
     if !local_apps::refusal_leaves_elastos_unmade(root) {
         start_object(root, &identity, &registry).await;
     }
-    Ok(Prepared::Home(HomeStart {
-        local,
-        root: root.to_owned(),
-        registry,
-        _sessions: sessions,
-        localhost: links.localhost,
-    }))
+    super::register_content_plane(&registry, root).await?;
+    provider_claims::register_builtin(
+        &registry,
+        "documents",
+        Arc::new(DocumentsProvider::new(
+            root.to_owned(),
+            Arc::downgrade(&registry),
+        )),
+    )
+    .await?;
+    let runtime = links.credentials.peer;
+    let client = credentials::Client::connect(runtime, local, links.credentials.stream)?;
+    let plane = GatewayControlPlane {
+        provider_registry: registry.clone(),
+        approved_provider_runtime: None,
+        host_helpers: Vec::new(),
+        carrier_service: None,
+        collaboration_context: GatewayCollaborationContext {
+            credentials: Some(client),
+            ..Default::default()
+        },
+        collaboration_service: None,
+    };
+    let followers = async {
+        let keep = |name: &'static str, result: Result<()>| {
+            if let Err(error) = result {
+                tracing::warn!("{name} stopped: {error:#}");
+            }
+        };
+        tokio::join!(
+            async { keep("local files", home.follow_files().await) },
+            async { keep("chain", links.chain.follow_chain(local, &registry).await) },
+            async {
+                keep(
+                    "identity helper",
+                    links.did.follow_did(local, &registry).await,
+                )
+            },
+            async {
+                keep(
+                    "messaging",
+                    follow_messaging(links.carrier, local, root).await,
+                )
+            },
+        );
+        std::future::pending::<()>().await;
+    };
+    let mut life = links.life.chain_stream()?;
+    let addr = home_addr();
+    tokio::select! {
+        result = serve_managed_home(&addr, plane, on_ready) => result,
+        _ = life.read_u8() => anyhow::bail!("Runtime stopped, so Home stopped too. Open Home again."),
+        () = followers => unreachable!("the followers never finish"),
+    }
 }
 
 /// Home starts the object helper from the admitted public DID. Without the
@@ -204,75 +446,58 @@ async fn start_object(root: &Path, identity: &AdmittedIdentity, registry: &Provi
     }
 }
 
-impl Prepared {
-    /// Serve or follow local files until the peer closes. Runtime gets its
-    /// host guard back and keeps it while Home is up, also after a refusal.
-    pub(super) async fn run(self) -> Result<Option<FileLock>> {
-        match self {
-            Self::Runtime { check, localhost } => {
-                let (host, outcome) = check.serve_localhost(localhost).await?;
-                if let Err(error) = outcome {
-                    tracing::warn!("local apps stay off: {error:#}");
-                }
-                Ok(Some(host))
-            }
-            Self::Home(home) => {
-                home.localhost
-                    .follow_profile(
-                        home.local,
-                        &home.root,
-                        &home.registry,
-                        LocalhostProfile::CheckedHelper,
-                    )
-                    .await?;
-                Ok(None)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server_infra::managed_tests::{start_install, HOME, RUNTIME};
-    use elastos_runtime::session::SessionType;
+    use crate::server_infra::managed_tests::{start_install, HOME, LIMIT, RUNTIME};
     use elastos_server::host_lock::active_host_process;
-    use std::{num::NonZeroU64, os::unix::net::UnixStream};
+    use std::num::NonZeroU64;
 
     fn pair() -> (Links, Links) {
-        let link = || {
-            let (runtime, home) = UnixStream::pair().unwrap();
-            // Keep a stalled test finite even if the production read limit is removed.
-            let endpoint = |peer, stream: UnixStream| {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
-                Endpoint { peer, stream }
-            };
-            (endpoint(HOME, runtime), endpoint(RUNTIME, home))
-        };
-        let (check, localhost, decrypt) = (link(), link(), link());
-        let links = |check, localhost, decrypt| Links {
-            check,
-            localhost,
-            decrypt,
-        };
-        (
-            links(check.0, localhost.0, decrypt.0),
-            links(check.1, localhost.1, decrypt.1),
+        let (runtime, home) = channel::pairs(RUNTIME, HOME).unwrap();
+        // Keep a stalled test finite even if the production read limit is removed.
+        for end in runtime.each().into_iter().chain(home.each()) {
+            end.stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+        }
+        (runtime, home)
+    }
+
+    fn install<'a>(root: &'a Path, did: &'a str) -> VerifiedInstall<'a> {
+        VerifiedInstall {
+            id: RUNTIME.install,
+            root,
+            did,
+        }
+    }
+
+    // The Runtime and Home halves of a real start, without the gateway.
+    async fn runtime(links: Links, install: VerifiedInstall<'_>) -> Result<Checked> {
+        let admitted = admit(RUNTIME, links, install).await?;
+        check_home(
+            admitted.check,
+            admitted.decrypt,
+            admitted.localhost,
+            "fixture",
         )
+        .await
+    }
+
+    async fn home(links: Links, root: &Path) -> Result<(HomeStart, String)> {
+        links.check_peers(HOME)?;
+        links.bound_requests()?;
+        prepare_home(HOME, links.check, links.decrypt, links.localhost, root)
+            .await
+            .map(|(home, identity)| (home, identity.did().to_owned()))
     }
 
     #[tokio::test]
     async fn stalled_home_request_has_bounded_socket_io() {
         let root = tempfile::tempdir().unwrap();
-        let (_runtime, home) = pair();
-        let sockets = [&home.check, &home.localhost, &home.decrypt]
-            .map(|link| link.stream.try_clone().unwrap());
-        let error = prepare(Some((HOME, home)), None, root.path(), "fixture")
-            .await
-            .err()
-            .unwrap();
+        let (_runtime, links) = pair();
+        let sockets = links.each().map(|end| end.stream.try_clone().unwrap());
+        let error = home(links, root.path()).await.err().unwrap();
         use std::io::ErrorKind::{TimedOut, WouldBlock};
         assert!(matches!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
@@ -286,61 +511,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_requires_identity_and_matching_peers_before_prepare() {
+    async fn runtime_requires_matching_peers_before_it_reads_the_key() {
         let root = tempfile::tempdir().unwrap();
-        let (runtime, _home) = pair();
-        let err = prepare(Some((RUNTIME, runtime)), None, root.path(), "fixture")
-            .await
-            .err()
-            .unwrap();
-        assert!(err.is::<MissingInstallerIdentity>());
         // A wrong peer on any one stream stops Runtime before it reads the key.
-        for wrong in 0..3 {
-            let install = VerifiedInstall {
-                id: RUNTIME.install,
-                root: root.path(),
-                did: "",
-            };
-            let (mut runtime, _home) = pair();
-            let link = [
-                &mut runtime.check,
-                &mut runtime.localhost,
-                &mut runtime.decrypt,
-            ]
-            .into_iter()
-            .nth(wrong)
-            .unwrap();
-            link.peer.install = NonZeroU64::new(2).unwrap();
-            let err = prepare(
-                Some((RUNTIME, runtime)),
-                Some(install),
-                root.path(),
-                "fixture",
-            )
-            .await
-            .err()
-            .unwrap();
-            assert_eq!(err.to_string(), "wrong Home peer");
+        for wrong in 0..pair().0.each().len() {
+            let (mut links, _home) = pair();
+            links.each_mut()[wrong].peer.install = NonZeroU64::new(2).unwrap();
+            let error = admit(RUNTIME, links, install(root.path(), ""))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "wrong Home peer");
             assert_eq!(root.path().read_dir().unwrap().count(), 0);
         }
     }
 
     #[tokio::test]
-    async fn runtime_without_custody_refuses_and_home_does_not_start() {
+    async fn runtime_without_custody_refuses_before_home_is_answered() {
         let runtime_root = tempfile::tempdir().unwrap();
         let home_root = tempfile::tempdir().unwrap();
         let root = runtime_root.path();
         let did = start_install(root);
         std::fs::remove_file(root.join("identity/device.key")).unwrap();
-        let install = VerifiedInstall {
-            id: RUNTIME.install,
-            root,
-            did: &did,
-        };
-        let (runtime, home) = pair();
+        let (ours, theirs) = pair();
         let (authority, peer) = tokio::join!(
-            prepare(Some((RUNTIME, runtime)), Some(install), root, "fixture"),
-            prepare(Some((HOME, home)), None, home_root.path(), "fixture")
+            runtime(ours, install(root, &did)),
+            home(theirs, home_root.path())
         );
         assert!(authority.is_err());
         assert!(peer.is_err());
@@ -350,40 +546,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn launcher_keeps_runtime_guard_and_sets_home_owner() {
+    async fn launcher_keeps_runtime_guard_and_names_home_owner() {
         let temp = tempfile::tempdir().unwrap();
         let home_root = tempfile::tempdir().unwrap();
         let root = temp.path();
         let did = start_install(root);
-        let install = VerifiedInstall {
-            id: RUNTIME.install,
-            root,
-            did: &did,
-        };
-        let (runtime, home) = pair();
+        let (ours, theirs) = pair();
         let (authority, peer) = tokio::join!(
-            prepare(Some((RUNTIME, runtime)), Some(install), root, "fixture"),
-            prepare(Some((HOME, home)), None, home_root.path(), "fixture")
+            runtime(ours, install(root, &did)),
+            home(theirs, home_root.path())
         );
         let authority = authority.unwrap();
-        let Prepared::Runtime { check, .. } = &authority else {
-            panic!("expected Runtime");
-        };
-        assert!(matches!(check.roots, LocalRoots::Ready(MarkerPlan::Write)));
-        let peer = peer.unwrap();
-        let Prepared::Home(home) = &peer else {
-            panic!("expected Home");
-        };
-        let shell = home
-            ._sessions
-            .create_session(SessionType::Shell, None)
-            .await;
-        let session = home._sessions.validate_token(&shell.token).await.unwrap();
-        assert_eq!(session.owner.as_deref(), Some(did.as_str()));
+        assert!(matches!(
+            authority.check.roots,
+            LocalRoots::Ready(MarkerPlan::Write)
+        ));
+        let (peer, owner) = peer.unwrap();
+        assert_eq!(owner, did);
         assert!(active_host_process(root).unwrap().is_some());
         // Home has no key file. Its local files come from the Runtime's helper.
         assert!(!home_root.path().join("identity").exists());
-        let registry = home.registry.clone();
+        let registry = peer.registry.clone();
         let session = async {
             assert_eq!(
                 local_apps::await_local_apps_decision(home_root.path()).await,
@@ -392,14 +575,13 @@ mod tests {
             let claim = registry.get("localhost").await.unwrap();
             claim.shutdown().await.unwrap();
         };
-        let (guard, followed, ()) =
-            tokio::time::timeout(crate::server_infra::managed_tests::LIMIT, async {
-                tokio::join!(authority.run(), peer.run(), session)
-            })
-            .await
-            .unwrap();
-        assert!(followed.unwrap().is_none());
-        let guard = guard.unwrap().unwrap();
+        let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(authority.run(), peer.follow_files(), session)
+        })
+        .await
+        .unwrap();
+        followed.unwrap();
+        let guard = guard.unwrap();
         assert!(active_host_process(root).unwrap().is_some());
         drop(guard);
         assert!(active_host_process(root).unwrap().is_none());

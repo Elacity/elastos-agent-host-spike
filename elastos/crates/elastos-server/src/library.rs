@@ -5154,9 +5154,18 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
 }
 
 pub fn object_helper_init_extra(_data_dir: &Path, did: &str) -> anyhow::Result<Value> {
+    // On a managed install Runtime has already prepared the key.
     #[cfg(unix)]
-    crate::auth::recovery_archive_custody::prepare_object_helper_key(_data_dir)?;
+    if !elastos_identity::managed_home_process() {
+        prepare_object_helper(_data_dir)?;
+    }
     Ok(json!({ "runtime_did": did }))
+}
+
+/// The key holder checks an existing recovery key before the helper starts.
+#[cfg(unix)]
+pub fn prepare_object_helper(data_dir: &Path) -> anyhow::Result<()> {
+    crate::auth::recovery_archive_custody::prepare_object_helper_key(data_dir)
 }
 
 /// The start walk's folder-depth rule for Library writes (#449). Home does

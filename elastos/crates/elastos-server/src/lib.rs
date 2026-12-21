@@ -65,6 +65,11 @@ mod loader_census_tests;
 pub mod managed;
 #[cfg(test)]
 extern crate self as elastos_server;
+// The program runs the shared message tests too, without these items.
+#[cfg(test)]
+macro_rules! library_only {
+    ($($item:item)*) => { $($item)* };
+}
 #[cfg(test)]
 mod managed_tests;
 pub mod provider_install;
