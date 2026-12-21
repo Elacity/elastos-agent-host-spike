@@ -1,0 +1,302 @@
+"""Path 9: messages to people and web access (BUS-2, WEB-1, CARRIER-1)."""
+import contextlib
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import v3home
+from v3home import ROOT, Case, NotConnected, edit_manifest, sha
+
+WEB_LIST = "/api/apps/system/www-policy"
+ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"}
+
+
+class WebServer:
+    """A web server on this machine that stands in for an outside address, and counts who asks."""
+
+    def __init__(self, name, certificate=None):
+        server, self.asked, self.redirect, self.hold = self, [], None, False
+        self.held, self.closed = threading.Event(), threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                server.asked.append(self.path)
+                if server.hold:  # say nothing until the other side goes away
+                    server.held.set()
+                    self.connection.settimeout(30)
+                    try:
+                        ended = not self.connection.recv(1)
+                    except socket.timeout:
+                        ended = False
+                    except OSError:  # cut off instead of closed
+                        ended = True
+                    if ended:
+                        server.closed.set()
+                    self.close_connection = True
+                    return
+                if server.redirect:
+                    self.send_response(307)
+                    self.send_header("Location", server.redirect)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.command == "POST":
+                    reply = {"jsonrpc": "2.0", "id": json.loads(body)["id"], "result": "0x2a"}
+                elif "address" in self.path:
+                    spent = {"funded_txo_sum": 42, "spent_txo_sum": 0, "tx_count": 1}
+                    reply = {"address": ADDRESS["btc-mainnet"], "chain_stats": spent, "mempool_stats": dict(spent, funded_txo_sum=0)}
+                elif self.path == "/key":
+                    reply = {"data": {"label": "test"}}
+                else:
+                    reply = {"data": [{"id": "test/model", "architecture": {"output_modalities": ["text"]}}]}
+                sent = json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(sent)))
+                self.end_headers()
+                self.wfile.write(sent)
+
+            do_GET = do_POST = answer
+
+            def log_message(self, *_):
+                pass
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.http.daemon_threads = True
+        if certificate:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(certificate)
+            self.http.socket = tls.wrap_socket(self.http.socket, server_side=True, do_handshake_on_connect=False)
+        self.url = f"http{'s' if certificate else ''}://{name}:{self.http.server_port}"
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+
+def certificate(folder):
+    """A certificate for 127.0.0.1 and the authority that signed it, made for this test: (server file, authority)."""
+    folder.mkdir()
+
+    def openssl(*words):
+        subprocess.run(["openssl", *map(str, words)], check=True, capture_output=True, cwd=folder)
+
+    for name in ("ca", "server"):
+        openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", f"{name}.key")
+        openssl("req", "-new", "-key", f"{name}.key", "-subj", f"/CN=test {name}", "-out", f"{name}.csr")
+    (folder / "ca.ext").write_text("basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n")
+    (folder / "server.ext").write_text("basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n")
+    openssl("x509", "-req", "-sha256", "-in", "ca.csr", "-signkey", "ca.key", "-days", "2", "-extfile", "ca.ext", "-out", "ca.pem")
+    openssl("x509", "-req", "-sha256", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2",
+            "-extfile", "server.ext", "-out", "server.pem")
+    both = folder / "both.pem"
+    both.write_text((folder / "server.pem").read_text() + (folder / "server.key").read_text())
+    return both, (folder / "ca.pem").read_text()
+
+
+def web_home(case, allowed, other):
+    """A new Home whose Base address is `allowed` and whose Bitcoin address is `other`."""
+    v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet")))
+    home = case.home("web").install()
+    server, authority = certificate(home.folder / "certificate")
+    home.models = WebServer("127.0.0.1", server)
+    helper = home.data / "providers/model-provider"
+    helper.mkdir(parents=True, exist_ok=True)
+    os.chmod(helper.parent, 0o700)
+    os.chmod(helper, 0o700)
+    (helper / "validate-fixtures.json").write_text(json.dumps({
+        "openrouter_key_url": f"{home.models.url}/key", "openrouter_models_url": f"{home.models.url}/models",
+        "loopback_ca_pem": authority,
+        "venice_rate_limits_url": f"{other.url}/limits", "venice_models_url": f"{other.url}/models"}))
+    os.chmod(helper / "validate-fixtures.json", 0o600)
+    home.addresses = {"BASE_RPC_URL": allowed.url, "BITCOIN_REST_URL": other.url}
+    home.start(env=home.addresses)
+    home.enrol()
+    open_apps(home)
+    return home
+
+
+def sign_in(home):
+    """The owner signs in to a Home that already has an owner, and opens System and Wallet."""
+    begin = home.ok("/api/auth/passkey/authenticate/begin", {}, token="", headers={"x-elastos-passkey-secret": os.urandom(32).hex()})
+    done = home.ok("/api/auth/passkey/authenticate/complete", {
+        "ceremony_id": begin["ceremony_id"],
+        "response": home.passkey.sign(begin["options"]["publicKey"], home.origin)}, token="")
+    home.token = done["home_token"]
+    open_apps(home)
+
+
+def open_apps(home):
+    """What the icons do: each app gets its own launch token."""
+    home.system, home.wallet = home.open_app("system"), home.open_app("wallet")
+
+
+def balance(home, network):
+    """What Wallet does to show a balance."""
+    return home.app("/api/provider/chain/balance", {"network": network, "address": ADDRESS[network]}, token=home.wallet)
+
+
+def refused(reply):
+    return "does not allow web access" in reply.text or "carrier_www_unavailable" in reply.text
+
+
+def read_list(home):
+    reply = home.app(WEB_LIST, token=home.system)
+    assert reply.status == 200, f"System cannot read the web access list: {reply}"
+    return reply.json
+
+
+def save_list(home, enabled, hosts):
+    """What System's Save button does."""
+    change = {"enabled": enabled, "allowed_hosts": hosts}
+    assert home.app(WEB_LIST, change, token=home.system).status == 403, "the list can be changed without a fresh passkey"
+    proof = home.step_up("system.www.set", change, home.system)
+    saved = home.app(WEB_LIST, dict(change, step_up_token=proof), token=home.system)
+    assert saved.status == 200, f"the owner cannot save the web access list in System: {saved}"
+    now = read_list(home)
+    assert now["enabled"] == enabled and now["allowed_hosts"] == hosts, f"the saved list does not come back: {now}"
+    return time.monotonic()
+
+
+def another_app_cannot_save(home):
+    """Wallet holds a real launch token of the same owner. It must not read or change the list."""
+    before = read_list(home)
+    change = {"enabled": True, "allowed_hosts": ["127.0.0.1", "localhost"]}
+    proofs = ["", home.step_up("system.www.set", change, home.system)]
+    with contextlib.suppress(AssertionError):  # Home may refuse Wallet the approval itself
+        proofs.append(home.step_up("system.www.set", change, home.wallet))
+    for route in (WEB_LIST, "/api/home/system/carrier-www"):
+        for proof in proofs:
+            reply = home.app(route, dict(change, step_up_token=proof), token=home.wallet)
+            assert reply.status == 403, f"Wallet could change the web access list: {reply}"
+    assert home.app(WEB_LIST, token=home.wallet).status == 403, "Wallet could read the web access list"
+    assert read_list(home) == before, "the list changed"
+
+
+def web_access(case):
+    allowed, other = WebServer("127.0.0.1"), WebServer("localhost")
+    home = web_home(case, allowed, other)
+
+    first = read_list(home)
+    for network in ADDRESS:
+        reply = balance(home, network)
+        assert refused(reply), f"a new Home asked an outside address for a {network} balance: {reply}"
+    assert not first["enabled"], "a Home where nobody set a list answers that web access is on"
+    assert not allowed.asked + other.asked, f"a new Home sent {allowed.asked + other.asked}"
+
+    another_app_cannot_save(home)
+
+    save_list(home, True, ["127.0.0.1"])
+    another_app_cannot_save(home)
+    home.stop()
+    home.start(env=home.addresses)
+    sign_in(home)
+    kept = read_list(home)
+    assert kept["enabled"] and kept["allowed_hosts"] == ["127.0.0.1"], f"the list did not survive a restart: {kept}"
+    reply = balance(home, "base-mainnet")
+    assert reply.status == 200 and reply.json["data"]["balance_hex"] == "0x2a", f"the allowed address fails: {reply}"
+    assert allowed.asked, "the allowed address was not asked"
+    reply = balance(home, "btc-mainnet")
+    assert refused(reply) and not other.asked, f"an address that is not on the list was asked: {reply} {other.asked}"
+
+    allowed.redirect = other.url + "/elsewhere"
+    count = len(allowed.asked)
+    reply = balance(home, "base-mainnet")
+    assert len(allowed.asked) == count + 1, "the redirect test did not reach the allowed address"
+    assert not other.asked, f"a redirect to an address that is not on the list was followed: {other.asked}"
+    assert "0x2a" not in reply.text, f"a redirect gave an answer: {reply}"
+    allowed.redirect = None
+
+    ends_at_once(home, allowed, lambda: balance(home, "base-mainnet"))
+    count = len(allowed.asked)
+    assert refused(balance(home, "base-mainnet")) and len(allowed.asked) == count, "access continued after it was removed"
+    save_list(home, True, ["127.0.0.1"])
+    reply = balance(home, "base-mainnet")
+    assert reply.status == 200 and "0x2a" in reply.text, f"allowing the address again does not work: {reply}"
+
+    hosted = ""
+    if sys.platform == "darwin":  # System sets up an online model on macOS only
+        hosted_model(home, home.models, other)
+        hosted = " and an online model connection"
+    return ("a new Home refuses every outside request; the owner saves the list in System, it survives a restart and "
+            "another app cannot change it; an address works once the owner allows it with a passkey, another "
+            f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance{hosted}")
+
+
+def ends_at_once(home, server, ask):
+    """Turn web access off while a request is open: the answer and the connection must end."""
+    server.hold, answers = True, []
+    server.held.clear()
+    server.closed.clear()
+    asking = threading.Thread(target=lambda: answers.append(ask()))
+    asking.start()
+    assert server.held.wait(30), "the request to interrupt never reached the web server"
+    began = save_list(home, False, [])
+    asking.join(3)
+    assert answers, "a request stayed open after the owner removed the permission"
+    assert refused(answers[0]) or "web access" in answers[0].text.lower(), f"the open request answered {answers[0]}"
+    assert server.closed.wait(max(0.0, began + 3 - time.monotonic())), "the connection stayed open after permission ended"
+    server.hold = False
+
+
+def hosted_model(home, allowed, other):
+    """Connect an online model the way System does, with the web server above as the service."""
+    seen = {}
+
+    def connect(provider):
+        body = {"provider": provider, "api_key": "test-key", "id": seen.setdefault(provider, "model:hosted-" + os.urandom(16).hex())}
+        return home.app("/api/apps/system/ai-provider/validate", body, token=home.system)
+
+    save_list(home, False, [])
+    allowed.asked.clear()
+    reply = connect("openrouter")
+    assert reply.status >= 400 and "Web access" in reply.text and not allowed.asked, f"model setup without permission: {reply}"
+    save_list(home, True, ["127.0.0.1"])
+    inbox = home.open_app("inbox")
+    for _ in range(3):  # the key check and the model list
+        reply = connect("openrouter")
+        if reply.status == 200:
+            break
+        routes = home.app("/api/apps/inbox/summary", token=inbox).json["hosted_routes"]
+        waiting = [route["id"] for route in routes if route["status"] == "pending"]
+        assert waiting, f"the connection was refused and Inbox asks nothing: {reply}"
+        for request in waiting:
+            answer = home.app("/api/apps/inbox/actions", {"action_id": f"model-egress-approve:{request}"}, token=inbox)
+            assert answer.status == 200, f"the owner cannot approve the connection in Inbox: {answer}"
+    assert reply.status == 200 and "test/model" in reply.text, f"the allowed model service fails: {reply}"
+    reply = connect("venice")
+    assert reply.status >= 400 and "This host is not allowed" in reply.text and not other.asked, f"another service: {reply}"
+    allowed.redirect = other.url + "/elsewhere"
+    reply = connect("openrouter")
+    assert reply.status >= 400 and not other.asked, f"model setup followed a redirect: {reply} {other.asked}"
+    allowed.redirect = None
+    ends_at_once(home, allowed, lambda: connect("openrouter"))
+
+
+with Case("BUS-2", "WEB-1", "CARRIER-1") as case:
+    home = case.home().install().start()
+    home.enrol()
+
+    with case.check("BUS-2") as proven:
+        _, bundle = home.new_app("chat-demo")
+        packages = {path.parent.name.rsplit("-", 1)[0]: path for path in (ROOT / "elastos/wit/packages").glob("*/package.wit")}
+        if "messaging" not in packages:
+            packages["messaging"] = bundle / "capsule.json"  # any bytes: the name alone is the question here
+        edit_manifest(bundle, bus_contract=None, wit_world_sha256=None, wit_interfaces={
+            "elastos:core@0.1": sha(packages["core"]), "elastos:messaging@0.1": sha(packages["messaging"])})
+        accepted, why = home.install_app(bundle, "chat-demo")
+        if not accepted:
+            raise NotConnected(f"an app that sends messages to people is refused: {why}")
+        raise AssertionError("an app with the messaging interface installs; the BUS-2 owner adds the test: an app on "
+                             "one Home sends to a person and the app on their Home receives it")
+
+    with case.check("WEB-1") as proven:
+        proven(web_access(case))
+
+    with case.check("CARRIER-1"):
+        raise NotConnected("a connection library can be signed and stored for the owner's review, but the installed "
+                           "program has no loader that starts one")

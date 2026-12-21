@@ -190,10 +190,8 @@ mod web1 {
         )
     }
 
-    // This binary check covers the owner's settings. web1_https_owner_journey
-    // exercises refusal, approval and tampering with a loopback publisher in
-    // process. Proving those outbound requests in the release binary still
-    // requires a public HTTPS publisher with a trusted certificate.
+    // This binary check covers the owner's settings. The requests themselves run
+    // on an installed Home in scripts/v3-acceptance/path-09-messages-and-web.py.
     #[test]
     fn web1_live_owner_route_requires_passkey() -> Result<()> {
         let temp = tempfile::tempdir()?;
