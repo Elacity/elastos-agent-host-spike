@@ -2146,6 +2146,19 @@ fn read_startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result
 }
 
 #[cfg(all(test, unix))]
+fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
+    let plan = read_startup_marker(data_dir, device_key)?;
+    if matches!(plan, MarkerPlan::Keep) {
+        let _lock = acquire_migration_lock(data_dir)?;
+        if !matches!(read_startup_marker(data_dir, device_key)?, MarkerPlan::Keep) {
+            let marker = data_dir.join("identity").join(LOCALHOST_MIGRATION_MARKER);
+            return Err(localhost_refused(&marker, "changed"));
+        }
+    }
+    Ok(plan)
+}
+
+#[cfg(all(test, unix))]
 fn confirm_completed_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
     let _lock = acquire_migration_lock(data_dir)?;

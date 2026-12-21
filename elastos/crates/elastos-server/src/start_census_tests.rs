@@ -436,7 +436,7 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
-            "register_protected_content_decrypt_provider",
+            "register_protected_content_decrypt_provider_checked",
             spawn.clone(),
             1,
             P2_2,

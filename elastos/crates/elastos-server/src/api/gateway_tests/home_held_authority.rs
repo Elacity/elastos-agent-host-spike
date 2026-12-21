@@ -1450,7 +1450,7 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/protected_content_runtime/custody.rs",
-        "register_protected_content_decrypt_provider",
+        "register_protected_content_decrypt_provider_checked",
         "require_isolated_provider",
         1,
         mark("dkm", "decrypt spawn", "decrypt provider", "The decrypt provider is spawned through the generic bridge"),
@@ -1578,6 +1578,13 @@ fn rows() -> Vec<HeldRow> {
         "load_existing_device_key",
         1,
         mark("runtime-own", "device key", "Home", "Runtime verifies the installed identity before Home starts and returns only its public DID."),
+    ),
+    row(
+        "elastos-server/src/server_infra/managed/issuer.rs",
+        "serve_decrypt",
+        "load_existing_device_key",
+        1,
+        mark("runtime-own", "device key", "Home", "Runtime checks the local decrypt issuer against the admitted DID and returns its public verifier."),
     ),
     row(
         "elastos-server/src/server_infra/managed/localhost.rs",

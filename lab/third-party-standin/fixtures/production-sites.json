@@ -555,7 +555,7 @@
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/protected_content_runtime/custody.rs",
-      "function": "register_protected_content_decrypt_provider",
+      "function": "register_protected_content_decrypt_provider_checked",
       "label": "register_runtime_provider_target"
     },
     {

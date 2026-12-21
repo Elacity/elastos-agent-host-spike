@@ -1,2 +1,0 @@
-delta = 18
-reason = "CORE-2 A2 S07 wipes the provider Init key and wire buffer, including buffers released during growth"

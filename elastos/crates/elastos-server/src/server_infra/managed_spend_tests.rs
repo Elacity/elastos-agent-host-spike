@@ -3,6 +3,7 @@
 pub(crate) use crate::home_startup::setup_home_services;
 use crate::sources::{default_data_dir, local_session_owner};
 use elastos_runtime::{primitives, provider, session};
+use managed_tests::derive_protected_content_runtime_issuer;
 
 mod managed;
 mod object;
@@ -19,6 +20,23 @@ mod managed_tests {
         ($($item:item)*) => {};
     }
     include!("managed_tests.rs");
+
+    // The library control uses the same local issuer and verified helper
+    // as CLI startup, without starting the rest of the control plane.
+    async fn legacy_decrypt_registry() -> anyhow::Result<Arc<ProviderRegistry>> {
+        let root = super::default_data_dir();
+        let key = elastos_identity::load_existing_device_key(&root)?;
+        let issuer = derive_protected_content_runtime_issuer(&key)?;
+        drop(key);
+        let path = root.join("bin").join(DECRYPT_HELPER);
+        crate::setup::verify_installed_component_binary(&root, DECRYPT_HELPER, &path)?;
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::protected_content_runtime::register_protected_content_decrypt_provider(
+            &registry, &path, issuer,
+        )
+        .await?;
+        Ok(registry)
+    }
 
     // Exercise Init and child lifetime with the signed stdio fixture.
     // The binary target also runs this suite through the OS launcher.
