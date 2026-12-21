@@ -3593,11 +3593,13 @@ class CliFixtureTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"old")
         old = observer.digest(binary)
+        new = self.manifest["files"][self.manifest["publications"]["new"]["binary"]]["sha256"]
         manifest = {"proof_kind": "harness-self-test", "old": {"version": "2.0.2", "binary_sha256": old},
-                    "new": {"version": "3.0.0", "binary_sha256": "b" * 64}}
+                    "new": {"version": "3.0.0", "binary_sha256": new},
+                    "files": self.manifest["files"], "publications": self.manifest["publications"]}
         record = {"schema": "elastos.install-transaction/v3", "transaction_id": "a" * 32,
                   "data_dir": str(data), "binary_basename": "elastos", "phase": "staging",
-                  "entries": [{"id": key, "original_sha256": old, "staged_sha256": "b" * 64} for key in paths]}
+                  "entries": [{"id": key, "original_sha256": old, "staged_sha256": new} for key in paths]}
         return manifest, paths, support, binary.parent / ".elastos.update-journal.json", record
 
     def write_private(self, path, value):
@@ -3673,10 +3675,12 @@ class CliFixtureTests(unittest.TestCase):
                 journal.unlink(missing_ok=True)
                 session.command.assert_not_called()
 
-    def run_system_crashes(self, staging=None, fault=None, check_providers=False):
+    def run_system_crashes(self, staging=None, fault=None, check_providers=False, *,
+                           versions=("2.0.2", "3.0.0"), handoff=False, executable=None, census=None):
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
             home = Path(directory)
             manifest, paths, support, journal, record = self.crash_fixture(home)
+            manifest["old"]["version"], manifest["new"]["version"] = versions
             data = home / observer.CLI_DATA
             controller = data / "update-controller"
             controller.mkdir()
@@ -3688,7 +3692,7 @@ class CliFixtureTests(unittest.TestCase):
                 child["start"] = "other"
             cases = iter(("staging", "automatic", "cold"))
             backups = set()
-            plan = {"previous_version": "2.0.2", "candidate_version": "3.0.0",
+            plan = {"previous_version": versions[0], "candidate_version": versions[1],
                     "controller_sha256": manifest["old"]["binary_sha256"]}
             entries = [{"path": "capsules/library", "original": {}}, {"path": "tools", "original": None}]
 
@@ -3703,7 +3707,7 @@ class CliFixtureTests(unittest.TestCase):
                 if name == "staging":
                     self.write_private(controller / "status.json", {
                         "phase": "downloading", "id": name, "controller_pid": 51, "controller_start": "controller",
-                        "current_version": "2.0.2", "new_version": "3.0.0", "host_pid": 52})
+                        "current_version": versions[0], "new_version": versions[1], "host_pid": 52})
                 else:
                     restart = {"phase": "candidate_running", "pid": 53, "process_start": "candidate", "plan": plan}
                     restart_journal("committed", restart)
@@ -3753,7 +3757,7 @@ class CliFixtureTests(unittest.TestCase):
             def ready(release, request):
                 self.assertEqual((release, request), ("old", plan["request_id"]))
                 if request == "staging":
-                    self.assertEqual(journal.exists(), staging == "candidate_pending")
+                    self.assertEqual(journal.exists(), staging == "candidate_pending" or handoff)
                 if request != "automatic" or fault not in ("late unlink", "stuck request"):
                     active.unlink()
                 journal.unlink(missing_ok=True)
@@ -3777,26 +3781,75 @@ class CliFixtureTests(unittest.TestCase):
             def sleep(seconds):
                 nonlocal elapsed
                 elapsed += seconds
-                self.assertLessEqual(elapsed, 5.01)
+                if fault == "group timeout":
+                    self.assertLessEqual(elapsed, 35)
+                else:
+                    self.assertLessEqual(elapsed, 5.01)
                 if fault == "late unlink" and elapsed >= .1:
                     active.unlink()
 
             with patch.object(observer, "cli_home_snapshot", return_value={}), \
                  patch.object(observer.time, "monotonic", side_effect=lambda: elapsed), \
-                 patch.object(observer.time, "sleep", side_effect=sleep), \
-                 patch.object(observer, "cli_census", return_value=[]), \
+                 patch.object(observer.time, "sleep", side_effect=sleep) as pauses, \
+                 patch.object(observer, "cli_census", side_effect=census, return_value=[]), \
                  patch.object(observer, "cli_process_identity", return_value=child), \
-                 patch.object(observer, "cli_process_executable", return_value=str(paths["runtime_binary"])):
-                proof = observer.cli_crash_rollback_journey(manager, manifest, home, self.root, session)
+                 patch.object(observer, "cli_process_executable", side_effect=executable,
+                              return_value=str(paths["runtime_binary"])):
+                try:
+                    proof = observer.cli_crash_rollback_journey(manager, manifest, home, self.root, session)
+                except ValueError:
+                    if executable is not None:
+                        manager.observe_providers.assert_not_called()
+                        manager.signal_process.assert_called_once_with(51, observer.signal.SIGKILL, group=True)
+                        self.assertEqual(session.identities, [{"pid": 52, "group": 52}])
+                    if fault == "group timeout":
+                        self.assertEqual(elapsed, 35)
+                        session.start.assert_not_called()
+                    raise
             call = unittest.mock.call
+            if census is not None:
+                self.assertEqual(pauses.call_args_list, [call(.05), call(.05)])
             self.assertEqual(session.start.call_args_list, [call("staging-restored", "old", "staging"),
                                                            call("cold-restored", "old", "cold")])
             session.wait_ready.assert_called_once_with("old", "automatic")
             self.assertEqual(session.observe_data.call_args_list, [call("staging"), call("automatic"), call("cold")])
             self.assertEqual(session.command.call_args_list, [
                 call("staging-pending", ["home", "--browser"]), call("staging-offline", ["update"])
-            ] if staging in ("staging", "prepared") else [])
+            ] if staging in ("staging", "prepared") and not handoff else [])
             return proof
+
+    def test_system_crash_verifies_macos_candidate_copy(self):
+        with patch.object(sys, "platform", "darwin"), patch.object(observer, "cli_home_temp_dir", return_value=self.root), \
+             self.private_exec_copy(self.root, "AbC123", b"new") as (image, _), \
+             self.private_exec_copy(self.root, "XyZ456", b"old") as (wrong, _):
+            sample = unittest.mock.Mock(return_value=str(image))
+            self.run_system_crashes(executable=sample)
+            self.assertEqual(sample.call_args_list, [unittest.mock.call(53), unittest.mock.call(53)])
+            with self.assertRaisesRegex(ValueError, "^candidate birth or restart phase changed$"):
+                self.run_system_crashes(executable=[str(wrong)])
+
+    def test_system_crash_refuses_vanished_candidate_before_signal(self):
+        for error in (FileNotFoundError(), ValueError("fixture executable kernel path is incomplete")):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, "^candidate birth or restart phase changed$"):
+                self.run_system_crashes(executable=error)
+
+    def test_system_crash_routes_pre_restart_by_previous_version(self):
+        for phase in ("staging", "prepared"):
+            with self.subTest(phase=phase):
+                legacy = self.run_system_crashes(phase, versions=("2.0.2+build.1", "3.0.0"))
+                self.assertEqual(legacy["staging"]["recovery"], "offline")
+                newer = self.run_system_crashes(phase, versions=("3.0.0", "3.0.1"), handoff=True)
+                self.assertEqual(newer["staging"]["recovery"], "retained-controller")
+                self.assertNotIn("pending_hint", newer["staging"])
+        with self.assertRaisesRegex(ValueError, "^Home skipped retained controller handoff$"):
+            self.run_system_crashes("prepared", "staging-restored", versions=("3.0.0", "3.0.1"), handoff=True)
+
+    def test_system_crash_spaces_group_exit_polls(self):
+        self.run_system_crashes(census=[[{"group": 52}], [], [{"group": 53}], []])
+
+    def test_system_crash_bounds_group_exit_wait(self):
+        with self.assertRaisesRegex(ValueError, "^owned Home child survived controller death$"):
+            self.run_system_crashes(fault="group timeout", census=[[{"group": 52}]] * 701)
 
     def test_system_crash_observes_candidate_providers_before_each_kill(self):
         self.run_system_crashes(check_providers=True)

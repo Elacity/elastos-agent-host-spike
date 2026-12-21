@@ -3989,6 +3989,9 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
         restart = pending.get("restart")
         if restart is None:
             need(pending.get("phase") in ("staging", "prepared"), "missed staging journal")
+            # Newer Homes can hand the active System request to the retained controller before restart.
+            if cli_version_order(old) > cli_version_order("2.0.2"):
+                return "retained-controller"
             offline("staging", pending)
             return "offline"
         need(pending.get("phase") == "prepared" and isinstance(restart, dict)
@@ -4029,8 +4032,9 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
                 restart = record["restart"]
                 phase, request = restart["phase"], restart["plan"]["request_id"]
                 child = cli_process_identity(restart["pid"])
+                candidate = manifest["files"][manifest["publications"]["new"]["binary"]]
                 need(child and child["parent"] == proc.pid and child["group"] == child["pid"]
-                     and child["start"] == restart["process_start"] and cli_process_executable(child["pid"]) == str(binary)
+                     and child["start"] == restart["process_start"] and cli_executable_matches(child["pid"], binary, candidate)
                      and cli_private_json(journal) == record, "candidate birth or restart phase changed")
                 session.identities.append(child)
                 processes.providers[child["pid"]] = child["start"]
@@ -4047,9 +4051,12 @@ def cli_crash_rollback_journey(processes, manifest, home, root, session):
                     time.sleep(min(.05, remaining))
             else:
                 kill_group(proc)
+                # Each census runs ps with a 5 s timeout. Pace retries within the 35 s group wait.
                 deadline = time.monotonic() + 35
                 while any(row["group"] == child["group"] for row in cli_census()):
-                    need(time.monotonic() < deadline, "owned Home child survived controller death")
+                    remaining = deadline - time.monotonic()
+                    need(remaining > 0, "owned Home child survived controller death")
+                    time.sleep(min(.05, remaining))
                 if name == "cold":
                     need(cli_private_json(journal) == record, "controller reached readiness before crash")
                     verify_backups(record)
