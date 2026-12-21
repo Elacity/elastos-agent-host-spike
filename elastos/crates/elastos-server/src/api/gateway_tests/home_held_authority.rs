@@ -1640,6 +1640,13 @@ fn rows() -> Vec<HeldRow> {
         1,
         mark("home-own", "device DID", "Home", "The trust command reads this device's DID"),
     ),
+    row(
+        "elastos-server/src/wallet_key_custody.rs",
+        "wallet_key_with_kek",
+        "load_existing_did",
+        1,
+        mark("home-own", "device DID", "Home", "Home binds the wrapped wallet key to the same device DID as the recovery archive"),
+    ),
     // Upstream 2.0.2 sites (wallet sign-in, WalletConnect, custody pools,
     // the split protected-content runtime, Community status).
     row(

@@ -27,6 +27,7 @@ use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block as UiBlock, Image, Item, Nested, Span as UiSpan};
 use elastos::bus::{capabilities, providers, ui};
 use wit_bindgen::{StreamReader, StreamResult};
+use UiBlock::{Card, ModalConfirm, StatusBadge, Table, Tabs};
 
 pub use elastos_frame_rules::{
     control_refusal, is_image, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH,
@@ -348,6 +349,9 @@ impl Room {
             UiBlock::Button(_)
             | UiBlock::Composer(_)
             | UiBlock::Choice(_)
+            | Table(_)
+            | Card(_)
+            | StatusBadge(_)
             | UiBlock::Tabs(_)
             | UiBlock::ModalConfirm(_) => {
                 self.cut = true;
@@ -415,7 +419,7 @@ fn as_nested(block: UiBlock) -> Nested {
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
         UiBlock::Choice(v) => Nested::Choice(v),
-        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+        Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
             unreachable!("Docs uses static nested blocks")
         }
         UiBlock::Rule => Nested::Rule,
@@ -621,6 +625,29 @@ mod tests {
     use super::*;
     use UiBlock::{Paragraph, Rule};
 
+    #[test]
+    fn document_prefix_stops_at_app_display_blocks() {
+        let (headers, rows) = (vec!["File".into()], vec![]);
+        let (title, body) = ("Note".into(), "Text".into());
+        let (label, state) = ("Save".into(), "Ready".into());
+        let badge = StatusBadge(ui::StatusBadge { label, state });
+        for (block, kind) in [
+            (Table(ui::Table { headers, rows }), "tables"),
+            (Card(ui::Card { title, body }), "cards"),
+            (badge, "status badges"),
+        ] {
+            let result =
+                host_validator::check_document(&HostState::default(), std::slice::from_ref(&block));
+            assert!(matches!(result, Err(BusError::Invalid(why))
+                if why == format!("the proof renderer cannot display {kind}")));
+            let kept = fit(vec![(UiBlock::Rule, 0), (block, 0), (UiBlock::Rule, 0)]);
+            assert!(
+                matches!(&kept[..], [UiBlock::Rule, UiBlock::Paragraph(spans)]
+                if matches!(&spans[..], [UiSpan::Plain(s)] if s == TRUNCATION_NOTICE))
+            );
+        }
+    }
+
     fn block_spans(block: &UiBlock) -> usize {
         match block {
             UiBlock::Heading((_, s)) | Paragraph(s) => s.len(),
@@ -675,7 +702,9 @@ mod tests {
                 let control = &choice.control;
                 control.action.len() + control.label.iter().map(span_len).sum::<usize>()
             }
-            UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => unreachable!("Docs uses static blocks"),
+            Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
+                unreachable!("Docs uses static blocks")
+            }
             Rule => 0,
         }
     }
@@ -773,7 +802,7 @@ mod tests {
                         UiBlock::Choice(choice) => {
                             text(&Paragraph(choice.control.label.clone()), out)
                         }
-                        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+                        Table(_) | Card(_) | StatusBadge(_) | Tabs(_) | ModalConfirm(_) => {
                             unreachable!("Docs uses static blocks")
                         }
                         Rule => {}

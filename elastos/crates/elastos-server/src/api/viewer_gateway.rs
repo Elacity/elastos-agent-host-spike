@@ -751,6 +751,11 @@ fn viewer_storage_target_for_context(
     {
         anyhow::bail!("viewer storage does not support .AppData/Agents/ (agent journals)");
     }
+    if crate::provider_resource::in_agent_signing_custody(&root_uri)
+        || crate::provider_resource::in_agent_signing_custody(&object_uri)
+    {
+        anyhow::bail!("Viewer storage cannot open an agent's signing key");
+    }
     let principal_id = context.principal_id().to_string();
     Ok(ViewerStorageTarget {
         path: dir.join(file_name),
@@ -1203,6 +1208,7 @@ pub(super) fn viewer_error_response(err: anyhow::Error) -> Response {
     } else if text.contains("does not support")
         || text.contains("not viewable")
         || text.contains("metadata only")
+        || text.contains("cannot open an agent's signing key")
     {
         StatusCode::FORBIDDEN
     } else if text.contains("invalid")
@@ -1416,6 +1422,94 @@ mod r4_root_tests {
             "R4 viewer target root"
         );
         assert_eq!(target.object_uri, format!("{AGENT_ROOT}/Documents/note.md"));
+    }
+
+    #[cfg(unix)]
+    fn viewer_with_storage(data_dir: &FsPath, name: &str, storage: &str) {
+        let capsule = data_dir.join("capsules").join(name);
+        std::fs::create_dir_all(capsule.join("browser")).unwrap();
+        std::fs::write(capsule.join("browser/index.html"), "viewer").unwrap();
+        std::fs::write(
+            capsule.join("capsule.json"),
+            serde_json::to_vec(&json!({
+                "schema": "elastos.capsule/v1", "name": name, "version": "0.1.0",
+                "author": "elastos", "role": "viewer", "type": "wasm",
+                "entrypoint": "browser/index.html",
+                "permissions": {"storage": [storage]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&json!({"external": {(name): {
+                "install_path": format!("capsules/{name}"), "platforms": {}
+            }}, "capsules": {}, "profiles": {}}))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r4_viewer_storage_refuses_agent_signing_custody_including_case_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        store(dir.path(), PrincipalKind::Agent);
+        let root =
+            crate::auth::ResolvedPrincipalRoot::resolve(dir.path(), dir.path(), AGENT_ID).unwrap();
+        let context =
+            HomeLaunchTokenContext::resolved(root, "session:custody".into(), None, "grant".into());
+
+        for (storage, file_name) in [
+            (
+                "localhost://Users/self/.AppData/ElastOS/Agent/*",
+                "signing-key.json",
+            ),
+            (
+                "localhost://Users/self/.appdata/ELASTOS/agent/*",
+                "signing-key.json",
+            ),
+            ("localhost://Users/self/.AppData/ElastOS/*", "Agent"),
+            ("localhost://Users/self/.appdata/elastos/*", "agent"),
+        ] {
+            viewer_with_storage(dir.path(), "custody-viewer", storage);
+            let err = viewer_storage_target_for_context(
+                dir.path(),
+                &context,
+                "custody-viewer",
+                "custody-viewer",
+                "save",
+                file_name,
+            )
+            .err()
+            .expect("viewer storage must refuse agent signing custody");
+            assert_eq!(
+                err.to_string(),
+                "Viewer storage cannot open an agent's signing key",
+                "{storage} / {file_name}"
+            );
+            assert_eq!(viewer_error_response(err).status(), StatusCode::FORBIDDEN);
+        }
+
+        // Ordinary viewer storage under the same agent root stays allowed.
+        viewer_with_storage(
+            dir.path(),
+            "custody-viewer",
+            "localhost://Users/self/Documents/*",
+        );
+        let allowed = viewer_storage_target_for_context(
+            dir.path(),
+            &context,
+            "custody-viewer",
+            "custody-viewer",
+            "save",
+            "note.md",
+        )
+        .expect("ordinary agent viewer storage stays allowed");
+        assert_eq!(
+            allowed.object_uri,
+            format!("{AGENT_ROOT}/Documents/note.md")
+        );
     }
 
     #[test]
