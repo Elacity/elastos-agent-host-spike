@@ -395,6 +395,18 @@ mod tests {
         ComponentTypeSection, InstanceType, PrimitiveValType,
     };
 
+    #[test]
+    fn embedded_bus_v2_loader_digest_is_compiled_into_server() {
+        use sha2::{Digest, Sha256};
+
+        let bytes = include_bytes!("../../../../capsules/home/browser/home-frame.js");
+        let digest = hex::encode(Sha256::digest(bytes));
+        assert_eq!(
+            option_env!("ELASTOS_EMBEDDED_HOME_FRAME_SHA256"),
+            Some(digest.as_str())
+        );
+    }
+
     #[tokio::test]
     async fn v2_frame_read_returns_nodes_and_grant_ids() {
         use elastos_compute::providers::bus2_ui::{present_blocks, Block, GrantBook};

@@ -13,6 +13,8 @@ use elastos_runtime::capability::Action;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+// The local Bus binds this name. The generic session proxy has no launch principal.
+pub(crate) const ASSISTANT_WORKSPACE: &str = "elastos://assistant/workspace-v2";
 pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
 
 /// Build the capability resource string for a provider request.
@@ -123,6 +125,11 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
 
     match scheme {
         "localhost" | "webspace" => localhost_op_required_action(op),
+        "assistant" => match op {
+            "get" => Some(Action::Read),
+            "put" => Some(Action::Write),
+            _ => None,
+        },
         "launch" => match op {
             "read" => Some(Action::Read),
             "digest" => Some(Action::Read),
@@ -563,6 +570,10 @@ fn simple_elastos_resource(provider: &str, op: &str, supported: &[&str]) -> Resu
     Ok(format!("elastos://{provider}/{op}"))
 }
 
+fn folds_to_segment(segment: &str, target: &str) -> bool {
+    segment.to_uppercase().to_lowercase() == target
+}
+
 /// Agent Host journals live under `.AppData/Agents/` in a person's root. The
 /// data directory may sit on a filesystem that folds case and Unicode (APFS)
 /// and drops empty and `.` segments, so the area is found that way: under
@@ -584,8 +595,84 @@ pub(crate) fn in_agents_area(path: &str) -> bool {
         .split('/')
         .filter(|segment| !matches!(*segment, "" | "."))
         .collect();
-    let folds_to = |segment: &str, target: &str| segment.to_uppercase().to_lowercase() == target;
-    named.len() >= 3 && folds_to(named[1], ".appdata") && folds_to(named[2], "agents")
+    named.len() >= 3
+        && folds_to_segment(named[1], ".appdata")
+        && folds_to_segment(named[2], "agents")
+}
+
+/// Named segments under `localhost://UsersAI/`. Empty and `.` segments are
+/// dropped, matching the Agents journal area. `None` when the path is not a
+/// UsersAI child.
+fn usersai_named_segments(rooted: &str) -> Option<Vec<&str>> {
+    let rest = rooted.strip_prefix("localhost://UsersAI/")?;
+    Some(
+        rest.split('/')
+            .filter(|segment| !matches!(*segment, "" | "."))
+            .collect(),
+    )
+}
+
+/// An agent's signing key lives at `UsersAI/<root>/.AppData/ElastOS/Agent`.
+/// The directory is found the same way as the Agents journal area: empty and
+/// `.` segments are ignored, and each name is compared after
+/// `to_uppercase().to_lowercase()`, because the data directory may sit on a
+/// filesystem that folds case. The rule does not depend on which agent root
+/// it is. A person's `Users` root is a different tree.
+pub(crate) fn in_agent_signing_custody(path: &str) -> bool {
+    let Some(rooted) = rooted_localhost_uri(path) else {
+        return false;
+    };
+    let Some(named) = usersai_named_segments(&rooted) else {
+        return false;
+    };
+    named.len() >= 4
+        && folds_to_segment(named[1], ".appdata")
+        && folds_to_segment(named[2], "elastos")
+        && folds_to_segment(named[3], "agent")
+}
+
+/// `UsersAI/<root>`, that root's `.AppData`, and `.AppData/ElastOS` hold the
+/// signing-key directory. A recursive delete, replace, move, rename or
+/// overwrite of any of those names can remove or damage the key. The same
+/// empty-segment and case fold as the directory rule apply.
+pub(crate) fn is_agent_signing_custody_ancestor(path: &str) -> bool {
+    let Some(rooted) = rooted_localhost_uri(path) else {
+        return false;
+    };
+    let Some(named) = usersai_named_segments(&rooted) else {
+        return false;
+    };
+    match named.as_slice() {
+        [_root] => true,
+        [_root, appdata] => folds_to_segment(appdata, ".appdata"),
+        [_root, appdata, elastos] => {
+            folds_to_segment(appdata, ".appdata") && folds_to_segment(elastos, "elastos")
+        }
+        _ => false,
+    }
+}
+
+/// Every localhost operation under the signing-key directory is refused.
+/// Delete of a UsersAI ancestor of that directory is refused too: a recursive
+/// delete of the root, `.AppData`, or `.AppData/ElastOS` would remove the key.
+/// Read, list and stat of those ancestors stay allowed.
+pub(crate) fn agent_signing_custody_refusal(
+    rooted: &str,
+    operation: &str,
+) -> Option<(&'static str, &'static str)> {
+    if in_agent_signing_custody(rooted) {
+        return Some((
+            "operation_not_allowed",
+            "Runtime protects this agent's signing key",
+        ));
+    }
+    if operation.eq_ignore_ascii_case("delete") && is_agent_signing_custody_ancestor(rooted) {
+        return Some((
+            "operation_not_allowed",
+            "This folder holds an agent's signing key and cannot be deleted",
+        ));
+    }
+    None
 }
 
 /// The one Agents rule, for every route a capsule can use to reach localhost

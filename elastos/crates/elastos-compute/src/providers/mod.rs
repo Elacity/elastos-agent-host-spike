@@ -10,9 +10,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-pub use component::worker::run_v1;
+pub use component::worker::{run_v1, run_v2_guest};
 #[cfg(feature = "test-hooks")]
-pub use component::worker::run_v1_epoch_test;
+pub use component::worker::{run_v1_epoch_test, STOP_GRACE_MARKER};
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{
@@ -35,12 +35,13 @@ pub type BridgeHostcall =
 
 /// v2 awaits this on the guest runtime. Dropping the future is the timeout.
 pub type BridgeHostcallAsync = Arc<
-    dyn Fn(
-            &str,
+    dyn for<'line> Fn(
+            &'line str,
             &str,
             Option<&str>,
-        ) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send>>
-        + Send
+        ) -> Pin<
+            Box<dyn Future<Output = std::result::Result<String, String>> + Send + 'line>,
+        > + Send
         + Sync,
 >;
 
