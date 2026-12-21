@@ -183,6 +183,8 @@ fn check_block(
             "a document has at most {MAX_BLOCKS} blocks"
         )));
     }
+    let unsupported =
+        |kind: &str| BusError::Invalid(format!("the proof renderer cannot display {kind}"));
     match block {
         Block::Heading((level, spans)) => {
             if !(1..=6).contains(level) {
@@ -242,6 +244,9 @@ fn check_block(
             })
         }
         Block::Button(button) => check_button(state, button, counts),
+        Block::Table(_) => Err(unsupported("tables")),
+        Block::Card(_) => Err(unsupported("cards")),
+        Block::StatusBadge(_) => Err(unsupported("status badges")),
         Block::Choice(_) => Err(BusError::Invalid(
             "the proof renderer has no toggle or select".into(),
         )),

@@ -202,19 +202,20 @@ const MUSL_CAPPED = {
 };
 const MUSL_REPORT = 'report Rust compile memory after every compile';
 
-function assertMuslMemoryCap(source, capped) {
-  assertCapStep(source, { daemon: false });
+function assertMuslMemoryCap(source, capped, daemon) {
+  assertCapStep(source, { daemon });
   assertJoins(source, capped);
   assertReports(source, [MUSL_REPORT]);
   assertSwapRemoval(source);
   const names = source.split(STEP).slice(1).map(step => step.match(/^name: ([^\n]+)\n/)?.[1]).filter(Boolean);
   assert.deepEqual(names.slice(names.indexOf('install the musl toolchain')),
-    ['install the musl toolchain', CAP, ...Object.keys(capped), MUSL_REPORT, REMOVE],
-    'the cap goes on before the first compile; the report, then the swap removal, end the job');
+    ['install the musl toolchain', CAP, ...Object.keys(capped), MUSL_REPORT, REMOVE,
+      ...(daemon ? ['Rust compile cache statistics', 'Rust compile cache holds no Actions credential'] : [])],
+    'the cap precedes both compiles and swap removal precedes any cache checks');
 }
 
 test('musl-check-linux compiles inside the test-elastos memory cap', () => {
-  assertMuslMemoryCap(musl, MUSL_CAPPED);
+  assertMuslMemoryCap(musl, MUSL_CAPPED, false);
 });
 
 const muslArm = workflow.split('\n  musl-check-linux-arm64:\n')[1].split('\n  required:\n')[0];
@@ -224,7 +225,7 @@ const MUSL_ARM_CAPPED = {
 };
 
 test('musl-check-linux-arm64 compiles inside the test-elastos memory cap', () => {
-  assertMuslMemoryCap(muslArm, MUSL_ARM_CAPPED);
+  assertMuslMemoryCap(muslArm, MUSL_ARM_CAPPED, true);
   const fence = stepsNamed(muslArm, 'start musl helpers under the fence')[0];
   // 65 is the backstop; the script stops itself at 64 minutes.
   assert.match(fence, /timeout-minutes: 65\n/);

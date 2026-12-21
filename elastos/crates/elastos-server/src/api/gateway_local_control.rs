@@ -53,8 +53,12 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     let session_registry = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
     let browser_operators =
         super::gateway::register_browser_operator_sessions(data_dir, session_registry.clone());
+    #[cfg(unix)]
+    let rights = crate::home_access_router(registry.clone(), data_dir.into(), &attach_secret);
     let app =
         gateway_local_control_router(data_dir, registry, session_registry, attach_secret.clone());
+    #[cfg(unix)]
+    let app = app.merge(rights);
     let (shutdown, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let connections = axum_server::Handle::new();
