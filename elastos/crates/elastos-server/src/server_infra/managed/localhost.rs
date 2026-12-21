@@ -1,15 +1,18 @@
 use super::{Endpoint, ManagedStartup};
 use crate::localhost_file_migration::{
-    prepare_managed_localhost_files, MarkerPlan, StartupMarker, LOCALHOST_ENCRYPTED_ROOTS,
+    migrated_localhost_config, prepare_managed_localhost_files, MarkerPlan, StartupMarker,
+    LOCALHOST_ENCRYPTED_ROOTS, LOCALHOST_FILES_PENDING_UPDATE,
 };
 use anyhow::{ensure, Context, Result};
-use elastos_runtime::provider::{CheckedExecutable, ProviderRegistry};
+use elastos_runtime::provider::{BridgeProviderConfig, CheckedExecutable, ProviderRegistry};
 use elastos_server::managed::{
-    AdmittedIdentity, CheckLocalhost, LocalhostChecking, LocalhostProfile, Peer,
+    AdmittedIdentity, CheckLocalhost, LocalhostChecking, LocalhostEvent, LocalhostProfile, Peer,
 };
 use elastos_server::{binaries, gateway_cmd, host_lock::FileLock, local_apps, provider_claims};
-use std::{path::Path, sync::Arc};
-use zeroize::Zeroizing;
+use std::{io::Write, path::Path, sync::Arc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Only Ready admits object and Library after both gateway checks.
 pub(in crate::server_infra) enum LocalRoots {
@@ -42,7 +45,8 @@ impl ManagedStartup {
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
         );
-        let marker = prepare_managed_localhost_files(&self.root, &key, || self.create_roots())?;
+        let marker =
+            prepare_managed_localhost_files(&self.root, &key, first, || self.ensure_roots())?;
         if matches!(marker, StartupMarker::Checked(MarkerPlan::Keep)) {
             // A matching read confirms our own write but cannot grant a new one.
             self.require_roots()?;
@@ -66,7 +70,7 @@ impl ManagedStartup {
         Ok(())
     }
 
-    fn create_roots(&self) -> Result<()> {
+    fn ensure_roots(&self) -> Result<()> {
         elastos_common::localhost::ensure_file_backed_roots(&self.root)
             .context("Runtime cannot prepare local app folders. Check permissions and restart.")?;
         self.require_roots()
@@ -75,14 +79,20 @@ impl ManagedStartup {
     pub(super) fn verify_roots(&self, marker: StartupMarker) -> Result<LocalRoots> {
         use StartupMarker::{Checked, Deferred, Published};
         let plan = match marker {
-            Published => MarkerPlan::Write,
+            Published => {
+                self.require_roots()?;
+                MarkerPlan::Write
+            }
             Checked(MarkerPlan::Write) | Deferred(MarkerPlan::Write) => {
-                self.create_roots().inspect_err(|err| {
+                self.ensure_roots().inspect_err(|err| {
                     local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()))
                 })?;
                 MarkerPlan::Write
             }
-            Checked(MarkerPlan::Keep) => MarkerPlan::Keep,
+            Checked(MarkerPlan::Keep) => {
+                self.require_roots()?;
+                MarkerPlan::Keep
+            }
             Deferred(MarkerPlan::Mismatch) => return Ok(LocalRoots::Deferred),
             Checked(MarkerPlan::Mismatch) | Deferred(MarkerPlan::Keep) => {
                 anyhow::bail!("Local app files changed during startup. Restart Home.")
@@ -136,8 +146,10 @@ impl Endpoint {
 /// Runtime owns the first check's inputs and guard. Only the public
 /// selection crosses the socket. Starting a tick is a separate operation.
 pub(in crate::server_infra) struct InitialCheck {
+    startup: Arc<ManagedStartup>,
     pub host: FileLock,
     pub roots: LocalRoots,
+    completed_marker: bool,
     key: Zeroizing<[u8; 32]>,
     pub helper: Option<CheckedExecutable>,
 }
@@ -147,6 +159,11 @@ impl InitialCheck {
     pub(in crate::server_infra) fn owner_did(&self) -> String {
         elastos_identity::derive_did(&self.key).1
     }
+}
+
+enum Tick {
+    Pending,
+    Ready(Option<BridgeProviderConfig>),
 }
 
 impl ManagedStartup {
@@ -170,9 +187,8 @@ impl ManagedStartup {
             LocalhostProfile::CheckedHelper => "serve",
         };
         let prepared = self.prepare_guarded(role, addr)?;
-        let startup = prepared.startup;
-        let (marker, key) = startup.checked_marker(Some(&prepared.marker))?;
-        let roots = startup.verify_roots(marker)?;
+        let (roots, completed_marker, key) = prepared.recheck()?;
+        let startup = Arc::new(prepared.startup);
         let (helper, helper_cid) = match expected {
             LocalhostProfile::NoHelper => (None, None),
             LocalhostProfile::CheckedHelper => {
@@ -190,16 +206,185 @@ impl ManagedStartup {
             }
         };
         let check = InitialCheck {
+            startup: startup.clone(),
             host: prepared.host,
             roots,
+            completed_marker,
             key,
             helper,
         };
         startup.endpoint.send(LocalhostChecking {
             runtime: startup.runtime,
-            did: startup.did,
+            did: startup.did.clone(),
             helper_cid,
         })?;
         Ok(check)
     }
+
+    fn reload(&self) -> Result<Zeroizing<[u8; 32]>> {
+        #[cfg(test)]
+        if std::env::var_os("ELASTOS_TEST_RESTORE_CREATING_RELOAD").is_some() {
+            return elastos_identity::load_or_create_device_key(&self.root);
+        }
+        elastos_identity::load_existing_device_key(&self.root)
+    }
+
+    fn tick(
+        &self,
+        first: Option<Zeroizing<[u8; 32]>>,
+        completed_marker: bool,
+        needs_helper: bool,
+    ) -> Result<Tick> {
+        let key = match first {
+            Some(key) => key,
+            None => self.reload()?,
+        };
+        ensure!(
+            elastos_identity::derive_did(&key).1 == self.did,
+            "installed identity changed"
+        );
+        let prepare = || self.ensure_roots();
+        let prepare_roots: Option<&dyn Fn() -> Result<()>> = if completed_marker {
+            None
+        } else {
+            Some(&prepare)
+        };
+        let result = migrated_localhost_config(&self.root, &key, prepare_roots, needs_helper);
+        drop(key);
+        let (plan, mut config) = match result {
+            Err(err) if err.to_string() == LOCALHOST_FILES_PENDING_UPDATE => {
+                return Ok(Tick::Pending)
+            }
+            other => other?,
+        };
+        self.verify_roots(StartupMarker::after_migration(plan))
+            .inspect_err(|_| {
+                if let Some(config) = &mut config {
+                    config.encryption_key.zeroize();
+                }
+            })?;
+        Ok(Tick::Ready(config))
+    }
+}
+
+const STOPPED: &str = "Runtime could not verify local app files. Restore the installed identity and folders, then restart Home.";
+
+impl Endpoint {
+    fn events(self) -> Result<UnixStream> {
+        self.stream.set_nonblocking(true)?;
+        Ok(UnixStream::from_std(self.stream)?)
+    }
+
+    pub(in crate::server_infra) async fn follow_check(
+        self,
+        home: Peer,
+        root: &Path,
+        registry: &ProviderRegistry,
+    ) -> Result<()> {
+        Peer::check_pair(self.peer, home)?;
+        let expected = self.peer;
+        let mut events = self.events()?;
+        let mut pending = false;
+        loop {
+            let next = async {
+                let len = events.read_u8().await?;
+                let mut data = vec![0; len as usize];
+                events.read_exact(&mut data).await?;
+                let (runtime, event): (Peer, LocalhostEvent) = serde_json::from_slice(&data)?;
+                ensure!(runtime == expected, "wrong localhost event");
+                Ok::<_, anyhow::Error>(event)
+            }
+            .await;
+            let sentence = match &next {
+                Ok(LocalhostEvent::Pending) if !pending => LOCALHOST_FILES_PENDING_UPDATE,
+                Ok(LocalhostEvent::Withdraw) => {
+                    let owner = provider_claims::ClaimOwner::Builtin("localhost");
+                    provider_claims::unregister(registry, &owner, "localhost").await?;
+                    local_apps::set_local_apps_refusal(root, None);
+                    return Ok(());
+                }
+                _ => STOPPED,
+            };
+            provider_claims::replace_builtin(
+                registry,
+                "localhost",
+                Arc::new(local_apps::RefusingLocalhostProvider::new(sentence.into())),
+            )
+            .await?;
+            local_apps::set_local_apps_refusal(root, Some(sentence.into()));
+            let mut stdout = std::io::stdout();
+            let _ = writeln!(stdout, "{}", local_apps::local_apps_health_line(sentence));
+            let _ = stdout.flush();
+            match next? {
+                LocalhostEvent::Pending if !pending => pending = true,
+                LocalhostEvent::Refused => return Ok(()),
+                _ => anyhow::bail!("unexpected localhost event"),
+            }
+        }
+    }
+}
+
+// Runtime keeps the channel open while the selected helper awaits admission.
+type HelperInput = (BridgeProviderConfig, UnixStream);
+// A delivered refusal leaves Home running. Runtime keeps the guard for
+// both outcomes. Only a channel failure ends this generation.
+type TickOutcome = Result<Option<HelperInput>>;
+
+impl InitialCheck {
+    pub(in crate::server_infra) async fn run_ticks(
+        self,
+        channel: Endpoint,
+    ) -> Result<(FileLock, TickOutcome)> {
+        let startup = self.startup;
+        Peer::check_pair(startup.runtime, channel.peer)?;
+        let mut events = channel.events()?;
+        let needs_helper = self.helper.is_some();
+        let mut first = Some(self.key);
+        loop {
+            let owner = startup.clone();
+            let initial = first.is_some();
+            let input = first.take();
+            let result = tokio::task::spawn_blocking(move || {
+                owner.tick(input, self.completed_marker, needs_helper)
+            })
+            .await
+            .context("localhost check stopped")
+            .and_then(|r| r);
+            match result {
+                Ok(Tick::Ready(Some(config))) => {
+                    return Ok((self.host, Ok(Some((config, events)))))
+                }
+                Ok(Tick::Ready(None)) => {
+                    send_event(&mut events, startup.runtime, LocalhostEvent::Withdraw).await?;
+                    local_apps::set_local_apps_refusal(&startup.root, None);
+                    return Ok((self.host, Ok(None)));
+                }
+                Err(err) => {
+                    local_apps::set_local_apps_refusal(&startup.root, Some(STOPPED.into()));
+                    if send_event(&mut events, startup.runtime, LocalhostEvent::Refused)
+                        .await
+                        .is_err()
+                    {
+                        // Preserve the original check failure on disconnect.
+                        return Err(err);
+                    }
+                    return Ok((self.host, Err(err)));
+                }
+                Ok(Tick::Pending) if initial => {
+                    send_event(&mut events, startup.runtime, LocalhostEvent::Pending).await?
+                }
+                Ok(Tick::Pending) => {}
+            }
+            tokio::select! {
+                _ = events.read_u8() => anyhow::bail!("localhost channel closed or unexpected input"),
+                _ = tokio::time::sleep(super::super::LOCALHOST_UPDATE_TICK) => {}
+            }
+        }
+    }
+}
+
+async fn send_event(events: &mut UnixStream, runtime: Peer, event: LocalhostEvent) -> Result<()> {
+    let data = serde_json::to_vec(&(runtime, event))?;
+    events.write_u8(data.len().try_into()?).await?;
+    Ok(events.write_all(&data).await?)
 }

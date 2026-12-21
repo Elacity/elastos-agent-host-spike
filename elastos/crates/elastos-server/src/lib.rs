@@ -153,8 +153,8 @@ pub mod room_service;
 pub mod running_executable;
 pub mod runtime;
 pub mod runtime_control;
-#[cfg(all(test, unix, feature = "passphrase-unlock"))]
-#[path = "server_infra/home_startup.rs"]
+#[cfg(all(test, unix))]
+#[path = "server_infra/managed_spend_tests.rs"]
 mod server_infra;
 pub mod setup;
 pub mod shares;
@@ -191,3 +191,14 @@ fn watch_reexec_fixture() {
         assert!(elastos_runtime::provider::child::watch_reexec().unwrap());
     }
 }
+
+// The spend fixture is private to the library test build. Compile the same
+// startup code here so the fixture exercises PreparedStartup::recheck.
+#[cfg(all(test, unix))]
+extern crate self as elastos_server;
+#[cfg(all(test, unix))]
+#[expect(
+    dead_code,
+    reason = "other migration entry points run in the binary suite"
+)]
+mod localhost_file_migration;

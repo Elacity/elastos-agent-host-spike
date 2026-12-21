@@ -1,9 +1,9 @@
 //! Private managed startup. The installer owns the install record and the
 //! inherited socket pair. Home receives the public identity and helper selection.
 use crate::localhost_file_migration::StartupMarker;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
-use elastos_server::host_lock::{start_host_for_agents, FileLock};
+use elastos_server::host_lock::{acquire_host_process_lock, FileLock};
 use elastos_server::managed::{AdmittedIdentity, Peer, Role, StartupRequest, StartupResult};
 pub(super) use localhost::LocalRoots;
 use serde::{de::DeserializeOwned, Serialize};
@@ -118,33 +118,39 @@ impl ManagedStartup {
         self.reply()
     }
 
-    /// Verify the peer before taking the host lock. Its callback runs before
-    /// agent recovery or Auth can create ElastOS.
+    /// Verify the peer before taking the host lock.
     pub(super) fn prepare(self, addr: &str) -> Result<PreparedStartup> {
         self.verify_request()?;
         self.prepare_guarded("gateway", addr)
     }
 
     fn prepare_guarded(self, role: &str, addr: &str) -> Result<PreparedStartup> {
-        let mut marker = None;
-        let host = start_host_for_agents(&self.root, role, addr, |_| {
-            marker = Some(self.checked_marker(None)?.0);
-            Ok(())
-        })?;
+        let host = acquire_host_process_lock(&self.root, role, addr)?;
+        let (marker, _) = self.checked_marker(None)?;
         Ok(PreparedStartup {
             startup: self,
             host,
-            marker: marker.context("missing startup marker decision")?,
+            marker,
         })
     }
 }
 
 impl PreparedStartup {
+    fn recheck(&self) -> Result<(LocalRoots, bool, zeroize::Zeroizing<[u8; 32]>)> {
+        let (marker, key) = self.startup.checked_marker(Some(&self.marker))?;
+        let completed_marker = marker.completed();
+        let roots = self.startup.verify_roots(marker)?;
+        // Spend recovery opens the Auth audit lock and can create its parent.
+        if matches!(roots, LocalRoots::Ready(_)) {
+            self.host.recover_agent_spend();
+        }
+        Ok((roots, completed_marker, key))
+    }
+
     /// Repeat the infrastructure check under the original guard. Only the
     /// public DID crosses the channel. The host keeps the guard for its lifetime.
     pub(super) fn serve_identity(self) -> Result<(FileLock, LocalRoots)> {
-        let (marker, _) = self.startup.checked_marker(Some(&self.marker))?;
-        let roots = self.startup.verify_roots(marker)?;
+        let (roots, ..) = self.recheck()?;
         self.startup.reply()?;
         Ok((self.host, roots))
     }
