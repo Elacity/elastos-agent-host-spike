@@ -31,23 +31,48 @@ fn wait<T>(mut poll: impl FnMut() -> Option<T>) -> T {
 
 #[test]
 fn guest_without_manager() -> anyhow::Result<()> {
-    run(false)
+    run(Launch::Missing)
 }
 
 #[test]
 fn guest_write_is_encrypted_until_detach() -> anyhow::Result<()> {
-    run(true)
+    run(Launch::Standalone)
+}
+
+#[test]
+fn managed_guest_wipes_when_parent_revokes_session() -> anyhow::Result<()> {
+    run(Launch::Managed)
+}
+
+#[test]
+fn signed_guest_runtime_wipes_idle_slot_on_revocation() -> anyhow::Result<()> {
+    run(Launch::Router)
+}
+
+enum Launch {
+    Missing,
+    Router,
+    Standalone,
+    Managed,
 }
 
 // Keep the WAT offsets and the launch fixture together.
-fn run(live: bool) -> anyhow::Result<()> {
+fn run(launch: Launch) -> anyhow::Result<()> {
+    let managed = matches!(launch, Launch::Managed);
     use std::sync::Arc;
     let home = tempfile::tempdir()?;
-    let data = home.path().join(if cfg!(target_os = "macos") {
+    let relative = if cfg!(target_os = "macos") {
         "Library/Application Support/elastos"
     } else {
         ".local/share/elastos"
-    });
+    };
+    let data = home.path().join(relative);
+    let child = data.join("managed-runtimes/home/home");
+    let runtime_data = if managed {
+        child.join(relative)
+    } else {
+        data.clone()
+    };
     fs::create_dir_all(data.join("bin"))?;
     // An inert provider makes fall-through incapable of satisfying the proof.
     fs::write(
@@ -64,18 +89,27 @@ fn run(live: bool) -> anyhow::Result<()> {
     let config = data.join("components.json");
     fs::write(&config, components.to_string())?;
     let cli = |args: &str| {
-        Group(
-            Command::new(env!("CARGO_BIN_EXE_elastos"))
-                .args(args.split_whitespace())
-                .current_dir(home.path())
-                .env_clear()
-                .env("ELASTOS_COMPONENTS_MANIFEST", &config)
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", home.path())
-                .process_group(0)
-                .spawn()
-                .unwrap(),
-        )
+        let mut command = Command::new(env!("CARGO_BIN_EXE_elastos"));
+        command
+            .args(args.split_whitespace())
+            .current_dir(home.path())
+            .env_clear()
+            .env("ELASTOS_COMPONENTS_MANIFEST", &config)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .process_group(0);
+        if managed && args.starts_with("serve ") {
+            let (_, did) = elastos_identity::load_or_create_did(&data).unwrap();
+            command
+                .env("HOME", &child)
+                .env("XDG_DATA_HOME", child.join(".local/share"))
+                .env("ELASTOS_RUNTIME_KIND", "managed-home")
+                .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
+                .env("ELASTOS_CAPSULE_BIN_DIR", data.join("bin"))
+                .env("ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR", &data)
+                .env("ELASTOS_HOME_LAUNCH_TRUSTED_SIGNER_DID", did);
+        }
+        Group(command.spawn().unwrap())
     };
     for args in [
         "config set dev_mode true",
@@ -155,7 +189,7 @@ fn run(live: bool) -> anyhow::Result<()> {
         wat::parse_str(wat)?,
     )?;
     let request = json!({"path":app,"launch_grant":grant});
-    if !live {
+    if matches!(launch, Launch::Missing | Launch::Router) {
         use axum::{Extension, Json};
         use elastos_server::{api::routes, runtime::Runtime};
         return tokio::runtime::Runtime::new()?.block_on(async {
@@ -169,6 +203,9 @@ fn run(live: bool) -> anyhow::Result<()> {
             ));
             rt.configure_capsule_admission(&data, &[], true).await?;
             let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+            if matches!(launch, Launch::Router) {
+                return router_guest(rt, audit, data, request, secret).await;
+            }
             let result = routes::launch_capsule(
                 Extension(rt.clone()),
                 Extension(audit),
@@ -185,6 +222,11 @@ fn run(live: bool) -> anyhow::Result<()> {
             Ok(())
         });
     }
+    if managed {
+        fs::create_dir_all(&runtime_data)?;
+        fs::copy(&config, runtime_data.join("components.json"))?;
+        fs::write(runtime_data.join("config.toml"), "dev_mode = true\n")?;
+    }
     let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut server = cli(&format!("serve -a {addr} --storage-path storage"));
     // A 3 s HTTP request fits inside the 60 s polling deadline.
@@ -197,7 +239,8 @@ fn run(live: bool) -> anyhow::Result<()> {
         assert!(server.0.try_wait().unwrap().is_none());
         client.get(url("health")).send().ok()
     });
-    let coords: Value = serde_json::from_slice(&fs::read(data.join("runtime-coords.json"))?)?;
+    let coords: Value =
+        serde_json::from_slice(&fs::read(runtime_data.join("runtime-coords.json"))?)?;
     let post = |path: &str, token: &str, body: Value| {
         let req = client.post(url(path)).json(&body);
         let response = if token.is_empty() {
@@ -223,7 +266,7 @@ fn run(live: bool) -> anyhow::Result<()> {
     };
     let token = attach();
     let id = post("capsules", &token, request).json::<Value>()?["id"].clone();
-    let root = data.join("enclaves");
+    let root = runtime_data.join("enclaves");
     assert!(root.is_dir(), "guest admission did not create an enclave");
     assert_eq!(fs::read_dir(&root)?.count(), 1);
     let slot = fs::read_dir(&root)?.next().unwrap()?.path();
@@ -256,11 +299,130 @@ fn run(live: bool) -> anyhow::Result<()> {
             .any(|w| w == &secret.as_bytes()[..32]));
     }
     assert!(!data.join("Local/note").exists());
-    for caller in [attach(), token.clone()] {
-        assert_eq!(post("auth/detach", &caller, Value::Null).status(), 204);
-        assert_eq!(slot.exists(), caller != token);
+    if managed {
+        assert!(!runtime_data.join("Local/note").exists());
+        auth::revoke_session_grant(&data, "auth:visitor", auth::now_ts())?;
+        wait(|| (!slot.exists()).then_some(()));
+        assert_eq!(
+            client
+                .get(url("capability/pending"))
+                .bearer_auth(&token)
+                .send()?
+                .status(),
+            401
+        );
+    } else {
+        for caller in [attach(), token.clone()] {
+            assert_eq!(post("auth/detach", &caller, Value::Null).status(), 204);
+            assert_eq!(slot.exists(), caller != token);
+        }
     }
     assert_eq!(held.metadata()?.len(), 0);
     assert!(client.get(url("health")).send()?.status().is_success());
     Ok(())
+}
+
+// Drive the same bearer middleware, signed launch and Component worker without a TCP listener.
+async fn router_guest(
+    rt: std::sync::Arc<elastos_server::runtime::Runtime>,
+    audit: std::sync::Arc<elastos_runtime::primitives::audit::AuditLog>,
+    data: std::path::PathBuf,
+    request: Value,
+    secret: String,
+) -> anyhow::Result<()> {
+    use axum::{body::Body, http::Request, Extension};
+    use elastos_runtime::{
+        capability::{
+            pending::GrantDuration, CapabilityManager, CapabilityStore, PendingRequestStore,
+            TokenConstraints,
+        },
+        primitives::metrics::MetricsManager,
+        provider::ProviderRegistry,
+        session::{SessionRegistry, SessionType},
+    };
+    use elastos_server::api::{
+        middleware::{auth_middleware, ApiState},
+        routes,
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
+    let host = elastos_server::enclave::start_host_enclaves(&data).unwrap();
+    assert!(rt.enclaves.set(host.manager.clone()).is_ok());
+    let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+    let shell = sessions.create_session(SessionType::Shell, None).await;
+    let manager = Arc::new(CapabilityManager::new(
+        Arc::new(CapabilityStore::new()),
+        audit.clone(),
+        Arc::new(MetricsManager::new()),
+    ));
+    let pending = Arc::new(PendingRequestStore::new(audit.clone()));
+    rt.set_provider_registry(
+        Arc::new(ProviderRegistry::new()),
+        manager.clone(),
+        pending.clone(),
+        data.clone(),
+    )
+    .await;
+    let router = axum::Router::new()
+        .route("/api/capsules", axum::routing::post(routes::launch_capsule))
+        .layer(Extension(rt.clone()))
+        .layer(Extension(audit))
+        .layer(Extension(Some(data.clone())))
+        .layer(axum::middleware::from_fn_with_state(
+            ApiState {
+                session_registry: sessions.clone(),
+            },
+            auth_middleware,
+        ));
+    let req = Request::post("/api/capsules")
+        .header("authorization", format!("Bearer {}", shell.token))
+        .header("content-type", "application/json")
+        .body(Body::from(request.to_string()))?;
+    // One 30 s deadline covers launch, one write and the 1 s idle check.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let response = router.oneshot(req).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        assert!(
+            status.is_success(),
+            "{status} {}",
+            String::from_utf8_lossy(&body)
+        );
+        let launched: Value = serde_json::from_slice(&body)?;
+        let id = launched["id"].as_str().unwrap();
+        let ask = loop {
+            if let Some(ask) = pending.list_session_pending(id).await.pop() {
+                break ask;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let token = manager.grant(
+            id,
+            ask.resource,
+            ask.action,
+            TokenConstraints::default(),
+            None,
+        );
+        pending
+            .grant_request(ask.id.as_str(), token.clone(), GrantDuration::Session)
+            .await
+            .unwrap();
+        let slot = fs::read_dir(data.join("enclaves"))?.next().unwrap()?.path();
+        let file = slot.join("note");
+        while !file.try_exists()? {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let held = fs::File::open(&file)?;
+        let raw = fs::read(&file)?;
+        assert!(raw.starts_with(b"ELENCF01\x01") && raw.len() == secret.len() + 37);
+        assert!(!raw.windows(32).any(|w| w == &secret.as_bytes()[..32]));
+        auth::revoke_session_grant(&data, "auth:visitor", auth::now_ts())?;
+        while slot.try_exists()? || manager.can_still_validate(&token).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(held.metadata()?.len(), 0);
+        assert!(sessions.validate_token(&shell.token).await.is_some());
+        Ok(())
+    })
+    .await?
 }

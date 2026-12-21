@@ -38,16 +38,17 @@ pub async fn run_serve(
         .ok()
         .as_deref()
         == Some("1");
-    // The managed runtime does not take this lock and does not heal.
+    // The child owns only its own data root. Recover abandoned slots under
+    // that root's host lock. The gateway still owns agent healing.
     let _host_guard = if subordinate_host {
-        None
+        elastos_server::host_lock::acquire_host_process_lock(&data_dir, "serve", &addr)?
     } else {
-        Some(elastos_server::host_lock::start_host_for_agents(
+        elastos_server::host_lock::start_host_for_agents(
             &data_dir,
             "serve",
             &addr,
             crate::localhost_file_migration::prepare_localhost_files,
-        )?)
+        )?
     };
     if !subordinate_host {
         // This watch follows the signed install, even when the Runtime starts from a copy.
@@ -56,11 +57,7 @@ pub async fn run_serve(
         elastos_server::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "serve");
     }
     // Drop the enclave guard before the host lock on every serve exit.
-    let enclaves = if subordinate_host {
-        None
-    } else {
-        enclave::start_host_enclaves(&data_dir)
-    };
+    let enclaves = enclave::start_host_enclaves(&data_dir);
     #[cfg(all(
         test,
         not(elastos_unsupported_os_check),

@@ -1248,7 +1248,11 @@ fn internal_shell_launch_grant_principal<T>(
     )?;
     let selection = check(&required)?;
     Ok((
-        crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
+        crate::resource_bridge::BridgePrincipal::from_grant(
+            &required.grant,
+            required.context.session_id(),
+            required.context.grant_id(),
+        ),
         selection,
     ))
 }
@@ -1273,7 +1277,11 @@ pub(crate) fn require_internal_shell_agent_launch_grant(
         anyhow::bail!("agent launch grant binding mismatch");
     }
     Ok((
-        crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
+        crate::resource_bridge::BridgePrincipal::from_grant(
+            &required.grant,
+            required.context.session_id(),
+            required.context.grant_id(),
+        ),
         required.launch_id,
         required.expires_at,
     ))

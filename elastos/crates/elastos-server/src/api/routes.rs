@@ -681,7 +681,7 @@ pub async fn launch_capsule(
     if let (Some(p), Some(home)) = (&launcher, &data_dir) {
         let denied = |e: anyhow::Error| (StatusCode::FORBIDDEN, e.to_string());
         if p.foreign(home).map_err(denied)? {
-            crate::enclave::bridge::Guest::open(runtime.enclaves.get(), home).map_err(denied)?;
+            crate::enclave::bridge::Guest::open(runtime.enclaves.get(), home, p).map_err(denied)?;
         }
     }
     if document_uri.is_none() && grant_name.as_deref() == Some("documents") {
@@ -1151,6 +1151,12 @@ fn capsule_stop_response(
 ) -> axum::response::Response {
     let status = if decision.stopping {
         StatusCode::ACCEPTED
+    } else if status_text == crate::runtime::CAPSULE_FAILED
+        && cause
+            .as_deref()
+            .is_some_and(|s| s.ends_with(crate::runtime::GUEST_WIPE_FAILED))
+    {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
     };

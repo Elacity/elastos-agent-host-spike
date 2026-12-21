@@ -25,6 +25,8 @@ pub struct HostEnclaves {
 /// let _ = elastos_server::enclave::published_host_enclaves();
 /// ```
 pub fn start_host_enclaves(data_dir: &Path) -> Option<HostEnclaves> {
+    let auth = crate::api::gateway::home_launch_auth_data_dir(data_dir);
+    crate::host_trust::capture_at_startup(&auth);
     match EnclaveManager::new(data_dir) {
         Ok(manager) => Some(HostEnclaves {
             manager: Arc::new(manager),

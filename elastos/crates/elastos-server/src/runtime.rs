@@ -1285,7 +1285,9 @@ impl InstanceAuthority {
     }
 }
 
-/// Settle one instance. `None` revokes nothing and reports success. `Some`
+pub(crate) const GUEST_WIPE_FAILED: &str = "guest storage wipe failed";
+
+/// Settle one instance. Close the slot even without an authority. `Some`
 /// closes that instance's pending plans, revokes its one-use plan token, and
 /// revokes the grants in its store. `guests` hears each revoked grant.
 async fn settle_instance_authority(
@@ -1295,10 +1297,11 @@ async fn settle_instance_authority(
     guests: Option<&elastos_compute::providers::ComponentProvider>,
     slot: Option<&crate::enclave::bridge::Guest>,
 ) -> std::result::Result<(), String> {
-    if slot.is_some_and(|g| g.close().is_err()) {
-        tracing::error!("Guest storage wipe failed");
+    let wipe_failed = slot.is_some_and(|g| g.close().is_err());
+    if let Some(guest) = slot {
+        guest.release_managed_shell().await;
     }
-    match authority {
+    let revoked = match authority {
         Some(authority) => {
             let _ = crate::api::gateway::close_instance_plans(
                 &authority.data_dir,
@@ -1323,6 +1326,12 @@ async fn settle_instance_authority(
             .await
         }
         None => Ok(()),
+    }
+    .map_err(|error| format!("revocation not saved: {error}"));
+    match (revoked, wipe_failed) {
+        (result, false) => result,
+        (Ok(()), true) => Err(GUEST_WIPE_FAILED.into()),
+        (Err(error), true) => Err(format!("{error}; {GUEST_WIPE_FAILED}")),
     }
 }
 
@@ -2235,10 +2244,7 @@ impl ActivationContextHeld {
                 .await;
                 let ended = match settled {
                     Ok(()) => (status.to_string(), cause.to_string()),
-                    Err(error) => (
-                        CAPSULE_FAILED.to_string(),
-                        format!("{cause}; revocation not saved: {error}"),
-                    ),
+                    Err(error) => (CAPSULE_FAILED.to_string(), format!("{cause}; {error}")),
                 };
                 self.settled = Some(ended.clone());
                 ended
@@ -6318,10 +6324,8 @@ impl Runtime {
             ActivationContextHeld::new(self, handle, component.clone(), carried.take())
         });
         // Published before revalidation: detach either sees this slot or won already.
-        if held.as_ref().is_some_and(|h| h.stop.flag.guest.is_some()) {
-            let (sessions, shell) =
-                crate::enclave::bridge::CALLER.with(|(r, s, _)| (r.clone(), s.clone()));
-            if sessions.validate_token(&shell.token).await.is_none() {
+        if let Some(guest) = held.as_ref().and_then(|h| h.stop.flag.guest.as_ref()) {
+            if !guest.attached().await {
                 return Err(ElastosError::InvalidManifest("Guest session ended.".into()));
             }
         }
@@ -6694,7 +6698,20 @@ impl Runtime {
                     }
                     #[cfg(all(test, unix))]
                     pause_watch(&held.plant_key, "outcome").await;
-                    Ok(activation.ended().await)
+                    if let Some(guest) = &held.stop.flag.guest {
+                        tokio::select! {
+                            outcome = activation.ended() => Ok(outcome),
+                            () = guest.wait_for_session_end() => {
+                                let ticket = OpenStop::stage(&held.stop, "Guest session ended.");
+                                if held.component.stop(&handle).await.is_ok() {
+                                    ticket.commit();
+                                }
+                                Ok(activation.ended().await)
+                            }
+                        }
+                    } else {
+                        Ok(activation.ended().await)
+                    }
                 }
                 Err(err) => Err(err),
             };
@@ -8530,6 +8547,71 @@ pub(crate) mod tests {
         let runtime =
             Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
         (runtime, component)
+    }
+
+    #[cfg(all(
+        unix,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn guest_stop_reports_failed_wipe() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (runtime, component) = rt.block_on(retention_runtime(&dir));
+        crate::enclave::bridge::tests::with_guest(|home| {
+            rt.block_on(async {
+                let (mut held, id) = retained_activation(&runtime, component, "guest-stop").await;
+                let ctx = crate::resource_bridge::tests::plan_wait_bridge_for_test(
+                    home, "visitor", &id, &id,
+                );
+                use elastos_runtime::{
+                    capability::{Action, ResourceId},
+                    session::SessionId,
+                };
+                let resource = ResourceId::new("localhost://Local/note");
+                let session = SessionId::from_string(&id);
+                let pending = ctx.pending_store;
+                let manager = ctx.capability_manager;
+                let ask = pending
+                    .create_request(session, resource.clone(), Action::Write)
+                    .await;
+                let token = manager.grant(&id, resource, ask.action, Default::default(), None);
+                pending
+                    .grant_request(ask.id.as_str(), token.clone(), GrantDuration::Session)
+                    .await
+                    .unwrap();
+                held.authority = Some(InstanceAuthority {
+                    pending_store: pending,
+                    capability_manager: manager.clone(),
+                    data_dir: home.into(),
+                    persist_revocations: true,
+                });
+                let slot = std::fs::read_dir(home.join("enclaves"))?
+                    .next()
+                    .unwrap()?
+                    .path();
+                std::fs::rename(slot, home.join("moved"))?;
+                held.end_instance(CAPSULE_STOPPED, "user").await;
+                assert!(!manager.can_still_validate(&token).await);
+                let ended = runtime.get_capsule(&id).await.unwrap();
+                assert_eq!(ended.status, CAPSULE_FAILED);
+                assert_eq!(
+                    ended.cause.as_deref(),
+                    Some("user; guest storage wipe failed")
+                );
+                assert!(ended.ended_at.is_some());
+                use axum::{extract::Path, http::StatusCode, Extension};
+                let runtime = Extension(Arc::new(runtime));
+                let response =
+                    crate::api::routes::stop_capsule(runtime, Path(id), Default::default()).await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                Ok(())
+            })
+        })
     }
 
     /// Registers an entry as a start does and makes its context, with

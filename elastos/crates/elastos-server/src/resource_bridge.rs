@@ -280,15 +280,33 @@ fn launch_response(
 /// a `String` to `BridgeContext::principal_id` (supervisor.rs and runtime.rs),
 /// and inside the witness modules' single pinned construction literals.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BridgePrincipal(String);
+pub struct BridgePrincipal(String, Option<(String, String)>);
 
 impl BridgePrincipal {
-    pub(crate) fn from_grant(grant: &crate::api::gateway::VerifiedLaunchGrant) -> Self {
-        Self(grant.principal_id().to_string())
+    pub(crate) fn from_grant(
+        grant: &crate::api::gateway::VerifiedLaunchGrant,
+        session: &str,
+        grant_id: &str,
+    ) -> Self {
+        Self(
+            grant.principal_id().to_string(),
+            Some((session.into(), grant_id.into())),
+        )
+    }
+
+    // Only the verified launch supplies this binding. A new grant for the same person
+    // cannot keep the previous guest's files alive.
+    pub(crate) fn guest_session_active(&self, auth: &Path) -> bool {
+        let now = crate::auth::now_ts();
+        now != 0
+            && self.1.as_ref().is_some_and(|(session, id)| {
+                crate::auth::load_active_session_grant(auth, session, now)
+                    .is_ok_and(|g| g.grant_id == *id && self.same_id(&g.principal_id))
+            })
     }
 
     pub(crate) fn from_admission(admission: &crate::agent_admission::AdmissionContext) -> Self {
-        Self(admission.actor().to_string())
+        Self(admission.actor().to_string(), None)
     }
 
     pub(crate) fn foreign(&self, home: &Path) -> anyhow::Result<bool> {
@@ -328,7 +346,7 @@ impl BridgePrincipal {
 
     #[cfg(test)]
     pub(crate) fn for_test(id: &str) -> Self {
-        Self(id.to_string())
+        Self(id.to_string(), None)
     }
 }
 
@@ -3096,6 +3114,15 @@ async fn dispatch_admitted_effect(
     }
 
     if dispatch.scheme == "assistant" {
+        if bridge_ctx.stop.as_ref().is_some_and(|s| s.guest.is_some()) {
+            let message = if dispatch.operation == "put" {
+                "Guests cannot save the Assistant workspace."
+            } else {
+                "Guests cannot read the saved Assistant workspace."
+            };
+            let refusal = resource_error_response("denied", message);
+            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
+        }
         let put = (dispatch.operation == "put").then(|| dispatch.request.take());
         let (outcome, response) = match crate::api::gateway::GatewayState::bus_assistant_workspace(
             bridge_ctx.data_dir.as_deref(),
