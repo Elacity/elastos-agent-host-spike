@@ -2496,14 +2496,13 @@ async fn serve_resource_connection(stream: tokio::net::UnixStream, ctx: Option<B
     let mut reader = BufReader::new(reader);
 
     let mut frame = Vec::new();
-    // An idle guest can wait between requests. Once its first byte arrives
-    // the whole frame, including LF, has 10 seconds.
-    while let Ok(bytes) = reader.fill_buf().await {
+    // Only a started frame has a deadline. Idle guests can wait between requests.
+    let log_read = |e: &std::io::Error| tracing::debug!("Resource bridge read error: {e}");
+    while let Ok(bytes) = reader.fill_buf().await.inspect_err(log_read) {
         if bytes.is_empty() {
             break;
         }
         frame.clear();
-        frame.reserve_exact(MAX_RESOURCE_FRAME_BYTES + 1);
         let mut limited = (&mut reader).take(MAX_RESOURCE_FRAME_BYTES as u64 + 1);
         let read = limited.read_until(b'\n', &mut frame);
         let refusal = match tokio::time::timeout(Duration::from_secs(10), read).await {
@@ -2513,7 +2512,7 @@ async fn serve_resource_connection(stream: tokio::net::UnixStream, ctx: Option<B
                 "Resource frame exceeded 10 seconds",
             )),
             Ok(Err(e)) => {
-                tracing::debug!("Resource bridge read error: {}", e);
+                log_read(&e);
                 break;
             }
             Ok(Ok(n)) if n > MAX_RESOURCE_FRAME_BYTES => Some(request_too_large_envelope()),
@@ -2554,6 +2553,7 @@ async fn serve_resource_connection(stream: tokio::net::UnixStream, ctx: Option<B
                 break;
             }
         } else {
+            tracing::debug!("Resource bridge closed on invalid UTF-8");
             break;
         }
     }
@@ -9734,36 +9734,58 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    async fn socket_reply(input: &[u8], seconds: u64, eof: bool) -> serde_json::Value {
-        let (stream, guest) = tokio::net::UnixStream::pair().unwrap();
-        let mut socket = BufReader::new(stream);
+    async fn socket_reply(input: &[u8], eof: bool, idle: bool) -> Option<serde_json::Value> {
+        use tokio::time::{pause, resume, timeout};
+        let (socket, guest) = tokio::net::UnixStream::pair().unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let mut lines = BufReader::new(reader).lines();
         let exchange = async {
-            socket.get_mut().write_all(input).await.unwrap();
-            if eof {
-                socket.get_mut().shutdown().await.unwrap();
+            if idle {
+                for id in [1, 2] {
+                    let ping = format!("{{\"id\":{id},\"request\":{{\"type\":\"ping\"}}}}\n");
+                    let sent = writer.write_all(ping.as_bytes()).await;
+                    assert!(sent.is_ok(), "guest disconnected before ping {id}");
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let pong: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(pong["id"], id);
+                    assert_eq!(pong["response"]["type"], "pong");
+                    if id == 1 {
+                        pause();
+                        tokio::time::sleep(Duration::from_secs(11)).await;
+                        resume();
+                    }
+                }
             }
-            let mut line = String::new();
-            socket.read_line(&mut line).await.unwrap();
-            let reply = serde_json::from_str(&line).unwrap();
-            assert_eq!(socket.read_line(&mut line).await.unwrap(), 0);
-            reply
+            let start = Instant::now();
+            writer.write_all(input).await.unwrap();
+            if eof {
+                writer.shutdown().await.unwrap();
+            }
+            let reply = lines.next_line().await.unwrap();
+            if idle {
+                assert!(start.elapsed() >= Duration::from_secs(10));
+            }
+            assert_eq!(lines.next_line().await.unwrap(), None);
+            reply.map(|line| serde_json::from_str(&line).unwrap())
         };
-        let result = tokio::time::timeout(Duration::from_secs(seconds), async {
-            let (reply, ()) = tokio::join!(exchange, serve_resource_connection(guest, None));
-            reply
-        })
-        .await;
-        assert!(result.is_ok(), "bridge waited for a newline");
-        result.unwrap()
+        // 11 s idle + 10 s for the started frame + 3 s I/O. Other cases only need I/O.
+        let limit = Duration::from_secs(if idle { 24 } else { 3 });
+        let session = futures_util::future::join(exchange, serve_resource_connection(guest, None));
+        let result = timeout(limit, session).await;
+        result.expect("bridge waited for a newline").0
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn wire_u05_socket_times_out_partial_frame() {
-        // 10 s to finish a started frame, 13 s for the test including I/O.
-        let start = Instant::now();
-        let reply = socket_reply(b"{", 13, false).await;
-        assert!(start.elapsed() >= Duration::from_secs(10));
+    async fn wire_u05_socket_stops_on_invalid_utf8() {
+        let input = b"\xff\n{\"id\":1,\"request\":{\"type\":\"ping\"}}\n";
+        assert_eq!(socket_reply(input, true, false).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_keeps_idle_guest() {
+        let reply = socket_reply(b"{", false, true).await.unwrap();
         assert_eq!(reply["response"]["code"], "request_timeout");
     }
 
@@ -9771,7 +9793,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn wire_u05_socket_refuses_without_newline() {
         let input = vec![b'x'; MAX_RESOURCE_FRAME_BYTES + 1];
-        let reply = socket_reply(&input, 3, false).await;
+        let reply = socket_reply(&input, false, false).await.unwrap();
         assert_eq!(reply["response"]["code"], "request_too_large");
     }
 
@@ -9779,7 +9801,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn wire_u05_socket_refuses_partial_request() {
         let ping = br#"{"id":3,"request":{"type":"ping"}}"#;
-        let reply = socket_reply(ping, 3, true).await;
+        let reply = socket_reply(ping, true, false).await.unwrap();
         assert_eq!(reply["response"]["code"], "incomplete_request");
     }
 
@@ -9789,7 +9811,7 @@ pub(crate) mod tests {
         let mut ping = br#"{"id":7,"request":{"type":"ping"}}"#.to_vec();
         ping.resize(MAX_RESOURCE_FRAME_BYTES - 1, b' ');
         ping.push(b'\n');
-        let reply = socket_reply(&ping, 3, true).await;
+        let reply = socket_reply(&ping, true, false).await.unwrap();
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["response"]["type"], "pong");
     }

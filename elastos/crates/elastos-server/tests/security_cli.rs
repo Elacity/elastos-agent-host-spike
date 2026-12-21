@@ -45,26 +45,18 @@ mod loopback {
 
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let path = home.path().to_owned();
-        std::fs::write(
-            path.join("capsule.json"),
-            json!({
-                "schema":"elastos.capsule/v1","name":"frame-test","version":"0.1.0",
-                "role":"app","type":"microvm","entrypoint":"rootfs.ext4"
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let manifest = json!({
+            "schema":"elastos.capsule/v1","name":"frame-test","version":"0.1.0",
+            "role":"app","type":"microvm","entrypoint":"rootfs.ext4"
+        });
+        std::fs::write(path.join("capsule.json"), manifest.to_string()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let coords = path.join("runtime-coords.json");
-        std::fs::write(
-            &coords,
-            json!({
-                "api_url":format!("http://{}",listener.local_addr().unwrap()),
-                "attach_secret":"fixture","pid":std::process::id(),"runtime_kind":"operator"
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let runtime = json!({
+            "api_url":format!("http://{}",listener.local_addr().unwrap()),
+            "attach_secret":"fixture","pid":std::process::id(),"runtime_kind":"operator"
+        });
+        std::fs::write(&coords, runtime.to_string()).unwrap();
         let socket = path.join("console");
         let launch = move |Json(body): Json<Value>| async move {
             assert_eq!(body["name"], "frame-test");
@@ -74,36 +66,24 @@ mod loopback {
                 .unwrap();
             let mut guest = tokio::net::UnixStream::connect(socket).await.unwrap();
             guest.write_all(&vec![b'x'; 1_048_577]).await.unwrap();
-            let mut reply = String::new();
-            let mut reader = BufReader::new(guest);
-            // The 3 s wait detects a reader waiting for LF. The outer 15 s
-            // includes CLI startup, attach and the launch response.
-            let read =
-                tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut reply)).await;
+            // 3 s to detect a wait for LF, 15 s overall including CLI startup and attach.
+            let mut lines = BufReader::new(guest).lines();
+            let read = tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await;
             let code = match read {
-                Ok(Ok(_)) => {
-                    serde_json::from_str::<Value>(&reply).unwrap()["response"]["code"].clone()
+                Ok(Ok(Some(line))) => {
+                    serde_json::from_str::<Value>(&line).unwrap()["response"]["code"].clone()
                 }
                 _ => json!("missing bridge reply"),
             };
             Json(json!({"status":"error","error":code}))
         };
+        let plan = Json(json!({"status":"ok","capsules":["frame-test"],"externals":[]}));
+        let ensure = Json(json!({"status":"ok","path":path}));
         let api = Router::new()
-            .route("/api/health", get(|| async { "ok" }))
-            .route(
-                "/api/auth/attach",
-                post(|| async { Json(json!({"token":"fixture"})) }),
-            )
-            .route(
-                "/api/supervisor/resolve-plan",
-                post(|| async {
-                    Json(json!({"status":"ok","capsules":["frame-test"],"externals":[]}))
-                }),
-            )
-            .route(
-                "/api/supervisor/ensure-capsule",
-                post(move || async move { Json(json!({"status":"ok","path":path})) }),
-            )
+            .route("/api/health", get("ok"))
+            .route("/api/auth/attach", post(Json(json!({"token":"fixture"}))))
+            .route("/api/supervisor/resolve-plan", post(plan))
+            .route("/api/supervisor/ensure-capsule", post(ensure))
             .route("/api/supervisor/launch-capsule", post(launch));
         let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
         let mut child = Command::new(env!("CARGO_BIN_EXE_elastos"))
