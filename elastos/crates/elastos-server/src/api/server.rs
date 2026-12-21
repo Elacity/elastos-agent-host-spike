@@ -152,6 +152,7 @@ impl HostHelperChild {
         }
     }
 
+    /// Request shutdown. The owner then calls [`Self::wait`] to confirm exit.
     pub fn kill(&mut self) -> std::io::Result<()> {
         match self {
             Self::Std(child) => child.kill(),
@@ -163,7 +164,9 @@ impl HostHelperChild {
         }
     }
 
-    /// Observe the exit status. Call `kill` first when the helper should stop.
+    /// Observe the exit status without requesting shutdown. A confined helper
+    /// can still be running when the five-second wait expires. To stop it,
+    /// call [`Self::kill`] before waiting, as [`HostHelperProcess`] does on drop.
     pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         match self {
             Self::Std(child) => child.wait(),

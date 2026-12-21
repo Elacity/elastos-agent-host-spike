@@ -20,6 +20,9 @@ pub enum NetworkPolicy {
 #[derive(Clone, Debug)]
 pub struct HelperPlan {
     pub read_only: Vec<PathBuf>,
+    /// Runtime checks the pinned directories at admission and again before launch.
+    /// Only the owner may have write permission. Mode 0755 passes this check.
+    /// Local Exit separately requires 0700 for its private relay directory.
     pub read_write: Vec<PathBuf>,
     pub sockets: Vec<PathBuf>,
     pub network: NetworkPolicy,
