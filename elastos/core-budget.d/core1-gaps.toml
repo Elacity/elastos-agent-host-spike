@@ -1,2 +1,2 @@
-delta = 67
-reason = "CORE-1 G2b (#2172, 5 lines) verifies a manifest whose signing text holds dependency CIDs with the Runtime's own trusted keys; G3b (#2170, 62 lines) rechecks the chain release before a replacement starts"
+delta = 80
+reason = "CORE-1 G2b (#2172, 5 lines) verifies a manifest whose signing text holds dependency CIDs with the Runtime's own trusted keys; G3b (#2170, 62 lines) rechecks the chain release before a replacement starts; 13 lines copy a checked companion program beside the provider that starts it"

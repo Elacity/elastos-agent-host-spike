@@ -431,8 +431,9 @@ pub struct CheckedExecutable {
     companions: Vec<(&'static str, CheckedExecutable)>,
     home_data_dir: Option<PathBuf>,
     chain_restart_check: Option<ChainRestartCheck>,
-    /// An approved bundle provider sets this. On Linux that executable is
-    /// copied into a private slot even when the staged file is executable.
+    /// An approved bundle provider sets this, and so does a provider with
+    /// companions. On Linux that executable is copied into a private slot even
+    /// when the staged file is executable.
     /// Every other provider leaves it unset and keeps the verified inode.
     private_copy_required: bool,
 }
@@ -545,6 +546,8 @@ impl CheckedExecutable {
     /// provider, so the provider never starts a program Runtime did not check.
     pub fn with_companion(mut self, name: &'static str, program: CheckedExecutable) -> Self {
         self.companions.push((name, program));
+        // The provider finds its companions in the private copy's directory.
+        self.private_copy_required = true;
         self
     }
 
@@ -680,11 +683,10 @@ impl CheckedExecutable {
         let mut file = self.open_verified()?;
         // An approved bundle asks for a private copy even when its slot is
         // already executable, so a same-uid chmod cannot fexecve the live
-        // inode. A provider with companions needs the copy's directory to find
-        // them. Every other Linux provider keeps the verified inode and lets
-        // the kernel enforce its execute permissions.
+        // inode. Every other Linux provider keeps the verified inode and
+        // lets the kernel enforce its execute permissions.
         #[cfg(target_os = "linux")]
-        if !self.private_copy_required && self.companions.is_empty() {
+        if !self.private_copy_required {
             return Self::linux_prepared(file, None, None);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -1,0 +1,738 @@
+//! CORE-1 acceptance on the built `elastos` program in an installed Home.
+//!
+//! One Home holds a signed release: a component and a page that both need the
+//! capsule `dep`, and `ipfs-provider`, which starts the release's `kubo`. Every
+//! route below is first admitted. Then one byte is changed, the publisher is replaced
+//! by an unknown one, or a dependency is removed, and the same command must
+//! refuse, name the reason and start or store nothing.
+
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use elastos_runtime::signature::SigningKey;
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+
+const LIMIT: Duration = Duration::from_secs(120);
+
+fn hex_sha(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn raw_cid(bytes: &[u8]) -> String {
+    let hash = cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap();
+    cid::Cid::new_v1(0x55, hash).to_string()
+}
+
+fn signed(key: &SigningKey, domain: &str, payload: &Value) -> Value {
+    let (signature, signer_did) = elastos_server::crypto::domain_separated_sign(
+        key,
+        domain,
+        &serde_json::to_vec(payload).unwrap(),
+    );
+    json!({"payload": payload, "signature": signature, "signer_did": signer_did})
+}
+
+fn write(path: &Path, bytes: &[u8], mode: u32) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = fs::remove_file(path);
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn component() -> Vec<u8> {
+    wat::parse_str(
+        r#"(component
+          (import "elastos:bus/types@1.0.0" (instance $types
+            (type $error (variant
+              (case "denied" string) (case "not-found" string) (case "invalid" string)
+              (case "unavailable" string) (case "timeout" string) (case "internal" string)))
+            (export "bus-error" (type (eq $error)))))
+          (alias export $types "bus-error" (type $bus-error))
+          (core module $m
+            (memory (export "memory") 1)
+            (func (export "run") (result i32) (i32.const 0)))
+          (core instance $i (instantiate $m))
+          (func $run (result (result (error $bus-error)))
+            (canon lift (core func $i "run") (memory $i "memory")))
+          (instance $lifecycle (export "run" (func $run)))
+          (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#,
+    )
+    .unwrap()
+}
+
+type Files = BTreeMap<&'static str, Vec<u8>>;
+
+fn app(name: &str, requires: &[&str]) -> Files {
+    let manifest = json!({
+        "schema": "elastos.capsule/v1", "name": name, "version": "0.1.0",
+        "role": "app", "type": "wasm", "runtime_abi": "elastos.component/v1",
+        "bus_contract": "elastos:bus@v1",
+        "wit_world_sha256": elastos_common::elastos_bus_v1_wit_sha256(),
+        "execution": "component", "projections": ["cli"], "entrypoint": "app.component.wasm",
+        "requires": requires.iter().map(|name| json!({"name": name, "kind": "capsule"})).collect::<Vec<_>>(),
+    });
+    Files::from([
+        ("capsule.json", serde_json::to_vec(&manifest).unwrap()),
+        ("app.component.wasm", component()),
+    ])
+}
+
+fn content(name: &str, entrypoint: &'static str, bytes: &[u8], requires: &[&str]) -> Files {
+    let manifest = json!({
+        "schema": "elastos.capsule/v1", "name": name, "version": "0.1.0",
+        "role": "content", "type": "data", "projections": ["content"], "entrypoint": entrypoint,
+        "requires": requires.iter().map(|name| json!({"name": name, "kind": "capsule"})).collect::<Vec<_>>(),
+    });
+    Files::from([
+        ("capsule.json", serde_json::to_vec(&manifest).unwrap()),
+        (entrypoint, bytes.to_vec()),
+    ])
+}
+
+/// An installed Home whose release `publisher` signed.
+struct Home {
+    dir: tempfile::TempDir,
+    data: PathBuf,
+    program: PathBuf,
+    publisher: SigningKey,
+    stranger: SigningKey,
+    cids: BTreeMap<&'static str, String>,
+}
+
+impl Home {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let program = root.join("elastos");
+        // Cargo can hard-link its output; an installed Runtime has one name.
+        fs::copy(env!("CARGO_BIN_EXE_elastos"), &program).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let data = if cfg!(target_os = "macos") {
+            root.join("Library/Application Support/elastos")
+        } else {
+            root.join("data/elastos")
+        };
+        fs::create_dir_all(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut home = Self {
+            dir,
+            data,
+            program,
+            publisher: SigningKey::from_bytes(&[43; 32]),
+            stranger: SigningKey::from_bytes(&[44; 32]),
+            cids: BTreeMap::new(),
+        };
+        home.install_release();
+        home
+    }
+
+    fn root(&self) -> PathBuf {
+        fs::canonicalize(self.dir.path()).unwrap()
+    }
+
+    fn report(&self) -> PathBuf {
+        self.root().join("provider-report")
+    }
+
+    /// Install one capsule folder as setup does, and return its signed row.
+    fn install(&mut self, name: &'static str, files: &Files, executable: Option<&str>) -> Value {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        for (path, bytes) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("{name}/{path}"), bytes.as_slice())
+                .unwrap();
+        }
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let (sha, cid) = (hex_sha(&archive), raw_cid(&archive));
+        let folder = self.data.join("capsules").join(name);
+        for (path, bytes) in files {
+            write(&folder.join(path), bytes, 0o644);
+        }
+        write(
+            &folder.join(".elastos-cid"),
+            format!("{cid}\n").as_bytes(),
+            0o644,
+        );
+        write(
+            &folder.join(".elastos-artifact-sha256"),
+            format!("{sha}\n").as_bytes(),
+            0o644,
+        );
+        if let Some(executable) = executable {
+            let receipt = format!("{}\n", hex_sha(&files[executable]));
+            write(
+                &folder.join(".elastos-executable-sha256"),
+                receipt.as_bytes(),
+                0o644,
+            );
+        }
+        write(
+            &self.data.join("capsules/.archives").join(&sha),
+            &archive,
+            0o644,
+        );
+        let bundle = elastos_bundle_identity::folder_cid_within(
+            &folder,
+            elastos_bundle_identity::Budget::RELEASE,
+        )
+        .unwrap()
+        .to_string();
+        self.cids.insert(name, bundle);
+        json!({
+            "release_path": format!("{name}.tar.gz"), "extract_path": name,
+            "install_path": format!("capsules/{name}"),
+            "checksum": format!("sha256:{sha}"), "size": archive.len(), "cid": cid,
+        })
+    }
+
+    fn install_release(&mut self) {
+        let platform = elastos_server::setup::detect_platform();
+        let mut external = serde_json::Map::new();
+        for (name, files) in [
+            ("dep", app("dep", &[])),
+            ("member", app("member", &["dep"])),
+            (
+                "page",
+                content("page", "index.html", b"<p>signed page</p>", &["dep"]),
+            ),
+        ] {
+            let row = self.install(name, &files, None);
+            external.insert(name.into(), json!({"platforms": {(&platform): row}}));
+        }
+
+        // kubo has the shape of the shipped row: one program out of a signed
+        // archive, whose whole tree is also the capsule folder `kubo`.
+        let kubo = b"signed kubo".as_slice();
+        let metadata = self.install("kubo", &content("kubo", "ipfs", kubo, &[]), Some("ipfs"));
+        write(&self.data.join("bin/kubo"), kubo, 0o755);
+        let mut row = metadata.clone();
+        row["extract_path"] = json!("kubo/ipfs");
+        row["install_path"] = json!("bin/kubo");
+        external.insert(
+            "kubo".into(),
+            json!({"platforms": {(&platform): row}, "capsule_metadata": {
+                "role": "content", "type": "data", "install_path": "capsules/kubo",
+                "platforms": {(&platform): metadata}}}),
+        );
+
+        // The provider reports its start and the kubo beside its own program.
+        let provider = format!(
+            "#!/bin/sh\nout='{}'\necho started >> \"$out\"\ncat \"$(dirname \"$(readlink -f \"$0\")\")/kubo\" >> \"$out\"\nwhile IFS= read -r _line; do printf '%s\\n' '{{\"status\":\"ok\"}}'; done\n",
+            self.report().display()
+        );
+        write(
+            &self.data.join("bin/ipfs-provider"),
+            provider.as_bytes(),
+            0o755,
+        );
+        external.insert(
+            "ipfs-provider".into(),
+            json!({
+                "provider_runtime": {"role": "provider", "substrate": "native",
+                    "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider",
+                    "provides": "elastos://ipfs/*"},
+                "platforms": {(&platform): {
+                    "release_path": "ipfs-provider", "install_path": "bin/ipfs-provider",
+                    "checksum": format!("sha256:{}", hex_sha(provider.as_bytes())),
+                    "size": provider.len(), "cid": raw_cid(provider.as_bytes()),
+                }}
+            }),
+        );
+        self.publish(&platform, external);
+        let keys = [&self.publisher, &self.stranger]
+            .map(|key| hex::encode(key.verifying_key().to_bytes()));
+        write(
+            &self.data.join("config.toml"),
+            format!("dev_mode = false\ntrusted_keys = {}\n", json!(keys)).as_bytes(),
+            0o600,
+        );
+    }
+
+    fn publish(&self, platform: &str, external: serde_json::Map<String, Value>) {
+        let did = elastos_server::crypto::encode_signing_key_did(&self.publisher);
+        let (mut v1, mut v2) = (Vec::new(), Vec::new());
+        for (name, component) in &external {
+            let row = &component["platforms"][platform];
+            let mut payload = json!({
+                "schema": "elastos.capsule.record/v1", "name": name, "platform": platform,
+                "capsule_version": null, "signer_did": did, "release_path": row["release_path"],
+                "sha256": row["checksum"].as_str().unwrap().trim_start_matches("sha256:"),
+                "size": row["size"], "cid": row["cid"],
+            });
+            v1.push(signed(
+                &self.publisher,
+                "elastos.capsule.record.v1",
+                &payload,
+            ));
+            payload["schema"] = json!("elastos.capsule.record/v2");
+            payload["bundle_cid"] = self
+                .cids
+                .get(name.as_str())
+                .map_or_else(|| row["cid"].clone(), |cid| json!(cid));
+            v2.push(signed(
+                &self.publisher,
+                "elastos.capsule.record.v2",
+                &payload,
+            ));
+        }
+        let components = serde_json::to_vec(&json!({
+            "schema": "elastos.components/v1", "external": external, "capsules": {}, "profiles": {}
+        }))
+        .unwrap();
+        let program = fs::read(&self.program).unwrap();
+        let entry = |bytes: &[u8]| json!({"cid": raw_cid(bytes), "sha256": hex_sha(bytes), "size": bytes.len()});
+        let release = serde_json::to_vec(&signed(
+            &self.publisher,
+            "elastos.release.v1",
+            &json!({
+                "schema": "elastos.release/v1", "version": "0.7.0", "channel": "stable",
+                "platforms": {(elastos_server::update::detect_release_platform()): {
+                    "binary": entry(&program), "components": entry(&components)}},
+                "capsule_records": v1, "capsule_records_v2": v2,
+            }),
+        ))
+        .unwrap();
+        let head = serde_json::to_vec(&signed(
+            &self.publisher,
+            "elastos.release.head.v1",
+            &json!({
+                "schema": "elastos.release.head/v1", "version": "0.7.0", "channel": "stable",
+                "latest_release_cid": raw_cid(&release), "release_sha256": hex_sha(&release),
+            }),
+        ))
+        .unwrap();
+        write(&self.data.join("components.json"), &components, 0o600);
+        write(
+            &elastos_common::localhost::installation_release_head_path(&self.data),
+            &head,
+            0o600,
+        );
+        write(
+            &elastos_common::localhost::installation_release_manifest_path(&self.data),
+            &release,
+            0o600,
+        );
+        fs::set_permissions(
+            self.data.join("installation"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        self.trust(&self.publisher, &raw_cid(&head));
+    }
+
+    /// Name `publisher` as the one whose releases this Home accepts.
+    fn trust(&self, publisher: &SigningKey, head_cid: &str) {
+        let source = elastos_server::sources::TrustedSource {
+            name: "installed".into(),
+            publisher_dids: vec![elastos_server::crypto::encode_signing_key_did(publisher)],
+            channel: "stable".into(),
+            discovery_uri: String::new(),
+            connect_ticket: String::new(),
+            gateways: Vec::new(),
+            install_path: self.program.to_str().unwrap().into(),
+            installed_version: "0.7.0".into(),
+            head_cid: head_cid.into(),
+            publisher_node_id: String::new(),
+            ipns_name: String::new(),
+        };
+        let config = elastos_server::sources::TrustedSourcesConfig {
+            schema: "elastos.trusted-sources/v1".into(),
+            default_source: source.name.clone(),
+            sources: vec![source],
+        };
+        elastos_server::sources::save_trusted_sources(&self.data, &config).unwrap();
+    }
+
+    fn signature(&self, cid: &str, key: &SigningKey) -> Vec<u8> {
+        let (signature, signer_did) = elastos_server::crypto::domain_separated_sign(
+            key,
+            "elastos.capsule.bundle.v1",
+            cid.as_bytes(),
+        );
+        serde_json::to_vec(&json!({
+            "schema": "elastos.capsule.bundle-signature/v1", "cid": cid,
+            "signer_did": signer_did, "signature": signature,
+        }))
+        .unwrap()
+    }
+
+    fn slot_signature(&self, name: &str) -> PathBuf {
+        self.data
+            .join("capsules/by-cid")
+            .join(format!("{}.sig.json", self.cids[name]))
+    }
+
+    fn spawn(&self, args: &[String]) -> Run {
+        let mut child = Command::new(&self.program)
+            .args(args)
+            .env_clear()
+            .env("HOME", self.root())
+            .env("XDG_DATA_HOME", self.root().join("data"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", self.root())
+            .current_dir(self.root())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let read = |mut pipe: Box<dyn std::io::Read + Send>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = pipe.read_to_end(&mut bytes);
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+        };
+        Run {
+            child,
+            stdout: Some(read(Box::new(stdout))),
+            stderr: Some(read(Box::new(stderr))),
+        }
+    }
+}
+
+struct Run {
+    child: Child,
+    stdout: Option<std::thread::JoinHandle<String>>,
+    stderr: Option<std::thread::JoinHandle<String>>,
+}
+
+impl Run {
+    /// Wait for the command to end, or for `ready` to hold and then stop it.
+    /// Returns whether it succeeded and what it printed.
+    fn finish(mut self, ready: impl Fn() -> bool) -> (bool, String) {
+        let deadline = Instant::now() + LIMIT;
+        let ok = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status.success();
+            }
+            if ready() {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        self.stop();
+        let mut text = self.stdout.take().unwrap().join().unwrap();
+        text.push_str(&self.stderr.take().unwrap().join().unwrap());
+        (ok, text)
+    }
+
+    fn stop(&mut self) {
+        let group = -(self.child.id() as i32);
+        // SAFETY: the child leads its own process group.
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        let _ = self.child.wait();
+    }
+}
+
+fn flip(path: &Path) {
+    let mode = fs::metadata(path).unwrap().permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o600)).unwrap();
+    let mut bytes = fs::read(path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Change `path`, run `check`, and put the original back.
+fn with_change(path: &Path, change: impl FnOnce(&Path), check: impl FnOnce()) {
+    let kept = path.with_extension("kept-by-test");
+    if path.is_dir() {
+        let status = Command::new("cp")
+            .arg("-Rp")
+            .args([path, &kept])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    } else if path.exists() {
+        fs::copy(path, &kept).unwrap();
+    }
+    // The copy sits outside every scanned folder.
+    let shelf = tempfile::tempdir().unwrap();
+    let aside = shelf.path().join("kept");
+    if kept.exists() {
+        let status = Command::new("mv").args([&kept, &aside]).status().unwrap();
+        assert!(status.success());
+    }
+    change(path);
+    check();
+    if path.is_dir() {
+        fs::remove_dir_all(path).unwrap();
+    } else {
+        let _ = fs::remove_file(path);
+    }
+    if aside.exists() {
+        let status = Command::new("mv")
+            .args([&aside, &path.to_path_buf()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+fn remove(path: &Path) {
+    if path.is_dir() {
+        fs::remove_dir_all(path).unwrap();
+    } else {
+        fs::remove_file(path).unwrap();
+    }
+}
+
+fn refused((ok, text): (bool, String), route: &str, reasons: &[&str]) {
+    assert!(!ok, "{route} was accepted:\n{text}");
+    assert!(
+        reasons.iter().any(|reason| text.contains(reason)),
+        "{route} refused for another reason than {reasons:?}:\n{text}"
+    );
+}
+
+fn args<const N: usize>(words: [&str; N]) -> Vec<String> {
+    words.map(str::to_owned).to_vec()
+}
+
+/// Installing: a stage stores nothing it did not admit.
+/// Launching: from the store, from a folder.
+#[test]
+fn a_component_is_refused_on_every_install_and_start_route() {
+    let home = Home::new();
+    let store = home.data.join("capsules/by-cid");
+    let folder = home.data.join("capsules/member");
+    let source = home.root().join("offered");
+    let copied = Command::new("cp")
+        .arg("-Rp")
+        .args([&folder, &source])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let cid = home.cids["member"].clone();
+    let offered = home.root().join("offered.sig.json");
+    let stranger = home.root().join("stranger.sig.json");
+    write(&offered, &home.signature(&cid, &home.publisher), 0o600);
+    write(&stranger, &home.signature(&cid, &home.stranger), 0o600);
+    let stage = |signature: &Path| {
+        home.spawn(&args([
+            "stage-bundle",
+            source.to_str().unwrap(),
+            "--signature",
+            signature.to_str().unwrap(),
+        ]))
+        .finish(|| false)
+    };
+    let stored = || fs::read_dir(&store).map_or(0, |entries| entries.count());
+
+    with_change(&source.join("app.component.wasm"), flip, || {
+        refused(
+            stage(&offered),
+            "stage, changed byte",
+            &["bundle_signature_names_another_cid"],
+        );
+    });
+    refused(
+        stage(&stranger),
+        "stage, unknown publisher",
+        &["bundle_signature_not_accepted"],
+    );
+    with_change(&home.data.join("capsules/dep"), remove, || {
+        refused(
+            stage(&offered),
+            "stage, missing dependency",
+            &["bundle_release_bytes"],
+        );
+    });
+    assert_eq!(stored(), 0, "a refused stage stored something");
+    let (ok, text) = stage(&offered);
+    assert!(ok, "the signed member did not stage:\n{text}");
+    assert_eq!(stored(), 2, "one slot and its signature");
+
+    let slot = store.join(&cid).join("app.component.wasm");
+    for (route, command, changed) in [
+        ("run --bundle", args(["run", "--bundle", &cid]), slot),
+        (
+            "run <folder>",
+            args(["run", folder.to_str().unwrap()]),
+            folder.join("app.component.wasm"),
+        ),
+    ] {
+        let run = || home.spawn(&command).finish(|| false);
+        let (ok, text) = run();
+        assert!(
+            ok && text.contains("member"),
+            "{route} did not run:\n{text}"
+        );
+        with_change(&changed, flip, || {
+            refused(
+                run(),
+                &format!("{route}, changed byte"),
+                &["bundle_cid_mismatch", "bundle_missing"],
+            );
+        });
+        with_change(
+            &home.slot_signature("member"),
+            |path| write(path, &home.signature(&cid, &home.stranger), 0o600),
+            || {
+                refused(
+                    run(),
+                    &format!("{route}, unknown publisher"),
+                    &["bundle_signature_not_accepted"],
+                );
+            },
+        );
+        with_change(&home.data.join("capsules/dep"), remove, || {
+            refused(
+                run(),
+                &format!("{route}, missing dependency"),
+                &["(requirement dep)"],
+            );
+        });
+        let (ok, text) = run();
+        assert!(ok, "{route} did not recover:\n{text}");
+    }
+}
+
+/// A page served from its installed folder. This Home has no localhost helper,
+/// so `serve` stops after it admitted the page and before it opens a port. The
+/// control is that admitted line; every refusal comes before it.
+#[test]
+fn a_page_is_refused_before_it_is_served() {
+    const ADMITTED: &str = "Serving web capsule from";
+    let home = Home::new();
+    let folder = home.data.join("capsules/page");
+    let serve = || {
+        home.spawn(&args([
+            "serve",
+            "--capsule",
+            folder.to_str().unwrap(),
+            "--addr",
+            "127.0.0.1:0",
+        ]))
+        .finish(|| false)
+    };
+    let refused = |fault: &str, reasons: &[&str]| {
+        let (ok, text) = serve();
+        assert!(!text.contains(ADMITTED), "{fault} was admitted:\n{text}");
+        refused((ok, text), fault, reasons);
+    };
+    let (_, text) = serve();
+    assert!(
+        text.contains(ADMITTED) && text.contains("localhost-provider"),
+        "the signed page was not admitted:\n{text}"
+    );
+    with_change(&folder.join("index.html"), flip, || {
+        refused("serve, changed byte", &["bundle_cid_mismatch"]);
+    });
+    with_change(
+        &home.slot_signature("page"),
+        |path| {
+            write(
+                path,
+                &home.signature(&home.cids["page"], &home.stranger),
+                0o600,
+            )
+        },
+        || {
+            refused(
+                "serve, unknown publisher",
+                &["bundle_signature_not_accepted"],
+            )
+        },
+    );
+    with_change(&home.data.join("capsules/dep"), remove, || {
+        refused("serve, missing dependency", &["bundle_release_bytes"]);
+    });
+}
+
+/// A native provider, and the release program it starts itself.
+#[test]
+fn a_provider_is_refused_with_its_own_program_or_the_one_it_starts() {
+    let home = Home::new();
+    let report = home.report();
+    let started = || fs::read_to_string(&report).unwrap_or_default();
+    let run = || {
+        let _ = fs::remove_file(&report);
+        home.spawn(&args(["run", "ipfs-provider"]))
+            .finish(|| started().contains("signed kubo"))
+    };
+    let (ok, text) = run();
+    assert!(ok, "the signed provider did not start:\n{text}");
+    assert_eq!(started(), "started\nsigned kubo", "it found another kubo");
+
+    let sources = home.data.join("sources.json");
+    let bin = home.data.join("bin");
+    type Change<'a> = Box<dyn Fn(&Path) + 'a>;
+    let cases: [(&str, PathBuf, Change, &[&str]); 6] = [
+        (
+            "changed provider",
+            bin.join("ipfs-provider"),
+            Box::new(flip),
+            &["checksum", "digest"],
+        ),
+        (
+            "changed kubo",
+            bin.join("kubo"),
+            Box::new(flip),
+            &["kubo was refused"],
+        ),
+        (
+            "missing kubo",
+            bin.join("kubo"),
+            Box::new(remove),
+            &["kubo is not installed"],
+        ),
+        (
+            "changed kubo record",
+            home.data.join("capsules/kubo/ipfs"),
+            Box::new(flip),
+            &["kubo was refused"],
+        ),
+        (
+            "kubo from an unknown publisher",
+            home.slot_signature("kubo"),
+            Box::new(|path| {
+                write(
+                    path,
+                    &home.signature(&home.cids["kubo"], &home.stranger),
+                    0o600,
+                )
+            }),
+            &["bundle_signature_not_accepted"],
+        ),
+        (
+            "release from an unknown publisher",
+            sources,
+            Box::new(|_| home.trust(&home.stranger, "")),
+            &["signature", "signer", "publisher", "trusted"],
+        ),
+    ];
+    for (case, path, change, reasons) in cases {
+        with_change(&path, change, || {
+            refused(run(), case, reasons);
+            assert_eq!(started(), "", "{case}: the provider ran");
+        });
+    }
+    let (ok, text) = run();
+    assert!(ok, "the restored provider did not start:\n{text}");
+}
