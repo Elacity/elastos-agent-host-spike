@@ -13,7 +13,7 @@ use ed25519_dalek::SigningKey;
 use elastos_compute::providers::{ComponentProvider, SEALED_BRIDGE};
 use elastos_storage::providers::LocalFSProvider;
 
-use crate::bundle_admission::tests::{did, file_for, key, sign_by_hand, signed};
+use crate::bundle_admission::tests::{did, file_for, key, sign_by_hand, signed, signed_record};
 use crate::bundle_admission::{
     bundle_signature_path, bundle_slot, BundleRefusal, BUNDLE_MANIFEST_KEYS,
     BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET, PROVIDER_BUNDLE_MANIFEST_KEYS,
@@ -2067,6 +2067,96 @@ async fn a_bundle_with_two_module_records_is_refused_before_it_loads() {
     let folder = home.bundle("one-record", &manifest("one-record"), &with_records(1));
     let cid = home.stage(&folder, &publisher).await;
     assert_eq!(home.run(&cid, None).await.unwrap().0, "one-record");
+}
+
+fn plant_stale_record(home: &Home, publisher: &SigningKey) -> String {
+    let record = signed_record(&wat::parse_str(QUIET_WAT).unwrap(), "member", publisher);
+    // Change the memory size while keeping the program runnable.
+    let changed = wat::parse_str(QUIET_WAT.replace("\"memory\") 1)", "\"memory\") 2)")).unwrap();
+    let bytes = crate::bundle_admission::tests::embed_record(changed, &record);
+    home.plant_slot("member", &manifest("member"), &bytes, publisher)
+}
+
+#[tokio::test]
+async fn start_rechecks_the_module_record_of_an_older_slot() {
+    let publisher = key(53);
+    let home = Home::trusting(&[&publisher]).await;
+    let member = plant_stale_record(&home, &publisher);
+    assert_eq!(
+        home.run(&member, None).await,
+        Err(BundleRefusal::RecordHashMismatch)
+    );
+    let root = manifest_pinning("root", &[("member", &member)]);
+    let cid = home.plant_slot("root", &root, &quiet_component(), &publisher);
+    assert_eq!(
+        home.run(&cid, None).await,
+        Err(under("member", BundleRefusal::RecordHashMismatch))
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+    assert!(home.calls().is_empty());
+}
+
+#[tokio::test]
+async fn resident_start_rechecks_the_external_record_of_an_older_slot() {
+    let publisher = key(53);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let folder = home.bundle(
+        "resident",
+        &v2_manifest("resident", serde_json::json!([])),
+        &bytes,
+    );
+    let record = signed_record(&bytes, "resident", &key(54));
+    fs::write(folder.join("record.json"), record).unwrap();
+    let cid = bundle_cid(&folder).unwrap();
+    let parsed = cid.parse().unwrap();
+    let slot = bundle_slot(&home.data(), &parsed);
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::rename(folder, slot).unwrap();
+    fs::write(
+        bundle_signature_path(&home.data(), &parsed),
+        signed(&cid, &publisher),
+    )
+    .unwrap();
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let result = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), &cid, Some(person))
+        .await;
+    if let Ok((handle, _)) = &result {
+        home.runtime
+            .stop_capsule_by_id(handle.id.as_str())
+            .await
+            .unwrap();
+    }
+    assert_eq!(result.unwrap_err(), BundleRefusal::RecordCreatorMismatch);
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[tokio::test]
+async fn staging_rechecks_an_older_pinned_module_record_before_writes() {
+    let publisher = key(53);
+    let home = Home::trusting(&[&publisher]).await;
+    let member = plant_stale_record(&home, &publisher);
+    let root = manifest_pinning("root", &[("member", &member)]);
+    let folder = home.bundle("root", &root, &quiet_component());
+    let signature = home.dir.path().join("root.sig.json");
+    fs::write(
+        &signature,
+        signed(&bundle_cid(&folder).unwrap(), &publisher),
+    )
+    .unwrap();
+    let before = tree_bytes(&home.data());
+    let result = stage_bundle(&home.runtime, &home.data(), &folder, &signature).await;
+    assert_eq!(
+        result.unwrap_err(),
+        under("member", BundleRefusal::RecordHashMismatch)
+    );
+    assert_eq!(tree_bytes(&home.data()), before);
 }
 
 /// R-old-cid, the store's half: a CID the store has no slot for is
