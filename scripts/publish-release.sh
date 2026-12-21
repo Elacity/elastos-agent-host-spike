@@ -1063,6 +1063,7 @@ build_platform_independent_provider_capsule_metadata_assets() {
     mkdir -p "$stage_dir" || return
     updates_json='{}'
 
+    # Keep shell in the host binary assets until installed updaters accept its capsule contract.
     providers=$(provider_capsule_names) || return
     while IFS= read -r provider; do
         [[ -n "$provider" ]] || continue

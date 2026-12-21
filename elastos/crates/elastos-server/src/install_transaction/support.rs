@@ -333,6 +333,7 @@ pub(super) fn verify_archive(
     futures_lite::future::block_on(crate::setup::judge_installed_closure(
         data_dir, store, &row, pins,
     ))
+    .map(|_| ())
 }
 
 #[cfg(unix)]

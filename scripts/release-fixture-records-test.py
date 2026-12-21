@@ -277,6 +277,40 @@ class FixtureRecordsTests(unittest.TestCase):
                 self.assertEqual(member.pax_headers, {})
                 self.assertEqual(archive.extractfile(member).read(), contract.read_bytes())
 
+    def test_source_kubo_executable_and_capsule_share_the_signed_archive(self):
+        helper = self.real_helper()
+        template = Path(__file__).resolve().parent.parent / "components.json"
+        executable = b"kubo executable"
+        for platform in ("linux-amd64", "linux-arm64"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temporary:
+                data = Path(temporary)
+                folder = data / "capsules/kubo"
+                folder.mkdir(parents=True)
+                (folder / "capsule.json").write_text('{"name":"kubo"}')
+                (folder / "ipfs").write_bytes(executable)
+                (data / "bin").mkdir()
+                (data / "bin/kubo").write_bytes(executable)
+                # Source setup stamps the executable digest before the fixture
+                # packages the archive required by ipfs-provider.
+                external = json.loads(template.read_bytes())["external"]
+                component = external["kubo"]
+                binary = component["platforms"][platform]
+                binary.update(checksum="sha256:" + fixture.signer().sha256(executable), size=len(executable))
+                component["capsule_metadata"] = {"install_path": "capsules/kubo", "platforms": {
+                    platform: {"release_path": binary["release_path"], "extract_path": "kubo"}}}
+                (data / "components.json").write_text(json.dumps({"external": {
+                    "kubo": component, "llama-server": external["llama-server"]}}))
+                manifest = fixture.installed(data, platform, helper)
+                self.assertNotIn("release_path", manifest["external"]["llama-server"]["platforms"][platform])
+                kubo = manifest["external"]["kubo"]
+                host = kubo["platforms"][platform]
+                archive = kubo["capsule_metadata"]["platforms"][platform]
+                self.assertEqual(host.get("release_path"), archive["release_path"])
+                self.assertEqual(host["extract_path"], "pkg/ipfs")
+                fields = fixture.release_fields(manifest, "2.0.2", crypto.sign_envelope)
+                record, = fields["capsule_records_v2"]
+                self.assertEqual(record["payload"]["cid"], host["cid"])
+
     def test_installed_without_manifest_write_preserves_data(self):
         with tempfile.TemporaryDirectory() as temporary:
             data = Path(temporary)

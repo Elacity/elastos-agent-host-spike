@@ -1117,13 +1117,15 @@ mod tests {
                 "external":{"node":{"platforms":{(super::super::detect_platform()):{
                     "install_path":relative, "binary_path":"bin/node",
                     "extract_path":"node-fixture", "checksum":format!("sha256:{}", "a".repeat(64)),
-                    "executable_checksum":digest
+                    "executable_checksum":digest,
+                    "release_path":"node-fixture.tar.gz", "size":12,
+                    "cid":crate::installed_release::tests::raw_cid(b"node archive")
                 }}}}
             }))
             .unwrap(),
         )
         .unwrap();
-        crate::installed_release::tests::sign_test_install(data);
+        crate::installed_release::tests::sign_native_test_install(data);
     }
 
     fn configure_refuses_changed_node(data: &Path, platform: &str) {

@@ -1297,9 +1297,16 @@ pub fn verify_installed_component_start(
         return verified_executable::VerifiedExecutable::unchecked(path);
     };
     let runtime = fs::canonicalize(&source.install_path)?;
-    let (_, manifest) =
+    let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
-    prepare_installed_component(data_dir, name, path, &manifest)
+    let prepared = prepare_installed_component(data_dir, name, path, &manifest)?;
+    admit_installed_native_component(
+        data_dir,
+        name,
+        path,
+        Some((&release, &manifest, &source.publisher_dids)),
+    )?;
+    Ok(prepared)
 }
 
 /// Catalogue presentation reuses only a verified release envelope. The
@@ -1387,13 +1394,19 @@ fn checked_installed_component_start(
 ) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
     let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
     let runtime = fs::canonicalize(&source.install_path)?;
-    let (_, manifest) =
+    let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
     let (path, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
     anyhow::ensure!(
         file_matches_checksum(&path, &checksum)?,
         "installed executable differs from signed release digest"
     );
+    admit_installed_native_component(
+        data_dir,
+        name,
+        &path,
+        Some((&release, &manifest, &source.publisher_dids)),
+    )?;
     let checked = elastos_runtime::provider::CheckedExecutable::pinned(&path, &checksum)
         .map_err(anyhow::Error::msg)?
         .with_home_data_dir(data_dir);
@@ -2206,7 +2219,9 @@ pub(crate) async fn admit_installed_release_capsule(
     let asked = crate::capsule_record::canonical_install_path(dir)
         .context("capsule is outside its signed destination")?;
     anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
-    judge_installed_closure(data_dir, data_dir, &row, &pins).await
+    judge_installed_closure(data_dir, data_dir, &row, &pins)
+        .await
+        .map(|_| ())
 }
 
 fn package_identity_is_present(entry: Option<&CapsuleEntry>, platform_info: &PlatformInfo) -> bool {
@@ -2514,6 +2529,14 @@ fn installed_component_capsule_metadata_stale_reason(
             "capsule metadata name mismatch: expected '{}', found '{}'",
             name, manifest.name
         ));
+    }
+    if name == "shell" && component.provider_runtime.is_none() {
+        // The native shell lives in bin/. Its metadata archive carries the
+        // shell contract, not a second executable or a MicroVM image.
+        if manifest.role != elastos_common::CapsuleRole::Shell {
+            return Some("shell capsule metadata role must be shell".to_string());
+        }
+        return None;
     }
     if component.provider_runtime.is_none() {
         // Content metadata describes bytes, not a provider or an execution grant.
@@ -3060,6 +3083,11 @@ pub(crate) async fn ensure_local_model_engine(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    // Source setup owns missing engines. Its recipe can have no release
+    // archive, and reporting that prerequisite needs no installation writer.
+    if let Some(refusal) = local_model_engine_acquisition_refusal(info) {
+        return Err(refusal.into());
+    }
     // URL-only engines are refused before record admission. A release that
     // lists a record for a path this row does not use is a different fault.
     info.release_path
@@ -3088,11 +3116,6 @@ pub(crate) async fn ensure_local_model_engine(
     } else {
         None
     };
-    // Source-checkout Homes build the engine during setup; only signed releases
-    // carry a prebuilt bundle that Assistant can fetch on demand.
-    if let Some(refusal) = local_model_engine_acquisition_refusal(info) {
-        return Err(refusal.into());
-    }
     anyhow::ensure!(
         matches!(info.strategy.as_deref(), None | Some("prebuilt")) && info.extract_path.is_some(),
         "on-demand llama-server requires a signed prebuilt bundle"
@@ -4157,7 +4180,8 @@ pub(crate) async fn retry_model_catalog(data_dir: &Path) -> anyhow::Result<()> {
 /// left out its pinned catalogue or kept the previous one, or an interrupted Undo or
 /// replacement left another release's component, or none. Only the signed components
 /// name what is fetched, by CID from the trusted source. The caller holds the
-/// installation writer.
+/// installation writer. Returns whether repair refreshed a signed capsule
+/// archive. A catalogue or standalone host file does not require a Home restart.
 pub(crate) async fn repair_installed_support(
     data_dir: &Path,
     binary: &Path,
@@ -4165,7 +4189,7 @@ pub(crate) async fn repair_installed_support(
     repair_version: bool,
     catalogue: CatalogueRepair<'_>,
     carrier_context: FirstPartyCarrierContext,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let (release, components) = crate::installed_release::read_signed_release(
         data_dir,
         binary,
@@ -4230,7 +4254,12 @@ pub(crate) async fn repair_installed_support(
             repaired.join(", ")
         );
     }
-    Ok(())
+    #[cfg(unix)]
+    return Ok(repaired
+        .iter()
+        .any(|name| installed_archived_row(&records.next, data_dir, name).is_some()));
+    #[cfg(not(unix))]
+    Ok(false)
 }
 
 /// The target release's catalogue joins its staged support, so Undo restores the
@@ -5253,6 +5282,41 @@ fn is_release_capsule_member(component: &Component, platform: &str) -> bool {
                 .next()
                 .is_some_and(|part| part.as_os_str() == "capsules")
         })
+}
+
+/// Upstream host tools install under `libexec/` and attach passive content
+/// metadata for that same archive. Browser setup installs the host tree.
+/// Their start binds the signed host row, not an absent `capsules/<name>` folder.
+#[cfg(unix)]
+fn passive_libexec_content(component: &Component, platform: &str) -> bool {
+    if component.provider_runtime.is_some() {
+        return false;
+    }
+    let Some(metadata) = component.capsule_metadata.as_ref() else {
+        return false;
+    };
+    let passive = metadata
+        .extra
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        == Some("content")
+        && metadata
+            .extra
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            == Some("data");
+    if !passive {
+        return false;
+    }
+    let Some(info) = resolve_platform_info(component, platform) else {
+        return false;
+    };
+    resolve_install_path(component, Some(info)).is_some_and(|path| {
+        Path::new(path)
+            .components()
+            .next()
+            .is_some_and(|part| part.as_os_str() == "libexec")
+    })
 }
 
 /// Only the archive cache and the release's own capsule directories are
@@ -6612,6 +6676,7 @@ async fn judge_staged_capsule(
     let row = row.with_install_path(install_path);
     judge_installed_closure(data_dir, stage, &row, pins)
         .await
+        .map(|_| ())
         .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
 }
 
@@ -6656,7 +6721,9 @@ pub(crate) async fn verify_installed_launch_closure(
                 return Err(LocalCapsuleOnly(name).into());
             }
             let row = pins.resolve(&name, false)?;
-            runtime.block_on(judge_installed_closure(&data, &data, &row, &pins))
+            runtime
+                .block_on(judge_installed_closure(&data, &data, &row, &pins))
+                .map(|_| ())
         })
         .await?
     }
@@ -6671,6 +6738,90 @@ pub(crate) async fn verify_installed_launch_closure(
             return Ok(());
         }
         installed_release_signers(data_dir)?;
+        anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
+    }
+}
+
+// These are the release envelope, components bytes, and configured publishers
+// from the same read that pins the executable.
+type NativeReleaseSnapshot<'a> = (&'a [u8], &'a [u8], &'a [String]);
+
+/// A native start binds its release row. Capsule members also bind the
+/// installed folder and return the manifest whose requirements were judged.
+pub(crate) fn admit_installed_native_component(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+    snapshot: Option<NativeReleaseSnapshot<'_>>,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(unix)]
+    {
+        let pins = match snapshot {
+            Some((release, components, publishers)) => {
+                launch_pins_from_release(release, components, publishers)?
+            }
+            None => {
+                let Some(pins) = installed_launch_release_pins(data_dir)? else {
+                    return Ok(None);
+                };
+                pins
+            }
+        };
+        let component = pins
+            .component(name)
+            .with_context(|| format!("{name} is not in the signed release"))?;
+        let folder = data_dir.join("capsules").join(name);
+        let present = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let folder_node = present(&folder)?;
+        let folder_link = folder_node.as_ref().is_some_and(fs::Metadata::is_symlink);
+        // The release chooses capsule membership. A separate registry
+        // installation does not change a signed host executable's authority.
+        // Passive content on a libexec host tool is that host row.
+        if is_release_capsule_member(component, &detect_platform())
+            && !passive_libexec_content(component, &detect_platform())
+        {
+            // With separate metadata, the folder and executable have distinct release rows.
+            if component.capsule_metadata.is_some() {
+                pins.resolve(name, true)?;
+            }
+            let row = pins.resolve(name, false)?;
+            let store = if folder_node.is_none() {
+                crate::runtime_control::managed_native_capsule_owner(data_dir, name)
+                    .unwrap_or(data_dir)
+            } else {
+                data_dir
+            };
+            return futures_lite::future::block_on(judge_installed_closure(
+                data_dir, store, &row, &pins,
+            ))
+            .inspect_err(|_| {
+                if component.provider_runtime.is_some() {
+                    crate::update_controller::native_provider_refused_at_boot(data_dir);
+                }
+            })
+            .map(Some);
+        }
+        // Check both the supplied path and its destination through aliases such as /var on macOS.
+        use crate::capsule_record::canonical_install_path;
+        anyhow::ensure!(
+            !folder_link
+                && !path.starts_with(&folder)
+                && !canonical_install_path(path)?.starts_with(canonical_install_path(&folder)?),
+            "{name} is not in the signed release capsule destinations"
+        );
+        pins.resolve(name, true)?;
+        Ok(None)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (name, path);
+        if snapshot.is_none() && installed_release_source(data_dir)?.is_none() {
+            return Ok(None);
+        }
         anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
     }
 }
@@ -7147,6 +7298,9 @@ fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
 }
 
 /// Admit the folder shared by the page, scripts and declared asset routes.
+/// With no private archives after journal clearance, wait for repair first.
+/// During readiness, Home can serve the private copies. Keep the same read
+/// lock through the asset read even if publication finishes during admission.
 /// Cache only stable, successful admissions. A shard lock coalesces concurrent
 /// requests for one app without putting filesystem work on the async executor.
 /// A hit checks metadata and content digests without repeating signed admission.
@@ -7159,10 +7313,14 @@ pub(crate) async fn admit_browser_capsule_folder(
     app: &str,
 ) -> anyhow::Result<BrowserCapsuleAdmission> {
     #[cfg(unix)]
+    if crate::update_controller::signed_archive_repair_blocks_browser_admission(data_dir) {
+        crate::update_controller::wait_until_signed_archive_repair_settles(data_dir).await;
+    }
+    #[cfg(unix)]
     {
         use std::sync::Arc;
         let data = tokio::fs::canonicalize(data_dir).await?;
-        let cutover = match crate::release_closure::RestartArchives::cutover_gate(&data) {
+        let cutover = match crate::update_controller::signed_archive_cutover_gate(&data) {
             Some(gate) => Some(gate.read_owned().await),
             None => None,
         };
@@ -7201,7 +7359,7 @@ pub(crate) async fn admit_browser_capsule_folder(
                 }
                 let (release, components) =
                     crate::installed_release::read_catalogue_release(&data, &binary, &source)?;
-                let pins = launch_release_pins(&source, &release, &components)?;
+                let pins = launch_pins_from_release(&release, &components, &source.publisher_dids)?;
                 let row = pins.resolve(&app, false)?;
                 let record = pins.record(&row)?;
                 let bundle_cid = record.bundle_cid.clone();
@@ -7263,7 +7421,7 @@ pub(crate) async fn judge_installed_closure(
     store: &Path,
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<u8>> {
     #[cfg(test)]
     note_browser_closure_judgment(store);
     let folder = store.join(
@@ -7280,7 +7438,7 @@ pub(crate) async fn judge_installed_closure(
         store,
     )
     .await
-    .map(|_| ())
+    .map(|admitted| admitted.manifest)
     .map_err(anyhow::Error::new)
 }
 
@@ -7307,24 +7465,24 @@ pub(crate) fn installed_launch_release_pins(
     let binary = fs::canonicalize(&source.install_path)?;
     let (release, components) =
         crate::installed_release::read_signed_release(data, &binary, &source, false, true)?;
-    launch_release_pins(&source, &release, &components).map(Some)
+    launch_pins_from_release(&release, &components, &source.publisher_dids).map(Some)
 }
 
 #[cfg(unix)]
-fn launch_release_pins(
-    source: &crate::sources::TrustedSource,
+fn launch_pins_from_release(
     release: &[u8],
     components: &[u8],
+    publishers: &[String],
 ) -> anyhow::Result<std::sync::Arc<crate::capsule_record::ReleasePins>> {
     let (_, admission) = crate::capsule_record::admit_release(
         release,
-        &source.publisher_dids,
+        publishers,
         components,
         crate::update::detect_release_platform(),
     )?;
     admission
         .pins
-        .ok_or_else(|| crate::capsule_record::UpdateRequired.into())
+        .ok_or(crate::capsule_record::UpdateRequired.into())
 }
 
 #[cfg(unix)]
@@ -13750,6 +13908,95 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_source_engine_is_reused_during_model_repair_without_a_release_path() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut manifest, data, bundle) = unix_engine_identity_fixture(root.path());
+        let platform = detect_platform();
+        let info = manifest
+            .external
+            .get_mut("llama-server")
+            .unwrap()
+            .platforms
+            .get_mut(&platform)
+            .unwrap();
+        info.strategy = Some("source-build".into());
+        info.url = None;
+        assert!(info.release_path.is_none());
+        let info = &manifest.external["llama-server"].platforms[&platform];
+        write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle).unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let expected = bundle.canonicalize().unwrap().join("llama-server");
+        let start = std::time::Instant::now();
+        let reuse = || futures_lite::future::poll_once(ensure_local_model_engine(&data, &bytes));
+        let first = reuse()
+            .await
+            .expect("installed engine lookup waited")
+            .unwrap();
+        let next = reuse()
+            .await
+            .expect("model switch waited for acquisition")
+            .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        restore_engine_tree_for_cleanup(&data);
+        assert_eq!(first.path, expected);
+        assert!(
+            first == next,
+            "switching models must reuse the verified engine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_source_engine_refuses_immediately_without_a_release_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let platform = detect_platform();
+        let relative = format!("libexec/llama.cpp/fixture/{platform}");
+        // The installed journey keeps the source recipe but has no engine archive.
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "profiles": {}, "external": {"llama-server": {
+                "version": "fixture", "platforms": {(platform): {
+                    "strategy": "source-build", "install_path": relative,
+                    "binary_path": "llama-server", "checksum": format!("sha256:{}", "a".repeat(64))
+                }}
+            }}
+        }))
+        .unwrap();
+        let start = std::time::Instant::now();
+        let refusal =
+            futures_lite::future::poll_once(ensure_local_model_engine(root.path(), &manifest))
+                .await
+                .expect("a missing source engine must not wait for acquisition")
+                .err()
+                .expect("the engine is absent");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(
+            refusal.downcast_ref::<LocalModelExecutionUnavailable>(),
+            Some(&LocalModelExecutionUnavailable::SourceEngineRequired),
+            "{refusal:#}"
+        );
+        let bundle = root.path().join(relative);
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("llama-server"), b"unadmitted").unwrap();
+        // The writable bundle fails protection before the receipt is opened.
+        for directory in bundle.ancestors().take_while(|path| *path != root.path()) {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let start = std::time::Instant::now();
+        let error =
+            futures_lite::future::poll_once(ensure_local_model_engine(root.path(), &manifest))
+                .await
+                .expect("an unadmitted engine must not wait for acquisition")
+                .err()
+                .expect("an engine without a receipt must be refused");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!error.is::<LocalModelExecutionUnavailable>());
+        assert_eq!(error.to_string(), "engine parent protection is invalid");
+    }
+
     #[tokio::test]
     async fn on_demand_engine_refuses_unsigned_tampered_or_unbound_inputs_without_activation() {
         for (fault, expected, fetches) in [
@@ -14967,8 +15214,75 @@ pub(crate) mod tests {
             )
         };
 
+        // A refresh without release admission is refused before it writes.
+        let refused = refresh_installed_components_for_update(
+            data_dir,
+            Some(&old_bytes),
+            &new_bytes,
+            "linux-amd64",
+            &crate::capsule_record::UpdateRecords::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.is::<crate::capsule_record::UpdateRequired>(),
+            "{refused:#}"
+        );
         assert!(!data_dir.join("bin/chat-room").exists());
+        assert!(!data_dir.join("bin/optional-tool").exists());
+        assert!(!data_dir.join("bin/other-platform").exists());
+
+        // Even a signed historical Undo target needs v2 records to write support.
+        let release = signed_release_envelope(
+            serde_json::json!({
+                "schema": "elastos.release/v1",
+                "platforms": {"x86_64-linux": {"components": {
+                    "cid": catalog_head_cid(&new_bytes).unwrap(),
+                    "sha256": hex::encode(sha2::Sha256::digest(&new_bytes)),
+                    "size": new_bytes.len(),
+                }}}
+            }),
+            "elastos.release.v1",
+        );
+        let publisher = crate::crypto::encode_signing_key_did(&release_publisher());
+        let (_, next) = crate::capsule_record::admit_pre_records_rollback(
+            &release,
+            &[publisher],
+            &new_bytes,
+            "x86_64-linux",
+        )
+        .unwrap();
+        let rollback = crate::capsule_record::UpdateRecords {
+            installed: pinned_update(&old_bytes).next.records().cloned(),
+            next,
+        };
+        let refused = refresh_installed_components_for_update(
+            data_dir,
+            Some(&old_bytes),
+            &new_bytes,
+            "linux-amd64",
+            &rollback,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.is::<crate::capsule_record::UpdateRequired>(),
+            "{refused:#}"
+        );
+        assert!(!data_dir.join("bin/chat-room").exists());
+
+        // A records-bearing release selects its Home profile before the Home
+        // document exists. Components outside the profile stay absent.
         assert_eq!(update().await.unwrap(), vec!["chat-room".to_string()]);
+        let check_profile = || {
+            assert_eq!(
+                fs::read(data_dir.join("bin/chat-room")).unwrap(),
+                b"chat-room-binary"
+            );
+            assert!(!data_dir.join("bin/optional-tool").exists());
+            assert!(!data_dir.join("bin/other-platform").exists());
+        };
+        check_profile();
 
         let home = data_dir.join("capsules/home");
         fs::create_dir_all(&home).unwrap();
@@ -14993,12 +15307,12 @@ pub(crate) mod tests {
         .await
         .unwrap()
         .is_empty());
-        assert_eq!(
-            fs::read(data_dir.join("bin/chat-room")).unwrap(),
-            b"chat-room-binary"
-        );
-        assert!(!data_dir.join("bin/optional-tool").exists());
-        assert!(!data_dir.join("bin/other-platform").exists());
+        check_profile();
+
+        // A Home also repairs a missing profile component.
+        fs::remove_file(data_dir.join("bin/chat-room")).unwrap();
+        assert_eq!(update().await.unwrap(), vec!["chat-room".to_string()]);
+        check_profile();
     }
 
     #[test]

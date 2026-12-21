@@ -427,6 +427,7 @@ impl Provider for CarrierServiceProvider {
 mod checked_start_tests {
     use super::CarrierServiceProvider;
     use elastos_runtime::provider::Provider;
+    use sha2::Digest;
     use std::path::{Path, PathBuf};
 
     const SERVICE: &str = "carrier-service";
@@ -452,13 +453,33 @@ printf '%s\n' '{"status":"ok"}'
     }
 
     fn install_signed(data: &Path, script: &[u8]) -> PathBuf {
-        let manifest = crate::setup::release_closure_tests::supervisor_carrier_manifest(SERVICE);
+        // Pack the Carrier record with the executable before signing the fixture.
+        let binary = service_path(data);
+        let folder = binary.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        let digest = hex::encode(sha2::Sha256::digest(script));
+        let publisher = crate::installed_release::tests::test_install_key();
+        let creator = crate::crypto::encode_signing_key_did(&publisher);
+        let record = crate::bundle_start_tests::module_record(SERVICE, &creator, &digest);
+        std::fs::write(folder.join("record.json"), record).unwrap();
+        let mut manifest =
+            crate::setup::release_closure_tests::supervisor_carrier_manifest(SERVICE);
+        manifest["provides"] = "elastos://carrier/*".into();
+        manifest["authority"] = serde_json::json!({
+            "reason": "Fixture for signed Carrier service start",
+            "capabilities": [{
+                "resource": "elastos://carrier/*",
+                "actions": ["execute"],
+                "operations": ["ping"]
+            }],
+            "audit_events": ["carrier.fixture"]
+        });
         crate::setup::release_closure_tests::install_supervisor_capsules(
             data,
             &[manifest],
             Some(script),
         );
-        service_path(data)
+        binary
     }
 
     fn provider(data: &Path, binary: &Path, requests: &Path) -> CarrierServiceProvider {

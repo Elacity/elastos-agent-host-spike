@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import {
+  SYSTEM_CUTOVER_ATTEMPTS,
+  SYSTEM_MODULE_SPECIFIERS,
+  loadSystemModules,
+  moduleAttemptSpecifier,
+} from "../capsules/system/browser/system-load.mjs";
+
+const page = readFileSync(new URL("../capsules/system/browser/index.html", import.meta.url), "utf8");
+const tabs = readFileSync(new URL("../capsules/system/browser/system-tabs.js", import.meta.url), "utf8");
+
+test("a refused system module loads once the signed files are served", async () => {
+  const seen = [];
+  let systemRefusals = 2;
+  await loadSystemModules(async (specifier) => {
+    seen.push(specifier);
+    if (specifier.startsWith(SYSTEM_MODULE_SPECIFIERS[2]) && systemRefusals > 0) {
+      systemRefusals -= 1;
+      throw new Error("capsule 'system' closure cannot be verified");
+    }
+  }, async () => {});
+  assert.equal(systemRefusals, 0);
+  assert.deepEqual(seen, [
+    SYSTEM_MODULE_SPECIFIERS[0],
+    SYSTEM_MODULE_SPECIFIERS[1],
+    SYSTEM_MODULE_SPECIFIERS[2],
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[2], 0, 1),
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[2], 0, 2),
+  ]);
+});
+
+test("a later try does not reuse the refused module url", async () => {
+  const seen = [];
+  await loadSystemModules(async (specifier) => {
+    seen.push(specifier);
+  }, async () => {}, 2);
+  assert.deepEqual(seen, [
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[0], 2, 0),
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[1], 2, 0),
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[2], 2, 0),
+  ]);
+  assert.notEqual(seen[0], SYSTEM_MODULE_SPECIFIERS[0]);
+});
+
+test("a module that stays refused does not start System", async () => {
+  await assert.rejects(
+    loadSystemModules(async () => {
+      throw new Error("capsule 'system' closure cannot be verified");
+    }, async () => {}),
+    /cannot be verified/,
+  );
+});
+
+test("the system document retries its loader instead of a one-shot module tag", () => {
+  assert.equal(page.includes('src="./system.js?v=wallet-signin-2"'), false);
+  assert.equal(page.includes('src="./model-management.js?v=download-progress-20261112"'), false);
+  assert.match(page, /data-system-cutover-retry/);
+  assert.match(page, /system-load\.mjs\?v=update-hop-1/);
+  assert.match(page, /startSystemAfterCutover/);
+  assert.match(page, /&retry=/);
+  assert.match(page, /history\.replaceState/);
+  assert.match(page, /location\.reload/);
+  assert.match(page, /searchParams\.set\("cutover"/);
+  assert.match(page, /__elastosSystemCutover/);
+});
+
+test("system-tabs.js loads through the cutover module list", () => {
+  assert.equal(
+    SYSTEM_MODULE_SPECIFIERS[0],
+    "./system-tabs.js?v=download-progress-20261112",
+  );
+  assert.equal(page.includes('src="./system-tabs.js?v=download-progress-20261112"'), false);
+  assert.equal(tabs.includes("startSystemAfterCutover"), false);
+  assert.equal(tabs.includes("__elastosSystemCutover"), false);
+});
+
+test("a refused system-tabs.js retries with a fresh module url", async () => {
+  const seen = [];
+  let tabRefusals = 1;
+  await loadSystemModules(async (specifier) => {
+    seen.push(specifier);
+    if (specifier.startsWith(SYSTEM_MODULE_SPECIFIERS[0]) && tabRefusals > 0) {
+      tabRefusals -= 1;
+      throw new Error("capsule 'system' closure cannot be verified");
+    }
+  }, async () => {});
+  assert.equal(tabRefusals, 0);
+  assert.deepEqual(seen.slice(0, 2), [
+    SYSTEM_MODULE_SPECIFIERS[0],
+    moduleAttemptSpecifier(SYSTEM_MODULE_SPECIFIERS[0], 0, 1),
+  ]);
+});
+
+test("cutover retries stay short enough to reload after a stuck child import", () => {
+  assert.equal(SYSTEM_CUTOVER_ATTEMPTS, 2);
+  assert.equal(SYSTEM_CUTOVER_ATTEMPTS * 4 < 12 * 4, true);
+  assert.match(page, /cutoverAttempts = 2/);
+  assert.match(page, /location\.reload\(\)/);
+  assert.match(page, /window\.name/);
+});
