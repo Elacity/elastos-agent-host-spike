@@ -2447,7 +2447,7 @@ enum StartCase {
 }
 
 #[cfg(target_os = "linux")]
-async fn record_parent(root: &Path) {
+pub(super) async fn record_parent(root: &Path) {
     use std::io::Write;
 
     let path = root.join("Public/spawn");

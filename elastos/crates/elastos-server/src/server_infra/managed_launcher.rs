@@ -269,10 +269,10 @@ mod tests {
         let (_runtime, home) = pair();
         let sockets = [&home.check, &home.localhost, &home.decrypt]
             .map(|link| link.stream.try_clone().unwrap());
-        let error = prepare(Some((HOME, home)), None, root.path(), "fixture")
-            .await
-            .err()
-            .unwrap();
+        // The blocking read must leave this one-thread executor free.
+        let mut request = std::pin::pin!(prepare(Some((HOME, home)), None, root.path(), "fixture"));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let error = request.await.err().unwrap();
         use std::io::ErrorKind::{TimedOut, WouldBlock};
         assert!(matches!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
@@ -385,11 +385,20 @@ mod tests {
         assert!(!home_root.path().join("identity").exists());
         let registry = home.registry.clone();
         let session = async {
+            #[cfg(target_os = "linux")]
+            crate::server_infra::managed_tests::record_parent(root).await;
             assert_eq!(
                 local_apps::await_local_apps_decision(home_root.path()).await,
                 None
             );
+            // The bytes exist only below the Runtime's root.
             let claim = registry.get("localhost").await.unwrap();
+            let read = serde_json::json!({"op":"read", "path":"localhost://Public/original"});
+            let answer = claim.send_raw(&read).await.unwrap();
+            assert_eq!(
+                answer["data"]["content"],
+                serde_json::json!(b"original bytes")
+            );
             claim.shutdown().await.unwrap();
         };
         let (guard, followed, ()) =

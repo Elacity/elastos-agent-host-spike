@@ -44,11 +44,12 @@ pub async fn run_browser_home(no_open: bool) -> anyhow::Result<()> {
 }
 
 // Recovery runs before host authorization. A direct gateway start has the
-// same managed boundary. Neither entry can resume legacy startup here.
+// same managed boundary. Neither entry can resume legacy startup here, and
+// the launcher's own result decides the exit status.
 pub(crate) async fn browser_home_refusal(error: anyhow::Error) -> anyhow::Result<()> {
     #[cfg(unix)]
     if error.is::<elastos_server::update_controller::ManagedHomeRequired>() {
-        crate::server_infra::managed_launcher::enter_managed_home().await?;
+        return crate::server_infra::managed_launcher::enter_managed_home().await;
     }
     Err(error)
 }
