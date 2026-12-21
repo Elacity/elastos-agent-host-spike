@@ -5130,6 +5130,34 @@ impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentSt
     }
 }
 
+/// KIT-2 unit 1 fail-closed stub: the WIT and allowlists admit `modules`,
+/// but the host refuses every call until a later unit wires verification.
+impl v2::elastos::bus::modules::Host for ComponentState {
+    fn inputs(
+        &mut self,
+    ) -> std::result::Result<
+        v2::elastos::bus::modules::BundleInputs,
+        v2::elastos::bus::types::BusError,
+    > {
+        Err(V2BusError::Unavailable(
+            "module loading is not enabled".into(),
+        ))
+    }
+}
+
+impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn instantiate(
+        _accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        _name: String,
+        _module: Vec<u8>,
+        _input: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, v2::elastos::bus::types::BusError> {
+        Err(V2BusError::Unavailable(
+            "module loading is not enabled".into(),
+        ))
+    }
+}
+
 fn present_error(err: crate::providers::bus2_ui::PresentError) -> V2BusError {
     match err {
         crate::providers::bus2_ui::PresentError::Invalid(message) => V2BusError::Invalid(message),
@@ -5546,6 +5574,44 @@ mod tests {
         for bad in [vec![], vec![0; 64], vec![1; 63]] {
             assert!(std::panic::catch_unwind(|| assert_random_fill(&bad, 64)).is_err());
         }
+    }
+
+    fn assert_modules_unavailable(err: &V2BusError) {
+        match err {
+            V2BusError::Unavailable(message) if message == "module loading is not enabled" => {}
+            other => panic!("module loading must stay unavailable, got {other:?}"),
+        }
+    }
+
+    /// KIT-2 unit 1: both `modules` hostcalls stay unavailable until a later
+    /// unit wires verification. Either call returning success fails this test.
+    #[tokio::test]
+    async fn modules_inputs_and_instantiate_stay_unavailable() {
+        use v2::elastos::bus::modules::{Host, HostWithStore};
+
+        let mut state = ComponentState::new(None, "modules-stub".into(), None);
+        let inputs = state.inputs().expect_err("inputs stays unavailable");
+        assert_modules_unavailable(&inputs);
+
+        let mut store = Store::new(
+            &quiet_v2_engine(),
+            ComponentState::new(None, "modules-stub".into(), None),
+        );
+        store.set_fuel(1_000_000).expect("fuel");
+        let instantiate = store
+            .run_concurrent(async |accessor| {
+                <HasSelf<ComponentState> as HostWithStore<ComponentState>>::instantiate(
+                    accessor,
+                    "helper".into(),
+                    b"module-bytes".to_vec(),
+                    b"kit2-probe".to_vec(),
+                )
+                .await
+            })
+            .await
+            .expect("the hostcall returns a bus result")
+            .expect_err("instantiate stays unavailable");
+        assert_modules_unavailable(&instantiate);
     }
 
     /// Linux counts the tasks in this directory. A missing directory is the

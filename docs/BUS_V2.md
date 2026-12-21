@@ -94,6 +94,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
+| wit | internal | Module loader; inputs returns admitted bundle bytes and instantiate names one child module, both local and unavailable until module loading is enabled, not a transport | modules | - | inputs instantiate |
 | wit | carrier | Messaging service for a person | elastos:messaging/inbox@0.1.0 | - | send next-event |
 | mapped | internal | Local Assistant bridge reads the caller's workspace. The generic provider builder refuses this operation. | assistant | Read | get |
 | mapped | internal | Local Assistant bridge saves the caller's workspace. The generic provider builder refuses this operation. | assistant | Write | put |

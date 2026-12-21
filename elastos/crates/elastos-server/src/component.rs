@@ -25,6 +25,7 @@ const ALLOWED_BUS_V2_IMPORTS: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:bus/modules@2.0.0",
     "elastos:messaging/types@0.1.0",
     "elastos:messaging/inbox@0.1.0",
 ];
@@ -1278,6 +1279,19 @@ mod tests {
         wat::parse_str(format!("(component {imports})")).unwrap()
     }
 
+    /// KIT-2 unit 1: Bus v2 admits the `modules` host interface instance.
+    /// Fails by assertion until `ALLOWED_BUS_V2_IMPORTS` lists
+    /// `elastos:bus/modules@2.0.0`.
+    #[test]
+    fn v2_admits_the_modules_host_interface() {
+        let bytes = component_with_imports(&[(
+            "elastos:bus/modules@2.0.0",
+            EncodedComponentTypeRef::Instance(0),
+        )]);
+        validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT)
+            .expect("Bus v2 must admit elastos:bus/modules@2.0.0");
+    }
+
     #[test]
     fn v2_admits_messaging_inbox_import() {
         let bytes = wat_imports(&[
@@ -1331,6 +1345,7 @@ mod tests {
             "elastos:bus/clock@2.0.0",
             "elastos:bus/random@2.0.0",
             "elastos:bus/ui@2.0.0",
+            "elastos:bus/modules@2.0.0",
             "elastos:messaging/types@0.1.0",
             "elastos:messaging/inbox@0.1.0",
         ];
