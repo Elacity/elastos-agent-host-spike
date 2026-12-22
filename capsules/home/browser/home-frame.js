@@ -1114,6 +1114,23 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           }
         }
       : undefined;
+  // A sent text or a changed choice shows its answer at once, as a press does.
+  // A refusal for an older screen brings the newer one; the caller still sees it.
+  const refreshing = (send) =>
+    typeof send === "function"
+      ? async (payload) => {
+          try {
+            const answer = await send(payload);
+            repoll();
+            return answer;
+          } catch (error) {
+            if (error && error.status === 409) repoll();
+            throw error;
+          }
+        }
+      : send;
+  const submit = refreshing(options.submit);
+  const change = refreshing(options.change);
   const tick = async () => {
     if (hidden() || busy) return;
     busy = true;
@@ -1142,7 +1159,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (typeof authorized === "function" && !authorized())) return;
-      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change);
+      paintFrame(root, frame, options.readImage, handlePress, authorized, submit, change);
       if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
       failures += 1;
