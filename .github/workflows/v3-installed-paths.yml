@@ -1,6 +1,6 @@
 name: v3 checks in the installed program
 
-# Installs a release build of `elastos` in clean Homes and tries the 13 paths of
+# Installs a release build of `elastos` in clean Homes and tries the 15 paths of
 # the v3 plan (scripts/v3-installed-binary-acceptance.sh). The table is the
 # answer to "which v3 checks really work"; unit tests cannot say that.
 #
@@ -52,7 +52,7 @@ jobs:
         # Path 11 builds in this image and fetches nothing itself. Without it CC-2 is NO RESULT.
         continue-on-error: true
         run: docker pull --platform=linux/amd64 "$(jq -er .builder_image tools/capsule-builder/builder-pin.json)"
-      - name: install the program and try the 13 paths
+      - name: install the program and try the 15 paths
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
           scripts/v3-installed-binary-acceptance.sh --out "$RUNNER_TEMP/v3-acceptance"

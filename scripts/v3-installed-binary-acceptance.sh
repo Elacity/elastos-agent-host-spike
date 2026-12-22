@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Which v3 checks really work in the program people install? This installs a release build of `elastos`
-# in clean temporary Homes and tries the 13 paths of the v3 plan there. No test-only features.
+# in clean temporary Homes and tries the 15 paths of the v3 plan there. No test-only features.
 #
 # PLUG YOUR TEST IN: edit scripts/v3-acceptance/path-NN-*.py for your path. Nothing else.
 #   1. `with Case("YOUR-CHECK") as case:` then `with case.check("YOUR-CHECK") as proven:`.

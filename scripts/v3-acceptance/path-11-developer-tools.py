@@ -1,4 +1,4 @@
-"""Path 11: developer tools (CC-1, CC-2, KIT-1)."""
+"""Path 11: developer tools (CC-1, CC-2)."""
 import json
 import os
 import shutil
@@ -7,7 +7,7 @@ import time
 
 from v3home import ROOT, Case, NoResult, NotConnected, said
 
-with Case("CC-1", "CC-2", "KIT-1") as case:
+with Case("CC-1", "CC-2") as case:
     home = case.home().install().start()
     home.enrol()
 
@@ -52,8 +52,11 @@ with Case("CC-1", "CC-2", "KIT-1") as case:
                               capture_output=True, text=True, timeout=1800)
         home.record(program, "command capsule build")
         # The script builds twice from different folders, changes one byte, and tries seven bad inputs.
-        # The script says what is wrong with "CC-2: ...". Anything else is the machine, such as an engine that stopped.
-        if done.returncode and "CC-2:" not in done.stderr:
+        # The script says what is wrong with "CC-2: ...". When it was the program's own command that failed and the
+        # engine still answers, the program is wrong too. Anything else is the machine, such as an engine that stopped.
+        own = "CalledProcessError" in done.stderr and "/bin/elastos" in done.stderr and not subprocess.run(
+            [engine, "image", "inspect", image], capture_output=True).returncode
+        if done.returncode and "CC-2:" not in done.stderr and not own:
             raise NoResult(f"the sealed build could not be tried: {said(done.stderr or done.stdout)}")
         assert done.returncode == 0, f"the sealed build check fails: {said(done.stderr)}"
         live, record = (json.loads(path.read_text()) for path in (receipt, tools / "macos-receipt.json"))
@@ -65,8 +68,3 @@ with Case("CC-1", "CC-2", "KIT-1") as case:
         for key in ("bundle_cid", "component_sha256"):
             assert live[key] == record[key], f"{key} differs: here {live[key]}, record {record[key]}"
         proven(f"the installed program builds the starter app to {live['bundle_cid']}, the same on every system")
-
-    with case.check("KIT-1"):
-        if "elastos-capsule-os" not in (home.folder / "notes-demo/Cargo.toml").read_text():
-            raise NotConnected("a new project does not use the app library elastos-capsule-os")
-        raise NotConnected("a new project uses the app library; the KIT-1 owner adds the screen and builder tests")

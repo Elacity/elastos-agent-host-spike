@@ -90,9 +90,11 @@ class TableTest(unittest.TestCase):
     def test_every_check_has_a_row_and_nothing_passes_without_a_test(self):
         done, rows, result = self.table({})
         self.assertEqual(done.returncode, 0)
-        self.assertEqual(len({row["path"] for row in rows.values()}), 13)
+        self.assertEqual(len({row["path"] for row in rows.values()}), 16)  # 15 paths and PERF-1
+        self.assertEqual(rows.pop("PERF-1")["state"], "NO RESULT")
         self.assertEqual({(row["state"], row["ran"], row["test"]) for row in rows.values()},
                          {("NOT CONNECTED", False, "none")})
+        self.assertIn("E2E-2 to E2E-5", done.stdout)
         self.assertEqual(result["passed"], [])
         self.assertIn("0 of the 0 checks tried", done.stdout)
         self.assertIn("no acceptance test is plugged in", self.private.read_text())
@@ -266,6 +268,31 @@ class TableTest(unittest.TestCase):
         self.assertEqual(state, "NOT CONNECTED")
         self.assertIn("has no `elastos capsule install`", private)
 
+    def test_the_owner_approves_the_command_that_adds_an_app(self):
+        (self.root / "elastos").write_text("""#!/bin/sh
+case "$*" in
+  *--help) echo "Usage: elastos capsule install <CID>" ;;
+  "capsule install bafy") while [ ! -e "$HOME/approved" ]; do sleep 0.1; done; echo '{"active_cid":"bafy"}' ;;
+  "capsule install no") echo "Error: Home declined." >&2; exit 1 ;;
+esac
+""")
+        for sentence, cid, state in (("Install app 0.1.0.", "bafy", "PASS"), ("Install other 9.", "bafy", "FAIL"),
+                                     ("Install app 0.1.0.", "no", "FAIL")):
+            with self.subTest(f"{sentence} {cid}"):
+                self.assertEqual(self.one(CHECK + f"""home = install(c); home.port = 1
+  (home.folder / "capsule.json").write_text('{{"name": "app", "version": "0.1.0"}}')
+  home.passkey = type("Key", (), dict(sign=lambda self, options, origin: "signed"))()
+  def ok(path, body):
+      if path.endswith("waiting"): return dict(requests=[dict(request_id="r", summary="{sentence}")])
+      if path.endswith("approve"):
+          assert body["response"] == "signed" and body["request_id"] == "r"
+          (home.folder / "approved").touch()
+      return dict(options=dict(publicKey=None))
+  home.ok = ok
+  home.add_app(home.folder, "{cid}")
+  proven("added")
+""", seconds=30)[0], state)
+
     def test_a_branch_cannot_bring_an_older_helper(self):
         own = self.root / "tree/scripts/v3-acceptance"
         own.mkdir(parents=True)
@@ -368,7 +395,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         done, rows = self.combine(("Darwin-arm64", mac, {}), ("Linux-x86_64", linux, {}))
         self.assertEqual([rows[check] for check in checks],
                          ["PASS", "FAIL", "NO RESULT", "NO RESULT", "NO RESULT", "NOT CONNECTED"])
-        self.assertIn("0 of 21 checks are closed. 1 pass on macOS and on Linux", done.stdout)
+        self.assertIn("0 of 23 checks are closed. 1 pass on macOS and on Linux", done.stdout)
         one = {"CC-4": "PASS"}
         self.assertEqual(self.combine(("Darwin-arm64", one, {}))[1]["CC-4"], "NO RESULT")
         self.assertEqual(self.combine(("Darwin-arm64", one, {}), ("Linux-x86_64", one, {}),
@@ -415,12 +442,12 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                                    *map(str, paths)], capture_output=True, text=True)
         done = both()
         self.assertRegex(done.stdout, r"CC-4 +closed +PASS +PASS", done.stderr)
-        self.assertIn("1 of 21 checks are closed", done.stdout)
+        self.assertIn("1 of 23 checks are closed", done.stdout)
         # A test that is not the one in the commit, and a main that nobody can find, close nothing.
         for changed in (both(test_sha256="a" * 64), both(test_file="scripts/v3-acceptance/path-04-other.py"),
                         both(main="no-such-branch")):
             self.assertRegex(changed.stdout, r"CC-4 +passes on both +PASS +PASS", changed.stderr)
-            self.assertIn("0 of 21 checks are closed. 1 pass on macOS and on Linux", changed.stdout)
+            self.assertIn("0 of 23 checks are closed. 1 pass on macOS and on Linux", changed.stdout)
         # A branch closes nothing, and its commit does not count either after main has merged it.
         self.git("checkout", "-qb", "work", tree=tree)
         test.write_text(RAN + 'proven("better")\n')
@@ -432,6 +459,47 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.assertRegex(both().stdout, r"CC-4 +passes on both")
         self.git("checkout", "-q", "main", tree=tree)
         self.assertRegex(both().stdout, r"CC-4 +closed")
+
+    def test_perf_1_needs_its_measurement_on_three_systems(self):
+        tree, mib = self.root / "harness", 1024 * 1024
+        (tree / "elastos").mkdir()
+        (tree / "elastos/perf-budgets.json").write_text(json.dumps({
+            "standard_app_package_mib": 2, "first_app_open_ms": 500, "app_helper_memory_mib": 24,
+            "home_idle_memory_mib": 250}))
+        self.git("init", "-q", "-b", "main", tree=tree)
+        commit = self.save(tree)
+        limits = {"package": 2 * mib, "open": 500, "helper": 24 * mib, "idle": 250 * mib}
+        systems = ("Darwin arm64", "Linux x86_64", "Linux aarch64")
+
+        def state(change=None, on="Linux aarch64", machines=systems):
+            paths = []
+            for machine in machines:
+                receipt = {"source": {"commit": commit, "clean": True, "tree": "t"}, "machine": f"{machine}, 8 cores",
+                           "helper_basis": "started by Home, running Documents", "not_running": [], "results": {
+                               name: {"values": [9] * 5, "counted": 9, "limit": limit} for name, limit in limits.items()}}
+                if change and machine == on:
+                    change(receipt)
+                paths += ["--perf", str(self.root / f"{machine}.json")]
+                Path(paths[-1]).write_text(json.dumps(receipt))
+            done, rows = self.combine(("Darwin-arm64", {}, {"commit": commit}), ("Linux-aarch64", {}, {"commit": commit}),
+                                      options=["--main", "main", *paths])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return rows["PERF-1"], "PERF-1     closed" in done.stdout
+        self.assertEqual(state(), ("PASS", True))
+        self.assertEqual(state(machines=()), ("NO RESULT", False))
+        self.assertEqual(state(machines=systems[:2]), ("NO RESULT", False))
+        for name, change, wanted in (
+                ("too slow", lambda r: r["results"]["open"].update(counted=501), "FAIL"),
+                ("no reading", lambda r: r["results"]["helper"].update(counted=None), "FAIL"),
+                ("Home not whole", lambda r: r.update(not_running=["shell"]), "FAIL"),
+                ("helper alone", lambda r: r.update(helper_basis="the program alone"), "NOT CONNECTED"),
+                ("one round", lambda r: r["results"]["open"].update(values=[9]), "NO RESULT"),
+                ("other commit", lambda r: r["source"].update(commit="d" * 40), "NO RESULT"),
+                ("local changes", lambda r: r["source"].update(clean=False), "NO RESULT"),
+                ("other limits", lambda r: r["results"]["open"].update(limit=9000), "NO RESULT")):
+            for machine in systems:
+                with self.subTest(f"{name} on {machine}"):
+                    self.assertEqual(state(change, machine), (wanted, False))
 
     def test_a_result_of_an_older_shared_test_is_refused(self):
         name = next(SOURCE.glob("path-04-*.py")).name
@@ -484,11 +552,11 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         self.assertFalse(rows["CORE-1"]["ran"])
 
     def test_the_path_files_are_all_there(self):
-        """The owners of paths 1, 8, 9 and 13 bring those files with their own change. No other file may be missing."""
+        """The owners of paths 1, 8, 9 and 13 to 15 bring those files with their own change. No other file may be missing."""
         numbers = [path.name[:7] for path in SOURCE.glob("path-*.py")]
         self.assertEqual(len(numbers), len(set(numbers)), "a path file is there twice")
-        self.assertEqual(set(numbers) | {"path-01", "path-08", "path-09", "path-13"},
-                         {f"path-{number:02d}" for number in range(1, 14)})
+        self.assertEqual(set(numbers) | {"path-01", "path-08", "path-09", "path-13", "path-14", "path-15"},
+                         {f"path-{number:02d}" for number in range(1, 16)})
 
 
 if __name__ == "__main__":

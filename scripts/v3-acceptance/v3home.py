@@ -485,7 +485,7 @@ class Home:
             self.opened.add(reply.json["id"])
         return reply
 
-    def approved(self, sentence, *args):
+    def run_approved(self, sentence, *args):
         """Run a command that waits for the owner, who reads `sentence` in Home and approves it with the passkey."""
         program, base, deadline = self.installed(), "/api/home/cli-mint/", time.monotonic() + LIMIT
         waiting = subprocess.Popen([str(self.elastos), *map(str, args)], stdout=subprocess.PIPE, text=True,
@@ -511,7 +511,7 @@ class Home:
             raise NotConnected("the installed program has no `elastos capsule install`, so a person cannot add an app "
                                "to Home")
         manifest = json.loads((bundle / "capsule.json").read_text())
-        code, out, err = self.approved(f"Install {manifest['name']} {manifest['version']}.", "capsule", "install", cid)
+        code, out, err = self.run_approved(f"Install {manifest['name']} {manifest['version']}.", "capsule", "install", cid)
         assert code == 0 and cid in out, f"the owner cannot add the app to Home: {said(err or out)}"
 
     def open_from_launcher(self, name, cid):

@@ -39,9 +39,7 @@ NEUTRAL = {"PASS": "the acceptance test passes in the installed program",
            "NOT CONNECTED": "the installed program does not offer this yet, or no full test exists",
            "NO RESULT": "the test could not find out, for example on a busy machine; run it again"}
 TIME_LIMIT = int(os.environ.get("V3_PATH_SECONDS", 3600))
-# The 12 paths of the wiring map, path 13 for CC-3, and the checks each one proves. Two v3 checks of the core have
-# no path here, because they are measured elsewhere: SEC-CON-1 (the local AI engine in its box) and PERF-1 (speed
-# and size). The app rewrites (APP-1 to APP-4), the whole journeys (E2E-1 to E2E-5) and the demo have none either.
+# The 12 paths of the wiring map, three more for CC-3, SEC-CON-1 and KIT-1, and the checks each one proves.
 PATHS = {
     1: ("First start and Home startup", ["CORE-2", "SEC-CON-2"]),
     2: ("App install and admission", ["CORE-1", "BUS-1", "NS-1", "KIT-2"]),
@@ -53,10 +51,16 @@ PATHS = {
     8: ("Lock, unlock and setup keys", ["SEC-NSU"]),
     9: ("Messages and web access", ["BUS-2", "WEB-1", "CARRIER-1"]),
     10: ("Signed updates and rollback", ["UPG-1"]),
-    11: ("Developer tools", ["CC-1", "CC-2", "KIT-1"]),
+    11: ("Developer tools", ["CC-1", "CC-2"]),
     12: ("Security audit records", ["SEC-AUD"]),
     13: ("Install an app from another Home", ["CC-3"]),
+    14: ("The local AI engine in its own box", ["SEC-CON-1"]),
+    15: ("The app kit: files and images", ["KIT-1"]),
 }
+# Not a path: scripts/perf-gate.py measures it on three systems, and combine.py --perf reads what it wrote.
+MEASURED = {"PERF-1": "Speed and size, by its own gate"}
+WITHOUT_ROW = ("v3 checks without a row: APP-1 to APP-4 and E2E-1 (planned for v3.1), E2E-2 to E2E-5 (the last proof, "
+               "after the core has landed), DEMO-RONG (a demo with a person).")
 
 
 def test_files(number, folder, tree):
@@ -286,6 +290,8 @@ def main():
                              reason=NEUTRAL.get(state, reason), **asked))
         print(f"path {number:2d} {time.monotonic() - began:5.0f} s  " +
               ", ".join(f"{check} {found[check][0]}" for check in checks), file=sys.stderr, flush=True)
+    rows += [dict(check=check, path=0, title=title, state="NO RESULT", ran=False, test="none",
+                  reason="measured on three systems; combine.py --perf reads it") for check, title in MEASURED.items()]
     if os.environ.get("V3_BUILT") == "1" and not commit == source(tree) == os.environ.get("V3_COMMIT"):
         private.insert(0, f"the source was {os.environ.get('V3_COMMIT')} before the build, {commit} before the tests "
                           f"and {source(tree)} after them, so nobody can tell what was tested")
@@ -307,11 +313,12 @@ def main():
     lines = [f"{'check':<10} {'path':<38} {'state':<14} reason"]
     system = {"Darwin": "Mac"}.get(os.uname().sysname, os.uname().sysname)
     shown = {row["check"]: f"PASS on {system}" if row["state"] == "PASS" else row["state"] for row in rows}
-    lines += [f"{row['check']:<10} {row['path']:>2} {row['title']:<35} {shown[row['check']]:<14} {row['reason']}"
+    lines += [f"{row['check']:<10} {row['path'] or '-':>2} {row['title']:<35} {shown[row['check']]:<14} {row['reason']}"
               for row in rows]
     lines.append(f"{count['PASS']} of the {len(ran)} checks tried work in the installed program on {system}; {count['FAIL']} fail, "
                  f"{count['NOT CONNECTED']} not connected, {count['NO RESULT']} no result. {len(rows) - len(ran)} not tried. Commit "
                  + (commit if commit.startswith("unknown") else commit[:12] + commit[40:]) + ".")
+    lines.append(WITHOUT_ROW)
     (options.out / "v3-acceptance.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     if options.private:
