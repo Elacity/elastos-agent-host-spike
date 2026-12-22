@@ -846,6 +846,30 @@ async fn system_agent_launch_with_a_fresh_step_up_starts_one_short_agent_bound_g
     );
 }
 
+/// The signed row says how far the start got, in the Runtime's own word.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn an_agent_whose_worker_is_ready_is_signed_as_ready_to_run() {
+    let told = Arc::new(tokio::sync::Semaphore::new(1));
+    let worker = crate::worker_load_installed_tests::workers_that_wait(told, true);
+    let in_process = elastos_compute::providers::ComponentProvider::new();
+    for (provider, reached) in [(worker, "ready to run"), (in_process, "starting")] {
+        let world = world_on(provider).await;
+        let token = step_up(&world.app, &world.admin, &world.agent_a).await;
+        let (status, body) = start(&world, &world.admin, &world.agent_a, &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let completed = signed_audit_rows(&world, "agent.start.completed");
+        assert_eq!(completed.len(), 1, "{completed:?}");
+        assert_eq!(completed[0].result, "ok");
+        let reason: Value = serde_json::from_str(&completed[0].reason).unwrap();
+        assert_eq!(reason["reached"], reached, "{reason}");
+    }
+}
+
 /// An agent whose program its worker cannot compile never ran. The owner is
 /// told so, the signed row says failed, and nothing of the start stays.
 #[cfg(all(

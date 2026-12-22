@@ -614,7 +614,7 @@ async fn an_app_that_cannot_be_compiled_is_not_launched() {
     let (runtime, _home, folder) = installed(true, bytes, worker_binary()).await;
     let runtime = Arc::new(runtime);
     let id = start(&runtime, &folder).await.unwrap();
-    let error = runtime.opened(&id).await.unwrap_err();
+    let error = runtime.launch(&id).opened().await.unwrap_err();
     assert!(error.contains("the app did not start"), "{error}");
     assert!(error.contains("could not be compiled"), "{error}");
     assert!(runtime.list_capsules().await.is_empty());
@@ -626,7 +626,10 @@ pub(crate) fn workers_that_cannot_compile(told: Arc<tokio::sync::Semaphore>) -> 
 }
 
 /// Workers that finish compiling once `told` lets them, with this result.
-fn workers_that_wait(told: Arc<tokio::sync::Semaphore>, compiles: bool) -> ComponentProvider {
+pub(crate) fn workers_that_wait(
+    told: Arc<tokio::sync::Semaphore>,
+    compiles: bool,
+) -> ComponentProvider {
     use elastos_common::worker_load::Outcome;
     use elastos_compute::providers::WorkerStart;
     ComponentProvider::in_workers(Arc::new(move |_| {
@@ -665,7 +668,7 @@ async fn a_slow_start_is_answered_by_what_became_of_it() {
     let runtime = Arc::new(runtime_of(&data, workers_that_cannot_compile(told.clone())).await);
     for stopped in [false, true] {
         let id = start(&runtime, &folder).await.unwrap();
-        let mut answer = Box::pin(runtime.opened(&id));
+        let mut answer = Box::pin(runtime.launch(&id).opened());
         let soon = std::time::Duration::from_millis(200);
         assert!(tokio::time::timeout(soon, &mut answer).await.is_err());
         assert_eq!(runtime.get_capsule(&id).await.unwrap().status, "starting");
@@ -681,65 +684,168 @@ async fn a_slow_start_is_answered_by_what_became_of_it() {
     }
 }
 
-/// A launch and its app: either the launch takes the answer, or the app ends.
-/// Two launches wait for this one-window app. While one still waits or has
-/// taken the answer, the other may go away and nothing happens to the app.
-#[tokio::test]
-async fn no_app_runs_that_no_launch_answered_for() {
-    use std::future::{poll_fn, Future};
-    use std::task::Poll;
-    let home = tempfile::tempdir().unwrap();
-    let data = home.path().canonicalize().unwrap();
+/// A Home whose workers wait for `told`, and one one-window app a person opens.
+async fn slow_home(
+    data: &Path,
+    compiles: bool,
+) -> (Arc<Runtime>, Arc<tokio::sync::Semaphore>, PathBuf) {
     let single = Some(elastos_common::CapsuleWindowPolicy::Single);
-    let folder = signed_app(&data, "slow", true, &parked_guest(), single);
-    install_worker(&data, b"not started here");
-    crate::setup::record_install_cid(&data, &folder, &folder);
+    let folder = signed_app(data, "slow", true, &parked_guest(), single);
+    install_worker(data, b"not started here");
+    crate::setup::record_install_cid(data, &folder, &folder);
     let told = Arc::new(tokio::sync::Semaphore::new(0));
-    let runtime = Arc::new(runtime_of(&data, workers_that_wait(told.clone(), true)).await);
-    let press = || async {
-        let person = Some(crate::resource_bridge::BridgePrincipal::for_test("person"));
-        let start = runtime.start_local_with_signer(&folder, vec![], person, Some("slow"), None);
-        start.await.unwrap().0.id.0
+    let runtime = runtime_of(data, workers_that_wait(told.clone(), compiles)).await;
+    (Arc::new(runtime), told, folder)
+}
+
+async fn press(runtime: &Runtime, folder: &Path) -> String {
+    let person = Some(crate::resource_bridge::BridgePrincipal::for_test("person"));
+    let start = runtime.start_local_with_signer(folder, vec![], person, Some("slow"), None);
+    start.await.unwrap().0.id.0
+}
+
+async fn ended(runtime: &Runtime, id: &str) {
+    let ended = async {
+        let row = || runtime.get_capsule(id);
+        while row().await.is_some_and(|row| row.ended_at.is_none()) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     };
     let within = std::time::Duration::from_secs(5);
-    // Whether the app is ready when the launches go away, and whether one of
-    // them has taken the answer by then.
-    for (ready, taken) in [(false, false), (true, false), (true, true)] {
-        let id = press().await;
-        assert_eq!(press().await, id, "a one-window app is joined");
-        let mut one = Box::pin(runtime.opened(&id));
-        let mut two = Box::pin(runtime.opened(&id));
-        for launch in [&mut one, &mut two] {
-            assert!(poll_fn(|cx| Poll::Ready(launch.as_mut().poll(cx).is_pending())).await);
-        }
+    tokio::time::timeout(within, ended).await.unwrap();
+}
+
+/// Two launches wait for one app. While one still waits, or one has taken the
+/// answer, the other may go away and nothing happens to the app.
+#[tokio::test]
+async fn an_app_stays_while_one_launch_answers_for_it() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let (runtime, told, folder) = slow_home(&data, true).await;
+    for ready in [false, true] {
+        let id = press(&runtime, &folder).await;
+        assert_eq!(press(&runtime, &folder).await, id, "this app is joined");
+        let (one, two) = (runtime.launch(&id), runtime.launch(&id));
         if ready {
             told.add_permits(1);
             row(&runtime, &id, "running").await;
         }
-        if taken {
-            assert_eq!(one.await, Ok("running"));
-        } else {
-            drop(one);
-        }
-        let live = || async {
-            let row = runtime.get_capsule(&id).await;
-            row.is_some_and(|row| row.ended_at.is_none())
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(live().await, "one launch still waits: {ready} {taken}");
-        drop(two);
-        if taken {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            assert!(live().await, "a launch shows this app");
+        drop(one);
+        assert!(!runtime.opening_is_ending(&id), "one launch still waits");
+        if ready {
+            assert_eq!(two.opened().await, Ok("running"));
+            assert!(!runtime.opening_is_ending(&id), "a launch shows this app");
             runtime.stop_capsule_by_id(&id).await.unwrap();
+        } else {
+            drop(two);
+            assert!(runtime.opening_is_ending(&id));
         }
-        let ended = async {
-            while live().await {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(within, ended).await.unwrap();
+        ended(&runtime, &id).await;
     }
+}
+
+/// Both launches leave at the same moment: one of them ends the app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn launches_that_leave_together_end_the_app() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let (runtime, _told, folder) = slow_home(&data, true).await;
+    for _ in 0..20 {
+        let id = press(&runtime, &folder).await;
+        assert_eq!(press(&runtime, &folder).await, id);
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let leave = || {
+            let (launch, gate) = (runtime.launch(&id), gate.clone());
+            tokio::task::spawn_blocking(move || {
+                gate.wait();
+                drop(launch);
+            })
+        };
+        let (one, two) = tokio::join!(leave(), leave());
+        one.and(two).unwrap();
+        assert!(runtime.opening_is_ending(&id));
+        ended(&runtime, &id).await;
+    }
+}
+
+/// The only launch leaves an app that is ready, and before that app is stopped
+/// the person presses again. The new launch gets an app of its own, and the
+/// end of the first one does not touch it.
+#[tokio::test]
+async fn a_press_after_the_last_launch_left_starts_afresh() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let (runtime, told, folder) = slow_home(&data, true).await;
+    told.add_permits(2);
+    let first = press(&runtime, &folder).await;
+    row(&runtime, &first, "running").await;
+    drop(runtime.launch(&first));
+    // This test has one thread, so the end of the first app has not begun.
+    let live = runtime.get_capsule(&first).await.unwrap();
+    assert!(live.ended_at.is_none());
+    let second = press(&runtime, &folder).await;
+    assert_ne!(first, second);
+    assert_eq!(runtime.launch(&second).opened().await, Ok("running"));
+    ended(&runtime, &first).await;
+    assert_eq!(
+        runtime.get_capsule(&second).await.unwrap().status,
+        "running"
+    );
+}
+
+/// The request goes away while its app is being registered. The start runs to
+/// its end, and then the app ends with it.
+#[tokio::test]
+async fn a_request_that_leaves_during_the_start_ends_its_app() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let (runtime, _told, folder) = slow_home(&data, true).await;
+    let (begun, go) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let request = tokio::spawn(crate::api::routes::whole_start({
+        let (runtime, begun, go) = (runtime.clone(), begun.clone(), go.clone());
+        async move {
+            begun.notify_one();
+            go.notified().await;
+            let id = press(&runtime, &folder).await;
+            runtime.launch(&id)
+        }
+    }));
+    begun.notified().await;
+    request.abort();
+    assert!(request.await.is_err_and(|error| error.is_cancelled()));
+    assert!(runtime.list_capsules().await.is_empty());
+    go.notify_one();
+    let id = loop {
+        if let Some(row) = runtime.list_capsules().await.pop() {
+            break row.id;
+        }
+        tokio::task::yield_now().await;
+    };
+    ended(&runtime, &id).await;
+    assert!(runtime.opening_is_ending(&id));
+}
+
+/// Two launches wait for an app that fails. The first takes the answer and the
+/// row, and another app is opened. The second still gets the failure.
+#[tokio::test]
+async fn a_joined_launch_keeps_the_failure_of_its_app() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let (runtime, told, folder) = slow_home(&data, false).await;
+    let id = press(&runtime, &folder).await;
+    assert_eq!(press(&runtime, &folder).await, id);
+    told.add_permits(1);
+    let first = runtime.launch(&id).opened().await.unwrap_err();
+    assert!(runtime.get_capsule(&id).await.is_none());
+    assert_ne!(
+        press(&runtime, &folder).await,
+        id,
+        "a failed app is not joined"
+    );
+    assert_eq!(runtime.launch(&id).opened().await.unwrap_err(), first);
 }
 
 /// One person opens two one-window apps. The first is still starting, and the
@@ -770,6 +876,6 @@ async fn two_one_window_apps_opened_together_do_not_wait_for_each_other() {
     assert!(rows.iter().all(|row| row.status == "starting"), "{rows:?}");
     told.add_permits(2);
     for id in ids {
-        assert!(runtime.opened(&id).await.is_err());
+        assert!(runtime.launch(&id).opened().await.is_err());
     }
 }
