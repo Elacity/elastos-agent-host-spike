@@ -1154,14 +1154,13 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // Runtime starts Home from the program it is running itself. The path
-        // must be the installed one. Nothing checks those bytes again here.
+        // Runtime starts Home from a hold of its own signed program.
         row(
             "elastos-server/src/server_infra/managed_launcher/channel.rs",
             "spawn_home",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1170,7 +1169,7 @@ fn rows() -> Vec<Row> {
             "spawn_home",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),

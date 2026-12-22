@@ -30,7 +30,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
     sync::oneshot,
     task::{spawn_blocking, JoinSet},
 };
@@ -67,6 +66,8 @@ const CHECK_WAIT: Duration = Duration::from_secs(120);
 /// Runtime's own limit for the whole first check. It ends before Home's wait.
 const CHECK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 110 });
 
+const SLOW_CHECK: &str = "Runtime could not finish checking local files in time. Close other ElastOS programs, then open Home again.";
+
 /// End the process here, not through `main`. A step can still wait for a lock
 /// that another program keeps, and `main` would wait for that step. The end of
 /// the process frees every lock it holds, so the next start is not blocked.
@@ -83,7 +84,7 @@ fn home_addr() -> String {
 
 async fn run_runtime(root: &Path, no_open: bool) -> Result<()> {
     let record = record::load(root)?.context(MissingInstallerIdentity)?;
-    let binary = managed_home_binary(root)?;
+    managed_home_binary(root)?;
     authorize_host_process_start(root)?;
     refuse_browser_home_port_in_use(root, BROWSER_HOME_PORT)?;
     // Take the signals before Home exists, so a stop always reaches it.
@@ -96,9 +97,27 @@ async fn run_runtime(root: &Path, no_open: bool) -> Result<()> {
         did: &record.did,
     };
     // Custody comes first. Without the installed key no Home process starts.
-    let admitted = admit(runtime, links, install).await?;
-    let child = channel::spawn_home(&binary, no_open, home, inherited)?;
-    end(supervise(admitted, child, &mut stop, root).await)
+    // This read can also meet a lock that another program keeps.
+    let data = root.to_owned();
+    let starting = async {
+        let admitted = admit(runtime, links, install).await?;
+        // Checking and copying the program blocks, so it gets its own thread.
+        let started =
+            spawn_blocking(move || channel::spawn_home(&data, no_open, home, inherited)).await??;
+        Ok::<_, anyhow::Error>((admitted, started))
+    };
+    let starting = tokio::time::timeout(CHECK_LIMIT, starting);
+    let (admitted, (child, program)) = tokio::select! {
+        started = starting => match started {
+            Ok(started) => started?,
+            Err(_) => end(Err(anyhow::anyhow!(SLOW_CHECK))),
+        },
+        () = stop.next() => end(Ok(())),
+    };
+    let result = supervise(admitted, child, &mut stop, root).await;
+    // macOS runs Home from a checked private copy. Remove it before the end.
+    drop(program);
+    end(result)
 }
 
 async fn supervise(
@@ -228,7 +247,7 @@ async fn check_home(
     let started = check.start_check(addr, LocalhostProfile::CheckedHelper);
     let check = tokio::time::timeout(CHECK_LIMIT, started)
         .await
-        .context("Runtime could not finish checking local files in time. Close other ElastOS programs, then open Home again.")??;
+        .context(SLOW_CHECK)??;
     match &check.roots {
         LocalRoots::Ready(MarkerPlan::Write) => tracing::info!("Local app folders created."),
         LocalRoots::Ready(_) => tracing::info!("Local app folders verified."),
@@ -489,11 +508,30 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
         .await?;
         serve_managed_home(&addr, plane, on_ready).await
     };
-    let mut life = links.life.chain_stream()?;
+    let runtime_gone = watch_runtime(links.life, Duration::from_secs(5))?;
     tokio::select! {
         result = serve => result,
-        _ = life.read_u8() => anyhow::bail!("Runtime stopped, so Home stopped too. Open Home again."),
+        _ = runtime_gone => anyhow::bail!(RUNTIME_GONE),
     }
+}
+
+const RUNTIME_GONE: &str = "Runtime stopped, so Home stopped too. Open Home again.";
+
+/// Home must not outlive the process that holds its keys, whatever Home waits
+/// for. A thread of its own watches Runtime. After `grace` it ends the process.
+fn watch_runtime(life: Endpoint, grace: Duration) -> Result<oneshot::Receiver<()>> {
+    let (gone, notice) = oneshot::channel();
+    life.stream.set_read_timeout(None)?;
+    std::thread::Builder::new()
+        .name("runtime-watch".into())
+        .spawn(move || {
+            // Runtime never writes here. Any end of this read means it is gone.
+            let _ = std::io::Read::read(&mut &life.stream, &mut [0]);
+            let _ = gone.send(());
+            std::thread::sleep(grace);
+            end(Err(anyhow::anyhow!(RUNTIME_GONE)));
+        })?;
+    Ok(notice)
 }
 
 /// Home starts the object helper from the admitted public DID. Without the
@@ -899,5 +937,31 @@ mod tests {
                 .expect("local files waited for the helper work");
         };
         beside(files, work).await.unwrap();
+    }
+
+    // Home blocks its only thread here, as a kept lock would. The process
+    // must still end with Runtime. It is a process of its own, because it ends.
+    #[tokio::test]
+    async fn home_ends_with_runtime_even_while_it_is_blocked() {
+        const CHILD: &str = "ELASTOS_TEST_BLOCKED_HOME";
+        if std::env::var_os(CHILD).is_some() {
+            let (ours, theirs) = pair();
+            let _notice = watch_runtime(theirs.life, Duration::from_millis(50)).unwrap();
+            drop(ours);
+            std::thread::sleep(LIMIT);
+            std::process::exit(0);
+        }
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server_infra::managed_launcher::tests::home_ends_with_runtime_even_while_it_is_blocked",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(LIMIT, child).await.unwrap().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(RUNTIME_GONE));
     }
 }

@@ -553,6 +553,7 @@ pub(crate) struct InstalledCustodyComposition {
 }
 
 pub(crate) fn create_policy_authority_key(path: &Path) -> anyhow::Result<()> {
+    elastos_identity::ensure_key_access()?;
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes)
         .context("OS randomness unavailable for protected-content policy authority key")?;

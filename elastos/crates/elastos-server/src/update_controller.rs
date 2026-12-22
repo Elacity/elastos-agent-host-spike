@@ -151,7 +151,7 @@ pub struct ManagedHomeRequired;
 #[cfg(unix)]
 impl std::fmt::Display for ManagedHomeRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Managed Home requires the ElastOS system service. Ask your administrator to set up the service before opening Home.")
+        f.write_str("This is a managed Home. Open it with: elastos home --browser. Ask your administrator if it does not open.")
     }
 }
 

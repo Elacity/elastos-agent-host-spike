@@ -197,6 +197,10 @@ pub(crate) fn load_existing_device_did(data_dir: &Path) -> anyhow::Result<Option
     if elastos_identity::object_helper_process() {
         return Ok(elastos_identity::object_helper_installed_runtime_did());
     }
+    // Home of a managed install knows this DID from Runtime.
+    if elastos_identity::managed_home_process() {
+        return elastos_identity::store::load_optional_existing_did(data_dir);
+    }
     Ok(load_existing_device_signing_key(data_dir)?.map(|(_, did)| did))
 }
 
@@ -206,6 +210,7 @@ pub(crate) fn load_existing_device_signing_key(
     if elastos_identity::object_helper_process() {
         anyhow::bail!("the object helper does not open the device key");
     }
+    elastos_identity::ensure_key_access()?;
     #[cfg(windows)]
     Err::<(), _>(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

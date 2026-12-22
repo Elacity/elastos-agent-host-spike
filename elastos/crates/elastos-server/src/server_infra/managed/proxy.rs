@@ -109,6 +109,10 @@ fn schema_mismatch(error: serde_json::Error) -> ProviderResponse {
     }
 }
 
+/// The only folders Runtime serves to Home: files of people, their agents and
+/// their site. Sign-in records, wallets, keys and settings stay with Runtime.
+const HOME_ROOTS: [&str; 5] = ["Users", "UsersAI", "Local", "Public", "MyWebSite"];
+
 async fn dispatch(bridge: &ProviderBridge, call: LocalhostCall) -> Result<ProviderResponse> {
     let path = match &call {
         LocalhostCall::Read { path, .. }
@@ -120,7 +124,9 @@ async fn dispatch(bridge: &ProviderBridge, call: LocalhostCall) -> Result<Provid
         | LocalhostCall::Exists { path, .. } => path,
         LocalhostCall::Shutdown {} => anyhow::bail!("shutdown belongs to the relay"),
     };
-    if path.starts_with('/') || rooted_localhost_fs_path(Path::new(""), path).is_none() {
+    let served = rooted_localhost_fs_path(Path::new(""), path)
+        .is_some_and(|file| HOME_ROOTS.iter().any(|root| file.starts_with(root)));
+    if path.starts_with('/') || !served {
         return Ok(ProviderResponse::Error {
             code: "localhost_refused".into(),
             message: "Local file request refused.".into(),

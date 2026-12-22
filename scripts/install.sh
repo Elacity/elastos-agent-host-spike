@@ -121,7 +121,7 @@ show_help() {
     echo "  --maintainer-did DID Override maintainer DID trust anchor"
     echo "  --publisher-gateway URL  Bootstrap publisher URL (stamped for normal installs)"
     echo "  --install-dir PATH    Binary install directory (default: ~/.local/bin)"
-    echo "  --managed             Mark this install for the system service without opening Home"
+    echo "  --managed             Keep this Home's keys in a separate Runtime process"
     echo "  --install-only        Install Runtime without setup or opening Home"
     echo "  --isolated            Keep this Home out of the shared Community room"
     echo "  --uninstall           Remove the Runtime and its components; keep your data"

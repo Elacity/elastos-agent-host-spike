@@ -915,6 +915,7 @@ fn status_from_offers(offers: &[serde_json::Value]) -> AiProviderStatus {
 
 #[cfg(unix)]
 fn write_model_provider_config_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    ensure_saved_secret_access(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("model-provider config has no parent"))?;
@@ -1056,6 +1057,16 @@ fn preserve_hosted_share(
     offer
 }
 
+/// Every saved service key is read and written through the two functions that
+/// call this. Home of a managed install does neither.
+fn ensure_saved_secret_access(path: &Path) -> anyhow::Result<()> {
+    let folder = path.parent().and_then(Path::file_name);
+    if folder.is_some_and(|name| name == MODEL_PROVIDER_SECRETS_DIR_NAME) {
+        elastos_identity::ensure_key_access()?;
+    }
+    Ok(())
+}
+
 fn hosted_secret_path(data_dir: &Path, offer_id: &str) -> anyhow::Result<PathBuf> {
     Ok(model_provider_secrets_dir(data_dir).join(hosted_secret_file_name(offer_id)?))
 }
@@ -1193,14 +1204,18 @@ pub(super) fn require_staged_hosted_key(data_dir: &Path, offer_id: &str) -> anyh
     Ok(())
 }
 
-fn write_hosted_secret(data_dir: &Path, offer_id: &str, api_key: &str) -> anyhow::Result<()> {
+pub(crate) fn write_hosted_secret(
+    data_dir: &Path,
+    offer_id: &str,
+    api_key: &str,
+) -> anyhow::Result<()> {
     let dir = model_provider_secrets_dir(data_dir);
     crate::auth::create_owner_only_dir_all(data_dir, &dir)?;
     let path = hosted_secret_path(data_dir, offer_id)?;
     write_model_provider_config_atomic(&path, api_key.as_bytes())
 }
 
-pub(super) fn read_hosted_secret(
+pub(crate) fn read_hosted_secret(
     data_dir: &Path,
     offer_id: &str,
 ) -> anyhow::Result<Option<String>> {
@@ -2183,6 +2198,7 @@ fn read_model_provider_private_file(
     max_bytes: usize,
     label: &str,
 ) -> anyhow::Result<Vec<u8>> {
+    ensure_saved_secret_access(path)?;
     validate_model_provider_private_file(path, metadata, label)?;
     let metadata_len = usize::try_from(metadata.len())
         .context("model-provider operator config length does not fit memory bounds")?;

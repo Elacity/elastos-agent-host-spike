@@ -2428,6 +2428,14 @@ pub(super) async fn typed_localhost_calls(registry: &ProviderRegistry) {
         json!({"op":"read","path":"chain://Public/original"}),
         json!({"op":"read","path":"Public/../identity/device.key"}),
         json!({"op":"read","path":"identity/device.key"}),
+        // Runtime keeps its own state: sign-in records, wallets and settings.
+        json!({"op":"read","path":"ElastOS/System/Auth/recovery-archive.key"}),
+        json!({"op":"read","path":"localhost://ElastOS/System/Auth/auth-state.json"}),
+        json!({"op":"list","path":"localhost://ElastOS"}),
+        json!({"op":"write","path":"ElastOS/System/Auth/auth-state.json","content":[],"append":false}),
+        json!({"op":"delete","path":"ElastOS/System/Auth/auth-state.json","recursive":false}),
+        json!({"op":"list","path":"ElastOS/SystemServices/Wallet"}),
+        json!({"op":"list","path":"AppCapsules"}),
     ] {
         assert_eq!(
             claim.send_raw(&denied).await.unwrap()["code"],

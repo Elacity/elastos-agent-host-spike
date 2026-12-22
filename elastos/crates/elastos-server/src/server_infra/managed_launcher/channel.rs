@@ -2,7 +2,10 @@
 //! creates every pair, and Home inherits its ends across exec.
 use crate::server_infra::managed::Endpoint;
 use anyhow::{ensure, Context, Result};
-use elastos_server::managed::{Peer, Role};
+use elastos_server::{
+    managed::{Peer, Role},
+    setup::verified_executable::VerifiedExecutable,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     num::NonZeroU64,
@@ -127,17 +130,20 @@ struct Inherited {
 /// Start Home from the same installed program. Runtime's copies of Home's
 /// ends close when this returns, so each side notices when the other is gone.
 pub(super) fn spawn_home(
-    binary: &Path,
+    root: &Path,
     no_open: bool,
     home: Peer,
     links: Links,
-) -> Result<tokio::process::Child> {
+) -> Result<(tokio::process::Child, VerifiedExecutable)> {
+    // Home runs only the bytes that the signed release names.
+    let admitted = elastos_server::binaries::checked_running_runtime(root)?;
+    let prepared = admitted.prepare()?;
     let streams: Vec<RawFd> = links.each().map(|end| end.stream.as_raw_fd()).to_vec();
     let inherited = serde_json::to_string(&Inherited {
         home,
         streams: streams.clone(),
     })?;
-    let mut command = tokio::process::Command::new(binary);
+    let mut command = tokio::process::Command::new(prepared.exec_path());
     command
         .args(["home", "--browser"])
         .args(no_open.then_some("--no-open"))
@@ -155,9 +161,11 @@ pub(super) fn spawn_home(
             Ok(())
         });
     }
+    // Attach last: Linux starts the checked file itself from here.
+    prepared.attach_tokio(&mut command, false)?;
     let child = command.spawn().context("Runtime could not start Home")?;
     drop(links);
-    Ok(child)
+    Ok((child, prepared))
 }
 
 /// Home's side. The variable names streams and grants nothing: a process that

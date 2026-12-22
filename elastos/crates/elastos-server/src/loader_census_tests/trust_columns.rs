@@ -1408,27 +1408,25 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["Command::new(", "prepared.exec_path())"].concat(),
             os_path: "",
         },
-        // The caller compares this path with the running program's own path.
-        // That names the file; it does not check its bytes.
         TrustColumn {
             file: "elastos-server/src/server_infra/managed_launcher/channel.rs",
             function: "spawn_home",
             call: "command",
-            class: "other",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::n", "ew(binary)"].concat(),
+            class: "own-binary",
+            checks: "checksum",
+            trust_root: own_command_trust_root(),
+            verified_when: own_command_verified_when(),
+            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/server_infra/managed_launcher/channel.rs",
             function: "spawn_home",
             call: "spawn()",
-            class: "other",
-            checks: "none",
-            trust_root: "none",
-            verified_when: "never",
+            class: "own-binary",
+            checks: "checksum",
+            trust_root: own_command_trust_root(),
+            verified_when: own_command_verified_when(),
             evidence: "command.spawn().context(\"Runtime could not start Home\")?".into(),
             os_path: "",
         },
@@ -2373,6 +2371,34 @@ fn planted_legacy_launcher_caller_turns_the_row_red() {
     }
 }
 
+// main.rs starts three helpers without a gate of their own. Only commands that
+// a person types reach them. The process that serves Home's pages does not.
+#[test]
+fn unconfined_command_helpers_stay_out_of_the_page_server() {
+    let sources = source::production_sources();
+    let commands = [
+        "elastos-server/src/main.rs",
+        "elastos-server/src/share_cmd.rs",
+        "elastos-server/src/site_cmd.rs",
+        "elastos-server/src/capsule_publish_cmd.rs",
+    ];
+    for start in [
+        "get_operator_ipfs_bridge",
+        "get_content_registry_with_local_ipfs_backend",
+        "get_tunnel_bridge",
+    ] {
+        let callers = production_callers(&sources, start);
+        assert!(!callers.is_empty(), "{start} has no caller left: drop it");
+        for (file, function) in callers {
+            assert!(commands.contains(&file.as_str()), "{start}: {file}");
+            assert!(
+                !matches!(function.as_str(), "main" | "run") && !function.contains("home"),
+                "{start}: {file}::{function}"
+            );
+        }
+    }
+}
+
 #[test]
 fn trust_column_counts_and_chokepoint_queue() {
     let columns = columns();
@@ -2462,9 +2488,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Retiring the helper removes one command and two signed starts.
     // Viewer storage admits a bound content capsule with the same closure
     // as viewer content, before the bytes are read or written.
-    // Runtime's start of managed Home adds one command and one spawn row. It
-    // checks the installed path, not the bytes, so other, none, never and
-    // to_gate each gain two on both operating systems.
+    // Runtime's start of managed Home adds one command and one spawn row of
+    // its own signed program, like the other own-binary rows.
     assert_eq!(columns.len(), 145);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
@@ -2475,8 +2500,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&73));
     assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&39));
-    assert_eq!(classes.get("own-binary"), Some(&5));
+    assert_eq!(classes.get("other"), Some(&37));
+    assert_eq!(classes.get("own-binary"), Some(&7));
     assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
     assert_eq!(roots.get("content-cid"), Some(&3));
@@ -2487,8 +2512,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&28));
-        assert_eq!(roots.get("release-signature"), Some(&51));
+        assert_eq!(roots.get("none"), Some(&26));
+        assert_eq!(roots.get("release-signature"), Some(&53));
     }
     #[cfg(windows)]
     {
@@ -2508,21 +2533,21 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&88));
+    assert_eq!(times.get("at-every-start"), Some(&90));
     #[cfg(windows)]
     {
         assert_eq!(times.get("at-every-start"), Some(&78));
-        assert_eq!(times.get(own_command_verified_when()), Some(&3));
+        assert_eq!(times.get(own_command_verified_when()), Some(&5));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&28));
+    assert_eq!(times.get("never"), Some(&26));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 17);
+    assert_eq!(to_gate, 15);
     #[cfg(windows)]
-    assert_eq!(to_gate, 22);
+    assert_eq!(to_gate, 20);
 }
 
 #[test]

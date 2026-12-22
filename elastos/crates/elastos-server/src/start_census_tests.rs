@@ -252,7 +252,7 @@ fn places() -> Vec<Place> {
             "spawn_home",
             "spawn()".to_string(),
             1,
-            "Managed Home: Runtime's own installed path; bytes not checked",
+            "Managed Home: Runtime's own program, held signed bytes",
         ),
         place(
             "elastos-server/src/update_controller/child.rs",

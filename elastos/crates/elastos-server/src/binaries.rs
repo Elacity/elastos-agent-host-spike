@@ -720,7 +720,6 @@ mod tests {
         })
     }
     #[cfg(unix)]
-    #[cfg(unix)]
     #[test]
     fn a_managed_install_ignores_a_folder_override() {
         let data = tempfile::tempdir().unwrap();

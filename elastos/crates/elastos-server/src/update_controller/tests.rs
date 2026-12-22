@@ -10022,8 +10022,8 @@ async fn managed_home_refuses_before_controller_handoff() {
     }
     for (source, host, expected) in [
         ("missing", "0", "trusted source"),
-        ("present", "0", "system service"),
-        ("present", "1", "system service"),
+        ("present", "0", "managed Home"),
+        ("present", "1", "managed Home"),
     ] {
         let home = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())

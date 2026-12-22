@@ -17,7 +17,15 @@ os.umask(0o077)
 PORT = 8090
 URL = f"http://localhost:{PORT}/home/"
 # Names of every secret file an install can hold, in any folder.
-KEYS = re.compile(r"(\.key|\.key\.enc|key\.hex|[-_]key|/credentials\.json)$|/identity(/|$)")
+KEYS = re.compile(r"(\.key|\.key\.enc|key\.hex|[-_]key|/credentials\.json)$|/identity(/|$)|/model-provider/secrets/")
+# Pages that need a key once somebody has signed in, or before that.
+KEY_PAGES = {
+    "GET": ["/healthz", "/home/", "/api/auth/passkey/status", "/api/auth/passkeys", "/api/auth/recovery/status", "/api/auth/home/lock-status", "/api/auth/wallet-methods"],
+    "POST": ["/api/auth/passkey/register/begin", "/api/auth/passkey/authenticate/begin", "/api/auth/owner-recovery/begin",
+             "/api/auth/evm/challenge", "/api/auth/btc/challenge", "/api/auth/wallet/signin/begin",
+             "/api/auth/sessions/refresh", "/api/auth/recovery/full-export", "/api/auth/home/unlock",
+             "/api/apps/marketplace/listing"],
+}
 
 WITNESS = r"""
 #include <fcntl.h>
@@ -167,10 +175,12 @@ def tree():
     return [(int(row[0]), int(row[1]), row[3]) for row in found if len(row) == 4 and row[2][0] != "Z"]
 
 
-def home_children(binary, parent=None):
-    """The program's own processes, not the helpers they start."""
-    return {pid: ppid for pid, ppid, command in tree()
-            if command.startswith(f"{binary} home --browser") and (parent is None or ppid == parent)}
+def home_children(binary):
+    """The program's own processes: the one a person started, and Home, which runs from checked bytes."""
+    rows = tree()
+    first = {pid: ppid for pid, ppid, command in rows if command.startswith(f"{binary} home --browser")}
+    homes = {pid: ppid for pid, ppid, command in rows if ppid in first and command.endswith(" home --browser --no-open")}
+    return {**first, **homes}
 
 
 def program(pid, command):
@@ -256,10 +266,30 @@ def refuses(witness, binary, data, home, expected, may_read=True, host="0", seco
         (after and (after.st_ino, after.st_size, after.st_mtime_ns)), "the refusal changed the key"
     processes = witness.opens()
     # A second process of this program would have opened its own library files.
-    assert len([p for p in processes if processes[p]]) <= 1 or not mac, sorted(processes)
+    assert len([p for p in processes if processes[p]]) <= 1, sorted(processes)
     if not may_read:
         assert not any(keys(paths, data) for paths in processes.values())
     print("refused:", output.strip().splitlines()[-1])
+
+
+def ask_pages():
+    """Ask as Home's own page does. Every page must exist and give an answer."""
+    answers = {}
+    for method, paths in KEY_PAGES.items():
+        for path in paths:
+            request = urllib.request.Request(
+                f"http://localhost:{PORT}{path}", data=b"{}" if method == "POST" else None, method=method,
+                headers={"Content-Type": "application/json", "Origin": f"http://localhost:{PORT}",
+                         "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"})
+            try:
+                with urllib.request.urlopen(request, timeout=120) as reply:
+                    answers[path] = reply.status, reply.read(4000)
+            except urllib.error.HTTPError as error:
+                answers[path] = error.code, error.read(4000)
+    assert not any(status == 404 for status, _ in answers.values()), f"a page moved: {answers}"
+    assert answers["/healthz"] == (200, b"OK"), answers["/healthz"]
+    assert answers["/home/"][0] == 200 and b"<html" in answers["/home/"][1].lower(), answers["/home/"]
+    return answers
 
 
 def managed_start(witness, binary, data, home):
@@ -275,9 +305,11 @@ def managed_start(witness, binary, data, home):
         assert owner == [str(home_pid)], f"the page belongs to {owner}, not Home {home_pid}"
         helper_runs("object-provider", data, home_pid)
         helper_runs("localhost-provider", data, runtime_pid)
-        for path in ["/home/", "/api/auth/passkey/status", "/api/health"]:
-            with contextlib.suppress(urllib.error.HTTPError):
-                urllib.request.urlopen(f"http://localhost:{PORT}{path}", timeout=120).read()
+        known = {fixture["sha"](p) for p in (data / "bin").iterdir()}
+        others = [row for row in tree() if row[1] in (runtime_pid, home_pid) and row[0] != home_pid
+                  and program(row[0], row[2]) not in known]
+        assert not others, f"an unlisted program runs: {others}"
+        answers = ask_pages()
         opened = witness.opens()
         if not mac:
             # A thread the witness cannot place would hide what it opened.
@@ -292,6 +324,9 @@ def managed_start(witness, binary, data, home):
         assert keys(opened[home_pid], data) == [], f"Home opened {keys(opened[home_pid], data)}"
         print(f"Runtime {runtime_pid} opened {len(keys(opened[runtime_pid], data))} key files, "
               f"Home {home_pid} opened none of its {len(opened[home_pid])} files")
+        for path, (status, body) in answers.items():
+            if (status, body) != ORDINARY[path] and path != "/home/":
+                print(f"  {path}: ordinary {ORDINARY[path][0]} {ORDINARY[path][1][:90]!r}, managed {status} {body[:160]!r}")
 
 
 def gives_up_on_a_kept_lock(witness, binary, data, home):
@@ -346,11 +381,21 @@ with tempfile.TemporaryDirectory(dir=root) as work:
             args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
         wait_page(child)
         (only, _), = home_children(binary).items()
+        ORDINARY = ask_pages()
         assert any(p.endswith("/identity/device.key") for p in witness.opens()[only])
         os.kill(only, signal.SIGTERM)
         gone([only])
     print("control: an unmanaged Home opens identity/device.key in its own process")
 
+    # Real key files, so that only the refusal can keep Home away from them.
+    mask = os.umask(0o077)
+    for name in ["shares/signing.key", "publisher/signing.key", "providers/model-provider/secrets/model_hosted-a"]:
+        path = data / name
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not path.exists():
+            path.write_bytes(os.urandom(32))
+            path.chmod(0o600)
+    os.umask(mask)
     marker = data / "managed-install"
     marker.mkdir()
     refuses_without_installer_identity(witness, binary, data, home)
@@ -366,6 +411,14 @@ with tempfile.TemporaryDirectory(dir=root) as work:
     with managed(witness, binary, data, home) as (runtime_pid, home_pid):
         os.kill(runtime_pid, signal.SIGKILL)
         gone([home_pid])
+        nothing_left(home)
+    assert not listening()
+
+    # The other direction: without Home, Runtime has nothing left to serve.
+    with managed(witness, binary, data, home) as (runtime_pid, home_pid):
+        os.kill(home_pid, signal.SIGKILL)
+        gone([runtime_pid, home_pid])
+        nothing_left(home)
     assert not listening()
 
     gives_up_on_a_kept_lock(witness, binary, data, home)
