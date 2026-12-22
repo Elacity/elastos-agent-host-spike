@@ -239,8 +239,8 @@ class InstalledHome(unittest.TestCase):
 
     def assert_key_free(self, pid):
         """The worker holds three pipes and nothing of this Home."""
-        seen, unseen = load("app_worker_facts").look(pid, self.home, self.worker_digest)
-        print("seen: " + "; ".join(seen), *(f"{fact}: {why}" for fact, why in unseen.items()), sep="\n  ", flush=True)
+        facts = load("app_worker_facts")
+        print(facts.report(facts.look({"the app": pid}, self.home, self.worker_digest)), flush=True)
 
     def assert_no_guest_here(self):
         """The Runtime has no app thread. Only a worker compiles or runs one."""
