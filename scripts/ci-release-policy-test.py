@@ -3412,6 +3412,12 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("actions/checkout@", checkout)
         self.assertNotRegex(callers, r"(?m)^        (?:if|continue-on-error):")
         self.assertIn("\n          ./scripts/test-source-gate.sh callers\n", callers)
+        # With the base commit's list beside it: without these lines the list of known cases could grow unseen.
+        self.assertEqual(field(callers, "CALLERS_BASE"),
+                         "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}")
+        self.assertIn('        run: |\n          [[ -z "$CALLERS_BASE" ]] || '
+                      'git fetch --no-tags --depth=1 origin "$CALLERS_BASE"\n', callers)
+        self.assertIn('scripts/check-production-callers.py ${CALLERS_BASE:+--base "$CALLERS_BASE"}\n', SOURCE_GATE)
         self.assertEqual(field(JOBS["production-callers"], "timeout-minutes"), "10")
         self.assertNotIn("test-source-gate.sh callers", JOBS["source-gate"])
         # The same commit, compiler and Node as source-gate, and the whole section.

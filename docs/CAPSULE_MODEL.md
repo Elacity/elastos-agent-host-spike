@@ -18,7 +18,7 @@ limits Home to delegation. See `elastos/crates/elastos-server/src/api/`,
 
 Runtime runs Components in-process with Wasmtime memory and fuel limits.
 The separate key-free worker can run Bus v1 and v2 guests. Home still uses
-Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1611,1815,3159`
+Runtime threads for these launches. See `elastos/crates/elastos-compute/src/providers/component.rs:1610,1814,3158`
 and `elastos/crates/elastos-component-worker/src/resident.rs:57-66`.
 The [wiring table](V3_WIRING_STATUS.md) distinguishes the worker executable
 from the code that Home calls.

@@ -177,7 +177,9 @@ jobs:
         run: |
           set -uo pipefail
           # The latest state of each job. After "Re-run failed jobs" the one that passed
-          # before is still in this listing, with its earlier success.
+          # before is still in this listing, with its earlier success. Measured on 22 Dec
+          # 2026 with this very request on the re-runs 50934684344, 50880510108,
+          # 50869749672 and 50965737357: each lists the source-gate that had passed before.
           jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
           while true; do
             # An unreadable listing waits again; the job timeout bounds the wait.

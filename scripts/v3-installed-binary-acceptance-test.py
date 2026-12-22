@@ -110,7 +110,7 @@ class TableTest(unittest.TestCase):
                          {"CC-4": "PASS", "PAID-1": "NOT CONNECTED", "ID-1": "FAIL"}, self.private.read_text())
         self.assertEqual((result["passed"], result["commit"]), (["CC-4"], self.commit))
         self.assertIn("1 of the 3 checks tried", done.stdout)
-        self.assertRegex(done.stdout, r"CC-4 .* PASS on (Mac|Linux) ")  # one system never shows a plain PASS
+        self.assertRegex(done.stdout, r"CC-4 .* PASS on (Mac|Linux) (ARM64|x86-64) ")  # one system never shows a plain PASS
         # The repository is public: what a test saw stays out of everything but the private file.
         public = done.stdout + done.stderr + "".join(path.read_text() for path in (self.root / "out").iterdir())
         for seen in ("it stopped", "no gate", "wrong name"):
@@ -579,36 +579,73 @@ esac
             with self.subTest(sentence):
                 self.assertIn(sentence, (HERE.parent / file).read_text(), f"{file} no longer says this")
 
-    def test_path_11_needs_a_machine_that_runs_the_builder(self):
-        """A stand-in for the container engine: a machine that cannot run the image is no verdict on the program."""
+    def test_path_11_tells_the_machine_from_the_program(self):
+        """Stand-ins for the container engine, cargo and the build check. A machine that cannot run the builder, also
+        when it loses it in the middle, is NO RESULT. While the builder works, a failed build is the program's fault."""
         helpers = (SOURCE / "path-11-developer-tools.py").read_text().split("\nwith Case(")[0]
-        engine = self.root / "engine/docker"
-        engine.parent.mkdir()
-        engine.write_text("""#!/bin/sh
-echo "$*" >> "$0.calls"
+        tools = self.root / "tools"
+        (tools / "rust/toolchains/1.2.3-here/lib/rustlib/wasm32-unknown-unknown").mkdir(parents=True)
+        for name, text in {"docker": """echo "$*" >> "$0.calls"
 case "$1 $V3_KIND" in
   "image missing") exit 1 ;;
   "run crashes") echo "qemu: uncaught target signal 11" >&2; exit 139 ;;
   "run silent") exit 0 ;;
   "run other") echo "host: aarch64-unknown-linux-gnu" ;;
-  "run "*) echo "host: x86_64-unknown-linux-gnu" ;;
+  "run "*) [ ! -e "$0.gone" ] || { echo "cannot connect to the engine" >&2; exit 125; }
+           echo "host: x86_64-unknown-linux-gnu" ;;
 esac
-""")
-        engine.chmod(0o700)
-        for kind, state in (("works", "PASS"), ("missing", "NO RESULT"), ("crashes", "NO RESULT"),
-                            ("silent", "NO RESULT"), ("other", "NO RESULT")):
+""", "cargo": """echo "warning: /app/Cargo.toml: unused manifest key" >&2
+[ -z "$V3_SAYS" ] || { echo "$V3_SAYS" >&2; exit 101; }
+""", "check": """[ "$1" != loses ] || touch "$(dirname "$0")/docker.gone"
+[ -z "$2" ] || { printf '%s\\n' "$2" >&2; exit 1; }
+"""}.items():
+            (tools / name).write_text("#!/bin/sh\n" + text)
+            (tools / name).chmod(0o700)
+        calls = tools / "docker.calls"
+
+        def state(code, kind="works", says="", channel="1.2.3", room=0):
+            calls.write_text("")
+            (tools / "docker.gone").unlink(missing_ok=True)
+            return self.one(helpers + RAN + f"""ROOM = {room}
+  os.environ.update(PATH="{tools}" + os.pathsep + os.environ["PATH"], RUSTUP_HOME="{tools}/rust", V3_KIND="{kind}",
+                    V3_SAYS={says!r})
+  pin = dict(builder_image="the-image", rust_channel="{channel}")
+  builder(pin)
+  {code}
+  proven("it works")
+""")[0]
+        for kind, wanted in (("works", "PASS"), ("missing", "NO RESULT"), ("crashes", "NO RESULT"),
+                             ("silent", "NO RESULT"), ("other", "NO RESULT")):
             with self.subTest(kind):
-                calls = Path(f"{engine}.calls")
-                calls.write_text("")
-                self.assertEqual(self.one(helpers + RAN + f"""os.environ.update(PATH="{engine.parent}" + os.pathsep + os.environ["PATH"], V3_KIND="{kind}")
-  assert builder("the-image") == "{engine}"
-  proven("the builder runs")
-""")[0], state, self.private.read_text())
-                run = [line.split() for line in calls.read_text().splitlines() if line.startswith("run ")]
+                self.assertEqual(state("", kind), wanted, self.private.read_text())
+                lines = calls.read_text().splitlines()
+                run = [line.split() for line in lines if line.startswith("run ")]
                 self.assertEqual(len(run), kind != "missing")
                 for words in run:  # nothing is fetched, and the container is removed by its own name
                     self.assertIn("--pull=never", words)
-                    self.assertIn(f"rm --force {words[words.index('--name') + 1]}", calls.read_text().splitlines())
+                    self.assertIn(f"rm --force {words[words.index('--name') + 1]}", lines)
+        self.assertEqual(state("", channel="9.9.9"), "NO RESULT")  # no wasm32 library of that Rust here
+        self.assertEqual(state("", room=1 << 80), "NO RESULT")  # no room on the disk
+        command = "CC-2: Command '['/home/bin/elastos', 'capsule', 'build']' returned non-zero exit status 1."
+        broken = "AttributeError: 'list' object has no attribute 'get'"  # what [] instead of an answer leads to
+        for builder, says, wanted in (("keeps", "", "PASS"), ("keeps", command, "FAIL"), ("keeps", broken, "FAIL"),
+                                      ("keeps", "CC-2: bundle_cid differs", "FAIL"),
+                                      ("loses", command, "NO RESULT"), ("loses", broken, "NO RESULT")):
+            with self.subTest(f"{builder} the builder: {says}"):
+                self.assertEqual(state(f'sealed_build(["{tools}/check", "{builder}", {says!r}], pin, dict(os.environ))'),
+                                 wanted, self.private.read_text())
+        for says, wanted in (
+                ("", "PASS"),
+                ("error: failed to parse lock file at: /app/Cargo.lock", "FAIL"),
+                ("error: cannot update the lock file /app/Cargo.lock because --locked was passed to prevent this\nto do "
+                 "so without accessing the network use --offline", "FAIL"),
+                ("error: something nobody has seen before", "FAIL"),
+                ("error: failed to download `wit-bindgen v0.57.1`\nattempting to make an HTTP request, but --offline was "
+                 "specified", "NO RESULT"),
+                ("error: toolchain '1.95.0' is not installed", "NO RESULT")):
+            with self.subTest(says):
+                self.assertEqual(state('fetch(Path("/app"), dict(os.environ))', says=says), wanted,
+                                 self.private.read_text())
 
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}
