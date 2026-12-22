@@ -1523,8 +1523,8 @@ mod tests {
             data_dir: home.data.clone(),
         });
         let (stop, saves) = (AtomicBool::new(false), AtomicUsize::new(0));
-        let refused = std::thread::scope(|scope| {
-            scope.spawn(|| {
+        let (asked, refused) = std::thread::scope(|scope| {
+            let saver = scope.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     fs::write(auth.join(".auth-state.tmp"), b"{}").unwrap();
                     fs::rename(auth.join(".auth-state.tmp"), auth.join("auth-state.json")).unwrap();
@@ -1532,34 +1532,34 @@ mod tests {
                 }
             });
             let requests = async {
-                let mut refused = 0;
-                for _ in 0..20 {
+                let (mut asked, mut refused) = (0, 0);
+                // Keep asking until enough saves have happened, on any disk.
+                while (asked < 20 || saves.load(Ordering::Relaxed) < 20) && !saver.is_finished() {
+                    asked += 1;
                     let request = axum::http::Request::get("/apps/system/")
                         .header("host", "localhost:61180")
                         .body(axum::body::Body::empty())
                         .unwrap();
                     let page = router.clone().oneshot(request).await.unwrap();
-                    if page.status() != StatusCode::OK {
-                        refused += 1;
-                        continue;
-                    }
+                    let served = page.status() == StatusCode::OK;
                     let body = axum::body::to_bytes(page.into_body(), 1 << 20).await;
-                    assert_eq!(body.unwrap(), expected);
+                    if !served || body.unwrap_or_default() != expected {
+                        refused += 1;
+                    }
                 }
-                refused
+                (asked, refused)
             };
-            let refused = tokio::runtime::Builder::new_current_thread()
+            let counts = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
                 .block_on(requests);
             stop.store(true, Ordering::Relaxed);
-            refused
+            counts
         });
-        assert!(saves.load(Ordering::Relaxed) >= 20, "nothing was saved");
         assert_eq!(
             refused, 0,
-            "of 20 requests for the System page were refused"
+            "Home refused its System page {refused} of {asked} times"
         );
     }
 
