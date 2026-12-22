@@ -1480,18 +1480,20 @@ class CliFixtureTests(unittest.TestCase):
                 "entrypoint_size": document.stat().st_size, "platforms": ["darwin-arm64"],
                 "browser_assets": [{"path": path.relative_to(capsule).as_posix(), "sha256": "sha256:" + observer.digest(path),
                                     "size": path.stat().st_size} for path in sorted((capsule / "browser").rglob("*")) if path.is_file()]}
-        for name, provides in (("ipfs-provider", "elastos://ipfs/*"), ("localhost-provider", "localhost://*"),
-                               ("object-provider", "elastos://object/*"), ("wallet-provider", "elastos://wallet/meta/status")):
+        # Release 2.0.2 names its services elastos://; this tree names them localhost://.
+        local = "elastos" if marker else "localhost"
+        for name, provides in (("ipfs-provider", local + "://ipfs/*"), ("localhost-provider", "localhost://*"),
+                               ("object-provider", local + "://object/*"), ("wallet-provider", local + "://wallet/meta/status")):
             registry["external"][name]["provider_runtime"] = {"role": "provider", "substrate": "native",
                 "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider", "provides": provides}
         if observer.CLI_DID_SETUP:
             did = support / "capsules/did-provider/capsule.json"
             did.parent.mkdir(parents=True, exist_ok=True)
             observer.write(did, {"schema": "elastos.capsule/v1", "name": "did-provider", "role": "provider",
-                                 "provides": "elastos://did/*", "authority": {"capabilities": []}})
+                                 "provides": local + "://did/*", "authority": {"capabilities": []}})
             registry["external"]["did-provider"]["provider_runtime"] = {
                 "role": "provider", "substrate": "native", "runtime_abi": "elastos.provider-stdio/v1",
-                "execution": "native-provider", "provides": "elastos://did/*"}
+                "execution": "native-provider", "provides": local + "://did/*"}
         registry["external"]["home"] = {"install_path": "capsules/home", "description": "Qualified source Home",
             "platforms": {"*": {"release_path": "home.tar.gz", "extract_path": "home", "install_path": "capsules/home"}}}
         registry["external"]["custody-provider"] = {"install_path": "bin/custody-provider", "platforms": {

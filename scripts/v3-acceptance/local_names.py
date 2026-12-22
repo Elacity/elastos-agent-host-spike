@@ -147,15 +147,18 @@ def served(home, told, mine, name):
     refused(told, [step for step in range(len(STEPS)) if step not in SERVED], f"{name} reached a service it must not")
 
 
-def turned_away(home, folder, code):
-    """The installed program refuses this bundle for its manifest. The reader of the folder may do so first: then
-    it cannot even be signed."""
+def turned_away(home, folder, code, what, at_launch=False):
+    """The installed program refuses this bundle for its manifest: when it is signed, installed or, for the asks
+    of an app, at the latest when it is opened."""
     codes, envelope = (code, "bundle_walk_manifest_invalid"), folder.parent / "bundle.sig.json"
     failed, _, why = home.command("sign-bundle", folder, "--out", envelope)
     if failed:
-        assert any(known in why for known in codes), f"{folder.parent.name} cannot be signed, but not for {codes}: {why}"
-    else:
-        home.refused(folder, envelope, *codes)
+        assert any(known in why for known in codes), f"{what} cannot be signed, but not for {codes}: {why}"
+        return
+    try:
+        home.refused(folder, envelope, *codes, at_launch=at_launch)
+    except AssertionError as wrong:
+        raise AssertionError(f"{what}: {wrong}") from None
 
 
 def identity(line):
@@ -194,7 +197,7 @@ def prove(case, home, proven):
     refused(told, every, "the owner said no, but the app was served")
     assert cards, "the owner was never asked"
 
-    # At install: a whole scheme, names that are not one exact local service, and names that belong to others.
+    # Never started: a whole scheme, names that are not one exact local service, and names that belong to others.
     for number, (name, code) in enumerate(
             [(name, "bundle_ask_too_wide") for name in ("localhost://*", "elastos://*", "elastos:///*", "elastos://./*")]
             + [(name, "bundle_manifest_invalid") for name in (
@@ -203,7 +206,7 @@ def prove(case, home, proven):
                 "elastos://localhost://did/*", "LOCALHOST://*", "localhost://chain/*", "localhost://peer/*",
                 "localhost://net/*", "elastos://net/*")]):
         folder = variant(home, built, f"bad-ask-{number}", asks=ask(name))
-        turned_away(home, folder, code)
+        turned_away(home, folder, code, f"the ask {name}", at_launch=True)
 
     # A service another publisher offers cannot take this name, in any spelling. A free name is admitted.
     accepted, why = home.install_app(provider(home, built, "free-name", "localhost://my-service/*"))
@@ -211,7 +214,7 @@ def prove(case, home, proven):
     for number, name in enumerate(["localhost://did/*", "elastos://did/*", "localhost://DID/*", "elastos://Did/*",
                                    "localhost://d\u0456d/*", "localhost://users/*"]):
         folder = provider(home, built, f"bad-claim-{number}", name)
-        turned_away(home, folder, "bundle_manifest_invalid")
+        turned_away(home, folder, "bundle_manifest_invalid", f"the claim {name}")
     proven("an app with the owner's approval reaches a service of this Home by its localhost:// name and by its old "
            "elastos:// name and gets this Home's identity; without the approval, or under a name that only looks "
            "like it, it is refused")
