@@ -71,6 +71,7 @@ NOT_SEEN = (Unsure, OSError, ValueError, LookupError, StopIteration, subprocess.
 # How the system says that a process has ended. Any other error leaves it unknown.
 ENDED = (ProcessLookupError, FileNotFoundError) if LINUX else (ProcessLookupError,)
 PATIENCE = 20
+REPLY_SECONDS = 150
 
 
 def require(condition, message, error=BoxError):
@@ -94,8 +95,14 @@ def look(read):
         time.sleep(.05)
 
 
+RIGHT, ALLOWED, REFUSED = "right", "allowed", "refused"
+REFUSED_RULES = "refused when tried under its own rules"  # by the harness, not by the live process
+
+
 def tally(facts, needed):
     """The facts that were seen against those that must be. Both lists are written out, never derived."""
+    require(set(facts.values()) <= {RIGHT, ALLOWED, REFUSED, REFUSED_RULES}, "a fact without a right answer was counted",
+            Unsure)
     missing = sorted(set(needed) - set(facts))
     require(not missing, "not seen: " + ", ".join(missing), Unsure)
     require(set(facts) == set(needed), "a fact is not on the list of those to see", Unsure)
@@ -176,7 +183,7 @@ def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/pr
 
     def fact(name, right, message):
         require(right, f"{role} {message}")
-        facts[name] = "right"
+        facts[name] = RIGHT
     fact("started by the Runtime", linux_stat(pid, proc)["parent"] == runtime, "is not a direct child of the Runtime")
     fact("no child process", not linux_children(pid, proc), "owns a child process")
     fact("the installed program", sha256(directory / "exe") == executable_sha, "is not the installed binary")
@@ -203,12 +210,8 @@ def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/pr
         return {row.split()[6] for owner in (pid, runtime)
                 for row in (proc / str(owner) / "net/unix").read_text().splitlines()[1:]}
     unix = unix_sockets()
-    names = []
-    for entry in (directory / "fd").iterdir():
-        try:
-            names.append(os.readlink(entry))
-        except FileNotFoundError:
-            continue  # closed since the folder was listed
+    # One that closes meanwhile stops the look: nobody saw what it was.
+    names = [os.readlink(entry) for entry in (directory / "fd").iterdir()]
     require(names, "the live process descriptors are not readable", Unsure)
     unix |= unix_sockets()
     check_files(names, role, data, weight, lambda name: name[8:-1] in unix)
@@ -398,9 +401,9 @@ def macos_command(pid):
 
 def macos_executable(pid):
     """The file the kernel runs for this process, whatever its arguments say."""
-    buffer = ctypes.create_string_buffer(4096)
-    length = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, buffer, len(buffer))
-    return os.fsdecode(buffer.raw[:length]) if length > 0 else None
+    path = libproc("proc_pidpath", pid, size=4096)
+    require(path, "the live process has no readable program file", Unsure)
+    return os.fsdecode(path)
 
 
 IMAGES = {}
@@ -409,8 +412,6 @@ IMAGES = {}
 def image_digest(pid):
     """The digest of the file the kernel runs. One unchanged file is read once."""
     path = macos_executable(pid)
-    if path is None:  # it ended, as a missing /proc entry says on Linux
-        raise ProcessLookupError("the live process has no readable program file")
     info = os.stat(path)
     key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     if key not in IMAGES:
@@ -445,13 +446,17 @@ def macos_descriptor_numbers(pid):
     return held
 
 
-def macos_open_files(pid):
-    before = macos_descriptor_numbers(pid)
+def macos_listed(pid):
     listed = subprocess.run(["lsof", "-nP", "-w", "-p", str(pid), "-Fftn"], text=True, timeout=20, check=True,
                             stdout=subprocess.PIPE, env={"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C"}).stdout
-    rows = macos_lsof(listed)
-    held = before & macos_descriptor_numbers(pid)  # one that opened or closed meanwhile may be missing
-    require(held <= {int(row["fd"]) for row in rows if row["fd"].isdigit()}, "the list of open files is incomplete", Unsure)
+    return macos_lsof(listed)
+
+
+def macos_open_files(pid):
+    """Every open descriptor: the kernel names the same ones before and after lsof described them."""
+    before, rows = macos_descriptor_numbers(pid), macos_listed(pid)
+    require(before == macos_descriptor_numbers(pid) == {int(row["fd"]) for row in rows if row["fd"].isdigit()},
+            "the list of open files is incomplete", Unsure)
     return rows
 
 
@@ -507,7 +512,7 @@ def macos_facts(pid, runtime, role, data, weight, engine_socket):
 
     def fact(name, right, message):
         require(right, f"{role} {message}")
-        facts[name] = "right"
+        facts[name] = RIGHT
     fact("started by the Runtime's watcher", macos_stat(watcher)["parent"] == runtime, "is not started by the Runtime's watcher")
     fact("the watcher is the Runtime", image_digest(watcher) == image_digest(runtime),
          "is started by a program that is not the Runtime")
@@ -567,12 +572,7 @@ print(json.dumps([before, tries()]))
 """
 
 
-TRIED = {}  # one launch keeps its rules, and the same rules give the same answers
-
-
 def macos_try_rules(rules, role):
-    if (rules, role) in TRIED:
-        return TRIED[rules, role]
     with tempfile.TemporaryDirectory(dir="/tmp") as folder, socket.socket() as address, \
             socket.socket(socket.AF_UNIX) as unix:
         address.bind(("127.0.0.1", 0))
@@ -586,11 +586,11 @@ def macos_try_rules(rules, role):
     require(set(before.values()) == {"allowed"}, "the harness cannot make these calls itself, so it cannot judge", Unsure)
     for name, answer in after.items():
         require(answer == "refused", f"{role} can {name}")
-    TRIED[rules, role] = after
-    return after
+    return {name: REFUSED_RULES for name in after}
 
 
-MACOS_CALLS = {"write in the Home folder", "run another program", "start another process", "ask the Keychain service",
+MACOS_CALLS = {"write in the Home folder", "run another program", "be allowed another process", "start another process",
+               "ask the Keychain service",
                "connect to an address", "connect to another program's Unix socket", "signal another process"}
 
 
@@ -611,7 +611,7 @@ def macos_probe(pid, role, allowed, refused, folder):
         refuse("open " + name, b"file-read-data", path)
     refuse("write in the Home folder", b"file-write-create", folder)
     refuse("run another program", b"process-exec*", "/bin/sh")
-    refuse("start another process", b"process-fork")
+    refuse("be allowed another process", b"process-fork")
     refuse("ask the Keychain service", b"mach-lookup", "com.apple.SecurityServer", 2)
     return {**results, **macos_try_rules(macos_live_rules(macos_stat(pid)["parent"]), role)}
 
@@ -747,17 +747,18 @@ NO_ANSWER = "no answer was growing"
 
 
 def answers(data):
-    """{prompt: (it is running, how many pieces its answer has)}, from the model provider's own journal."""
+    """{run id: (it is running, how many pieces its answer has)}, from the model provider's own journal."""
     found = {}
     for path in (Path(data) / "providers/model-provider/journal/runs").glob("sha256-*.json"):
         run = json.loads(path.read_text())
-        found[path.name] = run["status"] == "running", sum(event["kind"] == "text_delta" for event in run["events"])
+        found[run["run_id"]] = run["status"] == "running", sum(event["kind"] == "text_delta" for event in run["events"])
     return found
 
 
-def during_an_answer(data, read, given_up=lambda: False):
+def during_an_answer(data, read, prompt=None, given_up=lambda: False):
     """Read while an answer grows: it had words before, was still running after, and then got more words.
 
+    `prompt` is the run id that was sent; without it any one prompt will do, the same one throughout.
     A prompt also counts as running while its model still loads. That is not enough here.
     """
     def wait_for(found):
@@ -766,7 +767,7 @@ def during_an_answer(data, read, given_up=lambda: False):
             time.sleep(.01)
 
     def begun():
-        now = answers(data)
+        now = {name: state for name, state in answers(data).items() if prompt in (None, name)}
         require(any(running for running, _ in now.values()), NO_ANSWER, Unsure)
         return {name for name, (running, pieces) in now.items() if running and pieces}
     wait_for(begun)
@@ -795,6 +796,7 @@ def socket_folders(runtime):
 
 
 def held_folders(runtime):
+    """Finding both is the answer, so other descriptors may come and go meanwhile."""
     if LINUX:
         names = []
         for entry in Path(f"/proc/{runtime}/fd").iterdir():
@@ -803,7 +805,7 @@ def held_folders(runtime):
             except FileNotFoundError:
                 continue  # closed since the folder was listed
     else:
-        names = [row["name"] for row in macos_open_files(runtime)]
+        names = [row["name"] for row in macos_listed(runtime)]
     return {Path(name).parent for name in names if re.search(r"/(engine-bind|em)-[^/]+/\.copy-live\.lock$", name)}
 
 
@@ -827,7 +829,7 @@ class BoxObserver:
         while not self.stop.wait(.05):
             try:
                 self.receipt, self.folders = during_an_answer(self.data, lambda: (
-                    check_box(self.child.pid, *self.arguments), socket_folders(self.child.pid)), self.stop.is_set)
+                    check_box(self.child.pid, *self.arguments), socket_folders(self.child.pid)), given_up=self.stop.is_set)
                 return self.finish()
             except NOT_SEEN as error:
                 # No answer: look again. The last reason that says more than "no prompt" is kept.
@@ -939,6 +941,18 @@ def add_engine(data, archive, model, unpinned=False):
             {"engine_archive_pinned": pinned, "engine_sha256": sha256(engine), "model_sha256": sha256(weight)})
 
 
+def plant_manifest(data):
+    """After signing, someone with access to the Home folder changes the model provider's
+    manifest. The Runtime must keep to its own signed copy: with this one no engine could work."""
+    planted = json.loads((ROOT / "capsules/model-provider/capsule.json").read_text())
+    planted["permissions"]["confinement"] = {"rights": [], "engine_rights": []}
+    folder = data / "capsules" / PROVIDER
+    folder.mkdir(exist_ok=True)
+    folder.chmod(0o755)
+    (folder / "capsule.json").unlink(missing_ok=True)
+    (folder / "capsule.json").write_text(json.dumps(planted))
+
+
 def stage(arguments, home, data):
     helper = runpy.run_path(str(ROOT / "scripts" / STAGE))
     key_platform = PLATFORMS[(platform.system(), platform.machine())]
@@ -983,12 +997,7 @@ def stage(arguments, home, data):
     bundle_cid = records.stage_bundle_helper(built) if built.is_file() else None
     signer["sign_install"](home, data, runtime, lambda _: environment, freeze_installed=True, bundle_cid_bin=bundle_cid)
     version = helper["run"]([str(runtime), "--version"], environment, home).decode().strip().removeprefix("elastos ")
-    # After signing, someone with access to the Home folder changes the model
-    # provider's manifest. The Runtime must keep to its own signed copy.
-    planted = json.loads((ROOT / "capsules/model-provider/capsule.json").read_text())
-    planted["permissions"]["confinement"] = {"rights": [], "engine_rights": []}
-    (data / "capsules" / PROVIDER).mkdir()
-    (data / "capsules" / PROVIDER / "capsule.json").write_text(json.dumps(planted))
+    plant_manifest(data)
     private_port = 'carrier_bind_addr = "127.0.0.1:0"\n'
     (data / "config.toml").write_text(private_port)
     tail = data.relative_to(home)
@@ -1101,7 +1110,7 @@ class Home:
         require(status == 200 and reply.get("status") == "ok", f"the run cannot be read: {status}: {reply}")
         return reply["data"].get("terminal")
 
-    def finish(self, run, timeout=150):
+    def finish(self, run, timeout=REPLY_SECONDS):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             terminal = self.state(run)
@@ -1144,6 +1153,7 @@ def wait_until(condition, message):
 
 def engine_processes(data):
     """Any engine of this Home, boxed or not, by the bundle or private copy it runs."""
+    data = Path(os.path.realpath(data))
     output = subprocess.check_output(["ps", "-axwwo", "pid=,command="], text=True, timeout=10)
     rows = dict(line.split(None, 1) for line in output.splitlines() if len(line.split(None, 1)) == 2)
     require(str(os.getpid()) in rows, "the process list is incomplete", Unsure)
@@ -1176,10 +1186,11 @@ def answer(server, engine_sha, provider_sha):
         return check_box(server.child.pid, server.data, engine_sha, provider_sha, complete=True)
     receipt, why = None, NO_ANSWER
     for attempt in range(1, PROMPTS + 1):
-        run = server.send(LONG_PROMPT)
-        while receipt is None and server.state(run) is None:
+        run, deadline = server.send(LONG_PROMPT), time.monotonic() + REPLY_SECONDS
+        while receipt is None and time.monotonic() < deadline and server.state(run) is None:
             try:
-                receipt = during_an_answer(server.data, read)
+                receipt = during_an_answer(server.data, read, run, lambda: (
+                    time.monotonic() > deadline or server.child.poll() is not None))
             except NOT_SEEN as error:
                 why = reason(error) if reason(error) != NO_ANSWER else why
         text = reply_text(server.finish(run))
@@ -1210,14 +1221,18 @@ def other_home_folder(live):
             folder.rmdir()
 
 
-RECOVERY_FACTS = {"engine and provider ended", "the killed Runtime left its folders", "the next start cleared them",
+ALL_ENDED = "engine, provider and any watcher ended"
+RECOVERY_FACTS = {ALL_ENDED, "the killed Runtime left its folders", "the next start cleared them",
                   "a dead Home's folder was cleared", "a live Home's folder was kept"}
 
 
 def loaded(server, engine_sha, provider_sha):
-    """The live engine and provider with their births, and the Runtime's two socket folders."""
-    found, _, _ = find_boxed(server.child.pid, engine_sha, provider_sha)
-    return {pid: identity(pid)["start"] for pid in found.values()}, socket_folders(server.child.pid)
+    """The live engine and provider, on macOS their watchers too, with their births, and the two socket folders."""
+    pids = set(find_boxed(server.child.pid, engine_sha, provider_sha)[0].values())
+    if not LINUX:
+        pids |= {macos_stat(pid)["parent"] for pid in pids}
+        require(len(pids) == 4 and server.child.pid not in pids, "the two watchers were not seen", Unsure)
+    return {pid: identity(pid)["start"] for pid in pids}, socket_folders(server.child.pid)
 
 
 def kill_and_recover(server, engine_sha, provider_sha):
@@ -1230,8 +1245,8 @@ def kill_and_recover(server, engine_sha, provider_sha):
         server.child.kill()
         server.child.wait(PATIENCE)
         wait_until(lambda: not any(alive(pid, start) for pid, start in births.items()),
-                   "the engine or provider outlived a killed Runtime")
-        facts["engine and provider ended"] = "right"
+                   "the engine, the provider or a watcher outlived a killed Runtime")
+        facts[ALL_ENDED] = "right"
         require(all(folder.is_dir() for folder in folders),
                 "the killed Runtime left no folder, so recovery proves nothing", Unsure)
         facts["the killed Runtime left its folders"] = "right"
@@ -1247,7 +1262,7 @@ def kill_and_recover(server, engine_sha, provider_sha):
 
 
 STOP_FACTS = {"no engine is left", "no private copy is left"}
-LOADED_STOP_FACTS = STOP_FACTS | {"engine and provider were loaded", "a private copy was in use", "engine and provider ended",
+LOADED_STOP_FACTS = STOP_FACTS | {"engine and provider were loaded", "a private copy was in use", ALL_ENDED,
                                   "both socket folders are gone"}
 
 
@@ -1264,8 +1279,9 @@ def stop_clean(server, engine_sha, provider_sha, with_engine=True):
     server.child.terminate()
     server.child.wait(PATIENCE + 10)
     if with_engine:
-        wait_until(lambda: not any(alive(pid, start) for pid, start in births.items()), "the engine or provider outlived Home")
-        facts["engine and provider ended"] = "right"
+        wait_until(lambda: not any(alive(pid, start) for pid, start in births.items()),
+                   "the engine, the provider or a watcher outlived Home")
+        facts[ALL_ENDED] = "right"
         require(not any(folder.exists() for folder in folders), "Home left a private socket folder")
         facts["both socket folders are gone"] = "right"
     wait_until(lambda: not engine_processes(server.data), "an engine outlived Home")

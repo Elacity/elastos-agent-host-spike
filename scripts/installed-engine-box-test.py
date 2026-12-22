@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The box checks refuse each opened box, on every host, without an engine."""
+import ctypes
 import fcntl
 import json
 import os
@@ -176,10 +177,20 @@ class MacFacts(unittest.TestCase):
         with mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout=listed)), \
                 self.assertRaisesRegex(Unsure, "list of open files is incomplete"):
             BOX["macos_open_files"](os.getpid())
+        with mock.patch.dict(BOX["macos_open_files"].__globals__, {
+                "macos_descriptor_numbers": mock.Mock(side_effect=[{4}, {5}]), "macos_listed": lambda _: [{"fd": "cwd"}]}), \
+                self.assertRaisesRegex(Unsure, "incomplete"):
+            BOX["macos_open_files"](1)
         failed = lambda *a, **k: run(["/bin/sh", "-c", f"printf '{listed}'; exit 1"], **k)
         with mock.patch.object(subprocess, "run", side_effect=failed), self.assertRaises(subprocess.CalledProcessError):
             BOX["macos_open_files"](os.getpid())
-        self.assertIn("cwd", [row["fd"] for row in BOX["macos_open_files"](os.getpid())])
+        # Another process: this one's own pipe to lsof comes and goes meanwhile.
+        child = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.PIPE)
+        try:
+            self.assertEqual([row["fd"] for row in BOX["macos_open_files"](child.pid)][:2], ["cwd", "txt"])
+        finally:
+            child.kill()
+            child.communicate()
 
     def test_lineage(self):
         parents = {2: 1, 3: 2}
@@ -263,7 +274,9 @@ class OneRule(unittest.TestCase):
 
     def test_every_fact_on_the_list_must_be_seen(self):
         self.assertEqual(BOX["tally"]({"a": "right"}, {"a"})["facts_seen"], 1)
-        for facts, needed in (({}, {"a"}), ({"a": 1}, {"a", "b"}), ({"a": 1, "b": 1}, {"a"})):
+        right = "right"
+        for facts, needed in (({}, {"a"}), ({"a": right}, {"a", "b"}), ({"a": right, "b": right}, {"a"}),
+                              ({"a": "not seen"}, {"a"}), ({"a": True}, {"a"})):
             with self.assertRaises(Unsure):
                 BOX["tally"](facts, needed)
 
@@ -310,6 +323,46 @@ class OneRule(unittest.TestCase):
                          **{broken: mock.Mock(side_effect=PermissionError())})
             with self.assertRaises(PermissionError):
                 BOX["find_boxed"](1, "a", "b")
+
+    @unittest.skipUnless(sys.platform == "darwin", "the macOS kernel is asked")
+    def test_the_kernels_reason_is_kept(self):
+        child = subprocess.Popen(["/bin/sleep", "0"])
+        child.wait()
+        with self.assertRaises(ProcessLookupError):
+            BOX["macos_executable"](child.pid)
+        for number, error in ((1, PermissionError), (0, Unsure)):
+            def refuses(*_):
+                ctypes.set_errno(number)
+                return 0
+            with mock.patch.object(ctypes, "CDLL", return_value=mock.Mock(proc_pidpath=refuses)), \
+                    self.assertRaises(error):
+                BOX["image_digest"](7)
+
+    def test_watchers_must_be_seen_and_must_end(self):
+        parents = {7: 6, 8: 5}
+        self.globals(LINUX=False, find_boxed=lambda *_: ({ENGINE: 7, PROVIDER: 8}, None, None),
+                     macos_stat=lambda pid: {"parent": parents[pid]}, identity=lambda pid: {"start": pid},
+                     socket_folders=lambda _: set())
+        server = mock.Mock(child=mock.Mock(pid=1))
+        self.assertEqual(set(BOX["loaded"](server, "a", "b")[0]), {5, 6, 7, 8})
+        parents[8] = 6
+        with self.assertRaisesRegex(Unsure, "watchers were not seen"):
+            BOX["loaded"](server, "a", "b")
+
+    def test_a_watcher_that_stays_fails_the_stop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            (data / "provider-copies/one").mkdir(parents=True)
+            server = mock.Mock(data=data)
+            left = {7, 6}
+            self.globals(loaded=lambda *_: ({7: 1, 6: 1}, set()), engine_processes=lambda _: ["x"] if 7 in left else [],
+                         alive=lambda pid, _: pid in left)
+            def end(*_):
+                left.discard(7)
+                (data / "provider-copies/one").rmdir()
+            server.child.terminate.side_effect = end
+            with self.assertRaisesRegex(BoxError, "a watcher outlived Home"):
+                BOX["stop_clean"](server, "a", "b")
 
     def test_gone_is_what_the_system_says_not_a_failed_look(self):
         self.globals(identity=mock.Mock(side_effect=ProcessLookupError()))
@@ -363,7 +416,7 @@ class LiveRules(unittest.TestCase):
     CLOSED = "(version 1)(deny default)(deny network*)(allow file-read*)(allow sysctl-read)"
 
     def test_each_opening_is_caught(self):
-        self.assertEqual(set(BOX["macos_try_rules"](self.CLOSED, ENGINE).values()), {"refused"})
+        self.assertEqual(set(BOX["macos_try_rules"](self.CLOSED, ENGINE).values()), {BOX["REFUSED_RULES"]})
         for rule, message in (("(allow network-outbound (remote ip))", "connect to an address"),
                               ("(allow network-outbound (remote unix-socket))", "Unix socket"),
                               ("(allow signal)", "signal another process"),
@@ -430,6 +483,16 @@ class Answer(unittest.TestCase):
     """The box counts only when it was read while an answer grew, with a real reply in the end."""
     DONE = {"status": "completed", "output": {"schema": "elastos.model.output.text/v1", "text": "OK"}}
 
+    def test_only_the_prompt_that_was_sent_counts(self):
+        # Codex's case: run B grows, run A has no words yet.
+        journal = {"A": (True, 0), "B": (True, 1)}
+        with mock.patch.dict(BOX["during_an_answer"].__globals__, {"answers": lambda _: dict(journal)}):
+            looks = iter([False] * 3 + [True])
+            read = mock.Mock()
+            with self.assertRaisesRegex(Unsure, "no answer was growing"):
+                BOX["during_an_answer"](Path("/x"), read, "A", lambda: next(looks))
+            read.assert_not_called()
+
     def during(self, *journal):
         """`journal` is what each look at it finds; None stands for the reading of the box."""
         states, reads = iter(journal), []
@@ -461,10 +524,11 @@ class Answer(unittest.TestCase):
     def answer(self, readings, terminal=None):
         readings, states = iter(readings), []
         server = mock.Mock(child=mock.Mock(pid=1), data=Path("/x"))
-        server.send.side_effect = lambda _: states.append(iter([None, self.DONE, self.DONE]))
+        server.send.side_effect = lambda _: states.append(iter([None, self.DONE, self.DONE])) or f"run-{len(states)}"
         server.state.side_effect = lambda _: next(states[-1])
         server.finish.return_value = terminal or self.DONE
-        def during(data, read):
+        def during(data, read, run, given_up):
+            self.assertEqual(run, f"run-{len(states)}")
             reading = next(readings)
             if isinstance(reading, Exception):
                 raise reading
@@ -485,6 +549,21 @@ class Answer(unittest.TestCase):
             self.answer([PermissionError()] * BOX["PROMPTS"])
         with self.assertRaisesRegex(BoxError, "open box"):
             self.answer([BoxError("open box")])
+
+    def test_a_home_that_stops_or_stalls_mid_answer_ends_the_wait(self):
+        # Its journal says "running" for ever.
+        for stopped, states, seconds, error in ((1, [None, ConnectionRefusedError()], 60, ConnectionRefusedError),
+                                                (None, [None] * 99, .05, Unsure)):
+            server = mock.Mock(data=Path("/x"))
+            server.send.return_value, server.state.side_effect = "A", states
+            server.child.poll.return_value = stopped
+            server.finish.side_effect = Unsure("the reply did not finish")
+            began = time.monotonic()
+            with self.subTest(stopped=stopped), mock.patch.dict(BOX["answer"].__globals__, {
+                    "answers": lambda _: {"A": (True, 1)}, "REPLY_SECONDS": seconds, "check_box": mock.Mock()}), \
+                    self.assertRaises(error):
+                BOX["answer"](server, "a", "b")
+            self.assertLess(time.monotonic() - began, 10)
 
     def test_the_reply_must_have_words(self):
         for output in ({}, {"schema": "elastos.model.output.text/v1", "text": " " * 200},
@@ -595,7 +674,7 @@ class Observer(unittest.TestCase):
         self.assertFalse(self.watch([])[0].cleared())
         names = [f"/private/tmp/{name}-abc123/.copy-live.lock" for name in ("engine-bind", "em")]
         for held, good in ((names, True), (names[:1], False), ([], False)):
-            with mock.patch.dict(BOX["socket_folders"].__globals__, {"LINUX": False, "macos_open_files": lambda _: [
+            with mock.patch.dict(BOX["socket_folders"].__globals__, {"LINUX": False, "macos_listed": lambda _: [
                     {"name": name} for name in held]}):
                 if good:
                     self.assertEqual(len(BOX["socket_folders"](1)), 2)
@@ -610,8 +689,8 @@ class Observer(unittest.TestCase):
         words = [{"kind": "dispatched"}, {"kind": "text_delta"}, {"kind": "text_delta"}]
         for name, status, events in (("sha256-1.json", "running", words), ("sha256-2.json", "completed", words[:1]),
                                      (".tmp", "running", words)):
-            (runs / name).write_text(json.dumps({"status": status, "events": events}))
-        self.assertEqual(BOX["answers"](data), {"sha256-1.json": (True, 2), "sha256-2.json": (False, 0)})
+            (runs / name).write_text(json.dumps({"run_id": name[7:8], "status": status, "events": events}))
+        self.assertEqual(BOX["answers"](data), {"1": (True, 2), "2": (False, 0)})
         (runs / "sha256-3.json").write_text("{")
         with self.assertRaises(ValueError):
             BOX["answers"](data)

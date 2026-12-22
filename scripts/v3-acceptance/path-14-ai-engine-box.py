@@ -5,6 +5,8 @@ answer grows, this test looks at the two live programs, the engine and the model
 - who started them, what they hold open, which limits the system put on them;
 - it tries what they must not do: open Home's keys, settings and other files, run or start another program,
   reach any address or another program's socket, signal another process. How: scripts/installed-engine-box.py.
+The model provider's manifest on disk was changed after the release was signed, to one that grants nothing. Home
+must keep to the copy inside its own signed program, so the engine still answers.
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
 Then Home stops: nothing of the engine may stay.
 
@@ -29,7 +31,7 @@ SECRET = "secret-canary"
 # SmolLM2-135M-Instruct-Q8_0.gguf: small and quick, a stand-in. It is not a model for people.
 MODEL = "c4a3dd037301b6ecea31d6da37f5cd793ead920dd5ddfe6d589294628d6ce66a"
 # The engine is the archive that scripts/release-upstream-recipes.json pins for this system. The lab's ARM64 Linux
-# machines have this one instead: llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz, the same version built elsewhere.
+# machines have this one instead: llama-b10516-bin-ubuntu22.04-arm64-cpu.tar.gz.
 LAB_ENGINE = "a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8"
 
 
@@ -89,6 +91,7 @@ with Case("SEC-CON-1") as case:
     with case.check("SEC-CON-1") as proven:
         installed = {}
         home = case.home().install(edit=lambda new: add_engine(new, installed))
+        box.plant_manifest(home.data)
         engine, provider = installed["engine_sha256"], box.sha256(home.data / "bin/model-provider")
         owner = Owner(home)
         try:
@@ -104,6 +107,6 @@ with Case("SEC-CON-1") as case:
             raise AssertionError(wrong) from wrong
         facts, needed = (sum(stage[key] for stage in seen) for key in ("facts_seen", "facts_required"))
         assert facts == needed, f"{facts} of {needed} facts"
-        pinned = "the pinned engine" if installed["engine_archive_pinned"] else "another build of the pinned engine version"
+        pinned = "the pinned engine" if installed["engine_archive_pinned"] else "the lab's own engine build"
         proven(f"{pinned} answered in its box on {sys.platform}, before and after a killed Home, and was gone when Home "
                f"stopped: {facts} of {needed} facts seen")
