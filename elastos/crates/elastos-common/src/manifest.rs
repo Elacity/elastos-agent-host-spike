@@ -5326,17 +5326,19 @@ mod tests {
     /// The folder signature is over the manifest serialised again from the
     /// parsed type. These digests were captured from the unchanged code
     /// before `asks` existed, so a new field that serialised when empty
-    /// would break every existing signature and turn this row red.
+    /// would break every existing signature and turn this row red. When a
+    /// shipped manifest changes, run its new text through that same code
+    /// (commit 64ca5f7f0) for the new digest, never through today's.
     #[test]
     fn shipped_manifests_keep_the_signing_message_they_had_before_asks() {
         for (manifest_json, digest_before) in [
             (
                 include_str!("../../../../capsules/assistant/capsule.json"),
-                "9ca8a068abdea6b3f82547b754cb90bd5a05ca827d7c527cdbc918350aecdba0",
+                "e7b520409b5e5d5aad40013246e63a2a0483f6589e190755452966a9d0c9ba3f",
             ),
             (
                 include_str!("../../../../capsules/archive-manager/capsule.json"),
-                "80d8a9ea60871fd1769ec2afae59ae714318f19b875dfb5d694bddfead91417e",
+                "385caaf8e9ff427ab3f06679bf270b12184a8ff65d5f3e45a4455635762d0540",
             ),
             (
                 include_str!("../../../../capsules/availability-provider/capsule.json"),
