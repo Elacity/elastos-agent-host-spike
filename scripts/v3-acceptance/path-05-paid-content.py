@@ -22,7 +22,6 @@ from v3home import LIMIT, ROOT, Case, NoResult, script
 APP = ROOT / "elastos/tests/fixtures/components/bus-v2-paid"
 CONTRACT = "0x" + "ab" * 20
 GATEWAY = "0x" + "01" * 20
-BLOCK = "0x" + "aa" * 32
 DENIED = "this person does not hold the paid item"
 INSTALLED = "paid-installed"
 WASM = "bus-v2-paid.component.wasm"
@@ -40,6 +39,8 @@ class LocalChain:
         self.holders, self.wallets, self.down, self.delay, self.sell_after = set(), [], False, 0, None
         self.asked, self.wrong, self.servers, self.lock = 0, [], [], threading.Lock()
         self.order = []  # the wallets asked about, in the order of their first question
+        self.height = 43
+        self.new_block()
         chain = self
 
         class Node(http.server.BaseHTTPRequestHandler):
@@ -69,15 +70,21 @@ class LocalChain:
         """The one call that asks this chain's gateway contract whether `wallet` has access to `item`."""
         return "0xcf56b4eb" + wallet[2:].rjust(64, "0") + CONTRACT[2:].rjust(64, "0") + f"{item:064x}"
 
+    def new_block(self):
+        """The next block, the same from both servers, its time too. Call it while nobody asks. Home takes no answer
+        from a block older than 30 minutes."""
+        self.height += 1
+        self.block = {"number": hex(self.height), "timestamp": hex(int(time.time())), "hash": f"0x{self.height:064x}"}
+
     def answer(self, query):
         method, params = query["method"], query.get("params")
         known = {self.call(wallet, item): (wallet, item) for wallet in self.wallets for item in (7, 8)}
         if method == "eth_chainId":
             result = hex(31337)
         elif method == "eth_getBlockByNumber" and params == ["latest", False]:
-            result = {"number": "0x2c", "timestamp": hex(int(time.time())), "hash": BLOCK}
+            result = self.block
         elif (method == "eth_call" and len(params) == 2 and params[0]["to"] == GATEWAY
-              and params[0]["data"] in known and params[1].get("blockHash") == BLOCK):
+              and params[0]["data"] in known and params[1].get("blockHash") == self.block["hash"]):
             with self.lock:
                 self.asked += 1
                 if known[params[0]["data"]][0] not in self.order:
@@ -325,7 +332,8 @@ def paid_path(home, chain):
         assert opened == ("failed", "access_unchecked", None), f"the icon while the chain does not answer: {opened}"
         chain.down = False
         reply = home.launch(broken)
-        assert reply.status == 400 and denied not in reply.text, f"the holder's broken app: {reply}"
+        broke = "bundle_not_a_component", "failed to parse component entrypoint"
+        assert reply.status == 400 and all(words in reply.text for words in broke), f"the holder's broken app: {reply}"
 
         # 2. The holder starts it, and the app itself verifies the proof.
         reply = home.launch(cid)
@@ -404,6 +412,7 @@ def paid_path(home, chain):
         chain.sell_after = None
         assert sold.press("again").open, "the item came back and the app stays locked"
 
+        chain.new_block()
         # 8. The other way to start an app: a person clicks its icon in Home's launcher. It starts from its folder.
         icon = Screen(home, home.open_from_launcher(INSTALLED, INSTALLED))
         assert icon.open, f"the installed app did not accept its proof: {icon.why!r}"
@@ -414,6 +423,7 @@ def paid_path(home, chain):
         # takes about 80 seconds: once at each start, by CID and by icon, and once more for the app that asks itself.
         # That is longer than every limit a single step ever had, and half of what Home gives one wallet.
         chain.wallets += new_wallets(home, 7)
+        chain.new_block()
         chain.order, began = [], time.monotonic()
         refused(home, cid, 403, denied, "eight wallets without the item")
         fixed = time.monotonic() - began  # what a check takes when the chain answers at once

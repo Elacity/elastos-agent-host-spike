@@ -1015,7 +1015,18 @@ async fn launch_answer(
     let status = answer.status();
     let content_type = answer.headers().get("content-type").cloned();
     let bytes = answer.bytes().await.map_err(lost)?;
+    // A body without a stated length can end anywhere and still look whole.
+    let cut = |error: serde_json::Error| error.is_eof();
+    if status == StatusCode::OK && serde_json::from_slice::<Value>(&bytes).is_err_and(cut) {
+        return Err((StatusCode::GATEWAY_TIMEOUT, "launch_unconfirmed".into()));
+    }
     Ok((status, content_type, bytes))
+}
+
+/// Whether an answer of Runtime's names the app it started.
+fn names_the_app(bytes: &[u8]) -> bool {
+    let answer = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    answer["id"].as_str().is_some_and(|id| !id.is_empty())
 }
 
 fn launch_refusal((status, text): (StatusCode, String)) -> Response {
@@ -1068,6 +1079,9 @@ pub async fn home_launch_resident(
             Ok(answer) => answer,
             Err(refusal) => return Ok(launch_refusal(refusal)),
         };
+        if status == StatusCode::OK && !names_the_app(&bytes) {
+            return Ok(super::gateway::launch_unconfirmed().into_response());
+        }
         let mut response = (status, bytes).into_response();
         if let Some(content_type) = content_type {
             response.headers_mut().insert("content-type", content_type);
@@ -1821,6 +1835,8 @@ mod launch_answer_tests {
         for (answer, status) in [
             ("", None),
             ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{", None),
+            ("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{", None),
+            ("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", None),
             (
                 "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno",
                 Some(403),
@@ -1846,6 +1862,10 @@ mod launch_answer_tests {
                 }
                 (got, _) => panic!("{answer:?}: {}", got.is_ok()),
             }
+        }
+        assert!(names_the_app(br#"{"id":"component-1"}"#));
+        for nameless in ["{", "{}", r#"{"id":""}"#, r#"{"id":7}"#, "[]", ""] {
+            assert!(!names_the_app(nameless.as_bytes()), "{nameless}");
         }
     }
 }

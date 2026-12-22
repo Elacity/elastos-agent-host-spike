@@ -2577,6 +2577,7 @@ fn mit_core_names_no_product_rights_adapter() {
         "elastos-server/src/access_gate.rs",
         "elastos-server/src/api/gateway_provider_proxy.rs",
         "elastos-compute/src/providers/component.rs",
+        "elastos-compute/src/providers/component/access.rs",
         "elastos-common/src/manifest.rs",
         "elastos-common/src/access_proof.rs",
     ];

@@ -138,7 +138,7 @@ impl LaunchContent {
         launch
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn holder(&self) -> Option<&str> {
         self.paid.as_ref().map(PaidLaunch::holder)
     }
