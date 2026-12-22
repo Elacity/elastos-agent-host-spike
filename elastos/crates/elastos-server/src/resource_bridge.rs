@@ -421,6 +421,10 @@ impl BridgePrincipal {
     }
 
     /// Compare an id the Runtime already stored. This does not hand the id out.
+    pub(crate) fn same_person(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
     pub(crate) fn same_id(&self, id: &str) -> bool {
         self.0 == id
     }

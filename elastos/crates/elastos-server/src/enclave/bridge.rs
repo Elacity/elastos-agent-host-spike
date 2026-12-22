@@ -167,7 +167,7 @@ impl Guest {
     }
 
     pub(crate) fn is_for(&self, person: &BridgePrincipal) -> bool {
-        person.same_id(self.principal.principal_str())
+        person.same_person(&self.principal)
     }
 
     pub(crate) fn is_unwiped(&self) -> bool {

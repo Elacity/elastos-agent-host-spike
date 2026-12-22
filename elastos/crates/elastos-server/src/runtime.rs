@@ -6492,9 +6492,8 @@ impl Runtime {
         principal: Option<BridgePrincipal>,
     ) -> std::result::Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
         let budget = bundle_admission::BUNDLE_WALK_BUDGET;
-        let start =
-            self.start_resident_by_bundle_observed(data_dir, cid, principal, budget, |_| {});
-        Box::pin(start).await
+        self.start_resident_by_bundle_observed(data_dir, cid, principal, budget, |_| {})
+            .await
     }
 
     pub(crate) async fn start_resident_by_bundle_observed(

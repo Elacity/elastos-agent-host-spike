@@ -14854,11 +14854,12 @@ async fn app_catalog_refresh_stops_revoked_resident_and_retries_failed_update() 
     let data = home.data();
     let runtime = &home.runtime;
     let source = catalog_source(&data, key.did())?;
+    // On the heap: this test awaits both many times on one thread's stack.
     let refresh = || {
-        CATALOG_LOOPBACK.scope(
+        Box::pin(CATALOG_LOOPBACK.scope(
             remote.to_owned(),
             refresh_publisher_catalog(runtime, &data, key.did(), &source),
-        )
+        ))
     };
     assert_eq!(
         refresh().await.unwrap_err().to_string(),
@@ -14882,11 +14883,11 @@ async fn app_catalog_refresh_stops_revoked_resident_and_retries_failed_update() 
         )
         .await;
     let start = |cid| {
-        runtime.start_resident_by_bundle(
+        Box::pin(runtime.start_resident_by_bundle(
             &data,
             cid,
             Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON)),
-        )
+        ))
     };
     let (handle, _) = start(&resident).await?;
     wait_capsule_running(runtime, handle.id.as_str()).await;
