@@ -4,10 +4,7 @@ A real Home writes its signed audit record, and `elastos security verify-audit` 
 tampers with the saved files the way a person with access to the disk could, and every change must be
 refused. Then it rotates the permission key and shows that an earlier permission no longer works.
 """
-import contextlib
 import json
-import socket
-import subprocess
 import urllib.error
 import urllib.request
 
@@ -78,28 +75,26 @@ def tampering(home):
 
 
 class Runtime:
-    """`elastos serve` in the same Home: the place where a program asks for and uses a permission."""
+    """The Runtime that runs Home's apps. `elastos gateway` starts it as a second process with its own
+    data folder; a program asks for a permission there and uses it there."""
 
     def __init__(self, home):
-        self.home, coords = home, home.data / "runtime-coords.json"
-        with contextlib.closing(socket.socket()) as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        with (home.folder / "serve.log").open("ab") as log:
-            home.process = subprocess.Popen([str(home.elastos), "serve", "--addr", f"127.0.0.1:{port}"], stdout=log,
-                                            stderr=log, env=home.env, cwd=home.folder, start_new_session=True)
-        home.log = home.folder / "serve.log"
+        self.home = home
+        home.start()
+        home.ok("/api/apps/home/runtime/ensure", {})
+        coords = home.data / "home-runtime-coords.json"
 
         def ready():
-            assert home.process.poll() is None, f"the Runtime stopped while starting: {home.last_log()}"
+            assert home.process.poll() is None, f"Home stopped: {home.last_log()}"
             try:
                 facts = json.loads(coords.read_text())
                 self.url, self.secret = facts["api_url"], facts["attach_secret"]
-                return facts["pid"] == home.process.pid and self.send("/api/health").status == 200
+                mine = facts["pid"] in [pid for pid, _ in home.children()]
+                return mine and self.send("/api/health").status == 200
             except (OSError, ValueError, KeyError):
                 return False
         if not home.until(ready):
-            raise NoResult(f"the Runtime did not answer in {LIMIT} s: {home.last_log()}")
+            raise NoResult(f"the Runtime for apps did not answer in {LIMIT} s: {home.last_log()}")
 
     def send(self, path, body=None, token=None, permission=None):
         sent = {"Content-Type": "application/json"}
@@ -135,7 +130,6 @@ class Runtime:
 
 def rotation(home):
     """A permission given before a key rotation is refused after the restart, because of the rotation."""
-    epoch = home.data / "capability_store/epoch"
     runtime = Runtime(home)
     program = runtime.session("client")
     permission = runtime.grant(program)
@@ -147,11 +141,22 @@ def rotation(home):
     plain = runtime.use(runtime.session("client"), permission)
     assert plain.status == 403 and "wrong capsule" in plain.text, f"a plain restart already broke the key: {plain}"
     home.stop()
-    before = int(epoch.read_text()) if epoch.exists() else 0
+    keys = {path: path.read_bytes() for path in home.data.rglob("signing_key")}
+    assert len(keys) >= 2, f"Home and the Runtime for apps should each have a key: {len(keys)}"
+
+    def epochs():
+        found = {}
+        for key in keys:
+            epoch = key.parent / "capability_store/epoch"
+            found[key] = int(epoch.read_text()) if epoch.exists() else 0
+        return found
+    before = epochs()
     _, last = accepted(home, "before the rotation")
     out = home.run("emergency", "rotate", "--reason", "acceptance test")
     assert "Added to this Home's audit record" in out, f"the rotation is not in the audit record: {said(out)}"
-    assert int(epoch.read_text()) == before + 1, "the revocation number on disk did not go up by one"
+    assert all(path.read_bytes() != key for path, key in keys.items()), "a key was not rotated"
+    assert epochs() == {key: number + 1 for key, number in before.items()}, \
+        "a revocation number on disk did not go up by one"
     assert accepted(home, "after the rotation")[1] == last + 1, "the rotation did not add exactly one record"
     runtime = Runtime(home)
     program = runtime.session("client")
@@ -166,7 +171,7 @@ def rotation(home):
 def unsaved_key(home):
     """Home does not run when it cannot save its first permission key."""
     (home.data / "signing_key").mkdir()
-    code, out, err = home.command("serve", "--addr", "127.0.0.1:0")
+    code, out, err = home.command("gateway", "--addr", "127.0.0.1:0")
     why = said(err or out)
     assert code != 0 and "permission key could not be read" in why, f"Home runs without a saved key: {why}"
     (home.data / "signing_key").rmdir()

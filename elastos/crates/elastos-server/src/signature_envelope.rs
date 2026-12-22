@@ -346,6 +346,10 @@ fn audit_requires_closed_headings() {
         (" \t## Code\n- Open bug\n", Some(unnamed)),
         ("```sh\n# Code\n```\n- Open bug\n", Some(unnamed)),
         ("~~~\n```\n## Code\n~~~\n- Open bug\n", Some(unnamed)),
+        (
+            "````\n```\n``` sh\n## Code\n````\n- Open bug\n",
+            Some(unnamed),
+        ),
         ("   ## Next\n- Note\n", None),
         (
             "<!--\n## Next\n-->\n- Open bug\n",

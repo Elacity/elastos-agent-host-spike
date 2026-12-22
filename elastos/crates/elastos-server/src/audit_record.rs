@@ -258,20 +258,24 @@ fn closed(root: &Path, findings: &[AuditFindingV1]) -> Result<(), AuditRecordErr
     let bytes = read(root, "SECURITY.md")?.bytes;
     let text =
         std::str::from_utf8(&bytes).map_err(|_| AuditRecordError("Invalid SECURITY.md text"))?;
-    let (mut found, mut active, mut fence) = (false, false, None);
+    let (mut found, mut active) = (false, false);
+    let mut fence: Option<(char, usize)> = None;
     let mut open: Vec<(String, Vec<String>)> = Vec::new();
     for raw in text.lines() {
-        // Four columns make a line code, and so does a fence: neither can end the section.
-        let code = fence.is_some()
-            || raw.starts_with("    ")
-            || raw.trim_start_matches(' ').starts_with('\t');
         let line = squeezed(raw);
-        let mark = ["```", "~~~"]
-            .into_iter()
-            .find(|mark| line.starts_with(mark));
+        // Four columns make a line code, and so does a fence: neither can end the section.
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+        let indented = indent > 3 || raw[indent..].starts_with('\t');
+        let code = indented || fence.is_some();
+        let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let run = mark.map_or(0, |mark| line.chars().take_while(|c| *c == mark).count());
         match (fence, mark) {
-            (None, Some(mark)) => fence = Some(mark),
-            (Some(open), Some(mark)) if open == mark => fence = None,
+            (None, Some(mark)) if !indented && run > 2 => fence = Some((mark, run)),
+            (Some((begun, length)), Some(mark))
+                if !indented && mark == begun && run >= length && run == line.chars().count() =>
+            {
+                fence = None
+            }
             _ => (),
         }
         require(
