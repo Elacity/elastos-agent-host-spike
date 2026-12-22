@@ -13,10 +13,16 @@ test.beforeEach(t => t.mock.timers.enable({ apis: ["Date"], now: 59_000 }));
 const hostURL = new URL("../capsules/home/browser/home-shell-host.js", import.meta.url);
 const hostSource = readFileSync(hostURL, "utf8");
 // One host function as source, for tests that run it alone in a VM context.
-function sourceFunction(name) {
-  const start = hostSource.indexOf(`function ${name}(`);
+function sourceFunction(name, source = hostSource) {
+  const start = source.indexOf(`function ${name}(`);
   assert.ok(start >= 0, name);
-  return hostSource.slice(hostSource.slice(start - 6, start) === "async " ? start - 6 : start, hostSource.indexOf("\n}", start) + 2);
+  return source.slice(source.slice(start - 6, start) === "async " ? start - 6 : start, source.indexOf("\n}", start) + 2);
+}
+// The page's own count of openings, as the host declares it.
+function openingCount() {
+  const lines = hostSource.match(/^(?:let v2(?:Openings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
+  assert.equal(lines.length, 3);
+  return lines.join("\n");
 }
 const hostImports = [...hostSource.matchAll(/import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g)];
 let fixtureNumber = 0;
@@ -524,7 +530,13 @@ test("A launch returns its result to the caller", async () => {
     // The sync's launch binds the remembered context to the current Home authority.
     createHomeAuthorityCheck: () => () => true,
     showV2App: () => {},
+    HOME_CLI_SHELL_ID: "home-cli",
+    AbortSignal,
+    shellState: { currentSummary: { targets: [{ target: "browser", role: "app", attach_kind: "iframe" }] } },
   });
+  vm.runInContext(openingCount(), context);
+  const core = readFileSync(new URL("shell-core.js", hostURL), "utf8");
+  for (const name of ["allVisibleTargets", "targetById"]) vm.runInContext(sourceFunction(name, core), context);
   vm.runInContext(sourceFunction("launchHomeTarget"), context);
   const launched = await context.launchHomeTarget("browser", {});
   assert.deepEqual(launched, {
@@ -542,6 +554,7 @@ test("A launch returns its result to the caller", async () => {
 test("Home can clear its component selection when the optional frame is absent", () => {
   const context = vm.createContext({ homeV2Frame: null });
   vm.runInContext('let shownV2App = "docs";', context);
+  vm.runInContext(openingCount(), context);
   vm.runInContext(sourceFunction("showV2App"), context);
   context.showV2App("");
   assert.equal(vm.runInContext("shownV2App", context), "");

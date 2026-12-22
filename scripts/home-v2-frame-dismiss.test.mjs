@@ -60,6 +60,9 @@ function host(frame = control("section")) {
     },
   });
   vm.runInContext('let shownV2App = ""; let refreshV2Frame = null;', context);
+  const count = hostSource.match(/^(?:let v2(?:Openings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
+  assert.equal(count.length, 3);
+  vm.runInContext(count.join("\n"), context);
   vm.runInContext(
     ["showV2App", "homeV2CloseButton", "dismissHomeV2Frame", "acceptDesktopEscape", "onHomeV2FrameEscape", "bindHomeV2FrameDismiss"]
       .map(sourceFunction)
@@ -188,7 +191,13 @@ async function openings() {
   Object.assign(context, {
     launchedAppContexts: new Map(),
     HOME_GUI_SHELL_ID: "home-gui",
+    HOME_CLI_SHELL_ID: "home-cli",
     SYSTEM_APP_ID: "system",
+    clearPendingBrowserAuthorityRenewals() {},
+    homeExternalLinkPrompt: { clear() {} },
+    retireReview() {},
+    createHomeBackgroundImageReader: () => null,
+    AbortSignal: { timeout: (ms) => ({ ms }) },
     // Documents may not be in the list yet; Library opens a window.
     shellState: { currentSummary: { targets: [{ target: "library", attach_kind: "iframe" }] } },
     targetById: (summary, id) => summary.targets.find((entry) => entry.target === id) || null,
@@ -200,7 +209,7 @@ async function openings() {
     fetchJson(url, init = {}) {
       return new Promise((resolve, reject) => {
         if (url === "/api/apps/home/launch") {
-          page.launches.push({ body: JSON.parse(init.body), resolve, reject });
+          page.launches.push({ body: JSON.parse(init.body), signal: init.signal, resolve, reject });
         } else {
           const id = new URL(url, "http://home").searchParams.get("app");
           assert.ok(url.startsWith("/api/apps/home/frame?"), url);
@@ -210,10 +219,7 @@ async function openings() {
     },
   });
   context.window.location = { origin: "http://home" };
-  const constants = hostSource.match(/^let v2(?:Openings|LaunchTurn) = .*;$/gm);
-  assert.equal(constants.length, 2);
-  vm.runInContext(constants.join("\n"), context);
-  vm.runInContext(`async ${sourceFunction("launchHomeTarget")}\n${sourceFunction("readHomeV2Frame")}`, context);
+  vm.runInContext(`async ${sourceFunction("launchHomeTarget")}\n${sourceFunction("readHomeV2Frame")}\n${sourceFunction("clearLaunchedAppContexts")}`, context);
 
   // The browser's own tab events, as startHomeFrame listens to them.
   const tab = { hidden: false, listeners: [] };
@@ -238,10 +244,15 @@ async function openings() {
     for (const fn of tab.listeners) fn();
     await settle();
   };
-  // What a person can see in the panel.
-  page.shows = () => (panel.style.opacity === "0" ? "" : words(panel));
-  page.launch = async (uri, target = "documents") => {
-    context.launchHomeTarget(target, { uri }).catch((error) => { page.refused = error.message; });
+  // What a person can see, hear or use in the panel.
+  page.shows = () => {
+    assert.equal(panel.style.opacity === "0", panel.inert === true, "covered for eyes and for keys alike");
+    return panel.inert ? "" : words(panel);
+  };
+  // Another person signs in: the page first clears what the last one had.
+  page.enter = async (person) => { context.clearLaunchedAppContexts(); page.person = person; await settle(); };
+  page.request = async (uri, target = "documents", more = {}) => {
+    context.launchHomeTarget(target, { uri, ...more }).catch((error) => { page.refused = error.message; });
     await settle();
   };
   page.started = async (index, id) => {
@@ -258,11 +269,12 @@ async function openings() {
     await settle();
   };
   page.open = async (id) => {
-    await page.launch(`localhost://Users/self/${id}.md`);
+    await page.request(`localhost://Users/self/${id}.md`);
     await page.started(page.launches.length - 1, id);
   };
   page.shut = async () => { context.showV2App(""); await settle(); };
   page.tick = async () => { page.poll(); await settle(); };
+  page.escape = () => context.onHomeV2FrameEscape({ key: "Escape", preventDefault() {} });
   await settle();
   await page.open("one");
   assert.equal(page.asked[0].id, "one", "the page asks for the app that this launch opened");
@@ -300,7 +312,7 @@ opening("no answer asked for by an earlier opening is painted, however it is lat
   assert.doesNotMatch(page.shows(), /first document/);
 
   // In hand in the very moment the next one opens.
-  await page.launch("localhost://Users/self/three.md");
+  await page.request("localhost://Users/self/three.md");
   page.asked[2].resolve({ revision: 9, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "second document" }] }] });
   page.launches[2].resolve({
     target: "documents", attach_kind: "component", capsule_id: "documents", launch_status: "launched", opening: "three",
@@ -311,8 +323,8 @@ opening("no answer asked for by an earlier opening is painted, however it is lat
 });
 
 opening("only the last document asked for opens, and Home gets them in that order", async (page) => {
-  await page.launch("localhost://Users/self/two.md");
-  await page.launch("localhost://Users/self/three.md");
+  await page.request("localhost://Users/self/two.md");
+  await page.request("localhost://Users/self/three.md");
   assert.equal(page.launches.length, 2, "the third waits for Home to answer the second");
   await page.started(1, "two");
   assert.equal(page.panel.dataset.opening, "one", "a later opening was asked for");
@@ -321,40 +333,80 @@ opening("only the last document asked for opens, and Home gets them in that orde
   assert.equal(page.panel.dataset.opening, "three");
 
   // A refused one does not hold up the next, and leaves what is shown.
-  await page.launch("localhost://Users/self/four.md");
+  await page.request("localhost://Users/self/four.md");
   page.launches[3].reject(new Error("refused"));
   await page.open("five");
   assert.equal(page.panel.dataset.opening, "five");
 });
 
 opening("a window opened meanwhile does not cancel a document", async (page) => {
-  await page.launch("localhost://Users/self/two.md");
-  await page.launch("", "library");
+  await page.request("localhost://Users/self/two.md");
+  await page.request("", "library");
   assert.equal(page.launches.length, 3, "and does not wait for it");
   await page.started(1, "two");
   assert.equal(page.panel.dataset.opening, "two");
 });
 
 opening("a launch of a person who left opens nothing for the next person", async (page) => {
-  await page.launch("localhost://Users/self/two.md");
-  await page.launch("localhost://Users/self/three.md");
-  await page.shut();
-  page.person = "ben";
-  await page.launch("localhost://Users/self/ben.md");
-  await page.started(1, "two");
-  assert.equal(page.refused, "Home session changed");
-  assert.equal(page.panel.hidden, true);
-  assert.equal(page.launches[2].body.query.uri, "localhost://Users/self/ben.md", "ann's third was never sent");
+  await page.request("localhost://Users/self/two.md");
+  await page.request("localhost://Users/self/three.md");
+  await page.enter("ben");
+  await page.request("localhost://Users/self/ben.md");
+  assert.equal(page.launches[2].body.query.uri, "localhost://Users/self/ben.md", "ben does not wait for ann");
   await page.started(2, "ben");
+  await page.started(1, "two");
   assert.equal(page.panel.dataset.opening, "ben");
+  assert.equal(page.refused, "Home session changed");
+  assert.equal(page.launches.length, 3, "ann's third was never sent");
 
-  // Also when ben has opened nothing himself.
-  await page.launch("localhost://Users/self/four.md");
-  await page.shut();
-  page.person = "cat";
+  // Also when the next person has opened nothing.
+  await page.request("localhost://Users/self/four.md");
+  await page.enter("cat");
   await page.started(3, "four");
   assert.equal(page.panel.hidden, true);
   assert.equal(page.panel.dataset.opening, undefined);
+
+  // A session that changed without that clearing: the answer is still no.
+  await page.request("localhost://Users/self/five.md");
+  page.person = "dan";
+  await page.started(4, "five");
+  assert.equal(page.panel.dataset.opening, undefined);
+});
+
+for (const [how, act] of [
+  ["Close", (page) => page.close.click()],
+  ["Escape", (page) => page.escape()],
+]) {
+  opening(`${how} ends an opening that Home has not answered yet`, async (page) => {
+    await page.request("localhost://Users/self/two.md");
+    act(page);
+    await page.started(1, "two");
+    assert.equal(page.panel.hidden, true);
+    assert.equal(page.panel.dataset.opening, undefined);
+  });
+}
+
+opening("an opening without an answer holds up the next only until its deadline", async (page) => {
+  await page.request("localhost://Users/self/two.md");
+  await page.request("localhost://Users/self/three.md");
+  assert.equal(page.launches[1].signal.ms, 30000);
+  page.launches[1].reject(new Error("signal timed out"));
+  await page.started(1, "too late");
+  await page.started(2, "three");
+  assert.equal(page.panel.dataset.opening, "three");
+});
+
+opening("a field in the request takes no document out of the order", async (page) => {
+  await page.request("localhost://Users/self/two.md", "documents", { shell_mode: "root" });
+  await page.request("localhost://Users/self/three.md");
+  assert.equal(page.launches.length, 2);
+  await page.started(1, "two");
+  await page.started(2, "three");
+  assert.equal(page.panel.dataset.opening, "three");
+  // Home's own shell does not wait and does not end what is open.
+  await page.request("localhost://Users/self/four.md");
+  await page.request("", "home-gui", { shell_mode: "root" });
+  assert.equal(page.launches.length, 5);
 });
 
 opening("a tab in the background paints nothing and shows nothing until Home answers again", async (page) => {
@@ -384,6 +436,21 @@ opening("a tab in the background paints nothing and shows nothing until Home ans
   await page.background(false);
   assert.doesNotMatch(page.shows(), /second document/);
   assert.equal(page.asked.at(-1).id, "three");
+});
+
+opening("the focus comes back with the document after another tab", async (page) => {
+  const field = page.panel.children.find((child) => child !== page.close) || page.panel.children[0];
+  field.focus = () => { page.doc.activeElement = field; };
+  page.panel.contains = (item) => item === field || item === page.close;
+  field.focus();
+  await page.background(true);
+  assert.equal(page.panel.inert, true);
+  page.doc.activeElement = page.doc.body;
+  await page.background(false);
+  assert.equal(page.panel.inert, true, "until Home answers");
+  await page.answer(1, "first document");
+  assert.equal(page.panel.inert, false);
+  assert.equal(page.doc.activeElement, field);
 });
 
 opening("a slow document shows nothing until it paints, for as long as that takes", async (page) => {

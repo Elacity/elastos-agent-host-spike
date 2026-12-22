@@ -1051,11 +1051,23 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   };
   let last = showing();
   // While the tab is in the background Home may have ended this app. What was
-  // painted is covered until Home answers again; drafts and focus stay.
+  // painted is covered until Home answers again: not seen, not read aloud, and
+  // it takes no key or click. Drafts stay, and the focus comes back.
+  let covered = false;
+  let focused = null;
   const cover = (on) => {
-    if (!root.style) return;
-    root.style.opacity = on ? "0" : "";
-    root.style.pointerEvents = on ? "none" : "";
+    if (on === covered) return;
+    covered = on;
+    const doc = root.ownerDocument;
+    if (on) focused = doc && containsNode(root, doc.activeElement) ? doc.activeElement : null;
+    root.inert = on;
+    if (root.style) root.style.opacity = on ? "0" : "";
+    if (on || !focused) return;
+    const now = doc.activeElement;
+    if ((!now || now === doc.body || now === focused) && containsNode(root, focused)) {
+      focused.focus({ preventScroll: true });
+    }
+    focused = null;
   };
   // The read in flight, so a new opening does not wait behind it.
   let reading = null;
@@ -1162,8 +1174,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const onScreen = () => !dropped && !hidden() && showing() === asked &&
       (typeof authorized !== "function" || authorized());
     const paint = (frame, ...input) => {
-      paintFrame(root, frame, options.readImage, handlePress, authorized, ...input);
       cover(false);
+      paintFrame(root, frame, options.readImage, handlePress, authorized, ...input);
     };
     try {
       const frame = await Promise.race([
