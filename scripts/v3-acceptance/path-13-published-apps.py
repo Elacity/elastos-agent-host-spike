@@ -1,6 +1,7 @@
 """Path 13: find, install and update an app that another person published (CC-3)."""
 import json
 import os
+import shutil
 import subprocess
 
 import v3home
@@ -61,13 +62,19 @@ def click_through(home, offer):
     `node` and, in ELASTOS_PLAYWRIGHT_MODULE, a browser library. Without them there is no result, never a pass."""
     if not os.environ.get("ELASTOS_PLAYWRIGHT_MODULE"):
         raise NoResult("no browser here: ELASTOS_PLAYWRIGHT_MODULE is not set, so nobody clicked through the page")
+    real = os.environ.get("V3_REAL_HOME", os.path.expanduser("~"))
+    node = shutil.which("node") or os.path.join(real, ".local/bin/node")
+    if not os.path.isfile(node):
+        raise NoResult("no node here, so nobody clicked through the page")
     done = subprocess.run(
-        ["node", os.path.join(v3home.ROOT, "scripts/marketplace-installed-home-browser.mjs"), home.origin,
+        [node, os.path.join(v3home.ROOT, "scripts/marketplace-installed-home-browser.mjs"), home.origin,
          json.dumps({"name": APP, "key": offer["publisher_fingerprint"], "shown": "Your note is saved."})],
-        capture_output=True, text=True, timeout=600, env=dict(os.environ))
+        capture_output=True, text=True, timeout=600, env=dict(os.environ, HOME=real))
     assert done.returncode == 0, f"the clicks in a real browser stopped: {(done.stderr or done.stdout)[-1500:]}"
     assert (home.data / "capsules/by-cid" / offer["bundle_cid"]).is_dir(), "the clicked app is not on this Home"
-    return "in a real browser a third person " + done.stdout.strip().splitlines()[-1]
+    told = [line for line in done.stdout.splitlines() if line.startswith("finds the app")]
+    assert told, f"the clicks ended without saying so: {done.stdout[-500:]}"
+    return "in a real browser a third person " + told[0]
 
 
 def installed(home):

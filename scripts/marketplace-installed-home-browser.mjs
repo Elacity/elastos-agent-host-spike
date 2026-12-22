@@ -40,10 +40,10 @@ try {
   await shell.locator("#desktop").waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
   // Click the app's icon, as a person does, and take the frame that opens.
-  const open = async (target, label) => {
+  const open = async (target, button) => {
     const live = () => page.frames().filter((one) => one.url().includes(`/apps/${target}/`) && !one.isDetached());
     const before = new Set(live());
-    await shell.getByRole("button", { name: label }).first().click();
+    await button.click();
     for (let tries = 0; tries < 300; tries += 1) {
       const frame = live().find((one) => !before.has(one)) || (tries > 15 && live().at(-1));
       if (frame) return frame;
@@ -53,7 +53,7 @@ try {
   };
 
   step = "find the app in Marketplace";
-  const market = await open("marketplace", /Marketplace/);
+  const market = await open("marketplace", shell.getByRole("button", { name: /Marketplace/ }).first());
   const row = market.locator("#found-apps .store-row", { hasText: name });
   await row.waitFor({ timeout: 120000 });
   await row.locator(".store-row-title").click();
@@ -81,13 +81,17 @@ try {
   await installed.getByRole("button", { name: "Open" }).click();
 
   step = "answer its question in Inbox";
-  const inbox = await open("inbox", /Inbox|Notifications/);
+  // Home says that the app asks something, and its button leads to the question.
+  const toast = shell.locator("#home-notification-toast");
+  await toast.waitFor({ state: "visible", timeout: 60000 });
+  await shot("4-asks");
+  const inbox = await open("inbox", toast.getByRole("button", { name: "Review" }));
   await inbox.getByText(/note\.txt/).first().waitFor({ timeout: 25000 });
   await inbox.getByRole("button", { name: "Approve" }).first().click();
   await page.locator("#home-v2-frame", { hasText: shown }).waitFor({ state: "attached", timeout: 30000 });
-  await shell.locator("#home-notification-toast").waitFor({ state: "hidden", timeout: 15000 });
+  await toast.waitFor({ state: "hidden", timeout: 15000 });
   assert.equal(await page.locator("#home-v2-frame [data-frame-part=heading]").innerText(), "Notes Demo");
-  await shot("4-running");
+  await shot("5-running");
   await page.locator("#home-v2-frame").getByRole("button", { name: "Close" }).click();
   await shell.getByRole("button", { name: "Close inbox" }).click();
 
@@ -97,7 +101,7 @@ try {
   await mine.getByRole("button", { name: "Remove" }).click();
   await mine.getByRole("button", { name: "Remove this app?" }).click();
   await market.getByText("The app is removed. Your saved data stays on this computer.").waitFor({ timeout: 60000 });
-  await shot("5-removed");
+  await shot("6-removed");
   console.log("finds the app, reads what it asks for, approves its publisher with a passkey, opens it, "
     + "allows its note in Inbox and removes it");
 } catch (error) {
