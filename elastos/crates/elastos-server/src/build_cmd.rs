@@ -337,14 +337,14 @@ fn build_core(dir: &Path, krate: &Path) -> anyhow::Result<Core> {
 }
 
 fn encode_and_scan(core: &[u8], forbidden: &[String]) -> anyhow::Result<Vec<u8>> {
-    // Encoding nests the core, hiding its record from the outer section scan.
-    if elastos_module_record::module_record_sections(core)? != 0 {
-        return Err(elastos_module_record::ModuleRecordError::DuplicateRecordSection.into());
-    }
     let component = encode::componentize_core(core, Some(ELASTOS_BUS_V2_CONTRACT))?;
     // The Runtime's own check, so a build never reports a component that Home would refuse.
     elastos_server::validate_component_imports_for_contract(&component, ELASTOS_BUS_V2_CONTRACT)
         .map_err(anyhow::Error::msg)?;
+    // Encoding nests the core, hiding its record from the outer section scan.
+    if elastos_module_record::module_record_sections(core)? != 0 {
+        return Err(elastos_module_record::ModuleRecordError::DuplicateRecordSection.into());
+    }
     scan_forbidden_host_paths(&component, forbidden)?;
     Ok(component)
 }
