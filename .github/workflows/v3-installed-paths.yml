@@ -48,6 +48,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
           targets: wasm32-unknown-unknown
+      - name: fetch the pinned builder image for CC-2
+        # Path 11 builds in this image and fetches nothing itself. Without it CC-2 is NO RESULT.
+        continue-on-error: true
+        run: docker pull --platform=linux/amd64 "$(jq -er .builder_image tools/capsule-builder/builder-pin.json)"
       - name: install the program and try the 12 paths
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
