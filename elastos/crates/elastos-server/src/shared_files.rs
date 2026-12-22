@@ -35,6 +35,7 @@ impl Sharer {
     }
 }
 
+#[derive(Clone)]
 struct SharedFile {
     app: String,
     encoded: String,
@@ -43,11 +44,14 @@ struct SharedFile {
 }
 
 #[derive(Default)]
-pub(crate) struct SharedFiles(Mutex<Vec<SharedFile>>);
+pub(crate) struct SharedFiles {
+    list: Mutex<Vec<SharedFile>>,
+    ending: tokio::sync::Mutex<()>,
+}
 
 impl SharedFiles {
     fn files(&self) -> MutexGuard<'_, Vec<SharedFile>> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+        self.list.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     /// Notes a choice before the app hears of it, so its first read is asked
@@ -75,55 +79,65 @@ impl SharedFiles {
     pub(crate) async fn end_let_go(&self, host: &HostState, guests: Option<&ComponentProvider>) {
         // Ask the books without holding this list: a delivery takes them in
         // the other order.
-        let seen: Vec<(String, String)> = self
-            .files()
-            .iter()
-            .map(|file| (file.app.clone(), file.encoded.clone()))
-            .collect();
-        let gone: Vec<(String, String)> = seen
-            .into_iter()
-            .filter(|(app, encoded)| !host.guest_holds_grant(&CapsuleId::new(app), encoded))
-            .collect();
-        let ended = self.take(|file| {
-            gone.iter()
-                .any(|(app, encoded)| *app == file.app && *encoded == file.encoded)
-        });
-        end(ended, LET_GO, Some(host), guests).await;
+        let let_go =
+            |file: &SharedFile| !host.guest_holds_grant(&CapsuleId::new(&file.app), &file.encoded);
+        self.end(let_go, LET_GO, Some(host), guests).await;
     }
 
-    /// Revokes what this app still holds from a person who signed out.
+    /// Revokes what this app still holds from a person who signed out. When it
+    /// returns, no read and no screen of the app has any of it.
     pub(crate) async fn end_signed_out(
         &self,
         app: &str,
         host: Option<&HostState>,
         guests: Option<&ComponentProvider>,
     ) {
-        let ended = self.take(|file| file.app == app && !file.sharer.is_signed_in());
-        end(ended, SIGNED_OUT, host, guests).await;
+        let signed_out = |file: &SharedFile| file.app == app && !file.sharer.is_signed_in();
+        self.end(signed_out, SIGNED_OUT, host, guests).await;
+    }
+
+    /// The one place where such rights end. A file stays on the list until its
+    /// right is gone everywhere. So a second request, which comes while the
+    /// first still ends them, finds it here and waits. A request that is broken
+    /// off leaves the rest to the next one.
+    async fn end(
+        &self,
+        ends: impl Fn(&SharedFile) -> bool,
+        reason: &str,
+        host: Option<&HostState>,
+        guests: Option<&ComponentProvider>,
+    ) {
+        let ending = || {
+            let files = self.files().clone();
+            files.into_iter().filter(&ends).collect::<Vec<_>>()
+        };
+        if ending().is_empty() {
+            return;
+        }
+        let _one_at_a_time = self.ending.lock().await;
+        let files = ending();
+        // Every picture leaves the screens before anything here waits.
+        for file in &files {
+            if let Some(host) = host {
+                host.revoke_grant(&CapsuleId::new(&file.app), &file.encoded);
+            }
+        }
+        for file in files {
+            // Saving can wait for the disk, and other requests come in between.
+            #[cfg(test)]
+            tokio::task::yield_now().await;
+            file.grant.revoke(reason).await;
+            // Nobody is left to tell when the app has stopped.
+            if host.is_none_or(|host| host.has_guest(&CapsuleId::new(&file.app))) {
+                tell_v2_grant_revoked(host, guests, &file.app, file.grant.token()).await;
+            }
+            self.files()
+                .retain(|kept| !Arc::ptr_eq(&kept.grant, &file.grant));
+        }
     }
 
     /// The app ended, and its settlement revoked every right it had.
     pub(crate) fn forget(&self, app: &str) {
         self.files().retain(|file| file.app != app);
-    }
-
-    fn take(&self, ends: impl Fn(&SharedFile) -> bool) -> Vec<SharedFile> {
-        self.files().extract_if(.., |file| ends(file)).collect()
-    }
-}
-
-async fn end(
-    files: Vec<SharedFile>,
-    reason: &str,
-    host: Option<&HostState>,
-    guests: Option<&ComponentProvider>,
-) {
-    for file in files {
-        // Nobody is left to tell when the app has stopped.
-        let running = host.is_none_or(|host| host.has_guest(&CapsuleId::new(&file.app)));
-        if running {
-            tell_v2_grant_revoked(host, guests, &file.app, file.grant.token()).await;
-        }
-        file.grant.revoke(reason).await;
     }
 }

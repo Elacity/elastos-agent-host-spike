@@ -1313,7 +1313,18 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   const picker = typeof options.picker === "function"
     ? (payload) => (payload.choice?.kind === "browse" ? options.picker : answerPicker)(payload)
     : options.picker;
+  // A window that nobody sees holds no picture: it asks for it again when it
+  // is shown, and Home then says whether the right to it still stands.
+  let bare = null;
+  let hides = 0;
+  const conceal = () => {
+    hides += 1;
+    watch = null;
+    if (bare) bare();
+    bare = null;
+  };
   const tick = async () => {
+    if (hidden()) conceal();
     if (hidden() || busy) return;
     busy = true;
     const controller = typeof AbortController === "undefined" ? null : new AbortController();
@@ -1330,6 +1341,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     }
     const authorized =
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
+    const asked = hides;
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined, after)),
@@ -1345,18 +1357,34 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       if (current !== app || root.dataset?.frameEpoch !== epoch) return;
       if (typeof authorized === "function" && !authorized()) {
         if (after !== undefined) paintFrame(root, unavailableFrame);
+        bare = null;
         watch = null;
         return;
       }
-      paintFrame(root, frame, options.readImage, handlePress, authorized, submit, change, picker);
+      const paint = (shown) =>
+        paintFrame(root, shown, options.readImage, handlePress, authorized, submit, change, picker);
+      const picture = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes);
+      const without = () => paint({ ...frame, nodes: frame.nodes.map((node) =>
+        node?.kind === "media-surface" ? { ...node, mime: null, bytes: null, size: null } : node) });
+      // An answer from before the window was hidden is too old for a picture.
+      const old = picture && (hidden() || hides !== asked);
+      if (old) {
+        without();
+        again = true;
+      } else {
+        paint(frame);
+      }
+      bare = picture && !old
+        ? () => { if (String(root.dataset?.app || "") === app && root.dataset?.frameEpoch === epoch) without(); }
+        : null;
       if (retryCurrent && !retryCurrent()) setStatus("");
-      watch = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes)
-        && Number.isSafeInteger(frame.revision) ? { app, epoch, revision: frame.revision } : null;
+      watch = bare && Number.isSafeInteger(frame.revision) ? { app, epoch, revision: frame.revision } : null;
     } catch (error) {
       failures += 1;
       const refused = error?.status === 401 || error?.status === 403;
       if ((refused || failures >= 2) && root.dataset?.frameEpoch === epoch) {
         paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
+        bare = null;
       } else if (after !== undefined) {
         // One lost answer does not take the app away, but a picture does not
         // stay without one: ask again at once.
@@ -1379,7 +1407,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   const poll = schedulePoll(tick, intervalMs);
   if (typeof document !== "undefined" && typeof options.hidden !== "function") {
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) tick();
+      if (document.hidden) conceal();
+      else repoll();
     });
   }
   return poll;

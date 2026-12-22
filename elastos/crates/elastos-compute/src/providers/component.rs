@@ -37,7 +37,7 @@ use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider, ResidentLifecycle};
 type HostAnswer = std::result::Result<String, String>;
 use super::module_instantiate::{PartRun, PART_FUEL, PART_MEMORY};
 use super::ModuleBundle;
-use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridgeLeg};
+use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridgeLeg, EndLetGo};
 
 bindgen!({
     path: "../../wit",
@@ -520,6 +520,7 @@ struct ComponentState {
     reads: Arc<super::bus2_stream::ReadBudget>,
     /// v2 bridge. Awaited on the guest runtime. v1 leaves this empty.
     async_hostcall: Option<BridgeHostcallAsync>,
+    end_let_go: Option<EndLetGo>,
     /// Present pauses here while it still holds the book lock.
     #[cfg(test)]
     present_gate: Option<Arc<TestGate>>,
@@ -780,6 +781,7 @@ pub struct ComponentProvider {
     endings: Arc<RwLock<HashMap<CapsuleId, String>>>,
     bus_hostcall: std::sync::RwLock<Option<BridgeHostcall>>,
     bus_hostcall_async: std::sync::RwLock<Option<BridgeHostcallAsync>>,
+    end_let_go: std::sync::RwLock<Option<EndLetGo>>,
     /// Revoke-all pauses here before it sweeps live guests.
     #[cfg(test)]
     revoke_gate: Mutex<Option<Arc<TestGate>>>,
@@ -835,6 +837,7 @@ impl ComponentProvider {
             endings: Arc::new(RwLock::new(HashMap::new())),
             bus_hostcall: std::sync::RwLock::new(None),
             bus_hostcall_async: std::sync::RwLock::new(None),
+            end_let_go: std::sync::RwLock::new(None),
             #[cfg(test)]
             revoke_gate: Mutex::new(None),
             bridge_principals: Arc::new(RwLock::new(HashMap::new())),
@@ -871,6 +874,11 @@ impl ComponentProvider {
     /// v2 awaits this future on the guest runtime. No thread is started for the call.
     pub fn set_bus_hostcall_async(&self, hostcall: BridgeHostcallAsync) {
         *self.bus_hostcall_async.write().unwrap() = Some(hostcall);
+    }
+
+    /// Called after a grant that an app asked for pushed out a shared file.
+    pub fn set_end_let_go(&self, end: EndLetGo) {
+        *self.end_let_go.write().unwrap() = Some(end);
     }
 
     #[cfg(feature = "test-fixtures")]
@@ -1271,6 +1279,36 @@ impl ComponentProvider {
             .finish_read(pending, raw)
             .map(|read| read.bytes)
             .map_err(describe)
+    }
+
+    /// The guest asks for an ordinary grant, and its owner allowed it as `token`.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn testing_allowed_request(&self, id: &CapsuleId, token: &str, resource: &str) {
+        let mut state = ComponentState::new(None, id.0.clone(), None);
+        state.grants = self.instances.read().await[id].grants.clone();
+        state.end_let_go = self.end_let_go.read().unwrap().clone();
+        let answer = serde_json::json!({ "type": "capability_token", "token": token });
+        let line = serde_json::json!({ "id": 1, "response": answer }).to_string();
+        state.async_hostcall = Some(Arc::new(move |_, _, _| {
+            let line = line.clone();
+            Box::pin(async move { Ok(line) })
+        }));
+        let mut store = Store::new(&Self::v2_engine().unwrap(), state);
+        let resource = resource.to_owned();
+        store
+            .run_concurrent(async |accessor| {
+                use v2::elastos::bus::capabilities::HostWithStore;
+                <HasSelf<ComponentState> as HostWithStore<ComponentState>>::request(
+                    accessor,
+                    resource,
+                    vec!["read".into()],
+                    "test".into(),
+                )
+                .await
+            })
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[cfg(any(test, feature = "test-fixtures"))]
@@ -1940,6 +1978,7 @@ impl ComponentProvider {
         }
         let reads = self.read_budget.clone();
         let async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
+        let end_let_go = self.end_let_go.read().unwrap().clone();
         #[cfg(test)]
         let publish_gate = instance.publish_gate.clone();
         #[cfg(feature = "test-fixtures")]
@@ -1958,6 +1997,7 @@ impl ComponentProvider {
             cancel_requested: instance.cancel_requested.clone(),
             wake: instance.wake.clone(),
             async_hostcall,
+            end_let_go,
             #[cfg(test)]
             in_clock_sleep: instance.in_clock_sleep.clone(),
             #[cfg(test)]
@@ -3867,6 +3907,7 @@ impl ComponentState {
             frames: Arc::new(Mutex::new(HashMap::new())),
             reads: super::bus2_stream::ReadBudget::new(),
             async_hostcall: None,
+            end_let_go: None,
             #[cfg(test)]
             present_gate: None,
             #[cfg(test)]
@@ -4919,10 +4960,17 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
         let _guard = arm_host_wait(opened, &bucket);
         let pending = pending.map_err(v2_error)?;
         let raw = await_v2_bridge(&pending.bridge, V2_APPROVAL_DEADLINE).await;
-        let decided = accessor.with(|mut access| {
-            release_access(&mut access);
-            access.get().finish_grant(pending, raw)
+        let (decided, end) = accessor.with(|mut access| {
+            let state = access.get();
+            let decided = state.finish_grant(pending, raw);
+            let let_go = state.grants.lock().expect("grant book").take_let_go();
+            (decided, state.end_let_go.clone().filter(|_| let_go))
         });
+        // The new grant can push out a shared file, as a newer file does.
+        if let Some(end) = end {
+            end().await;
+        }
+        accessor.with(|mut access| release_access(&mut access));
         match decided {
             Ok(grant) => Ok(v2::elastos::bus::types::Grant {
                 id: grant.id,

@@ -1820,6 +1820,53 @@ test("one lost answer keeps the app and asks again at once; a second or a refusa
   }
 });
 
+test("a hidden window holds no picture and shows it again only after a fresh answer", async () => {
+  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng, size: [1, 1] };
+  const panel = root();
+  panel.dataset.app = "media-app";
+  const listeners = [];
+  const before = globalThis.document;
+  const page = { hidden: false, addEventListener: (_name, listener) => listeners.push(listener) };
+  globalThis.document = page;
+  const see = async (seen) => {
+    page.hidden = !seen;
+    for (const listener of listeners) listener();
+    await new Promise(setImmediate);
+  };
+  try {
+    const waiting = [];
+    startHomeFrame(panel, () => new Promise((resolve) => waiting.push(resolve)), 2000, {
+      watchMedia: true, setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {} });
+    const answer = async (nodes) => {
+      waiting.shift()({ revision: 7, nodes });
+      await new Promise(setImmediate);
+    };
+    const shown = () => panel.children[1].children[0].tag;
+    await answer([media]);
+    assert.equal(shown(), "iframe");
+    await see(false);
+    assert.equal(shown(), "p", "the hidden window lets go of the picture");
+    await see(true);
+    assert.equal(shown(), "p", "the picture waits for an answer");
+    assert.equal(waiting.length, 1);
+    await answer([media]);
+    assert.equal(shown(), "iframe");
+    // Hidden and shown again while Home answers: that answer is from before.
+    await see(false);
+    await see(true);
+    await see(false);
+    await see(true);
+    await answer([media]);
+    assert.equal(shown(), "p", "an answer from before the window was hidden brings no picture");
+    assert.equal(waiting.length, 1);
+    await answer([{ ...media, mime: null, bytes: null, size: null }]);
+    assert.equal(shown(), "p");
+  } finally {
+    if (before === undefined) delete globalThis.document;
+    else globalThis.document = before;
+  }
+});
+
 test("while media is visible Home watches the revision and clears without waiting for the interval", async () => {
   const panel = root();
   panel.dataset.app = "media-app";

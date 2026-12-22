@@ -565,8 +565,8 @@ With the `media-surface` block an app shows one PNG, JPEG or WebP picture per
 screen, from a file it has read. The limit is 12 KiB, so a normal photo does not
 fit. It is also 2048 by 2048 pixels, and the picture may not move.
 Show only a picture whose file the app has read. When Home refuses one, the app
-library waits for the next event: if that says the right has ended, the app goes
-on, and otherwise the app ends with Home's reason. Until then the person sees the
+library waits for the next event: if that says the right to this very file has
+ended, the app goes on, and otherwise the app ends with Home's reason. Until then the person sees the
 screen of before. [examples/app-files](../examples/app-files/lib.rs) is a complete app.
 
 ## Publish with the right gate

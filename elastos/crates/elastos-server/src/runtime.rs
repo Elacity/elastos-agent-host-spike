@@ -3028,6 +3028,12 @@ impl Runtime {
                         serde_json::to_string(&response).map_err(|err| err.to_string())
                     })
                 });
+            let (host, files) = (self.host_state(), Arc::clone(&self.shared_files));
+            let guests = Arc::downgrade(component);
+            component.set_end_let_go(Arc::new(move || {
+                let (host, files, guests) = (host.clone(), files.clone(), guests.upgrade());
+                Box::pin(async move { files.end_let_go(&host, guests.as_deref()).await })
+            }));
             let bridge_for_v1 = bridge_call.clone();
             component.set_bus_hostcall_async(bridge_call);
             // v1 stays on the caller thread. The leg is Caller, so this does

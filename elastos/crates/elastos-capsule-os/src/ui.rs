@@ -404,9 +404,12 @@ impl Document {
         &self.blocks
     }
 
-    pub(crate) fn has_picture(&self) -> bool {
-        let picture = |block: &Block| matches!(block, Block::Picture { .. });
-        self.blocks.iter().any(picture)
+    /// The grant of the picture on this screen.
+    pub(crate) fn picture_grant(&self) -> Option<&str> {
+        self.blocks.iter().find_map(|block| match block {
+            Block::Picture { grant, .. } => Some(grant.as_str()),
+            _ => None,
+        })
     }
 }
 

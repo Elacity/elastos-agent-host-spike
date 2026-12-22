@@ -250,6 +250,8 @@ pub struct GrantBook {
     /// grant itself spells out the person's folder and the file's name, so
     /// the guest never gets it. Kept after a revoke, which names it once more.
     picked: Vec<(String, String)>,
+    /// A shared file made room for another grant. See [`GrantBook::take_let_go`].
+    let_go: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,6 +327,7 @@ impl GrantBook {
         }
         if self.grants.len() == MAX_HELD_GRANTS {
             let old = self.grants.remove(0);
+            self.let_go |= old.picked;
             if self.dropped.len() == elastos_frame_rules::MAX_REVOKED {
                 self.dropped.remove(0);
             }
@@ -355,6 +358,12 @@ impl GrantBook {
                 self.picked.remove(0);
             }
         }
+    }
+
+    /// Whether a shared file made room since the last call. Its right has to
+    /// end in the Runtime too.
+    pub(super) fn take_let_go(&mut self) -> bool {
+        std::mem::take(&mut self.let_go)
     }
 
     /// The Runtime's token for a grant the guest named.
