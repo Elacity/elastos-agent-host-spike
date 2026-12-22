@@ -2152,9 +2152,21 @@ fn main() {
             println!("{{\"status\":\"ok\"}}");
             break;
         }
-        assert!(line.contains("\"op\":\"read\"") && line.contains("Public/original"));
-        let bytes = fs::read(public.join("original")).unwrap();
-        println!("{{\"status\":\"ok\",\"data\":{{\"content\":{:?}}}}}", bytes);
+        // No check of its own: it opens what the name leads to, like a link
+        // that appears after a check. Only the fence can stop it.
+        let path = line.split("\"path\":\"").nth(1).unwrap().split('"').next().unwrap();
+        let path = std::path::Path::new(root).join(path.trim_start_matches("localhost://"));
+        let result = if line.contains("\"op\":\"write\"") {
+            fs::write(&path, b"changed").map(|()| Vec::new())
+        } else if line.contains("\"op\":\"list\"") {
+            fs::read_dir(&path).map(|entries| entries.count().to_string().into_bytes())
+        } else {
+            fs::read(&path)
+        };
+        match result {
+            Ok(bytes) => println!("{{\"status\":\"ok\",\"data\":{{\"content\":{:?}}}}}", bytes),
+            Err(_) => println!("{{\"status\":\"error\",\"code\":\"denied\",\"message\":\"Permission denied\"}}"),
+        }
     }
 }
 "#,

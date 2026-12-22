@@ -964,4 +964,83 @@ mod tests {
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains(RUNTIME_GONE));
     }
+
+    // The helper of this test follows every link. A link made after the start
+    // stands for one that somebody puts there after a check.
+    #[tokio::test]
+    async fn no_link_leads_out_of_the_served_folders() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let home_root = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let did = start_install(root);
+        let (ours, theirs) = pair();
+        let (authority, peer) = tokio::join!(
+            runtime(ours, install(root, &did)),
+            home(theirs, home_root.path(), LIMIT)
+        );
+        let (peer, identity) = peer.unwrap();
+        let registry = peer.registry.clone();
+        let session = async {
+            #[cfg(target_os = "linux")]
+            crate::server_infra::managed_tests::record_parent(root).await;
+            assert_eq!(
+                local_apps::await_local_apps_decision(home_root.path()).await,
+                None
+            );
+            let auth = root.join("ElastOS/System/Auth");
+            std::fs::create_dir_all(&auth).unwrap();
+            let secret = auth.join("fixture.key");
+            std::fs::write(&secret, b"secret").unwrap();
+            std::fs::write(root.join("Local/shared"), b"shared").unwrap();
+            symlink("../Local/shared", root.join("Public/inside")).unwrap();
+            symlink(
+                "../ElastOS/System/Auth/fixture.key",
+                root.join("Public/key"),
+            )
+            .unwrap();
+            symlink("../ElastOS/System/Auth", root.join("Public/folder")).unwrap();
+            symlink("../identity/device.key", root.join("Public/device")).unwrap();
+            // The links are good ones: this process follows them.
+            assert_eq!(std::fs::read(root.join("Public/key")).unwrap(), b"secret");
+            let claim = registry.get("localhost").await.unwrap();
+            let ask = |op: &str, path: &str| {
+                let mut request = serde_json::json!({"op":op, "path":path});
+                if op == "write" {
+                    request["content"] = serde_json::json!(b"x");
+                    request["append"] = false.into();
+                }
+                let claim = claim.clone();
+                async move { claim.send_raw(&request).await.unwrap() }
+            };
+            // A link between served folders works, so the helper does follow links.
+            let inside = ask("read", "Public/inside").await;
+            assert_eq!(inside["data"]["content"], serde_json::json!(b"shared"));
+            for (op, path) in [
+                ("read", "Public/key"),
+                ("read", "Public/folder/fixture.key"),
+                ("read", "Public/device"),
+                ("list", "Public/folder"),
+                ("write", "Public/key"),
+                ("write", "Public/folder/new"),
+            ] {
+                let answer = ask(op, path).await;
+                assert_eq!(answer["status"], "error", "{op} {path}: {answer}");
+            }
+            assert_eq!(std::fs::read(&secret).unwrap(), b"secret");
+            assert!(!auth.join("new").exists());
+            claim.shutdown().await.unwrap();
+        };
+        let (guard, followed, ()) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(
+                authority.unwrap().run(),
+                peer.follow(identity, oneshot::channel().0),
+                session
+            )
+        })
+        .await
+        .unwrap();
+        followed.unwrap();
+        guard.unwrap();
+    }
 }

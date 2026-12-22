@@ -111,7 +111,7 @@ fn schema_mismatch(error: serde_json::Error) -> ProviderResponse {
 
 /// The only folders Runtime serves to Home: files of people, their agents and
 /// their site. Sign-in records, wallets, keys and settings stay with Runtime.
-const HOME_ROOTS: [&str; 5] = ["Users", "UsersAI", "Local", "Public", "MyWebSite"];
+pub(super) const HOME_ROOTS: [&str; 5] = ["Users", "UsersAI", "Local", "Public", "MyWebSite"];
 
 async fn dispatch(bridge: &ProviderBridge, call: LocalhostCall) -> Result<ProviderResponse> {
     let path = match &call {

@@ -210,6 +210,7 @@ fn require_real_root(
 
 fn resolve_roots(
     provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
     data_dir: &Path,
 ) -> Result<Vec<super::landlock_plan::AllowRoot>, String> {
     if !data_dir.is_absolute() {
@@ -217,7 +218,8 @@ fn resolve_roots(
             "provider start is refused: the data directory path is not absolute".to_string(),
         );
     }
-    let specs = root_specs(provider);
+    let mut specs = root_specs(provider);
+    specs.retain(|(_, folder)| admitted.reaches(folder));
     if specs.is_empty() {
         return Err("provider start is refused: the path allow-list has no file roots".to_string());
     }
@@ -287,7 +289,7 @@ pub(super) fn render_with_plan(
     let executable_right =
         admitted.admits("bound-executable") || matches!(provider, RuntimeProviderId::Worker);
     let mut roots = if storage {
-        resolve_roots(provider, data_dir)?
+        resolve_roots(provider, admitted, data_dir)?
     } else {
         Vec::new()
     };

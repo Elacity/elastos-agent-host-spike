@@ -94,7 +94,7 @@ def process(args, **options):
         # On Linux each program has a group of its own. Stop what this test's
         # own folder started, or it keeps the page's port.
         for pid, _, command in tree():
-            if command.startswith(f"{options['cwd']}/"):
+            if belongs(pid, command, options["cwd"]):
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
 
@@ -256,10 +256,19 @@ def helper_runs(name, data, owner, seconds=20):
     raise AssertionError(f"nobody started {name}: {[row for row in tree() if row[1] == owner]}")
 
 
+def belongs(pid, command, home):
+    """A program of this install. Linux shows Home, which runs from checked bytes, without its path."""
+    if f"{home}/" in command and not command.startswith(("strace ", "python3 ")):
+        return True
+    with contextlib.suppress(OSError):
+        return not mac and os.readlink(f"/proc/{pid}/exe").startswith(f"{home}/")
+    return False
+
+
 def nothing_left(home, seconds=30):
     """No program that this install started may outlive Runtime."""
     deadline = time.monotonic() + seconds
-    while left := [command for *_, command in tree() if f"{home}/" in command]:
+    while left := [(pid, command) for pid, _, command in tree() if belongs(pid, command, home)]:
         assert time.monotonic() < deadline, f"still running: {left}"
         time.sleep(0.2)
 

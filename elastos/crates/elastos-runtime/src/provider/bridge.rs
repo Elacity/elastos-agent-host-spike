@@ -1681,8 +1681,14 @@ impl ProviderBridge {
         attach_resolver: bool,
         prepared: Option<PreparedExecutable>,
     ) -> Result<Confined, BridgeError> {
-        let admission = super::os_entry::admit_path_allow(component_key, authority)
+        let (provider, mut admitted) = super::os_entry::admit_path_allow(component_key, authority)
             .map_err(BridgeError::Refused)?;
+        if component_key == "localhost-provider" {
+            admitted = admitted
+                .only_roots(&config.allowed_paths)
+                .map_err(BridgeError::Refused)?;
+        }
+        let admission = (provider, admitted);
         // A symlinked data directory is the real directory it names. The fence
         // and the helper both use that directory, so a read matches the grant.
         let data_dir = &std::fs::canonicalize(data_dir).map_err(BridgeError::Io)?;

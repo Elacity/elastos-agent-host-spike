@@ -76,11 +76,32 @@ fn provider_label(provider: RuntimeProviderId) -> &'static str {
 /// to this module, so a sibling can receive the value and cannot build one.
 pub(super) struct AdmittedRights {
     rows: Vec<&'static rights_table::RightRow>,
+    /// Folders Runtime names for this start. `None` keeps the whole allow-list.
+    roots: Option<Vec<String>>,
 }
 
 impl AdmittedRights {
     fn from_table(rows: Vec<&'static rights_table::RightRow>) -> Self {
-        AdmittedRights { rows }
+        AdmittedRights { rows, roots: None }
+    }
+
+    /// Narrow a file helper to the folders in its own configuration. The
+    /// operating system then refuses every other folder, also through a link.
+    pub(super) fn only_roots(mut self, named: &[String]) -> Result<Self, String> {
+        if !named.is_empty() && !named.iter().any(|root| root == "*") {
+            self.roots = Some(named.to_vec());
+        }
+        let known = elastos_common::localhost::FILE_BACKED_ROOTS;
+        if !known.iter().any(|root| self.reaches(root)) {
+            return Err("provider start is refused: no served folder is known".into());
+        }
+        Ok(self)
+    }
+
+    pub(super) fn reaches(&self, root: &str) -> bool {
+        self.roots
+            .as_ref()
+            .is_none_or(|named| named.iter().any(|name| name == root))
     }
 
     pub(super) fn rows(&self) -> &[&'static rights_table::RightRow] {

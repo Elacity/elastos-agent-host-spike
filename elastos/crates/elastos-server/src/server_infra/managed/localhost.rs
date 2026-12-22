@@ -517,8 +517,11 @@ impl InitialCheck {
 async fn spawn_localhost(
     helper: &CheckedExecutable,
     root: &Path,
-    config: BridgeProviderConfig,
+    mut config: BridgeProviderConfig,
 ) -> Result<Arc<ProviderBridge>> {
+    // The helper and its fence both take this list, so no link inside a
+    // served folder leads to another one.
+    config.allowed_paths = super::proxy::HOME_ROOTS.map(String::from).to_vec();
     ensure!(
         config.encryption_key.len() == 64
             && config.encryption_key.bytes().all(|b| b.is_ascii_hexdigit()),

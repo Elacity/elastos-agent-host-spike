@@ -1090,6 +1090,7 @@ pub(crate) fn staged_hosted_connections(data_dir: &Path) -> anyhow::Result<Vec<(
     if !dir.exists() {
         return Ok(Vec::new());
     }
+    elastos_identity::ensure_key_access()?;
     validate_model_provider_private_directory(&dir, "model-provider secrets")?;
     let mut result = Vec::new();
     for entry in fs::read_dir(&dir)? {
@@ -1178,6 +1179,7 @@ pub(crate) fn staged_hosted_key_present(data_dir: &Path, offer_id: &str) -> bool
 }
 
 fn clear_staged_hosted_key(data_dir: &Path, offer_id: &str) -> anyhow::Result<()> {
+    elastos_identity::ensure_key_access()?;
     match fs::remove_file(staged_hosted_secret_path(data_dir, offer_id)?) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
@@ -1527,6 +1529,7 @@ pub(crate) fn hosted_key_for_save(
 }
 
 fn delete_hosted_secret(data_dir: &Path, offer_id: &str) -> anyhow::Result<()> {
+    elastos_identity::ensure_key_access()?;
     let path = hosted_secret_path(data_dir, offer_id)?;
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),

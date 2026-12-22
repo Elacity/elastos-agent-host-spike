@@ -26,7 +26,14 @@ fn managed_home_refuses_every_key_file_reader() {
                 .mode(0o700)
                 .create(path.parent().unwrap())
                 .unwrap();
-            fs::write(&path, [7; 32]).unwrap();
+            // A share key is stored as text, every other fixture as bytes.
+            let share = path.ends_with("shares/signing.key");
+            let key = if share {
+                "07".repeat(32).into_bytes()
+            } else {
+                vec![7; 32]
+            };
+            fs::write(&path, key).unwrap();
             fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
                 .unwrap();
         }
@@ -43,7 +50,8 @@ fn managed_home_refuses_every_key_file_reader() {
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && text.contains("1 passed"),
-            "{text}"
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
         );
         return;
     };
@@ -139,9 +147,16 @@ fn names_a_secret_file(literal: &str) -> bool {
         return false; // A sentence, not a path.
     }
     let name = literal.rsplit('/').next().unwrap_or("");
-    [".key", ".key.enc", "key.hex", ".pem"]
-        .iter()
-        .any(|end| name.ends_with(end))
+    [
+        ".key",
+        "key.enc",
+        "key.hex",
+        ".pem",
+        "signing-key.json",
+        "profile-authority.json",
+    ]
+    .iter()
+    .any(|end| name.ends_with(end))
         || matches!(name, "signing_key" | "credentials.json" | "secrets")
 }
 
@@ -150,9 +165,38 @@ fn names_a_secret_file(literal: &str) -> bool {
 #[test]
 fn every_place_that_names_a_secret_file_is_listed() {
     // GUARDED: the function that opens it calls ensure_key_access first.
+    // SEALED: the file is encrypted, and Home refuses to load the key for it.
     // PRESENCE: only asks whether the file is there. RUNTIME: only the process
     // that holds the keys, a helper or a typed command runs this code.
     let listed: &[(&str, &str, &str)] = &[
+        // store.rs reads through IdentityFiles in store_files.rs, which refuses.
+        ("elastos-identity/src/store.rs", "device.key", "PRESENCE"),
+        (
+            "elastos-identity/src/store.rs",
+            "credentials.json",
+            "PRESENCE",
+        ),
+        (
+            "elastos-identity/src/store_files.rs",
+            "device.key",
+            "GUARDED",
+        ),
+        ("elastos-tls/src/lib.rs", "ca.key", "RUNTIME"),
+        ("elastos-tls/src/lib.rs", "ca.pem", "RUNTIME"),
+        ("elastos-tls/src/lib.rs", "tls.key", "RUNTIME"),
+        ("elastos-tls/src/lib.rs", "tls.pem", "RUNTIME"),
+        ("elastos-server/src/auth.rs", "key.enc", "PRESENCE"),
+        ("elastos-server/src/auth/reads.rs", "key.enc", "PRESENCE"),
+        (
+            "elastos-server/src/auth/recovery_archive_custody.rs",
+            "key.enc",
+            "GUARDED",
+        ),
+        (
+            "elastos-server/src/api/home_lock_gateway.rs",
+            "key.enc",
+            "PRESENCE",
+        ),
         // auth.rs only builds the path. recovery_archive_custody opens it.
         (
             "elastos-server/src/auth.rs",
@@ -221,7 +265,21 @@ fn every_place_that_names_a_secret_file_is_listed() {
         ("elastos-server/src/trust_cmd.rs", "public.key", "RUNTIME"),
     ];
     let mut found = std::collections::BTreeSet::new();
-    for (file, source) in crate::start_census_tests::production_sources() {
+    let mut sources = crate::start_census_tests::production_sources();
+    // The start lists do not cover these two, and both name keys.
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for file in [
+        "elastos-identity/src/lib.rs",
+        "elastos-identity/src/store.rs",
+        "elastos-identity/src/store_files.rs",
+        "elastos-identity/src/webauthn.rs",
+        "elastos-tls/src/lib.rs",
+    ] {
+        let text = fs::read_to_string(crates.join(file)).unwrap();
+        let text = crate::start_census_tests::without_test_items(&text);
+        sources.insert(file.into(), text);
+    }
+    for (file, source) in sources {
         for line in source
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))

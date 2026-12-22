@@ -1,0 +1,2 @@
+delta = 24
+reason = "CORE-2 part 2 builds the local file helper's fence from the folder list Runtime gives that helper"

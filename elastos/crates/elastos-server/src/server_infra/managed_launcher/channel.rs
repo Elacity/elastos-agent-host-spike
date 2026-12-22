@@ -137,6 +137,7 @@ pub(super) fn spawn_home(
 ) -> Result<(tokio::process::Child, VerifiedExecutable)> {
     // Home runs only the bytes that the signed release names.
     let admitted = elastos_server::binaries::checked_running_runtime(root)?;
+    admitted.signed_checksum()?;
     let prepared = admitted.prepare()?;
     let streams: Vec<RawFd> = links.each().map(|end| end.stream.as_raw_fd()).to_vec();
     let inherited = serde_json::to_string(&Inherited {
