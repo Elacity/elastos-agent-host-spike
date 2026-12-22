@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -12,20 +13,31 @@ from v3home import ROOT, Case, NoResult, NotConnected, said
 ROOM = 2 * 1024 ** 3
 
 
-def builder(pin):
-    """Ask this machine whether it can run the pinned amd64 builder now. If not, that is no word about the program."""
+def builder(pin, folder):
+    """Ask this machine whether it can run the pinned amd64 builder now, with a folder of ours in it as the build has
+    them. If not, that is no word about the program."""
     image, engine = pin["builder_image"], shutil.which("docker") or shutil.which("podman")  # the order elastos uses
     if not engine or subprocess.run([engine, "image", "inspect", image], capture_output=True).returncode:
         raise NoResult(f"this machine needs docker or podman with {image} already fetched")
     # rustc and not `true`: under QEMU small programs ran and only the compiler crashed.
-    trial = f"v3-cc2-trial-{os.getpid()}"
+    trial, shared = f"v3-cc2-trial-{os.getpid()}", Path(tempfile.mkdtemp(prefix="builder-", dir=folder))
+    (shared / "question").write_text(shared.name)
+    rootless = Path(engine).name == "podman" and os.getuid() != 0  # as elastos decides it (hermetic.rs)
     try:
         tried = subprocess.run([engine, "run", "--rm", "--name", trial, "--pull=never", "--platform=linux/amd64",
-                                "--network=none", image, "rustc", "-vV"], capture_output=True, text=True, timeout=300)
+                                "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                                *(["--userns=keep-id"] if rootless else []), "--user", f"{os.getuid()}:{os.getgid()}",
+                                "--tmpfs", "/tmp:rw,nosuid", "-e", "HOME=/tmp/home", "-v", f"{shared}:/target:rw",
+                                image, "sh", "-c",
+                                "rustc -vV && cat /target/question > /target/answer"],
+                               capture_output=True, text=True, timeout=300)
     finally:  # a container that hangs outlives the command that started it
         subprocess.run([engine, "rm", "--force", trial], capture_output=True, timeout=60)
     if tried.returncode or "host: x86_64-unknown-linux-gnu" not in tried.stdout:
         raise NoResult(f"this machine cannot run the amd64 builder: {said(tried.stderr or tried.stdout)}")
+    answer = shared / "answer"
+    if not answer.is_file() or answer.read_text() != shared.name:
+        raise NoResult("the builder cannot read and write a folder of this machine")
     # The build also reads this machine's own copy of the wasm32 library, and it needs some room.
     rustup = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
     if not list(rustup.glob(f"toolchains/{pin['rust_channel']}-*/lib/rustlib/wasm32-unknown-unknown")):
@@ -46,11 +58,12 @@ def fetch(app, env):
 
 
 def sealed_build(command, pin, env):
-    """Run the build check. When it fails, ask the machine again: while the builder still works, whatever went wrong or
-    was printed wrong is the program's doing. When the builder is gone, nobody knows."""
+    """Run the build check. First what its words prove: a wrong fingerprint, or an answer that is none, is the program's
+    doing whatever the machine does later. A lost builder shows only as a command that failed, as a refusal with other
+    words, or as an error of the system. Then ask the machine: while the builder works, that is the program too."""
     done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=1800)
-    if done.returncode:
-        builder(pin)
+    if done.returncode and re.search(r"(?m)^CC-2: (Command |[\w-]+: expected |\[Errno )", done.stderr):
+        builder(pin, env["TMPDIR"])
     assert done.returncode == 0, f"the sealed build check fails: {said(done.stderr or done.stdout)}"
 
 
@@ -83,7 +96,7 @@ with Case("CC-1", "CC-2") as case:
         if not tool.is_file() or not (tools / "macos-receipt.json").is_file():
             raise NotConnected("this commit has no cross-system build check")
         pin = json.loads((tools / "builder-pin.json").read_text())
-        builder(pin)
+        builder(pin, home.folder)
         home.run("init", "cc2-app", "--type", "bus2")
         app, receipt = home.folder / "cc2-app", home.folder / "cc2-receipt.json"
         fetch(app, home.env)

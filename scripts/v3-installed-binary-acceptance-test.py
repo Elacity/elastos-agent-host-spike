@@ -591,8 +591,11 @@ case "$1 $V3_KIND" in
   "run crashes") echo "qemu: uncaught target signal 11" >&2; exit 139 ;;
   "run silent") exit 0 ;;
   "run other") echo "host: aarch64-unknown-linux-gnu" ;;
+  "run denied") echo "Error: Mounts denied" >&2; exit 125 ;;
   "run "*) [ ! -e "$0.gone" ] || { echo "cannot connect to the engine" >&2; exit 125; }
-           echo "host: x86_64-unknown-linux-gnu" ;;
+           echo "host: x86_64-unknown-linux-gnu"
+           for word in "$@"; do case "$word" in *:/target:rw) shared=${word%:/target:rw} ;; esac; done
+           [ "$V3_KIND" = apart ] || cat "$shared/question" > "$shared/answer" ;;
 esac
 """, "cargo": """echo "warning: /app/Cargo.toml: unused manifest key" >&2
 [ -z "$V3_SAYS" ] || { echo "$V3_SAYS" >&2; exit 101; }
@@ -610,12 +613,13 @@ esac
   os.environ.update(PATH="{tools}" + os.pathsep + os.environ["PATH"], RUSTUP_HOME="{tools}/rust", V3_KIND="{kind}",
                     V3_SAYS={says!r})
   pin = dict(builder_image="the-image", rust_channel="{channel}")
-  builder(pin)
+  builder(pin, c.homes[0].folder)
   {code}
   proven("it works")
 """)[0]
         for kind, wanted in (("works", "PASS"), ("missing", "NO RESULT"), ("crashes", "NO RESULT"),
-                             ("silent", "NO RESULT"), ("other", "NO RESULT")):
+                             ("silent", "NO RESULT"), ("other", "NO RESULT"),
+                             ("denied", "NO RESULT"), ("apart", "NO RESULT")):  # no folder of this machine in it
             with self.subTest(kind):
                 self.assertEqual(state("", kind), wanted, self.private.read_text())
                 lines = calls.read_text().splitlines()
@@ -628,11 +632,19 @@ esac
         self.assertEqual(state("", room=1 << 80), "NO RESULT")  # no room on the disk
         command = "CC-2: Command '['/home/bin/elastos', 'capsule', 'build']' returned non-zero exit status 1."
         broken = "AttributeError: 'list' object has no attribute 'get'"  # what [] instead of an answer leads to
-        for builder, says, wanted in (("keeps", "", "PASS"), ("keeps", command, "FAIL"), ("keeps", broken, "FAIL"),
-                                      ("keeps", "CC-2: bundle_cid differs", "FAIL"),
-                                      ("loses", command, "NO RESULT"), ("loses", broken, "NO RESULT")):
+        other = "CC-2: no-lockfile: expected 'require a regular Cargo.lock file', got 'cannot connect to the engine'"
+        proven = ("CC-2: component_sha256 differs from bundle bytes", "CC-2: bundle_cid differs: a != b", broken,
+                  "CC-2: symlink: the build was not refused", "CC-2: Expecting value: line 1 column 1 (char 0)")
+        for builder, says, wanted in (
+                ("keeps", "", "PASS"),
+                # What the words prove stays so, also when the builder dies right afterwards.
+                *((builder, says, "FAIL") for says in proven for builder in ("keeps", "loses")),
+                # These can come from a lost builder, so the machine is asked.
+                *((builder, says, wanted) for says in (command, other, "CC-2: [Errno 28] No space left on device")
+                  for builder, wanted in (("keeps", "FAIL"), ("loses", "NO RESULT")))):
             with self.subTest(f"{builder} the builder: {says}"):
-                self.assertEqual(state(f'sealed_build(["{tools}/check", "{builder}", {says!r}], pin, dict(os.environ))'),
+                self.assertEqual(state(f'sealed_build(["{tools}/check", "{builder}", {says!r}], pin, '
+                                       "dict(os.environ, TMPDIR=str(c.homes[0].folder)))"),
                                  wanted, self.private.read_text())
         for says, wanted in (
                 ("", "PASS"),
