@@ -22,7 +22,8 @@ use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{present, Block, Button, Image, Span};
 
 const CHOSEN: &str = "elastos://picker/selection";
-const MOST: usize = 12 * 1024;
+/// More than Home shows as a picture, so that Home is the one that refuses.
+const MOST: usize = 64 * 1024;
 
 struct Capsule;
 

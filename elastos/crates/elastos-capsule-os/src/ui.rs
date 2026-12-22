@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 
 use elastos_frame_rules::{
-    action_refusal, control_refusal, MAX_BLOCKS, MAX_BUTTONS, MAX_COLUMNS, MAX_DEPTH,
-    MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_OPTIONS, MAX_QUOTE_PARAGRAPHS, MAX_ROWS, MAX_SPANS,
-    MAX_TEXT_BYTES,
+    action_refusal, control_refusal, is_image, MAX_BLOCKS, MAX_BUTTONS, MAX_COLUMNS, MAX_DEPTH,
+    MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_OPTIONS, MAX_PICTURE_BYTES, MAX_QUOTE_PARAGRAPHS, MAX_ROWS,
+    MAX_SPANS, MAX_TEXT_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,21 +65,55 @@ pub struct StatusBadge(pub String, pub String);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
-    Heading { level: u8, spans: Vec<Span> },
-    Paragraph { spans: Vec<Span> },
-    Code { text: String },
-    Quote { paragraphs: Vec<Vec<Span>> },
-    List { ordered: bool, items: Vec<Item> },
+    Heading {
+        level: u8,
+        spans: Vec<Span>,
+    },
+    Paragraph {
+        spans: Vec<Span>,
+    },
+    Code {
+        text: String,
+    },
+    Quote {
+        paragraphs: Vec<Vec<Span>>,
+    },
+    List {
+        ordered: bool,
+        items: Vec<Item>,
+    },
     Rule,
-    Image { grant: String, alt: String },
+    Image {
+        grant: String,
+        alt: String,
+    },
+    /// Home lets the person choose one file for the app.
+    FilePicker(Control),
+    /// A PNG, JPEG or WebP picture of at most 12 KiB, from a file the app has
+    /// read. A normal photo is larger, and Home refuses it. One per screen.
+    Picture {
+        grant: String,
+        alt: String,
+    },
     Button(Control),
     Composer(Control),
-    Choice { control: Control, state: Choice },
-    Tabs { tabs: Vec<Tab> },
+    Choice {
+        control: Control,
+        state: Choice,
+    },
+    Tabs {
+        tabs: Vec<Tab>,
+    },
     ModalConfirm(Confirmation),
     Table(Table),
     Card(Card),
     StatusBadge(StatusBadge),
+}
+
+/// Whether Home shows these bytes as a [`Block::Picture`]: a PNG, JPEG or WebP
+/// file of at most 12 KiB.
+pub fn fits_as_picture(bytes: &[u8]) -> bool {
+    is_image(bytes) && bytes.len() <= MAX_PICTURE_BYTES
 }
 
 #[derive(Default)]
@@ -90,6 +124,7 @@ struct Counts {
     paragraphs: usize,
     text: usize,
     actions: HashSet<String>,
+    picture: bool,
 }
 
 fn add(slot: &mut usize, n: usize, max: usize, unit: &str) -> Result<(), String> {
@@ -194,7 +229,9 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
             | Block::ModalConfirm(_)
             | Block::Table(_)
             | Block::Card(_)
-            | Block::StatusBadge(_) => {
+            | Block::StatusBadge(_)
+            | Block::FilePicker(_)
+            | Block::Picture { .. } => {
                 return Err("a nested block stays in the nested set".to_string());
             }
             _ => {}
@@ -243,14 +280,19 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
             Ok(())
         }
         Block::Rule => Ok(()),
-        Block::Image { grant, alt } => {
+        Block::Picture { .. } if std::mem::replace(&mut counts.picture, true) => {
+            Err("a document has at most one picture".to_string())
+        }
+        Block::Image { grant, alt } | Block::Picture { grant, alt } => {
             if grant.is_empty() {
                 return Err("a control names a grant".to_string());
             }
             text(grant, counts)?;
             text(alt, counts)
         }
-        Block::Button(body) | Block::Composer(body) => control(body, counts),
+        Block::Button(body) | Block::Composer(body) | Block::FilePicker(body) => {
+            control(body, counts)
+        }
         Block::Choice {
             control: body,
             state,
@@ -336,6 +378,20 @@ impl Document {
     /// A text field. Sending it gives [`Event::TextSubmitted`](crate::Event).
     pub fn text_field(&mut self, action: &str, label: &str) -> Result<(), String> {
         self.push(Block::Composer(Control::new(action, label)))
+    }
+
+    /// A button that lets the person choose one file for the app. The answer is
+    /// [`Event::FilePicked`](crate::Event) or [`Event::Cancelled`](crate::Event).
+    /// The app's `asks` name the folders it may be given files from.
+    pub fn file_picker(&mut self, action: &str, label: &str) -> Result<(), String> {
+        self.push(Block::FilePicker(Control::new(action, label)))
+    }
+
+    /// The picture in a file the app has read. Ask [`fits_as_picture`] first:
+    /// Home refuses the whole screen otherwise.
+    pub fn picture(&mut self, grant: &str, alt: &str) -> Result<(), String> {
+        let (grant, alt) = (grant.into(), alt.into());
+        self.push(Block::Picture { grant, alt })
     }
 
     pub fn blocks(&self) -> &[Block] {
@@ -495,6 +551,26 @@ mod tests {
             vec!["c".into()],
             vec![vec!["\u{1}".into()]],
         )));
+    }
+
+    #[test]
+    fn a_screen_has_one_picture_from_a_small_picture_file() {
+        let png = |size| [&b"\x89PNG\r\n\x1a\n"[..], &vec![0; size - 8]].concat();
+        assert!(fits_as_picture(&png(MAX_PICTURE_BYTES)));
+        assert!(!fits_as_picture(&png(MAX_PICTURE_BYTES + 1)));
+        assert!(!fits_as_picture(b"<svg/>"));
+        let mut doc = Document::new();
+        doc.file_picker("choose", "Choose a file").unwrap();
+        assert!(doc.picture("", "nothing").is_err());
+        doc.picture("shared-file:1", "one").unwrap();
+        assert!(doc.picture("shared-file:2", "two").is_err());
+        for block in &doc.blocks {
+            let items = vec![Item::Blocks(vec![block.clone()])];
+            fail(Block::List {
+                ordered: false,
+                items,
+            });
+        }
     }
 
     #[test]

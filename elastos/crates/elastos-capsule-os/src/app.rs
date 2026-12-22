@@ -30,7 +30,17 @@ pub enum Event {
         action: String,
         option: String,
     },
-    /// Home took a permission back; the id is no longer good for a call.
+    /// The person chose a file for the app. `grant` is a name for that one
+    /// file and is good for [`Bus::read_bytes`] and for a picture. It never
+    /// says what the file is called or where it is kept.
+    FilePicked {
+        action: String,
+        grant: String,
+    },
+    /// The person closed the list of files without a choice.
+    Cancelled(String),
+    /// Home took a permission back; the id is no longer good for a call. A
+    /// shared file ends so when the person who shared it signs out.
     GrantRevoked(String),
     /// Bytes Home sends at the start, such as the item to open.
     Message(Vec<u8>),
@@ -137,6 +147,52 @@ mod tests {
         assert_eq!(host.presented().len(), 3);
         assert_eq!(app.note, "ab\n");
         assert_eq!(app.saved, b"saved part");
+    }
+
+    #[derive(Default)]
+    struct Viewer(Option<String>, Vec<u8>);
+
+    impl App for Viewer {
+        fn screen(&self) -> Result<Document, String> {
+            let mut page = Document::new();
+            page.file_picker("choose", "Choose a file")?;
+            if let Some(grant) = &self.0 {
+                page.picture(grant, "The picture you chose")?;
+            }
+            Ok(page)
+        }
+
+        async fn on_event<B: Bus>(&mut self, event: Event, bus: &mut B) -> Result<(), HostError> {
+            match event {
+                Event::FilePicked { grant, .. } => {
+                    self.1 = bus.read_bytes(&grant, 8).await?;
+                    self.0 = Some(grant);
+                }
+                Event::Cancelled(_) | Event::GrantRevoked(_) => self.0 = None,
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_app_shows_a_file_it_was_handed_until_the_right_ends() {
+        let mut host = FakeHost::new();
+        host.bytes = b"picture".to_vec();
+        let grant = host.hand_over_a_file();
+        let mut app = Viewer::default();
+        let events = vec![
+            Event::Cancelled("choose".into()),
+            Event::FilePicked {
+                action: "choose".into(),
+                grant: grant.clone(),
+            },
+            Event::GrantRevoked(grant),
+        ];
+        drive(run(&mut app, &mut host, &mut Script(events))).unwrap();
+        assert_eq!(app.1, b"picture");
+        let shown = host.presented().iter().map(|page| page.blocks().len());
+        assert_eq!(shown.collect::<Vec<_>>(), [1, 1, 2, 1]);
     }
 
     #[test]

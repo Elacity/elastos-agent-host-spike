@@ -192,9 +192,8 @@ pub struct Frame {
     pub nodes: Vec<Block>,
 }
 
-// One surface per frame. The largest encoded payload takes 16 KiB of the
-// existing 48 KiB frame answer budget.
-const MAX_MEDIA_BYTES: usize = 12 * 1024;
+// One surface per frame.
+const MAX_MEDIA_BYTES: usize = elastos_frame_rules::MAX_PICTURE_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Media {

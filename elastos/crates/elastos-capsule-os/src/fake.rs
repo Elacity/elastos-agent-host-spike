@@ -7,6 +7,7 @@ use elastos_frame_rules::action_refusal;
 
 use crate::host::{
     check_rooted_uri, check_utf8_text, Bus, Grant, HostError, IdentityContext, RuntimeInfo,
+    SHARED_FILE,
 };
 use crate::ui::Document;
 
@@ -32,6 +33,18 @@ impl FakeHost {
 
     pub fn grants(&self) -> &[Grant] {
         &self.grants
+    }
+
+    /// The person chose a file: the grant for an [`Event::FilePicked`](crate::Event).
+    pub fn hand_over_a_file(&mut self) -> String {
+        let id = format!("shared-file:{}", self.grants.len());
+        self.grants.push(Grant {
+            id: id.clone(),
+            resource: SHARED_FILE.into(),
+            actions: vec!["read".into()],
+            expires_at_ms: None,
+        });
+        id
     }
 
     pub fn presented(&self) -> &[Document] {

@@ -11,6 +11,9 @@ pub const MAX_DEPTH: usize = 2;
 pub const MAX_TEXT_BYTES: usize = 1000;
 pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 pub const MAX_ANSWER_BYTES: usize = 48 * 1024;
+/// The largest picture Home shows for an app. In base64 it takes 16 KiB of the
+/// answer above. A normal photo is larger.
+pub const MAX_PICTURE_BYTES: usize = 12 * 1024;
 pub const MAX_REVOKED: usize = 32;
 pub const MAX_QUOTE_PARAGRAPHS: usize = 32;
 pub const MAX_ROWS: usize = 32;

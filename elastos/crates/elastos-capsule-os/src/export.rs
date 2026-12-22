@@ -57,6 +57,10 @@ macro_rules! export_app {
                             BusEvent::SelectChanged((action, option)) => {
                                 Event::SelectChanged { action, option }
                             }
+                            BusEvent::FilePicked((action, grant)) => {
+                                Event::FilePicked { action, grant }
+                            }
+                            BusEvent::Cancelled(action) => Event::Cancelled(action),
                         });
                     }
                 }
@@ -87,14 +91,14 @@ macro_rules! export_app {
                     max_bytes: usize,
                 ) -> Result<Vec<u8>, HostError> {
                     let mut read = $crate::WholeRead::new(max_bytes)?;
+                    // A grant this run did not ask for is a file the person
+                    // handed over, or none at all. Home knows which.
                     let held = self.grants.iter().find(|(id, _)| id == grant);
-                    let (id, resource) = held
-                        .cloned()
-                        .ok_or_else(|| HostError::Denied("the grant is not held".into()))?;
+                    let resource = held.map_or($crate::SHARED_FILE, |(_, resource)| resource);
                     let request = InvokeRequest {
-                        resource,
+                        resource: resource.into(),
                         operation: "read".into(),
-                        grant: Some(id),
+                        grant: Some(grant.into()),
                         params: format!(r#"{{"max_bytes":{max_bytes}}}"#).into_bytes(),
                     };
                     let answer = providers::invoke(request, None).await;
@@ -153,6 +157,7 @@ macro_rules! export_app {
                     let who = identity::context();
                     $crate::IdentityContext {
                         principal: who.principal,
+                        principal_did: who.principal_did,
                         capsule: who.capsule,
                         session: who.session,
                         device: who.device,
@@ -229,6 +234,8 @@ macro_rules! export_app {
                     }
                     Block::Rule => ui::Block::Rule,
                     Block::Image { grant, alt } => ui::Block::Image(image(grant, alt)),
+                    Block::FilePicker(control) => ui::Block::FilePickerIntent(button(control)),
+                    Block::Picture { grant, alt } => ui::Block::MediaSurface(image(grant, alt)),
                     Block::Button(control) => ui::Block::Button(button(control)),
                     Block::Composer(control) => ui::Block::Composer(button(control)),
                     Block::Choice { control, state } => ui::Block::Choice(choice(control, state)),
@@ -289,7 +296,9 @@ macro_rules! export_app {
                     | Block::ModalConfirm(_)
                     | Block::Table(_)
                     | Block::Card(_)
-                    | Block::StatusBadge(_) => return None,
+                    | Block::StatusBadge(_)
+                    | Block::FilePicker(_)
+                    | Block::Picture { .. } => return None,
                 })
             }
 
