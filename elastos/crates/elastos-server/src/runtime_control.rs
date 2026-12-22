@@ -1561,11 +1561,22 @@ async fn ensure_managed_runtime(
                 RUNTIME_READY_TIMEOUT.as_secs()
             );
         };
-        if fits(&coords)? {
-            terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
+        // Another Runtime can have written these coordinates meanwhile. It may
+        // be used if it fits, but only one of our own is ever ended here.
+        let ours = own_managed_runtimes(data_dir, runtime_kind).contains(&coords.pid);
+        if coords.runtime_kind == runtime_kind && fits(&coords)? {
+            if ours {
+                terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
+            }
             drop(start_guard);
             return Ok(coords);
         }
+        anyhow::ensure!(
+            ours,
+            "another {} runtime (pid {}) answered while ours was starting",
+            surface_name,
+            coords.pid
+        );
         terminate_managed_chat_runtime(&coords, &coords_path).await?;
     }
 
@@ -1754,8 +1765,7 @@ async fn windows_refuses_managed_runtime_before_start() {
 }
 
 /// A Runtime of ours that was still starting is taken over only if it passes
-/// the comparison every other one passes. Here one of its helper programs has
-/// changed since it was started.
+/// the comparison every other one passes, and only one of ours is ever ended.
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
@@ -1766,9 +1776,31 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
     ) {
         return;
     }
-    let install = std::env::current_exe().unwrap();
-    for changed in [false, true] {
-        let fixture = crate::installed_release::tests::Fixture::bound_to(&install);
+    // This process has no Home of its own, whatever is installed here.
+    let empty = tempfile::tempdir().unwrap();
+    for name in ["HOME", "XDG_DATA_HOME", "ELASTOS_DATA_DIR", "PATH"] {
+        std::env::set_var(name, empty.path());
+    }
+    for name in [
+        "ELASTOS_CAPSULE_BIN_DIR",
+        "ELASTOS_LOCALHOST_PROVIDER_BIN",
+        "ELASTOS_DID_PROVIDER_BIN",
+    ] {
+        std::env::remove_var(name);
+    }
+    let install = crate::binaries::InstallableRuntime::of(&std::env::current_exe().unwrap());
+    let sleeping = |kind: &str| {
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .env("ELASTOS_RUNTIME_KIND", kind)
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    // Whose coordinates appear, and whether a helper program has changed since
+    // that one was started.
+    for (its_own, changed) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
         let data = fixture.data.clone();
         let allow = managed_home_allow_resources();
         let _published = publish_gateway_runtime_coords(
@@ -1789,16 +1821,16 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
         .unwrap();
         let owner = gateway_children::Owner::read(&data).unwrap();
         let coords_path = home_runtime_coord_path(&data);
-        let child = std::process::Command::new("/bin/sleep")
-            .arg("60")
-            .env("ELASTOS_RUNTIME_KIND", RUNTIME_KIND_MANAGED_HOME)
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let child = sleeping(RUNTIME_KIND_MANAGED_HOME);
         let mut child =
             gateway_children::StartingChild::new(child, Some(&owner), &coords_path).unwrap();
         child.ready();
-        let pid = child.child.id();
+        let mut other = sleeping("someone else's");
+        let pid = if its_own {
+            child.child.id()
+        } else {
+            other.id()
+        };
 
         let health = || async {
             Json(serde_json::json!({"status": "ok", "version": env!("ELASTOS_VERSION")}))
@@ -1840,25 +1872,32 @@ async fn a_runtime_found_starting_is_reused_only_if_it_still_fits() {
             std::fs::rename(partial, path).unwrap();
         });
         let found = ensure_managed_runtime(&data, RUNTIME_KIND_MANAGED_HOME, allow, "home").await;
-        written.await.unwrap();
+        written.abort();
         server.abort();
-        if changed {
+        match (its_own, changed) {
+            (_, false) => assert_eq!(found.unwrap().pid, pid),
             // It is ended, and Home goes on to start a new one. This Home has
             // no helper programs, so it says so instead.
-            let error = found.expect_err("an outdated Runtime was reused");
-            assert!(
-                error.to_string().contains("prerequisites not installed"),
-                "{error:#}"
-            );
-            assert!(
-                child.child.wait().unwrap().code().is_none(),
-                "ended by a signal"
-            );
-        } else {
-            assert_eq!(found.unwrap().pid, pid);
-            assert!(child.child.try_wait().unwrap().is_none());
-            child.child.kill().unwrap();
-            child.child.wait().unwrap();
+            (true, true) => {
+                let error = found.expect_err("an outdated Runtime was reused");
+                let said = error.to_string();
+                assert!(said.contains("prerequisites not installed"), "{error:#}");
+            }
+            (false, true) => {
+                let error = found.expect_err("an outdated Runtime was reused");
+                let said = error.to_string();
+                assert!(
+                    said.contains("answered while ours was starting"),
+                    "{error:#}"
+                );
+            }
+        }
+        let ended = child.child.try_wait().unwrap().is_some();
+        assert_eq!(ended, its_own && changed);
+        assert!(other.try_wait().unwrap().is_none(), "one that is not ours");
+        for child in [&mut child.child, &mut other] {
+            let _ = child.kill();
+            child.wait().unwrap();
         }
     }
 }

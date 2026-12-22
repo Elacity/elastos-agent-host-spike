@@ -255,8 +255,8 @@ async fn a_launch_makes_the_app_list_once_and_sees_every_change_to_it() {
 #[tokio::test]
 async fn only_a_local_component_frame_passes_a_refused_package_check() {
     // Signed for this very program, so that Home may start its app Runtime.
-    let mut home =
-        crate::installed_release::tests::Fixture::bound_to(&std::env::current_exe().unwrap());
+    let install = crate::binaries::InstallableRuntime::of(&std::env::current_exe().unwrap());
+    let mut home = crate::installed_release::tests::Fixture::bound_to(&install.path);
     let state = test_state_without_source_mode(&home.data);
     home.bind_components_with_records(true);
     let data = home.data.clone();

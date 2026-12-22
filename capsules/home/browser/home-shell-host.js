@@ -298,6 +298,7 @@ const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 // Each has the time the desktop itself waits, from the click on, and one that
 // still waits for its turn when the panel is closed is not sent.
 let v2Openings = 0;
+let v2Newest = 0;
 let v2Closings = 0;
 let v2LaunchTurn = Promise.resolve();
 const V2_LAUNCH_DEADLINE_MS = 30_000;
@@ -743,7 +744,10 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
   // the renewal of one, and Home's own shells.
   const panel = !renewHomeToken && ![HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID].includes(target) &&
     targetById(shellState.currentSummary, target)?.attach_kind !== "iframe";
-  const number = panel ? ++v2Openings : v2Openings;
+  // Each has a number of its own. One that is surely for the panel is the newest
+  // from here on; another becomes it when its answer turns out to be.
+  const number = ++v2Openings;
+  if (panel) v2Newest = number;
   const closings = v2Closings;
   if (panel) {
     const deadline = AbortSignal.timeout(V2_LAUNCH_DEADLINE_MS);
@@ -776,11 +780,12 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     launched?.attach_kind === "component" &&
     capsuleId &&
     !renewHomeToken &&
-    number === v2Openings &&
+    number >= v2Newest &&
     closings === v2Closings &&
     authorityCurrent() &&
     (!launched.launch_status || launched.launch_status === "launched")
   ) {
+    v2Newest = number;
     showV2App(capsuleId, typeof launched.opening === "string" ? launched.opening : "");
   }
   return launched;
