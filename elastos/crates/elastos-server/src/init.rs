@@ -269,15 +269,6 @@ fn has_wasm_target(sysroot: Option<&str>) -> bool {
 
 fn bus2_lock_text(name: &str) -> anyhow::Result<String> {
     let root = "\nname = \"elastos-bus-v2-conformance\"\n";
-    if BUS_V2_LOCK_TEMPLATE.matches(root).count() != 1 {
-        anyhow::bail!("Bus v2 Cargo.lock template must contain the conformance package name once");
-    }
-    let pinned = format!("\nname = \"{name}\"\n");
-    if BUS_V2_LOCK_TEMPLATE.contains(&pinned)
-        || matches!(name, "elastos-capsule-os" | "elastos-frame-rules")
-    {
-        anyhow::bail!("Capsule name '{name}' is already a package in the pinned Bus v2 Cargo.lock");
-    }
     // The app library's two crates come from lib/, so they have no source here.
     let alone = "version = \"0.1.0\"\ndependencies = [\n \"wit-bindgen\",\n]\n";
     let with_library =
@@ -287,11 +278,29 @@ fn bus2_lock_text(name: &str) -> anyhow::Result<String> {
          [[package]]\nname = \"elastos-frame-rules\"\nversion = \"0.1.0\"\n";
     let entry = format!("{root}{alone}");
     if BUS_V2_LOCK_TEMPLATE.matches(&entry).count() != 1 {
-        anyhow::bail!(
-            "Bus v2 Cargo.lock template must give the conformance package one dependency"
-        );
+        anyhow::bail!("Bus v2 Cargo.lock template must contain the conformance package once");
     }
-    Ok(BUS_V2_LOCK_TEMPLATE.replace(&entry, &format!("{pinned}{with_library}")))
+    let template = &BUS_V2_LOCK_TEMPLATE.replace(&entry, &format!("{root}{with_library}"));
+    let pinned = format!("\nname = \"{name}\"\n");
+    // Reserve the template root, the guest's bindings and any package
+    // with the generated app's exact name and version.
+    let mut lock = template.replace(root, &pinned);
+    for entry in template.split(&pinned).skip(1) {
+        let version = entry
+            .strip_prefix("version = \"")
+            .and_then(|s| s.split_once('"'))
+            .map(|(v, _)| v)
+            .ok_or_else(|| anyhow::anyhow!("Missing Bus v2 Cargo.lock version"))?;
+        if name == "wit-bindgen" || version == "0.1.0" {
+            anyhow::bail!(
+                "Capsule name '{name}' conflicts with a reserved Bus v2 Cargo.lock entry"
+            );
+        }
+        // Cargo --locked requires qualified references once a name has
+        // multiple versions. Already qualified references stay intact.
+        lock = lock.replace(&format!(" \"{name}\","), &format!(" \"{name} {version}\","));
+    }
+    Ok(lock)
 }
 
 fn write_component_capsule(dir: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
@@ -757,12 +766,55 @@ mod tests {
     }
 
     #[test]
-    fn bus2_scaffold_refuses_a_name_already_pinned_in_the_lock() {
+    fn auditmed_dependency_names_keep_their_pins() {
+        for name in ["log", "bytes", "syn", "anyhow"] {
+            let temp = tempfile::tempdir().unwrap();
+            let result = init_bus2_capsule_in(temp.path(), name);
+            assert!(result.is_ok(), "{name}: {result:?}");
+            let lock = std::fs::read_to_string(temp.path().join(name).join("Cargo.lock")).unwrap();
+            let mut expected: toml::Value = toml::from_str(BUS_V2_LOCK_TEMPLATE).unwrap();
+            let packages = expected["package"].as_array_mut().unwrap();
+            let version = packages
+                .iter()
+                .find(|p| p["name"].as_str() == Some(name))
+                .map(|p| p["version"].as_str().unwrap().to_owned());
+            for p in packages.iter_mut() {
+                if p.get("source").is_none() {
+                    p["name"] = name.into();
+                }
+                if let Some(deps) = p.get_mut("dependencies") {
+                    for dep in deps.as_array_mut().unwrap() {
+                        if dep.as_str() == Some(name) {
+                            *dep = format!("{name} {}", version.as_ref().unwrap()).into();
+                        }
+                    }
+                }
+            }
+            // The app library comes with the project, so its crates have no source.
+            let library: toml::Value = toml::from_str(
+                "[[package]]\nname = \"elastos-capsule-os\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\"elastos-frame-rules\"]\n\
+                 [[package]]\nname = \"elastos-frame-rules\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            let root = packages.iter().position(|p| p.get("source").is_none());
+            let root = root.unwrap();
+            let deps = packages[root]["dependencies"].as_array_mut().unwrap();
+            deps.insert(0, "elastos-capsule-os".into());
+            for (at, package) in library["package"].as_array().unwrap().iter().enumerate() {
+                packages.insert(root + 1 + at, package.clone());
+            }
+            assert_eq!(toml::from_str::<toml::Value>(&lock).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn auditmed_bus2_refuses_collisions_before_writing() {
         for name in [
-            "log",
-            "wit-bindgen",
-            "anyhow",
             "elastos-bus-v2-conformance",
+            "leb128fmt",
+            "wit-bindgen",
+            // The crates of the app library, which every new project brings.
             "elastos-capsule-os",
             "elastos-frame-rules",
         ] {
@@ -770,9 +822,9 @@ mod tests {
             let error = init_component_capsule_in(temp.path(), name, true)
                 .unwrap_err()
                 .to_string();
-            assert!(
-                error.contains(name) && error.contains("Cargo.lock"),
-                "{name}: {error}"
+            assert_eq!(
+                error,
+                format!("Capsule name '{name}' conflicts with a reserved Bus v2 Cargo.lock entry")
             );
             assert!(
                 !temp.path().join(name).exists(),
