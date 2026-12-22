@@ -1062,9 +1062,31 @@ fn compiler_mentions(
                 *found.entry(key).or_default() += 1;
             }
         }
-        if code.contains("wasmtime") && !ENGINE_FILES.contains(&file.as_str()) {
-            let key = (file.clone(), String::new(), "wasmtime".to_string());
-            found.insert(key, 1);
+        if !ENGINE_FILES.contains(&file.as_str()) {
+            if code.contains("wasmtime") {
+                let key = (file.clone(), String::new(), "wasmtime".to_string());
+                found.insert(key, 1);
+            }
+            continue;
+        }
+        // A file that may name the engine must not give its compiler another name.
+        for name in ["Component", "Module"] {
+            for (at, _) in code.match_indices(name) {
+                let (before, after) = (&code[..at], &code[at + name.len()..]);
+                if before.ends_with(word) || after.starts_with(word) {
+                    continue;
+                }
+                let path = before.trim_end_matches(|c| word(c) || c == ':');
+                let next = after.trim_start();
+                let alias = path.trim_end().ends_with('=') && next.starts_with(';');
+                let boxed = next.strip_prefix('>');
+                let boxed = boxed.is_some_and(|next| next.trim_start().starts_with("::"));
+                if alias || boxed || next.starts_with("as ") {
+                    let label = format!("{name} under another name");
+                    let key = (file.clone(), enclosing_fn(&code, at), label);
+                    *found.entry(key).or_default() += 1;
+                }
+            }
         }
     }
     found
@@ -1133,6 +1155,30 @@ fn an_added_way_to_a_compiler_is_found() {
         ),
         ("worker_load_home.rs", "compile(h, w, n, s, m, e);"),
         ("worker_load_home.rs", "spawn(h, w, b, None);"),
+        (
+            "../../elastos-compute/src/providers/component/worker.rs",
+            "use wasmtime::component::Component as C; C::new(&e, b);",
+        ),
+        (
+            "../../elastos-compute/src/providers/component/worker.rs",
+            "type C = wasmtime::component::Component; C::new(&e, b);",
+        ),
+        (
+            "../../elastos-compute/src/providers/component/worker.rs",
+            "<Component>::new(&e, b);",
+        ),
+        (
+            "../../elastos-compute/src/providers/module_instantiate.rs",
+            "use wasmtime::Module as M; M::new(&e, b);",
+        ),
+        (
+            "../../elastos-component-worker/src/load.rs",
+            "compile_app(b, m);",
+        ),
+        (
+            "../../elastos-component-worker/src/resident.rs",
+            "compile_app(b, m);",
+        ),
         (
             "../../elastos-component-worker/src/main.rs",
             "compile_app(b, m);",

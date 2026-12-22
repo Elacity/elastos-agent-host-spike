@@ -42,7 +42,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | KIT-2 gives a starting app its checked parts | wired `set_module_bundle` at `elastos/crates/elastos-server/src/runtime.rs:6125` | Yes. A start by CID uses `runtime.rs:7138`. |
 | APP-4 routes standalone preview approvals through the gateway Inbox | wired `preview_inbox` at `elastos/crates/elastos-server/src/main.rs:1623` | Yes. The CLI checks Unix support at `main.rs:1620,2336`. |
 | APP-4 validates dependency pins in the manifest | wired `validate_pins` at `elastos/crates/elastos-common/src/manifest.rs:1015` | Yes |
-| NS-1 recognizes local service names during bundle admission | wired `parse_local_service_uri` at `elastos/crates/elastos-server/src/bundle_admission.rs:3373` | Yes |
+| NS-1 recognizes local service names during bundle admission | wired `parse_local_service_uri` at `elastos/crates/elastos-server/src/bundle_admission.rs:3384` | Yes |
 | NS-1 uses the same local service name for grants and dispatch | wired `canonical_resource_name` at `elastos/crates/elastos-server/src/resource_bridge.rs:3858` | Yes. An old `elastos://` name of a local service becomes its `localhost://` name there. |
 | BUS-1 checks interface pins in the common manifest parser | wired `validate_modular_wit_interfaces` at `elastos/crates/elastos-common/src/manifest.rs:1312` | Yes |
 | BUS-1 links an app to the interfaces it pins | wired `prepare` at `elastos/crates/elastos-compute/src/providers/component/worker.rs:315` | Yes, in the app's worker. Admission checks the same pins first. |
