@@ -481,8 +481,7 @@ esac
         """A program that crashes, ends early, cannot read a file or cannot start has not refused anything."""
         helpers = (SOURCE / "path-02-app-install.py").read_text().split("\nwith Case(")[0]
         differs = "installed folder differs from the signed capsule record bundle CID for"
-        kubo = {"bin/kubo": "Error: kubo was refused: /h/bin/kubo differs from the executable extracted from its signed "
-                            "archive",
+        kubo = {"bin/kubo": "Error: kubo was refused: provider executable differs from verified release checksum",
                 "capsules/kubo/ipfs": f"Error: kubo was refused: bundle_cid_mismatch: {differs} kubo: record a",
                 "bin/ipfs-provider": "installed component 'ipfs-provider' at /h failed checksum verification against /c"}
         # What the command answers for a changed file: (how it ended, what it said). None is Home's own refusal.
@@ -515,8 +514,11 @@ esac
                 ("panic", "Skipping {name}: {words}\npanicked at x", "FAIL"),
                 ("started all the same", "{start} /h\nSkipping {name}: {words}", "FAIL"),
                 ("another file's refusal", "Skipping {name}: {other}", "FAIL")):
-            for opens in (True, False):
-                with self.subTest(f"provider: {name}, app opens: {opens}"):
+            # One file at a time; the others are refused as they should be.
+            for broken, opens in ((file, opens) for opens in (True, False) for file in (
+                    "bin/did-provider", "capsules/did-provider/capsule.json", "bin/wallet-provider",
+                    "capsules/wallet-provider/capsule.json")):
+                with self.subTest(f"provider: {name}, {broken}, app opens: {opens}"):
                     self.assertEqual(self.one(helpers + RAN + f"""home, says = c.homes[0], {says!r}
   for name in SECOND:
       for file, text in ((f"bin/{{name}}", "the file"), (f"capsules/{{name}}/capsule.json", '{{"description": "it"}}')):
@@ -527,23 +529,36 @@ esac
       runtime = own = ""
       home.opens = True
       for name, line in SECOND.items():
-          program = (home.data / "bin" / name).read_text() != "the file"
-          manifest = "it" not in (home.data / "capsules" / name / "capsule.json").read_text()
-          words = ({checksum!r} if program else {record!r}).replace("{{name}}", name)
-          other = ({record!r} if program else {checksum!r}).replace("{{name}}", name)
-          if not program and not manifest: runtime += line + " /h\\n"; continue
-          told = (says or "Skipping {{name}}: {{words}}").replace("{{words}}", words).replace("{{other}}", other)
-          told = told.replace("{{start}}", line).replace("{{name}}", name) + "\\n"
-          home.opens = {opens}
-          runtime += told if {opens} or "{{start}}" in (says or "") else ""
-          own += "" if {opens} else "Runtime could not start the installed app error=" + told.split(": ", 1)[1]
-      (home.data / "logs/runtime.log").write_text(runtime if home.opens or "capsule from" in runtime and says else "")
+          files = {{f"bin/{{name}}": {checksum!r}, f"capsules/{{name}}/capsule.json": {record!r}}}
+          changed = [file for file in files if (home.data / file).read_text() not in ("the file", '{{"description": "it"}}')]
+          if not changed: runtime += line + " /h\\n"; continue
+          words, other = files.pop(changed[0]), files.popitem()[1]
+          here = changed[0] == {broken!r}
+          told = here and says or "Skipping {{name}}: {{words}}"
+          for mark, text in (("words", words), ("other", other), ("start", line), ("name", name)):
+              told = told.replace("{{" + mark + "}}", text)
+          home.opens = {opens} if here else changed[0] != "bin/did-provider"
+          if home.opens: runtime += told + "\\n"
+          else:
+              runtime = line + " /h\\n" if line in told else ""
+              own = "Runtime could not start the installed app error=" + told.split(": ", 1)[1] + "\\n"
+              break
+      (home.data / "logs/runtime.log").write_text(runtime)
       home.log.open("a").write(own)
   home.stop, home.start = (lambda: None), start
   home.post = lambda *_: type("Reply", (), dict(status=200, json=dict(capsule_id="a" if home.opens else None)))
   providers_of_the_second_process(home, "app")
   proven("refused")
 """, seconds=20)[0], state)
+
+    def test_the_refusals_of_path_2_are_the_words_of_the_product(self):
+        """When somebody rewords one, this fails at once, and not only the next installed run."""
+        text = (SOURCE / "path-02-app-install.py").read_text().split("\nwith Case(")[0]
+        words = subprocess.run([sys.executable, "-c", text + "\nprint(json.dumps(SAID_IN))"], check=True, text=True,
+                               capture_output=True, env=dict(os.environ, PYTHONPATH=str(SOURCE))).stdout
+        for sentence, file in json.loads(words).items():
+            with self.subTest(sentence):
+                self.assertIn(sentence, (HERE.parent / file).read_text(), f"{file} no longer says this")
 
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}

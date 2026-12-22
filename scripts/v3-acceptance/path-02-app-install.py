@@ -82,10 +82,24 @@ def changed_file(path):
     return lambda: write(kept)
 
 
+# Home's own words, and where the product says them. A test of the runner compares both, so that new words are noticed
+# at once.
+# Two more come with CC-4 and CORE-1 and are not on main yet: "could not start the installed app"
+# (gateway_home_runtime.rs) and "{name} was refused: {error}" (checked_executable.rs).
+CHECKSUM = "failed checksum verification against"
+RECORD = "bundle_cid_mismatch: installed folder differs from the signed capsule record bundle CID for"
+EXECUTABLE = "provider executable differs from verified release checksum"
+SECOND = {"did-provider": "did-provider capsule from", "wallet-provider": "wallet-provider v2 capsule from"}
+SERVER = "elastos/crates/elastos-server/src/"
+SAID_IN = {CHECKSUM: SERVER + "setup.rs", RECORD.split(": ", 1)[1]: SERVER + "bundle_admission.rs",
+           EXECUTABLE: "elastos/crates/elastos-runtime/src/provider/checked_executable.rs",
+           **{words + " {}": SERVER + "server_infra.rs" for words in SECOND.values()},
+           **{f"Skipping {name}: {{}}": SERVER + "server_infra.rs" for name in SECOND}}
+
+
 def refusal(name, file):
     """The words of Home's own check for this changed file. Any other way to end, such as a crash, is no refusal."""
-    return (rf"installed component '{name}' at .* failed checksum verification" if file.startswith("bin/") else
-            rf"bundle_cid_mismatch: installed folder differs from the signed capsule record bundle CID for {name}:")
+    return rf"installed component '{name}' at .* {CHECKSUM}" if file.startswith("bin/") else rf"{RECORD} {name}:"
 
 
 def stand_in_kubo(home, label):
@@ -163,7 +177,7 @@ def kubo_that_ran(home):
 
 
 KUBO_REFUSALS = {
-    "bin/kubo": r"kubo was refused: .*bin/kubo differs from the executable extracted from its signed archive",
+    "bin/kubo": f"kubo was refused: {EXECUTABLE}",
     "capsules/kubo/ipfs": rf"kubo was refused: .*{refusal('kubo', 'capsules/')}",
     "bin/ipfs-provider": refusal("ipfs-provider", "bin/")}
 
@@ -185,9 +199,6 @@ def programs_of_providers(home):
         assert ended == 1 and "panicked at" not in log and re.search(words, log), \
             f"with a changed {file} the command ended with {ended}, but not with Home's refusal: {said(log)}"
     signed_one_runs("after the files were put back")
-
-
-SECOND = {"did-provider": "did-provider capsule from", "wallet-provider": "wallet-provider v2 capsule from"}
 
 
 def second_process(home, app):
