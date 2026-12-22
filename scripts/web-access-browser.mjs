@@ -19,26 +19,44 @@ try {
   process.exit(1);
 }
 
-// A person can read these words: on screen, nothing over them, for a second in a row, in a page of this width.
+// Where these words are in their own document, or null while something hides them there. The element that holds the
+// words must itself be in front at their beginning, middle and end: words cut off by a parent do not count.
+const placeOf = ({ words, most }) => {
+  if (innerWidth > most) return null;
+  for (const node of document.querySelectorAll("body *")) {
+    if (node.children.length || node.textContent.trim() !== words || getComputedStyle(node).visibility !== "visible") continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const lines = [...range.getClientRects()].filter(({ width, height }) => width > 0 && height > 0);
+    const points = lines.flatMap(({ left, top, width, height }) => [0.02, 0.5, 0.98].map((part) => [left + width * part, top + height / 2]));
+    if (points.length && points.every(([x, y]) => document.elementFromPoint(x, y) === node)) return points;
+  }
+  return null;
+};
+
+// The same points seen from every page around the frame: nothing of Home's own may lie over the app.
+async function uncovered(frame, points) {
+  for (let inner = frame; inner.parentFrame(); inner = inner.parentFrame()) {
+    const element = await inner.frameElement();
+    points = await element.evaluate((node, points) => {
+      const { left, top } = node.getBoundingClientRect();
+      const moved = points.map(([x, y]) => [x + left + node.clientLeft, y + top + node.clientTop]);
+      return moved.every(([x, y]) => document.elementFromPoint(x, y) === node) ? moved : null;
+    }, points);
+    if (!points) return false;
+  }
+  return true;
+}
+
+// A person can read these words, for a second in a row, in a page of this width.
 async function readable(page, frame, words) {
   const { width: most } = page.viewportSize();
-  await frame.getByText(words).first().scrollIntoViewIfNeeded(wait);
   for (let tries = 0, steady = 0; steady < 5; tries += 1) {
     assert(tries < 300, `nobody could read "${words}" at a width of ${most}`);
+    await frame.getByText(words, { exact: true }).first().scrollIntoViewIfNeeded(wait);
     await page.waitForTimeout(200);
-    const seen = await frame.evaluate(({ words, most }) => innerWidth <= most
-      && [...document.querySelectorAll("body *")].some((node) => {
-        if (node.children.length || node.textContent.trim() !== words) return false;
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        const { left, top, width, height } = range.getBoundingClientRect();
-        return width > 0 && height > 0 && [0.02, 0.5, 0.98].every((part) => {
-          const front = document.elementFromPoint(left + width * part, top + height / 2);
-          return front !== null && (front === node || front.contains(node));
-        });
-      }), { words, most });
-    steady = seen ? steady + 1 : 0;
-    if (!seen) await frame.getByText(words).first().scrollIntoViewIfNeeded(wait);
+    const points = await frame.evaluate(placeOf, { words, most });
+    steady = points && await uncovered(frame, points) ? steady + 1 : 0;
   }
 }
 
@@ -89,12 +107,14 @@ try {
   await ask.locator("button").waitFor({ state: "visible", ...wait });
   const sentence = await ask.locator("p").innerText();
   for (const host of hosts) assert(sentence.includes(host), `the sentence leaves out ${host}: ${sentence}`);
+  await readable(page, frame, sentence);
   assert.equal(await frame.getByText(item).count(), 0, "the item is there before the owner allowed its address");
   await ask.locator("button").click(wait);
 
   const box = page.locator("#home-web-access");
   await box.waitFor({ state: "visible", ...wait });
   assert.deepEqual(await box.locator("li").allInnerTexts(), hosts, "Home's box lists other addresses");
+  for (const host of hosts) await readable(page, page.mainFrame(), host);
   if (picture) await page.screenshot({ path: `${picture}/home-asks.png` });
   await box.locator("#home-web-access-allow").click(wait);
 
@@ -104,6 +124,7 @@ try {
   console.log("PASS the item appears after Allow, at desktop size");
 
   await page.setViewportSize({ width: 390, height: 844 });
+  await shell.locator('body[data-form-factor="phone"]:not([data-stage-reset])').waitFor({ state: "attached", ...wait });
   await readable(page, frame, item);
   if (picture) await page.screenshot({ path: `${picture}/item-phone.png` });
   console.log("PASS the item is there at phone size");

@@ -1819,23 +1819,10 @@ impl ProviderBridge {
             )
         )
     ))]
-    pub(super) fn chain_generation(&self) -> u64 {
-        self.chain_resolver().unwrap().generation()
-    }
-
-    #[cfg(all(
-        test,
-        not(elastos_unsupported_os_check),
-        any(
-            target_os = "macos",
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )
-        )
-    ))]
-    pub(super) async fn end_chain_requests_of(&self, seen: u64) {
-        self.chain_resolver().unwrap().stop(self, seen).await;
+    pub(super) async fn chain_helper_pid(&self) -> Option<libc::pid_t> {
+        let live = self.chain_resolver()?.live()?;
+        let fork = live.fork.lock().await;
+        fork.as_ref().map(|child| child.pid().get())
     }
 
     #[cfg(all(
@@ -1886,11 +1873,12 @@ impl ProviderBridge {
         })
     }
 
-    /// Ends every chain request in progress, with its connection. The next
-    /// request starts a clean helper. Other helpers are left alone.
-    pub async fn end_chain_requests(&self) {
-        if let Some(resolver) = self.chain_resolver() {
-            resolver.stop(self, resolver.generation()).await;
+    /// Ends the request that `helper` noted, with its connection and any other
+    /// request of that helper. The next request starts a clean one. Other
+    /// providers' helpers are left alone.
+    pub async fn end_chain_requests(&self, helper: &super::chain_resolver::ChainHelper) {
+        if let (Some(resolver), Some(seen)) = (self.chain_resolver(), helper.generation()) {
+            resolver.stop(self, seen).await;
         }
     }
 
@@ -2885,6 +2873,7 @@ impl ProviderBridge {
             });
         };
         let (target, observed) = resolver.before(self, REQUEST_TIMEOUT).await?;
+        super::chain_resolver::ChainHelper::takes(observed);
         self.race_restart_during_dispatch().await?;
         Ok(ChainHop {
             observed,
@@ -3182,14 +3171,16 @@ impl ProviderBridge {
         self.shutdown_started
             .store(true, std::sync::atomic::Ordering::Release);
         let _shutdown = self.shutdown_lock.lock().await;
+        // First the helper that runs now: the one this bridge started may be
+        // ended, and marked so, long before it.
+        if let Some(resolver) = self.chain_resolver() {
+            resolver.shutdown_replacement().await;
+        }
         if self
             .shutdown_completed
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Ok(());
-        }
-        if let Some(resolver) = self.chain_resolver() {
-            resolver.shutdown_replacement().await;
         }
         #[cfg(unix)]
         self.helper_owner.lock().await.take();

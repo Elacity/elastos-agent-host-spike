@@ -331,6 +331,31 @@ struct Inputs {
     resolv: PathBuf,
 }
 
+tokio::task_local! {
+    static TAKEN_BY: ChainHelper;
+}
+
+/// Notes which helper takes a request, so that ending the request ends that
+/// helper and never one that was started since.
+#[derive(Clone, Default)]
+pub struct ChainHelper(Arc<std::sync::Mutex<Option<u64>>>);
+
+impl ChainHelper {
+    pub async fn note<T>(&self, request: impl std::future::Future<Output = T>) -> T {
+        TAKEN_BY.scope(self.clone(), request).await
+    }
+
+    pub(super) fn takes(generation: u64) {
+        let _ = TAKEN_BY.try_with(|helper| {
+            *helper.0.lock().unwrap_or_else(|err| err.into_inner()) = Some(generation);
+        });
+    }
+
+    pub(super) fn generation(&self) -> Option<u64> {
+        *self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
 pub(super) struct ChainResolver {
     inputs: Inputs,
     held: std::sync::Mutex<ResolverIdentity>,
@@ -533,11 +558,11 @@ impl ChainResolver {
         Ok(self.sampled())
     }
 
-    /// Ends every open chain request at once by ending the helper that holds
-    /// it, unless that helper is already another one than `seen`.
+    /// Ends every open chain request of helper `seen` at once by ending it. A
+    /// helper started since has none of them and goes on.
     pub(super) async fn stop(&self, host: &ProviderBridge, seen: u64) {
         let _lock = self.restart.lock().await;
-        if self.stopped.load(Ordering::Acquire) || self.generation() != seen {
+        if self.generation() != seen {
             return;
         }
         // Marked before it ends: from here every request starts a new helper.
@@ -776,6 +801,16 @@ mod tests {
         check_restart_progress(true).await;
     }
 
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     const REQUEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// A program check that hangs: the request ends at its own limit, and
@@ -1017,8 +1052,8 @@ mod tests {
     ))]
     mod restart {
         use super::super::{
-            set_resolv_override, BridgeError, CheckedExecutable, ProviderAuthority, ProviderBridge,
-            ProviderConfig, CHAIN_IS_OFF, CHAIN_RESOLVER_CHANGED,
+            set_resolv_override, BridgeError, ChainHelper, CheckedExecutable, ProviderAuthority,
+            ProviderBridge, ProviderConfig, CHAIN_IS_OFF, CHAIN_RESOLVER_CHANGED,
         };
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
@@ -1230,23 +1265,31 @@ mod tests {
             assert_eq!(named, [url]);
             assert!(started.bridge.chain_addresses(Some("other")).is_empty());
 
-            let bridge = Arc::clone(&started.bridge);
-            let open = tokio::spawn(async move {
-                bridge
-                    .send_raw(&serde_json::json!({"op":"block_number", "network":"slow"}))
-                    .await
-            });
+            let (first, late) = (ChainHelper::default(), ChainHelper::default());
+            let ask = |helper: &ChainHelper| {
+                let (bridge, helper) = (Arc::clone(&started.bridge), helper.clone());
+                let request = serde_json::json!({"op":"block_number", "network":"slow"});
+                tokio::spawn(async move { helper.note(bridge.send_raw(&request)).await })
+            };
+            let (open, second) = (ask(&first), ask(&late));
             let (mut held, _) = tokio::task::spawn_blocking(move || source.accept())
                 .await
                 .unwrap()
                 .unwrap();
             held.set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .unwrap();
-            tokio::join!(
-                started.bridge.end_chain_requests(),
-                started.bridge.end_chain_requests()
-            );
+            while late.generation().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // One that was never sent has no helper to end.
+            started
+                .bridge
+                .end_chain_requests(&ChainHelper::default())
+                .await;
+            assert!(!open.is_finished());
+            started.bridge.end_chain_requests(&first).await;
             assert!(open.await.unwrap().is_err());
+            assert!(second.await.unwrap().is_err());
             // The kernel closed the helper's connection: the read reaches its end.
             let ended = tokio::task::spawn_blocking(move || {
                 std::io::Read::read_to_end(&mut held, &mut Vec::new())
@@ -1254,18 +1297,26 @@ mod tests {
             ended.await.unwrap().unwrap();
             // Nothing runs now. The next request starts one helper for all.
             assert_eq!(started.bridge.chain_resolver_restarts(), 0);
-            let seen = started.bridge.chain_generation();
             let (after, same) = tokio::join!(networks(&started.bridge), networks(&started.bridge));
             let after = after.unwrap();
             assert_eq!(after["data"]["networks"][0]["id"], "slow", "{after}");
             assert_eq!(same.unwrap(), after);
             assert_eq!(started.bridge.chain_resolver_restarts(), 1);
-            // A removal that was decided before that start leaves it alone.
-            started.bridge.end_chain_requests_of(seen).await;
+            // The same removal reaches a second request late. Its helper is
+            // gone already, so the new one keeps running.
+            let running = started.bridge.chain_helper_pid().await.unwrap();
+            started.bridge.end_chain_requests(&late).await;
             assert_eq!(networks(&started.bridge).await.unwrap(), after);
+            assert_eq!(started.bridge.chain_helper_pid().await, Some(running));
             assert_eq!(started.bridge.chain_resolver_restarts(), 1);
             assert_eq!(started.bridge.chain_addresses(None).len(), 1);
+            // Shutdown ends the helper that runs now, not only the first one.
             started.bridge.shutdown().await.unwrap();
+            assert_eq!(unsafe { libc::kill(running, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
         }
 
         /// Two dispatches that both see one new identity start one helper.

@@ -282,11 +282,13 @@ def switch_media_on(home, allowed):
 def press_allow_in_a_browser(home, hosts):
     """The owner in Home's own page: reads the sentence, presses Allow, reads the box, uses the passkey, sees the item."""
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
-    module = os.environ.get("ELASTOS_PLAYWRIGHT_MODULE") or next(
-        (str(path) for path in (real / ".local/pw/node_modules/playwright-core/index.js",) if path.is_file()), None)
     node = shutil.which("node") or next((str(path) for path in (real / ".local/bin/node",) if path.is_file()), None)
-    if not module or not node:
-        raise NoResult("this machine has no browser for tests, so nobody pressed Allow")
+    if not node:
+        raise NoResult("this machine has no node, so nobody pressed Allow")
+    # The repository's own loader finds Playwright: where `scripts/test-behaviour.sh inputs` installs it, or where
+    # ELASTOS_PLAYWRIGHT_MODULE says.
+    names = ("ELASTOS_PLAYWRIGHT_MODULE", "BEHAVIOUR_INPUTS", "BROWSER_OPERATOR_PLAYWRIGHT_CORE", "RUNNER_TEMP", "BRAVE_BIN")
+    chosen = {name: os.environ[name] for name in names if name in os.environ}
     key = subprocess.run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in", str(home.passkey.path)],
                          check=True, capture_output=True).stdout
     home.passkey.count += 1000
@@ -296,7 +298,7 @@ def press_allow_in_a_browser(home, hosts):
     pictures.mkdir()
     # The passkey goes through standard input: a command line can be read by others.
     done = subprocess.run([node, str(ROOT / "scripts/web-access-browser.mjs"), home.origin, ITEM, str(pictures)],
-                          env=dict(home.env, HOME=str(real), ELASTOS_PLAYWRIGHT_MODULE=module),
+                          env=dict(home.env, HOME=str(real), **chosen),
                           input=json.dumps(owner), capture_output=True, text=True, timeout=600)
     home.passkey.count += 1000
     home.record(home.running, "Marketplace in a browser")

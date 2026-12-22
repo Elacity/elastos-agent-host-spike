@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use elastos_runtime::provider::dispatch::DispatchFence;
 use elastos_runtime::provider::{
-    bridge::ProviderBridge, CapsuleProvider, Provider, ProviderError, ResourceRequest,
+    bridge::ProviderBridge, CapsuleProvider, ChainHelper, Provider, ProviderError, ResourceRequest,
     ResourceResponse,
 };
 use serde_json::{json, Value};
@@ -20,6 +20,8 @@ use url::Url;
 use crate::carrier_www::{check_allowed, refusal_text, withdrawn};
 
 /// Requests the helper answers from its own settings, with no connection.
+/// `init` is not one of them on purpose: it can name new addresses, and those
+/// must reach this check first. Home sends its own before this check is made.
 const LOCAL_OPS: [&str; 4] = [
     "networks",
     "node_lifecycle",
@@ -135,14 +137,15 @@ impl OwnerAllowedChain {
             return Err(Some(url.clone()));
         }
         let (bridge, home) = (self.bridge.clone(), self.home.clone());
+        let helper = ChainHelper::default();
         let request = async move {
             tokio::select! {
                 biased;
                 url = withdrawn(&home, &urls) => {
-                    bridge.end_chain_requests().await;
+                    bridge.end_chain_requests(&helper).await;
                     Err(Some(url))
                 }
-                answer = send => Ok(answer),
+                answer = helper.note(send) => Ok(answer),
             }
         };
         tokio::spawn(request.in_current_span())
