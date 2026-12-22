@@ -90,7 +90,7 @@ def build_documents(home):
     """Documents from this source, built the way setup builds it."""
     source, name = ROOT / "capsules/documents", "documents.component.wasm"
     built = subprocess.run(["bash", str(ROOT / "scripts/build-component-capsule.sh"), str(source)],
-                           capture_output=True, text=True, timeout=900)
+                           env=home.env, cwd=ROOT, capture_output=True, text=True, timeout=900)
     if built.returncode:
         raise NoResult(f"Documents could not be built for this test: {built.stderr[-300:]}")
     shutil.copy2(source / name, home.data / "capsules/documents" / name)
