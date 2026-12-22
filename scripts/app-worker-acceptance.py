@@ -147,31 +147,7 @@ class InstalledHome(unittest.TestCase):
         self.attach("runtime-coords.json")
 
     def open_home(self):
-        """Home as a person runs it: the gateway owns the data folder, so
-        `elastos home` starts a child Runtime with a data folder of its own."""
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        log = open(self.home / "gateway.log", "wb")
-        self.addCleanup(log.close)
-        gateway = subprocess.Popen(
-            [str(self.runtime), "gateway", "--addr", f"127.0.0.1:{port}"], env=self.environment(),
-            cwd=self.home, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True)
-        self.addCleanup(self.end, gateway)
-
-        def healthy():
-            self.assertIsNone(gateway.poll(), (self.home / "gateway.log").read_text(errors="replace")[-3000:])
-            try:
-                self.api, self.token = f"http://127.0.0.1:{port}", None
-                return self.http("GET", "/healthz")[0] == 200
-            except OSError:
-                return False
-
-        until("the gateway", healthy, 120)
-        self.open_home_again()
-
-    def open_home_again(self):
+        """`elastos home` in a terminal. It starts a child Runtime for its apps."""
         ours, theirs = pty.openpty()
         self.addCleanup(os.close, ours)
         self.host = subprocess.Popen(
@@ -193,8 +169,6 @@ class InstalledHome(unittest.TestCase):
         self.attach("home-runtime-coords.json")
         self.addCleanup(self.end_child, self.child)
         self.assertNotEqual(self.child, self.host.pid)
-        share = self.data.relative_to(self.home)
-        self.child_data = self.data / "managed-runtimes/home/home" / share
 
     @staticmethod
     def end_child(pid):
@@ -384,10 +358,10 @@ class InstalledHome(unittest.TestCase):
         self.host.wait()
         until("the last worker to end", lambda: all(row[0] != last for row in processes()), 10)
 
-    def test_homes_child_runtime_runs_an_app_in_its_own_process(self):
+    def test_an_app_opened_from_home_runs_in_its_own_process(self):
+        # Under `elastos gateway` the child has a data folder of its own. That
+        # needs a signed-in person: documents-typed-frame-installed-smoke.mjs.
         self.open_home()
-        worker = self.child_data / "bin" / WORKER
-        self.assertEqual(hashlib.sha256(worker.read_bytes()).hexdigest(), self.worker_digest)
         status, opened = self.launch()
         self.assertEqual(status, 200, f"{opened} {self.log()}")
         self.running(opened["id"])
@@ -396,28 +370,6 @@ class InstalledHome(unittest.TestCase):
         self.assert_key_free(pid, self.workers()[pid])
         self.assert_no_guest_here()
         self.one_loss_ends_one_app(opened["id"], pid)
-        # The child starts its own copy. Without it, no other one is used.
-        worker.unlink()
-        self.refused()
-
-    def test_a_repaired_worker_reaches_a_home_that_is_already_open(self):
-        """The refusal says to run `elastos setup`. Setup replaces the file in
-        this data folder; the next open must then be enough."""
-        installed = self.data / "bin" / WORKER
-        saved = installed.read_bytes()
-        installed.unlink()
-        self.open_home()
-        self.refused()
-        without = self.child
-        installed.write_bytes(saved)
-        installed.chmod(0o700)
-        self.end_host()
-        self.open_home_again()
-        self.assertNotEqual(self.child, without, "the child Runtime without a worker was kept")
-        status, opened = self.launch()
-        self.assertEqual(status, 200, f"{opened} {self.log()}")
-        self.running(opened["id"])
-        self.assertEqual(len(self.workers()), 1, self.family())
 
     def refused(self, why=""):
         status, reply = self.launch()

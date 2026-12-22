@@ -2,7 +2,7 @@
 // Candidate source-home installation; real Home, Bus guest, provider and keyboard.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
@@ -317,6 +317,19 @@ try {
     await guestPage.locator("#home-v2-frame").getByRole("button", { name: "Outline", exact: true }).click();
     assert.equal((await guestPress).status(), 204);
     await guestPage.locator("#home-v2-frame").getByText("Document outline", { exact: true }).waitFor();
+    // Without the worker an open is refused, and nothing runs the app instead.
+    // Put back, as `elastos setup` does, the next open of this same Home works.
+    const installed = join(data, "bin", worker);
+    renameSync(installed, `${installed}.away`);
+    const refused = await launch("documents", { uri: spacedUri });
+    assert.equal(refused.launch_status, "failed");
+    assert(JSON.stringify(refused).includes("app_worker_unavailable"), JSON.stringify(refused));
+    assert.deepEqual(appWorkers(), []);
+    renameSync(`${installed}.away`, installed);
+    const repaired = await launch("documents", { uri: spacedUri });
+    assert.equal(repaired.launch_status, "launched", JSON.stringify(repaired));
+    await page.locator('#home-v2-frame[data-app="documents"]').getByText("New File", { exact: true }).waitFor({ timeout: 60000 });
+    assert.equal(appWorkers().length, 1);
   } finally {
     await guestContext.close();
   }
