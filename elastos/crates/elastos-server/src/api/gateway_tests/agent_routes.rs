@@ -36,11 +36,8 @@ async fn call(app: &Router, path: &str, token: &str, body: Option<Value>) -> (St
 }
 
 /// The owner turns agents on, with the passkey.
-pub(super) async fn turn_on(
-    app: &Router,
-    data_dir: &std::path::Path,
-    token: &str,
-) -> (StatusCode, String) {
+#[cfg(feature = "prototype-agents")]
+async fn turn_on(app: &Router, data_dir: &std::path::Path, token: &str) -> (StatusCode, String) {
     let proof = step_up_token_for_app_context(
         data_dir,
         SYSTEM_CAPSULE_ID,
@@ -1585,7 +1582,7 @@ mod on {
 
         let created = agents_create(state(), headers.clone(), body(create_body("request-2")));
         assert_eq!(answer(created.await).await, not_the_home);
-        let enabled = agents_enable(state(), headers.clone());
+        let enabled = agents_enable(state(), headers.clone(), Bytes::new());
         assert_eq!(answer(enabled.await).await, not_the_home);
         let disabled = agents_disable(state(), headers.clone());
         assert_eq!(answer(disabled.await).await, not_the_home);
