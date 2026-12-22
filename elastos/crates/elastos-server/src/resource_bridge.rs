@@ -837,19 +837,16 @@ fn instance_has_ended(ctx: &BridgeContext) -> bool {
         .is_some_and(|flag| flag.requested.load(Ordering::Acquire))
 }
 
-/// The call in `dispatch`. The bridge adds fields of its own to a request, so
-/// only the three fields of a message are read. None of them names a sender.
+/// The call in `dispatch`. The bridge adds its own `op` to a request. Any
+/// other field that is not part of a message refuses it, a sender among them.
 fn app_message_call(
     dispatch: &ResourceInvokeDispatch,
 ) -> Option<crate::collaboration_direct_messages::app_inbox::AppCall> {
     use crate::collaboration_direct_messages::app_inbox::AppCall;
-    let request = &dispatch.request;
+    let mut request = dispatch.request.clone();
+    request.as_object_mut()?.remove("op");
     match dispatch.operation.as_str() {
-        "send" => serde_json::from_value(serde_json::json!({
-            "to": request["to"], "body": request["body"], "attachments": request["attachments"],
-        }))
-        .ok()
-        .map(AppCall::Send),
+        "send" => serde_json::from_value(request).ok().map(AppCall::Send),
         "next_event" => Some(AppCall::NextEvent {}),
         _ => None,
     }
@@ -8655,8 +8652,8 @@ pub(crate) mod tests {
         assert!(!is_runtime_control_request("request_capability"));
     }
 
-    /// The bridge adds `op` to the body. A message still arrives whole, and
-    /// a sender that the app names is not passed on.
+    /// The bridge adds `op` to the body, and a message still arrives whole.
+    /// Any other field refuses it, a sender that the app names among them.
     #[test]
     fn an_apps_message_survives_the_bridges_own_fields() {
         let request = |body: serde_json::Value| {
@@ -8670,11 +8667,13 @@ pub(crate) mod tests {
                 .map(|call| serde_json::to_value(call).unwrap())
         };
         let message = serde_json::json!({"to": "p", "body": "hi", "attachments": []});
-        let mut named = message.clone();
-        named["from"] = "person:b".into();
+        for extra in ["from", "principal_id", "anything"] {
+            let mut named = message.clone();
+            named[extra] = "person:b".into();
+            assert_eq!(call(named), None, "{extra}");
+        }
         let expected = Some(serde_json::json!({"send": message}));
         assert_eq!(call(message), expected);
-        assert_eq!(call(named), expected);
         assert_eq!(call(serde_json::json!({"to": "p", "body": "hi"})), None);
     }
 

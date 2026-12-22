@@ -255,6 +255,20 @@ fn check_imports(
 ) -> std::result::Result<(), String> {
     let mut depth = 0usize;
     let mut lifecycle = false;
+    // A pinned app has the same builtins under its own lifecycle's name.
+    let builtins: Vec<(&str, &str)> = match (v2, modular) {
+        (false, _) => Vec::new(),
+        (true, false) => ALLOWED_V2_CORE_BUILTINS.to_vec(),
+        (true, true) => ALLOWED_V2_CORE_BUILTINS
+            .iter()
+            .map(|&(module, name)| match module {
+                "[export]elastos:bus/lifecycle@2.0.0" => {
+                    ("[export]elastos:core/lifecycle@0.1.0", name)
+                }
+                _ => (module, name),
+            })
+            .collect(),
+    };
     let mut saw_root_header = false;
     let mut functions: u32 = 0;
     let mut canonical_functions: u32 = 0;
@@ -360,8 +374,7 @@ fn check_imports(
                     let import = import.map_err(|err| {
                         format!("failed to parse component core import section: {err}")
                     })?;
-                    let builtins = if v2 { ALLOWED_V2_CORE_BUILTINS } else { &[] };
-                    validate_core_import(import.module, import.name, allowed, builtins, modular)?;
+                    validate_core_import(import.module, import.name, allowed, &builtins)?;
                 }
             }
             Payload::CustomSection(section) if section.name() == MODULE_RECORD_SECTION => {
@@ -391,7 +404,6 @@ fn validate_core_import(
     name: &str,
     allowed: &[&str],
     builtins: &[(&str, &str)],
-    modular: bool,
 ) -> std::result::Result<(), String> {
     let lower = format!("{module}::{name}").to_ascii_lowercase();
     if FORBIDDEN_AUTHORITY_MARKERS
@@ -403,13 +415,10 @@ fn validate_core_import(
         ));
     }
 
-    if builtins.iter().any(|&(builtin, function)| {
-        let expected = match (modular, builtin) {
-            (true, "[export]elastos:bus/lifecycle@2.0.0") => "[export]elastos:core/lifecycle@0.1.0",
-            _ => builtin,
-        };
-        expected == module && function == name
-    }) {
+    if builtins
+        .iter()
+        .any(|(builtin_module, builtin_name)| *builtin_module == module && *builtin_name == name)
+    {
         return Ok(());
     }
     if allowed.contains(&module) {

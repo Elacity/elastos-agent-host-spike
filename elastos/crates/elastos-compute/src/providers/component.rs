@@ -5376,11 +5376,9 @@ impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
         let (opened, bucket, pending) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
-            let pending = if to.trim().is_empty() {
-                Err(V2MessagingError::Rejected(
-                    "recipient identity is required".into(),
-                ))
-            } else if body.len() > V2_MESSAGING_BODY_MAX {
+            // Home refuses every name that is no verified contact in the same
+            // words, an empty one too.
+            let pending = if body.len() > V2_MESSAGING_BODY_MAX {
                 Err(V2MessagingError::PayloadTooLarge(
                     "message body exceeds 32 KiB".into(),
                 ))
