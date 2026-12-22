@@ -6273,10 +6273,11 @@ mod tests {
             grants.hold("notes", "localhost://WebSpaces/Notes/*", "write");
         }
         assert!(state.may_read_attachments(&[]));
-        assert!(state.may_read_attachments(&[photo.clone()]));
+        let photo = std::slice::from_ref(&photo);
+        assert!(state.may_read_attachments(photo));
         assert!(!state.may_read_attachments(&[note]));
         state.grants.lock().unwrap().revoke("photos");
-        assert!(!state.may_read_attachments(&[photo]));
+        assert!(!state.may_read_attachments(photo));
     }
 
     /// Messaging links only under its own pin.
