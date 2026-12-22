@@ -1488,8 +1488,10 @@ function renderTargetLaunchError(targetId, error) {
   renderSystemErrorWindow({
     id: "shell-launch-error",
     title,
-    headline: `Could not open ${title}`,
-    copy: error?.userMessage || "The app did not start. Close this window and try again.",
+    headline: error?.launchUnconfirmed ? `${title} may be open` : `Could not open ${title}`,
+    copy: error?.launchUnconfirmed
+      ? "Home did not get a complete reply. Check your open apps before you try again."
+      : error?.userMessage || "The app did not start. Close this window and try again.",
     subjectLabel: "App",
     subjectValue: title,
     detail: "",
@@ -1909,6 +1911,16 @@ function launchFailureError(launched) {
     && detail.includes("documents launch requires a selected document")
   ) {
     error.userMessage = "Open a file from Library.";
+  } else if (launched.launch_status === "unconfirmed") {
+    error.launchUnconfirmed = true;
+  } else if (detail === "runtime_unavailable") {
+    error.userMessage = "Home could not reach Runtime. Open Home again.";
+  } else if (detail === "runtime_attach_failed") {
+    error.userMessage = "Home could not connect to the running Runtime. Open Home again.";
+  } else if (detail === "managed local runtime could not start") {
+    error.userMessage = "Home could not start Runtime. Open Home again.";
+  } else if (detail.startsWith("runtime launch failed (")) {
+    error.userMessage = "Runtime refused to open this app.";
   }
   return error;
 }
