@@ -315,12 +315,14 @@ def paid_path(home, chain):
         refused(home, broken, 403, denied, "a refusal before the program is read")
         one_check = chain.asked - count  # the questions of one rights check
         assert one_check == 2, f"one rights check asked {one_check} questions, not one to each server"
-        status, why, app = open_installed(home)
-        assert status == "failed" and "403" in why and denied in why and not app, \
-            f"the installed app for a person without the item: {status} {why} {app}"
+        # Home's page has its own words for each of these two names.
+        opened = open_installed(home)
+        assert opened == ("failed", "access_not_held", None), f"the icon for a person without the item: {opened}"
         chain.holders = {(holder.wallet, 7), (holder.wallet, 8)}
         chain.down = True
         refused(home, cid, 503, "the rights check is unavailable", "a chain that does not answer")
+        opened = open_installed(home)
+        assert opened == ("failed", "access_unchecked", None), f"the icon while the chain does not answer: {opened}"
         chain.down = False
         reply = home.launch(broken)
         assert reply.status == 400 and denied not in reply.text, f"the holder's broken app: {reply}"
@@ -407,16 +409,6 @@ def paid_path(home, chain):
         assert icon.open, f"the installed app did not accept its proof: {icon.why!r}"
         chain.holders = set()
         icon.press("again").locked(denied, "an item lost while the installed app runs")
-
-        def not_opened(code, what):
-            answer = home.ok("/api/apps/home/launch", {"target": INSTALLED, "query": {"home_origin": home.origin}})
-            shown = [answer.get(key) for key in ("launch_status", "launch_detail", "capsule_id")]
-            assert shown == ["failed", code, None], f"{what}: {answer}"
-        # Home's page has its own words for each of these.
-        not_opened("access_not_held", "the icon without the item")
-        chain.down = True
-        not_opened("access_unchecked", "the icon while the chain is down")
-        chain.down = False
 
         # 9. The holder has five wallets, the item is in the one Home asks about last, and the chain is slow. A check
         # takes about 76 seconds: once at each start, by CID and by icon, and once more for the app that asks itself.
