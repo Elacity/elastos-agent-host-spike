@@ -901,8 +901,9 @@ mod tests {
         // The same number, but the process that had it started at another time.
         let path = reused.record.clone().unwrap();
         let mut stale = read_record(&path).unwrap();
-        let (seconds, rest) = stale.process_start.split_at(1);
-        stale.process_start = format!("{}{rest}", if seconds == "1" { "2" } else { "1" });
+        let (seconds, rest) = stale.process_start["macos:".len()..].split_at(1);
+        let other = if seconds == "1" { "2" } else { "1" };
+        stale.process_start = format!("macos:{other}{rest}");
         std::fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
 
         let mut found = own_running(data, &home);
@@ -917,7 +918,17 @@ mod tests {
             RUNTIME_KIND_MANAGED_HOME,
             kept.child.id(),
         );
-        let ended = leftover.child.wait().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let ended = loop {
+            match leftover.child.try_wait().unwrap() {
+                Some(ended) => break ended,
+                None if std::time::Instant::now() < deadline => std::thread::yield_now(),
+                None => {
+                    leftover.child.kill().unwrap();
+                    panic!("the leftover was not stopped");
+                }
+            }
+        };
         assert_eq!(ended.signal(), Some(libc::SIGTERM));
         for child in [
             &mut kept.child,

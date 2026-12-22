@@ -187,7 +187,7 @@ async function openings() {
   close.focus = () => { if (!panel.hidden) doc.activeElement = close; };
   const settle = () => new Promise((resolve) => setTimeout(resolve, 2));
   const words = (item) => (item.textContent || "") + (item.children || []).map(words).join(" ");
-  const page = { panel, doc, close, launches: [], asked: [], pressed: [], status: { textContent: "" }, deadlines: [], person: "ann" };
+  const page = { panel, doc, close, targets: [{ target: "library", attach_kind: "iframe" }], launches: [], asked: [], pressed: [], status: { textContent: "" }, deadlines: [], person: "ann" };
   Object.assign(context, {
     launchedAppContexts: new Map(),
     HOME_GUI_SHELL_ID: "home-gui",
@@ -208,7 +208,7 @@ async function openings() {
       return page.pressAnswer || { ok: true, status: 204 };
     },
     // Documents may not be in the list yet; Library opens a window.
-    shellState: { currentSummary: { targets: [{ target: "library", attach_kind: "iframe" }] } },
+    shellState: { currentSummary: { targets: page.targets } },
     targetById: (summary, id) => summary.targets.find((entry) => entry.target === id) || null,
     createHomeAuthorityCheck: () => {
       const person = page.person;
@@ -454,6 +454,25 @@ opening("a late refusal of a press is not shown under the next document", async 
   await new Promise((resolve) => setTimeout(resolve, 2));
   assert.equal(page.status.textContent, "");
   assert.match(page.shows(), /third document/);
+});
+
+opening("an app that Home still listed as a window opens no closed or older panel", async (page) => {
+  // It became a panel app after the page read its list.
+  page.targets.push({ target: "documents", attach_kind: "iframe" });
+  await page.request("localhost://Users/self/two.md");
+  await page.started(1, "two");
+  assert.equal(page.panel.dataset.opening, "two", "nothing else happened: it opens");
+  await page.request("localhost://Users/self/three.md");
+  page.close.click();
+  await page.started(2, "three");
+  assert.equal(page.panel.hidden, true);
+  assert.equal(page.panel.dataset.opening, undefined);
+
+  await page.request("localhost://Users/self/four.md");
+  page.targets.length = 1;
+  await page.open("five");
+  await page.started(3, "four");
+  assert.equal(page.panel.dataset.opening, "five");
 });
 
 opening("a field in the request takes no document out of the order", async (page) => {
