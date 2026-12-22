@@ -137,6 +137,12 @@ fn with_host_tools(mut checked: CheckedExecutable, data: &Path) -> CheckedExecut
             checked = checked.with_companion(tool, program);
         }
     }
+    if checked.path().file_name() == Some(std::ffi::OsStr::new("media-provider")) {
+        for tool in ["ffmpeg", "ffprobe"] {
+            let program = crate::protected_content_runtime::imported_media_tool(data, tool);
+            checked = checked.with_companion(tool, program);
+        }
+    }
     checked
 }
 

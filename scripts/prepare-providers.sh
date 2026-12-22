@@ -56,7 +56,7 @@ CARGO_TARGET_DIR="$helpers" \
     --bin chain-provider \
     --target-dir "$helpers"
 # The installed admission tests (tests/shared_admission_routes.rs) start these.
-for name in did-provider wallet-provider ipfs-provider; do
+for name in did-provider wallet-provider ipfs-provider media-provider; do
   CARGO_TARGET_DIR="$helpers" \
     CARGO_BUILD_BUILD_DIR="$helpers/build" \
     cargo build --locked \

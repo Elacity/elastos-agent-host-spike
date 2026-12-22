@@ -5,6 +5,14 @@ const MEDIA_PROVIDER_CONFIG_FILE: &str = "protected-content/media-provider/confi
 pub(super) const MEDIA_PROVIDER_CONFIG_SCHEMA_V1: &str =
     "elastos.protected-content.media-provider-config/v1";
 
+/// The fingerprints of the two imported tools, beside the config. The config
+/// keeps its shape, so an earlier version of this Home still reads it.
+#[cfg(unix)]
+const MEDIA_TOOL_PINS_FILE: &str = "tools.sha256.json";
+
+#[cfg(unix)]
+const MEDIA_TOOL_PINS_SCHEMA_V1: &str = "elastos.protected-content.media-tool-pins/v1";
+
 const MEDIA_PROVIDER_OUTPUT_PROFILE_V1: &str = "browser_fmp4_h264_v1";
 
 const MAX_MEDIA_PROVIDER_CONFIG_BYTES: usize = 8 * 1024;
@@ -1834,6 +1842,88 @@ pub fn load_runtime_media_provider_bridge_config(
     }))
 }
 
+#[cfg(unix)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeMediaToolPinsFile {
+    schema: String,
+    ffmpeg: String,
+    ffprobe: String,
+}
+
+/// Write down what the two private imports hash to. Setup calls this after it
+/// compared or replaced them; every start is held to these fingerprints.
+#[cfg(unix)]
+fn record_runtime_media_tool_pins(data_dir: &Path) -> anyhow::Result<()> {
+    let tools = runtime_media_provider_tools_root(data_dir);
+    let digest = |name: &str| -> anyhow::Result<String> {
+        Ok(hex::encode(runtime_media_file_sha256(
+            &tools.join(name),
+            name,
+        )?))
+    };
+    let mut bytes = serde_json::to_vec_pretty(&RuntimeMediaToolPinsFile {
+        schema: MEDIA_TOOL_PINS_SCHEMA_V1.to_string(),
+        ffmpeg: digest("ffmpeg")?,
+        ffprobe: digest("ffprobe")?,
+    })?;
+    bytes.push(b'\n');
+    let path = runtime_media_provider_root(data_dir).join(MEDIA_TOOL_PINS_FILE);
+    if fs::read(&path).is_ok_and(|kept| kept == bytes) {
+        return Ok(());
+    }
+    // A stop between the two steps leaves no fingerprints, which refuses the
+    // provider until setup runs again.
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(invalid_media_provider_config(
+                "media tool fingerprints cannot be replaced",
+            ))
+        }
+        _ => {}
+    }
+    create_private_file_atomically(&path, &bytes, 0o600, "fingerprints")
+}
+
+/// One imported media tool, pinned to the fingerprint setup wrote down. A
+/// missing record, an unsafe file or other bytes refuse the provider.
+#[cfg(unix)]
+pub(crate) fn imported_media_tool(
+    data_dir: &Path,
+    name: &str,
+) -> elastos_runtime::provider::CheckedExecutable {
+    use elastos_runtime::provider::CheckedExecutable;
+    let path = runtime_media_provider_tools_root(data_dir).join(name);
+    let admit = || {
+        load_runtime_media_provider_bridge_config(data_dir)?
+            .ok_or_else(|| invalid_media_provider_config("config file is unavailable"))?;
+        let bytes = read_owner_only_protected_content_config_bytes(
+            &runtime_media_provider_root(data_dir).join(MEDIA_TOOL_PINS_FILE),
+            MAX_MEDIA_PROVIDER_CONFIG_BYTES,
+            "media tool fingerprints",
+            invalid_media_provider_config,
+        )?;
+        let pins: RuntimeMediaToolPinsFile = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid_media_provider_config("media tool fingerprints are invalid"))?;
+        let pin = match name {
+            "ffmpeg" => pins.ffmpeg,
+            "ffprobe" => pins.ffprobe,
+            _ => anyhow::bail!("{name} is not an imported media tool"),
+        };
+        anyhow::ensure!(
+            pins.schema == MEDIA_TOOL_PINS_SCHEMA_V1,
+            invalid_media_provider_config("media tool fingerprints have another schema")
+        );
+        CheckedExecutable::pinned(&path, &format!("sha256:{pin}")).map_err(anyhow::Error::msg)
+    };
+    admit().unwrap_or_else(|error: anyhow::Error| {
+        CheckedExecutable::refused(
+            &path,
+            format!("{error:#}. Run: elastos setup --with media-provider"),
+        )
+    })
+}
+
 /// SHA-256 digests of ffmpeg and ffprobe read from a media-tools archive whose
 /// checksum was just verified against the installed signed release manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1957,6 +2047,9 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
             if runtime_media_tool_matches(&mut ffmpeg, &tools.join("ffmpeg"), "ffmpeg")?
                 && runtime_media_tool_matches(&mut ffprobe, &tools.join("ffprobe"), "ffprobe")?
             {
+                // A Home that imported these tools earlier has no record yet.
+                #[cfg(unix)]
+                record_runtime_media_tool_pins(data_dir)?;
                 return Ok(());
             }
             let MediaToolsTrust::SignedRelease(digests) = trust else {
@@ -1977,6 +2070,7 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
                         ("ffprobe", &mut ffprobe, &digests.ffprobe),
                     ],
                 )?;
+                record_runtime_media_tool_pins(data_dir)?;
                 load_runtime_media_provider_bridge_config(data_dir)?.ok_or_else(|| {
                     invalid_media_provider_config("config file disappeared after upgrade")
                 })?;
@@ -2035,6 +2129,7 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
             if ffprobe_import.created {
                 created_tools.push(ffprobe_import.path.clone());
             }
+            record_runtime_media_tool_pins(data_dir)?;
             let config = RuntimeMediaProviderConfigFile {
                 schema: MEDIA_PROVIDER_CONFIG_SCHEMA_V1.to_string(),
                 ffmpeg_path: media_path_string(&ffmpeg_import.path, "ffmpeg")?,
@@ -2065,6 +2160,7 @@ pub(crate) fn prepare_runtime_media_provider_prerequisite(
             if config_created {
                 let _ = fs::remove_file(&config_path);
             }
+            let _ = fs::remove_file(canonical_root.join(MEDIA_TOOL_PINS_FILE));
             for path in created_tools {
                 let _ = fs::remove_file(path);
             }
