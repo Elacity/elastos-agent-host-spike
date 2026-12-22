@@ -2740,6 +2740,9 @@ mod tests {
                 "model-provider" => {
                     include_str!("../../../../capsules/model-provider/capsule.json")
                 }
+                "wallet-provider" => {
+                    include_str!("../../../../capsules/wallet-provider/capsule.json")
+                }
                 _ => unreachable!(),
             })
             .unwrap();
@@ -3088,6 +3091,41 @@ mod tests {
             ),
             "{error:#}"
         );
+    }
+
+    /// Home projects the release into the child and copies no wallet program
+    /// and no capsule folder. The child admits both from the owning Home.
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_admits_did_and_wallet_from_the_owner() {
+        let wallet = ("wallet-provider", "elastos://wallet/meta/status");
+        let parent = sign_managed_provider_home_with(&[wallet]);
+        let child = sync_managed_child(&parent.data);
+        assert!(!child.join("bin/wallet-provider").exists());
+        for name in ["did-provider", "wallet-provider"] {
+            assert!(!child.join("capsules").join(name).exists());
+            let program = parent.data.join("bin").join(name);
+            let manifest = parent.data.join("capsules").join(name).join("capsule.json");
+            let admit = || {
+                crate::setup::verify_installed_component_start(&child, name, &program)
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:#}"))
+            };
+            admit().unwrap();
+            for (path, reason) in [
+                (&manifest, "bundle_cid_mismatch"),
+                (&program, "Installed component binary verification failed"),
+            ] {
+                let kept = std::fs::read(path).unwrap();
+                let mut changed = kept.clone();
+                changed.push(b' ');
+                std::fs::write(path, changed).unwrap();
+                let error = admit().unwrap_err();
+                assert!(error.contains(reason), "{name}: {error}");
+                std::fs::write(path, kept).unwrap();
+            }
+            admit().unwrap();
+        }
     }
 
     #[cfg(unix)]

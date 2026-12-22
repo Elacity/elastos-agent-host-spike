@@ -5,6 +5,16 @@
 //! route below is first admitted. Then one byte is changed, the publisher is replaced
 //! by an unknown one, or a dependency is removed, and the same command must
 //! refuse, name the reason and start or store nothing.
+//!
+//! `cargo test` builds `elastos` with this package's test-only features on. To
+//! test the program as it ships, build it alone and name it from the repo root:
+//!
+//! ```text
+//! cd elastos
+//! cargo build --release --locked -p elastos-server --bin elastos --target-dir ../target/acceptance
+//! ELASTOS_ACCEPTANCE_PROGRAM=target/acceptance/release/elastos \
+//!   cargo test --locked -p elastos-server --test shared_admission_routes
+//! ```
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
@@ -108,6 +118,19 @@ struct Home {
     cids: BTreeMap<&'static str, String>,
 }
 
+/// The program under test: the one named for acceptance, else Cargo's.
+fn elastos_program() -> PathBuf {
+    let Some(named) = std::env::var_os("ELASTOS_ACCEPTANCE_PROGRAM") else {
+        return env!("CARGO_BIN_EXE_elastos").into();
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join(named);
+    assert!(path.is_file(), "{} is not a file", path.display());
+    eprintln!("testing {}", path.display());
+    path
+}
+
 /// The provider `just prepare-providers` built from this source.
 fn provider_program(name: &str) -> Vec<u8> {
     let target = if name == "localhost-provider" {
@@ -145,7 +168,7 @@ impl Home {
         let root = fs::canonicalize(dir.path()).unwrap();
         let program = root.join("elastos");
         // Cargo can hard-link its output; an installed Runtime has one name.
-        fs::copy(env!("CARGO_BIN_EXE_elastos"), &program).unwrap();
+        fs::copy(elastos_program(), &program).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
         let data = if cfg!(target_os = "macos") {
             root.join("Library/Application Support/elastos")
@@ -316,7 +339,11 @@ impl Home {
             .map(|key| hex::encode(key.verifying_key().to_bytes()));
         write(
             &self.data.join("config.toml"),
-            format!("dev_mode = false\ntrusted_keys = {}\n", json!(keys)).as_bytes(),
+            format!(
+                "dev_mode = false\ncarrier_bind_addr = \"127.0.0.1:0\"\ntrusted_keys = {}\n",
+                json!(keys)
+            )
+            .as_bytes(),
             0o600,
         );
     }
@@ -478,6 +505,7 @@ impl Home {
         };
         Run {
             child,
+            stopped: false,
             stdout: Some(read(Box::new(stdout))),
             stderr: Some(read(Box::new(stderr))),
         }
@@ -486,6 +514,7 @@ impl Home {
 
 struct Run {
     child: Child,
+    stopped: bool,
     stdout: Option<std::thread::JoinHandle<String>>,
     stderr: Option<std::thread::JoinHandle<String>>,
 }
@@ -516,6 +545,10 @@ impl Run {
     }
 
     fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         let group = -(self.child.id() as i32);
         // SAFETY: the child leads its own process group.
         unsafe { libc::kill(group, libc::SIGTERM) };
@@ -525,6 +558,13 @@ impl Run {
         }
         unsafe { libc::kill(group, libc::SIGKILL) };
         let _ = self.child.wait();
+    }
+}
+
+/// A failed assertion must not leave a program of this test running.
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -692,55 +732,73 @@ fn a_component_is_refused_on_every_install_and_start_route() {
     }
 }
 
-/// A page served from its installed folder. This Home has no localhost helper,
-/// so `serve` stops after it admitted the page and before it opens a port. The
-/// control is that admitted line; every refusal comes before it.
+/// A page served from its installed folder: the control is its own bytes over
+/// HTTP, and a refused page is never answered.
 #[test]
 fn a_page_is_refused_before_it_is_served() {
-    const ADMITTED: &str = "Serving web capsule from";
-    let home = Home::new();
+    let home = Home::with_providers(&CHILD_PROVIDERS[..1]);
     let folder = home.data.join("capsules/page");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let answered = std::cell::Cell::new(false);
+    let answers = || {
+        use std::io::Write as _;
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.write_all(
+            format!(
+                "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        if answer.starts_with("HTTP/1.1 200") && answer.contains("signed page") {
+            answered.set(true);
+        }
+        answered.get()
+    };
     let serve = || {
+        answered.set(false);
         home.spawn(&args([
             "serve",
             "--capsule",
             folder.to_str().unwrap(),
             "--addr",
-            "127.0.0.1:0",
+            &format!("127.0.0.1:{port}"),
         ]))
-        .finish(|| false)
-    };
-    let refused = |fault: &str, reasons: &[&str]| {
-        let (ok, text) = serve();
-        assert!(!text.contains(ADMITTED), "{fault} was admitted:\n{text}");
-        refused((ok, text), fault, reasons);
+        .finish(answers)
     };
     let (_, text) = serve();
-    assert!(
-        text.contains(ADMITTED) && text.contains("localhost-provider"),
-        "the signed page was not admitted:\n{text}"
-    );
+    assert!(answered.get(), "the signed page was not served:\n{text}");
+    let refused_page = |fault: &str, reasons: &[&str]| {
+        let answer = serve();
+        assert!(!answered.get(), "{fault} was served:\n{}", answer.1);
+        refused(answer, fault, reasons);
+    };
     with_change(&folder.join("index.html"), flip, || {
-        refused("serve, changed byte", &["bundle_cid_mismatch"]);
+        refused_page("serve, changed byte", &["bundle_cid_mismatch"]);
     });
     with_change(
         &home.slot_signature("page"),
         |path| {
-            write(
-                path,
-                &home.signature(&home.cids["page"], &home.stranger),
-                0o600,
-            )
+            let signature = home.signature(&home.cids["page"], &home.stranger);
+            write(path, &signature, 0o600);
         },
         || {
-            refused(
+            refused_page(
                 "serve, unknown publisher",
                 &["bundle_signature_not_accepted"],
             )
         },
     );
     with_change(&home.data.join("capsules/dep"), remove, || {
-        refused("serve, missing dependency", &["bundle_release_bytes"]);
+        refused_page("serve, missing dependency", &["bundle_release_bytes"]);
     });
 }
 
@@ -828,8 +886,10 @@ fn a_provider_is_refused_with_its_own_program_or_the_one_it_starts() {
 /// holds the projected release and no capsule folders, so each provider it
 /// starts is admitted from the owning Home's signed folder, and refused when
 /// that folder or program changed. The child here is the built program with the
-/// folder and environment `configure_subordinate_runtime` gives it. Home's own
-/// decision to start a child needs a signed-in owner and is not driven here.
+/// environment Home gives it. This test lays out the projected folder itself:
+/// `signed_home_child_admits_did_and_wallet_from_the_owner` covers the code
+/// that projects it, and Home's own decision to start a child needs a
+/// signed-in owner, which neither test drives.
 #[test]
 fn a_child_runtime_starts_its_providers_only_from_the_signed_home() {
     let home = Home::with_providers(&CHILD_PROVIDERS);
@@ -871,16 +931,20 @@ fn a_child_runtime_starts_its_providers_only_from_the_signed_home() {
     let run = || {
         let _ = fs::remove_file(&log);
         let output = fs::File::create(&log).unwrap();
-        let process = Command::new(&home.program)
+        let mut command = Command::new(&home.program);
+        command
             .args(["serve", "--addr", "127.0.0.1:0"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("TMPDIR", home.root())
-            .env("NO_COLOR", "1")
-            .env("HOME", &child_home)
-            .env("XDG_DATA_HOME", child_home.join(".local/share"))
-            .env("ELASTOS_CAPSULE_BIN_DIR", home.data.join("bin"))
-            .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
+            .env("NO_COLOR", "1");
+        // Home's own code gives the child its environment.
+        elastos_server::runtime_control::configure_subordinate_runtime(
+            &mut command,
+            &home.data,
+            &child_home,
+        );
+        let process = command
             .env("ELASTOS_RUNTIME_KIND", "managed-home")
             .env(
                 "ELASTOS_RUNTIME_COORDS_FILE",
@@ -896,6 +960,7 @@ fn a_child_runtime_starts_its_providers_only_from_the_signed_home() {
         let read = || fs::read_to_string(&log).unwrap();
         let mut process = Run {
             child: process,
+            stopped: false,
             stdout: None,
             stderr: None,
         };
