@@ -67,7 +67,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | APP-3 serves the Assistant workspace through the Bus | wired `bus_assistant_workspace` at `elastos/crates/elastos-server/src/resource_bridge.rs:4200` | Yes. The Assistant UI remains a web projection. |
 | Home binds the launch token to the executable actor | wired `require_carried_home_launch_token` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:401` | Yes |
 | PAID-1 installs the access adapter when Runtime gets its provider registry | wired `set_access_gate` at `elastos/crates/elastos-server/src/runtime.rs:3275` | Yes |
-| PAID-1 checks the rights of a paid app before compilation | wired `enforce_capsule_access_gate` at `elastos/crates/elastos-server/src/runtime.rs:5726` | Yes. A resident start by CID checks it at `runtime.rs:6574`. |
+| PAID-1 checks the rights of a paid app before compilation | wired `enforce_capsule_access_gate` at `elastos/crates/elastos-server/src/runtime.rs:5726` | Yes. A resident start by CID checks it at `runtime.rs:6576`. |
 | Protected playback prepares a signed receipt for the first segment | wired `prepare_runtime_viewer_play_receipt` at `elastos/crates/elastos-server/src/protected_content_runtime/viewer.rs:3717` | Yes for Runtime. Content and custody helpers require explicit installation. |
 | ID-1 checks whether the build permits agent launches | wired `require_build` at `elastos/crates/elastos-server/src/agent_admission.rs:286` | Yes. The default build refuses at `agents.rs:143-145,1653-1654`. |
 | ID-1 checks a stored signing key after the feature check | wired `verify_agent_signing_key` at `elastos/crates/elastos-server/src/agent_admission.rs:336` | Yes on Unix. Reaching this call requires `prototype-agents`, off by default. |
