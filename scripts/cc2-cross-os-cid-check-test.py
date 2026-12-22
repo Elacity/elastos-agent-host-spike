@@ -13,6 +13,8 @@ import unittest
 
 
 CHECK = Path(__file__).with_name("cc2-cross-os-cid-check.sh").resolve()
+REPO = CHECK.parents[1]
+SOURCE_LIST = "elastos/crates/elastos-server/src/build_cmd/source_digest.rs"
 IMAGE = "registry.example.org/capsule-builder@sha256:" + "11" * 32
 LIBRARY = b"wasm32 library"
 PIN = json.dumps(dict(builder_image_status="built", builder_image=IMAGE, rust_channel="1.0.0",
@@ -41,13 +43,23 @@ class CrossOS(unittest.TestCase):
         installed.parent.mkdir(parents=True)
         installed.write_bytes(library)
         (self.root / "version").write_text("elastos 1.0.0")
-        crates = self.root / "elastos/crates"
-        builder_source = [crates / name for name in (
-            "elastos-server/src/build_cmd.rs", "elastos-server/src/build_cmd/encode.rs",
-            "elastos-bundle-identity/src/lib.rs", "elastos-bundle-identity/src/bin/bundle-cid.rs")]
+        # The files Codex found missing from the first digest are listed by name.
+        listed = ("elastos/Cargo.lock", "elastos/crates/elastos-server/src/build_cmd.rs",
+                  "elastos/crates/elastos-server/src/component.rs", "elastos/crates/elastos-server/src/stage_cmd.rs")
+        source_list = (REPO / SOURCE_LIST).read_text()
+        for name in listed:
+            self.assertIn(f'    "{name}",\n', source_list)
+        builder_source = [self.root / name for name in listed]
         for path in builder_source:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("// builder\n")
+        (self.root / SOURCE_LIST).parent.mkdir()
+        (self.root / SOURCE_LIST).write_text(
+            "const SOURCES: &[(&str, &[u8])] = sources![\n" + "".join(f'    "{name}",\n' for name in listed) + "];\n")
+        built_from = hashlib.sha256()
+        for name in listed:
+            built_from.update(name.encode() + b"\0" + hashlib.sha256(b"// builder\n").digest())
+        (self.root / "built-from").write_text(built_from.hexdigest())
         scaffold = self.root / "guest"
         (scaffold / "src").mkdir(parents=True)
         lib = scaffold / "src/lib.rs"
@@ -127,7 +139,8 @@ else:
     (out / "guest.component.wasm").write_text(cid)
     print(json.dumps({"bundle_cid": cid, "component_sha256": hashlib.sha256(cid.encode()).hexdigest(),
                       "builder_image": "other@sha256:" + "0" * 64 if mode == "other-pin" else pin["builder_image"],
-                      "wasm_std_tree_sha256": pin["wasm_std_tree_sha256"]}))
+                      "wasm_std_tree_sha256": pin["wasm_std_tree_sha256"],
+                      "builder_source_sha256": (root / "built-from").read_text()}))
 ''')
         cli.chmod(0o755)
         engine = self.root / "engine/podman"
@@ -256,6 +269,14 @@ else:
         for path in builder_source:
             with self.subTest(newer=path.name):
                 path.write_text("// changed\n")
+                # An older program beside newer source is refused: it reports what it was built from.
+                result = against(other)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("elastos used builder_source_sha256", result.stderr)
+                rebuilt = hashlib.sha256()
+                for name in listed:
+                    rebuilt.update(name.encode() + b"\0" + hashlib.sha256((self.root / name).read_bytes()).digest())
+                (self.root / "built-from").write_text(rebuilt.hexdigest())
                 summary.write_text("")
                 result = against(other)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -267,6 +288,7 @@ else:
                 self.assertNotEqual(against(dict(other, builder_image=IMAGE.replace("11", "12"))).returncode, 0)
                 result = release()
                 path.write_text("// builder\n")
+                (self.root / "built-from").write_text(built_from.hexdigest())
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("  builder_source_sha256: receipt ", result.stderr)
                 self.assertIn(remake, result.stderr)

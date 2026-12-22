@@ -25,8 +25,7 @@ def require(condition, message):
 
 REPO = Path(sys.argv[1]).resolve().parents[1]
 PIN = REPO / "tools/capsule-builder/builder-pin.json"
-BUILDER_SOURCE = ("elastos/crates/elastos-server/src/build_cmd.rs", "elastos/crates/elastos-server/src/build_cmd/*.rs",
-                  "elastos/crates/elastos-bundle-identity/src/**/*.rs")
+SOURCE_LIST = REPO / "elastos/crates/elastos-server/src/build_cmd/source_digest.rs"
 MADE_ON_MAC = "Made on a Mac Studio with elastos capsule build --hermetic. Not a live CI build."
 REMAKE = """To make it again, on an Apple Silicon Mac with Docker or Podman and this commit checked out:
   scripts/cc2-remake-macos-receipt.sh
@@ -114,12 +113,14 @@ def compare(live, committed):
 
 
 def builder_source_hash():
-    # The code that builds a capsule and computes its CID. The version string alone
-    # stays the same between commits.
+    # This checkout's builder code, from the list that is compiled into elastos.
+    listed = re.search(r"(?s)= sources!\[\n(.*?)\n\];", SOURCE_LIST.read_text(encoding="utf-8"))
+    paths = re.findall(r'(?m)^    "(elastos/[^"]+)",$', listed[1]) if listed else []
+    require(paths and len(paths) == len(listed[1].splitlines()), f"cannot read the source list in {SOURCE_LIST}")
     digest = hashlib.sha256()
-    for path in sorted(path for pattern in BUILDER_SOURCE for path in REPO.glob(pattern)):
-        digest.update(path.relative_to(REPO).as_posix().encode() + b"\0")
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    for path in paths:
+        digest.update(path.encode() + b"\0")
+        digest.update(hashlib.sha256((REPO / path).read_bytes()).digest())
     return digest.hexdigest()
 
 
@@ -232,7 +233,7 @@ def build(args, temp):
         # No --builder-image: the command must use the pin it was compiled with.
         result = run("capsule", "build", "--hermetic", directory, "--out", out, "--json")
         # What the program says it used, not what this checkout says it should use.
-        for key in ("builder_image", "wasm_std_tree_sha256"):
+        for key in ("builder_image", "wasm_std_tree_sha256", "builder_source_sha256"):
             require(result.get(key) == inputs[key], f"elastos used {key} {result.get(key)}, not {inputs[key]}")
         receipt = dict(host_os=host[0], host_arch=host[1], **inputs,
                        bundle_cid=result["bundle_cid"], component_sha256=result["component_sha256"])

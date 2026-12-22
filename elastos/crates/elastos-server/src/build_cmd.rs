@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 mod encode;
 mod hermetic;
+mod source_digest;
 
 const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
@@ -116,6 +117,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
         if let Some((image, library)) = builder {
             receipt["builder_image"] = image.into();
             receipt["wasm_std_tree_sha256"] = library.into();
+            receipt["builder_source_sha256"] = source_digest::builder_source_sha256().into();
         }
         println!("{receipt}");
     } else {
@@ -1600,6 +1602,10 @@ exit 1
         );
         assert_eq!(receipt["builder_image"], *image);
         assert!(receipt["wasm_std_tree_sha256"].is_null());
+        assert_eq!(
+            receipt["builder_source_sha256"],
+            super::source_digest::builder_source_sha256()
+        );
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
         assert!(out.join("hello.component.wasm").is_file());
         fs::rename(&out, root.join("first")).unwrap();
