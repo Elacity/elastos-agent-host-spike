@@ -36,6 +36,8 @@ PROGRAM = """#!{python}
 import http.server, os, signal, socket, subprocess, sys
 from pathlib import Path
 words = sys.argv[1:]
+if Path("ends").exists(): sys.exit("Error: it does not want to")
+if Path("taken").exists(): sys.exit("Error: Home cannot start because another program is using port " + Path("port").read_text() + ";")
 if words == ["home", "--browser", "--no-open"] and not Path("alone").exists():
     child = subprocess.Popen([sys.executable, __file__, "home", "--browser"], start_new_session=False, process_group=0)
     signal.signal(signal.SIGTERM, lambda *_: child.terminate())
@@ -733,6 +735,10 @@ esac
                  ("PASS", "gateway")),
                 ("without the update controller", "(one.folder / 'alone').touch(); one.start()", "home",
                  ("NO RESULT", "home")),
+                # Without the turn-taking of these tests: the program itself finds its port taken. No word about the program.
+                ("a port that somebody took meanwhile", "(one.folder / 'taken').touch(); one.start()", "home",
+                 ("NO RESULT", "home")),
+                ("a program that ends", "(one.folder / 'ends').touch(); one.start()", "home", ("FAIL", "home")),
                 ("a port that somebody has", "held = socket.create_server(('127.0.0.1', v3home.PERSON_PORT)); one.start()",
                  "home", ("NO RESULT", "none"))):
             with self.subTest(name):

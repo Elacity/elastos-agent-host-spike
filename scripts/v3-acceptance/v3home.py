@@ -407,14 +407,22 @@ class Home:
                                             start_new_session=True)
         with (Path(os.environ["V3_WORK"]) / "sessions").open("a") as sessions:  # what the runner must stop
             sessions.write(f"{self.process.pid}\n")
-        deadline = time.monotonic() + LIMIT
+        deadline, why = time.monotonic() + LIMIT, ""
         while time.monotonic() < deadline:
-            assert self.process.poll() is None, f"Home stopped while starting: {self.last_log()}"
+            if self.process.poll() is not None:
+                words = self.last_log()
+                if f"another program is using port {self.port}" in words:
+                    raise NoResult(words)  # somebody was faster
+                raise AssertionError(f"Home stopped while starting: {words}")
             with contextlib.suppress(OSError):
                 if self.get("/healthz").status == 200:
-                    return self.checked() if way == "home" else self
+                    why = self.stranger() if way == "home" else ""
+                    if not why:
+                        if way == "home":  # Home writes there; home.log has the update controller's words
+                            self.log = self.data / "update-controller/runtime.log"
+                        return self
             time.sleep(0.2)
-        raise NoResult(f"Home did not answer in {LIMIT} s: {self.last_log()}")
+        raise NoResult(f"Home did not answer in {LIMIT} s: {why or self.last_log()}")
 
     def started_as(self, way, why=""):
         """Tell the runner how this Home was started. It writes that into the result."""
@@ -422,16 +430,18 @@ class Home:
         with (Path(os.environ["V3_WORK"]) / "starts").open("a") as starts:
             starts.write(f"{CURRENT[0]}\t{way}\t{self.folder.name}\t{why}\n")
 
-    def checked(self):
-        """The Home that answers is this one, and the update controller runs it from its private copy."""
-        host = self.host
-        if host == self.process.pid:
-            raise NoResult("Home did not go through the update controller, so this is not how a person's Home runs")
-        holders = listeners(self.port)
-        if host not in holders or holders - {host} - {pid for pid, _ in self.children()}:
-            raise NoResult(f"port {self.port} is not held by this Home alone, so nobody can tell which one answered")
-        self.log = self.data / "update-controller/runtime.log"  # Home writes there; home.log has the controller's words
-        return self
+    def stranger(self):
+        """Why the Home that answers may be another one than this, which the update controller runs. "" when it is not."""
+        try:
+            host = self.host
+        except NoResult as why:
+            return str(why)
+        rows, holders = table_of_processes(), listeners(self.port)
+        others = holders - {host} - {pid for pid, _ in self.children()}
+        if host in holders and not others:
+            return ""
+        names = [rows.get(pid, (0, "a program of another user"))[1] for pid in others]
+        return f"port {self.port}: this Home {'has' if host in holders else 'does not have'} it, others: {names}"
 
     @property
     def host(self):
