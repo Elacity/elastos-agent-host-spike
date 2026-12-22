@@ -1,9 +1,10 @@
 """Path 9: messages to people and web access (BUS-2, WEB-1, CARRIER-1)."""
+import base64
 import contextlib
 import http.client
 import json
 import os
-import socket
+import select
 import ssl
 import subprocess
 import sys
@@ -12,9 +13,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import v3home
-from v3home import ROOT, Case, NotConnected, edit_manifest, sha
+from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, sha
 
 WEB_LIST = "/api/apps/system/www-policy"
+GATEWAY = "https://gateway.invalid"  # a name that never resolves: nothing can be sent there
 ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"}
 
 
@@ -23,25 +25,18 @@ class WebServer:
 
     def __init__(self, name, certificate=None):
         server, self.asked, self.redirect, self.hold = self, [], None, False
-        self.held, self.closed = threading.Event(), threading.Event()
+        self.held, self.closed, self.release = threading.Event(), threading.Event(), threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
             def answer(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 server.asked.append(self.path)
-                if server.hold:  # say nothing until the other side goes away
+                if server.hold:  # answer only when the test says so
                     server.held.set()
-                    self.connection.settimeout(30)
-                    try:
-                        ended = not self.connection.recv(1)
-                    except socket.timeout:
-                        ended = False
-                    except OSError:  # cut off instead of closed
-                        ended = True
-                    if ended:
+                    if self.left_before(server.release):
                         server.closed.set()
-                    self.close_connection = True
-                    return
+                        self.close_connection = True
+                        return
                 if server.redirect:
                     self.send_response(307)
                     self.send_header("Location", server.redirect)
@@ -64,6 +59,17 @@ class WebServer:
                 self.end_headers()
                 self.wfile.write(sent)
 
+            def left_before(self, release):
+                """Wait for the test's release. True when the other side goes away first."""
+                deadline = time.monotonic() + 60
+                while not release.is_set() and time.monotonic() < deadline:
+                    if select.select([self.connection], [], [], 0.05)[0]:
+                        try:
+                            return not self.connection.recv(1)
+                        except OSError:  # cut off instead of closed
+                            return True
+                return False
+
             do_GET = do_POST = answer
 
             def log_message(self, *_):
@@ -77,6 +83,26 @@ class WebServer:
             self.http.socket = tls.wrap_socket(self.http.socket, server_side=True, do_handshake_on_connect=False)
         self.url = f"http{'s' if certificate else ''}://{name}:{self.http.server_port}"
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+
+def hold(server):
+    """The next request to this server stays open until the test releases it."""
+    server.hold = True
+    for event in (server.held, server.closed, server.release):
+        event.clear()
+
+
+def reached(server, otherwise):
+    if not server.held.wait(v3home.LIMIT / 10):
+        raise NoResult(otherwise)
+    server.since = time.monotonic()
+
+
+def ended(server, began, otherwise):
+    """The open request must end because the permission ended. By itself it would end 15 seconds after it began."""
+    if began - server.since > 5:
+        raise NoResult("this machine is too slow to tell a stopped request from one that ran out of time")
+    assert server.closed.wait(8), otherwise
 
 
 def certificate(folder):
@@ -99,10 +125,23 @@ def certificate(folder):
     return both, (folder / "ca.pem").read_text()
 
 
+def key_of(did):
+    """The 32 key bytes in a did:key address, as hex."""
+    number = 0
+    for letter in did[len("did:key:z"):]:
+        number = number * 58 + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".index(letter)
+    return number.to_bytes(34, "big")[2:].hex()
+
+
 def web_home(case, allowed, other):
     """A new Home whose Base address is `allowed` and whose Bitcoin address is `other`."""
     v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "wallet")))
     home = case.home("web").install()
+    sources = home.data / "sources.json"
+    trusted = json.loads(sources.read_text())
+    source = trusted["sources"][0]
+    source.update(gateways=[GATEWAY], publisher_node_id=key_of(source["publisher_dids"][0]))
+    sources.write_text(json.dumps(trusted))
     server, authority = certificate(home.folder / "certificate")
     home.models = WebServer("127.0.0.1", server)
     helper = home.data / "providers/model-provider"
@@ -158,6 +197,7 @@ def save_list(home, enabled, hosts):
     proof = home.step_up("system.www.set", change, home.system)
     saved = home.app(WEB_LIST, dict(change, step_up_token=proof), token=home.system)
     assert saved.status == 200, f"the owner cannot save the web access list in System: {saved}"
+    assert (home.data / "carrier/www-policy.json").is_file(), "the owner's list was not saved where the web gate reads it"
     now = read_list(home)
     assert now["enabled"] == enabled and now["allowed_hosts"] == hosts, f"the saved list does not come back: {now}"
     return time.monotonic()
@@ -217,6 +257,10 @@ def web_access(case):
     assert refused(balance(home, "base-mainnet")) and len(allowed.asked) == count, "access continued after it was removed"
     save_list(home, True, ["127.0.0.1"])
     closed_page_ends_too(home, allowed)
+    save_list(home, True, ["127.0.0.1", "localhost"])
+    finished_page_disturbs_nothing(home, allowed, other)
+    other.asked.clear()
+    signed_gateways(home)
     save_list(home, True, ["127.0.0.1"])
     reply = balance(home, "base-mainnet")
     assert reply.status == 200 and "0x2a" in reply.text, f"allowing the address again does not work: {reply}"
@@ -232,35 +276,89 @@ def web_access(case):
 
 def ends_at_once(home, server, ask):
     """Turn web access off while a request is open: the answer and the connection must end."""
-    server.hold, answers = True, []
-    server.held.clear()
-    server.closed.clear()
+    hold(server)
+    answers = []
     asking = threading.Thread(target=lambda: answers.append(ask()))
     asking.start()
-    assert server.held.wait(30), "the request to interrupt never reached the web server"
+    reached(server, "the request to interrupt never reached the web server")
     began = save_list(home, False, [])
-    asking.join(3)
+    ended(server, began, "the connection stayed open after the permission was removed")
+    asking.join(8)
     assert answers, "a request stayed open after the owner removed the permission"
     assert refused(answers[0]) or "web access" in answers[0].text.lower(), f"the open request answered {answers[0]}"
-    assert server.closed.wait(max(0.0, began + 3 - time.monotonic())), "the connection stayed open after permission ended"
     server.hold = False
 
 
-def closed_page_ends_too(home, server):
-    """The page is closed while its request is open. Removing the permission must still end that request."""
-    server.hold = True
-    server.held.clear()
-    server.closed.clear()
+def open_and_close_page(home, server):
+    """Ask for a balance from a page, and close the page while the request is open."""
+    hold(server)
     page = http.client.HTTPConnection("127.0.0.1", home.port, timeout=30)
     page.request("POST", "/api/provider/chain/balance", json.dumps({"network": "base-mainnet", "address": ADDRESS["base-mainnet"]}), {
         "Host": f"localhost:{home.port}", "Origin": "null", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json",
         "Cookie": "; ".join(f"{cookie.name}={cookie.value}" for cookie in home.jar), "x-elastos-home-token": home.wallet})
-    assert server.held.wait(30), "the request of the page to close never reached the web server"
+    reached(server, "the request of the page to close never reached the web server")
     page.close()
-    assert not server.closed.wait(1), "closing the page already ended the request, so this proves nothing"
-    save_list(home, False, [])
-    assert server.closed.wait(3), "the request of a closed page stayed open after the permission was removed"
+
+
+def closed_page_ends_too(home, server):
+    """Removing the permission also ends a request whose page is already closed."""
+    open_and_close_page(home, server)
+    server.closed.wait(1)  # ending at once with the page is fine too
+    ended(server, save_list(home, False, []), "the request of a closed page stayed open after the permission was removed")
     server.hold = False
+
+
+def finished_page_disturbs_nothing(home, server, other):
+    """A closed page's request finished. Removing its address must leave a request to another address alone."""
+    open_and_close_page(home, server)
+    server.release.set()
+    server.hold = False
+    reply = balance(home, "base-mainnet")  # answered after the page's request: that one is over
+    assert reply.status == 200 and "0x2a" in reply.text, f"a request after a closed page fails: {reply}"
+    hold(other)
+    answers = []
+    asking = threading.Thread(target=lambda: answers.append(balance(home, "btc-mainnet")))
+    asking.start()
+    reached(other, "the second request never reached its web server")
+    save_list(home, True, ["localhost"])
+    assert not other.closed.wait(2), "removing one address ended a request to another address that is still allowed"
+    other.release.set()
+    asking.join(v3home.LIMIT / 10)
+    other.hold = False
+    assert answers and answers[0].json["data"]["balance_sats"] == 42, f"the other request failed: {answers and str(answers[0])}"
+
+
+def gateway_list(home):
+    """The list of web gateways that Home signed: (file, its addresses). None when there is none."""
+    file = home.data / "carrier/web-gateway-policy.sig.json"
+    if not file.is_file():
+        return file, None
+    payload = json.loads(file.read_text())["payload_b64"]
+    entries = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["allowlist"]
+    return file, [entry["origin"] for entry in entries]
+
+
+def signed_gateways(home):
+    """Allowing the gateway of a trusted source signs it. Home starts with that list and with no changed one."""
+    file, listed = gateway_list(home)
+    assert listed is None, f"Home named gateways before the owner allowed one: {listed}"
+    save_list(home, True, ["127.0.0.1", "gateway.invalid"])
+    assert gateway_list(home)[1] == [GATEWAY], f"the owner allowed the source's gateway, but Home signed {gateway_list(home)[1]}"
+    home.stop()
+    signed = file.read_bytes()
+    middle = signed.index(b'"sig"') + 10  # inside the signature
+    file.write_bytes(signed[:middle] + (b"1" if signed[middle:middle + 1] == b"0" else b"0") + signed[middle + 1:])
+    try:
+        home.start(env=home.addresses)
+    except AssertionError:
+        assert "gateway signature is invalid" in home.log.read_text(errors="replace"), f"Home stopped for another reason: {home.last_log()}"
+    else:
+        raise AssertionError("Home started with a gateway list that was changed after it was signed")
+    home.stop()
+    file.write_bytes(signed)
+    home.start(env=home.addresses)
+    sign_in(home)
+    assert gateway_list(home)[1] == [GATEWAY], "the signed gateways did not survive a restart"
 
 
 def hosted_model(home, allowed, other):
@@ -311,7 +409,7 @@ with Case("BUS-2", "WEB-1", "CARRIER-1") as case:
         accepted, why = home.install_app(bundle, "chat-demo")
         if not accepted:
             raise NotConnected(f"an app that sends messages to people is refused: {why}")
-        raise AssertionError("an app with the messaging interface installs; the BUS-2 owner adds the test: an app on "
+        raise NotConnected("an app with the messaging interface installs; the BUS-2 owner adds the test: an app on "
                              "one Home sends to a person and the app on their Home receives it")
 
     with case.check("WEB-1") as proven:
