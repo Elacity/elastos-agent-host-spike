@@ -43,6 +43,7 @@ bindgen!({
 });
 
 mod access;
+pub use access::ACCESS_CHECK_DEADLINE;
 pub(super) mod worker;
 
 mod v2 {

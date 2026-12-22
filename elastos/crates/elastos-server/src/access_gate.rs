@@ -8,7 +8,17 @@ use async_trait::async_trait;
 use elastos_common::{AccessPolicy, AccessProof};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
+
+/// Every rights check ends in this time, at launch and for a running app. All
+/// who wait for one wait longer, so nobody gives up on an answer that comes.
+pub(crate) const RIGHTS_CHECK_LIMIT: Duration = Duration::from_secs(60);
+const _: () = {
+    let limit = RIGHTS_CHECK_LIMIT.as_secs() + 5;
+    assert!(limit < elastos_compute::providers::ACCESS_CHECK_DEADLINE.as_secs());
+    assert!(limit < crate::api::viewer_gateway::CAPSULE_LAUNCH_TIMEOUT.as_secs());
+};
 
 /// How long a proof stays valid after the ownership check it reports.
 const PROOF_SECONDS: u64 = 60;
@@ -100,7 +110,9 @@ impl InstalledGate {
 
     pub(crate) async fn check(&self, query: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
         let gate = Arc::clone(&*self.0.read().await);
-        gate.check_access(query).await
+        tokio::time::timeout(RIGHTS_CHECK_LIMIT, gate.check_access(query))
+            .await
+            .unwrap_or_else(|_| Err(AccessDenial::Unavailable("it took too long".into())))
     }
 }
 
@@ -305,6 +317,27 @@ mod tests {
         assert_eq!(seen.principal_id, "person:local:one");
         assert_eq!(seen.policy, policy);
         assert_eq!(seen.session.as_deref(), Some("session-1"));
+    }
+
+    /// Never answers.
+    struct StuckGate;
+
+    #[async_trait]
+    impl AccessGate for StuckGate {
+        async fn check_access(&self, _query: &AccessQuery) -> Result<AccessGrant, AccessDenial> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_check_ends_before_those_who_wait_for_it_give_up() {
+        let gate = InstalledGate::default();
+        gate.set(Arc::new(StuckGate)).await;
+        let start = tokio::time::Instant::now();
+        let refusal = gate.check(&sample_query()).await.unwrap_err();
+        assert_eq!(start.elapsed(), RIGHTS_CHECK_LIMIT);
+        assert_plain_words(&refusal.to_string());
+        assert!(matches!(refusal, AccessDenial::Unavailable(_)));
     }
 
     /// Answers whatever the test last wrote.

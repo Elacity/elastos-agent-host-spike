@@ -247,6 +247,7 @@ mod quantities {
 #[cfg(unix)]
 pub(crate) mod managed {
     use super::*;
+    #[cfg(test)]
     use crate::api::viewer_gateway::CAPSULE_LAUNCH_TIMEOUT;
     use crate::runtime_control as control;
     use aes_gcm::{
@@ -432,14 +433,14 @@ pub(crate) mod managed {
                     .ok()
             });
         // Resident and content launches wait 70s. Both lists and all wallet
-        // reads share 60s, leaving 10s for other launch work and the reply.
+        // reads share this limit, which leaves time for the rest of a launch.
         // A slow lookup returns Unavailable even if a later wallet would grant.
         Some(
             CLIENT
                 .as_ref()?
                 .post(url)
                 .body(request)
-                .timeout(CAPSULE_LAUNCH_TIMEOUT - Duration::from_secs(10)),
+                .timeout(crate::access_gate::RIGHTS_CHECK_LIMIT),
         )
     }
 

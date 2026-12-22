@@ -39,6 +39,7 @@ class LocalChain:
     def __init__(self):
         self.holders, self.wallets, self.down, self.delay, self.sell_after = set(), [], False, 0, None
         self.asked, self.wrong, self.servers, self.lock = 0, [], [], threading.Lock()
+        self.order = []  # the wallets asked about, in the order of their first question
         chain = self
 
         class Node(http.server.BaseHTTPRequestHandler):
@@ -79,6 +80,8 @@ class LocalChain:
               and params[0]["data"] in known and params[1].get("blockHash") == BLOCK):
             with self.lock:
                 self.asked += 1
+                if known[params[0]["data"]][0] not in self.order:
+                    self.order.append(known[params[0]["data"]][0])
                 yes = known[params[0]["data"]] in self.holders and self.sell_after != 0
                 if yes and self.sell_after:
                     self.sell_after -= 1
@@ -89,6 +92,14 @@ class LocalChain:
         return {"jsonrpc": "2.0", "id": query["id"], "result": result}
 
 
+def new_wallets(home, count):
+    """Every wallet the signed-in person has after `count` more are made."""
+    for _ in range(count):
+        made = home.app("/api/apps/system/wallet/managed", {"chain_namespace": "eip155:8453", "create_new": True})
+        assert made.status == 200, f"no new wallet: {made}"
+    return sorted({address.lower() for address in re.findall(r'"(0x[0-9a-fA-F]{40})"', made.text)})
+
+
 class Person:
     """One signed-in person of this Home, with their own cookies, passkey and wallet."""
 
@@ -97,9 +108,7 @@ class Person:
         with self:
             self.passkey_id = home.enrol(name)["proof_binding_id"]
             self.kept = home.passkey, home.token, home.system_token, home.principal
-            made = home.app("/api/apps/system/wallet/managed", {"chain_namespace": "eip155:8453"})
-            assert made.status == 200, f"no wallet for {name}: {made}"
-            self.wallet = re.search(r'"(0x[0-9a-fA-F]{40})"', made.text).group(1).lower()
+            self.wallet, = new_wallets(home, 1)
 
     def __enter__(self):
         home = self.home
@@ -243,7 +252,9 @@ def app_bundle(home, name, wasm, item="7"):
 
 
 def refused(home, cid, status, words, what):
-    """The launch is refused, and nothing of the app exists afterwards."""
+    """The launch is refused, and no worker process of the app exists afterwards.
+
+    Apps still run on a thread of Home's app Runtime. The Rust tests of the paid app look at that thread."""
     before = [pid for pid, command in home.children() if WORKER in command]
     reply = home.launch(cid)
     assert reply.status == status and words in reply.text, f"{what}: {reply}"
@@ -383,19 +394,31 @@ def paid_path(home, chain):
         chain.sell_after = None
         assert sold.press("again").open, "the item came back and the app stays locked"
 
-        # 8. The other way to start an app: its icon, from its installed folder. The chain is
-        # slow now, and Home must not report a failure while the rights check still runs.
-        chain.delay, began = 2, time.monotonic()
-        status, why, app = open_installed(home)
-        took = time.monotonic() - began
-        assert status == "launched" and app, f"the installed paid app does not start: {status} {why}"
-        chain.delay = 0
-        if took < 5.5:  # Home gives an app without a price 5 seconds
-            raise NoResult(f"the slow chain held the start for only {took:.1f} seconds")
-        icon = Screen(home, app)
+        # 8. The other way to start an app: a person clicks its icon in Home's launcher. It starts from its folder.
+        icon = Screen(home, home.open_from_launcher(INSTALLED, INSTALLED))
         assert icon.open, f"the installed app did not accept its proof: {icon.why!r}"
         chain.holders = set()
         icon.press("again").locked(denied, "an item lost while the installed app runs")
+
+        # 9. The holder has five wallets, the item is in the one Home asks about last, and the chain is slow. The
+        # check takes most of its minute, once at the start and once more for the app. Both must wait for it.
+        chain.wallets += new_wallets(home, 4)
+        chain.order = []
+        refused(home, cid, 403, denied, "five wallets without the item")
+        assert len(chain.order) == 5, f"Home asked about {len(chain.order)} of the holder's five wallets"
+        chain.holders, chain.delay, began = {(chain.order[-1], 7)}, 0.5, time.monotonic()
+        refused(home, other, 403, denied, "five wallets without the other item")
+        chain.delay = 0.5 * 42 / (time.monotonic() - began)  # aim at 42 seconds for one check
+        began = time.monotonic()
+        app = home.open_from_launcher(INSTALLED, INSTALLED)
+        started = time.monotonic()
+        slow = Screen(home, app)
+        proved, chain.delay = time.monotonic(), 0
+        both = started - began, proved - started
+        if min(both) < 32 or max(both) > 58:
+            raise NoResult(f"the slow checks took {both[0]:.0f} and {both[1]:.0f} seconds, not about 42")
+        assert slow.open, f"the holder started the app but stays locked out of it: {slow.why!r}"
+    assert not home.no_page(), "the app is in the launcher only because of a request that no page sends"
     assert not chain.wrong, f"Home asked the chain something else: {chain.wrong[:2]}"
 
 
@@ -403,4 +426,5 @@ with Case("PAID-1") as case:
     with case.check("PAID-1") as proven:
         paid_path(case.home(), LocalChain())
         proven("a holder opens the paid app and the app verifies the proof; others are refused before any app code "
-               "is read, by CID and by icon; old, foreign and expired proofs and a sold item lock it")
+               "is read, by CID and by icon; old, foreign and expired proofs and a sold item lock it; "
+               "a slow check does not")

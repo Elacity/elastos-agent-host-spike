@@ -14,9 +14,11 @@ mod bindings {
 use bindings::elastos::access::proof;
 pub(super) use proof::{AccessError, AccessProof};
 
-/// One check may read the rights of several wallets, so it gets as long as a
-/// person's approval. Stop ends it sooner.
-const ACCESS_CHECK_DEADLINE: Duration = V2_APPROVAL_DEADLINE;
+/// How long an app waits for its proof. Home ends its rights check itself, and
+/// that limit must be shorter: else a person whose check passed at launch
+/// would be locked out by the app's own, equally slow check. Stop ends it
+/// sooner.
+pub const ACCESS_CHECK_DEADLINE: Duration = Duration::from_secs(70);
 
 /// Only the linker of an app whose signed manifest names a paid item gets
 /// this. Any other app that imports it does not start.

@@ -63,6 +63,9 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
 // (30 s for a compiler slot, then compilation and registration).
 const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
 const CAPSULE_POST_LIMIT: Duration = Duration::from_secs(90);
+// A paid app's rights check is part of that POST.
+const _: () =
+    assert!(crate::access_gate::RIGHTS_CHECK_LIMIT.as_secs() + 5 < CAPSULE_POST_LIMIT.as_secs());
 const RUNTIME_ATTACH_LIMIT: Duration = Duration::from_secs(5);
 
 type HomeLaunchResult = Result<Json<HomeLaunchResponse>, (StatusCode, Json<serde_json::Value>)>;
