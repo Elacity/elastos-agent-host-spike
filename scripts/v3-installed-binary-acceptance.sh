@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Which v3 checks really work in the program people install? This installs a release build of `elastos`
-# in clean temporary Homes and tries the 12 paths of the wiring map there. No test-only features.
+# in clean temporary Homes and tries the 15 paths of the v3 plan there. No test-only features.
 #
 # PLUG YOUR TEST IN: edit scripts/v3-acceptance/path-NN-*.py for your path. Nothing else.
 #   1. `with Case("YOUR-CHECK") as case:` then `with case.check("YOUR-CHECK") as proven:`.
 #   2. `home = case.home().install().start(); home.enrol()` gives a signed Home with an owner and a passkey.
-#   3. Do what a user does, with the installed program only: home.run(...), home.post(...), home.launch(...).
+#   3. Do what a user does, with the installed program only: home.run(...), home.post(...), and
+#      home.open_from_launcher(...) for an app that a person opens (home.launch(cid) is the developer's way).
 #   4. Call `proven("what works")` once, at the end: the only way to PASS, and only if the installed program was used.
 #      A failed `assert` is FAIL and must mean the product did wrong. `raise NotConnected("why")`; a wait that runs
 #      out is NO RESULT. To prove a refusal use home.refused(bundle, signature, "the_refusal_code").
@@ -40,7 +41,16 @@ if [[ -z "$bin" ]]; then
   [[ "$target" == /* ]] || target="$PWD/$target"
   # From inside the tested tree: cargo and rustup read their settings from the current folder, and the build
   # folder in .cargo/config.toml must be this tree's own, never one that another tree also builds in.
-  build() { (cd "$tree/$1" && CARGO_TARGET_DIR="$target" cargo build --locked --release "${@:2}"); }
+  # What git says before the build. run.py compares it with what git says before and after the tests.
+  V3_COMMIT="$(V3_BUILT=1 V3_TREE="$tree" python3 "$root/scripts/v3-acceptance/run.py" --source)"
+  export V3_COMMIT
+  # The programs of this build only: the files Cargo names itself, in a folder that starts empty.
+  mkdir -p "$target"
+  bin="$(mktemp -d "$target/v3-programs-XXXXXX")"
+  build() {
+    (cd "$tree/$1" && CARGO_TARGET_DIR="$target" cargo build --locked --release \
+      --message-format=json-render-diagnostics "${@:2}") | python3 "$root/scripts/v3-acceptance/run.py" --collect "$bin"
+  }
   build elastos -p elastos-bundle-identity --bin bundle-cid
   # The shipped program with its default features, then every helper components.json gives a Home.
   build elastos -p elastos-server --bin elastos
@@ -50,7 +60,7 @@ for name, entry in json.load(open(sys.argv[1]))["external"].items():
     if entry.get("provider_runtime"): print(name)' "$tree/components.json"); do
     if [[ -f "$tree/capsules/$provider/Cargo.toml" ]]; then build "capsules/$provider"; fi
   done
-  bin="$target/release" built=1
+  built=1
 fi
 [[ -x "$bin/bundle-cid" ]] || { echo "bundle-cid is missing in $bin; build it with -p elastos-bundle-identity" >&2; exit 2; }
 [[ -x "$bin/elastos" ]] || { echo "elastos is missing in $bin" >&2; exit 2; }

@@ -4,6 +4,7 @@ give a PASS that the installed program did not earn."""
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-RUN = HERE / "v3-acceptance/run.py"
+SOURCE = HERE / "v3-acceptance"
 # A test that installs a stand-in program: these tests are about the runner, not about the product.
 USE = """import os, shutil, subprocess, sys, time
 from pathlib import Path
@@ -24,6 +25,13 @@ def install(case, program="elastos"):
 """
 CHECK = USE + 'with Case("CC-4") as c:\n with c.check("CC-4") as proven:\n  '
 RAN = CHECK + 'install(c).run("version")\n  '
+# A stand-in for a Home: what its launcher shows, and what it answers when an app is opened.
+LAUNCHER = RAN + """home = c.homes[0]; home.port = 1
+  home.opened.add("open-before")
+  home.ok = lambda path, *_: dict(targets={shown}) if path.endswith("summary") else {opened}
+  home.open_from_launcher("app", "bafy")
+  proven("opened")
+"""
 
 
 class TableTest(unittest.TestCase):
@@ -36,19 +44,38 @@ class TableTest(unittest.TestCase):
         self.private = self.root / "private.txt"
         (self.root / "tree").mkdir()
         (self.root / "tree/rust-toolchain.toml").write_text('channel = "1.95.0"\n')
+        self.git("init", "-q")
+        self.commit = self.save()
+        # The runner from a folder of its own, so that local changes in this checkout do not colour the results.
+        self.run_py = self.root / "harness/scripts/v3-acceptance/run.py"
+        shutil.copytree(SOURCE, self.run_py.parent, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(HERE / "v3-installed-binary-acceptance.sh", self.run_py.parent.parent)
         for name in ("elastos", "other"):
             (self.root / name).write_text(f'#!/bin/sh\n# {name}\n[ "$1" = crash ] && kill -SEGV $$\necho "$1"\n')
             (self.root / name).chmod(0o755)
+
+    def git(self, *args, tree=None):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C",
+                               str(tree or self.root / "tree"), *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def save(self, tree=None):
+        self.git("add", ".", tree=tree)
+        self.git("commit", "-qm", "saved", tree=tree)
+        return self.git("rev-parse", "HEAD", tree=tree)
 
     def table(self, files, *options, seconds=60, extra=None):
         for name, text in files.items():
             (self.tests / name).write_text(text)
         env = dict(os.environ, V3_BIN=str(self.root), RUNNER_TEMP=str(self.root), V3_TREE=str(self.root / "tree"),
-                   V3_BUILT="1", V3_COMMIT="c" * 40, V3_PATH_SECONDS=str(seconds))
-        for name in ("GITHUB_STEP_SUMMARY", "CI", "GITHUB_ACTIONS"):
+                   V3_BUILT="1", V3_PATH_SECONDS=str(seconds))
+        for name in ("GITHUB_STEP_SUMMARY", "CI", "GITHUB_ACTIONS", "V3_COMMIT"):
             env.pop(name, None)
         env.update(extra or {})
-        done = subprocess.run([sys.executable, str(RUN), "--tests", str(self.tests), "--out", str(self.root / "out"),
+        # The script asks this before the build.
+        env.setdefault("V3_COMMIT", subprocess.run([sys.executable, str(self.run_py), "--source"], env=env,
+                                                   capture_output=True, text=True).stdout.strip())
+        done = subprocess.run([sys.executable, str(self.run_py), "--tests", str(self.tests), "--out", str(self.root / "out"),
                                "--private", str(self.private), *options], env=env, capture_output=True, text=True)
         self.assertTrue((self.root / "out/v3-acceptance.json").is_file(), done.stderr)
         result = json.loads((self.root / "out/v3-acceptance.json").read_text())
@@ -63,9 +90,11 @@ class TableTest(unittest.TestCase):
     def test_every_check_has_a_row_and_nothing_passes_without_a_test(self):
         done, rows, result = self.table({})
         self.assertEqual(done.returncode, 0)
-        self.assertEqual(len({row["path"] for row in rows.values()}), 12)
+        self.assertEqual(len({row["path"] for row in rows.values()}), 16)  # 15 paths and PERF-1
+        self.assertEqual(rows.pop("PERF-1")["state"], "NO RESULT")
         self.assertEqual({(row["state"], row["ran"], row["test"]) for row in rows.values()},
                          {("NOT CONNECTED", False, "none")})
+        self.assertIn("E2E-2 to E2E-5", done.stdout)
         self.assertEqual(result["passed"], [])
         self.assertIn("0 of the 0 checks tried", done.stdout)
         self.assertIn("no acceptance test is plugged in", self.private.read_text())
@@ -78,7 +107,7 @@ class TableTest(unittest.TestCase):
             "path-06-a.py": USE + 'with Case("ID-1") as c:\n with c.check("ID-1"): assert False, "wrong name"\n'})
         self.assertEqual({check: rows[check]["state"] for check in ("CC-4", "PAID-1", "ID-1")},
                          {"CC-4": "PASS", "PAID-1": "NOT CONNECTED", "ID-1": "FAIL"}, self.private.read_text())
-        self.assertEqual((result["passed"], result["commit"]), (["CC-4"], "c" * 40))
+        self.assertEqual((result["passed"], result["commit"]), (["CC-4"], self.commit))
         self.assertIn("1 of the 3 checks tried", done.stdout)
         self.assertRegex(done.stdout, r"CC-4 .* PASS on (Mac|Linux) ")  # one system never shows a plain PASS
         # The repository is public: what a test saw stays out of everything but the private file.
@@ -136,7 +165,7 @@ class TableTest(unittest.TestCase):
     def test_python_without_assertions_cannot_pass(self):
         text = RAN + 'assert False, "wrong"\n  proven("fine")\n'
         self.assertEqual(self.one(text, extra={"PYTHONOPTIMIZE": "1"})[0], "FAIL")
-        done = subprocess.run([sys.executable, "-O", "-c", "import v3home"], capture_output=True, cwd=RUN.parent)
+        done = subprocess.run([sys.executable, "-O", "-c", "import v3home"], capture_output=True, cwd=SOURCE)
         self.assertNotEqual(done.returncode, 0)
 
     def test_a_crash_is_not_a_refusal(self):
@@ -165,20 +194,155 @@ class TableTest(unittest.TestCase):
             RAN + 'Path(os.environ["V3_BIN"], "elastos").write_text("new")\n  proven("fine")\n')
         self.assertEqual((state, result["passed"]), ("NO RESULT", []))
 
-    def test_the_commit_is_read_from_the_tree(self):
-        tree = self.root / "tree"
+    def test_only_git_can_name_the_commit(self):
+        tree, passes = self.root / "tree", RAN + 'proven("fine")\n'
+        self.assertEqual(self.one(passes)[2]["commit"], self.commit)
+        (tree / "a").write_text("a new file nobody committed")
+        _, _, result, _ = self.one(passes)
+        self.assertEqual((result["passed"], result["commit"]), ([], self.commit + "-dirty"))
+        self.save()
+        # Said before the build, but not what git says now; changed while the tests ran; a copy that git does not know.
+        shutil.copytree(tree, self.root / "copy", ignore=shutil.ignore_patterns(".git"))
+        touch = RAN + 'Path(os.environ["V3_TREE"], "b").touch()\n  proven("fine")\n'
+        for text, extra in ((passes, {"V3_COMMIT": self.commit}), (passes, {"V3_COMMIT": ""}),
+                            (passes, {"V3_TREE": str(self.root / "copy")}), (touch, {})):
+            with self.subTest(extra or "changed while the tests ran"):
+                state, _, result, _ = self.one(text, extra=extra)
+                self.assertEqual((state, result["passed"], result["commit"][:7]), ("PASS", [], "unknown"))
 
-        def git(*args):
-            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
-                                   "-C", str(tree), *args], check=True, capture_output=True, text=True).stdout.strip()
-        git("init", "-q")
-        (tree / "a").write_text("1")
-        git("add", ".")
-        git("commit", "-qm", "one")
-        self.assertEqual(self.one("pass\n")[2]["commit"], git("rev-parse", "HEAD"))
-        (tree / "a").write_text("2")
+    def test_shared_tests_that_nobody_committed_close_nothing(self):
+        harness = self.root / "harness"
+        self.git("init", "-q", tree=harness)
+        self.save(harness)
+        self.assertEqual(self.one(RAN + 'proven("fine")\n')[2]["passed"], ["CC-4"])
+        with (self.run_py.parent / "v3home.py").open("a") as file:
+            file.write("# a local change\n")
         _, _, result, _ = self.one(RAN + 'proven("fine")\n')
-        self.assertEqual((result["commit"], result["passed"]), (git("rev-parse", "HEAD") + "-dirty", []))
+        self.assertEqual((result["passed"], result["commit"]), ([], self.commit + "-dirty"))
+
+    def test_a_second_block_cannot_hide_the_first(self):
+        good, bad = 'proven("first worked")', 'assert False, "second failed"'
+        for first, second in ((good, bad), (bad, good), (good, good)):
+            with self.subTest(f"{first}, {second}"):
+                again = f'\n with c.check("CC-4") as proven:\n  c.homes[0].run("version")\n  {second}\n'
+                state, _, result, _ = self.one(RAN + first + again)
+                self.assertEqual((state, result["passed"]), ("NO RESULT", []))
+        other = '\n with c.check("CORE-1") as proven:\n  assert False, "in a check of another path"\n'
+        self.assertEqual(self.one(RAN + good + other)[0], "NO RESULT")
+
+    def test_an_answer_counts_for_the_program_that_runs(self):
+        """An update that replaces the file does not make the old program, still running, the new one."""
+        text = CHECK + """home = install(c, "other"); home.start = None
+  import http.server, threading
+  server = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+  threading.Thread(target=server.serve_forever, daemon=True).start()
+  home.port, home.running = server.server_port, home.installed()
+  shutil.copy2(Path(os.environ["V3_BIN"]) / "elastos", home.elastos)
+  home.get("/")
+  proven("the update works")
+"""
+        state, private, _, _ = self.one(text)
+        self.assertEqual(state, "NO RESULT")
+        self.assertIn("a program other than the one that was built", private)
+
+    def test_the_launcher_must_show_and_open_the_app(self):
+        app, good = {"target": "app"}, {"capsule_id": "new", "attach_kind": "component", "launch_status": "launched"}
+        for shown, opened, state in (
+                ([app], good, "PASS"), ([], good, "NOT CONNECTED"), ([{"target": "wallet"}], good, "NOT CONNECTED"),
+                ([dict(app, role="shell")], good, "NOT CONNECTED"),  # Home hides these
+                ([app, {"target": "x", "id": "bafy"}], good, "FAIL"),
+                ([app], dict(good, launch_status="failed"), "FAIL"), ([app], dict(good, attach_kind="iframe"), "FAIL"),
+                ([app], dict(good, capsule_id=None), "FAIL"),
+                ([app], dict(good, capsule_id="open-before"), "NO RESULT")):
+            with self.subTest(f"{shown} {opened}"):
+                self.assertEqual(self.one(LAUNCHER.format(shown=shown, opened=opened))[0], state)
+
+    def test_a_person_adds_an_app_with_the_installed_command(self):
+        """Without the command a check waits, whatever a page or a file says about it."""
+        state, private, _, _ = self.one(RAN + """home = c.homes[0]
+  (home.data / "capsules/home").mkdir(parents=True)
+  (home.data / "capsules/home/a.js").write_text("// /api/home/apps/install elastos capsule install")
+  home.add_app(home.folder, "bafy")
+  proven("added")
+""")
+        self.assertEqual(state, "NOT CONNECTED")
+        self.assertIn("has no `elastos capsule install`", private)
+
+    def test_the_owner_approves_the_command_that_adds_an_app(self):
+        (self.root / "elastos").write_text("""#!/bin/sh
+case "$*" in
+  *--help) echo "Usage: elastos capsule install <CID>" ;;
+  "capsule install bafy") while [ ! -e "$HOME/approved" ]; do sleep 0.1; done; echo '{"active_cid":"bafy"}' ;;
+  "capsule install no") echo "Error: Home declined." >&2; exit 1 ;;
+esac
+""")
+        for sentence, cid, state in (("Install app 0.1.0.", "bafy", "PASS"), ("Install other 9.", "bafy", "FAIL"),
+                                     ("Install app 0.1.0.", "no", "FAIL")):
+            with self.subTest(f"{sentence} {cid}"):
+                self.assertEqual(self.one(CHECK + f"""home = install(c); home.port = 1
+  (home.folder / "capsule.json").write_text('{{"name": "app", "version": "0.1.0"}}')
+  home.passkey = type("Key", (), dict(sign=lambda self, options, origin: "signed"))()
+  def ok(path, body):
+      if path.endswith("waiting"): return dict(requests=[dict(request_id="r", summary="{sentence}")])
+      if path.endswith("approve"):
+          assert body["response"] == "signed" and body["request_id"] == "r"
+          (home.folder / "approved").touch()
+      return dict(options=dict(publicKey=None))
+  home.ok = ok
+  home.add_app(home.folder, "{cid}")
+  proven("added")
+""", seconds=30)[0], state)
+
+    def test_a_branch_cannot_bring_an_older_helper(self):
+        own = self.root / "tree/scripts/v3-acceptance"
+        own.mkdir(parents=True)
+        (own / "v3home.py").write_text("raise SystemExit('the older helper of the branch was used')\n")
+        (own / "beside.py").write_text("WORD = 'from beside the test'\n")
+        (own / "path-04-mine.py").write_text("import beside\n" + RAN + "proven(beside.WORD)\n")
+        self.save()
+        _, rows, _ = self.table({}, "--path", "4")
+        self.assertEqual(rows["CC-4"]["state"], "PASS", self.private.read_text())
+        self.assertIn("from beside the test", self.private.read_text())
+
+    def test_only_the_programs_of_this_build_are_tested(self):
+        """Cargo may put its programs in another folder; what an older build left in the usual one is not used."""
+        tree, target, tools = self.root / "tree", self.root / "target", self.root / "tools"
+        for folder in (tree / "elastos", target / "release", tools):
+            folder.mkdir(parents=True)
+        (tree / "components.json").write_text('{"external": {}}')
+        self.save()
+        for name in ("elastos", "bundle-cid", "left-over"):
+            (target / "release" / name).write_text("#!/bin/sh\necho older build\n")
+            (target / "release" / name).chmod(0o755)
+        (tools / "cargo").write_text("""#!/bin/sh
+mkdir -p "$CARGO_TARGET_DIR/triple/release"
+for name in elastos bundle-cid; do
+  file="$CARGO_TARGET_DIR/triple/release/$name"
+  printf '#!/bin/sh\\necho this build\\n' > "$file"; chmod 755 "$file"
+  echo '{"reason":"compiler-artifact","target":{"name":"'$name'"},"executable":"'$file'"}'
+done
+echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":null}'
+""")
+        (tools / "cargo").chmod(0o755)
+        for path in self.run_py.parent.glob("path-*.py"):
+            path.unlink()
+        (self.run_py.parent / "path-04-a.py").write_text(CHECK + """assert "this build" in install(c).run("version")
+  names = sorted(path.name for path in Path(os.environ["V3_BIN"]).iterdir())
+  assert names == ["bundle-cid", "elastos"], names
+  proven("the new program")
+""")
+        env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", CARGO_TARGET_DIR=str(target),
+                   RUNNER_TEMP=str(self.root))
+        for name in ("GITHUB_STEP_SUMMARY", "CI", "GITHUB_ACTIONS", "V3_COMMIT", "V3_BUILT", "V3_BIN", "V3_TREE"):
+            env.pop(name, None)
+        done = subprocess.run([str(self.run_py.parent.parent / "v3-installed-binary-acceptance.sh"), "--tree", str(tree),
+                               "--path", "4", "--out", str(self.root / "out"), "--private", str(self.private)],
+                              env=env, capture_output=True, text=True)
+        self.assertTrue(self.private.is_file(), done.stderr)
+        result = json.loads((self.root / "out/v3-acceptance.json").read_text())
+        self.assertEqual((result["passed"], result["commit"]), (["CC-4"], self.git("rev-parse", "HEAD")),
+                         self.private.read_text())
+        self.assertEqual(sorted(path.name for path in target.iterdir()), ["release", "triple"])  # its links are gone
 
     def test_a_hanging_test_is_no_result_and_leaves_nothing_running(self):
         state, private, _, _ = self.one(RAN + '''proven("fine")
@@ -205,37 +369,152 @@ class TableTest(unittest.TestCase):
             os.kill(int((self.root / "left").read_text()), 0)
 
     def combine(self, *results, options=()):
+        """Each result: (platform, {check: state, or None when it was not tried}, {field: another value}, {row field})."""
+        spec = importlib.util.spec_from_file_location("run", self.run_py)
+        run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run)
+        numbers = {check: number for number, (_, checks) in run.PATHS.items() for check in checks}
         paths = []
-        for number, (platform, states, changes) in enumerate(results):
+        for number, (platform, states, changes, *row) in enumerate(results):
             paths.append(self.root / f"result-{number}.json")
-            paths[-1].write_text(json.dumps(dict({"commit": "c" * 40, "platform": platform, "rows": [
-                {"check": check, "state": state or "NOT CONNECTED", "ran": state is not None}
-                for check, state in states.items()]}, **changes)))
-        done = subprocess.run([sys.executable, str(RUN.with_name("combine.py")), *map(str, paths), "--out",
+            paths[-1].write_text(json.dumps(dict({
+                "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "rows": [
+                    dict({"check": check, "path": numbers[check], "state": state or "NOT CONNECTED",
+                          "ran": state is not None, "test": "branch", "test_file": "path", "test_sha256": "a"}, **(row[0] if row else {}))
+                    for check, state in states.items()]}, **changes)))
+        done = subprocess.run([sys.executable, str(self.run_py.with_name("combine.py")), *map(str, paths), "--out",
                                str(self.root / "both.json"), *options], capture_output=True, text=True)
         rows = {row["check"]: row["state"] for row in json.loads((self.root / "both.json").read_text())["rows"]} \
             if not done.returncode else {}
         return done, rows
 
     def test_a_check_closes_only_when_both_systems_pass(self):
-        mac = {"A": "PASS", "B": "PASS", "C": "PASS", "D": "PASS", "E": None, "F": None}
-        linux = {"A": "PASS", "B": "FAIL", "C": "NO RESULT", "D": None, "E": "PASS", "F": None}
+        checks = ("CORE-1", "BUS-1", "NS-1", "KIT-2", "CC-1", "CC-2")
+        mac = dict(zip(checks, ("PASS", "PASS", "PASS", "PASS", None, None)))
+        linux = dict(zip(checks, ("PASS", "FAIL", "NO RESULT", None, "PASS", None)))
         done, rows = self.combine(("Darwin-arm64", mac, {}), ("Linux-x86_64", linux, {}))
-        self.assertEqual(rows, {"A": "PASS", "B": "FAIL", "C": "NO RESULT", "D": "NO RESULT", "E": "NO RESULT",
-                                "F": "NOT CONNECTED"})
-        self.assertIn("1 of 6 checks are closed", done.stdout)
-        self.assertEqual(self.combine(("Darwin-arm64", {"A": "PASS"}, {}))[1], {"A": "NO RESULT"})
-        self.assertEqual(self.combine(("Darwin-arm64", {"A": "PASS"}, {}), ("Linux-x86_64", {"A": "PASS"}, {}),
-                                      ("Linux-aarch64", {"A": "FAIL"}, {}))[1], {"A": "FAIL"})
-        for change in ({"commit": "d" * 40}, {"commit": "unknown (programs given with --bin)"}):
-            self.assertIn("refused", self.combine(("Darwin-arm64", {"A": "PASS"}, change),
-                                                  ("Linux-x86_64", {"A": "PASS"}, {}))[0].stderr)
-        dirty = {"commit": "c" * 40 + "-dirty"}
-        self.assertIn("refused", self.combine(("Darwin-arm64", {"A": "PASS"}, dirty),
-                                              ("Linux-x86_64", {"A": "PASS"}, dirty))[0].stderr)
+        self.assertEqual([rows[check] for check in checks],
+                         ["PASS", "FAIL", "NO RESULT", "NO RESULT", "NO RESULT", "NOT CONNECTED"])
+        self.assertIn("0 of 23 checks are closed. 1 pass on macOS and on Linux", done.stdout)
+        one = {"CC-4": "PASS"}
+        self.assertEqual(self.combine(("Darwin-arm64", one, {}))[1]["CC-4"], "NO RESULT")
+        self.assertEqual(self.combine(("Darwin-arm64", one, {}), ("Linux-x86_64", one, {}),
+                                      ("Linux-aarch64", {"CC-4": "FAIL"}, {}))[1]["CC-4"], "FAIL")
+        # A check that no result names is not closed.
+        self.assertEqual(self.combine(("Darwin-arm64", one, {}), ("Linux-x86_64", one, {}),
+                                      options=["--require-all"])[0].returncode, 1)
+        self.assertEqual(self.combine(("Darwin-arm64", {}, {}), ("Linux-x86_64", {}, {}),
+                                      options=["--require-all"])[0].returncode, 1)
+
+    def test_results_that_prove_nothing_together_are_refused(self):
+        one = {"CC-4": "PASS"}
+        for change in ({"commit": "d" * 40}, {"schema": "elastos.v3-acceptance/v1"}, {"harness": "b" * 64}):
+            with self.subTest(change):
+                self.assertIn("refused", self.combine(("Darwin-arm64", one, change), ("Linux-x86_64", one, {}))[0].stderr)
+        for commit in ("unknown (programs given with --bin)", "c" * 40 + "-dirty", "", "c" * 12):
+            both = {"commit": commit}
+            with self.subTest(both):
+                self.assertIn("refused", self.combine(("Darwin-arm64", one, both), ("Linux-x86_64", one, both))[0].stderr)
+        # Another version of the path's own test: on one system only, or a shared one that is no longer the file here.
+        shared = {"test": "shared", "test_sha256": "b"}
+        for rows in ([{"test_sha256": "a"}, {"test_sha256": "b"}], [shared, shared]):
+            with self.subTest(rows):
+                self.assertIn("another version", self.combine(
+                    ("Darwin-arm64", one, {}, rows[0]), ("Linux-x86_64", one, {}, rows[1]))[0].stderr)
+
+    def test_only_main_with_its_own_test_closes_a_check(self):
+        """One repository with the runner and the path test in it, as this one."""
+        tree, name = self.root / "harness", next(SOURCE.glob("path-04-*.py")).name
+        test = self.run_py.parent / name
+        (tree / "rust-toolchain.toml").write_text('channel = "1.95.0"\n')
+        test.write_text(RAN + 'proven("fine")\n')
+        self.git("init", "-q", "-b", "main", tree=tree)
+        self.save(tree)
+
+        def both(main="main", **changes):
+            _, _, result = self.table({}, "--path", "4", extra={"V3_TREE": str(tree)})
+            paths = []
+            for system in ("Darwin-arm64", "Linux-aarch64"):
+                paths.append(self.root / f"{system}.json")
+                rows = [dict(row, **changes) if row["ran"] else row for row in result["rows"]]
+                paths[-1].write_text(json.dumps(dict(result, platform=system, rows=rows)))
+            return subprocess.run([sys.executable, str(self.run_py.with_name("combine.py")), "--main", main,
+                                   *map(str, paths)], capture_output=True, text=True)
+        done = both()
+        self.assertRegex(done.stdout, r"CC-4 +closed +PASS +PASS", done.stderr)
+        self.assertIn("1 of 23 checks are closed", done.stdout)
+        # A test that is not the one in the commit, and a main that nobody can find, close nothing.
+        for changed in (both(test_sha256="a" * 64), both(test_file="scripts/v3-acceptance/path-04-other.py"),
+                        both(main="no-such-branch")):
+            self.assertRegex(changed.stdout, r"CC-4 +passes on both +PASS +PASS", changed.stderr)
+            self.assertIn("0 of 23 checks are closed. 1 pass on macOS and on Linux", changed.stdout)
+        # A branch closes nothing, and its commit does not count either after main has merged it.
+        self.git("checkout", "-qb", "work", tree=tree)
+        test.write_text(RAN + 'proven("better")\n')
+        self.save(tree)
+        self.assertRegex(both().stdout, r"CC-4 +passes on both")
+        self.git("checkout", "-q", "main", tree=tree)
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "work", tree=tree)
+        self.git("checkout", "-q", "work", tree=tree)
+        self.assertRegex(both().stdout, r"CC-4 +passes on both")
+        self.git("checkout", "-q", "main", tree=tree)
+        self.assertRegex(both().stdout, r"CC-4 +closed")
+
+    def test_perf_1_needs_its_measurement_on_three_systems(self):
+        tree, mib = self.root / "harness", 1024 * 1024
+        (tree / "elastos").mkdir()
+        (tree / "elastos/perf-budgets.json").write_text(json.dumps({
+            "standard_app_package_mib": 2, "first_app_open_ms": 500, "app_helper_memory_mib": 24,
+            "home_idle_memory_mib": 250}))
+        self.git("init", "-q", "-b", "main", tree=tree)
+        commit = self.save(tree)
+        limits = {"package": 2 * mib, "open": 500, "helper": 24 * mib, "idle": 250 * mib}
+        systems = ("Darwin arm64", "Linux x86_64", "Linux aarch64")
+
+        def state(change=None, on="Linux aarch64", machines=systems):
+            paths = []
+            for machine in machines:
+                receipt = {"source": {"commit": commit, "clean": True, "tree": "t"}, "machine": f"{machine}, 8 cores",
+                           "helper_basis": "started by Home, running Documents", "not_running": [], "results": {
+                               name: {"values": [9] * 5, "counted": 9, "limit": limit} for name, limit in limits.items()}}
+                if change and machine == on:
+                    change(receipt)
+                paths += ["--perf", str(self.root / f"{machine}.json")]
+                Path(paths[-1]).write_text(json.dumps(receipt))
+            done, rows = self.combine(("Darwin-arm64", {}, {"commit": commit}), ("Linux-aarch64", {}, {"commit": commit}),
+                                      options=["--main", "main", *paths])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return rows["PERF-1"], "PERF-1     closed" in done.stdout
+        self.assertEqual(state(), ("PASS", True))
+        self.assertEqual(state(machines=()), ("NO RESULT", False))
+        self.assertEqual(state(machines=systems[:2]), ("NO RESULT", False))
+        for name, change, wanted in (
+                ("too slow", lambda r: r["results"]["open"].update(counted=501), "FAIL"),
+                ("no reading", lambda r: r["results"]["helper"].update(counted=None), "FAIL"),
+                ("Home not whole", lambda r: r.update(not_running=["shell"]), "FAIL"),
+                ("helper alone", lambda r: r.update(helper_basis="the program alone"), "NOT CONNECTED"),
+                ("one round", lambda r: r["results"]["open"].update(values=[9]), "NO RESULT"),
+                ("other commit", lambda r: r["source"].update(commit="d" * 40), "NO RESULT"),
+                ("local changes", lambda r: r["source"].update(clean=False), "NO RESULT"),
+                ("other limits", lambda r: r["results"]["open"].update(limit=9000), "NO RESULT")):
+            for machine in systems:
+                with self.subTest(f"{name} on {machine}"):
+                    self.assertEqual(state(change, machine), (wanted, False))
+
+    def test_a_result_of_an_older_shared_test_is_refused(self):
+        name = next(SOURCE.glob("path-04-*.py")).name
+        (self.run_py.parent / name).write_text(RAN + 'proven("fine")\n')
+        self.tests = self.run_py.parent
+        self.table({}, "--path", "4")
+        combine = [sys.executable, str(self.run_py.with_name("combine.py")), str(self.root / "out/v3-acceptance.json")]
+        self.assertEqual(subprocess.run(combine, capture_output=True).returncode, 0)
+        # The test asks more today: yesterday's result does not count any more.
+        with (self.run_py.parent / name).open("a") as file:
+            file.write("# asks more\n")
+        self.assertIn("run it again", subprocess.run(combine, capture_output=True, text=True).stderr)
 
     def test_the_private_file_is_refused_in_ci(self):
-        done = subprocess.run([sys.executable, str(RUN), "--out", str(self.root / "out"), "--private", "x"],
+        done = subprocess.run([sys.executable, str(SOURCE / "run.py"), "--out", str(self.root / "out"), "--private", "x"],
                               env=dict(os.environ, CI="true", V3_BIN="/"), capture_output=True, text=True)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("refused in CI", done.stderr)
@@ -244,12 +523,13 @@ class TableTest(unittest.TestCase):
         own = self.root / "tree/scripts/v3-acceptance"
         own.mkdir(parents=True)
         (own / "path-04-mine.py").write_text(RAN + 'proven("from the branch")\n')
+        self.save()
         _, rows, _ = self.table({"path-04-a.py": RAN + 'proven("shared")\n'}, "--path", "4")
         self.assertEqual((rows["CC-4"]["state"], rows["CC-4"]["test"]), ("PASS", "branch"))
         self.assertIn("from the branch", self.private.read_text())
 
     def test_only_its_own_test_folders_are_ever_deleted(self):
-        spec = importlib.util.spec_from_file_location("run", RUN)
+        spec = importlib.util.spec_from_file_location("run", SOURCE / "run.py")
         run = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(run)
         base = self.root / "elastos-v3-acceptance"
@@ -272,11 +552,11 @@ class TableTest(unittest.TestCase):
         self.assertFalse(rows["CORE-1"]["ran"])
 
     def test_the_path_files_are_all_there(self):
-        """The owners of paths 1, 8 and 9 bring those files with their own change. No other file may be missing."""
-        numbers = [path.name[:7] for path in RUN.parent.glob("path-*.py")]
+        """The owners of paths 1, 8, 9 and 13 to 15 bring those files with their own change. No other file may be missing."""
+        numbers = [path.name[:7] for path in SOURCE.glob("path-*.py")]
         self.assertEqual(len(numbers), len(set(numbers)), "a path file is there twice")
-        self.assertEqual(set(numbers) | {"path-01", "path-08", "path-09"},
-                         {f"path-{number:02d}" for number in range(1, 13)})
+        self.assertEqual(set(numbers) | {"path-01", "path-08", "path-09", "path-13", "path-14", "path-15"},
+                         {f"path-{number:02d}" for number in range(1, 16)})
 
 
 if __name__ == "__main__":

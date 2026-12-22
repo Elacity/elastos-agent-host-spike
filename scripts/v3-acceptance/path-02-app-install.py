@@ -15,16 +15,23 @@ def copy(bundle, name):
 
 
 def app_that_needs(home, bundle, name, part):
-    """The app again under another name, signed, with one part it needs."""
+    """The app again under another name, signed, with one part it needs: (folder, signature file, its cid)."""
     folder = copy(bundle, name)
     edit_manifest(folder, name=name, requires=[dict(part, kind="capsule")])
-    return folder, home.sign(folder)[1]
+    signed, seal = home.sign(folder)
+    return folder, seal, signed["cid"]
+
+
+def shows(home, launched, title):
+    """The app that was started really is this one: only its screen has this title."""
+    assert launched.status == 200, f"the app {title} does not start: {launched}"
+    home.frame(launched.json["id"], title)
 
 
 with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
     home = case.home().install().start()
     home.enrol()
-    project, bundle = home.new_app()
+    _, bundle = home.new_app(title="The first app")
     signed, signature = home.sign(bundle)
 
     with case.check("CORE-1") as proven:
@@ -34,27 +41,37 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         with (changed / "notes-demo.component.wasm").open("ab") as wasm:
             wasm.write(b"\0")
         home.refused(changed, signature, "bundle_signature_names_another_cid")
+        # The unchanged app with its right content ID and its approved publisher, but with the signature this publisher
+        # gave to other content. Everything fits except the signature, so only checking it can refuse this app.
+        other = json.loads(home.sign(changed)[1].read_text())
+        seal = json.loads(signature.read_text())
+        assert other["signer_did"] == seal["signer_did"] and other["cid"] != seal["cid"], "the test's two signatures"
+        forged = home.folder / "forged.sig.json"
+        forged.write_text(json.dumps(dict(seal, signature=other["signature"])))
+        home.refused(bundle, forged, "bundle_signature_not_accepted")
         accepted, cid = home.stage(bundle, signature)
         assert accepted and cid == signed["cid"], f"the signed app was refused: {cid}"
-        launched = home.launch(cid)
-        assert launched.status == 200, f"the installed app does not start: {launched}"
-        home.frame(launched.json["id"], "Starter")
+        shows(home, home.launch(cid), "The first app")
         # The parts an app needs are named by their exact content.
         edit_manifest(copy(bundle, "absent-2"), name="absent-2")
         absent = home.sign(home.folder / "absent-2/bundle")[0]["cid"]
-        folder, seal = app_that_needs(home, bundle, "needs-part", dict(name="notes-demo", cid=cid))
+        _, second = home.new_app("second-app", title="The second app")
+        folder, seal, expected = app_that_needs(home, second, "needs-part", dict(name="notes-demo", cid=cid))
         accepted, whole = home.stage(folder, seal)
-        assert accepted, f"an app whose part is installed was refused: {whole}"
-        launched = home.launch(whole)
-        assert launched.status == 200, f"an app whose part is installed does not start: {launched}"
-        home.frame(launched.json["id"], "Starter")
+        assert accepted and whole == expected, f"an app whose part is installed was refused: {whole}"
+        shows(home, home.launch(whole), "The second app")
         for name, part, code in (
                 ("needs-absent", dict(name="absent-2", cid=absent), "bundle_missing"),
                 ("needs-other-name", dict(name="another-app", cid=cid), "bundle_requirement_mismatch"),
                 ("needs-unpinned", dict(name="notes-demo"), "bundle_requirement_unpinned")):
-            home.refused(*app_that_needs(home, bundle, name, part), code, at_launch=True)
-        proven("only a signed, unchanged app of an approved publisher installs and starts, and the parts it needs "
-               "must be there under their exact content and name")
+            home.refused(*app_that_needs(home, bundle, name, part)[:2], code, at_launch=True)
+        # What a person does with the two apps: add them to Home and open them from its launcher.
+        home.add_app(bundle, cid)
+        home.add_app(folder, whole)
+        for name, content, title in (("notes-demo", cid, "The first app"), ("needs-part", whole, "The second app")):
+            home.frame(home.open_from_launcher(name, content), title)
+        proven("only a signed, unchanged app of an approved publisher installs, a person can add it to Home and "
+               "open it from the launcher, and the parts it needs must be there under their exact content and name")
 
     with case.check("BUS-1") as proven:
         modular = copy(bundle, "modular")

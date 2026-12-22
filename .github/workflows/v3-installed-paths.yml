@@ -1,15 +1,17 @@
 name: v3 checks in the installed program
 
-# Installs a release build of `elastos` in clean Homes and tries the 12 paths of
-# the v3 wiring map (scripts/v3-installed-binary-acceptance.sh). The table is the
+# Installs a release build of `elastos` in clean Homes and tries the 15 paths of
+# the v3 plan (scripts/v3-installed-binary-acceptance.sh). The table is the
 # answer to "which v3 checks really work"; unit tests cannot say that.
 #
 # This is the Linux half. A check is closed only when it passes here and on a Mac
 # for the same commit: scripts/v3-acceptance/combine.py puts both together.
 #
 # It reports and blocks nothing: it is not a required check and no pull request
-# waits for it. When every path is connected, add --require-all below and move
-# the job into ci.yml's required list.
+# waits for it, so a change of the product alone does not start it before it is
+# on the branch above. The next step, once the core has landed: run it for every
+# product change on Linux x86-64, Linux ARM64 and macOS ARM64, put the results
+# together with combine.py --require-all, and make that a required check.
 on:
   push:
     branches: [spike/agent-host]
@@ -46,7 +48,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
           targets: wasm32-unknown-unknown
-      - name: install the program and try the 12 paths
+      - name: fetch the pinned builder image for CC-2
+        # Path 11 builds in this image and fetches nothing itself. Without it CC-2 is NO RESULT.
+        continue-on-error: true
+        run: docker pull --platform=linux/amd64 "$(jq -er .builder_image tools/capsule-builder/builder-pin.json)"
+      - name: install the program and try the 15 paths
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/v3-paths-target"
           scripts/v3-installed-binary-acceptance.sh --out "$RUNNER_TEMP/v3-acceptance"
