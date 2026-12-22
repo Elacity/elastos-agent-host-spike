@@ -9,7 +9,8 @@ in that path file passes, and review of that file says what this proves. So the 
 only where they cover the whole check; elsewhere the check's owner brings the test.
 
 A PASS also needs a trace that the installed program itself was used for that check, and the program that
-was installed must be the one that was built.
+was installed must be the one that was built. A result names a commit only when git itself says so, the same
+before the build, before the tests and after them.
 
 One run speaks for one system only. A check is closed when it passes on macOS and on Linux, for the same
 commit: scripts/v3-acceptance/combine.py puts the two results together.
@@ -31,6 +32,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+SCHEMA = "elastos.v3-acceptance/v2"
 STATES = ("PASS", "FAIL", "NOT CONNECTED", "NO RESULT")
 NEUTRAL = {"PASS": "the acceptance test passes in the installed program",
            "FAIL": "the acceptance test does not pass; its owner has the details",
@@ -56,12 +58,17 @@ PATHS = {
 
 def test_files(number, folder, tree):
     """The branch's own test for this path when it has one, else the shared one: ([files], whose)."""
-    own = tree / "scripts/v3-acceptance"
-    for place, whose in ((own, "branch"), (folder, "shared")):
+    for place, whose in ((tree / "scripts/v3-acceptance", "branch"), (folder, "shared")):
         files = [file for file in sorted(place.glob(f"path-{number:02d}-*")) if file.suffix == ".py"]
         if files:
-            return files, whose if own.resolve() != folder.resolve() else "shared"
+            return files, whose
     return [], "none"
+
+
+def harness():
+    """Which version of the shared part of these tests this is. combine.py accepts no other version's results."""
+    parts = (HERE / "run.py", HERE / "v3home.py", HERE.parent / "v3-installed-binary-acceptance.sh")
+    return hashlib.sha256("".join(digest(part) for part in parts).encode()).hexdigest()
 
 
 def processes(work):
@@ -121,7 +128,7 @@ def run_path(number, files, work, expected=None):
         return {check: ("NOT CONNECTED" if not files else "NO RESULT", why) for check in checks}
     command = [sys.executable, str(files[0])]
     # PYTHONOPTIMIZE would remove every assertion and leave the PASS, so no Python setting is passed on.
-    env = {name: value for name, value in os.environ.items() if not name.startswith("PYTHON")}
+    env = {name: value for name, value in os.environ.items() if not name.startswith(("PYTHON", "GIT_"))}
     env.update(V3_WORK=str(work), PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(HERE))
     # Both streams go to files: a program the test left running would keep a pipe open for ever.
     with (work / "test.log").open("w") as log, (work / "results").open("w") as results:
@@ -183,15 +190,31 @@ def source(tree):
     """The commit these programs were built from, or a plain statement that nobody knows."""
     if os.environ.get("V3_BUILT") != "1":
         return "unknown (programs given with --bin)"
-    def git(*args):
-        return subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True).stdout.strip()
-    top = git("rev-parse", "--show-toplevel")
-    if top and Path(top).resolve() == tree.resolve() and git("rev-parse", "--verify", "HEAD"):
-        return git("rev-parse", "HEAD") + ("-dirty" if git("status", "--porcelain") else "")
-    return os.environ.get("V3_COMMIT") or "unknown"  # a copy without its .git
+
+    def state(folder, *paths):
+        """The commit checked out in this folder, with -dirty after local changes. None when git cannot tell."""
+        def git(*args):
+            done = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True)
+            return done.stdout.strip() if done.returncode == 0 else None
+        top, head = git("rev-parse", "--show-toplevel"), git("rev-parse", "--verify", "HEAD")
+        changes = git("status", "--porcelain", "--untracked-files=normal", "--", *paths)
+        if not top or Path(top).resolve() != folder.resolve() or not head or changes is None:
+            return None
+        return head + ("-dirty" if changes else "")
+
+    commit = state(tree)
+    if not commit:
+        return "unknown (not a git checkout)"
+    # The shared tests may come from another checkout. Tests that nobody committed close nothing either.
+    if not commit.endswith("-dirty") and (state(ROOT, "scripts") or "").endswith("-dirty"):
+        commit += "-dirty"
+    return commit
 
 
 def main():
+    if sys.argv[1:] == ["--source"]:  # asked before the build
+        print(source(Path(os.environ.get("V3_TREE") or ROOT)))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--path", type=int, action="append", choices=sorted(PATHS))
@@ -220,6 +243,7 @@ def main():
         began = time.monotonic()
         work = Path(tempfile.mkdtemp(prefix=f"p{number}-", dir=base))
         files, whose = test_files(number, options.tests, tree)
+        asked = digest(files[0]) if len(files) == 1 else None
         found = run_path(number, files, work, expected)
         if options.private and (work / "test.log").is_file():
             private.append(f"--- path {number} log, last lines\n" + "\n".join(
@@ -229,9 +253,13 @@ def main():
             state, reason = found[check]
             private.insert(sum(row["path"] in chosen for row in rows), f"{check:<10} {state:<14} {reason}")
             rows.append(dict(check=check, path=number, title=title, state=state, ran=bool(files), test=whose,
-                             reason=NEUTRAL.get(state, reason)))
+                             test_sha256=asked, reason=NEUTRAL.get(state, reason)))
         print(f"path {number:2d} {time.monotonic() - began:5.0f} s  " +
               ", ".join(f"{check} {found[check][0]}" for check in checks), file=sys.stderr, flush=True)
+    if os.environ.get("V3_BUILT") == "1" and not commit == source(tree) == os.environ.get("V3_COMMIT"):
+        private.insert(0, f"the source was {os.environ.get('V3_COMMIT')} before the build, {commit} before the tests "
+                          f"and {source(tree)} after them, so nobody can tell what was tested")
+        commit = "unknown (the source changed during the run)"
     if digest(program) != expected:
         for row in rows:
             if row["state"] == "PASS":
@@ -239,7 +267,7 @@ def main():
         private.insert(0, "the built program changed while the tests ran, so no PASS counts")
     ran = [row for row in rows if row["ran"]]
     count = {state: sum(row["state"] == state for row in ran) for state in STATES}
-    result = {"schema": "elastos.v3-acceptance/v1", "commit": commit,
+    result = {"schema": SCHEMA, "harness": harness(), "commit": commit,
               "program_sha256": expected, "platform": f"{os.uname().sysname}-{os.uname().machine}",
               "count": count, "passed": sorted(
                   row["check"] for row in rows if row["state"] == "PASS"

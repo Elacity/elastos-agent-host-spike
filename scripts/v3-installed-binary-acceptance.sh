@@ -5,7 +5,8 @@
 # PLUG YOUR TEST IN: edit scripts/v3-acceptance/path-NN-*.py for your path. Nothing else.
 #   1. `with Case("YOUR-CHECK") as case:` then `with case.check("YOUR-CHECK") as proven:`.
 #   2. `home = case.home().install().start(); home.enrol()` gives a signed Home with an owner and a passkey.
-#   3. Do what a user does, with the installed program only: home.run(...), home.post(...), home.launch(...).
+#   3. Do what a user does, with the installed program only: home.run(...), home.post(...), and
+#      home.open_from_launcher(...) for an app that a person opens (home.launch(cid) is the developer's way).
 #   4. Call `proven("what works")` once, at the end: the only way to PASS, and only if the installed program was used.
 #      A failed `assert` is FAIL and must mean the product did wrong. `raise NotConnected("why")`; a wait that runs
 #      out is NO RESULT. To prove a refusal use home.refused(bundle, signature, "the_refusal_code").
@@ -40,6 +41,9 @@ if [[ -z "$bin" ]]; then
   [[ "$target" == /* ]] || target="$PWD/$target"
   # From inside the tested tree: cargo and rustup read their settings from the current folder, and the build
   # folder in .cargo/config.toml must be this tree's own, never one that another tree also builds in.
+  # What git says before the build. run.py compares it with what git says before and after the tests.
+  V3_COMMIT="$(V3_BUILT=1 V3_TREE="$tree" python3 "$root/scripts/v3-acceptance/run.py" --source)"
+  export V3_COMMIT
   build() { (cd "$tree/$1" && CARGO_TARGET_DIR="$target" cargo build --locked --release "${@:2}"); }
   build elastos -p elastos-bundle-identity --bin bundle-cid
   # The shipped program with its default features, then every helper components.json gives a Home.

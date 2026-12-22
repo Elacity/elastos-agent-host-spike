@@ -77,9 +77,11 @@ class Case:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit("the runner stopped this test"))  # homes still stop
 
     def say(self, check, state, reason):
+        if check in self.rows:  # a second block may not hide what the first one found, nor the other way round
+            state, reason = "NO RESULT", f"the test gave two results: {self.rows[check]} and {(state, reason)}"
+        self.rows[check] = (state, one_line(reason))
         if check in self.open:
             self.open.remove(check)
-            self.rows[check] = (state, one_line(reason))
 
     def used(self, digest, what):
         """Record that an installed program did something, and which one. Without this a PASS does not count."""
@@ -159,7 +161,7 @@ class Home:
         self.data = folder / ("Library/Application Support/elastos" if sys.platform == "darwin"
                               else ".local/share/elastos")
         self.elastos = self.data / "bin/elastos"
-        self.process = self.port = self.passkey = None
+        self.process = self.port = self.passkey = self.running = None
         self.token = self.system_token = ""
         self.jar = http.cookiejar.CookieJar()
         self.missing, self.approved, self.trusted = [], [], set()
@@ -243,20 +245,21 @@ class Home:
         script("holder-canary-fixture").sign_install(
             self.folder, self.data, self.elastos, lambda _home: self.env, freeze_installed=True, bundle_cid_bin=helper)
 
-    def used(self, what):
+    def installed(self):
         facts = self.elastos.stat()
         key = (facts.st_ino, facts.st_size, facts.st_mtime_ns)
         if key not in self.digests:
             self.digests[key] = sha(self.elastos)
-        self.record(self.digests[key], what)
+        return self.digests[key]
 
     # -- commands ---------------------------------------------------------------------------------
     def command(self, *args, stdin=b"", timeout=LIMIT, cwd=None):
         """Run the installed `elastos`: (exit code, output, errors)."""
+        program = self.installed()
         done = subprocess.run([str(self.elastos), *map(str, args)], input=stdin, capture_output=True,
                               env=self.env, cwd=cwd or self.folder, timeout=timeout)
         out, err = done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
-        self.used(f"command {' '.join(map(str, args[:2]))}")
+        self.record(program, f"command {' '.join(map(str, args[:2]))}")
         # A crash is never an answer, least of all a correct refusal.
         name = f"`elastos {' '.join(map(str, args[:2]))}`"
         if done.returncode == -signal.SIGKILL:
@@ -286,6 +289,7 @@ class Home:
             self.port = probe.getsockname()[1]
         self.log = self.folder / "home.log"
         arguments = arguments or ("gateway", "--addr", f"127.0.0.1:{self.port}")
+        self.running = self.installed()  # an update may replace the file while this program goes on running
         with self.log.open("ab") as log:
             self.process = subprocess.Popen([str(self.elastos), *map(str, arguments)], stdout=log, stderr=log,
                                             env=dict(self.env, **(env or {})), cwd=self.folder,
@@ -358,7 +362,7 @@ class Home:
             raise
         with answer:
             reply = Reply(answer.status, answer.read(), answer.headers)
-        self.used(f"request {path.split('?')[0]}")
+        self.record(self.running, f"request {path.split('?')[0]}")
         return reply
 
     def get(self, path, **options):
@@ -409,10 +413,16 @@ class Home:
             "response": self.passkey.sign(begin["options"]["publicKey"], self.origin)})["step_up_token"]
 
     # -- apps -------------------------------------------------------------------------------------
-    def new_app(self, name="notes-demo"):
-        """`elastos capsule init` and `capsule build`: (project folder, bundle folder)."""
+    def new_app(self, name="notes-demo", title=None):
+        """`elastos capsule init` and `capsule build`: (project folder, bundle folder). With a `title` of its own
+        the app's screen shows which app is running."""
         self.run("capsule", "init", name)
         project = self.folder / name
+        if title:
+            code = (project / "src/lib.rs").read_text()
+            if code.count('"Starter"') != 1:
+                raise NoResult("the new app's title is not where this test looks for it")
+            (project / "src/lib.rs").write_text(code.replace('"Starter"', json.dumps(title)))
         self.build_app(project)
         return project, project / "dist/bundle"
 
@@ -469,7 +479,20 @@ class Home:
         assert set(found) & set(codes), f"refused, but not for {' or '.join(codes)}: {why}"
 
     def launch(self, cid):
+        """Start an app by its content ID, as a developer does. A person opens it with open_from_launcher()."""
         return self.post("/api/apps/home/launch/resident", {"cid": cid})
+
+    def open_from_launcher(self, name, cid):
+        """Open an installed app as a person does: find it among the apps Home shows, open that one. Its app id.
+        Check the screen afterwards: a name alone does not say which app was opened."""
+        shown = [entry for entry in self.ok("/api/apps/home/summary")["targets"]
+                 if entry["target"] == name or cid in json.dumps(entry)]
+        if not shown:
+            raise NotConnected("the app is installed, but Home's launcher does not show it, so a person cannot open it")
+        assert len(shown) == 1, f"Home's launcher shows the app {len(shown)} times"
+        opened = self.ok("/api/apps/home/launch", {"target": shown[0]["target"], "query": {"home_origin": self.origin}})
+        assert opened.get("capsule_id"), f"Home's launcher did not start the app: {one_line(opened)}"
+        return opened["capsule_id"]
 
     def frame(self, app, want=None, seconds=LIMIT):
         """The app's current screen, once `want` is in it."""
