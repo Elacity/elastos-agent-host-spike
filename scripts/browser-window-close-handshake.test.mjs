@@ -29,6 +29,13 @@ const homeShellHostSource = fs.readFileSync(
   new URL("../capsules/home/browser/home-shell-host.js", import.meta.url),
   "utf8",
 );
+const homeRuntimeSource = fs.readFileSync(
+  new URL(
+    "../elastos/crates/elastos-server/src/api/gateway_home_runtime.rs",
+    import.meta.url,
+  ),
+  "utf8",
+);
 
 function extractFunction(source, name) {
   const markers = [`async function ${name}(`, `function ${name}(`];
@@ -939,6 +946,38 @@ test("GUI launch timeout precedes host and Browser renewal timeouts", () => {
   );
   assert.ok(guiTimeout < hostTimeout);
   assert.ok(hostTimeout < browserTimeout);
+});
+
+function pageLaunchWaitMs(source) {
+  const match = source.match(/opening \? ([0-9_]+)/);
+  assert.ok(match, "page launch wait not found");
+  return Number(match[1].replaceAll("_", ""));
+}
+
+function homeLaunchLimitMs(source) {
+  const match = source.match(
+    /HOME_LAUNCH_LIMIT: Duration = Duration::from_secs\(([0-9_]+)\)/,
+  );
+  assert.ok(match, "HOME_LAUNCH_LIMIT not found");
+  return Number(match[1].replaceAll("_", "")) * 1_000;
+}
+
+test("page launch wait stays above Home launch limit", () => {
+  assert.ok(
+    pageLaunchWaitMs(homeGuiShellSource) > homeLaunchLimitMs(homeRuntimeSource),
+  );
+});
+
+test("page and Home launch limit search words fire", () => {
+  assert.equal(pageLaunchWaitMs("opening ? 315_000"), 315_000);
+  assert.equal(
+    homeLaunchLimitMs(
+      "HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300)",
+    ),
+    300_000,
+  );
+  assert.throws(() => pageLaunchWaitMs("opening without a wait"));
+  assert.throws(() => homeLaunchLimitMs("HOME_LAUNCH_LIMIT missing"));
 });
 
 function homeLaunchHarness() {

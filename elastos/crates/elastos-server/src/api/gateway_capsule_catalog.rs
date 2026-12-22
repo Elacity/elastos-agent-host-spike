@@ -838,13 +838,13 @@ async fn dispatch_capsule_launch_affordance(
                 (status, code, format!("{err:#}"))
             })?;
     }
-    let launch = launch_runtime_backed_home_target(
+    let launch = finish_catalog_launch(launch_runtime_backed_home_target(
         &state.data_dir,
         target_summary.target.as_str(),
         context,
         None,
-    )
-    .await
+    ))
+    .await?
     .map_err(|err| {
         (
             StatusCode::FORBIDDEN,
@@ -852,11 +852,33 @@ async fn dispatch_capsule_launch_affordance(
             format!("{err:#}"),
         )
     })?;
-    if let Some(message) = runtime_launch_failure(launch.as_ref()) {
-        return Err((StatusCode::BAD_GATEWAY, "runtime_launch_failed", message));
+    catalog_launch_output(&state.data_dir, &target_summary, context, launch)
+}
+
+async fn finish_catalog_launch<F, T>(launch: F) -> Result<T, (StatusCode, &'static str, String)>
+where
+    F: std::future::Future<Output = T>,
+{
+    run_home_launch_budget(launch).await.map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "launch_unconfirmed",
+            "Home could not confirm that the app opened.".to_string(),
+        )
+    })
+}
+
+fn catalog_launch_output(
+    data_dir: &std::path::Path,
+    target_summary: &HomeTargetSummary,
+    context: &HomeLaunchTokenContext,
+    launch: Option<GatewayRuntimeLaunchOutcome>,
+) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
+    if let Some(refusal) = runtime_launch_refusal(launch.as_ref()) {
+        return Err(refusal);
     }
     let route = append_home_launch_token(
-        &state.data_dir,
+        data_dir,
         &target_summary.route,
         target_summary.target.as_str(),
         target_summary
@@ -887,14 +909,26 @@ async fn dispatch_capsule_launch_affordance(
     }))
 }
 
-fn runtime_launch_failure(launch: Option<&GatewayRuntimeLaunchOutcome>) -> Option<String> {
-    let failed = launch.filter(|launch| launch.status == "failed")?;
-    Some(
-        failed
-            .detail
-            .clone()
-            .unwrap_or_else(|| "Runtime launch failed".to_string()),
-    )
+fn runtime_launch_refusal(
+    launch: Option<&GatewayRuntimeLaunchOutcome>,
+) -> Option<(StatusCode, &'static str, String)> {
+    let launch = launch?;
+    match launch.status.as_str() {
+        "launched" => None,
+        "unconfirmed" => Some((
+            StatusCode::GATEWAY_TIMEOUT,
+            "launch_unconfirmed",
+            "Home could not confirm that the app opened.".to_string(),
+        )),
+        _ => Some((
+            StatusCode::BAD_GATEWAY,
+            "runtime_launch_failed",
+            launch
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Runtime launch failed".to_string()),
+        )),
+    }
 }
 
 fn capsule_invoke_error(
@@ -2304,6 +2338,22 @@ mod tests {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     }
 
+    fn catalog_target_summary() -> HomeTargetSummary {
+        HomeTargetSummary {
+            target: "documents".to_string(),
+            window_policy: None,
+            title: "Documents".to_string(),
+            description: String::new(),
+            route: "/apps/documents/".to_string(),
+            attach_kind: "component".to_string(),
+            role: CapsuleRole::App,
+            target_kind: HomeTargetKind::App,
+            viewer: None,
+            viewer_title: None,
+            icon: Vec::new(),
+        }
+    }
+
     #[test]
     fn generic_invoke_propagates_runtime_launch_failure() {
         let launch = GatewayRuntimeLaunchOutcome {
@@ -2312,10 +2362,112 @@ mod tests {
             detail: Some("compute provider rejected launch".to_string()),
         };
         assert_eq!(
-            runtime_launch_failure(Some(&launch)).as_deref(),
-            Some("compute provider rejected launch")
+            runtime_launch_refusal(Some(&launch)),
+            Some((
+                StatusCode::BAD_GATEWAY,
+                "runtime_launch_failed",
+                "compute provider rejected launch".to_string(),
+            ))
         );
-        assert!(runtime_launch_failure(None).is_none());
+        assert!(runtime_launch_refusal(None).is_none());
+        let launched = GatewayRuntimeLaunchOutcome {
+            status: "launched".to_string(),
+            capsule_id: Some("documents".to_string()),
+            detail: None,
+        };
+        assert!(runtime_launch_refusal(Some(&launched)).is_none());
+    }
+
+    #[test]
+    fn catalog_launch_treats_unconfirmed_as_not_launched() {
+        let dir = tempfile::tempdir().unwrap();
+        let before =
+            super::super::gateway_home_token::home_launch_signature_calls_for_test(dir.path());
+        let context = HomeLaunchTokenContext::for_test(
+            "fixture",
+            "fixture",
+            None,
+            "fixture",
+            crate::auth::PrincipalKind::Human,
+        );
+        let launch = GatewayRuntimeLaunchOutcome {
+            status: "unconfirmed".to_string(),
+            capsule_id: None,
+            detail: Some("launch_unconfirmed".to_string()),
+        };
+        let err = catalog_launch_output(
+            dir.path(),
+            &catalog_target_summary(),
+            &context,
+            Some(launch),
+        )
+        .expect_err("an unconfirmed catalog launch is not a successful launch");
+        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(err.1, "launch_unconfirmed");
+        assert_eq!(err.2, "Home could not confirm that the app opened.");
+        assert!(!err.2.contains("home_token"));
+        assert_eq!(
+            super::super::gateway_home_token::home_launch_signature_calls_for_test(dir.path()),
+            before
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_launch_deadline_reports_an_unconfirmed_result() {
+        let start = tokio::time::Instant::now();
+        let Err((status, code, message)) =
+            finish_catalog_launch(std::future::pending::<()>()).await
+        else {
+            panic!("a missing answer cannot confirm a catalog launch");
+        };
+        assert_eq!(start.elapsed().as_secs(), 300);
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(code, "launch_unconfirmed");
+        assert_eq!(message, "Home could not confirm that the app opened.");
+        assert!(!message.contains("home_token"));
+    }
+
+    fn catalog_dispatch_body(source: &str) -> &str {
+        let start = source
+            .find("async fn dispatch_capsule_launch_affordance(")
+            .expect("dispatch_capsule_launch_affordance");
+        let rest = &source[start..];
+        let end = rest
+            .find("\nasync fn finish_catalog_launch")
+            .expect("finish_catalog_launch");
+        &rest[..end]
+    }
+
+    #[test]
+    fn catalog_launch_dispatch_uses_budget_and_refuses_before_output() {
+        let body = catalog_dispatch_body(include_str!("gateway_capsule_catalog.rs"));
+        let budget = body
+            .find("finish_catalog_launch(")
+            .expect("catalog launch budget");
+        let output = body
+            .find("catalog_launch_output(")
+            .expect("catalog launch output");
+        assert!(budget < output);
+        assert!(!body.contains("append_home_launch_token("));
+    }
+
+    #[test]
+    fn catalog_launch_dispatch_search_words_fire() {
+        let planted = "\
+async fn dispatch_capsule_launch_affordance() {\n\
+    finish_catalog_launch(launch);\n\
+    catalog_launch_output();\n\
+}\n\
+async fn finish_catalog_launch() {}\n";
+        let body = catalog_dispatch_body(planted);
+        assert!(body.contains("finish_catalog_launch("));
+        assert!(body.contains("catalog_launch_output("));
+        let missing = "\
+async fn dispatch_capsule_launch_affordance() {}\n\
+async fn finish_catalog_launch() {}\n";
+        let empty = catalog_dispatch_body(missing);
+        assert!(!empty.contains("finish_catalog_launch("));
+        assert!(!empty.contains("catalog_launch_output("));
     }
 
     #[test]

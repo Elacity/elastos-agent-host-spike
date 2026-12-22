@@ -79,18 +79,37 @@ pub(super) async fn home_launch(
 async fn finish_home_launch(
     launch: impl std::future::Future<Output = HomeLaunchResult>,
 ) -> HomeLaunchResult {
+    run_home_launch_budget(launch).await.map_err(|_| {
+        let body = serde_json::json!({"code": "launch_unconfirmed",
+            "error": "Home could not confirm that the app opened."});
+        (StatusCode::GATEWAY_TIMEOUT, Json(body))
+    })?
+}
+
+/// Home 300 s budget. Nested POST waits remaining time minus 1 s.
+/// Catalog launch uses the same budget so its POST cannot outlive Home.
+pub(super) async fn run_home_launch_budget<F, T>(
+    launch: F,
+) -> Result<T, tokio::time::error::Elapsed>
+where
+    F: std::future::Future<Output = T>,
+{
+    if HOME_DEADLINE.try_with(|_| ()).is_ok() {
+        return Ok(launch.await);
+    }
     let start = tokio::time::Instant::now();
     let deadline = start + HOME_LAUNCH_LIMIT;
-    tokio::time::timeout_at(deadline, HOME_DEADLINE.scope(deadline, launch))
-        .await
-        .map_err(|_| {
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let limit_s = HOME_LAUNCH_LIMIT.as_secs();
-            tracing::warn!(elapsed_ms, limit_s, "Home launch timed out");
-            let body = serde_json::json!({"code": "launch_unconfirmed",
-                "error": "Home could not confirm that the app opened."});
-            (StatusCode::GATEWAY_TIMEOUT, Json(body))
-        })?
+    match tokio::time::timeout_at(deadline, HOME_DEADLINE.scope(deadline, launch)).await {
+        Ok(value) => Ok(value),
+        Err(elapsed) => {
+            tracing::warn!(
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                limit_s = HOME_LAUNCH_LIMIT.as_secs(),
+                "Home launch timed out"
+            );
+            Err(elapsed)
+        }
+    }
 }
 
 async fn launch_home_app(
@@ -932,7 +951,8 @@ async fn post_runtime_capsule(
     request: serde_json::Value,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     let start = tokio::time::Instant::now();
-    // Direct catalog calls have no enclosing Home request and get the full budget.
+    // Catalog launch now runs inside Home's 300 s budget. Helper tests with
+    // no enclosing request still get the full budget.
     let remaining = HOME_DEADLINE
         .try_with(|end| end.saturating_duration_since(start))
         .unwrap_or(HOME_LAUNCH_LIMIT);
@@ -2822,6 +2842,35 @@ mod tests {
         assert_eq!(start.elapsed().as_secs(), 300);
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(body["code"], "launch_unconfirmed");
+        assert_eq!(body["error"], "Home could not confirm that the app opened.");
+        assert!(body.get("route").is_none());
+    }
+
+    #[test]
+    fn home_launch_unconfirmed_status_is_not_launched() {
+        let launch = GatewayRuntimeLaunchOutcome {
+            status: "unconfirmed".to_string(),
+            capsule_id: None,
+            detail: Some("launch_unconfirmed".to_string()),
+        };
+        assert_ne!(launch.status, "launched");
+        let response = HomeLaunchResponse {
+            expires_at: 0,
+            target: "documents".to_string(),
+            window_policy: None,
+            title: "Documents".to_string(),
+            route: String::new(),
+            attach_kind: "component".to_string(),
+            role: CapsuleRole::App,
+            target_kind: HomeTargetKind::App,
+            viewer: None,
+            viewer_title: None,
+            launch_status: Some(launch.status.clone()),
+            launch_detail: launch.detail.clone(),
+            capsule_id: None,
+        };
+        assert_eq!(response.launch_status.as_deref(), Some("unconfirmed"));
+        assert_ne!(response.launch_status.as_deref(), Some("launched"));
     }
 
     fn assert_unconfirmed(outcome: GatewayRuntimeLaunchOutcome) {
