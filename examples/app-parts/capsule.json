@@ -8,7 +8,7 @@
   "type": "wasm",
   "runtime_abi": "elastos.component/v1",
   "bus_contract": "elastos:bus@2.0.0",
-  "wit_world_sha256": "99f0c1ad55c58a79ca1a1df30d74a4def8bb8003a08aab7e3055475dc380ad7e",
+  "wit_world_sha256": "f456383023e8f247f6f271d830b45e6198ae8f654b4bdc789148a802f2b81b6d",
   "execution": "component",
   "projections": [
     "facts"

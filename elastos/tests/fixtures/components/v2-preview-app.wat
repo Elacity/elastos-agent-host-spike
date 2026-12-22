@@ -64,7 +64,7 @@
       (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button) (case "composer" $button)
       (case "tabs" (list $tab)) (case "modal-confirm" $confirmation) (case "choice" $choice)
       (case "table" $table) (case "card" $card) (case "status-badge" $badge)
-      (case "file-picker-intent" $button)))
+      (case "file-picker-intent" $button) (case "media-surface" $image)))
     (export "block" (type $block (eq $block-record)))
     (type $document (list $block))
     (export "bus-error" (type $ui-error (eq $error)))

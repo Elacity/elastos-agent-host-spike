@@ -91,6 +91,7 @@ interface ui {
     card(card),
     status-badge(status-badge),
     file-picker-intent(button),
+    media-surface(image),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }

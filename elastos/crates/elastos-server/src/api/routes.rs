@@ -138,6 +138,7 @@ pub async fn list_capsules(
 pub(crate) struct ResidentFrameQuery {
     app: String,
     principal: String,
+    after: Option<u64>,
 }
 
 /// One stored frame. The shell token returns the frame for the principal
@@ -166,6 +167,21 @@ pub(crate) async fn resident_frame(
         Err(response) => return response,
     };
     let _query_names = query.principal.as_str();
+    if let Some(after) = query.after {
+        if !query.app.is_empty() && query.app.len() <= 128 {
+            // Home may name the app. The wait needs its running id, or it
+            // would end at once and Home would ask again without a pause.
+            if let Some(app) = resident_app_id(&runtime, &query.app, &principal).await {
+                runtime
+                    .host_state()
+                    .watch_v2_media(&principal, &app, after)
+                    .await;
+            }
+            if let Err(refusal) = resident_frame_principal(&sessions, &shells, &headers).await {
+                return refusal.into_response();
+            }
+        }
+    }
     resident_frame_body(&runtime, &query.app, &principal).await
 }
 
@@ -642,7 +658,10 @@ async fn resident_frame_body(
     match crate::component::v2_frame_answer(runtime.host_state().as_ref(), principal, &app).await {
         Ok(bytes) => (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            [
+                (axum::http::header::CONTENT_TYPE, "application/json"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+            ],
             bytes,
         )
             .into_response(),
