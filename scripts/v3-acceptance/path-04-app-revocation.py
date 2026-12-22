@@ -1,7 +1,9 @@
 """Path 4: app updates, app revocation and live stop (CC-4)."""
 import json
+import subprocess
+import time
 
-from v3home import Case, NotConnected, edit_manifest, one_line
+from v3home import LIMIT, Case, NotConnected, edit_manifest, one_line, said
 
 APP, OTHER = "notes-demo", "tasks-demo"
 NOTE = f"localhost://Users/self/.AppData/{APP}/note.txt"
@@ -74,14 +76,35 @@ def follow(publisher, home, did):
              "--connect-ticket", peer["connect_ticket"], "--publisher-node-id", peer["node_id"])
 
 
+def approved(home, *args):
+    """Run a command that waits for the owner, who approves it in Home with the passkey."""
+    program = home.installed()
+    waiting = subprocess.Popen([str(home.elastos), *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, env=home.env, cwd=home.folder)
+    base, deadline = "/api/home/cli-mint/", time.monotonic() + LIMIT
+    while waiting.poll() is None and time.monotonic() < deadline:
+        asked = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
+        if asked:
+            request = {"request_id": asked[0]["request_id"]}
+            begun = home.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1"))
+            home.ok(base + "approve", dict(request, schema="elastos.home.cli-mint.approve/v1",
+                                           response=home.passkey.sign(begun["options"]["publicKey"], home.origin)))
+            break
+        time.sleep(0.2)
+    out, err = waiting.communicate(timeout=LIMIT)
+    home.record(program, f"command {args[0]} {args[1]}")
+    return waiting.returncode, out, err
+
+
 def install(home, bundle, entry):
     """The first install: this Home has the app's folder and the signature from the catalog."""
     seal = home.folder / f"{entry['name']}.sig.json"
     seal.write_text(entry["bundle_signature_json"])
     accepted, cid = home.stage(bundle, seal)
     assert accepted and cid == entry["bundle_cid"], f"the published app was refused: {cid}"
-    home.ok("/api/home/apps/install", {"cid": cid})
-    return cid
+    code, out, err = approved(home, "capsule", "install", cid)
+    assert code == 0 and cid in out, f"the owner cannot install the app: {said(err or out)}"
+    return cid, err
 
 
 def refresh(home, did, sequence):
@@ -132,8 +155,9 @@ with Case("CC-4") as case:
         assert code, "Home took the catalog of a publisher its owner has not approved"
         home.trust_publisher({"signer_did": did}, APP)
         refresh(home, did, 2)
-        first = install(home, bundle, entry)
-        other = install(home, other_bundle, other)
+        first, told = install(home, bundle, entry)
+        assert f"{APP} 0.1.0" in told and "write on " + NOTE in told, f"the permissions were not shown: {told}"
+        other, _ = install(home, other_bundle, other)
         assert listed(home) == (first, "0.1.0"), f"Home lists {listed(home)}"
         old = home.open_from_launcher(APP, first)
         saved = home.settle(old, ("0.1.0 ",))
@@ -169,7 +193,17 @@ with Case("CC-4") as case:
         home.stop()
         home.start(env=DIRECT)
         stays_closed(home, second)
-        home.frame(home.open_from_launcher(OTHER, other), "The other app")
-        proven("an update arrives by refresh and the app still has its saved note; a withdrawal stops the running "
-               "app, no way to open it works, also after a restart, Home shows the reason, and another app of the "
-               "same publisher goes on running")
+        beside = home.open_from_launcher(OTHER, other)
+        home.frame(beside, "The other app")
+
+        # 5. The owner removes the other app.
+        code, out, err = approved(home, "capsule", "remove", OTHER)
+        assert code == 0 and json.loads(out)["saved_state"] == "kept", f"it cannot be removed: {said(err or out)}"
+        assert home.until(lambda: stopped(home, beside), 10), "the removed app still runs"
+        assert all(app["app_name"] != OTHER for app in home.ok("/api/home/apps")["apps"]), "Home still lists it"
+        reply = home.post("/api/apps/home/launch", {"target": OTHER, "query": {"home_origin": home.origin}})
+        assert reply.status != 200 or not reply.json.get("capsule_id"), f"the removed app opened: {reply}"
+        proven("the owner installs with a command that shows what the app wants; an update arrives by refresh and "
+               "the app still has its saved note; a withdrawal stops the running app, no way to open it works, also "
+               "after a restart, Home shows the reason, and another app of the same publisher goes on running until "
+               "the owner removes it")

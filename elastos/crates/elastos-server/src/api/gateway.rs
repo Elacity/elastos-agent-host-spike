@@ -977,17 +977,23 @@ async fn remove_home_app(
     let Ok(owner) = gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let removed = gateway_home_runtime::remove_home_app(
-        &state.data_dir,
-        owner.principal_id(),
-        &app.publisher_did,
-        &app.app_name,
-        app.delete_saved_state,
-    )
-    .await;
+    let (name, delete_saved_state) = (app.app_name.clone(), app.delete_saved_state);
+    // The task finishes the removal even when the caller goes away.
+    let removed = tokio::spawn(async move {
+        gateway_home_runtime::remove_home_app(
+            &state.data_dir,
+            owner.principal_id(),
+            &app.publisher_did,
+            &app.app_name,
+            app.delete_saved_state,
+        )
+        .await
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
     match removed {
         Ok((record, deleted)) => {
-            let saved = match (app.delete_saved_state, deleted) {
+            let saved = match (delete_saved_state, deleted) {
                 (_, true) => "deleted",
                 (true, false) => "none",
                 (false, false) => "kept",
@@ -1012,7 +1018,7 @@ async fn remove_home_app(
         )
             .into_response(),
         Err(error) => {
-            tracing::warn!(%error, app = %app.app_name, "App removal did not finish");
+            tracing::warn!(%error, app = %name, "App removal did not finish");
             (
                 StatusCode::CONFLICT,
                 Json(serde_json::json!({

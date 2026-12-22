@@ -822,6 +822,8 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     let mut gateway = start_gateway(lab.consumer_home.path(), &lab.dir)?;
     let origin = bind_url(&gateway);
     install_ok(&origin, &lab.dir, &lab.cid).await?;
+    let installed = list_installed_apps(&lab.dir)?.remove(0);
+    ensure!(installed.active_version == "0.1.0", "{installed:?}");
     let (status, body) = launch(&origin, &lab.dir, "notes-app").await?;
     ensure!(
         status == 200,
@@ -1081,11 +1083,23 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     ensure!(status == 200, "{status} {body}");
     let store = dir.join("ElastOS/System/Auth/bundle-revocations.json");
     let saved = fs::read(&store)?;
+    let running = |rows: Vec<Value>| rows.iter().filter(|row| row["status"] == "running").count();
+    let before = running(runtime_rows(dir).await?);
     fs::write(&store, b"{")?;
     let (status, body) = runtime_start(dir, &wide).await?;
-    ensure!(status >= 400, "a damaged store admitted an app: {body}");
-    let (_, body) = launch(&origin, dir, "notes-app").await?;
-    ensure!(body["launch_status"] != "launched", "{body}");
+    ensure!(
+        status == 400 && body["error"] == "bundle_store_io",
+        "a damaged store: {status} {body}"
+    );
+    let (status, body) = launch(&origin, dir, "notes-app").await?;
+    ensure!(
+        status >= 400 && body["capsule_id"].is_null(),
+        "{status} {body}"
+    );
+    ensure!(
+        running(runtime_rows(dir).await?) == before,
+        "a damaged store opened an app"
+    );
     fs::write(&store, saved)?;
     let (status, body) = runtime_start(dir, &wide).await?;
     ensure!(status == 200, "{status} {body}");

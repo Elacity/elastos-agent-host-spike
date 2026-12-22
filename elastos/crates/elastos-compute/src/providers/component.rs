@@ -2136,10 +2136,7 @@ impl ComponentProvider {
                     ElastosError::Compute(format!("Component check task join error: {err}"))
                 })??;
         let refused = |err| run_error("Component does not match the v2 contract", err);
-        let mut linker = Linker::<ComponentState>::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
-        let ready = linker
+        let ready = Self::v2_linker(&engine)?
             .instantiate_pre(&component)
             .and_then(v2::ProductCapsuleV2Pre::new)
             .map_err(refused)?;
@@ -2220,6 +2217,14 @@ impl ComponentProvider {
         Ok(())
     }
 
+    /// What a Bus v2 app can reach. The install check and a run use the same.
+    fn v2_linker(engine: &Engine) -> Result<Linker<ComponentState>> {
+        let mut linker = Linker::new(engine);
+        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        Ok(linker)
+    }
+
     async fn run_v2(
         engine: Engine,
         component: Component,
@@ -2228,9 +2233,7 @@ impl ComponentProvider {
         control: V2RunControl,
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
-        let mut linker = Linker::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        let linker = Self::v2_linker(&engine)?;
         let end = Self::run_v2_linked(
             engine,
             component,

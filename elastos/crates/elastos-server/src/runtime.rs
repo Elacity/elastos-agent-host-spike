@@ -321,9 +321,9 @@ struct AdmittedClosure {
 }
 
 /// Each admission owns the root followed by the pins from the same walk.
-type BundleMembers = Arc<[(String, String)]>;
+pub(crate) type BundleMembers = Arc<[(String, String)]>;
 
-fn check_members(
+pub(crate) fn check_members(
     members: &BundleMembers,
     set: &RevocationSet,
 ) -> std::result::Result<(), BundleRefusal> {
@@ -5650,7 +5650,7 @@ impl Runtime {
         &self,
         data_dir: &Path,
         cid: &str,
-    ) -> std::result::Result<(String, CapsuleManifest), BundleRefusal> {
+    ) -> std::result::Result<(BundleMembers, CapsuleManifest), BundleRefusal> {
         let budget = bundle_admission::BUNDLE_WALK_BUDGET;
         let root = self
             .admit_bundle_closure(data_dir, cid, budget, false, |_| {})
@@ -5664,7 +5664,7 @@ impl Runtime {
         ComponentProvider::check_v2_startable(bytes)
             .await
             .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
-        Ok((root.accepted.signer_did, manifest))
+        Ok((root.members, manifest))
     }
 
     /// Walk and admit `cid` and every bundle it pins, under one reading of
@@ -6810,6 +6810,7 @@ impl Runtime {
                     let cause = match &refusal {
                         BundleRefusal::Revoked { .. } => "revoked",
                         BundleRefusal::NotActiveVersion => "not the active version",
+                        BundleRefusal::StartFailed(_) => "installed app list unavailable",
                         _ => "revocation store unreadable",
                     };
                     held.finish_instance(CAPSULE_STOPPED, cause, true).await;
