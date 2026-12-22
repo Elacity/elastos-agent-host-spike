@@ -399,7 +399,7 @@ def hosted_model(home, allowed, other):
 
 
 # An app that sends a message to a person and waits for the next one. The test types one command at a time into it.
-MESSAGE_APP = r'''wit_bindgen::generate!({ path: "wit", world: "message-app" });
+MESSAGE_APP = r'''wit_bindgen::generate!({ path: "wit", world: "message-app", generate_all });
 use elastos::bus::types::{BusError, Event};
 use elastos::bus::ui::{Block, Button, Span};
 use elastos::messaging::inbox::{next_event, send};
