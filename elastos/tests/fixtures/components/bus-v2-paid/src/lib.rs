@@ -35,6 +35,8 @@ struct App {
     /// Fixed by the first proof that passes. A later one must name the same.
     holder: Option<String>,
     first: Option<Held>,
+    /// The newest proof that arrived. A pasted proof must answer its challenge.
+    last: Option<Held>,
 }
 
 impl App {
@@ -96,7 +98,9 @@ impl App {
                         .get_or_insert_with(|| held.proof.holder_did.clone());
                     self.first.get_or_insert_with(|| held.clone());
                 }
-                passed.and_then(|()| also.map_or(Ok(()), |also| also(self, &held)))
+                let outcome = passed.and_then(|()| also.map_or(Ok(()), |also| also(self, &held)));
+                self.last = Some(held);
+                outcome
             }
         };
         let text = |text: String| Block::Paragraph(vec![Span::Plain(text)]);
@@ -152,6 +156,7 @@ impl exports::elastos::bus::lifecycle::Guest for Paid {
             session: context.session,
             holder: None,
             first: None,
+            last: None,
         };
         app.show(None).await?;
         while let Some(event) = events.next().await {
@@ -168,11 +173,12 @@ impl exports::elastos::bus::lifecycle::Guest for Paid {
                 Event::TextSubmitted((_, text)) => {
                     app.show(Some(&move |app, now| {
                         let (proof, signature) = unpack(&text).ok_or("not a proof")?;
+                        let last = app.last.as_ref().ok_or("there is no earlier proof")?;
                         app.judge(
                             &Held {
                                 proof,
                                 signature,
-                                ..now.clone()
+                                ..last.clone()
                             },
                             now.checked_at,
                         )

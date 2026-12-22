@@ -2,19 +2,19 @@
 
 A real paid app, a real signed Home, and a chain that exists only in this process: two local servers
 that answer who holds the item. The wallets are made by Home for this test and are deleted with it.
-No live chain, no money. Run it alone on built release programs, with no test features:
-  V3_BIN=target/release V3_WORK=$(mktemp -d) python3 scripts/v3-acceptance/path-05-paid-content.py
+No live chain, no money. The shared runner builds the shipped program and gives this file its Home:
+  scripts/v3-installed-binary-acceptance.sh --path 5 --require-all
 """
 import http.cookiejar
 import http.server
 import json
+import os
 import re
-import shutil
-import socket
+import subprocess
 import threading
 import time
 
-from v3home import ROOT, Case
+from v3home import LIMIT, ROOT, Case, NoResult
 
 APP = ROOT / "elastos/tests/fixtures/components/bus-v2-paid"
 CONTRACT = "0x" + "ab" * 20
@@ -101,7 +101,7 @@ class Screen:
         self.read()
 
     def read(self):
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + LIMIT
         while time.monotonic() < deadline:
             reply = self.home.get(f"/api/apps/home/frame?app={self.app}")
             if reply.status == 200 and reply.json.get("nodes") and reply.json["revision"] != self.revision:
@@ -111,7 +111,7 @@ class Screen:
                 self.proof = (re.search(r'"([0-9a-f]{300,})"', nodes) or [None, ""])[1]
                 return self
             time.sleep(0.2)
-        raise AssertionError(f"the paid app shows nothing new: {reply}")
+        raise NoResult(f"the paid app shows nothing new: {reply}")
 
     def press(self, action):
         self.home.press(self.app, action, self.revision)
@@ -124,19 +124,29 @@ class Screen:
         return self.read()
 
     def locked(self, words, what):
-        assert not self.open and words in self.why, f"{what}: open={self.open}, the app says {self.why!r}"
+        assert words and not self.open and words in self.why, f"{what}: open={self.open}, the app says {self.why!r}"
 
 
-def app_bundle(home, name, item="7", wasm=None):
+def build_app(home):
+    """The app compiled now from its Rust source, not the copy the unit tests use."""
+    out = home.folder / "built"
+    out.mkdir()
+    env = dict(home.env, HOME=os.environ.get("V3_REAL_HOME", os.environ["HOME"]), COMPONENT_CAPSULE_OUT_DIR=str(out),
+               CARGO_TARGET_DIR=str(home.folder / "app-target"), CARGO_BUILD_BUILD_DIR=str(home.folder / "app-build"))
+    done = subprocess.run(["bash", str(APP / "build.sh")], env=env, capture_output=True, text=True)
+    if done.returncode:
+        raise NoResult(f"the paid app did not build: {done.stderr[-400:]}")
+    return (out / WASM).read_bytes()
+
+
+def app_bundle(home, name, wasm, item="7"):
     """The paid app as its publisher ships it: staged and signed."""
     folder = home.folder / name
     folder.mkdir()
     manifest = json.loads((APP / "capsule.json").read_text())
     manifest["name"], manifest["access"]["item_id"] = name, item
     (folder / "capsule.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    shutil.copyfile(APP / WASM, folder / WASM)
-    if wasm is not None:
-        (folder / WASM).write_bytes(wasm)
+    (folder / WASM).write_bytes(wasm)
     signature = home.folder / f"{name}.sig.json"
     signed = json.loads(home.run("sign-bundle", folder, "--out", signature).splitlines()[-1])
     return folder, signature, signed
@@ -151,20 +161,6 @@ def refused(home, cid, status, words, what):
     assert after == before, f"{what}: an app process was started"
 
 
-def wake(home, cid):
-    """The first start of any app also starts Home's app Runtime, which can outlast one request on a busy
-    machine. Nobody holds the item yet, so these starts open nothing whatever they answer."""
-    for _ in range(4):
-        try:
-            reply = home.launch(cid)
-        except (TimeoutError, socket.timeout):  # two names in Python 3.9, which macOS ships
-            continue
-        assert reply.status != 200, f"the paid app started before anyone held the item: {reply}"
-        if reply.status != 503:
-            return
-    raise AssertionError("Home's app Runtime did not start")
-
-
 def paid_path(home, chain):
     chain_arguments = [part for url in chain.urls for part in ("--evidence-rpc-url", url)]
     home.run("protected-content-config", "generate-chain-config", "--data-dir", home.data,
@@ -172,6 +168,7 @@ def paid_path(home, chain):
              "--rpc-url", chain.urls[0], *chain_arguments, "--rights-contract", GATEWAY,
              "--authority-gateway-contract", GATEWAY, "--mint-ledger", CONTRACT,
              "--mint-pay-token", "0x" + "02" * 20, "--mint-asset-created-emitter", "0x" + "03" * 20)
+    program = build_app(home)
     home.start()
     holder = Person(home, "Holder")
     with holder:
@@ -183,17 +180,16 @@ def paid_path(home, chain):
         # Home lets only its admins start such an app, so the second person is one too. The item decides.
         promoted = home.app(f"/api/auth/passkeys/{visitor.passkey_id}/promote-admin", {})
         assert promoted.status == 200, f"the second person cannot become an admin: {promoted}"
-        folder, signature, signed = app_bundle(home, "paid-demo")
+        folder, signature, signed = app_bundle(home, "paid-demo", program)
         home.trust_publisher(signed, "paid-demo")
         accepted, cid = home.stage(folder, signature)
         assert accepted, f"the paid app cannot be installed: {cid}"
         # The same policy on bytes that are no program at all. Only a compiler could tell.
-        accepted, broken = home.stage(*app_bundle(home, "paid-broken", wasm=b"not a program")[:2])
+        accepted, broken = home.stage(*app_bundle(home, "paid-broken", b"not a program")[:2])
         assert accepted, f"the broken paid app cannot be installed: {broken}"
-        accepted, other = home.stage(*app_bundle(home, "paid-other", item="8")[:2])
+        accepted, other = home.stage(*app_bundle(home, "paid-other", program, item="8")[:2])
         assert accepted, f"the second paid app cannot be installed: {other}"
 
-        wake(home, cid)
         # 1. Nobody holds the item yet, and a chain that does not answer is not a yes.
         denied = "this person does not hold the paid item"
         refused(home, cid, 403, denied, "a person without the item")
@@ -236,8 +232,9 @@ def paid_path(home, chain):
         assert again.open, f"the second session is locked: {again.why!r}"
         again.paste(old).locked("session does not match", "a proof from another session")
         assert again.press("again").open, "a good proof no longer opens the app"
-        again.paste(again.proof[:-2] + ("00" if again.proof[-2:] != "00" else "01")).locked(
-            "", "a proof with a changed signature")
+        assert again.paste(again.proof).open, "the app refuses its own newest proof"
+        changed = again.proof[:-128] + ("00" if again.proof[-128:-126] != "00" else "01") + again.proof[-126:]
+        again.paste(changed).locked("signature is invalid", "a proof with a changed signature")
 
         # 5. A proof ends after 60 seconds, though everything else in it is right.
         assert first.press("first").open, "the first proof was refused while it was still good"

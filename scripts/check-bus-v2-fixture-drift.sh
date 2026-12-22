@@ -12,6 +12,18 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUSTC_BIN="${RUSTC_BIN:-rustc}"
+
+# The paid app links elastos-common, so its bytes change with code it does not
+# use and with the build machine. Its record names the inputs that decide what
+# it does. This part needs no toolchain and runs on every machine.
+PAID="$ROOT/elastos/tests/fixtures/components/bus-v2-paid"
+if ! python3 "$ROOT/scripts/paid-fixture-inputs.py" | cmp -s - "$PAID/built-from.txt"; then
+    echo "bus-v2-paid fixture drift: its sources changed after the committed component was built" >&2
+    echo "run $PAID/build.sh and commit the refreshed component and built-from.txt" >&2
+    exit 1
+fi
+echo "bus-v2-paid fixture was built from the committed sources"
+
 FIXTURE="$ROOT/elastos/tests/fixtures/components/bus-v2"
 
 [[ -f "$FIXTURE/capsule.json" ]] || { echo "missing $FIXTURE/capsule.json" >&2; exit 1; }

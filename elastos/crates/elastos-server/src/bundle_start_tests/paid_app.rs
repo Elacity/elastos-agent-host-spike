@@ -65,6 +65,10 @@ impl Shown {
             .start_resident_by_bundle(&home.data(), cid, Some(person))
             .await
             .unwrap();
+        Shown::of(home, &handle).await
+    }
+
+    async fn of(home: &Home, handle: &elastos_compute::CapsuleHandle) -> Shown {
         let mut shown = Shown {
             rt: home.runtime.clone(),
             id: handle.id.0.clone(),
@@ -180,13 +184,25 @@ async fn a_real_paid_app_checks_its_own_proof_and_notices_a_lost_item() {
     home.runtime
         .set_provider_registry(registry, caps.into(), pending, data.clone())
         .await;
-    let book = Arc::new(Book(true.into()));
+    let book = Arc::new(Book(false.into()));
     home.runtime.set_access_gate(book.clone()).await;
 
     let paid = app_manifest();
     let cid = home
         .stage(&app_folder(&home, "paid", &paid), &publisher)
         .await;
+    // The provider clears this mark just before it starts an app's thread, so
+    // a thread that started and already ended would still show.
+    let guests = home.runtime.component_guests().unwrap();
+    let mark = &guests.panic_next_v2;
+    mark.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        start_paid_resident(&home, &cid).await.unwrap_err(),
+        BundleRefusal::AccessDenied("this person does not hold the paid item".into())
+    );
+    assert!(mark.swap(false, std::sync::atomic::Ordering::SeqCst));
+    assert!(home.runtime.list_capsules().await.is_empty());
+    book.0.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut shown = Shown::start(&home, &cid).await;
     assert!(shown.open(), "{}", shown.text);
     shown.press("first").await;
@@ -233,6 +249,65 @@ async fn a_real_paid_app_checks_its_own_proof_and_notices_a_lost_item() {
         .manifest
         .access
         .is_some()));
+}
+
+/// The other launch route: a signed folder this Home installed.
+#[tokio::test]
+async fn a_real_paid_app_starts_from_its_installed_folder() {
+    use elastos_runtime::signature::{hash_content, sign_capsule};
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let publisher = key(141);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    empty_installed_inventory(&data);
+    elastos_identity::load_or_create_did(&data).unwrap();
+    let _auth = crate::api::gateway::set_test_home_launch_auth_data_dir(&data);
+    let caps = CapabilityManager::new(Arc::default(), Arc::default(), Arc::default());
+    let pending = Arc::new(PendingRequestStore::new(caps.audit_log().clone()));
+    home.runtime
+        .set_provider_registry(Arc::default(), caps.into(), pending, data.clone())
+        .await;
+    let book = Arc::new(Book(false.into()));
+    home.runtime.set_access_gate(book.clone()).await;
+
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_value(app_manifest()).unwrap();
+    let wasm = fs::read(Path::new(APP).join(WASM)).unwrap();
+    sign_capsule(&publisher, &mut manifest, &hash_content(&wasm)).unwrap();
+    let folder = app_folder(
+        &home,
+        "bus-v2-paid",
+        &serde_json::to_value(&manifest).unwrap(),
+    );
+    crate::setup::record_install_cid(home.dir.path(), &folder, &folder);
+    let start = || {
+        let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+        home.runtime
+            .start_local_with_signer(&folder, vec![], Some(person), None, None)
+    };
+    let guests = home.runtime.component_guests().unwrap();
+    let mark = &guests.panic_next_v2;
+    mark.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refusal = start().await.map(|_| ()).unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "Permission denied: this person does not hold the paid item"
+    );
+    assert!(mark.swap(false, std::sync::atomic::Ordering::SeqCst));
+    assert!(home.runtime.list_capsules().await.is_empty());
+
+    book.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (handle, _) = start().await.unwrap();
+    let mut shown = Shown::of(&home, &handle).await;
+    assert!(shown.open(), "{}", shown.text);
+    book.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    shown.press("again").await;
+    assert!(
+        shown.text.contains("does not hold the paid item"),
+        "{}",
+        shown.text
+    );
+    shown.stop().await;
 }
 
 /// What a dishonest answer changes, after the honest proof is made and before

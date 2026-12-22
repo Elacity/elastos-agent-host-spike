@@ -1,0 +1,7 @@
+e7c7f3741d92c9eb8c4938dcbd1b0e982e7f6af81635dc57fff397bdec41a5eb tests/fixtures/components/bus-v2-paid/src/lib.rs
+75786d8ed7f677933405ae8aae0ca4f11bb679860f76e743b0af52d3ef34c43e tests/fixtures/components/bus-v2-paid/Cargo.toml
+e0f76b976b8d5d770145f854ba601eca0f0ed0190b8e88e1c5377c2aac678360 tests/fixtures/components/bus-v2-paid/Cargo.lock
+d878dfbca0a8335bd59d63c51d106af19aaf2a52bdfeb33fdb68a05d97c76710 tests/fixtures/components/bus-v2-paid/bus-v2-paid.component.wasm
+644f6b804c47626cc72df76ec0489cf9ecbc00430c654e0afb49c15a54adad47 wit-bus-v2/elastos-bus-v2.wit
+a09345124e5670b5193dea49cda8325a7ad698fcedd4f16863d2ccbfb576a904 wit-access/elastos-access-v0-1.wit
+d8a23e1c1cdf563bd4a8b62b7b0b4aa6661d12df5ad32e23d4fa42572f59c8db crates/elastos-common/src/access_proof.rs
