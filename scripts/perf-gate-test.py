@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """The performance gate says no at one unit over each limit, and to a missing reading."""
+import hashlib
 import json
 import os
 from pathlib import Path
 from runpy import run_path
+import shutil
 import signal
 import subprocess
 import sys
@@ -57,6 +59,21 @@ class Gate(unittest.TestCase):
             os.killpg(home.pid, signal.SIGKILL)
             home.wait()
             home.stdout.close()
+
+    def test_a_program_is_named_by_its_bytes_not_its_command(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(shutil.which("sleep")).resolve()
+            copy = Path(folder) / "66"
+            shutil.copyfile(source, copy)
+            copy.chmod(0o700)
+            names = {hashlib.sha256(copy.read_bytes()).hexdigest(): "exit-provider"}
+            child = subprocess.Popen([str(copy), "60"])
+            try:
+                self.assertEqual(GATE["installed_name"](child.pid, copy, names), "exit-provider")
+                self.assertEqual(GATE["installed_name"](child.pid, copy, {}), "66")
+            finally:
+                child.kill()
+                child.wait()
 
     def test_an_unreadable_program_is_an_error_not_zero(self):
         gone = subprocess.Popen([sys.executable, "-c", ""])

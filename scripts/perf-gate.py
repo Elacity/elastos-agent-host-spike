@@ -99,15 +99,22 @@ def family(root):
         found |= more
 
 
+def installed_name(pid, path, names):
+    """Home runs its helpers from private copies ("provider" on macOS) or from
+    memory (a bare number on Linux), so a program is named by its own bytes."""
+    try:
+        file = path if sys.platform == "darwin" else Path(f"/proc/{pid}/exe")
+        return names.get(hashlib.sha256(file.read_bytes()).hexdigest(), path.name)
+    except OSError:
+        return path.name  # a program that hides its file keeps its command name
+
+
 def home_memory(root, names=None):
-    """Home runs its helpers from private copies all called "provider", so
-    names (file digest to installed name) says which program each copy is."""
     programs = []
     for pid, path in family(root).items():
         try:
             held = memory(pid)
-            digest = hashlib.sha256(path.read_bytes()).hexdigest() if names and path.is_file() else None
-            programs.append({"program": (names or {}).get(digest, path.name), "bytes": held})
+            programs.append({"program": installed_name(pid, path, names) if names else path.name, "bytes": held})
         except (RuntimeError, OSError):
             if pid == root or pid in family(root):
                 raise  # still running, so its memory must be counted
