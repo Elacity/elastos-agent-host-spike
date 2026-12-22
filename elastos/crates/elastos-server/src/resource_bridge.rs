@@ -7748,12 +7748,13 @@ pub(crate) mod tests {
         // to the admitted person for both new and reused residents.
         // `start_resident_by_bundle_observed` and supervisor each read it once.
         // Runtime converts it once, for both launch boundaries, together with
-        // the person's or agent's public identity.
+        // the person's or agent's public identity. It asks once more whether
+        // the launcher is an agent, which is told its own identity unasked.
         assert_eq!(
             production_counts("principal_str"),
             expected_counts(&[
                 ("elastos-server/src/api/routes.rs", 3),
-                ("elastos-server/src/runtime.rs", 3),
+                ("elastos-server/src/runtime.rs", 4),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "principal_str uses"
