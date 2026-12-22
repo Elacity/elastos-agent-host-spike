@@ -49,7 +49,13 @@ async fn r8d_child_refuses_a_recovery_kit_and_changes_no_session() {
     };
     let before = sessions(person.parent.path());
     let headers = person.route_headers("system");
-    for (kit, reassign) in [(own, false), (theirs, true)] {
+    // Both say the same: the passkey is not one of this folder's.
+    let own_refused = (StatusCode::CONFLICT, crate::agents::PASSKEY_NO_LONGER_NAMES);
+    let theirs_refused = (
+        StatusCode::FORBIDDEN,
+        "recovery root reassignment failed: passkey proof binding not found",
+    );
+    for (kit, reassign, refused) in [(own, false, own_refused), (theirs, true, theirs_refused)] {
         let bundle = json!({
             "schema": "elastos.full-recovery-bundle/v1", "bundle_id": "bundle:child-recovery",
             "principal_id": kit.principal_id, "localhost_root": kit.localhost_root,
@@ -68,7 +74,12 @@ async fn r8d_child_refuses_a_recovery_kit_and_changes_no_session() {
         )
         .await
         .into_response();
-        assert!(!answer.status().is_success(), "reassign {reassign}");
+        let status = answer.status();
+        let why = axum::body::to_bytes(answer.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let why = String::from_utf8(why.to_vec()).unwrap();
+        assert_eq!((status, why.as_str()), refused, "reassign {reassign}");
         assert_eq!(sessions(person.child.path()), json!([]));
         assert_eq!(sessions(person.parent.path()), before);
     }
