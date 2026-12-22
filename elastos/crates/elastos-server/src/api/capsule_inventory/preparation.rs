@@ -21,7 +21,7 @@ mod storage;
 use storage::Inventory;
 
 const SCHEMA: &str = "elastos.model.preparation-inventory/v1";
-const RESOURCE: &str = "elastos://capsules/*";
+const RESOURCE: &str = "localhost://capsules/*";
 const MAX_RECORDS: usize = 64;
 const RESERVATION_SECONDS: u64 = 3600;
 /// A finished attempt stays (status, request replay) at least this long
@@ -377,6 +377,10 @@ fn context_is_bounded(context: &HomeLaunchTokenContext) -> bool {
             .is_none_or(|id| bounded_id(id, 160))
 }
 
+fn preparation_resource(uri: &str) -> bool {
+    elastos_common::localhost::canonicalize_resource_uri(uri) == RESOURCE
+}
+
 fn authorize(caller: &PreparationCaller<'_>, operation: &str) -> anyhow::Result<()> {
     let risk = if operation == "status" {
         AffordanceRisk::Read
@@ -392,7 +396,11 @@ fn authorize(caller: &PreparationCaller<'_>, operation: &str) -> anyhow::Result<
     ensure!(
         caller.method.id == format!("content.{operation}")
             && caller.method.operation.as_deref() == Some(operation)
-            && caller.method.resource.as_deref() == Some(RESOURCE)
+            && caller
+                .method
+                .resource
+                .as_deref()
+                .is_some_and(preparation_resource)
             && caller.method.risk == risk
             && caller.method.approval == AffordanceApprovalMode::RuntimePolicy,
         "preparation operation is not authorized by the resolved method"
@@ -415,7 +423,7 @@ fn binding(record: &PreparationRecord) -> EspRequestBinding {
         &record.request_binding.capsule,
         record.request_binding.interface.as_deref(),
         "content.use",
-        [RESOURCE.to_owned()],
+        record.request_binding.resources.iter().cloned(),
         &serde_json::json!({
             "cid": record.package_cid,
         }),
@@ -471,6 +479,7 @@ impl PreparationInventory {
                     && record.total_bytes <= MAX_PACKAGE_BYTES
                     && record.created_at.checked_add(RESERVATION_SECONDS)
                         == Some(record.expires_at)
+                    && matches!(record.request_binding.resources.as_slice(), [uri] if preparation_resource(uri))
                     && record.request_binding == binding(record)
                     && record.operation_id == operation_id(record)?,
                 "invalid preparation record"
@@ -701,6 +710,22 @@ fn reserve_at(
         bounded_id(request_id, 160) && canonical_cid(cid, 0x70),
         "invalid preparation request identity"
     );
+    // The operation ID covers the exact binding. Replay with the inventory's
+    // validated spelling so an upgrade preserves the original ID and bytes.
+    let request_binding = |resources: &[String]| {
+        esp_request_binding(
+            request_id,
+            caller_principal,
+            caller.capsule,
+            Some(caller.interface),
+            &caller.method.id,
+            resources.iter().cloned(),
+            &serde_json::json!({"cid": cid}),
+        )
+    };
+    let matches_request = |record: &PreparationRecord| {
+        record.request_binding == request_binding(&record.request_binding.resources)
+    };
     // Reclaimed requests are immutable history, even after catalog rotation.
     // They cannot become a fresh preparation or reactivate their old offer.
     let mut pruned_issued_floor_ms = 0;
@@ -724,17 +749,7 @@ fn reserve_at(
                     && r.request_binding.request_id == request_id
             }) {
                 ensure!(
-                    record.package_cid == cid
-                        && record.request_binding
-                            == esp_request_binding(
-                                request_id,
-                                caller_principal,
-                                caller.capsule,
-                                Some(caller.interface),
-                                &caller.method.id,
-                                [RESOURCE.to_owned()],
-                                &serde_json::json!({"cid":cid})
-                            ),
+                    record.package_cid == cid && matches_request(record),
                     "reclaimed preparation request changed"
                 );
                 return Ok(record.clone());
@@ -765,15 +780,6 @@ fn reserve_at(
         .iter()
         .find(|entry| entry.cid == cid)
         .context("model is not in the verified catalog")?;
-    let request_binding = esp_request_binding(
-        request_id,
-        caller.context.principal_id(),
-        caller.capsule,
-        Some(caller.interface),
-        &caller.method.id,
-        [RESOURCE.to_owned()],
-        &serde_json::json!({"cid": cid}),
-    );
     let memory_bytes = u64::from(
         entry
             .manifest
@@ -809,7 +815,7 @@ fn reserve_at(
                     && record.request_binding.capsule == caller.capsule
                     && record.request_binding.request_id == request_id
             }) {
-                let same_binding = existing.request_binding == request_binding
+                let same_binding = matches_request(existing)
                     && existing.catalog_head_cid == trust.head_cid
                     && existing.total_bytes == entry.size_bytes;
                 let operation = existing.operation_id.clone();
@@ -869,7 +875,7 @@ fn reserve_at(
             && record.request_binding.request_id == request_id
     }) {
         ensure!(
-            existing.request_binding == request_binding
+            matches_request(existing)
                 && existing.catalog_head_cid == trust.head_cid
                 && existing.total_bytes == entry.size_bytes,
             "preparation request identity changed"
@@ -960,7 +966,7 @@ fn reserve_at(
     let mut record = PreparationRecord {
         activation_pending: true,
         operation_id: String::new(),
-        request_binding,
+        request_binding: request_binding(&[RESOURCE.to_owned()]),
         catalog_head_cid: trust.head_cid,
         package_cid: cid.into(),
         state: if capacity_pending {
@@ -4576,6 +4582,8 @@ mod tests {
             t0,
         )
         .unwrap();
+        let resources = admitted.request_binding.resources.as_slice();
+        assert_eq!(resources, ["localhost://capsules/*"]);
         manage(
             root.path(),
             &caller(&context, &cancel_method),
@@ -4590,6 +4598,7 @@ mod tests {
             let record = &mut state.records[0];
             record.request_binding.request_id = "retained-legacy".into();
             record.request_binding = binding(record);
+            record.request_binding.resources = vec!["elastos://capsules/*".into()];
             record.operation_id = operation_id(record).unwrap();
             record.admission_id = record.operation_id.clone();
             let retained = record.clone();
@@ -14537,6 +14546,56 @@ server.serve_forever()
     }
 
     #[test]
+    fn ns1_preparation_refuses_inexact_resources_before_reservation() {
+        let context = context();
+        let (root, cid) = fixture();
+        let mut descriptor = method("use");
+        for uri in [
+            "",
+            "localhost://CAPSULES/*",
+            "elastos://Capsules/*",
+            "localhost://capsulesApp/*",
+            "localhost://capsuless/*",
+            "localhost://capsules/*?",
+            "elastos://capsules/*#",
+            "localhost://capsules//*",
+            "localhost://./capsules/*",
+            "elastos://capsules/../*",
+            "localhost://[::1]/*",
+        ] {
+            descriptor.resource = Some(uri.to_owned());
+            let request = caller(&context, &descriptor);
+            let error = reserve(root.path(), &request, "invalid", &cid).unwrap_err();
+            let reason = "preparation operation is not authorized by the resolved method";
+            assert_eq!(error.to_string(), reason);
+            assert!(!root.path().join("model-preparation").exists());
+        }
+    }
+
+    #[test]
+    fn ns1_preparation_inventory_requires_one_capsule_resource() {
+        let (root, cid) = fixture();
+        let ctx = context();
+        let descriptor = method("use");
+        reserve(root.path(), &caller(&ctx, &descriptor), "record", &cid).unwrap();
+        let mut state = storage::saved_inventory(root.path()).unwrap();
+        for resources in [
+            vec![],
+            vec!["localhost://other/*"],
+            vec!["elastos://capsules/*", "localhost://capsules/*"],
+        ] {
+            let record = &mut state.records[0];
+            record.request_binding.resources = resources.into_iter().map(String::from).collect();
+            record.operation_id = operation_id(record).unwrap();
+            record.admission_id = record.operation_id.clone();
+            assert_eq!(
+                state.validate().unwrap_err().to_string(),
+                "invalid preparation record"
+            );
+        }
+    }
+
+    #[test]
     fn model_retention_first_party_manifests_declare_local_management() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         for name in ["marketplace", "system", "assistant"] {
@@ -14549,12 +14608,22 @@ server.serve_forever()
                 .unwrap()
                 .iter()
                 .flat_map(|interface| interface["methods"].as_array().unwrap())
-                .filter(|method| method["id"] == "content.retention")
                 .collect();
-            assert_eq!(methods.len(), 1, "{name} must declare one retention intent");
-            let descriptor: CapsuleAffordanceDescriptor =
-                serde_json::from_value(methods[0].clone()).unwrap();
-            authorize(&caller(&context(), &descriptor), "retention").unwrap();
+            for op in ["retention", "reclaim", "use", "status", "cancel"] {
+                if name == "assistant" && !matches!(op, "retention" | "reclaim") {
+                    continue;
+                }
+                let id = format!("content.{op}");
+                let mut found = methods.iter().copied().filter(|m| m["id"] == id.as_str());
+                let item = found.next().unwrap();
+                assert!(found.next().is_none(), "duplicate {name} {op}");
+                assert_eq!(item["resource"], "localhost://capsules/*");
+                let mut descriptor: CapsuleAffordanceDescriptor =
+                    serde_json::from_value(item.clone()).unwrap();
+                authorize(&caller(&context(), &descriptor), op).unwrap();
+                descriptor.resource = Some("elastos://capsules/*".into());
+                authorize(&caller(&context(), &descriptor), op).unwrap();
+            }
         }
     }
 

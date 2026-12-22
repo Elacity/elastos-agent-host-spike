@@ -129,7 +129,9 @@ test("An open Marketplace model detail keeps its operation and sends the replace
   const cid = `bafybei${"a".repeat(52)}`;
   const preparation = { operation_id: "op-1", cid, state: "preparing", total_bytes: 1000, completed_bytes: 100,
     cancel_requested: false, admitted: false, activation_pending: false, failure_class: null };
-  const operations = ["use", "status", "cancel", "retention", "reclaim"];
+  const manifest = JSON.parse(read("capsules/marketplace/capsule.json"));
+  const interfaces = manifest.interfaces.map(iface => ({ capsule: manifest.name, interface: iface,
+    bindings: iface.methods.map(method => ({ method: method.id, executable: true })) }));
   const requests = [], timers = [];
   const answer = (path, body) => {
     if (path === "/api/capsules/catalog") return { schema: "elastos.capsules.catalog/v1", model_catalog_state: "verified",
@@ -137,10 +139,7 @@ test("An open Marketplace model detail keeps its operation and sends the replace
         title: "Fixture model", publisher_did: "did:fixture:publisher", signature_state: "catalog-signature-verified",
         content_size_bytes: 1000, model_memory_fit: "fits",
         model_runtime: { admitted: false, kept: false, dispatch_ready: false, offer_id: null, preparation } }] };
-    if (path === "/api/capsules/interfaces") return { interfaces: [{ capsule: "marketplace",
-      interface: { id: "elastos.model", methods: operations.map(operation => ({ id: `content.${operation}`, operation,
-        resource: "elastos://capsules/*", approval: "runtime_policy", risk: operation === "status" ? "read" : "write" })) },
-      bindings: operations.map(operation => ({ method: `content.${operation}`, executable: true })) }] };
+    if (path === "/api/capsules/interfaces") return { interfaces };
     const state = body.method === "content.cancel"
       ? { ...preparation, cancel_requested: true } : { ...preparation, completed_bytes: 500 };
     return { schema: "elastos.capsules.invoke-result/v1", status: "ok", capsule: body.capsule, interface: body.interface,
@@ -191,6 +190,21 @@ test("An open Marketplace model detail keeps its operation and sends the replace
     [["content.cancel", "fresh", "op-1"]]);
   // The operation continued in place: the catalog was read once.
   assert.equal(requests.filter(r => r.path === "/api/capsules/catalog").length, 1);
+  await t.test("Model controls require an exact local or legacy capsule resource", async () => {
+    const methods = manifest.interfaces.flatMap(i => i.methods).filter(m => m.id.startsWith("content."));
+    const cancel = () => actionsRoot.all().find(node => node.dataset.modelControl === "cancel");
+    for (const resource of ["", "localhost://CAPSULES/*", "elastos://Capsules/*", "localhost://capsulesApp/*",
+      "localhost://capsuless/*", "localhost://capsules/*?", "elastos://capsules/*#", "localhost://capsules//*",
+      "localhost://./capsules/*", "elastos://capsules/../*", "localhost://[::1]/*", { "localhost://capsules/*": true }]) {
+      methods[0].resource = resource;
+      await models.refresh();
+      assert.equal(cancel(), undefined);
+      assert.ok(root.all().some(n => n.textContent === "Models are unavailable. Check your connection and trusted catalog, then retry."));
+    }
+    for (const method of methods) method.resource = "elastos://capsules/*";
+    await models.refresh();
+    assert.equal(cancel().disabled, false);
+  });
   models.destroy();
 });
 

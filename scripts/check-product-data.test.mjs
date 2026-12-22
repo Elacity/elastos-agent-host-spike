@@ -142,6 +142,8 @@ test("NS1 ordinary apps require a service or root name", () => {
 
 test("NS1 shipped providers use local names", () => {
   for (const value of Object.values(manifests)) {
+    const runtime = components.external[value.name]?.provider_runtime;
+    if (runtime) assert.equal(runtime.provides, value.provides, value.name);
     if (value.role === "provider" && !["chain-provider", "availability-provider"].includes(value.name))
       assert.match(value.provides, /^localhost:\/\//, value.name);
   }
@@ -152,6 +154,24 @@ test("NS1 shell launches and Browser use local names", () => {
     assert.equal(manifests[name].interfaces[0].methods.find(m => m.id === "capsule.open").resource, "localhost://capsules/*");
   for (const item of ["page", "display", "exit", "profile", "wallet-bridge"])
     assert.ok(manifests.browser.capabilities.includes(`localhost://browser/${item}`));
+});
+
+test("NS1 shipped contracts identify missing and non-string resources", () => {
+  for (const resource of [undefined, null, 42, "", { "localhost://capsules/*": true }]) {
+    const value = clone(manifests);
+    const method = value.marketplace.interfaces[0].methods.find(m => m.id === "content.use");
+    if (resource === undefined) delete method.resource;
+    else method.resource = resource;
+    assert.throws(() => validateContracts(value), { message: "marketplace: invalid resource URI" });
+    const browser = clone(manifests.browser);
+    browser.capabilities.push(resource);
+    assert.throws(() => validateContracts({ ...manifests, browser }), { message: "browser: invalid resource URI" });
+  }
+  const valid = clone(manifests);
+  valid.marketplace.interfaces[0].methods[0].description = "Select a model: 🦀";
+  const original = clone(valid);
+  validateContracts(valid);
+  assert.deepEqual(valid, original);
 });
 
 test("NS1 shipped contracts refuse a stale name in each resource field", () => {

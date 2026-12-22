@@ -82,7 +82,7 @@ const server = createServer(async (req, res) => {
       const iface = manifests[input.capsule]?.interfaces.find(i => i.id === input.interface);
       const method = iface?.methods.find(m => m.id === input.method);
       assert.ok(method, "real capsule must declare invoked method");
-      assert.equal(method.resource, "elastos://capsules/*");
+      assert.equal(method.resource, "localhost://capsules/*");
       assert.equal(method.approval, "runtime_policy");
       assert.equal(method.operation, input.method.split(".")[1]);
       assert.ok(["use", "status", "cancel", "retention", "reclaim"].includes(method.operation));

@@ -194,7 +194,10 @@ export function validateContracts(manifests) {
   same(browser.entrypoint, "browser/index.html", "Browser entrypoint");
   same(browser.role, "app", "Browser role");
   for (const capability of ["page", "display", "exit", "profile", "wallet-bridge"]) assert(browser.capabilities.includes(`localhost://browser/${capability}`), `Browser: ${capability} capability`);
-  for (const capability of browser.capabilities) assert(capability.startsWith("localhost://browser/"), `Browser: Runtime owns raw backend ${capability}`);
+  for (const capability of browser.capabilities) {
+    assert(resource(capability), "browser: invalid resource URI");
+    assert(capability.startsWith("localhost://browser/"), `Browser: Runtime owns raw backend ${capability}`);
+  }
   for (const name of ["browser-engine-adapter", "exit-provider", "net-provider", "wallet-provider"]) assert(browser.requires.some((entry) => entry.name === name && entry.kind === "capsule"), `Browser: ${name} dependency`);
   same(manifests["wallet-provider"].provides, "localhost://wallet/meta/status", "Wallet public namespace");
   same(manifests["wallet-provider"].interfaces.flatMap((iface) => iface.methods).map((entry) => entry.id), ["status"], "Wallet exposes read-only status");
@@ -212,6 +215,7 @@ export function validateContracts(manifests) {
       ...(interfaces ?? []).flatMap(i => i.methods.map(method => method.resource)),
     ];
     for (const uri of names) {
+      assert(resource(uri), `${name}: invalid resource URI`);
       if (["elastos://chain/*", "elastos://availability/*", "elastos://content/asset"].includes(uri)) continue;
       assert(uri.startsWith("localhost://"), `${name}: use localhost:// for ${uri}`);
     }

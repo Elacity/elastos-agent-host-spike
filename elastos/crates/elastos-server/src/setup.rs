@@ -9633,7 +9633,7 @@ pub(crate) mod tests {
         let expected = BTreeMap::from([
             (
                 "browser-engine-adapter".to_string(),
-                "elastos://browser-engine/*".to_string(),
+                "localhost://browser-engine/*".to_string(),
             ),
             (
                 "chain-provider".to_string(),
@@ -9641,25 +9641,25 @@ pub(crate) mod tests {
             ),
             (
                 "content-block-graph-provider".to_string(),
-                "elastos://block-graph/*".to_string(),
+                "localhost://block-graph/*".to_string(),
             ),
             ("custody-provider".to_string(), "custody".to_string()),
-            ("did-provider".to_string(), "elastos://did/*".to_string()),
-            ("exit-provider".to_string(), "elastos://exit/*".to_string()),
-            ("ipfs-provider".to_string(), "elastos://ipfs/*".to_string()),
+            ("did-provider".to_string(), "localhost://did/*".to_string()),
+            ("exit-provider".to_string(), "localhost://exit/*".to_owned()),
+            ("ipfs-provider".to_string(), "localhost://ipfs/*".to_owned()),
             (
                 "localhost-provider".to_string(),
                 "localhost://*".to_string(),
             ),
             (
                 "model-provider".to_string(),
-                "elastos://model/*".to_string(),
+                "localhost://model/*".to_string(),
             ),
             ("media-provider".to_string(), "media".to_string()),
-            ("net-provider".to_string(), "elastos://net/*".to_string()),
+            ("net-provider".to_string(), "localhost://net/*".to_string()),
             (
                 "object-provider".to_string(),
-                "elastos://object/*".to_string(),
+                "localhost://object/*".to_string(),
             ),
             (
                 "protected-content-decrypt-provider".to_string(),
@@ -9671,7 +9671,7 @@ pub(crate) mod tests {
             ),
             (
                 "wallet-provider".to_string(),
-                "elastos://wallet/meta/status".to_string(),
+                "localhost://wallet/meta/status".to_string(),
             ),
             (
                 "webspace-provider".to_string(),
