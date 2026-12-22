@@ -1329,6 +1329,7 @@ fn library_operation_needs_runtime_coordinator(op: &str) -> bool {
     matches!(
         op,
         "publish"
+            | "publish_progress"
             | "unpublish"
             | "repair"
             | "discard_protection"

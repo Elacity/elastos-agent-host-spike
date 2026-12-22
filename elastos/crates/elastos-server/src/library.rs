@@ -130,12 +130,13 @@ struct LibraryObject {
     published_cid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<Value>,
-    published: bool,
+    /// Locked roots cannot supply publication or sharing records.
+    published: Option<bool>,
     /// The active publication: its own CID, link, time and the file revision
     /// it shares, which can differ from the file's current bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication: Option<Value>,
-    shared: bool,
+    shared: Option<bool>,
     capabilities: Vec<&'static str>,
 }
 
@@ -592,12 +593,82 @@ impl ObjectProviderRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ObjectOpRoute {
+    Coordinator,
+    SpacesOnly,
+    Helper,
+}
+
 impl ObjectProviderRequest {
     /// A buy the Marketplace page asks for (`buy`, `buy_offer`): its answers
     /// must never carry this Home's account (D14, R31).
     fn is_marketplace_buy(&self) -> bool {
         matches!(self, Self::Buy { .. } | Self::BuyOffer { .. })
     }
+
+    fn require_helper_route(&self) -> anyhow::Result<()> {
+        match self.route() {
+            ObjectOpRoute::Coordinator => {
+                bail!("library content operation requires Runtime content coordinator")
+            }
+            ObjectOpRoute::SpacesOnly => bail!("library sync is only supported for Spaces objects"),
+            ObjectOpRoute::Helper => Ok(()),
+        }
+    }
+
+    fn route(&self) -> ObjectOpRoute {
+        match self {
+            Self::Publish { .. }
+            | Self::PublishProgress { .. }
+            | Self::Unpublish { .. }
+            | Self::Repair { .. }
+            | Self::DiscardProtection { .. }
+            | Self::UnfinishedProtections { .. }
+            | Self::ListRuntimeCustody { .. }
+            | Self::ImportRuntimeCustody { .. }
+            | Self::Buy { .. }
+            | Self::BuyOffer { .. }
+            | Self::DownloadOwnedCopy { .. }
+            | Self::OpenViewer { .. }
+            | Self::ReadViewer { .. }
+            | Self::CloseViewer { .. } => ObjectOpRoute::Coordinator,
+            Self::Sync { .. } => ObjectOpRoute::SpacesOnly,
+            Self::Roots { .. }
+            | Self::List { .. }
+            | Self::Stat { .. }
+            | Self::Read { .. }
+            | Self::Download { .. }
+            | Self::ExtractArchive { .. }
+            | Self::ArchiveEntries { .. }
+            | Self::ArchivePreviewEntry { .. }
+            | Self::ArchiveExtractEntries { .. }
+            | Self::CompressArchive { .. }
+            | Self::Write { .. }
+            | Self::Mkdir { .. }
+            | Self::Rename { .. }
+            | Self::Move { .. }
+            | Self::Copy { .. }
+            | Self::Trash { .. }
+            | Self::Restore { .. }
+            | Self::DeletePermanently { .. }
+            | Self::EmptyTrash { .. }
+            | Self::Status { .. }
+            | Self::Events { .. }
+            | Self::Share { .. }
+            | Self::SharedAccess { .. } => ObjectOpRoute::Helper,
+        }
+    }
+}
+
+#[cfg(unix)]
+use elastos_runtime::provider::bridge::{ObjectLifecycle, ObjectLine};
+
+// Non-Unix tests exercise routing and refusals without an operating bridge.
+// The non-Unix lifecycle facade refuses content before dispatch.
+#[cfg(all(test, not(unix)))]
+struct ObjectLine {
+    wire: Box<KeyText>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -894,6 +965,9 @@ impl Provider for ObjectProvider {
                 };
                 library_repair_in_context(&data_dir, registry, &context, &uri).await
             }
+            ObjectProviderRequest::PublishProgress { principal_id, uri } => {
+                library_publish_progress(&data_dir, &principal_id, &uri)
+            }
             request @ (ObjectProviderRequest::ListRuntimeCustody { .. }
             | ObjectProviderRequest::ImportRuntimeCustody { .. }
             | ObjectProviderRequest::DiscardProtection { .. }
@@ -919,7 +993,15 @@ impl Provider for ObjectProvider {
                 )
                 .await
             }
-            request => handle_library_request_serialized(data_dir, request).await,
+            request => match request.route() {
+                ObjectOpRoute::Coordinator => Err(anyhow!(
+                    "library content operation requires Runtime content coordinator"
+                )),
+                ObjectOpRoute::SpacesOnly => {
+                    Err(anyhow!("library sync is only supported for Spaces objects"))
+                }
+                ObjectOpRoute::Helper => handle_library_request_serialized(data_dir, request).await,
+            },
         };
 
         Ok(match result {
@@ -929,37 +1011,349 @@ impl Provider for ObjectProvider {
     }
 }
 
-/// Handle one raw object provider request inside an isolated provider process.
-///
-/// The standalone provider owns principal-root object storage and Library event
-/// state. Content publish/unpublish/repair are coordinated by Runtime for now,
-/// because the current stdio provider ABI has no provider-to-provider
-/// invocation channel.
+/// Bind the admitted object pipe to its own Home. The registry and trace
+/// paths only see the caller's typed request. Admission runs at dispatch.
+#[cfg(unix)]
+pub fn bind_object_bridge(
+    bridge: &elastos_runtime::provider::ProviderBridge,
+    data_dir: &Path,
+) -> Result<(), elastos_runtime::provider::bridge::BridgeError> {
+    use elastos_runtime::provider::bridge::BridgeError;
+    let dir = data_dir.to_owned();
+    let admit = move |line: String| {
+        object_line(&dir, &line).map_err(|e| provider_error_from("library_error", &e).to_string())
+    };
+    bridge
+        .object_admission
+        .set(Arc::new(admit))
+        .map_err(|_| BridgeError::Refused("object bridge already bound".into()))
+}
+
+#[cfg(any(unix, test))]
+fn object_line(data_dir: &Path, line: &str) -> anyhow::Result<ObjectLine> {
+    use crate::auth::{self, ResolvedPrincipalRoot};
+    use ObjectProviderRequest as Op;
+    let mut request: Value = serde_json::from_str(line)?;
+    let op = Op::deserialize(&request)?;
+    // Coordinator ops stay in Runtime. Refuse before Auth or key unwrap.
+    op.require_helper_route()?;
+    let principal = op.principal_id();
+    let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal)?;
+    let root = resolved.localhost_root();
+    let mut key = None;
+    let roots = matches!(op, Op::Roots { .. });
+    let browse = matches!(op, Op::List { .. } | Op::Stat { .. });
+    let snapshot = || -> anyhow::Result<_> {
+        let protection = auth::load_principal_root_protection(data_dir, principal, root)?;
+        let locked = if protection.is_some() {
+            match auth::reads::archive_key_state(data_dir) {
+                Ok(state) => state.locked,
+                Err(error)
+                    if browse
+                        && [
+                            crate::auth_state_files::RECOVERY_ARCHIVE_KEY_MISSING,
+                            #[cfg(unix)]
+                            auth::archive_custody::KEY_LOST,
+                        ]
+                        .contains(&error.to_string().as_str()) =>
+                {
+                    true
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        Ok((protection, locked))
+    };
+    // Only metadata can use an unfenced snapshot. Content takes bridge I/O,
+    // shared local lifecycle (0 ms), then shared parent lifecycle (0 ms).
+    // Inspection takes the Auth directory flock without waiting for a Home transition.
+    let mut local = None;
+    let mut parent_lifecycle = None;
+    let mut read_locked = || {
+        local = Some(auth::reads::share_principal_root_lifecycle(data_dir, true)?);
+        snapshot()
+    };
+    let (protection, locked) = if roots || browse {
+        match snapshot()? {
+            state if roots || state.1 => state,
+            _ => read_locked()?,
+        }
+    } else {
+        read_locked()?
+    };
+    let access = if roots || locked && browse {
+        local = None;
+        json!({"mode":"metadata"})
+    } else if let Some(protection) = protection {
+        if locked {
+            return Err(crate::home_key_custody::HomeLockedError.into());
+        }
+        key = Some(auth::principal_root_data_key_from_protection(
+            data_dir,
+            &protection,
+        )?);
+        json!({"mode":"protected","data_key_id":protection.data_key_id})
+    } else {
+        parent_lifecycle = auth::reads::guard_child_root(data_dir, principal, root)?;
+        json!({"mode":"stored_unprotected"})
+    };
+    request["_runtime_object_authority"] = json!({
+        "schema":"elastos.object-authority/v1", "version":1,
+        "principal_id":principal, "root":root, "access":access
+    });
+    // Append the fixed-size field last. Reserve before writing any secret so
+    // reallocation cannot abandon an unwiped copy.
+    let mut wire = zeroize::Zeroizing::new(request.to_string());
+    if let Some(key) = key {
+        use std::fmt::Write;
+        wire.reserve(96);
+        wire.pop();
+        wire.push_str(r#","_runtime_object_dek":""#);
+        for byte in key.iter() {
+            write!(wire, "{byte:02x}")?;
+        }
+        wire.push_str(r#""}"#);
+    }
+    anyhow::ensure!(
+        wire.len() <= MAX_OBJECT_LINE_BYTES,
+        "object request too large"
+    );
+    #[cfg(not(unix))]
+    let _ = (local, parent_lifecycle);
+    Ok(ObjectLine {
+        wire: Box::new(KeyText(wire)),
+        #[cfg(unix)]
+        lifecycle: match local {
+            Some(local) => ObjectLifecycle::Content {
+                local,
+                parent: parent_lifecycle,
+            },
+            None => ObjectLifecycle::Metadata,
+        },
+    })
+}
+
+/// Bypass StdinLock's process-wide buffer. The Unix object fence permits
+/// reading the inherited pipe but does not permit duplicating its descriptor.
+pub fn read_object_stdin(
+    dispatch: impl FnMut(serde_json::Result<Value>) -> bool,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        struct Pipe;
+        impl std::io::Read for Pipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(nix::unistd::read(std::io::stdin(), buf)?)
+            }
+        }
+        read_object_pipe(Pipe, MAX_OBJECT_LINE_BYTES, dispatch)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let handle = std::io::stdin().as_handle().try_clone_to_owned()?;
+        read_object_pipe(std::fs::File::from(handle), MAX_OBJECT_LINE_BYTES, dispatch)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dispatch;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+// Fits a base64-encoded 100 MiB Library upload plus its authority envelope.
+#[cfg(any(unix, windows, test))]
+const MAX_OBJECT_LINE_BYTES: usize = elastos_common::MAX_WHOLE_CONTENT_BYTES;
+
+/// Read the private pipe without leaving consumed bytes in a buffered reader.
+/// The callback returns false on shutdown or when the reply pipe closes.
+#[cfg(any(unix, windows))]
+fn read_object_pipe(
+    mut input: impl std::io::Read,
+    max_line: usize,
+    mut dispatch: impl FnMut(serde_json::Result<Value>) -> bool,
+) -> std::io::Result<()> {
+    use zeroize::{Zeroize, Zeroizing};
+    const INITIAL: usize = 8192;
+    // One extra byte distinguishes a full valid line (newline or EOF) from overflow.
+    let capacity = max_line + 1;
+    let mut buffer = Zeroizing::new(vec![0u8; INITIAL.min(capacity)]);
+    let mut used = 0;
+    loop {
+        if used == capacity {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "object request too large",
+            ));
+        }
+        if used == 0 && buffer.len() > INITIAL {
+            buffer = Zeroizing::new(vec![0; INITIAL]);
+        } else if used == buffer.len() {
+            // Growing in place could abandon a partially received key.
+            let mut larger = Zeroizing::new(vec![0; (used * 2).min(capacity)]);
+            larger[..used].copy_from_slice(&buffer);
+            buffer = larger;
+        }
+        let n = match input.read(&mut buffer[used..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        // As with lines(), deliver a final record without a trailing newline.
+        if n == 0 {
+            buffer[used] = b'\n';
+        }
+        let end = used + n.max(1);
+        let mut start = 0;
+        for i in used..end {
+            if buffer[i] == b'\n' {
+                let line = &mut buffer[start..=i];
+                let request = (!line.trim_ascii().is_empty()).then(|| serde_json::from_slice(line));
+                line.zeroize();
+                if request.is_some_and(|request| !dispatch(request)) {
+                    return Ok(());
+                }
+                start = i + 1;
+            }
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        used = end - start;
+        if start != 0 {
+            buffer.copy_within(start..end, 0);
+            buffer[used..end].zeroize();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn register_test_object(registry: &Arc<ProviderRegistry>, dir: &Path) {
+    let provider = ObjectProvider::new(dir.to_owned(), Arc::downgrade(registry));
+    registry
+        .register_sub_provider("object", Arc::new(provider))
+        .await
+        .unwrap();
+}
+
+/// Local callers borrow the original request until admission.
 pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> Value {
-    let request = match serde_json::from_value::<ObjectProviderRequest>(request.clone()) {
+    dispatch_object_request(data_dir, std::borrow::Cow::Borrowed(request))
+}
+
+/// The pipe reader transfers its decoded message so the helper can erase
+/// the key in the original allocation.
+pub fn handle_owned_object_provider_request(data_dir: &Path, request: Value) -> Value {
+    dispatch_object_request(data_dir, std::borrow::Cow::Owned(request))
+}
+
+/// Only the helper receives an admitted envelope. Runtime always resolves
+/// its own authority, for both borrowed and owned input.
+fn dispatch_object_request(data_dir: &Path, request: std::borrow::Cow<'_, Value>) -> Value {
+    if elastos_identity::object_helper_process() {
+        return handle_admitted_object_request(data_dir, request.into_owned());
+    }
+    #[cfg(unix)]
+    {
+        admitted_local_request(data_dir, &request)
+    }
+    #[cfg(not(unix))]
+    {
+        unsupported_object_request(&request)
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn unsupported_object_request(request: &Value) -> Value {
+    let Ok(op) = ObjectProviderRequest::deserialize(request) else {
+        return provider_error("invalid_request", "Invalid object request");
+    };
+    if let Err(error) = op.require_helper_route() {
+        return provider_error_from("library_error", &error);
+    }
+    provider_error(
+        "library_error",
+        "Object storage is unavailable on this platform",
+    )
+}
+
+#[cfg(test)]
+pub(crate) use admitted_local_request as test_object_request;
+
+#[cfg(any(unix, test))]
+pub(crate) fn admitted_local_request(data_dir: &Path, request: &Value) -> Value {
+    match object_line(data_dir, &request.to_string()) {
+        Ok(line) => {
+            handle_admitted_object_request(data_dir, serde_json::from_str(&line.wire).unwrap())
+        }
+        Err(e) => provider_error_from("library_error", &e),
+    }
+}
+
+struct KeyText(zeroize::Zeroizing<String>);
+
+impl std::ops::Deref for KeyText {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl Drop for KeyText {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.as_mut_str().zeroize();
+        #[cfg(all(test, unix))]
+        context_tests::observe_wipe(self.0.as_bytes());
+    }
+}
+
+fn handle_admitted_object_request(data_dir: &Path, mut raw: Value) -> Value {
+    #[cfg(debug_assertions)]
+    let before = crate::auth::reads::AUTH_LOOKUPS.get();
+    let key = match raw
+        .as_object_mut()
+        .and_then(|obj| obj.remove("_runtime_object_dek"))
+    {
+        None => None,
+        Some(Value::String(encoded)) => {
+            let encoded = KeyText(zeroize::Zeroizing::new(encoded));
+            match crate::auth::reads::RootDataKey::decode(encoded.as_bytes()) {
+                Ok(key) => Some(key),
+                Err(_) => return provider_error("invalid_request", "invalid object key"),
+            }
+        }
+        _ => return provider_error("invalid_request", "invalid object key"),
+    };
+    let context = LibraryContext::from_envelope(&raw);
+    if let Some(obj) = raw.as_object_mut() {
+        obj.remove("_runtime_object_authority");
+    }
+    let request = match serde_json::from_value::<ObjectProviderRequest>(raw) {
         Ok(request) => request,
         Err(err) => return provider_error("invalid_request", &err.to_string()),
     };
 
-    let result = match request {
-        ObjectProviderRequest::Publish { .. }
-        | ObjectProviderRequest::Unpublish { .. }
-        | ObjectProviderRequest::Repair { .. }
-        | ObjectProviderRequest::DiscardProtection { .. }
-        | ObjectProviderRequest::UnfinishedProtections { .. }
-        | ObjectProviderRequest::ListRuntimeCustody { .. }
-        | ObjectProviderRequest::ImportRuntimeCustody { .. }
-        | ObjectProviderRequest::Buy { .. }
-        | ObjectProviderRequest::BuyOffer { .. }
-        | ObjectProviderRequest::DownloadOwnedCopy { .. }
-        | ObjectProviderRequest::OpenViewer { .. }
-        | ObjectProviderRequest::ReadViewer { .. }
-        | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
+    let result = match request.route() {
+        ObjectOpRoute::Coordinator => Err(anyhow!(
             "library content operation requires Runtime content coordinator"
         )),
-        request => handle_library_request(data_dir, request),
+        ObjectOpRoute::SpacesOnly => {
+            Err(anyhow!("library sync is only supported for Spaces objects"))
+        }
+        ObjectOpRoute::Helper => context.and_then(|mut context| {
+            context.authority.bind(key)?;
+            handle_library_request_in_context(data_dir, &context, request)
+        }),
     };
 
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        crate::auth::reads::AUTH_LOOKUPS.get(),
+        before,
+        "object helper accessed Auth"
+    );
     match result {
         Ok(data) => provider_ok(data),
         Err(err) => provider_error_from("library_error", &err),
@@ -1149,6 +1543,7 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
         gateway_authority,
         route,
     } = runtime_request;
+    let raw = request;
     let request = match serde_json::from_value::<ObjectProviderRequest>(request.clone()) {
         Ok(request) => request,
         Err(err) => return provider_error("invalid_request", &err.to_string()),
@@ -1162,6 +1557,13 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             Ok(data) => provider_ok(data),
             Err(err) => provider_error_from("library_error", &err),
         };
+    }
+
+    if request.route() == ObjectOpRoute::SpacesOnly {
+        return provider_error(
+            "library_error",
+            "library sync is only supported for Spaces objects",
+        );
     }
 
     let result = match request {
@@ -1236,7 +1638,19 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             ))
             .await
         }
-        request => handle_library_request_serialized(data_dir, request).await,
+        ObjectProviderRequest::Sync { .. } => {
+            Err(anyhow!("library sync is only supported for Spaces objects"))
+        }
+        _ => match registry.send_raw("object", raw).await {
+            Ok(mut reply) => {
+                fill_fenced_library_fields(&data_dir, &mut reply);
+                return reply;
+            }
+            Err(ProviderError::NoProvider(_)) => {
+                return provider_error("provider_unavailable", "object provider unavailable");
+            }
+            Err(err) => Err(err.into()),
+        },
     };
 
     match result {
@@ -4546,9 +4960,9 @@ fn webspace_stat_to_object(
         content_cid,
         published_cid: None,
         metadata: Some(metadata),
-        published: false,
+        published: Some(false),
         publication: None,
-        shared: false,
+        shared: Some(false),
         capabilities,
     })
 }
@@ -4597,9 +5011,9 @@ fn localhost_space_pointer_object(
             "writable": true,
             "note": "This opens the signed principal's mutable localhost object space. It is not a broad host filesystem grant."
         })),
-        published: false,
+        published: Some(false),
         publication: None,
-        shared: false,
+        shared: Some(false),
         capabilities: vec!["open", "list", "properties"],
     })
 }
@@ -5155,7 +5569,7 @@ fn clean_library_uri(localhost_root: &str, uri: &str) -> anyhow::Result<String> 
 
 pub fn object_helper_init_extra(_data_dir: &Path, did: &str) -> anyhow::Result<Value> {
     #[cfg(unix)]
-    crate::auth::recovery_archive_custody::prepare_object_helper_key(_data_dir)?;
+    crate::auth::archive_custody::prepare_object_helper_key(_data_dir)?;
     Ok(json!({ "runtime_did": did }))
 }
 
@@ -5378,9 +5792,12 @@ fn library_object_in_context(
         }
         None => (0, 0),
     };
-    let mut blocked_reason = None;
+    let metadata_only = context.store.metadata_only(&context.authority);
+    let mut blocked_reason = metadata_only.then(|| "home_locked".to_string());
     let (size, revision, content_cid) = if is_dir {
         (0, directory_revision(&target.path, &target.uri)?, None)
+    } else if metadata_only {
+        blocked_object_projection(&target.uri, file_len, modified_at)
     } else {
         match read_library_file_bytes_in_context(data_dir, context, &target) {
             Ok(bytes) => {
@@ -5399,7 +5816,11 @@ fn library_object_in_context(
             Err(err) => return Err(err),
         }
     };
-    let record = read_publish_record_in_context(data_dir, context, &target.uri).ok();
+    let record = if metadata_only {
+        None
+    } else {
+        read_publish_record_in_context(data_dir, context, &target.uri).ok()
+    };
     let active_record = record.as_ref().filter(|record| record_is_published(record));
     let published_cid = active_record.map(|record| record.cid.clone());
     let is_trash_root = is_trash_root_uri(&target.localhost_root, &target.uri);
@@ -5410,8 +5831,15 @@ fn library_object_in_context(
         is_dir,
         blocked_reason.as_deref(),
         active_record,
+        !metadata_only,
     );
-    let mut capabilities = if is_dir {
+    let capabilities = if blocked_reason.is_some() {
+        vec!["properties"]
+    } else if is_trash_root {
+        vec!["open", "list", "empty_trash", "properties"]
+    } else if in_trash {
+        vec!["restore", "delete_permanently", "properties"]
+    } else if is_dir {
         let mut capabilities = vec![
             "open",
             "list",
@@ -5458,14 +5886,6 @@ fn library_object_in_context(
         }
         capabilities
     };
-    if is_trash_root {
-        capabilities = vec!["open", "list", "empty_trash", "properties"];
-    } else if in_trash {
-        capabilities = vec!["restore", "delete_permanently", "properties"];
-    }
-    if blocked_reason.is_some() {
-        capabilities = vec!["properties"];
-    }
     let mut local_metadata = if is_dir {
         json!({
             "schema": "elastos.library.object-metadata/v1",
@@ -5488,28 +5908,25 @@ fn library_object_in_context(
         }
         metadata
     };
-    if let Some(protected_content) = active_record
-        .and_then(runtime_custody_library_identity_metadata)
-        .or_else(|| {
-            runtime_custody_capsule_identity_metadata(
-                data_dir,
-                context.principal_id(),
-                &target,
-                &name,
-            )
-        })
-    {
-        local_metadata["protected_content"] = protected_content;
-    }
-    if in_trash && !is_trash_root {
-        if let Ok(record) = read_trash_record_in_context(data_dir, context, &target.uri) {
-            local_metadata["trash"] = json!({
-                "schema": LIBRARY_TRASH_RECORD_SCHEMA,
-                "trash_uri": record.trash_uri,
-                "original_uri": record.original_uri,
-                "original_name": record.original_name,
-                "trashed_at": record.trashed_at,
-            });
+    if !metadata_only {
+        if let Some(protected_content) = active_record
+            .and_then(runtime_custody_library_identity_metadata)
+            .or_else(|| {
+                runtime_custody_capsule_identity_metadata(data_dir, context, &target, &name)
+            })
+        {
+            local_metadata["protected_content"] = protected_content;
+        }
+        if in_trash && !is_trash_root {
+            if let Ok(record) = read_trash_record_in_context(data_dir, context, &target.uri) {
+                local_metadata["trash"] = json!({
+                    "schema": LIBRARY_TRASH_RECORD_SCHEMA,
+                    "trash_uri": record.trash_uri,
+                    "original_uri": record.original_uri,
+                    "original_name": record.original_name,
+                    "trashed_at": record.trashed_at,
+                });
+            }
         }
     }
     let local_metadata = Some(local_metadata);
@@ -5542,9 +5959,10 @@ fn library_object_in_context(
         content_cid,
         published_cid,
         metadata: local_metadata,
-        published: active_record.is_some(),
+        published: (!metadata_only).then_some(active_record.is_some()),
         publication: active_record.map(publication_projection),
-        shared: active_record.is_some_and(|record| record.shared_at.is_some()),
+        shared: (!metadata_only)
+            .then(|| active_record.is_some_and(|record| record.shared_at.is_some())),
         capabilities,
     })
 }
@@ -5555,6 +5973,7 @@ fn library_visibility_metadata(
     is_dir: bool,
     blocked_reason: Option<&str>,
     active_record: Option<&LibraryPublishRecord>,
+    publication_known: bool,
 ) -> Value {
     let placement = if is_trash_uri(localhost_root, uri) {
         "trash"
@@ -5592,13 +6011,13 @@ fn library_visibility_metadata(
             _ => "Private folder",
         },
         "effective_access": effective_access,
-        "published": active_record.is_some(),
+        "published": publication_known.then_some(active_record.is_some()),
         "published_cid": published_cid.clone(),
         "published_link": published_cid.map(|cid| format!("elastos://{cid}")),
-        "shared": active_record.is_some_and(|record| record.shared_at.is_some()),
-        "share_policy": share_policy,
+        "shared": publication_known.then(|| active_record.is_some_and(|record| record.shared_at.is_some())),
+        "share_policy": publication_known.then_some(share_policy),
         "public_folder_policy": "placement_only",
-        "publish_required_for_public_link": !is_dir && active_record.is_none(),
+        "publish_required_for_public_link": publication_known.then_some(!is_dir && active_record.is_none()),
         "note": "Public folder placement is a user-facing Library projection. Public network access requires an explicit content-provider publish receipt."
     })
 }
@@ -8530,7 +8949,7 @@ fn runtime_custody_capsule_uri_for_mint(
                 continue;
             };
             let Some(identity) =
-                runtime_custody_capsule_identity_metadata(data_dir, principal_id, &target, &name)
+                runtime_custody_capsule_identity_metadata(data_dir, &context, &target, &name)
             else {
                 continue;
             };
@@ -8618,7 +9037,7 @@ pub(crate) fn write_runtime_custody_capsule(
 /// therefore buys nothing: it can only name a mint whose open is refused.
 fn runtime_custody_capsule_identity_metadata(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     name: &str,
 ) -> Option<Value> {
@@ -8631,9 +9050,10 @@ fn runtime_custody_capsule_identity_metadata(
     }
     // Read it the way the Library reads any of its files: what is on disk is a
     // principal-root object carrying the document, not the document itself.
-    let capsule: Value =
-        serde_json::from_slice(&read_library_file_bytes(data_dir, principal_id, target).ok()?)
-            .ok()?;
+    let capsule: Value = serde_json::from_slice(
+        &read_library_file_bytes_in_context(data_dir, context, target).ok()?,
+    )
+    .ok()?;
     if capsule.get("schema").and_then(Value::as_str)
         != Some(crate::protected_content_runtime::RUNTIME_CUSTODY_CAPSULE_SCHEMA_V1)
     {
@@ -10046,7 +10466,10 @@ pub fn reconcile_published_cids(data_dir: &Path) {
 
 fn rebuild_published_cids(data_dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
-    if crate::auth::reads::archive_key_state(data_dir)?.locked {
+    if matches!(
+        crate::HomeKeyVault::inspect(data_dir)?,
+        crate::home_key_custody::HomeKeyState::LockedWrapped(_)
+    ) {
         return Err(crate::home_key_custody::HomeLockedError.into());
     }
     let principals: BTreeSet<String> = crate::auth::list_passkey_principals(data_dir)?
@@ -10658,6 +11081,10 @@ const LIBRARY_INTERNAL_ERROR_MESSAGE: &str =
 /// parse error, the caller gets one fixed sentence instead. The cause chain
 /// beneath it goes to the Runtime log only, never to the caller.
 fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
+    #[cfg(unix)]
+    if error.is::<crate::home_key_custody::HomeLockedError>() {
+        return provider_error("home_locked", "home_locked");
+    }
     let refusal = find_library_refusal(error);
     let text = error.to_string();
     let hidden = hides_a_local_path(&text) || is_raw_fault(error);
@@ -12874,6 +13301,7 @@ mod tests {
 
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let ipfs_config = elastos_runtime::provider::BridgeProviderConfig {
             base_path: ipfs_data_dir.to_string_lossy().to_string(),
             ..Default::default()
@@ -12999,6 +13427,7 @@ mod tests {
     async fn agent_journals_are_not_library_objects() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkAgentsAreaLibrary";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13080,6 +13509,7 @@ mod tests {
     async fn whitespace_after_agents_does_not_reach_the_agents_folder() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkAgentsAreaWhitespace";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13121,6 +13551,7 @@ mod tests {
     async fn create_only_write_preserves_existing_file_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkCreateOnlyExisting";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13192,6 +13623,7 @@ mod tests {
     async fn create_only_write_is_atomic_for_concurrent_new_file_requests() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkCreateOnlyConcurrent";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13292,6 +13724,7 @@ mod tests {
     async fn create_only_write_rejects_if_revision() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkCreateOnlyIfRevision";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13334,6 +13767,7 @@ mod tests {
     async fn revisioned_write_still_replaces_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir.path()).await;
         let principal_id = "did:key:z6MkRevisionedWrite";
         crate::auth::store_test_human_principal(dir.path(), principal_id);
         crate::auth::store_test_principal_root_protection_for(
@@ -13489,6 +13923,7 @@ pub(crate) mod publish_tests {
             .await
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
+        register_test_object(&registry, dir.path()).await;
         let root = crate::auth::principal_localhost_root(principal);
         crate::auth::store_test_human_principal(dir.path(), principal);
         crate::auth::store_test_principal_root_protection_for(dir.path(), principal, &root);
@@ -13571,6 +14006,7 @@ pub(crate) mod publish_tests {
     #[cfg(all(unix, feature = "passphrase-unlock"))]
     pub(crate) async fn publish_for_gateway(dir: &Path, principal: &str) -> (PathBuf, String) {
         let registry = Arc::new(ProviderRegistry::new());
+        register_test_object(&registry, dir).await;
         registry
             .register_sub_provider("content", Arc::new(RecordingContent::default()))
             .await
@@ -15765,7 +16201,7 @@ mod r5a_tests {
         let principal = "person:local:ada";
         let protection = crate::auth::store_test_principal_root_protection(held.path(), principal);
         std::fs::create_dir(held.path().join("components.json")).unwrap();
-        let reply = super::handle_object_provider_raw_request(
+        let reply = super::test_object_request(
             held.path(),
             &serde_json::json!({
                 "op": "mkdir",
@@ -15808,7 +16244,7 @@ mod r5a_tests {
             format!("{root}/.AppData//ElastOS/Agent/signing-key.json"),
         ] {
             for op in ["stat", "read", "list"] {
-                let reply = super::handle_object_provider_raw_request(
+                let reply = super::test_object_request(
                     dir.path(),
                     &serde_json::json!({
                         "op": op,
@@ -15834,7 +16270,7 @@ mod r5a_tests {
                 }
                 assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
             }
-            let write_reply = super::handle_object_provider_raw_request(
+            let write_reply = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "write",
@@ -15856,7 +16292,7 @@ mod r5a_tests {
 
         // Ordinary valid Library writes and reads under the same agent root still pass.
         let note_uri = format!("{root}/Documents/ordinary note:1.txt");
-        let wrote = super::handle_object_provider_raw_request(
+        let wrote = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -15866,7 +16302,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(wrote["status"], "ok", "{wrote}");
-        let read = super::handle_object_provider_raw_request(
+        let read = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "read",
@@ -15901,7 +16337,7 @@ mod r5a_tests {
             format!("{root}/.AppData/Agents/journal"),
             "https://example.com/file".to_string(),
         ] {
-            let reply = super::handle_object_provider_raw_request(
+            let reply = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "list",
@@ -15946,7 +16382,7 @@ mod r5a_tests {
         }
         let zip_bytes = writer.finish().unwrap().into_inner();
         let archive_uri = format!("{root}/Documents/hostile.zip");
-        let planted = super::handle_object_provider_raw_request(
+        let planted = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -15963,7 +16399,7 @@ mod r5a_tests {
             ".AppData/ElastOS",
             ".appdata/elastos",
         ] {
-            let reply = super::handle_object_provider_raw_request(
+            let reply = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "archive_extract_entries",
@@ -15990,7 +16426,7 @@ mod r5a_tests {
             format!("{root}/.appdata/elastos"),
         ];
         for uri in &ancestors {
-            let wrote = super::handle_object_provider_raw_request(
+            let wrote = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "write",
@@ -16008,7 +16444,7 @@ mod r5a_tests {
                 "write {uri}: {wrote}"
             );
 
-            let renamed = super::handle_object_provider_raw_request(
+            let renamed = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "rename",
@@ -16026,7 +16462,7 @@ mod r5a_tests {
                 "rename {uri}: {renamed}"
             );
 
-            let moved = super::handle_object_provider_raw_request(
+            let moved = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "move",
@@ -16044,7 +16480,7 @@ mod r5a_tests {
                 "move {uri}: {moved}"
             );
 
-            let trashed = super::handle_object_provider_raw_request(
+            let trashed = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "trash",
@@ -16065,7 +16501,7 @@ mod r5a_tests {
         // Renaming a sibling onto .AppData/.appdata and restoring from Trash
         // onto an ancestor must also refuse.
         let sibling_uri = format!("{root}/sibling.txt");
-        let sibling = super::handle_object_provider_raw_request(
+        let sibling = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -16076,7 +16512,7 @@ mod r5a_tests {
         );
         assert_eq!(sibling["status"], "ok", "{sibling}");
         for bad_name in [".AppData", ".appdata"] {
-            let renamed = super::handle_object_provider_raw_request(
+            let renamed = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "rename",
@@ -16098,7 +16534,7 @@ mod r5a_tests {
             );
         }
 
-        let trashed_sibling = super::handle_object_provider_raw_request(
+        let trashed_sibling = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "trash",
@@ -16112,7 +16548,7 @@ mod r5a_tests {
             .unwrap()
             .to_string();
         for target_uri in &ancestors {
-            let restored = super::handle_object_provider_raw_request(
+            let restored = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "restore",
@@ -16140,7 +16576,7 @@ mod r5a_tests {
             format!("{root}/.AppData"),
             format!("{root}/.AppData/ElastOS"),
         ] {
-            let listed = super::handle_object_provider_raw_request(
+            let listed = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "list",
@@ -16168,7 +16604,7 @@ mod r5a_tests {
             format!("{root}/.AppData"),
             format!("{root}/.AppData/ElastOS"),
         ] {
-            let copied = super::handle_object_provider_raw_request(
+            let copied = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "copy",
@@ -16186,7 +16622,7 @@ mod r5a_tests {
                 "copy {uri}: {copied}"
             );
         }
-        let copy_into = super::handle_object_provider_raw_request(
+        let copy_into = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "copy",
@@ -16202,7 +16638,7 @@ mod r5a_tests {
             ),
             "{copy_into}"
         );
-        let copy_into_custody = super::handle_object_provider_raw_request(
+        let copy_into_custody = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "copy",
@@ -16219,7 +16655,7 @@ mod r5a_tests {
                 .contains("signing key"),
             "{copy_into_custody}"
         );
-        let downloaded = super::handle_object_provider_raw_request(
+        let downloaded = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "download",
@@ -16235,7 +16671,7 @@ mod r5a_tests {
                 .contains("runtime-private Library folders cannot be downloaded"),
             "{downloaded}"
         );
-        let trashed_root = super::handle_object_provider_raw_request(
+        let trashed_root = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "trash",
@@ -16256,7 +16692,7 @@ mod r5a_tests {
         // A sibling under .AppData/ElastOS that is not the signing-key folder
         // stays a normal Library object: rename and move still succeed.
         let notes_uri = format!("{root}/.AppData/ElastOS/notes/hello.txt");
-        let notes = super::handle_object_provider_raw_request(
+        let notes = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -16266,7 +16702,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(notes["status"], "ok", "{notes}");
-        let renamed_notes = super::handle_object_provider_raw_request(
+        let renamed_notes = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "rename",
@@ -16276,7 +16712,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(renamed_notes["status"], "ok", "{renamed_notes}");
-        let moved_notes = super::handle_object_provider_raw_request(
+        let moved_notes = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "move",
@@ -16309,7 +16745,7 @@ mod r5a_tests {
         std::fs::write(&key_path, b"sealed-key-sentinel").unwrap();
 
         let note_uri = format!("{root}/Documents/ordinary note:1.txt");
-        let wrote = super::handle_object_provider_raw_request(
+        let wrote = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -16320,7 +16756,7 @@ mod r5a_tests {
         );
         assert_eq!(wrote["status"], "ok", "{wrote}");
 
-        let copied = super::handle_object_provider_raw_request(
+        let copied = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "copy",
@@ -16340,7 +16776,7 @@ mod r5a_tests {
                 && !crate::provider_resource::is_agent_signing_custody_ancestor(copied_uri),
             "copy landed in signing-key custody: {copied}"
         );
-        let read = super::handle_object_provider_raw_request(
+        let read = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "read",
@@ -16356,7 +16792,7 @@ mod r5a_tests {
             b"ordinary note"
         );
 
-        let copy_into_custody = super::handle_object_provider_raw_request(
+        let copy_into_custody = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "copy",
@@ -16370,7 +16806,7 @@ mod r5a_tests {
             "copy into custody: {copy_into_custody}"
         );
 
-        let moved = super::handle_object_provider_raw_request(
+        let moved = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "move",
@@ -16380,7 +16816,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(moved["status"], "ok", "{moved}");
-        let moved_back = super::handle_object_provider_raw_request(
+        let moved_back = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "move",
@@ -16390,7 +16826,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(moved_back["status"], "ok", "{moved_back}");
-        let move_onto_appdata = super::handle_object_provider_raw_request(
+        let move_onto_appdata = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "move",
@@ -16408,7 +16844,7 @@ mod r5a_tests {
             "{move_onto_appdata}"
         );
 
-        let trashed = super::handle_object_provider_raw_request(
+        let trashed = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "trash",
@@ -16417,7 +16853,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(trashed["status"], "ok", "{trashed}");
-        let restore_into_root = super::handle_object_provider_raw_request(
+        let restore_into_root = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "restore",
@@ -16427,7 +16863,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(restore_into_root["status"], "ok", "{restore_into_root}");
-        let trashed_again = super::handle_object_provider_raw_request(
+        let trashed_again = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "trash",
@@ -16436,7 +16872,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(trashed_again["status"], "ok", "{trashed_again}");
-        let restore_onto_appdata = super::handle_object_provider_raw_request(
+        let restore_onto_appdata = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "restore",
@@ -16470,7 +16906,7 @@ mod r5a_tests {
         let principal = crate::auth::r4_fixture::ID;
         let root = crate::auth::r4_fixture::HUMAN_ROOT;
         let note_uri = format!("{root}/.AppData/ElastOS/notes/human note:1.txt");
-        let wrote = super::handle_object_provider_raw_request(
+        let wrote = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -16480,7 +16916,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(wrote["status"], "ok", "{wrote}");
-        let renamed = super::handle_object_provider_raw_request(
+        let renamed = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "rename",
@@ -16490,7 +16926,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(renamed["status"], "ok", "{renamed}");
-        let moved = super::handle_object_provider_raw_request(
+        let moved = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "move",
@@ -16500,7 +16936,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(moved["status"], "ok", "{moved}");
-        let notes_again = super::handle_object_provider_raw_request(
+        let notes_again = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -16510,7 +16946,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(notes_again["status"], "ok", "{notes_again}");
-        let copied = super::handle_object_provider_raw_request(
+        let copied = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "copy",
@@ -16540,7 +16976,7 @@ mod r5a_tests {
         std::fs::write(&key_path, b"sealed-key-sentinel").unwrap();
 
         let note_uri = format!("{root}/Documents/ordinary sibling:1.txt");
-        let wrote = super::handle_object_provider_raw_request(
+        let wrote = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -16557,7 +16993,7 @@ mod r5a_tests {
             format!("{root}/.AppData/ElastOS"),
             format!("{root}/.appdata/ELASTOS"),
         ] {
-            let copied = super::handle_object_provider_raw_request(
+            let copied = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "copy",
@@ -16572,7 +17008,7 @@ mod r5a_tests {
                 !crate::provider_resource::in_agent_signing_custody(copied_uri),
                 "copy landed in signing-key custody: {copied}"
             );
-            let read = super::handle_object_provider_raw_request(
+            let read = super::test_object_request(
                 dir.path(),
                 &serde_json::json!({
                     "op": "read",
@@ -16589,7 +17025,7 @@ mod r5a_tests {
             );
         }
 
-        let moved = super::handle_object_provider_raw_request(
+        let moved = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "move",
@@ -16601,7 +17037,7 @@ mod r5a_tests {
         assert_eq!(moved["status"], "ok", "{moved}");
         let moved_uri = moved["data"]["object"]["uri"].as_str().unwrap().to_string();
 
-        let moved_elastos = super::handle_object_provider_raw_request(
+        let moved_elastos = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "move",
@@ -16613,7 +17049,7 @@ mod r5a_tests {
         assert_eq!(moved_elastos["status"], "ok", "{moved_elastos}");
 
         let restore_src = format!("{root}/Documents/ordinary restore:1.txt");
-        let wrote_restore = super::handle_object_provider_raw_request(
+        let wrote_restore = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -16623,7 +17059,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(wrote_restore["status"], "ok", "{wrote_restore}");
-        let trashed = super::handle_object_provider_raw_request(
+        let trashed = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "trash",
@@ -16632,7 +17068,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(trashed["status"], "ok", "{trashed}");
-        let restored = super::handle_object_provider_raw_request(
+        let restored = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "restore",
@@ -16644,7 +17080,7 @@ mod r5a_tests {
         assert_eq!(restored["status"], "ok", "{restored}");
 
         let custody_src = format!("{root}/Documents/ordinary custody:1.txt");
-        let wrote_custody = super::handle_object_provider_raw_request(
+        let wrote_custody = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -16654,7 +17090,7 @@ mod r5a_tests {
             }),
         );
         assert_eq!(wrote_custody["status"], "ok", "{wrote_custody}");
-        let into_custody = super::handle_object_provider_raw_request(
+        let into_custody = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "copy",
@@ -16703,7 +17139,7 @@ mod r5a_tests {
         writer.write_all(b"archive sibling").unwrap();
         let zip_bytes = writer.finish().unwrap().into_inner();
         let archive_uri = format!("{root}/Documents/ancestor-conflict.zip");
-        let planted = super::handle_object_provider_raw_request(
+        let planted = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "write",
@@ -16714,7 +17150,7 @@ mod r5a_tests {
         );
         assert_eq!(planted["status"], "ok", "{planted}");
 
-        let skipped = super::handle_object_provider_raw_request(
+        let skipped = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "archive_extract_entries",
@@ -16735,7 +17171,7 @@ mod r5a_tests {
         assert!(appdata_path.is_dir(), "skip replaced .AppData: {skipped}");
         assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
 
-        let kept = super::handle_object_provider_raw_request(
+        let kept = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "archive_extract_entries",
@@ -16756,7 +17192,7 @@ mod r5a_tests {
         assert!(appdata_path.is_dir(), "keep_both replaced .AppData: {kept}");
         assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
 
-        let replaced = super::handle_object_provider_raw_request(
+        let replaced = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "archive_extract_entries",
@@ -16776,7 +17212,7 @@ mod r5a_tests {
             "{replaced}"
         );
 
-        let sibling = super::handle_object_provider_raw_request(
+        let sibling = super::test_object_request(
             dir.path(),
             &serde_json::json!({
                 "op": "archive_extract_entries",
@@ -16795,6 +17231,140 @@ mod r5a_tests {
         .unwrap();
         assert_eq!(std::fs::read(&sibling_path).unwrap(), b"archive sibling");
         assert_eq!(std::fs::read(&key_path).unwrap(), b"sealed-key-sentinel");
+    }
+
+    #[test]
+    fn unsupported_object_storage_preserves_runtime_and_spaces_refusals() {
+        let home = tempfile::tempdir().unwrap();
+        for (op, message) in [
+            (
+                "publish",
+                "library content operation requires Runtime content coordinator",
+            ),
+            ("sync", "library sync is only supported for Spaces objects"),
+            ("stat", "Object storage is unavailable on this platform"),
+        ] {
+            let request = json!({
+                "op": op, "principal_id": "alice",
+                "uri": "localhost://Users/alice/Documents/file.txt"
+            });
+            let expected = json!({"status":"error", "code":"library_error", "message":message});
+            assert_eq!(unsupported_object_request(&request), expected, "{op}");
+            if !cfg!(unix) || op != "stat" {
+                assert_eq!(
+                    handle_object_provider_raw_request(home.path(), &request),
+                    expected
+                );
+                assert_eq!(
+                    handle_owned_object_provider_request(home.path(), request),
+                    expected
+                );
+            }
+        }
+        assert!(home.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn unsupported_object_storage_refuses_malformed_publish_before_routing() {
+        let missing_uri = json!({"op":"publish", "principal_id":"alice"});
+        assert_eq!(
+            unsupported_object_request(&missing_uri),
+            json!({"status":"error", "code":"invalid_request", "message":"Invalid object request"})
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn object_provider_routes_publish_progress_and_sync_the_same_on_every_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let progress = json!({
+            "op": "publish_progress",
+            "principal_id": "person:local:route",
+            "uri": "localhost://Users/route/Documents/a.txt"
+        });
+        let sync = json!({
+            "op": "sync",
+            "principal_id": "person:local:route",
+            "uri": "localhost://Users/route/Documents/a.txt"
+        });
+        let progress_req = ObjectProviderRequest::deserialize(&progress).unwrap();
+        let sync_req = ObjectProviderRequest::deserialize(&sync).unwrap();
+        assert_eq!(progress_req.route(), ObjectOpRoute::Coordinator);
+        assert_eq!(sync_req.route(), ObjectOpRoute::SpacesOnly);
+
+        let line_progress = object_line(temp.path(), &progress.to_string())
+            .err()
+            .expect("object_line refuses PublishProgress");
+        assert!(
+            line_progress
+                .to_string()
+                .contains("Runtime content coordinator"),
+            "{line_progress}"
+        );
+        let line_sync = object_line(temp.path(), &sync.to_string())
+            .err()
+            .expect("object_line refuses Sync");
+        assert!(
+            line_sync
+                .to_string()
+                .contains("library sync is only supported for Spaces objects"),
+            "{line_sync}"
+        );
+
+        let raw_progress = handle_admitted_object_request(temp.path(), progress.clone());
+        assert_eq!(raw_progress["status"], "error", "{raw_progress}");
+        assert!(
+            raw_progress["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Runtime content coordinator"),
+            "{raw_progress}"
+        );
+        let raw_sync = handle_admitted_object_request(temp.path(), sync.clone());
+        assert_eq!(raw_sync["status"], "error", "{raw_sync}");
+        assert!(
+            raw_sync["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("library sync is only supported for Spaces objects"),
+            "{raw_sync}"
+        );
+
+        let provider = ObjectProvider::new(temp.path().to_path_buf(), Arc::downgrade(&registry));
+        let send_sync = provider.send_raw(&sync).await.unwrap();
+        assert_eq!(send_sync["status"], "error", "{send_sync}");
+        assert!(
+            send_sync["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("library sync is only supported for Spaces objects"),
+            "{send_sync}"
+        );
+        let send_progress = provider.send_raw(&progress).await.unwrap();
+        assert_ne!(
+            send_progress["message"].as_str().unwrap_or(""),
+            "library content operation requires Runtime content coordinator",
+            "send_raw must not drop PublishProgress onto the helper path: {send_progress}"
+        );
+
+        let runtime_sync =
+            handle_object_provider_runtime_request(temp.path(), registry.clone(), &sync).await;
+        assert_eq!(runtime_sync["status"], "error", "{runtime_sync}");
+        assert!(
+            runtime_sync["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("library sync is only supported for Spaces objects"),
+            "{runtime_sync}"
+        );
+        let runtime_progress =
+            handle_object_provider_runtime_request(temp.path(), registry, &progress).await;
+        assert_ne!(
+            runtime_progress["message"].as_str().unwrap_or(""),
+            "library content operation requires Runtime content coordinator",
+            "runtime request must keep PublishProgress on the coordinator: {runtime_progress}"
+        );
     }
 }
 
@@ -16815,4 +17385,4 @@ mod windows_published_index_refusal {
 }
 
 #[cfg(all(test, unix))]
-mod context_tests;
+pub(crate) mod context_tests;

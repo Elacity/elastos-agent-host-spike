@@ -6,6 +6,72 @@ use anyhow::anyhow;
 
 use super::*;
 
+// The synchronous raw handler runs on one thread. Count attempted lookups
+// even if the caller discards a failed open. Debug providers run the same check.
+#[cfg(any(debug_assertions, test))]
+thread_local! {
+    pub(crate) static AUTH_LOOKUPS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(any(debug_assertions, test))]
+pub(super) fn note_lookup(state: bool) {
+    let (a, b) = AUTH_LOOKUPS.get();
+    AUTH_LOOKUPS.set(if state { (a + 1, b) } else { (a, b + 1) });
+}
+
+/// Keep the original decrypted allocation through verification and dispatch.
+/// Moving an inline array could leave unowned copies on the stack.
+pub(crate) struct RootDataKey(crate::home_key_custody::SecretKey32);
+
+impl RootDataKey {
+    pub(crate) fn new(
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+        error: &'static str,
+    ) -> anyhow::Result<Self> {
+        Ok(Self(crate::home_key_custody::SecretKey32::from_slice(
+            &bytes, error,
+        )?))
+    }
+
+    pub(crate) fn from_secret(key: crate::home_key_custody::SecretKey32) -> Self {
+        Self(key)
+    }
+
+    pub(crate) fn decode(encoded: &[u8]) -> Result<Self, hex::FromHexError> {
+        let mut key = Self(crate::home_key_custody::SecretKey32::default());
+        hex::decode_to_slice(encoded, key.0.as_mut_slice())?;
+        Ok(key)
+    }
+}
+
+impl std::ops::Deref for RootDataKey {
+    type Target = [u8; 32];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RootDataKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RootDataKey")
+    }
+}
+
+impl zeroize::Zeroize for RootDataKey {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for RootDataKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+        #[cfg(all(test, unix))]
+        crate::library::context_tests::observe_wipe(self.0.as_slice());
+    }
+}
+
 /// Auth state that has already passed the audit-chain and activation checks.
 pub(crate) struct VerifiedAuth {
     state: AuthState,
@@ -137,6 +203,39 @@ impl SessionGrantView {
             .iter()
             .chain(&self.wallet_sessions)
     }
+}
+
+/// Only a current Home owner can keep custody open. Wallet sign-in has
+/// already checked its method against this same verified Auth snapshot.
+#[cfg(unix)]
+pub(crate) fn owner_session_remains(
+    data_dir: &Path,
+    within_idle: impl Fn(&StoredAuthSession, u64) -> bool,
+) -> bool {
+    let Ok(view) = SessionGrantView::read(data_dir) else {
+        return false;
+    };
+    let now = now_ts();
+    let state = view.verified.state();
+    let live = |stored: &StoredAuthSession, wallet: bool| {
+        let grant = &stored.grant;
+        stored.revoked_at.is_none()
+            && grant.expires_at > now
+            && within_idle(stored, now)
+            && grant.apps.iter().any(|app| app == "home")
+            && quarantine_reason(state, &grant.principal_id).is_none()
+            && state.principals.iter().any(|person| {
+                person.principal_id == grant.principal_id
+                    && (wallet || person.proof_binding_id == grant.proof_binding_id)
+                    && person.kind == PrincipalKind::Human
+                    && person.retired_at.is_none()
+                    && is_admin(person)
+                    && active_passkey(person)
+            })
+    };
+    now != 0
+        && (state.sessions.iter().any(|s| live(s, false))
+            || view.wallet_sessions.iter().any(|s| live(s, true)))
 }
 
 pub fn load_active_session_grant(
@@ -374,6 +473,25 @@ impl<'a> PrincipalRootView<'a> {
     }
 }
 
+/// Hold parent activation off until the child has finished the operation.
+/// Only the launch Runtime can create the lifecycle file.
+pub(crate) fn guard_child_root(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+) -> anyhow::Result<Option<LifecycleReader>> {
+    let parent = crate::api::gateway::home_launch_auth_data_dir(data_dir);
+    if parent == data_dir {
+        return Ok(None);
+    }
+    let guard =
+        share_principal_root_lifecycle(&parent, false).map_err(|_| ProtectedRecordKeptElsewhere)?;
+    if principal_root_protected_elsewhere(&parent, principal_id, localhost_root) {
+        return Err(ProtectedRecordKeptElsewhere.into());
+    }
+    Ok(Some(guard))
+}
+
 pub fn load_principal_root_protection(
     data_dir: &Path,
     principal_id: &str,
@@ -538,6 +656,42 @@ fn row_rolled_off(state: &AuthState, at: u64) -> bool {
     !(state.audit_chain_anchor.is_none() || oldest.is_some_and(|oldest| oldest < at))
 }
 
+#[cfg(unix)]
+pub(crate) use elastos_runtime::provider::bridge::LifecycleReader;
+#[cfg(not(unix))]
+pub(crate) type LifecycleReader = FileLock;
+
+/// Only the parent creates its lock. Both readers and activation try the
+/// validated inode once (0 ms), after the local object mutex if held.
+#[cfg(unix)]
+pub(crate) fn share_principal_root_lifecycle(
+    dir: &Path,
+    create: bool,
+) -> anyhow::Result<LifecycleReader> {
+    lock_principal_root_lifecycle_file(dir, create, LifecycleReader::try_shared)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn share_principal_root_lifecycle(_: &Path, _: bool) -> anyhow::Result<LifecycleReader> {
+    Err(unsupported_on_this_platform())
+}
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn non_unix_admission_refuses_before_creating_a_lock() {
+    let home = tempfile::tempdir().unwrap();
+    for create in [true, false] {
+        let error = share_principal_root_lifecycle(home.path(), create)
+            .err()
+            .expect("unsupported lifecycle must refuse");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+    assert_eq!(home.path().read_dir().unwrap().count(), 0);
+}
+
 fn with_verified_snapshot<T>(
     data_dir: &Path,
     body: impl FnOnce(&VerifiedAuth) -> anyhow::Result<T>,
@@ -545,7 +699,7 @@ fn with_verified_snapshot<T>(
     let _object_guard = super::principal_root_object_mutation_lock(data_dir)
         .lock()
         .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
-    let _lifecycle = super::lock_principal_root_lifecycle(data_dir)?;
+    let _lifecycle = share_principal_root_lifecycle(data_dir, true)?;
     super::require_no_principal_root_migration_journal(data_dir)?;
     let verified = verify_ready(data_dir)?;
     body(&verified)
@@ -572,48 +726,147 @@ pub(crate) fn configured_principal_roots_ready(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 pub(crate) struct ArchiveKeyState {
-    wrapped_path: Option<PathBuf>,
     pub(crate) locked: bool,
 }
 
+/// The strict check, for whoever opens protected files: it reads the sign-in
+/// records and writes their checkpoint. Do not join it with
+/// [`locked_for_an_update`], which must write nothing.
 #[cfg(unix)]
 pub(crate) fn archive_key_state(data_dir: &Path) -> anyhow::Result<ArchiveKeyState> {
-    let path = recovery_archive_key_path(data_dir)?.with_extension("key.enc");
-    let wrapped_path =
-        observe_optional_regular_file_identity(&path, "wrapped recovery key")?.map(|_| path);
+    use crate::home_key_custody::HomeKeyState;
     Ok(ArchiveKeyState {
-        locked: wrapped_path.is_some() && !crate::HomeKeyVault::is_unlocked(data_dir),
-        wrapped_path,
+        locked: matches!(
+            crate::HomeKeyVault::inspect(data_dir)?,
+            HomeKeyState::LockedWrapped(_)
+        ),
     })
+}
+
+#[cfg(unix)]
+pub(crate) const KEY_BROKEN: &str = "Home cannot use its wrapped key file ElastOS/System/Auth/recovery-archive.key.enc, so nothing was updated. After an update Home would not start. Put that file back from a backup, then try again.";
+
+/// The light question of an update and of Undo: is a passphrase set, and is Home
+/// closed? A broken file, a link or loose rights in the key's place is neither
+/// yes nor no, and the update refuses. It looks at the files and writes nothing,
+/// because an update that is refused or taken back must leave every file as it
+/// was. Do not join it with [`archive_key_state`], which writes a checkpoint.
+#[cfg(unix)]
+pub(crate) fn locked_for_an_update(data_dir: &Path) -> anyhow::Result<bool> {
+    use crate::home_key_custody::WrappedHomeKeyEnvelopeV1;
+    if !crate::wallet_key_custody::passphrase_set(data_dir) {
+        anyhow::ensure!(
+            !crate::wallet_key_custody::only_wrapped(data_dir),
+            crate::auth::archive_custody::KEY_LOST
+        );
+        return Ok(false);
+    }
+    let path = super::recovery_archive_key_path(data_dir)?.with_extension("key.enc");
+    let sound = WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive")
+        .and_then(|key| key.validate_structure());
+    if let Err(error) = sound {
+        tracing::warn!(%error, "the wrapped Home key is not usable");
+        return Err(anyhow!(KEY_BROKEN));
+    }
+    Ok(!crate::HomeKeyVault::is_unlocked(data_dir))
+}
+
+/// Every file below a folder with its bytes.
+#[cfg(all(test, unix))]
+fn files_below(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_below(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn the_update_question_writes_nothing_even_beside_damaged_records() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    assert!(!locked_for_an_update(dir).unwrap());
+    assert!(files_below(dir).is_empty() && std::fs::read_dir(dir).unwrap().next().is_none());
+    crate::auth::archive_custody::unlock_fixture(dir);
+    assert!(!locked_for_an_update(dir).unwrap());
+    crate::HomeKeyVault::lock(dir);
+    let records = super::auth_state_path(dir).unwrap();
+    std::fs::write(&records, b"damaged").unwrap();
+    let before = files_below(dir);
+    assert!(locked_for_an_update(dir).unwrap());
+    assert_eq!(files_below(dir), before);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_update_refuses_beside_a_broken_wrapped_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    crate::auth::archive_custody::unlock_fixture(dir);
+    crate::HomeKeyVault::lock(dir);
+    let key = super::recovery_archive_key_path(dir)
+        .unwrap()
+        .with_extension("key.enc");
+    let sound = std::fs::read(&key).unwrap();
+    let mode = |mode| std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode));
+    let refused = |what: &str| {
+        let before = files_below(dir);
+        let error = locked_for_an_update(dir).expect_err(what);
+        assert_eq!(error.to_string(), KEY_BROKEN, "{what}");
+        assert_eq!(files_below(dir), before, "{what}");
+    };
+    for (what, bytes) in [("empty", &b""[..]), ("cut", &sound[..sound.len() / 2])] {
+        std::fs::write(&key, bytes).unwrap();
+        refused(what);
+    }
+    std::fs::write(&key, &sound).unwrap();
+    mode(0o644).unwrap();
+    refused("loose rights");
+    mode(0o600).unwrap();
+    assert!(locked_for_an_update(dir).unwrap());
+    let aside = key.with_extension("aside");
+    std::fs::rename(&key, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &key).unwrap();
+    refused("a link");
+}
+
+#[cfg(all(test, not(unix)))]
+pub(crate) fn archive_key_state(_: &Path) -> anyhow::Result<ArchiveKeyState> {
+    Err(unsupported_on_this_platform())
+}
+
+#[cfg(not(unix))]
+fn readiness_scan_mode(_: &Path) -> anyhow::Result<PrincipalRootScanMode> {
+    Err(unsupported_on_this_platform())
 }
 
 /// Validate the Home key once per snapshot, including Homes with no objects.
 /// Only startup readiness can defer opening a root's recovery archive.
+#[cfg(unix)]
 fn readiness_scan_mode(data_dir: &Path) -> anyhow::Result<PrincipalRootScanMode> {
-    #[cfg(not(unix))]
-    let _ = data_dir;
-    #[cfg(unix)]
-    let key = archive_key_state(data_dir)?;
-    #[cfg(unix)]
-    if let Some(path) = key.wrapped_path {
-        use crate::home_key_custody::WrappedHomeKeyEnvelopeV1;
-
-        anyhow::ensure!(
-            cfg!(feature = "passphrase-unlock"),
-            crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED
-        );
-        ensure_regular_auth_parent(data_dir, path.parent().context("missing Auth directory")?)?;
-        let envelope = WrappedHomeKeyEnvelopeV1::read(&path, "recovery-archive").context(
-            "Home cannot read the wrapped recovery key. Check its format and permissions.",
-        )?;
-        envelope.validate_structure()?;
-        if key.locked {
-            return Ok(PrincipalRootScanMode::LockedReadiness);
+    use crate::home_key_custody::HomeKeyState;
+    match crate::HomeKeyVault::inspect(data_dir)? {
+        HomeKeyState::FreshUninitialized => Ok(PrincipalRootScanMode::Readiness),
+        HomeKeyState::LockedWrapped(_) => {
+            anyhow::ensure!(
+                crate::home_key_custody::passphrase_unlock_compiled(),
+                crate::home_key_custody::PASSPHRASE_UNLOCK_DISABLED
+            );
+            Ok(PrincipalRootScanMode::LockedReadiness)
+        }
+        HomeKeyState::Unlocked(_) | HomeKeyState::NoPassphrase(_) => {
+            Ok(PrincipalRootScanMode::Readiness)
         }
     }
-    Ok(PrincipalRootScanMode::Readiness)
 }
 
 fn readiness_from_snapshot(
@@ -631,14 +884,6 @@ fn readiness_from_snapshot(
         return Err(unencrypted.into());
     }
     Ok(preflight.notices.iter().map(ToString::to_string).collect())
-}
-
-#[cfg(unix)]
-pub(super) use super::recovery_archive_custody::existing_archive_key;
-
-#[cfg(not(unix))]
-pub(super) fn existing_archive_key(_: &Path) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
-    Err(unsupported_on_this_platform())
 }
 
 pub(super) fn recovery_kit_archive(
@@ -777,6 +1022,26 @@ pub(super) fn preflight_declared_principal_root_upgrade_with_state(
     Ok(preflight)
 }
 
+/// Open the archive key that already seals a recovery kit. Never creates one.
+pub(crate) fn load_existing_recovery_archive_key(
+    dir: &Path,
+) -> anyhow::Result<crate::home_key_custody::SecretKey32> {
+    super::archive_custody::load_existing_recovery_archive_key(dir)
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_kit_from_archive_loads_archive_key_on_every_target() {
+    let home = tempfile::tempdir().unwrap();
+    let error = load_existing_recovery_archive_key(home.path()).unwrap_err();
+    assert!(
+        error.is::<crate::home_key_custody::HomeLockedError>()
+            || error.to_string().contains("unsupported")
+            || error.to_string().contains("Home key custody"),
+        "{error}"
+    );
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn device_object_binding_uses_one_verified_auth_snapshot() {
@@ -823,7 +1088,8 @@ fn locked_startup_requires_passphrase_support() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     let did = elastos_identity::load_or_create_did(dir)?.1;
-    let key = load_or_create_recovery_archive_key(dir)?;
+    let key = Key::new([7; 32]);
+    std::fs::create_dir_all(recovery_archive_key_path(dir)?.parent().unwrap())?;
     crate::gateway_cmd::verify_ready_after_prepare(dir)?;
     let envelope = WrappedHomeKeyEnvelopeV1::wrap(
         ("recovery-archive", &did),
@@ -982,7 +1248,7 @@ mod locked_startup {
         let home = tempfile::tempdir()?;
         let dir = home.path();
         locked_root(dir)?;
-        let path = archive_key_state(dir)?.wrapped_path.unwrap();
+        let path = recovery_archive_key_path(dir)?.with_extension("key.enc");
         let mut envelope: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         envelope["ciphertext"] = "!".into();
         std::fs::write(path, serde_json::to_vec(&envelope)?)?;
@@ -1061,4 +1327,204 @@ mod locked_startup {
         assert!(ready.is_err());
         Ok(())
     }
+
+    /// The updater runs beside a locked Home and has no passphrase.
+    #[test]
+    fn an_update_goes_on_when_every_file_is_already_protected() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().canonicalize()?;
+        let (declaration, _) = locked_root(&dir)?;
+        std::fs::create_dir_all(dir.join("backups"))?;
+        let update = |name: &str| {
+            super::super::migrate_declared_principal_roots_offline(
+                &dir,
+                &dir.join("backups").join(name),
+                || Ok(vec![declaration.clone()]),
+            )
+        };
+        assert_eq!(update("first")?.status, "already_ready");
+        assert!(!HomeKeyVault::is_unlocked(&dir));
+        assert!(!dir.join("backups/first").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_home_without_a_passphrase_starts_and_reads_its_files() -> anyhow::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let (declaration, path) = locked_root(dir)?;
+        HomeKeyVault::unlock_for_test(dir)?;
+        let archive = HomeKeyVault::archive_key(dir)?;
+        HomeKeyVault::lock(dir);
+        let plain = recovery_archive_key_path(dir)?;
+        let enc = plain.with_extension("key.enc");
+        std::fs::remove_file(&enc)?;
+        crate::auth_state_files::open_new_secret_file(&plain)?.write_all(archive.as_ref())?;
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600))?;
+        assert!(plain.is_file() && !enc.exists());
+        assert!(
+            matches!(
+                HomeKeyVault::inspect(dir)?,
+                crate::home_key_custody::HomeKeyState::NoPassphrase(_)
+            ),
+            "an updated Home works with its existing key"
+        );
+        let ready = configured_principal_roots_ready(dir, |_| Ok(vec![declaration]));
+        let startup = verify_ready_after_prepare(dir);
+        assert!(
+            startup.is_ok() && ready.is_ok(),
+            "gateway {startup:?}, roots {ready:?}"
+        );
+        let uri = format!(
+            "{}/Documents/secret.md",
+            principal_localhost_root("person:local:locked-startup")
+        );
+        let reply = crate::library::test_object_request(
+            dir,
+            &serde_json::json!({
+                "op": "read",
+                "principal_id": "person:local:locked-startup",
+                "uri": uri,
+            }),
+        );
+        assert_ne!(reply["message"], "home_locked", "{reply}");
+        assert!(path.is_file() && plain.is_file() && !enc.exists());
+        Ok(())
+    }
+
+    #[cfg(feature = "passphrase-unlock")]
+    #[test]
+    fn unlocked_readiness_fails_when_the_envelope_is_deleted_or_replaced() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let _ = locked_root(dir)?;
+        HomeKeyVault::unlock_for_test(dir)?;
+        crate::gateway_cmd::verify_ready_after_prepare(dir)?;
+        let enc = recovery_archive_key_path(dir)?.with_extension("key.enc");
+        let saved = std::fs::read(&enc)?;
+        std::fs::remove_file(&enc)?;
+        assert!(
+            crate::gateway_cmd::verify_ready_after_prepare(dir).is_err(),
+            "deleted envelope passed unlocked readiness"
+        );
+        std::fs::write(&enc, &saved)?;
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o600))?;
+        HomeKeyVault::unlock_for_test(dir)?;
+        let mut replaced = saved.clone();
+        replaced[0] ^= 1;
+        std::fs::write(&enc, &replaced)?;
+        std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o600))?;
+        assert!(
+            crate::gateway_cmd::verify_ready_after_prepare(dir).is_err(),
+            "replaced envelope passed unlocked readiness"
+        );
+        HomeKeyVault::lock(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_and_migration_files_reject_special_and_executable_modes() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let _ = locked_root(dir)?;
+        crate::auth::prepare_principal_root_lifecycle(dir)?;
+        let lock =
+            crate::auth::auth_state_path(dir)?.with_file_name("principal-root-lifecycle.lock");
+        // macOS can strip set-ID bits. Always check the requested bits and
+        // exercise the descriptor check for every mode the volume retains.
+        let unsafe_mode = |path: &std::path::Path, mode| -> std::io::Result<bool> {
+            assert!(!crate::auth_state_files::is_exact_private_file_mode(mode));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+            let actual = std::fs::metadata(path)?.permissions().mode() & 0o7777;
+            if matches!(mode, 0o2600 | 0o4600) && actual == 0o600 {
+                return Ok(false);
+            }
+            assert_eq!(actual, mode);
+            Ok(true)
+        };
+        for mode in [0o1600, 0o2600, 0o4600, 0o700] {
+            if !unsafe_mode(&lock, mode)? {
+                continue;
+            }
+            let error = crate::auth::lock_principal_root_lifecycle(dir)
+                .expect_err("lifecycle lock accepted a non-0600 mode");
+            assert_eq!(
+                error.to_string(),
+                "principal-root lifecycle lock must be owner-only with one link",
+                "{mode:o}: {error}"
+            );
+        }
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600))?;
+        drop(crate::auth::lock_principal_root_lifecycle(dir)?);
+
+        let journal = crate::auth::auth_state_path(dir)?
+            .with_file_name("principal-root-migration-journal.json");
+        std::fs::write(&journal, b"{}")?;
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600))?;
+        let owner_only = super::super::recover_principal_root_migration_journal(dir)
+            .expect_err("a 0600 journal still has to parse");
+        assert!(
+            !owner_only.to_string().contains("owner-only"),
+            "0600 journal failed the permission check: {owner_only}"
+        );
+        for mode in [0o1600, 0o2600, 0o4600, 0o700] {
+            if !unsafe_mode(&journal, mode)? {
+                continue;
+            }
+            let error = super::super::recover_principal_root_migration_journal(dir)
+                .expect_err("migration journal accepted a non-0600 mode");
+            assert_eq!(
+                error.to_string(),
+                "principal-root migration journal must be owner-only",
+                "{mode:o}: {error}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn readiness_shares_child_admission_but_excludes_activation() -> anyhow::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let child = tempfile::tempdir()?;
+    let dir = parent.path();
+    let principal = "person:local:ada";
+    let root = store_test_human_principal(child.path(), principal).localhost_root;
+    let uri = format!("{root}/Documents/file.txt");
+    let path = rooted_localhost_fs_path(child.path(), &uri).unwrap();
+    let _launch = crate::api::gateway::set_test_home_launch_auth_data_dir(dir);
+    let write = || write_principal_root_object(child.path(), principal, &root, &uri, &path, b"ok");
+    prepare_principal_root_lifecycle(dir)?;
+    let reader = open_principal_root_lifecycle_file(dir, false)?;
+    reader.try_lock_shared()?;
+    let ready = configured_principal_roots_ready(dir, |_| {
+        reader.unlock()?;
+        let error = lock_principal_root_lifecycle(dir).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(write().is_ok(), "a child save can share readiness");
+        Ok(vec![])
+    });
+    assert!(
+        ready.is_ok(),
+        "readiness must share the lifecycle lock: {ready:?}"
+    );
+    let activation = lock_principal_root_lifecycle(dir)?;
+    let error = configured_principal_roots_ready(dir, |_| Ok(vec![])).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert!(write().is_err_and(|error| error.is::<ProtectedRecordKeptElsewhere>()));
+    drop(activation);
+    assert_eq!(std::fs::read(path)?, b"ok");
+    Ok(())
 }

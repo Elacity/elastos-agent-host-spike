@@ -45,15 +45,36 @@ it when it starts. A command must not silently start a competing host.
 
 ### Home key custody
 
-Run `elastos security status` to check the running Home. For a legacy key,
-run `elastos security wrap-keys`, then `elastos security unlock`. Wrapping
-keeps the original key for the object provider. Status continues to report
-`legacy_plaintext_keys_present` while that file exists. Each unlock checks
-that the original and wrapped keys match.
+Setup of a new Home ends with a Home passphrase of 12 to 128 characters. Runtime
+then creates the Home keys and stores them only wrapped:
+`recovery-archive.key.enc` and `wallet-key.enc`. Runtime does not store the
+passphrase and cannot reset it. It cannot be changed yet.
 
-This build uses a passphrase of 12 to 128 characters. Passkey sign-in
-authorizes the owner. Automatic unlock with the macOS Keychain depends on
-the platform key backend and is deferred.
+An updated Home works as before with the keys it has until its owner sets a
+passphrase. The owner can answer "Later", and Inbox then reminds them at most
+once a week. Before the passphrase is set, Home names the people with private
+files here and asks about their Recovery Kits. In a terminal, answer with
+`--recovery-kit-saved` when everybody has the file, or `--without-recovery-kit`
+to go on without one. Home wraps both keys and reads them back before it removes
+the old files. If a step fails, Home goes on as before and says why. No key moves
+while an update is unfinished, or when Home cannot check for one. An update
+refuses when the wrapped key file is broken, because Home would not start after it.
+
+The owner locks and unlocks Home from **Home keys** in the ElastOS menu or with
+`elastos security lock` and `unlock`. While Home is locked, only signing in,
+unlocking and approving a command from this computer work. Running apps are
+stopped. Open terminals, live updates and Browser pages end. A Wallet that is
+stopped or damaged stays closed, `wallet_closed` says why, and the rest of Home
+still opens. A Home with a passphrase starts locked, and locks when the last owner signs out or the session
+ends. After a restart or power cut it waits until the owner unlocks it, also
+from another device. `elastos security wrap-keys` sets the passphrase from a
+terminal and leaves Home locked.
+
+A passkey approves each of these commands once the Home has an owner. Before
+that, and for a Home started with `elastos serve`, the command talks to the
+running process directly and `wrap-keys` leaves Home open.
+
+The macOS Keychain and the Linux Secret Service do not unlock Home in this build.
 
 Home locks when the last owner session ends. Set `ELASTOS_HOME_LOCK_IDLE_SECS`
 on the gateway to lock Home sooner when all owners are idle. A successful

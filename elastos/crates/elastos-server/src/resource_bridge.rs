@@ -3453,6 +3453,14 @@ fn protected_principal_root_resource_response(
         ));
     };
 
+    #[cfg(unix)]
+    if crate::home_key_custody::locked(data_dir) {
+        return Some(resource_error_response(
+            "home_locked",
+            "Unlock Home to use these files.",
+        ));
+    }
+
     // The dispatch already ran this rule; it runs again here so this storage
     // path never depends on the caller's order of checks.
     if let Some(refusal) = agent_path_refusal(&rooted, operation) {
@@ -7926,6 +7934,32 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir().unwrap();
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         temp
+    }
+
+    #[cfg(all(unix, feature = "passphrase-unlock"))]
+    #[test]
+    fn wire_u10_locked_root_refuses_reads_and_writes_before_dispatch() {
+        let id = "person:local:active";
+        let home = stored_human_dir(id);
+        let dir = home.path();
+        elastos_identity::load_or_create_did(dir).unwrap();
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        let protection = crate::auth::store_test_principal_root_protection(dir, id);
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(id.into());
+        ctx.data_dir = Some(dir.into());
+        let path = format!("{}/Documents/locked.txt", protection.localhost_root);
+        let request = serde_json::json!({"path": path, "content": "keep private"});
+        let call = |op| protected_principal_root_resource_response(&ctx, op, &request).unwrap();
+        crate::HomeKeyVault::lock(dir);
+        for op in ["write", "read"] {
+            assert_eq!(call(op)["code"], "home_locked", "{op}");
+        }
+        assert!(!rooted_localhost_fs_path(dir, &path).unwrap().exists());
+        crate::HomeKeyVault::unlock_for_test(dir).unwrap();
+        assert_eq!(call("write")["result"]["status"], "ok");
+        assert_eq!(call("read")["result"]["status"], "ok");
+        crate::HomeKeyVault::lock(dir);
     }
 
     #[cfg(unix)]
@@ -13711,9 +13745,8 @@ pub(crate) mod tests {
             .contains("local runtime data directory"));
     }
 
-    /// Raw object requests go to the object-provider process unchanged, exactly
-    /// as `capsules/object-provider` forwards them to
-    /// `library::handle_object_provider_raw_request`.
+    /// Record the caller's request, then run Runtime admission and the
+    /// object helper's raw handler in this process.
     #[cfg(unix)]
     struct ObjectRawProvider {
         data_dir: std::path::PathBuf,
@@ -13752,10 +13785,7 @@ pub(crate) mod tests {
             request: &serde_json::Value,
         ) -> Result<serde_json::Value, ProviderError> {
             self.requests.lock().await.push(request.clone());
-            Ok(crate::library::handle_object_provider_raw_request(
-                &self.data_dir,
-                request,
-            ))
+            Ok(crate::library::test_object_request(&self.data_dir, request))
         }
     }
 

@@ -402,12 +402,12 @@ fn wallet_init_publishes_only_the_entries_it_creates() {
         ),
     }
     assert!(
-        provider.store_path.is_some() && provider.storage_key.is_some(),
-        "a served init must set the store path and the storage key"
+        provider.store_path.is_some() && provider.storage_key.is_none(),
+        "init must configure storage and stay locked"
     );
     assert!(
-        wallet_dir.join(WALLET_KEY_FILE).is_file(),
-        "a served init must leave the storage key under the wallet directory"
+        !wallet_dir.join(WALLET_KEY_FILE).exists(),
+        "init must keep key material off disk"
     );
 
     let absent = tempfile::tempdir().unwrap();

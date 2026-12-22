@@ -189,6 +189,16 @@ pub(crate) struct InstallationGuard {
 impl InstallationGuard {
     #[cfg(unix)]
     pub(crate) fn acquire(binary_parent: &Path) -> anyhow::Result<Self> {
+        Self::acquire_within(binary_parent, std::time::Duration::ZERO)
+    }
+
+    /// A program that starts at this moment shares every open lock until it
+    /// runs, so a lock just let go can look taken for some milliseconds.
+    #[cfg(unix)]
+    pub(crate) fn acquire_within(
+        binary_parent: &Path,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Self> {
         if !binary_parent.is_absolute() {
             bail!("installation binary parent must be an absolute existing path");
         }
@@ -203,7 +213,7 @@ impl InstallationGuard {
             .open(&lock_path)
             .context("open installation lock")?;
         check_file(&lock, &lock_path, true)?;
-        let lock = crate::host_lock::FileLock::try_exclusive(lock).map_err(|err| {
+        let lock = crate::host_lock::FileLock::exclusive_within(lock, wait).map_err(|err| {
             if err.kind() == std::io::ErrorKind::WouldBlock {
                 anyhow::Error::new(err).context(WriterUnavailable::Busy)
             } else {

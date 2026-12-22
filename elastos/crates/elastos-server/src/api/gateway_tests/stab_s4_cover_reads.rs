@@ -192,6 +192,20 @@ async fn stab_s4_content_route_reads_a_cover_that_a_carrier_holder_serves() {
     assert_eq!(bytes, PNG);
 }
 
+/// Content by its address waits for the unlock like the rest of a Home.
+#[tokio::test]
+async fn a_locked_home_serves_no_content_by_its_address() {
+    let home = reader_home().await;
+    let route = format!("/content/{COVER_CID}");
+    let dir = home._dir.path();
+    crate::auth::archive_custody::unlock_fixture(dir);
+    assert_eq!(home.read(&route).await.0, StatusCode::OK);
+    crate::HomeKeyVault::lock(dir);
+    let (status, bytes) = home.read(&route).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!bytes.windows(PNG.len()).any(|part| part == PNG));
+}
+
 /// An Explore card learns its cover from the item's `metadata.json`, read as
 /// `GET /content/<folder>/metadata.json` -- the same folder the `/listing`
 /// route already reads from holders.

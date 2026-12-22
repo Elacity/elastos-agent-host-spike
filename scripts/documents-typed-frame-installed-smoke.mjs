@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { openInstalledHomeKeys } from "./ci-installed-home-navigation.mjs";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
 const [base, data, evidence] = process.argv.slice(2);
@@ -33,7 +34,7 @@ try {
   const registered = page.waitForResponse(r => r.url().endsWith("/api/auth/passkey/register/complete"));
   await page.locator("#home-unlock-primary").click();
   assert((await registered).ok());
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
+  await openInstalledHomeKeys(page);
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   await shell.locator("#desktop").waitFor({ state: "visible" });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();

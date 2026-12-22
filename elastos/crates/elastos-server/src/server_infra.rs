@@ -295,6 +295,7 @@ async fn check_wallet_provider_v2_status(
 }
 
 async fn start_wallet_provider_v2(
+    data_dir: &Path,
     registry: &provider::ProviderRegistry,
     confined: provider::Confined,
     status_timeout: Duration,
@@ -302,13 +303,21 @@ async fn start_wallet_provider_v2(
     let bridge = Arc::clone(confined.bridge());
     let wallet_provider: Arc<dyn provider::Provider> =
         Arc::new(provider::CapsuleProvider::from_confined(confined, "wallet"));
-    check_and_register_wallet_provider_v2(registry, bridge, wallet_provider, status_timeout).await
+    check_and_register_wallet_provider_v2(
+        data_dir,
+        registry,
+        bridge,
+        wallet_provider,
+        status_timeout,
+    )
+    .await
 }
 
 /// Check the bounded status, then register the provider. A status or
 /// registration failure sends Shutdown, reaps the child, and reports both
 /// errors when the shutdown also fails.
 async fn check_and_register_wallet_provider_v2(
+    data_dir: &Path,
     registry: &provider::ProviderRegistry,
     bridge: Arc<provider::ProviderBridge>,
     wallet_provider: Arc<dyn provider::Provider>,
@@ -316,6 +325,10 @@ async fn check_and_register_wallet_provider_v2(
 ) -> anyhow::Result<()> {
     let startup = async {
         check_wallet_provider_v2_status(&bridge, status_timeout).await?;
+        #[cfg(unix)]
+        elastos_server::deliver_unlocked_home_key(data_dir, &bridge).await?;
+        #[cfg(not(unix))]
+        let _ = data_dir;
         register_wallet_provider_v2(registry, wallet_provider).await
     }
     .await;
@@ -532,7 +545,9 @@ async fn start_wallet_provider(
     .await
     .map_err(|err| anyhow::anyhow!("Failed to spawn wallet-provider: {err}"))?;
     let bridge = Arc::clone(confined.bridge());
-    start_wallet_provider_v2(provider_registry, confined, status_timeout).await?;
+    start_wallet_provider_v2(data_dir, provider_registry, confined, status_timeout).await?;
+    #[cfg(unix)]
+    elastos_server::remember_wallet_bridge(data_dir, Arc::clone(&bridge));
     tracing::info!(
         "wallet-provider v2 capsule from {}",
         admitted.path().display()
@@ -589,6 +604,9 @@ async fn spawn_allow_listed_provider(
         config,
     )
     .await?;
+    if component_key == "object-provider" {
+        elastos_server::library::bind_object_bridge(confined.bridge(), data_dir)?;
+    }
     Ok(Arc::clone(confined.bridge()))
 }
 
@@ -6170,6 +6188,7 @@ fn main() {
         );
 
         let error = check_and_register_wallet_provider_v2(
+            std::path::Path::new("."),
             &registry,
             bridge,
             wallet_provider,

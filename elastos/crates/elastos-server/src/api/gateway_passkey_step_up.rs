@@ -61,15 +61,23 @@ pub(super) fn step_up_is_stale(error: &anyhow::Error) -> bool {
     error.downcast_ref::<StaleStepUp>().is_some()
 }
 
+#[test]
+fn step_up_wipes_recovery_intent_on_late_error() {
+    crate::api::auth_gateway::assert_recovery_rejection::<PasskeyStepUpBeginRequest>(
+        r#"{"request":{"download_password":"pass"},"zzz_unknown":0}"#,
+        1,
+    );
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PasskeyStepUpBeginRequest {
     schema: String,
-    app_token: String,
+    app_token: crate::api::auth_gateway::RecoveryField<String>,
     #[serde(default)]
     approving_passkey_id: Option<String>,
     operation: String,
-    request: serde_json::Value,
+    request: crate::api::auth_gateway::RecoveryJson,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,27 +253,27 @@ async fn passkey_step_up_begin_inner(
     ) {
         let stored = gateway_browser_internet::step_up_request(state, &launch, &operation).await?;
         anyhow::ensure!(
-            input.request == stored,
+            *input.request == stored,
             "Browser internet request has changed; review the current request"
         );
-        stored
+        stored.into()
     } else if matches!(
         operation.as_str(),
         gateway_walletconnect::GRANT | gateway_walletconnect::REVOKE
     ) {
         let stored = gateway_walletconnect::step_up_request(state, &launch, &operation).await?;
-        if input.request != stored {
+        if *input.request != stored {
             return Err(gateway_walletconnect::ConsentConflict.into());
         }
-        stored
+        stored.into()
     } else if operation == crate::auth::wallet_signin::OPERATION {
-        gateway_wallet_signin::approval_for_launch(state, &launch, &input.request)?
+        gateway_wallet_signin::approval_for_launch(state, &launch, &input.request)?.into()
     } else if operation == crate::provider_install::APPROVE {
         super::gateway_inbox::provider_install_owner(&state.data_dir, &launch)?;
         let cid = input.request["bundle_cid"].as_str().context("provider install request is not pending")?;
         let stored = crate::provider_install::pending_step_up_request(&state.data_dir, cid)?;
-        anyhow::ensure!(input.request == stored, "passkey step-up install request changed");
-        stored
+        anyhow::ensure!(*input.request == stored, "passkey step-up install request changed");
+        stored.into()
     } else {
         input.request
     };
@@ -1177,12 +1185,12 @@ fn canonical_request_sha256(request: &serde_json::Value) -> anyhow::Result<Strin
     if !request.is_object() {
         anyhow::bail!("passkey step-up request must be a JSON object");
     }
-    let canonical = canonical_json(request);
-    let bytes = serde_json::to_vec(&canonical)?;
+    let canonical = elastos_wallet_contract::WipingJson::from(canonical_json(request));
+    let bytes = elastos_wallet_contract::recovery_json_bytes(&canonical)?;
     if bytes.len() > PASSKEY_STEP_UP_MAX_REQUEST_BYTES {
         anyhow::bail!("passkey step-up request is too large");
     }
-    Ok(hex::encode(Sha256::digest(bytes)))
+    Ok(hex::encode(Sha256::digest(&*bytes)))
 }
 
 fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
@@ -1744,11 +1752,11 @@ mod tests {
         };
         let canonical = serde_json::to_value(&request).unwrap();
         crate::provider_install::plant_pending_install_for_test(fixture.data_dir.path(), request);
-        let begin = |request| PasskeyStepUpBeginRequest {
+        let begin = |request: serde_json::Value| PasskeyStepUpBeginRequest {
             schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.into(),
-            app_token: fixture.app_token.clone(),
+            app_token: fixture.app_token.clone().into(),
             operation: crate::provider_install::APPROVE.into(),
-            request,
+            request: request.into(),
             approving_passkey_id: None,
         };
         let mut tampered = canonical.clone();
@@ -1791,9 +1799,9 @@ mod tests {
         PasskeyStepUpBeginRequest {
             schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.to_string(),
             approving_passkey_id: None,
-            app_token: fixture.app_token.clone(),
+            app_token: fixture.app_token.clone().into(),
             operation: "inspect.approve".to_string(),
-            request: serde_json::json!({ "request_id": "inspect-action-1" }),
+            request: serde_json::json!({ "request_id": "inspect-action-1" }).into(),
         }
     }
 
@@ -1972,10 +1980,10 @@ mod tests {
             &fixture.host_headers,
             PasskeyStepUpBeginRequest {
                 schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.to_string(),
-                app_token: creator_token,
+                app_token: creator_token.into(),
                 approving_passkey_id: None,
                 operation: crate::public_metadata_consent::ENABLE_OPERATION.to_string(),
-                request: crate::public_metadata_consent::enable_step_up_request(),
+                request: crate::public_metadata_consent::enable_step_up_request().into(),
             },
         )
         .await;
@@ -1993,10 +2001,10 @@ mod tests {
             &fixture.host_headers,
             PasskeyStepUpBeginRequest {
                 schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.to_string(),
-                app_token: inbox_token,
+                app_token: inbox_token.into(),
                 approving_passkey_id: None,
                 operation: crate::public_metadata_consent::ENABLE_OPERATION.to_string(),
-                request: crate::public_metadata_consent::enable_step_up_request(),
+                request: crate::public_metadata_consent::enable_step_up_request().into(),
             },
         )
         .await

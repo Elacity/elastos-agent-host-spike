@@ -1,20 +1,166 @@
 //! A vault entry becomes visible only after the on-disk key round-trips.
+#[cfg(unix)]
 use crate::auth::{
     b64_url_decode, decrypt_aes256_gcm_bytes_with_aad as decrypt,
     encrypt_aes256_gcm_bytes_with_aad as encrypt,
 };
 use crate::auth_state_files::{home_key, home_mutex, HomeMutexes};
-use anyhow::{anyhow, ensure, Context, Result};
+#[cfg(unix)]
+use anyhow::{anyhow, Context};
+use anyhow::{ensure, Result};
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, OnceLock};
-use zeroize::Zeroizing;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub(crate) type Key = Zeroizing<[u8; 32]>;
+/// Heap-pinned 32-byte secret. Moving the handle does not leave a stack copy
+/// of the key bytes.
+#[derive(Clone)]
+pub struct SecretKey32(Box<Zeroizing<[u8; 32]>>);
+
+impl SecretKey32 {
+    pub(crate) fn new(bytes: [u8; 32]) -> Self {
+        Self::from_zeroizing(Zeroizing::new(bytes))
+    }
+
+    pub(crate) fn from_zeroizing(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self(Box::new(bytes))
+    }
+
+    pub(crate) fn from_slice(bytes: &[u8], error: &'static str) -> Result<Self> {
+        ensure!(bytes.len() == 32, error);
+        let mut key = Self::default();
+        key.copy_from_slice(bytes);
+        Ok(key)
+    }
+
+    pub(crate) fn ct_eq(&self, other: &Self) -> bool {
+        bool::from(subtle::ConstantTimeEq::ct_eq(
+            self.0.as_slice(),
+            other.0.as_slice(),
+        ))
+    }
+}
+
+impl Default for SecretKey32 {
+    fn default() -> Self {
+        Self::new([0; 32])
+    }
+}
+
+impl std::ops::Deref for SecretKey32 {
+    type Target = [u8; 32];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SecretKey32 {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<[u8]> for SecretKey32 {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl PartialEq for SecretKey32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.ct_eq(other)
+    }
+}
+
+impl Eq for SecretKey32 {}
+
+impl std::fmt::Debug for SecretKey32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretKey32")
+    }
+}
+
+impl Zeroize for SecretKey32 {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for SecretKey32 {
+    fn drop(&mut self) {
+        self.zeroize();
+        #[cfg(all(test, unix))]
+        crate::library::context_tests::observe_secret_wipe(self.0.as_slice());
+    }
+}
+
+impl ZeroizeOnDrop for SecretKey32 {}
+
+pub(crate) type Key = SecretKey32;
+
+pub(crate) const OTHER_ARCHIVE_KEY: &str = "An older version left its own Home key. Move ElastOS/System/Auth/recovery-archive.key out of the Home folder, then unlock again.";
+
+/// One rule for the page and the terminal. It counts the exact text, spaces
+/// included.
+pub(crate) const PASSPHRASE_LENGTH: &str = "Use 12 to 128 characters";
+
+/// Passphrase bytes owned by Home custody. CLI strips one terminal line
+/// ending; the server accepts the exact remaining bytes.
+pub struct HomePassphrase(Zeroizing<String>);
+
+impl HomePassphrase {
+    pub fn from_stdin_line(line: &str) -> Result<Self> {
+        let mut raw = line;
+        if let Some(stripped) = raw.strip_suffix('\n') {
+            raw = stripped;
+            if let Some(stripped) = raw.strip_suffix('\r') {
+                raw = stripped;
+            }
+        }
+        Self::from_exact(raw)
+    }
+
+    pub fn from_exact(raw: &str) -> Result<Self> {
+        ensure!((12..=128).contains(&raw.chars().count()), PASSPHRASE_LENGTH);
+        Ok(Self(Zeroizing::new(raw.to_owned())))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_zeroizing(self) -> Zeroizing<String> {
+        self.0
+    }
+}
+
+/// The key itself. Only the managed Runtime uses it, with the key its gateway
+/// derived from the owner's passphrase.
+#[cfg(unix)]
+impl HomeKekBackend for SecretKey32 {
+    fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
+        Ok(self)
+    }
+}
+
+#[cfg(unix)]
+impl HomeKekBackend for HomePassphrase {
+    fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key> {
+        self.0.derive_passphrase_kek(salt)
+    }
+}
+
+#[cfg(unix)]
 const SCHEMA: &str = "elastos.home.wrapped-key/v1";
+#[cfg(unix)]
 const KDF: &str = "argon2id:v=19,m=19456,t=2,p=1,len=32";
 pub enum PlatformKekAvailability {
     Unavailable,
@@ -24,36 +170,74 @@ pub fn probe_platform_kek() -> PlatformKekAvailability {
 }
 
 pub(crate) const PASSPHRASE_UNLOCK_DISABLED: &str =
-    "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)";
+    "This version of Home cannot unlock with a passphrase.";
+
+#[cfg(unix)]
 pub(crate) const PLAINTEXT_PRESENT: &str =
     "Run elastos security wrap-keys to wrap this Home's recovery key.";
+#[cfg(unix)]
 pub(crate) const NO_WRAPPED_KEY: &str = "This Home has no wrapped recovery key";
 
+#[cfg(unix)]
+pub(crate) fn passphrase_unlock_compiled() -> bool {
+    cfg!(feature = "passphrase-unlock")
+}
+
+#[cfg(all(unix, not(feature = "passphrase-unlock")))]
+#[derive(Debug)]
+pub(crate) struct PassphraseUnlockDisabled;
+#[cfg(all(unix, not(feature = "passphrase-unlock")))]
+impl std::error::Error for PassphraseUnlockDisabled {}
+#[cfg(all(unix, not(feature = "passphrase-unlock")))]
+impl std::fmt::Display for PassphraseUnlockDisabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PASSPHRASE_UNLOCK_DISABLED)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct UnsupportedHomePassphraseSettings;
+#[cfg(unix)]
+impl std::error::Error for UnsupportedHomePassphraseSettings {}
+#[cfg(unix)]
+impl std::fmt::Display for UnsupportedHomePassphraseSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported Home passphrase settings")
+    }
+}
+
+#[cfg(unix)]
 pub trait HomeKekBackend {
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key>;
 }
+#[cfg(unix)]
 impl HomeKekBackend for Zeroizing<String> {
     #[cfg(not(feature = "passphrase-unlock"))]
     fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
-        anyhow::bail!(PASSPHRASE_UNLOCK_DISABLED)
+        Err(PassphraseUnlockDisabled.into())
     }
 
     #[cfg(feature = "passphrase-unlock")]
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key> {
         use argon2::{Algorithm, Argon2, Block, Params, Version};
 
-        ensure!(self.chars().count() >= 12, "use at least 12 characters");
-        let mut key = Key::default();
+        ensure!(
+            (12..=128).contains(&self.chars().count()),
+            PASSPHRASE_LENGTH
+        );
+        let mut key_bytes = Key::default();
         let params = Params::new(19456, 2, 1, Some(32)).expect("fixed v1 parameters");
         // Block implements Zeroize only when Argon2 also clears its internal digest.
         let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
         let kdf = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        kdf.hash_password_into_with_memory(self.as_bytes(), salt, &mut *key, &mut memory[..])
+        kdf.hash_password_into_with_memory(self.as_bytes(), salt, &mut *key_bytes, &mut memory[..])
             .map_err(|_| anyhow!("Home key derivation failed"))?;
-        Ok(key)
+        Ok(key_bytes)
     }
 }
 
+#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WrappedHomeKeyEnvelopeV1 {
@@ -67,9 +251,10 @@ pub(crate) struct WrappedHomeKeyEnvelopeV1 {
     key_fingerprint: String,
 }
 
+#[cfg(unix)]
 impl WrappedHomeKeyEnvelopeV1 {
     pub(crate) fn read(path: &Path, purpose: &str) -> Result<Self> {
-        let file = crate::auth_state_files::open_secret_key(path)?;
+        let file = crate::auth_state_files::open_verified_private_file(path)?;
         ensure!(
             file.metadata()?.len() <= 8192,
             "the wrapped key file is too large"
@@ -82,10 +267,9 @@ impl WrappedHomeKeyEnvelopeV1 {
             e.schema == SCHEMA && e.key_purpose == purpose,
             "wrong wrapped key format or purpose"
         );
-        ensure!(
-            e.kek_backend == "passphrase" && e.kdf_params.as_deref() == Some(KDF),
-            "unsupported Home passphrase settings"
-        );
+        if e.kek_backend != "passphrase" || e.kdf_params.as_deref() != Some(KDF) {
+            return Err(UnsupportedHomePassphraseSettings.into());
+        }
         Ok(e)
     }
 
@@ -128,39 +312,54 @@ impl WrappedHomeKeyEnvelopeV1 {
 
     pub(crate) fn open(&self, did: &str, kek: &Key) -> Result<Key> {
         let bytes = self.validate_structure()?;
-        let raw = Zeroizing::new(
-            decrypt(&kek[..], &self.nonce, &bytes, &self.aad(did)?)
-                .map_err(|_| HomePassphraseMismatch)?,
-        );
+        let raw = decrypt(&kek[..], &self.nonce, &bytes, &self.aad(did)?)
+            .map_err(|_| HomePassphraseMismatch)?;
         ensure!(
             self.key_fingerprint == hex::encode(Sha256::digest(&raw[..])),
             "the key fingerprint does not match"
         );
-        let mut key = Key::default();
-        key.copy_from_slice(&raw);
-        Ok(key)
+        Key::from_slice(&raw, "the key fingerprint does not match")
     }
 
+    #[cfg(unix)]
     pub(crate) fn passphrase_backend(&self) -> bool {
         self.kek_backend == "passphrase" && self.kdf_params.as_deref() == Some(KDF)
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct HomePassphraseMismatch;
+#[cfg(unix)]
 impl std::error::Error for HomePassphraseMismatch {}
+#[cfg(unix)]
 impl std::fmt::Display for HomePassphraseMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("wrong Home passphrase or corrupted wrapped key")
     }
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug)]
 pub(crate) struct HomeLockedError;
+#[cfg(any(unix, test))]
 impl std::error::Error for HomeLockedError {}
+#[cfg(any(unix, test))]
 impl std::fmt::Display for HomeLockedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("home_locked")
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct CustodyError(pub(crate) String);
+#[cfg(unix)]
+impl std::error::Error for CustodyError {}
+#[cfg(unix)]
+impl std::fmt::Display for CustodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -173,45 +372,232 @@ impl std::fmt::Display for HomeVaultPoisonedError {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub(crate) struct EnvelopeSummary {
+    pub(crate) path: PathBuf,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum HomeKeyState {
+    FreshUninitialized,
+    LockedWrapped(EnvelopeSummary),
+    /// An updated Home whose owner has not set a passphrase. It works with the
+    /// key it has.
+    NoPassphrase(SecretKey32),
+    Unlocked(SecretKey32),
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) enum UnlockOwner {
+    Session(String, u64),
+    Operator(std::time::Instant),
+}
+
 pub struct HomeKeyVault {
-    pub(crate) _kek: Key,
+    #[cfg(unix)]
+    pub(crate) kek: Key,
+    #[cfg(unix)]
+    pub(crate) did: String,
+    #[cfg(unix)]
     pub(crate) archive: Key,
-    pub(crate) unlocked_by: Option<(String, u64)>,
+    #[cfg(unix)]
+    pub(crate) unlocked_by: Option<UnlockOwner>,
 }
 static LOCKS: HomeMutexes = OnceLock::new();
+/// Counts closings, so an open connection learns of one at once.
+pub(crate) static CLOSINGS: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
 static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::new(Mutex::default);
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static LOCK_BEFORE_ARCHIVE_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn archive_inspection_reports_locked_when_vault_closes_before_lookup() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    crate::auth::archive_custody::unlock_fixture(dir);
+    assert!(HomeKeyVault::is_unlocked(dir));
+    LOCK_BEFORE_ARCHIVE_LOOKUP.set(true);
+    let state = HomeKeyVault::inspect(dir)?;
+    assert!(matches!(state, HomeKeyState::LockedWrapped(summary) if summary.path.is_file()));
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    assert!(crate::auth::reads::archive_key_state(dir)?.locked);
+    assert!(
+        crate::auth::archive_custody::load_existing_recovery_archive_key(dir)
+            .is_err_and(|error| error.is::<HomeLockedError>())
+    );
+    Ok(())
+}
+
+// Writers serialize startup, authorization and publication. A transition can
+// enter Auth or principal-root mutation, then take the directory flock and
+// finally VAULTS. Readers already holding either mutation lock only take the
+// directory flock and VAULTS. They never wait for the transition mutex.
+#[cfg(unix)]
+fn transition(dir: &Path) -> Result<std::sync::MutexGuard<'static, ()>> {
+    home_mutex(&LOCKS, dir)
+        .lock()
+        .map_err(|_| HomeVaultPoisonedError.into())
+}
+
+fn closing_transition(dir: &Path) -> std::sync::MutexGuard<'static, ()> {
+    home_mutex(&LOCKS, dir)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+type UnlockPublishHold = (
+    PathBuf,
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+static HOLD_UNLOCK_PUBLISH: Mutex<Option<UnlockPublishHold>> = Mutex::new(None);
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+pub(crate) fn arm_unlock_publish_hold(
+    dir: &Path,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let dir = dir.canonicalize().unwrap_or_else(|_| home_key(dir));
+    *HOLD_UNLOCK_PUBLISH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some((dir, entered_tx, release_rx));
+    (entered_rx, release_tx)
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+static UNLOCK_COMMIT_DONE: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+pub(crate) fn arm_unlock_commit_done() -> std::sync::mpsc::Receiver<()> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    *UNLOCK_COMMIT_DONE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(done_tx);
+    done_rx
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+fn note_unlock_commit_done() {
+    if let Some(done) = UNLOCK_COMMIT_DONE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+    {
+        let _ = done.send(());
+    }
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+fn wait_unlock_publish_hold(dir: &Path) {
+    let mut slot = HOLD_UNLOCK_PUBLISH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let matched = slot.as_ref().is_some_and(|(held, _, _)| held == dir);
+    let hold = if matched { slot.take() } else { None };
+    drop(slot);
+    if let Some((_, entered, release)) = hold {
+        let _ = entered.send(());
+        let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(unix)]
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub(crate) enum StartupTask {
     PublishedCids,
     CommunityProfiles,
 }
 
+#[cfg(unix)]
 type StartupActions = HashMap<StartupTask, Box<dyn Fn(&Path) -> Result<()> + Send>>;
+#[cfg(unix)]
 static DEFERRED: LazyLock<Mutex<HashMap<PathBuf, StartupActions>>> = LazyLock::new(Mutex::default);
 
 // Only the synchronous readiness scan can read the candidate. Other threads
 // continue to see the published vault until both verification and audit succeed.
 tokio::task_local! {
-    static CHECKING: (PathBuf, Key);
+    static CHECKING: (PathBuf, Key, String, Key);
+}
+
+/// Dropping the HTTP handler cancels derivation, disk changes and publication
+/// at their next checkpoint under the Home transition lock.
+#[derive(Clone)]
+pub(crate) struct CancellationFlag(Arc<AtomicBool>);
+
+impl CancellationFlag {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) struct CancelOnDrop(pub(crate) CancellationFlag);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+        #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+        note_unlock_handler_drop();
+    }
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+static UNLOCK_HANDLER_DROP: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+pub(crate) fn arm_unlock_handler_drop() -> std::sync::mpsc::Receiver<()> {
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel();
+    *UNLOCK_HANDLER_DROP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(drop_tx);
+    drop_rx
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+fn note_unlock_handler_drop() {
+    if let Some(dropped) = UNLOCK_HANDLER_DROP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+    {
+        let _ = dropped.send(());
+    }
 }
 
 impl HomeKeyVault {
-    #[cfg(all(test, feature = "passphrase-unlock"))]
+    #[cfg(all(test, unix, feature = "passphrase-unlock"))]
     pub(crate) fn unlock_for_test(dir: &Path) -> Result<()> {
         Self::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".into()))
     }
 
     /// Serialize the scan and its commit with lock and unlock. A locked
     /// scan leaves one retry per task, even if startup is repeated.
+    #[cfg(unix)]
     pub(crate) fn run_startup(
         dir: &Path,
         task: StartupTask,
         action: impl Fn(&Path) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let _guard = home_mutex(&LOCKS, dir)
-            .lock()
-            .map_err(|_| HomeVaultPoisonedError)?;
+        let _guard = transition(dir)?;
         match action(dir) {
             Err(err) if err.is::<HomeLockedError>() => {
                 DEFERRED
@@ -226,41 +612,104 @@ impl HomeKeyVault {
         }
     }
 
-    pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
-        Self::open(dir, backend, None)
+    #[cfg(unix)]
+    pub(crate) fn inspect(dir: &Path) -> Result<HomeKeyState> {
+        let dir = dir.canonicalize().unwrap_or_else(|_| home_key(dir));
+        let state = crate::auth::archive_custody::inspect_locked(&dir)?;
+        ensure!(
+            !home_mutex(&LOCKS, &dir).is_poisoned(),
+            HomeVaultPoisonedError
+        );
+        Ok(state)
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
+        Self::commit(dir, backend, true, None, None)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn unlock_existing(
+        dir: &Path,
+        backend: impl HomeKekBackend,
+        cancel: Option<&CancellationFlag>,
+    ) -> Result<()> {
+        let owner = UnlockOwner::Operator(std::time::Instant::now());
+        Self::commit(dir, backend, false, Some(owner), cancel)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn wrap_keys(
+        dir: &Path,
+        backend: impl HomeKekBackend,
+        cancel: Option<&CancellationFlag>,
+    ) -> Result<()> {
+        let owner = UnlockOwner::Operator(std::time::Instant::now());
+        Self::commit(dir, backend, true, Some(owner), cancel)
+    }
+
+    /// The two steps of an owner unlock, without a wallet between them.
+    #[cfg(all(test, unix, feature = "passphrase-unlock"))]
     pub(crate) fn open(
         dir: &Path,
         backend: impl HomeKekBackend,
-        check: Option<&dyn Fn() -> Result<String>>,
+        check: impl FnOnce() -> Result<String>,
     ) -> Result<()> {
+        Self::wallet_candidate(dir, backend)?.publish_wallet(dir, check)?;
+        Self::resume_startup(dir)
+    }
+
+    /// Open the wrapped key without publishing it. The roots are checked with
+    /// this candidate before a wallet or another reader can use it.
+    #[cfg(unix)]
+    pub(crate) fn wallet_candidate(dir: &Path, backend: impl HomeKekBackend) -> Result<Self> {
         let dir = dir.canonicalize()?;
-        let _guard = home_mutex(&LOCKS, &dir)
-            .lock()
-            .map_err(|_| HomeVaultPoisonedError)?;
-        let (mut vault, directory) =
-            crate::auth::recovery_archive_custody::unlock(&dir, backend, None, check.is_some())?;
-        let held = if let Some(check) = check {
-            // Root reads take the directory lock themselves. The lifecycle
-            // guard still serializes this operation with lock and startup.
-            drop(directory);
-            CHECKING
-                .sync_scope((dir.clone(), vault.archive.clone()), || {
-                    crate::api::auth_gateway::verify_configured_principal_roots_ready(&dir)
-                })
-                .context("Home could not finish the key check")?;
-            let session = check()?;
-            vault.unlocked_by = Some((session, crate::auth::now_ts()));
-            None
-        } else {
-            Some(directory)
-        };
+        let _guard = transition(&dir)?;
+        let (vault, directory) = crate::auth::archive_custody::unlock(&dir, backend, false, None)?;
+        // Readiness takes the directory lock itself. Only this task can use
+        // the candidate until the session and audit pass.
+        drop(directory);
+        CHECKING
+            .sync_scope(
+                (
+                    dir.clone(),
+                    vault.kek.clone(),
+                    vault.did.clone(),
+                    vault.archive.clone(),
+                ),
+                || crate::api::auth_gateway::verify_configured_principal_roots_ready(&dir),
+            )
+            .context("Home could not finish the key check")?;
+        Ok(vault)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn publish_wallet(
+        mut self,
+        dir: &Path,
+        check: impl FnOnce() -> Result<String>,
+    ) -> Result<()> {
+        let _guard = transition(dir)?;
+        self.unlocked_by = Some(UnlockOwner::Session(check()?, crate::auth::now_ts()));
         VAULTS
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
-            .insert(dir.clone(), Box::new(vault));
-        drop(held);
+            .insert(home_key(dir), Box::new(self));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn resume_startup(dir: &Path) -> Result<()> {
+        let _guard = transition(dir)?;
+        if Self::is_unlocked(dir) {
+            Self::finish_startup(dir)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn finish_startup(dir: &Path) -> Result<()> {
+        let dir = home_key(dir);
         let pending = DEFERRED
             .lock()
             .map_err(|_| HomeVaultPoisonedError)?
@@ -275,43 +724,165 @@ impl HomeKeyVault {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn commit(
+        dir: &Path,
+        backend: impl HomeKekBackend,
+        wrap: bool,
+        unlocked_by: Option<UnlockOwner>,
+        cancel: Option<&CancellationFlag>,
+    ) -> Result<()> {
+        #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+        struct NoteUnlockCommitDone;
+        #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+        impl Drop for NoteUnlockCommitDone {
+            fn drop(&mut self) {
+                note_unlock_commit_done();
+            }
+        }
+        #[cfg(all(test, unix, feature = "passphrase-unlock"))]
+        let _note_done = NoteUnlockCommitDone;
+        let dir = dir.canonicalize()?;
+        let _guard = transition(&dir)?;
+        let (mut vault, directory) =
+            crate::auth::archive_custody::unlock(&dir, backend, wrap, cancel)?;
+        vault.unlocked_by = unlocked_by;
+        #[cfg(all(test, feature = "passphrase-unlock"))]
+        wait_unlock_publish_hold(&dir);
+        {
+            let mut vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
+            ensure!(
+                !cancel.is_some_and(CancellationFlag::is_cancelled),
+                "Home unlock was cancelled"
+            );
+            let previous = vaults.insert(dir.clone(), Box::new(vault));
+            if cancel.is_some_and(CancellationFlag::is_cancelled) {
+                if let Some(original) = previous {
+                    vaults.insert(dir, original);
+                } else {
+                    vaults.remove(&dir);
+                }
+                anyhow::bail!("Home unlock was cancelled");
+            }
+        }
+        drop(directory);
+        Self::finish_startup(&dir)
+    }
+
     pub fn lock(dir: &Path) {
         let dir = home_key(dir);
-        let _guard = home_mutex(&LOCKS, &dir)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = closing_transition(&dir);
+        let _directory = crate::auth::archive_custody::lock_archive_directory(&dir);
         Self::remove(&dir);
     }
 
     fn remove(dir: &Path) -> bool {
-        VAULTS
+        let removed = VAULTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(dir)
-            .is_some()
+            .is_some();
+        // A Home that just got its passphrase closes without a vault.
+        CLOSINGS.send_modify(|count| *count += 1);
+        removed
     }
 
     pub fn is_unlocked(dir: &Path) -> bool {
         let dir = home_key(dir);
-        CHECKING.try_with(|(path, _)| path == &dir).unwrap_or(false)
+        CHECKING
+            .try_with(|(path, ..)| path == &dir)
+            .unwrap_or(false)
             || VAULTS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&dir)
     }
 
-    pub(crate) fn archive_key(dir: &Path) -> Result<Key> {
-        let dir = home_key(dir);
-        if let Ok(Some(key)) = CHECKING.try_with(|(path, key)| (path == &dir).then(|| key.clone()))
-        {
-            return Ok(key);
-        }
+    #[cfg(unix)]
+    pub(crate) fn passphrase_kek(dir: &Path) -> Result<Key> {
         let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
-        let vault = vaults.get(&dir).ok_or(HomeLockedError)?;
-        Ok(vault.archive.clone())
+        let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
+        Ok(vault.kek.clone())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn archive_key(dir: &Path) -> Result<Key> {
+        let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
+        Ok(vaults
+            .get(&home_key(dir))
+            .ok_or(HomeLockedError)?
+            .archive
+            .clone())
+    }
+
+    /// The caller holds the Auth directory lock. Decide locked state and copy
+    /// the keys in one VAULTS lookup, then release the map before decryption.
+    /// A pending unlock is private to its readiness scan.
+    #[cfg(unix)]
+    pub(crate) fn wrapped_archive_key(
+        dir: &Path,
+        envelope: &WrappedHomeKeyEnvelopeV1,
+    ) -> Result<Option<Key>> {
+        let dir = home_key(dir);
+        // Reproduce the removal shared by lock and session expiry at this
+        // exact point without relying on thread scheduling.
+        #[cfg(test)]
+        if LOCK_BEFORE_ARCHIVE_LOOKUP.replace(false) {
+            assert!(Self::remove(&dir));
+        }
+        let pending = CHECKING.try_with(|(path, kek, did, archive)| {
+            (path == &dir).then(|| (kek.clone(), did.clone(), archive.clone()))
+        });
+        let (kek, did, archive) = if let Ok(Some(keys)) = pending {
+            keys
+        } else {
+            let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
+            let Some(vault) = vaults.get(&dir) else {
+                return Ok(None);
+            };
+            (vault.kek.clone(), vault.did.clone(), vault.archive.clone())
+        };
+        let wrapped = envelope.open(&did, &kek)?;
+        ensure!(
+            wrapped.ct_eq(&archive),
+            "the wrapped recovery archive key does not match the open Home key"
+        );
+        Ok(Some(archive))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn cached_archive_matches(dir: &Path, opened: &Key) -> Result<()> {
+        let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
+        let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
+        ensure!(
+            vault.archive.ct_eq(opened),
+            "the wrapped recovery archive key does not match the open Home key"
+        );
+        Ok(())
     }
 }
 
+/// Protected files stay closed: the wrapped key is not open in this process.
+#[cfg(unix)]
+pub(crate) fn locked(dir: &Path) -> bool {
+    !HomeKeyVault::is_unlocked(dir)
+        && !crate::api::home_lock_gateway::home_lock_status(dir).is_ok_and(|s| !s.locked)
+}
+
+/// A Home locks its apps once it has a wrapped key. Unreadable custody counts
+/// as locked.
+#[cfg(unix)]
+pub(crate) fn apps_locked(dir: &Path) -> bool {
+    !HomeKeyVault::is_unlocked(dir)
+        && !matches!(
+            HomeKeyVault::inspect(dir),
+            Ok(HomeKeyState::FreshUninitialized
+                | HomeKeyState::NoPassphrase(_)
+                | HomeKeyState::Unlocked(_))
+        )
+}
+
+#[cfg(unix)]
 pub(crate) fn idle_secs(configured: Option<&str>) -> u64 {
     let default = crate::auth::AUTH_SESSION_TTL_SECS;
     match configured.map(str::trim).filter(|value| !value.is_empty()) {
@@ -323,6 +894,7 @@ pub(crate) fn idle_secs(configured: Option<&str>) -> u64 {
     }
 }
 
+#[cfg(unix)]
 fn session_within_idle(
     expires_at: u64,
     revoked: bool,
@@ -337,122 +909,126 @@ fn session_within_idle(
     now.saturating_sub(last_activity.max(unlocked_at)) < idle
 }
 
-fn active_owner(dir: &Path, unlocked_by: Option<(String, u64)>) -> Result<bool> {
+#[cfg(unix)]
+fn active_owner(dir: &Path, unlocked_by: Option<UnlockOwner>) -> bool {
     use crate::auth::{self, PrincipalKind};
-    let now = auth::now_ts();
     let idle = idle_secs(std::env::var("ELASTOS_HOME_LOCK_IDLE_SECS").ok().as_deref());
-    let ready = auth::reads::verify_ready(dir)?;
-    let state = ready.state();
-    let wallet = auth::wallet_signin::sessions(dir, state)?;
-    for session in state.sessions.iter().chain(&wallet) {
+    let unlocked_by = match unlocked_by {
+        Some(UnlockOwner::Operator(start))
+            if std::time::Instant::now()
+                .checked_duration_since(start)
+                .is_some_and(|age| age.as_secs() < idle) =>
+        {
+            return true;
+        }
+        // An operator window that ended leaves the Home open only while an
+        // owner is active in it.
+        Some(UnlockOwner::Operator(_)) | None => None,
+        Some(UnlockOwner::Session(id, time)) => Some((id, time)),
+    };
+    // The same grant must pass both the owner and the idle checks. An
+    // unlock counts only for the session that authorized it.
+    auth::reads::owner_session_remains(dir, |session, now| {
         let grant = &session.grant;
-        // An unlock counts only for the session that authorized it. An old
-        // session cannot keep the vault open when that owner signs out.
         let unlocked_at = unlocked_by
             .as_ref()
             .filter(|(id, _)| id == &grant.session_id)
             .map_or(0, |(_, time)| *time);
-        if session_within_idle(
+        session_within_idle(
             grant.expires_at,
             session.revoked_at.is_some(),
             now,
             idle,
             unlocked_at,
-        ) && grant.apps.iter().any(|app| app == "home")
-        {
-            let Ok(person) = auth::load_principal_for_proof_binding(dir, &grant.proof_binding_id)
-            else {
-                continue;
-            };
-            if person.principal_id == grant.principal_id
-                && person.kind == PrincipalKind::Human
-                && person.retired_at.is_none()
-                && auth::is_admin(&person)
-                && auth::ensure_proof_binding_not_revoked(&person).is_ok()
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+        ) && auth::load_principal_for_proof_binding(dir, &grant.proof_binding_id).is_ok_and(
+            |person| {
+                person.principal_id == grant.principal_id
+                    && person.kind == PrincipalKind::Human
+                    && person.retired_at.is_none()
+                    && auth::is_admin(&person)
+                    && auth::ensure_proof_binding_not_revoked(&person).is_ok()
+            },
+        )
+    })
 }
 
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
 pub(crate) fn lock_and_record(dir: &Path, principal: Option<&str>, reason: &str) -> Result<()> {
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
-    let _guard = home_mutex(&LOCKS, dir)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if HomeKeyVault::remove(&home_key(dir)) {
-        record_home_audit(&auth, "auth.home.locked", principal, reason)?;
+    record_lock(dir, &auth, principal, reason, true)
+}
+
+#[cfg(unix)]
+pub(crate) fn record_lock(
+    dir: &Path,
+    auth: &Path,
+    principal: Option<&str>,
+    reason: &str,
+    confirmed: bool,
+) -> Result<()> {
+    let _guard = closing_transition(dir);
+    if HomeKeyVault::remove(&home_key(dir)) || !confirmed {
+        record_home_audit(
+            auth,
+            "auth.home.locked",
+            principal,
+            reason,
+            if confirmed { "ok" } else { "failed" },
+        )?;
     }
     Ok(())
 }
 
-pub(crate) async fn watch_sessions(home: PathBuf) {
+#[cfg(unix)]
+pub(crate) async fn watch_sessions(
+    home: PathBuf,
+    registry: Option<Arc<elastos_runtime::provider::ProviderRegistry>>,
+) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         if HomeKeyVault::is_unlocked(&home) {
-            let dir = home.clone();
-            if tokio::task::spawn_blocking(move || check_sessions(&dir, None))
-                .await
-                .is_err()
+            if let Err(error) =
+                crate::wallet_key_custody::lock_if_idle(&home, registry.clone(), None).await
             {
+                tracing::warn!(%error, "Home idle lock failed");
                 HomeKeyVault::lock(&home);
             }
         }
     }
 }
 
-pub(crate) fn check_sessions(dir: &Path, principal: Option<&str>) {
-    // A concurrent unlock can still be verifying a private candidate.
-    let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
-    let _guard = home_mutex(&LOCKS, dir)
+// The Home operation gate covers this decision and the ensuing provider lock.
+// Release the lifecycle mutex before provider I/O.
+#[cfg(unix)]
+pub(crate) fn active_session(dir: &Path, auth: &Path) -> bool {
+    let _guard = closing_transition(dir);
+    let unlocked_by = VAULTS
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let home = home_key(dir);
-    let unlocked_by = {
-        let vaults = VAULTS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(vault) = vaults.get(&home) else {
-            return;
-        };
-        vault.unlocked_by.clone()
-    };
-    if matches!(active_owner(&auth, unlocked_by), Ok(true)) {
-        return;
-    }
-    HomeKeyVault::remove(&home);
-    if record_home_audit(
-        &auth,
-        "auth.home.locked",
-        principal,
-        "no active owner session",
-    )
-    .is_err()
-    {
-        tracing::warn!("Home locked but its audit record could not be saved");
-    }
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&home_key(dir))
+        .and_then(|vault| vault.unlocked_by.clone());
+    active_owner(auth, unlocked_by)
 }
 
+#[cfg(unix)]
 pub(crate) fn wrap(
     dir: &Path,
     backend: impl HomeKekBackend,
     authorize: impl Fn() -> Result<String>,
 ) -> Result<()> {
-    let _guard = home_mutex(&LOCKS, dir)
-        .lock()
-        .map_err(|_| HomeVaultPoisonedError)?;
-    // The fenced object provider still opens the original. Custody verifies
-    // both keys on each retry and keeps the newly wrapped Home locked.
+    let _guard = transition(dir)?;
+    // Recheck the owner after derivation and before committing migration.
     let owner = authorize()?;
     let check = || {
         ensure!(authorize()? == owner, "Home owner changed");
         Ok(())
     };
-    drop(crate::auth::recovery_archive_custody::unlock(
+    drop(crate::auth::recovery_archive_custody::unlock_checked(
         dir,
         backend,
+        true,
         Some(&check),
-        false,
+        None,
     )?);
     let was_open = HomeKeyVault::remove(&home_key(dir));
     let auth = crate::api::gateway::home_launch_auth_data_dir(dir);
@@ -462,6 +1038,7 @@ pub(crate) fn wrap(
             "auth.home.locked",
             Some(&owner),
             "owner wrapped home keys",
+            "ok",
         )?;
     }
     record_home_audit(
@@ -469,14 +1046,17 @@ pub(crate) fn wrap(
         "auth.home.keys_wrapped",
         Some(&owner),
         "owner wrapped home keys",
+        "ok",
     )
 }
 
+#[cfg(unix)]
 pub(crate) fn record_home_audit(
     dir: &Path,
     event_type: &str,
     principal: Option<&str>,
     reason: &str,
+    result: &str,
 ) -> Result<()> {
     let mut id = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
@@ -493,7 +1073,7 @@ pub(crate) fn record_home_audit(
             session_id: None,
             challenge_id: None,
             capsule_id: None,
-            result: "ok".to_string(),
+            result: result.to_string(),
             reason: reason.to_string(),
             occurred_at: crate::auth::now_ts(),
             signer_did: None,
@@ -503,7 +1083,12 @@ pub(crate) fn record_home_audit(
 }
 
 #[cfg(test)]
-#[cfg(feature = "passphrase-unlock")]
+pub(crate) fn assert_secret_key32_wiped_on_drop() {
+    let key = SecretKey32::new([7; 32]);
+    drop(key);
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
 #[test]
 fn lock_clears_keys_after_backend_panic() -> Result<()> {
     struct PanickingBackend;
@@ -523,6 +1108,7 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
     );
     assert!(HomeKeyVault::unlock_with_kek(dir, PanickingBackend)
         .is_err_and(|err| err.is::<HomeVaultPoisonedError>()));
+    assert!(HomeKeyVault::inspect(dir).is_err_and(|err| err.is::<HomeVaultPoisonedError>()));
     HomeKeyVault::lock(dir);
     assert!(!HomeKeyVault::is_unlocked(dir));
     assert!(HomeKeyVault::archive_key(dir).is_err_and(|err| err.is::<HomeLockedError>()));
@@ -530,6 +1116,216 @@ fn lock_clears_keys_after_backend_panic() -> Result<()> {
 }
 
 #[cfg(test)]
+#[test]
+fn home_passphrase_from_exact_keeps_spaces_and_a_literal_cr() {
+    let spaced = HomePassphrase::from_exact("  twelve chars  ").unwrap();
+    assert_eq!(spaced.as_str(), "  twelve chars  ");
+    let literal = HomePassphrase::from_exact("twelve chars\r").unwrap();
+    assert_eq!(literal.as_str(), "twelve chars\r");
+    assert!(HomePassphrase::from_exact("eleven char").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn secret_key32_is_wiped_on_drop() {
+    #[cfg(unix)]
+    crate::library::context_tests::reset_secret_wipes();
+    assert_secret_key32_wiped_on_drop();
+    #[cfg(unix)]
+    assert!(
+        crate::library::context_tests::secret_wipe_count() >= 1,
+        "SecretKey32 drop did not observe a wipe"
+    );
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[test]
+fn custody_helpers_return_secret_key32_wiped_on_drop() {
+    fn assert_secret(key: SecretKey32) {
+        let before = crate::library::context_tests::secret_wipe_count();
+        drop(key);
+        assert!(
+            crate::library::context_tests::secret_wipe_count() > before,
+            "SecretKey32 drop did not observe a wipe"
+        );
+    }
+    crate::library::context_tests::reset_secret_wipes();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let did = elastos_identity::load_or_create_did(dir).unwrap().1;
+    HomeKeyVault::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".into())).unwrap();
+    assert_secret(HomeKeyVault::archive_key(dir).unwrap());
+    assert_secret(crate::auth::archive_custody::load_or_create_recovery_archive_key(dir).unwrap());
+    assert_secret(crate::auth::archive_custody::load_existing_recovery_archive_key(dir).unwrap());
+    let enc = dir.join("ElastOS/System/Auth/recovery-archive.key.enc");
+    let envelope = WrappedHomeKeyEnvelopeV1::read(&enc, "recovery-archive").unwrap();
+    let kek = Zeroizing::new("test Home passphrase".to_owned())
+        .derive_passphrase_kek(&envelope.salt)
+        .unwrap();
+    assert_secret(envelope.open(&did, &kek).unwrap());
+    let protection = crate::auth::store_test_principal_root_protection(dir, "person:local:owner");
+    let archive = protection.protectors[0].archive.clone().unwrap();
+    let kit = crate::auth::recovery_kit_from_archive(dir, &archive).unwrap();
+    assert_secret(crate::auth::recovery_kit_data_key(&kit).unwrap());
+    assert_secret(
+        crate::auth::derive_recovery_wrapping_key(
+            &kit.recovery_phrase,
+            &crate::auth::b64_url_decode(&kit.salt).unwrap(),
+            &kit.principal_id,
+            &kit.localhost_root,
+        )
+        .unwrap(),
+    );
+    let mut agent = protection.clone();
+    agent.principal_id = "agent:local:wipe".into();
+    assert_secret(
+        crate::auth::owner_root_wrap_key(
+            dir,
+            "person:local:owner",
+            &protection.localhost_root,
+            &agent,
+        )
+        .unwrap()
+        .expect("owner wrap key"),
+    );
+    let root_key = crate::auth::principal_root_data_key_from_protection(dir, &protection).unwrap();
+    drop(root_key);
+    HomeKeyVault::lock(dir);
+}
+
+#[cfg(test)]
+#[test]
+fn decrypt_aes256_gcm_bytes_returns_zeroizing() {
+    let key = [9u8; 32];
+    let nonce = [3u8; 12];
+    let sealed = crate::auth::encrypt_aes256_gcm_bytes(&key, &nonce, b"plain").unwrap();
+    let raw = crate::auth::b64_url_decode(&sealed).unwrap();
+    let opened: Zeroizing<Vec<u8>> =
+        crate::auth::decrypt_aes256_gcm_bytes(&key, &nonce, &raw).unwrap();
+    assert_eq!(&opened[..], b"plain");
+    let opened_aad: Zeroizing<Vec<u8>> =
+        crate::auth::decrypt_aes256_gcm_bytes_with_aad(&key, &nonce, &raw, &[]).unwrap();
+    assert_eq!(&opened_aad[..], b"plain");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn published_cid_reconcile_returns_while_startup_holds_the_home_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let dir = dir.clone();
+        move || {
+            crate::library::reconcile_published_cids(&dir);
+            let inspected = HomeKeyVault::inspect(&dir).map(|_| ());
+            let _ = tx.send(inspected);
+        }
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(15))
+        .expect("published CID reconcile deadlocked while holding the Home lock")
+        .expect("inspect after published CID reconcile");
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[test]
+fn unlock_finishes_deferred_startup_inspect_without_deadlock() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().to_path_buf();
+    elastos_identity::load_or_create_did(&dir).unwrap();
+    HomeKeyVault::unlock_with_kek(&dir, Zeroizing::new("test Home passphrase".into())).unwrap();
+    HomeKeyVault::lock(&dir);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let dir = dir.clone();
+        move || {
+            crate::library::reconcile_published_cids(&dir);
+            let unlocked =
+                HomeKeyVault::unlock_with_kek(&dir, Zeroizing::new("test Home passphrase".into()))
+                    .map(|_| HomeKeyVault::is_unlocked(&dir));
+            HomeKeyVault::lock(&dir);
+            let _ = tx.send(unlocked);
+        }
+    });
+    let unlocked = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("deferred published CID reconcile deadlocked during unlock")
+        .expect("unlock after locked published CID reconcile");
+    assert!(unlocked, "unlock left Home locked");
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[tokio::test]
+async fn standalone_serve_expires_operator_only_while_mounted() -> Result<()> {
+    use crate::api::server::{build_router, tests::server_config};
+    use axum::{body::Body, http::Request};
+    use std::time::{Duration, Instant};
+    use tower::ServiceExt;
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let _lock = crate::host_lock::acquire_host_process_lock(dir, "serve", "fixture")?;
+    elastos_identity::load_or_create_did(dir)?;
+    let mut config = server_config(&home).await;
+    config.local_apps_dir = Some(dir.into());
+    config.attach_secret = Some("fixture-secret".into());
+    let shell = config
+        .session_registry
+        .create_session(elastos_runtime::session::SessionType::Shell, None)
+        .await;
+    let app = build_router(config)?;
+    let request = Request::post("/api/security/wrap-keys")
+        .header("Authorization", format!("Bearer {}", shell.token))
+        .body(Body::from("twelve chars"))?;
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let expire = || {
+        let mut vaults = VAULTS.lock().unwrap();
+        let vault = vaults.get_mut(&home_key(dir)).unwrap();
+        let Some(UnlockOwner::Operator(start)) = &mut vault.unlocked_by else {
+            panic!("expected operator unlock")
+        };
+        *start = Instant::now() - Duration::from_secs(crate::auth::AUTH_SESSION_TTL_SECS);
+    };
+    expire();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !HomeKeyVault::is_unlocked(dir),
+        "standalone operator did not expire"
+    );
+    drop(app);
+    HomeKeyVault::unlock_existing(dir, HomePassphrase::from_exact("twelve chars")?, None)?;
+    expire();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let still_open = HomeKeyVault::is_unlocked(dir);
+    HomeKeyVault::lock(dir);
+    assert!(still_open, "the old watcher locked the next vault");
+    Ok(())
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_session_expires_and_refuses_a_future_start() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let ttl = std::time::Duration::from_secs(crate::auth::AUTH_SESSION_TTL_SECS);
+    let now = std::time::Instant::now();
+    for start in [now - ttl, now + ttl] {
+        HomeKeyVault::wrap_keys(dir, HomePassphrase::from_exact("twelve chars")?, None)?;
+        VAULTS
+            .lock()
+            .unwrap()
+            .get_mut(&home_key(dir))
+            .unwrap()
+            .unlocked_by = Some(UnlockOwner::Operator(start));
+        crate::wallet_key_custody::lock_if_idle(dir, None, None).await?;
+        assert!(HomeKeyVault::inspect(dir)
+            .is_ok_and(|state| matches!(state, HomeKeyState::LockedWrapped(_))));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
 #[test]
 fn idle_window_follows_the_session_ttl_unless_a_shorter_value_is_configured() {
     let ttl = crate::auth::AUTH_SESSION_TTL_SECS;
@@ -558,4 +1354,96 @@ fn idle_window_follows_the_session_ttl_unless_a_shorter_value_is_configured() {
         ttl,
         activity + 1
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn moving_a_home_key_preserves_its_wiping_allocation() {
+    let key = Key::new([7; 32]);
+    let bytes = key.as_ptr();
+    let moved = Box::new(key);
+    assert_eq!(bytes, moved.as_ptr());
+    assert_eq!(&moved[..], &[7; 32]);
+    #[cfg(unix)]
+    crate::library::context_tests::reset_secret_wipes();
+    drop(moved);
+    #[cfg(unix)]
+    assert!(crate::library::context_tests::secret_wipe_count() > 0);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn publish_wallet_uses_the_home_behind_a_symlink() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().canonicalize()?;
+    let alias = home.join("Home alias");
+    std::os::unix::fs::symlink(&home, &alias)?;
+    HomeKeyVault {
+        unlocked_by: None,
+        kek: Key::default(),
+        did: String::new(),
+        archive: Key::new([7; 32]),
+    }
+    .publish_wallet(&alias, || Ok("alias session".into()))?;
+    assert!(HomeKeyVault::is_unlocked(&home));
+    assert_eq!(*HomeKeyVault::archive_key(&alias)?, [7; 32]);
+    HomeKeyVault::lock(&home);
+    assert!(!HomeKeyVault::is_unlocked(&alias));
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn resume_startup_drains_the_home_behind_a_symlink_once() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir()?;
+    let home = root.path().canonicalize()?;
+    let alias = home.join("Home alias");
+    std::os::unix::fs::symlink(&home, &alias)?;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let started = runs.clone();
+    let expected = home.clone();
+    HomeKeyVault::run_startup(&home, StartupTask::PublishedCids, move |dir| {
+        HomeKeyVault::archive_key(dir)?;
+        assert_eq!(dir, expected);
+        started.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })?;
+    HomeKeyVault {
+        unlocked_by: None,
+        kek: Key::default(),
+        did: String::new(),
+        archive: Key::default(),
+    }
+    .publish_wallet(&home, || Ok("startup session".into()))?;
+    HomeKeyVault::resume_startup(&alias)?;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    HomeKeyVault::resume_startup(&home)?;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    HomeKeyVault::lock(&home);
+    Ok(())
+}
+
+#[cfg(all(test, unix, feature = "passphrase-unlock"))]
+#[test]
+fn page_and_terminal_share_one_passphrase_rule() {
+    let exact = |count: usize| "a".repeat(count);
+    for (text, accepted) in [
+        (exact(11), false),
+        (exact(12), true),
+        (format!(" {}", exact(11)), true),
+        (exact(128), true),
+        (format!("{} ", exact(128)), false),
+        ("é".repeat(128), true),
+    ] {
+        assert_eq!(HomePassphrase::from_exact(&text).is_ok(), accepted);
+        assert_eq!(
+            HomePassphrase::from_stdin_line(&format!("{text}\r\n")).is_ok(),
+            accepted
+        );
+        let derived = Zeroizing::new(text).derive_passphrase_kek(&[1; 16]);
+        assert_eq!(derived.is_ok(), accepted);
+    }
 }

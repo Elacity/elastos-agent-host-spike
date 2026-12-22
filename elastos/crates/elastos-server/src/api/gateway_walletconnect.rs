@@ -899,6 +899,7 @@ async fn relay_connection(
         biased;
         _ = cancelled.changed() => Ok(()),
         _ = tokio::time::sleep_until(owner.deadline), if owner.attempt.is_some() => Ok(()),
+        _ = super::gateway_frontdoor::home_locked(&state.data_dir), if owner.attempt.is_none() => Ok(()),
         result = transport(state, &headers, socket, url) => result,
     };
     if result.is_err() {
@@ -930,6 +931,11 @@ async fn relay_owner(state: &GatewayState, headers: &HeaderMap) -> anyhow::Resul
     } else {
         let authority = connector_authority(state, headers)?;
         check_owner(state, false).await?;
+        #[cfg(unix)]
+        anyhow::ensure!(
+            !crate::home_key_custody::apps_locked(&state.data_dir),
+            "Unlock Home first."
+        );
         Ok(RelayOwner {
             principal: authority.home_launch_context().principal_id().to_string(),
             attempt: None,

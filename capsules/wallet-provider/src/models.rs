@@ -29,6 +29,9 @@ pub(super) struct WalletStore {
     pub(super) accounts: Vec<LinkedAccount>,
     #[serde(default)]
     pub(super) managed_wallets: Vec<ManagedWalletSecret>,
+    // Nonce and authentication tag only. Older stores rely on an active secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) recovery_check: Option<RecoveryCheck>,
     #[serde(default)]
     pub(super) challenges: Vec<StoredWalletChallenge>,
     #[serde(default)]
@@ -39,6 +42,12 @@ pub(super) struct WalletStore {
     pub(super) default_accounts: Vec<DefaultWalletAccount>,
     #[serde(default)]
     pub(super) consumed_lifecycles: Vec<ConsumedWalletLifecycle>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct RecoveryCheck {
+    pub(super) nonce: [u8; 12],
+    pub(super) tag: [u8; 16],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

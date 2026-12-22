@@ -18153,16 +18153,30 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn content_stream_serves_published_cid() {
         let _serial = STREAM_TEST.lock().await;
-        assert_stream_payload(b"published content").await;
+        assert_stream_payload(b"published content", false).await;
         let bytes: Vec<_> = (0..(2 * 65536 + 1)).map(|n| n as u8).collect();
-        assert_stream_payload(&bytes).await;
+        assert_stream_payload(&bytes, false).await;
+    }
+
+    /// A Home that waits for its owner still serves what it published.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_locked_home_serves_its_published_content() {
+        let _serial = STREAM_TEST.lock().await;
+        assert_stream_payload(b"published content", true).await;
     }
 
     #[cfg(unix)]
-    async fn assert_stream_payload(bytes: &[u8]) {
+    async fn assert_stream_payload(bytes: &[u8], locked: bool) {
         let home = tempfile::tempdir().unwrap();
         let cid = raw_bytes_cid(bytes);
         crate::library::publish_cid_for_test(home.path(), &cid);
+        if locked {
+            crate::auth::archive_custody::unlock_fixture(home.path());
+            crate::HomeKeyVault::lock(home.path());
+            crate::library::reconcile_published_cids(home.path());
+            assert!(crate::home_key_custody::locked(home.path()));
+        }
         let registry = Arc::new(ProviderRegistry::new());
         registry
             .register_sub_provider(

@@ -1096,6 +1096,12 @@ pub(in crate::api::gateway) async fn complete_browser_launch(
             browser_launch_reconciliation_path(data_dir, &reservation.cleanup_id),
         )?;
     }
+    // Home can lock while a page is being opened. The page is on record now, so
+    // the keeper ends it at once and not at its next round.
+    #[cfg(unix)]
+    if crate::home_key_custody::apps_locked(data_dir) {
+        super::notify_browser_lifecycle_reconciler(data_dir);
+    }
     Ok(BrowserCleanupHandle {
         schema: "elastos.browser.cleanup-handle/v1".to_string(),
         id: reservation.cleanup_id.clone(),
@@ -3661,13 +3667,22 @@ impl BrowserSessionRegistry {
         scope: &str,
         now: Instant,
     ) -> Result<Vec<BrowserPageCleanup>, String> {
+        // Every open page ends with a Home that locks. Without one, nothing asks.
+        #[cfg(unix)]
+        let locked =
+            self.sessions.values().any(|session| {
+                session.scope == scope && session.state == BrowserSessionState::Active
+            }) && crate::home_key_custody::apps_locked(data_dir);
+        #[cfg(not(unix))]
+        let locked = false;
         let stale_keys: Vec<_> = self
             .sessions
             .iter()
             .filter(|(_, session)| {
                 session.scope == scope
                     && session.state == BrowserSessionState::Active
-                    && now.duration_since(session.last_seen_at) > ACTIVE_HEARTBEAT_STALE_TTL
+                    && (locked
+                        || now.duration_since(session.last_seen_at) > ACTIVE_HEARTBEAT_STALE_TTL)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -5337,6 +5352,75 @@ mod tests {
 
         assert_eq!(scope_a_count, 1);
     }
+    /// A page that was seen a moment ago stays, until Home locks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lock_ends_an_open_browser_page() {
+        let dir = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(dir.path()).unwrap();
+        crate::auth::archive_custody::unlock_fixture(dir.path());
+        let owner = "person:local:locked-page";
+        let reservation =
+            reserve_browser_launch(dir.path(), owner, test_lifecycle("launch:locked-page"))
+                .await
+                .unwrap();
+        let effect = test_durable_launch_effect(
+            &reservation,
+            "page:locked-page",
+            "stream:locked-page",
+            None,
+        );
+        complete_browser_launch(dir.path(), &reservation, effect)
+            .await
+            .unwrap();
+        assert!(take_stale_browser_pages(dir.path())
+            .await
+            .unwrap()
+            .is_empty());
+        crate::HomeKeyVault::lock(dir.path());
+        let ended = take_stale_browser_pages(dir.path()).await.unwrap();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].engine_cleanup.page_id, "page:locked-page");
+        assert_eq!(browser_page_session_count(dir.path()).await, 0);
+        release_browser_engine_cleanup_claim(dir.path(), &ended[0].engine_cleanup).await;
+    }
+
+    /// Home locks while the page is still being opened. The keeper is woken
+    /// when the page is ready.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_that_opens_after_the_lock_ends_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(dir.path()).unwrap();
+        crate::auth::archive_custody::unlock_fixture(dir.path());
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        super::super::BROWSER_LIFECYCLE_RECONCILER_WAKES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(
+                browser_session_scope(dir.path()),
+                std::sync::Arc::downgrade(&wake),
+            );
+        let owner = "person:local:late-page";
+        let reservation =
+            reserve_browser_launch(dir.path(), owner, test_lifecycle("launch:late-page"))
+                .await
+                .unwrap();
+        crate::HomeKeyVault::lock(dir.path());
+        let effect =
+            test_durable_launch_effect(&reservation, "page:late-page", "stream:late-page", None);
+        complete_browser_launch(dir.path(), &reservation, effect)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wake.notified())
+            .await
+            .expect("the keeper must be woken for a page that opened after the lock");
+        let ended = take_stale_browser_pages(dir.path()).await.unwrap();
+        assert_eq!(ended.len(), 1);
+        release_browser_engine_cleanup_claim(dir.path(), &ended[0].engine_cleanup).await;
+    }
+
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn stale_take_preserves_exact_stream_cleanup_across_retry_and_restart() {
