@@ -1419,23 +1419,32 @@ pub(super) async fn home_v2_frame(
     headers: HeaderMap,
     Query(query): Query<HomeFrameQuery>,
 ) -> Response {
-    let (context, token) = match gateway_home_token::require_frame_launch(&state.data_dir, &headers)
-    {
-        Ok(context) => context,
-        Err(err) => return home_error_response(err),
-    };
     // A signed-in Guest reads the frame of
     // the principal on this token. The route does not substitute another
     // principal from the query. A proof binding that does not load is refused.
-    if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
-        return (StatusCode::FORBIDDEN, reason).into_response();
-    }
+    let reader = || {
+        let (context, token) = gateway_home_token::require_frame_launch(&state.data_dir, &headers)
+            .map_err(|err| Box::new(home_error_response(err)))?;
+        match home_frame_binding_refusal(&state.data_dir, &context) {
+            Some(reason) => Err(Box::new((StatusCode::FORBIDDEN, reason).into_response())),
+            None => Ok((context, token)),
+        }
+    };
+    let (context, token) = match reader() {
+        Ok(reader) => reader,
+        Err(refusal) => return *refusal,
+    };
     let app = query.app.unwrap_or_default();
     let (revision, nodes) = if app.is_empty() || app.len() > 128 {
         (0, Vec::new())
     } else {
         managed_frame_nodes(&state.data_dir, &context, &token, &app).await
     };
+    // The app Runtime may hold a first read for a second and does not hear of
+    // a sign-out here. Whoever signed out or was removed meanwhile gets none.
+    if let Err(refusal) = reader() {
+        return *refusal;
+    }
     Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
 }
 
