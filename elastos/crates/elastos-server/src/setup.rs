@@ -6675,6 +6675,33 @@ pub(crate) async fn verify_installed_launch_closure(
     }
 }
 
+/// An app's recorded inputs changed while Home checked or read it.
+#[cfg(unix)]
+#[derive(Debug)]
+struct InputsChanged(String);
+
+#[cfg(unix)]
+impl std::fmt::Display for InputsChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the inputs of {} changed during the check",
+            self.0
+        )
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for InputsChanged {}
+
+/// The person sees an app page fail, so say why. The line names only the app.
+#[cfg(unix)]
+fn report_inputs_changed(error: &anyhow::Error) {
+    if let Some(changed) = error.downcast_ref::<InputsChanged>() {
+        tracing::warn!("Home did not serve an app page: {changed}. Reload the page.");
+    }
+}
+
 /// A successful admission binds the response to the same installed file state
 /// that the verifier read. Recheck it after reading bytes, before responding.
 pub(crate) struct BrowserCapsuleAdmission {
@@ -6750,13 +6777,16 @@ impl BrowserCapsuleAdmission {
                 } else {
                     fs::read(path)?
                 };
-                anyhow::ensure!(
-                    self.snapshot.is_current(),
-                    "browser capsule changed during read"
-                );
+                if !self.snapshot.is_current() {
+                    let folder = self.snapshot.release.as_ref().map(|(folder, _)| folder);
+                    let app = folder.and_then(|folder| folder.file_name());
+                    let app = app.unwrap_or_default().to_string_lossy().into_owned();
+                    return Err(InputsChanged(app).into());
+                }
                 Ok(bytes)
             })
             .await?
+            .inspect_err(report_inputs_changed)
         }
         #[cfg(not(unix))]
         {
@@ -6843,6 +6873,8 @@ struct BrowserAdmissionSnapshot {
     bundle_cid: Option<String>,
     paths: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
     linked_inputs: Vec<(PathBuf, PathBuf)>,
+    /// The folders above the revocation file, bound by identity and access.
+    state_folders: Vec<(PathBuf, Option<catalogue_release_cache::FileState>)>,
     // Anonymous, verified copies expire with the gateway that fetched them.
     restart_archives: Vec<std::sync::Weak<fs::File>>,
     /// Content of each captured file, and the names in each captured directory.
@@ -6899,6 +6931,11 @@ impl BrowserAdmissionSnapshot {
             .all(|file| file.upgrade().is_some())
             && self.linked_inputs.iter().all(|(link, target)| {
                 fs::canonicalize(link).is_ok_and(|current| current == *target)
+            })
+            && self.state_folders.iter().all(|(path, state)| {
+                catalogue_release_cache::file_state(path).is_some_and(|current| {
+                    catalogue_release_cache::FileState::same_folder(state, &current)
+                })
             })
             && self.paths.iter().all(|(path, state)| {
                 catalogue_release_cache::file_state(path).as_ref() == Some(state)
@@ -6983,6 +7020,8 @@ impl BrowserAdmissionSnapshot {
         let trust_dir = crate::runtime::shared_home_bundle_and_trust_dir(data);
         // An absent file can stay absent across a directory replacement.
         // Bind the same parents as read_store without listing Home's Auth files.
+        // Home saves sign-in state in them, so their times say nothing about a
+        // revocation. The revocation file below them keeps its full check.
         let mut parent = trust_dir.clone();
         for part in crate::bundle_revocation::PARENTS {
             parent.push(part);
@@ -6991,7 +7030,7 @@ impl BrowserAdmissionSnapshot {
                     "Cannot verify the bundle revocation directory".into(),
                 )
             })?;
-            self.paths.insert(parent.clone(), state);
+            self.state_folders.push((parent.clone(), state));
         }
         self.capture_input(&trust_dir, crate::bundle_revocation::FILE)?;
         self.capture(&data.join("capsules"))?;
@@ -7231,7 +7270,9 @@ pub(crate) async fn admit_browser_capsule_folder(
             if let Some(cid) = snapshot.bundle_cid.as_deref() {
                 anyhow::ensure!(!cid.is_empty(), "signed browser capsule has no bundle cid");
             }
-            anyhow::ensure!(snapshot.inputs_match(), "browser admission inputs changed");
+            if !snapshot.inputs_match() {
+                return Err(InputsChanged(app).into());
+            }
             let snapshot = Arc::new(snapshot);
             if snapshot.admits_cache_reuse() {
                 if cache.len() >= BROWSER_ADMISSION_PER_SHARD {
@@ -7246,6 +7287,7 @@ pub(crate) async fn admit_browser_capsule_folder(
             })
         })
         .await?
+        .inspect_err(report_inputs_changed)
     }
     #[cfg(not(unix))]
     {
