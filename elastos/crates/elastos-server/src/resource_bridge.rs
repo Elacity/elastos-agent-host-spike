@@ -13677,7 +13677,7 @@ pub(crate) mod tests {
         );
         let line = submit_agent_plan_line(
             74,
-            Some(&token.to_base64().unwrap()),
+            Some(&encode_bridge_capability_token(&token)),
             &submitted_plan(serde_json::json!({})),
         );
         let mut wrong = ctx.clone();
