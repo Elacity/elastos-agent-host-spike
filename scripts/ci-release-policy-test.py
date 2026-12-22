@@ -1664,6 +1664,11 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual([title(step) for step in second if step not in first], own)
         for name in own:
             self.assertNotIn(name, [title(step) for step in first])
+        # A suite that is skipped, or may fail, would leave the job green.
+        suites = ["cargo test", "B4-R named localhost decision tests", "gateway content sandbox browser regression", *own[1:]]
+        for name in suites:
+            step, = [step for step in first + second if title(step) == name]
+            self.assertNotRegex(step, r"(?m)^        (?:if|continue-on-error):", name)
         # Both prepare in the same order, and the agents job ends as the other one does.
         self.assertEqual(second[:6], first[:6])
         self.assertEqual([title(step) for step in second[10:]],
