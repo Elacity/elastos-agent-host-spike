@@ -155,8 +155,8 @@ test("Escape on the Documents frame calls showV2App(\"\")", () => {
   assert.equal(opened.frame.dataset.app, undefined);
 });
 
-// The real host functions drive the real renderer. Every document opening has
-// its own id, and only the frame of the current one is ever painted.
+// The real launch, the real frame request and the real renderer, against a Home
+// that starts a new app for every document and answers only by that app's id.
 async function openings() {
   const { startHomeFrame } = await import("../capsules/home/browser/home-frame.js");
   const doc = { body: {}, activeElement: null, createElement: (tag) => node(tag) };
@@ -182,86 +182,223 @@ async function openings() {
   const { context, close } = host(panel);
   // A browser gives the focus to a control only while it is shown.
   close.focus = () => { if (!panel.hidden) doc.activeElement = close; };
-  const page = { panel, doc, close, asked: [], background: false };
-  startHomeFrame(panel, () => {
-    if (!panel.dataset.app) return Promise.resolve({ revision: 0, nodes: [] });
-    return new Promise((answer) => page.asked.push({ opening: panel.dataset.opening, answer }));
-  }, 2000, {
-    hidden: () => page.background,
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 2));
+  const words = (item) => (item.textContent || "") + (item.children || []).map(words).join(" ");
+  const page = { panel, doc, close, launches: [], asked: [], person: "ann" };
+  Object.assign(context, {
+    launchedAppContexts: new Map(),
+    HOME_GUI_SHELL_ID: "home-gui",
+    SYSTEM_APP_ID: "system",
+    // Documents may not be in the list yet; Library opens a window.
+    shellState: { currentSummary: { targets: [{ target: "library", attach_kind: "iframe" }] } },
+    targetById: (summary, id) => summary.targets.find((entry) => entry.target === id) || null,
+    createHomeAuthorityCheck: () => {
+      const person = page.person;
+      return () => page.person === person;
+    },
+    rememberLaunchedAppContext() {},
+    fetchJson(url, init = {}) {
+      return new Promise((resolve, reject) => {
+        if (url === "/api/apps/home/launch") {
+          page.launches.push({ body: JSON.parse(init.body), resolve, reject });
+        } else {
+          const id = new URL(url, "http://home").searchParams.get("app");
+          assert.ok(url.startsWith("/api/apps/home/frame?"), url);
+          page.asked.push({ id, resolve });
+        }
+      });
+    },
+  });
+  context.window.location = { origin: "http://home" };
+  const constants = hostSource.match(/^let v2(?:Openings|LaunchTurn) = .*;$/gm);
+  assert.equal(constants.length, 2);
+  vm.runInContext(constants.join("\n"), context);
+  vm.runInContext(`async ${sourceFunction("launchHomeTarget")}\n${sourceFunction("readHomeV2Frame")}`, context);
+
+  // The browser's own tab events, as startHomeFrame listens to them.
+  const tab = { hidden: false, listeners: [] };
+  const before = Object.getOwnPropertyDescriptor(globalThis, "document");
+  globalThis.document = {
+    get hidden() { return tab.hidden; },
+    addEventListener: (type, fn) => { if (type === "visibilitychange") tab.listeners.push(fn); },
+  };
+  page.done = () => {
+    if (before) Object.defineProperty(globalThis, "document", before);
+    else delete globalThis.document;
+  };
+  startHomeFrame(panel, context.readHomeV2Frame, 2000, {
+    checkAuthority: context.createHomeAuthorityCheck,
     setInterval: (tick) => { page.poll = tick; return 0; },
     setTimeout: () => 0,
     clearTimeout: () => {},
     onRefresh: (repoll) => { context.repoll = repoll; vm.runInContext("refreshV2Frame = repoll", context); },
   });
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 2));
-  const words = (item) => (item.textContent || "") + (item.children || []).map(words).join(" ");
-  page.shows = () => words(panel);
-  page.open = async (opening) => { context.showV2App("documents", opening); await settle(); };
-  page.shut = async () => { context.showV2App(""); await settle(); };
+  page.background = async (hidden) => {
+    tab.hidden = hidden;
+    for (const fn of tab.listeners) fn();
+    await settle();
+  };
+  // What a person can see in the panel.
+  page.shows = () => (panel.style.opacity === "0" ? "" : words(panel));
+  page.launch = async (uri, target = "documents") => {
+    context.launchHomeTarget(target, { uri }).catch((error) => { page.refused = error.message; });
+    await settle();
+  };
+  page.started = async (index, id) => {
+    page.launches[index].resolve({
+      target: "documents", attach_kind: "component", capsule_id: "documents",
+      launch_status: "launched", opening: id, route: "",
+    });
+    await settle();
+  };
   page.answer = async (index, text) => {
-    page.asked[index].answer(text === ""
+    page.asked[index].resolve(text === ""
       ? { revision: 0, nodes: [] }
       : { revision: index + 1, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text }] }] });
     await settle();
   };
+  page.open = async (id) => {
+    await page.launch(`localhost://Users/self/${id}.md`);
+    await page.started(page.launches.length - 1, id);
+  };
+  page.shut = async () => { context.showV2App(""); await settle(); };
   page.tick = async () => { page.poll(); await settle(); };
   await settle();
   await page.open("one");
+  assert.equal(page.asked[0].id, "one", "the page asks for the app that this launch opened");
   await page.answer(0, "first document");
   assert.match(page.shows(), /first document/);
   return page;
 }
 
-test("a closed document is gone at once and never greets the next opening", async () => {
-  const page = await openings();
+function opening(name, proof) {
+  test(name, async () => {
+    const page = await openings();
+    try {
+      await proof(page);
+    } finally {
+      page.done();
+    }
+  });
+}
+
+opening("a closed document is gone at once and never greets the next opening", async (page) => {
   await page.shut();
   assert.doesNotMatch(page.shows(), /first document/);
   await page.open("two");
   assert.doesNotMatch(page.shows(), /first document/);
-  assert.equal(page.asked[1].opening, "two");
+  assert.equal(page.asked[1].id, "two");
   await page.answer(1, "second document");
   assert.match(page.shows(), /second document/);
 });
 
-test("no answer asked for by an earlier opening is painted, however it is late", async () => {
+opening("no answer asked for by an earlier opening is painted, however it is late", async (page) => {
   // Still out when the next document opens.
-  const page = await openings();
   await page.tick();
   await page.open("two");
   await page.answer(1, "first document");
   assert.doesNotMatch(page.shows(), /first document/);
 
   // In hand in the very moment the next one opens.
-  page.asked[2].answer({ revision: 9, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "second document" }] }] });
-  await null;
-  await page.open("three");
+  await page.launch("localhost://Users/self/three.md");
+  page.asked[2].resolve({ revision: 9, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "second document" }] }] });
+  page.launches[2].resolve({
+    target: "documents", attach_kind: "component", capsule_id: "documents", launch_status: "launched", opening: "three",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 2));
   assert.doesNotMatch(page.shows(), /second document/);
-
-  // Out while the person is in another tab.
-  page.background = true;
-  await page.open("four");
-  await page.answer(3, "third document");
-  page.background = false;
-  await page.tick();
-  assert.doesNotMatch(page.shows(), /third document/);
-  assert.equal(page.asked.at(-1).opening, "four");
+  assert.equal(page.asked.at(-1).id, "three");
 });
 
-test("a slow document shows nothing until it paints, for as long as that takes", async () => {
-  const page = await openings();
+opening("only the last document asked for opens, and Home gets them in that order", async (page) => {
+  await page.launch("localhost://Users/self/two.md");
+  await page.launch("localhost://Users/self/three.md");
+  assert.equal(page.launches.length, 2, "the third waits for Home to answer the second");
+  await page.started(1, "two");
+  assert.equal(page.panel.dataset.opening, "one", "a later opening was asked for");
+  assert.equal(page.launches[2].body.query.uri, "localhost://Users/self/three.md");
+  await page.started(2, "three");
+  assert.equal(page.panel.dataset.opening, "three");
+
+  // A refused one does not hold up the next, and leaves what is shown.
+  await page.launch("localhost://Users/self/four.md");
+  page.launches[3].reject(new Error("refused"));
+  await page.open("five");
+  assert.equal(page.panel.dataset.opening, "five");
+});
+
+opening("a window opened meanwhile does not cancel a document", async (page) => {
+  await page.launch("localhost://Users/self/two.md");
+  await page.launch("", "library");
+  assert.equal(page.launches.length, 3, "and does not wait for it");
+  await page.started(1, "two");
+  assert.equal(page.panel.dataset.opening, "two");
+});
+
+opening("a launch of a person who left opens nothing for the next person", async (page) => {
+  await page.launch("localhost://Users/self/two.md");
+  await page.launch("localhost://Users/self/three.md");
+  await page.shut();
+  page.person = "ben";
+  await page.launch("localhost://Users/self/ben.md");
+  await page.started(1, "two");
+  assert.equal(page.refused, "Home session changed");
+  assert.equal(page.panel.hidden, true);
+  assert.equal(page.launches[2].body.query.uri, "localhost://Users/self/ben.md", "ann's third was never sent");
+  await page.started(2, "ben");
+  assert.equal(page.panel.dataset.opening, "ben");
+
+  // Also when ben has opened nothing himself.
+  await page.launch("localhost://Users/self/four.md");
+  await page.shut();
+  page.person = "cat";
+  await page.started(3, "four");
+  assert.equal(page.panel.hidden, true);
+  assert.equal(page.panel.dataset.opening, undefined);
+});
+
+opening("a tab in the background paints nothing and shows nothing until Home answers again", async (page) => {
+  await page.tick();
+  await page.background(true);
+  await page.answer(1, "late words");
+  assert.doesNotMatch(page.shows(), /document|late words/);
+  await page.background(false);
+  assert.doesNotMatch(page.shows(), /first document|late words/);
+  // Another tab opened a document meanwhile, so this app has ended.
+  await page.answer(2, "");
+  assert.doesNotMatch(page.shows(), /first document|late words/);
+
+  // Its app is still there: the same document comes back.
+  await page.open("two");
+  await page.answer(3, "second document");
+  await page.background(true);
+  await page.background(false);
+  await page.answer(4, "second document");
+  assert.match(page.shows(), /second document/);
+
+  // Opened while in the background.
+  await page.tick();
+  await page.background(true);
+  await page.open("three");
+  await page.answer(5, "second document");
+  await page.background(false);
+  assert.doesNotMatch(page.shows(), /second document/);
+  assert.equal(page.asked.at(-1).id, "three");
+});
+
+opening("a slow document shows nothing until it paints, for as long as that takes", async (page) => {
   await page.open("two");
   for (let index = 1; index <= 5; index += 1) {
     await page.answer(index, "");
     assert.doesNotMatch(page.shows(), /first|second/);
     await page.tick();
-    assert.equal(page.asked[index + 1].opening, "two");
+    assert.equal(page.asked[index + 1].id, "two");
   }
   await page.answer(6, "second document");
   assert.match(page.shows(), /second document/);
 });
 
-test("opening a document gives Close the keyboard, and leaves someone who moved on", async () => {
-  const page = await openings();
+opening("opening a document gives Close the keyboard, and leaves someone who moved on", async (page) => {
   const desktop = { tag: "iframe" };
   page.doc.activeElement = desktop;
   await page.open("two");
@@ -274,8 +411,7 @@ test("opening a document gives Close the keyboard, and leaves someone who moved 
   assert.equal(page.doc.activeElement, desktop);
 });
 
-test("opening the same running app again keeps what it shows", async () => {
-  const page = await openings();
+opening("opening the same running app again keeps what it shows", async (page) => {
   await page.open("one");
   assert.match(page.shows(), /first document/);
 });

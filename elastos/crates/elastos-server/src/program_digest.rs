@@ -1,5 +1,6 @@
-//! One kept SHA-256 per program file, so an app launch does not read Home's
-//! own program (over 100 MB) again each time it checks the signed release.
+//! The kept SHA-256 of the installed program, so an app launch does not read
+//! that file (over 100 MB) again each time it checks the signed release. The
+//! program that is running is another matter: it is read in full every time.
 //!
 //! What this keeps is a file's hash, never a verdict. Every caller still
 //! compares it with the signed release it has just read and verified.
@@ -29,8 +30,8 @@ use sha2::{Digest, Sha256};
 
 /// A change this recent could share a clock tick with one still to come.
 const SETTLED: Duration = Duration::from_secs(2);
-/// The installed program and the copy that is running.
-const KEPT: usize = 2;
+/// The installed program.
+const KEPT: usize = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileState {
@@ -129,10 +130,10 @@ fn with_programs<R>(run: impl FnOnce(&Mutex<Kept>) -> R) -> R {
 /// The SHA-256 and size of an open program file, for launch checks only.
 pub(crate) fn launch_digest(file: &mut File) -> anyhow::Result<(String, u64)> {
     #[cfg(not(test))]
-    let trusted = keeps_change_times(file);
+    let (now, trusted) = (SystemTime::now(), keeps_change_times(file));
     #[cfg(test)]
-    let trusted = tests::trusted(file);
-    with_programs(|kept| digest_with(kept, file, SystemTime::now(), trusted))
+    let (now, trusted) = tests::machine(file);
+    with_programs(|kept| digest_with(kept, file, now, trusted))
 }
 
 fn digest_with(
@@ -193,9 +194,10 @@ pub(crate) mod tests {
         static RELIED_ON: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// Take this thread's file system as one that keeps change times. A test
-    /// machine may keep its temporary files on one that is not on the list.
-    pub(crate) fn rely_on_this_file_system() -> impl Drop {
+    /// This thread's file system keeps change times, and an hour has passed
+    /// since the test wrote its files. A test machine may keep them on a file
+    /// system that is not on the list.
+    pub(crate) fn rely_on_this_machine() -> impl Drop {
         struct Until;
         impl Drop for Until {
             fn drop(&mut self) {
@@ -206,8 +208,11 @@ pub(crate) mod tests {
         Until
     }
 
-    pub(super) fn trusted(file: &File) -> bool {
-        RELIED_ON.with(Cell::get) || keeps_change_times(file)
+    pub(super) fn machine(file: &File) -> (SystemTime, bool) {
+        if RELIED_ON.with(Cell::get) {
+            return (SystemTime::now() + Duration::from_secs(3600), true);
+        }
+        (SystemTime::now(), keeps_change_times(file))
     }
 
     pub(super) fn with_programs<R>(run: impl FnOnce(&Mutex<Kept>) -> R) -> R {
@@ -307,19 +312,6 @@ pub(crate) mod tests {
         let opened = std::fs::Permissions::from_mode(0o666);
         std::fs::set_permissions(program.path(), opened).unwrap();
         assert_eq!(program.check(true), (sha(FIRST), true));
-    }
-
-    /// The launch check's own reader of the running image, on this test program.
-    #[test]
-    fn the_running_image_is_read_once_and_named_by_its_real_hash() {
-        use crate::running_executable::RunningExecutable;
-        let _relied = rely_on_this_file_system();
-        needs_fine_times(&std::env::current_exe().unwrap());
-        let whole = RunningExecutable::current().unwrap().sha256;
-        assert_eq!(RunningExecutable::launch_sha256().unwrap(), whole);
-        let reads = full_reads();
-        assert_eq!(RunningExecutable::launch_sha256().unwrap(), whole);
-        assert_eq!(full_reads(), reads, "the kept hash answered");
     }
 
     #[test]

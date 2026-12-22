@@ -15,31 +15,6 @@ pub struct RunningExecutable {
 
 impl RunningExecutable {
     pub fn current() -> anyhow::Result<Self> {
-        let (mut file, mut image) = Self::open()?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0; 16 * 1024];
-        loop {
-            let count = file.read(&mut buf).context("read running Runtime image")?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buf[..count]);
-        }
-        image.sha256 = hex::encode(hasher.finalize());
-        Ok(image)
-    }
-
-    /// The running image's digest for a launch check. The image is found and
-    /// opened again each time; only its hash may be the one already kept.
-    #[cfg(unix)]
-    pub(crate) fn launch_sha256() -> anyhow::Result<String> {
-        let (mut file, _) = Self::open()?;
-        Ok(crate::program_digest::launch_digest(&mut file)?.0)
-    }
-
-    /// The executing image, checked to be the one this process runs. Its
-    /// digest is not read yet.
-    fn open() -> anyhow::Result<(std::fs::File, Self)> {
         // Procfs opens the executing inode even after unlink or memfd exec.
         #[cfg(target_os = "linux")]
         let path = std::path::Path::new("/proc/self/exe");
@@ -56,7 +31,7 @@ impl RunningExecutable {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let file = options
+        let mut file = options
             .open(path.as_os_str())
             .context("open running Runtime image")?;
         let metadata = file.metadata()?;
@@ -85,14 +60,22 @@ impl RunningExecutable {
                 && crate::setup::verified_executable::private_exec_dir(&path).is_some()
         };
 
-        let image = Self {
-            sha256: String::new(),
+        let mut hasher = Sha256::new();
+        let mut buf = [0; 16 * 1024];
+        loop {
+            let count = file.read(&mut buf).context("read running Runtime image")?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buf[..count]);
+        }
+        Ok(Self {
+            sha256: hex::encode(hasher.finalize()),
             #[cfg(target_os = "linux")]
             sealed,
             #[cfg(target_os = "macos")]
             private_copy,
-        };
-        Ok((file, image))
+        })
     }
 
     pub(crate) fn is_held_copy(&self) -> bool {
