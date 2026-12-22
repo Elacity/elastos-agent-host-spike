@@ -45,10 +45,13 @@ pub(crate) async fn enter_managed_home() -> Result<()> {
     );
     let root = default_data_dir();
     // Keep this future small inside the command dispatcher.
-    let prepared = Box::pin(prepare(None, None, &root, &addr)).await?;
+    let prepared = Box::pin(prepare(None, None, &root, &addr, CHECK_WAIT)).await?;
     let _guard = Box::pin(prepared.run()).await?;
     Ok(())
 }
+
+/// How long Home waits for a Runtime that is alive but still checking files.
+const CHECK_WAIT: Duration = Duration::from_secs(120);
 
 /// One inherited stream per claim. Each operation consumes its own stream,
 /// so none can be reused for another request or generation.
@@ -82,6 +85,7 @@ pub(super) async fn prepare(
     install: Option<VerifiedInstall<'_>>,
     home_root: &Path,
     addr: &str,
+    wait: Duration,
 ) -> Result<Prepared> {
     let (local, links) = channel.context(MissingInstallerIdentity)?;
     // Bound each socket operation on both ends before starting the exchange.
@@ -92,7 +96,7 @@ pub(super) async fn prepare(
     }
     match local.role {
         Role::Runtime => prepare_runtime(local, links, install, addr).await,
-        Role::Home => prepare_home(local, links, home_root).await,
+        Role::Home => prepare_home(local, links, home_root, wait).await,
     }
 }
 
@@ -143,10 +147,10 @@ async fn prepare_runtime(
     })
 }
 
-async fn prepare_home(local: Peer, links: Links, root: &Path) -> Result<Prepared> {
+async fn prepare_home(local: Peer, links: Links, root: &Path, wait: Duration) -> Result<Prepared> {
     let (identity, registry, _) = links
         .check
-        .request_check(local, LocalhostProfile::CheckedHelper, root)
+        .request_check_within(local, LocalhostProfile::CheckedHelper, root, wait)
         .await?;
     let sessions = managed::session_registry(&identity, Arc::new(AuditLog::new())).await;
     if protected_content_enabled(root) {
@@ -239,6 +243,8 @@ mod tests {
     use elastos_server::host_lock::active_host_process;
     use std::{num::NonZeroU64, os::unix::net::UnixStream};
 
+    const WAIT: Duration = Duration::from_secs(10);
+
     fn pair() -> (Links, Links) {
         let link = || {
             let (runtime, home) = UnixStream::pair().unwrap();
@@ -270,7 +276,13 @@ mod tests {
         let sockets = [&home.check, &home.localhost, &home.decrypt]
             .map(|link| link.stream.try_clone().unwrap());
         // The blocking read must leave this one-thread executor free.
-        let mut request = std::pin::pin!(prepare(Some((HOME, home)), None, root.path(), "fixture"));
+        let mut request = std::pin::pin!(prepare(
+            Some((HOME, home)),
+            None,
+            root.path(),
+            "fixture",
+            Duration::ZERO
+        ));
         assert!(futures_util::poll!(&mut request).is_pending());
         let error = request.await.err().unwrap();
         use std::io::ErrorKind::{TimedOut, WouldBlock};
@@ -289,7 +301,7 @@ mod tests {
     async fn runtime_requires_identity_and_matching_peers_before_prepare() {
         let root = tempfile::tempdir().unwrap();
         let (runtime, _home) = pair();
-        let err = prepare(Some((RUNTIME, runtime)), None, root.path(), "fixture")
+        let err = prepare(Some((RUNTIME, runtime)), None, root.path(), "fixture", WAIT)
             .await
             .err()
             .unwrap();
@@ -316,6 +328,7 @@ mod tests {
                 Some(install),
                 root.path(),
                 "fixture",
+                WAIT,
             )
             .await
             .err()
@@ -339,8 +352,14 @@ mod tests {
         };
         let (runtime, home) = pair();
         let (authority, peer) = tokio::join!(
-            prepare(Some((RUNTIME, runtime)), Some(install), root, "fixture"),
-            prepare(Some((HOME, home)), None, home_root.path(), "fixture")
+            prepare(
+                Some((RUNTIME, runtime)),
+                Some(install),
+                root,
+                "fixture",
+                WAIT
+            ),
+            prepare(Some((HOME, home)), None, home_root.path(), "fixture", WAIT)
         );
         assert!(authority.is_err());
         assert!(peer.is_err());
@@ -362,8 +381,14 @@ mod tests {
         };
         let (runtime, home) = pair();
         let (authority, peer) = tokio::join!(
-            prepare(Some((RUNTIME, runtime)), Some(install), root, "fixture"),
-            prepare(Some((HOME, home)), None, home_root.path(), "fixture")
+            prepare(
+                Some((RUNTIME, runtime)),
+                Some(install),
+                root,
+                "fixture",
+                WAIT
+            ),
+            prepare(Some((HOME, home)), None, home_root.path(), "fixture", WAIT)
         );
         let authority = authority.unwrap();
         let Prepared::Runtime { check, .. } = &authority else {

@@ -9,7 +9,7 @@ use elastos_server::managed::{
     AdmittedIdentity, CheckLocalhost, LocalhostChecking, LocalhostEvent, LocalhostProfile, Peer,
 };
 use elastos_server::{binaries, gateway_cmd, host_lock::FileLock, local_apps, provider_claims};
-use std::{io::Write, path::Path, sync::Arc};
+use std::{io::Write, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use zeroize::Zeroizing;
@@ -124,18 +124,31 @@ async fn checking_registry(root: &Path) -> Result<Arc<ProviderRegistry>> {
 }
 
 impl Endpoint {
+    #[cfg(test)]
     pub(in crate::server_infra) async fn request_check(
         self,
         home: Peer,
         profile: LocalhostProfile,
         root: &Path,
     ) -> Result<(AdmittedIdentity, Arc<ProviderRegistry>, Option<String>)> {
+        self.request_check_within(home, profile, root, Duration::ZERO)
+            .await
+    }
+
+    /// The first check can wait for another process that is moving files.
+    pub(in crate::server_infra) async fn request_check_within(
+        self,
+        home: Peer,
+        profile: LocalhostProfile,
+        root: &Path,
+        wait: Duration,
+    ) -> Result<(AdmittedIdentity, Arc<ProviderRegistry>, Option<String>)> {
         Peer::check_pair(self.peer, home)?;
         // Refuse local requests before Runtime can begin the check.
         let registry = checking_registry(root).await?;
         let (identity, cid) = tokio::task::spawn_blocking(move || {
             self.send(CheckLocalhost { home, profile })?;
-            self.receive::<LocalhostChecking>()?
+            self.receive_within::<LocalhostChecking>(wait)?
                 .verify(self.peer, profile)
         })
         .await??;
@@ -561,6 +574,49 @@ mod tests {
                 WIPED.store(bytes == [0; 64], SeqCst);
             }
             unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    // Another process holds the file lock for longer than one socket wait.
+    // Home must outlast that while Runtime is alive and working.
+    #[tokio::test]
+    async fn home_waits_for_a_runtime_that_waits_for_the_file_lock() {
+        for wait in [Duration::ZERO, LIMIT] {
+            let runtime = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let root = runtime.path();
+            let did = crate::server_infra::managed_tests::start_install(root);
+            let lock =
+                std::fs::File::create(root.join("identity/localhost-file-key.lock")).unwrap();
+            lock.try_lock().unwrap();
+            let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let startup = crate::server_infra::managed_tests::admit(root, &did, stream).unwrap();
+            let client = Endpoint {
+                peer: RUNTIME,
+                stream: peer,
+            };
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                lock.unlock().unwrap();
+            };
+            let profile = LocalhostProfile::CheckedHelper;
+            let (check, answer, ()) = tokio::time::timeout(LIMIT, async {
+                tokio::join!(
+                    startup.start_check("fixture", profile),
+                    client.request_check_within(HOME, profile, home.path(), wait),
+                    release
+                )
+            })
+            .await
+            .unwrap();
+            // The first case is the old behaviour: one socket wait ends Home.
+            assert_eq!(answer.is_err(), wait.is_zero());
+            if let Ok((identity, ..)) = answer {
+                assert_eq!(identity.did(), did);
+                check.unwrap();
+            }
         }
     }
 

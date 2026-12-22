@@ -15,6 +15,7 @@ use std::num::NonZeroU64;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 mod issuer;
 pub(super) mod localhost;
@@ -35,8 +36,22 @@ pub(super) struct Endpoint {
 // or failure so a dropped channel cannot be reused for another generation.
 impl Endpoint {
     fn receive<T: DeserializeOwned>(&self) -> Result<T> {
+        self.receive_within(Duration::ZERO)
+    }
+
+    /// Runtime can still be working when one socket wait ends. Keep reading
+    /// up to `wait`. A Runtime that stops closes the stream and ends this.
+    fn receive_within<T: DeserializeOwned>(&self, wait: Duration) -> Result<T> {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        let started = Instant::now();
         let mut bytes = Vec::new();
-        (&self.stream).take(513).read_to_end(&mut bytes)?;
+        let mut input = (&self.stream).take(513);
+        while let Err(error) = input.read_to_end(&mut bytes) {
+            let idle = matches!(error.kind(), TimedOut | WouldBlock);
+            if !idle || started.elapsed() >= wait {
+                return Err(error.into());
+            }
+        }
         ensure!(bytes.len() <= 512, "oversized startup message");
         Ok(serde_json::from_slice(&bytes)?)
     }
