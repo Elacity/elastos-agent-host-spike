@@ -66,7 +66,7 @@ def refuse_stale(inputs, receipt):
     refuse_changed(inputs, receipt, "the macOS receipt is stale because its inputs changed.", REMAKE)
 
 
-def load_other_half(path, inputs, host):
+def load_other_half(path, inputs, host, commit):
     """Read the other system's receipt. Refuse it before any build if it cannot count.
 
     A receipt from an Intel Mac or from Linux must be the other live half of this same CI
@@ -82,7 +82,6 @@ def load_other_half(path, inputs, host):
         require(run and receipt.get("github_run") == run,
                 f"the other live half must come from this CI run ({run}), not {receipt.get('github_run')!r}")
         # A manual run can name a branch that moves between the two jobs.
-        commit = checkout_commit()
         require(commit and receipt.get("commit") == commit,
                 f"the other live half was built from commit {receipt.get('commit')!r}, this one from {commit!r}")
         refuse_changed(inputs, receipt, "the two live halves were built from different inputs.", "")
@@ -102,9 +101,20 @@ def load_other_half(path, inputs, host):
 
 def checkout_commit():
     """The commit checked out here, or nothing for a copy without its history."""
+    # Git's own variables, set inside a hook, would make -C name another repository.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     found = subprocess.run(["git", "-C", REPO, "rev-parse", "--verify", "HEAD"], stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, text=True)
+                           stderr=subprocess.DEVNULL, text=True, env=env)
     return found.stdout.strip() if found.returncode == 0 else ""
+
+
+def machine_folders(temp):
+    """Every folder the build could learn from this machine: this run's own, the checkout, the home
+    folder and each folder any environment variable names, such as CARGO_HOME, RUSTUP_HOME or TMPDIR."""
+    named = [Path(value) for value in os.environ.values() if value.startswith("/") and os.path.isdir(value)]
+    places = {name for place in (temp, REPO, Path.home(), *named) for name in (str(place), str(place.resolve()))}
+    # A top folder such as /usr says nothing about a machine.
+    return sorted(name for name in places if len(Path(name).parts) > 2)
 
 
 def pinned_inputs():
@@ -136,7 +146,8 @@ def compare(live, committed):
                else "receipt from a Mac Studio, not a live build")
         print(f"CC-2: {receipt['host_os']} {receipt['host_arch']} ({how})\n"
               f"  bundle    {receipt['bundle_cid']}\n  component {receipt['component_sha256']}")
-    equal(committed, live, "bundle_cid", "component_sha256")
+    recorded = (committed["host_os"], committed["host_arch"]) == APPLE_CHIP
+    equal(committed, live, *(() if recorded else ("commit",)), "bundle_cid", "component_sha256")
     print("CC-2: the bundle and component fingerprints match")
 
 
@@ -231,6 +242,10 @@ def refusals(args, temp, source, builder):
 def build(args, temp):
     args.out_receipt.unlink(missing_ok=True)  # A failed run must not leave an older receipt.
     builder, pinned = pinned_inputs()
+    # elastos makes its own temporary folder; keep it where the scan below knows its name.
+    scratch = temp / "scratch"
+    scratch.mkdir()
+    os.environ["TMPDIR"] = str(scratch)
     first = temp / "a"
     second = temp / "deeper" / "longer capsule path"
 
@@ -244,7 +259,8 @@ def build(args, temp):
         elastos_version=subprocess.check_output([args.elastos, "--version"], text=True).strip(),
         **pinned)
     host = platform.system().lower(), platform.machine()
-    other = load_other_half(args.against, inputs, host) if args.against is not None else None
+    commit = checkout_commit()
+    other = load_other_half(args.against, inputs, host, commit) if args.against is not None else None
     shutil.copytree(first, second)
     (second / ".DS_Store").write_bytes(b"metadata")
     for path in second.rglob("*"):
@@ -264,7 +280,7 @@ def build(args, temp):
         for key in ("builder_image", "wasm_std_tree_sha256", "builder_source_sha256"):
             require(result.get(key) == inputs[key], f"elastos used {key} {result.get(key)}, not {inputs[key]}")
         receipt = dict(host_os=host[0], host_arch=host[1], github_run=os.environ.get("GITHUB_RUN_ID", ""),
-                       commit=checkout_commit(), **inputs,
+                       commit=commit, **inputs,
                        bundle_cid=result["bundle_cid"], component_sha256=result["component_sha256"])
         validate(receipt)
         manifest = json.loads((out / "capsule.json").read_bytes())
@@ -278,9 +294,8 @@ def build(args, temp):
         require(found == expected, f"unexpected bundle contents: {found ^ expected}")
         component = (out / entry).read_bytes()
         # elastos scans for these itself. Look again, so that dropping its scan is noticed.
-        for place in (temp, Path.home(), REPO):
-            for name in {str(place), str(place.resolve())} - {"/"}:
-                require(name.encode() not in component, f"the component names a folder of this machine: {name}")
+        for name in machine_folders(temp):
+            require(name.encode() not in component, f"the component names a folder of this machine: {name}")
         digest = hashlib.sha256(component).hexdigest()
         require(digest == receipt["component_sha256"], "component_sha256 differs from bundle bytes")
         staged = run("stage-bundle", out)["cid"]
@@ -301,6 +316,7 @@ def build(args, temp):
     require(changed["bundle_cid"] != baseline["bundle_cid"], "one-byte mutation kept the same bundle_cid")
     lib.write_bytes(original)
     refusals(args, temp, first, builder)
+    require(checkout_commit() == commit, f"the checkout moved away from commit {commit!r} during the run")
     if host == APPLE_CHIP:
         baseline = dict(note=MADE_ON_MAC, **baseline)
     print(f"CC-2: built on {baseline['host_os']} {baseline['host_arch']}\n"

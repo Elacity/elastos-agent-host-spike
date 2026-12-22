@@ -2,6 +2,7 @@
 """Exercise CC-2 without an image, container runtime or network."""
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 CHECK = Path(__file__).with_name("cc2-cross-os-cid-check.sh").resolve()
@@ -23,7 +25,33 @@ CID = "bafybei" + "a" * 52
 OTHER = "bafybei" + "b" * 51 + "a"
 
 
+spec = importlib.util.spec_from_file_location("fixture_git_env", Path(__file__).with_name("fixture-git-env.py"))
+fixture_git = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture_git)
+
+
 class CrossOS(unittest.TestCase):
+    def commit_fixture(self):
+        """Make the temporary folder a repository with one commit, and touch no other repository."""
+        env = fixture_git.fixture_git_env(self.root, {key: "fixture" for key in fixture_git.IDENTITY})
+        for args in (("init", "-q"), ("commit", "-q", "--allow-empty", "-m", "one")):
+            subprocess.run(["git", "-C", self.root, *args], env=env, check=True)
+        return subprocess.check_output(["git", "-C", self.root, "rev-parse", "HEAD"], env=env, text=True).strip()
+
+    def test_the_callers_repository_is_never_touched_or_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            victim, hostile = fixture_git.victim_repo(directory)
+            before = fixture_git.repo_state(victim)
+            with mock.patch.dict(os.environ, hostile):
+                head = self.commit_fixture()
+                source = CHECK.read_text()
+                start = source.index("def checkout_commit():")
+                names = {"REPO": self.root, "os": os, "subprocess": subprocess}
+                exec(source[start:source.index("\n\n\n", start)], names)
+                self.assertEqual(names["checkout_commit"](), head)
+            self.assertEqual(fixture_git.repo_state(victim), before)
+            self.assertNotEqual(head, before[0])
+
     def setUp(self):
         self.assertTrue(CHECK.is_file(), f"missing {CHECK.name}")
         temp = tempfile.TemporaryDirectory()
@@ -93,7 +121,7 @@ exec(compile(sys.stdin.read(), "check", "exec"))' "$@"
         cli = self.root / "elastos-cli"
         # The no-engine check runs the command with an empty PATH.
         cli.write_text(f"#!{sys.executable}\n" + r'''
-import hashlib, json, os, re, shutil, sys
+import hashlib, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 root = Path(__file__).parent
 mode = (root / "mode").read_text()
@@ -102,7 +130,7 @@ other = "bafybei" + "b" * 51 + "a"
 if sys.argv[1] == "--version":
     print((root / "version").read_text())
 elif sys.argv[1] == "stage-bundle":
-    staged = (Path(sys.argv[2]) / "guest.component.wasm").read_text()
+    staged = (Path(sys.argv[2]) / "guest.component.wasm").read_text()[:59]
     print(json.dumps({"cid": other if mode == "stage" else staged}))
 else:
     assert sys.argv[1:4] == ["capsule", "build", "--hermetic"]
@@ -145,13 +173,18 @@ else:
     if (mode != "constant" and lib.read_text() == '"Ttarter"') or (mode == "drift" and stray):
         cid = other
     out.mkdir()
-    if mode == "host-path":
-        cid += str(src)
+    component = cid
+    if mode.startswith("host-path"):
+        # The CID stays valid: only the component's bytes name the folder.
+        component += {"host-path": str(src), "host-path-cargo": os.environ["CARGO_HOME"],
+                      "host-path-scratch": os.environ["TMPDIR"], "host-path-other": os.environ["ANY_TOOL_HOME"]}[mode]
+    if mode == "moves":
+        subprocess.run(["git", "-C", root, "commit", "-q", "--allow-empty", "-m", "moved"], check=True)
     if mode == "empty-folder":
         (out / "src").mkdir()
     (out / "capsule.json").write_text(json.dumps({"entrypoint": "guest.component.wasm"}))
-    (out / "guest.component.wasm").write_text(cid)
-    print(json.dumps({"bundle_cid": cid, "component_sha256": hashlib.sha256(cid.encode()).hexdigest(),
+    (out / "guest.component.wasm").write_text(component)
+    print(json.dumps({"bundle_cid": cid, "component_sha256": hashlib.sha256(component.encode()).hexdigest(),
                       "builder_image": "other@sha256:" + "0" * 64 if mode == "other-pin" else pin["builder_image"],
                       "wasm_std_tree_sha256": pin["wasm_std_tree_sha256"],
                       "builder_source_sha256": (root / "built-from").read_text()}))
@@ -161,13 +194,21 @@ else:
         engine.parent.mkdir()
         engine.write_text("")
         engine.chmod(0o755)
-        env = {**os.environ, "CARGO_HOME": str(cargo_home), "RUSTUP_HOME": str(rustup),
+        env = {**fixture_git.fixture_git_env(self.root, {key: "fixture" for key in fixture_git.IDENTITY}), "CARGO_HOME": str(cargo_home), "RUSTUP_HOME": str(rustup),
                "PATH": f"{self.root}/host:{engine.parent}:{os.environ['PATH']}", "FAKE_OS": "Linux", "FAKE_ARCH": "x86_64"}
         env.pop("GITHUB_RUN_ID", None)
         faults = [f"{fault}-{name}" for fault in ("accept", "leave", "blame")
                   for name in ("no-lockfile", "symlink", "unpinned-image", "no-engine", "tampered-crate",
                                "no-library", "changed-library")]
-        for mode in ("stage", "constant", "drift", "empty-folder", "host-path", *faults, "success"):
+        head = self.commit_fixture()
+        elsewhere = tempfile.TemporaryDirectory()  # outside the home folder and the checkout
+        self.addCleanup(elsewhere.cleanup)
+        env["ANY_TOOL_HOME"] = elsewhere.name
+        host_path = "the component names a folder of this machine"
+        causes = {"stage": "stage-bundle: ", "constant": "one-byte mutation kept", "drift": "bundle_cid differs",
+                  "empty-folder": "unexpected bundle contents", "host-path": host_path, "host-path-cargo": host_path,
+                  "host-path-scratch": host_path, "host-path-other": host_path, "moves": "the checkout moved away from commit"}
+        for mode in (*causes, *faults, "success"):
             output.write_text("receipt of an older run")
             (self.root / "mode").write_text(mode)
             calls = self.root / "calls"
@@ -175,6 +216,10 @@ else:
             result = subprocess.run([script, "build", "--elastos", cli, "--scaffold", scaffold,
                                      "--out-receipt", output], text=True, capture_output=True, env=env)
             self.assertEqual(result.returncode == 0, mode == "success", (mode, result.stderr))
+            # Each fault must be caught by its own guard, not by another one before it.
+            self.assertIn(causes.get(mode, ""), result.stderr, mode)
+            if mode == "moves":
+                head = subprocess.check_output(["git", "-C", self.root, "rev-parse", "HEAD"], env=env, text=True).strip()
             self.assertEqual(output.exists(), mode == "success")
         receipt = json.loads(output.read_text())
         self.assertEqual(receipt["bundle_cid"], CID)
@@ -215,9 +260,6 @@ else:
         self.assertIn("(built by this job)", result.stdout)
 
         # Two live halves must also name one commit.
-        for args in (("init", "-q"), ("commit", "-q", "--allow-empty", "-m", "one")):
-            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", self.root, *args], check=True)
-        head = subprocess.check_output(["git", "-C", self.root, "rev-parse", "HEAD"], text=True).strip()
         live = dict(receipt, github_run="77", commit=head)
         for commit in ("0" * 40, "", None):
             with self.subTest(commit=commit):
