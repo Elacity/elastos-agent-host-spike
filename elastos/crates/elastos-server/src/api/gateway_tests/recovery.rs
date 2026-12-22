@@ -684,6 +684,100 @@ async fn full_recovery_into_the_same_account_gives_the_session_its_identity() {
     assert_eq!(session(), Some(person));
 }
 
+/// Home, its apps and its Inbox open with a damaged Profile, also with
+/// discovery switched on. The person has no identity until it is back.
+#[cfg(unix)]
+#[tokio::test]
+async fn home_and_its_apps_open_with_a_damaged_profile_and_discovery_on() {
+    use super::home_system::{home_test_get_json, home_test_post_json};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let owner = passkey_authority_with_profile(dir, "Saved Name");
+    let other = passkey_authority_with_profile_role_credential(
+        dir,
+        "Other",
+        crate::auth::RuntimePrincipalRole::Guest,
+        "other-person",
+    );
+    let principal =
+        crate::auth::load_principal_for_proof_binding(dir, &owner.proof_binding_id).unwrap();
+    let mut state = wallet_test_state(dir).await;
+    let (key, _) = elastos_identity::load_or_create_did(dir).unwrap();
+    let (trusted_key, _) = elastos_runtime::signature::generate_keypair();
+    let service = crate::collaboration_discovery_runtime::CollaborationDiscoveryService::new(
+        ed25519_dalek::SigningKey::from_bytes(&key.to_bytes()),
+        super::home_system::configured_discovery_network_profile_for_test(
+            &trusted_key,
+            "damaged-profile",
+        ),
+        state.provider_registry.clone().unwrap(),
+    )
+    .await
+    .unwrap();
+    state.collaboration_discovery_service = Some(service.clone());
+    let app = gateway_router(state);
+    let path = crate::collaboration_profile_authority::profile_authority_path(
+        dir,
+        &principal.localhost_root,
+    )
+    .unwrap();
+    std::fs::write(&path, b"not a Profile").unwrap();
+    // What signing in with it leaves.
+    let session = crate::principal_did::bind_active(dir, &owner.session_id).unwrap();
+    assert_eq!(session.principal_did, None);
+
+    let page = "http://localhost:61180";
+    let summary = "/api/apps/home/summary";
+    let (status, home) = home_test_get_json(&app, summary, &owner.home_token, page).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    assert_eq!(home["authority"]["signed_in"], true);
+    assert_eq!(
+        home["identity"]["profile_readiness"]["status"],
+        "unavailable"
+    );
+    for target in ["home-gui", "people", "inbox", "system"] {
+        let (status, launched) = home_test_post_json(
+            &app,
+            "/api/apps/home/launch",
+            &owner.home_token,
+            page,
+            json!({ "target": target }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{target}: {launched}");
+        let route = launched["route"].as_str().unwrap_or_default();
+        if let Some(token) = route.split("home_token=").nth(1) {
+            let token = token.split('&').next().unwrap();
+            let payload = decode_home_launch_token_payload_for_test(token);
+            assert!(payload["principal_did"].is_null(), "{target}: {payload}");
+        }
+    }
+    let inbox = app_token_for_authority(dir, INBOX_CAPSULE_ID, &owner);
+    for (path, token) in [
+        ("/api/apps/inbox/summary", &inbox),
+        ("/api/apps/people/summary", &owner.people_token),
+        ("/api/auth/recovery/status", &owner.system_token),
+    ] {
+        let (status, shown) = home_test_get_json(&app, path, token, "null").await;
+        assert_eq!(status, StatusCode::OK, "{path}: {shown}");
+        assert!(shown["profile_id"].is_null(), "{path}: {shown}");
+    }
+    // An answer in Inbox does not need the Profile either.
+    let (status, answer) = home_test_post_json(
+        &app,
+        "/api/apps/inbox/actions",
+        &inbox,
+        "null",
+        json!({ "action_id": "notification-dismiss:none" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    // The other person on this Home stays reachable.
+    assert_eq!(service.register_runtime_owned_contexts(dir).unwrap(), 1);
+    assert!(!other.principal_id.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a Profile");
+}
+
 async fn import_raw_full_recovery_bundle_with_terminal_retry(
     app: &axum::Router,
     token: &str,
@@ -1810,6 +1904,21 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
     assert_eq!(people["profile_did"], profile_did);
     assert_eq!(people["rebound_device"], true);
     assert_eq!(people["contact_store_restored"], false);
+    // The session here has the person's identity from the other Home at once,
+    // and it is not this computer's.
+    for token in ["home_token", "system_token"] {
+        let token = import_json[token].as_str().unwrap();
+        let payload = decode_home_launch_token_payload_for_test(token);
+        assert_eq!(payload["principal_did"], profile_did.as_str());
+        let session = payload["session_id"].as_str().unwrap();
+        let stored =
+            crate::auth::load_active_session_grant(fresh_dir.path(), session, now_ts()).unwrap();
+        assert_eq!(stored.principal_did, Some(profile_did.clone()));
+    }
+    let here = elastos_identity::load_or_create_did(fresh_dir.path())
+        .unwrap()
+        .1;
+    assert_ne!(here, profile_did);
 
     // The recovered head on the fresh machine is the next signed revision,
     // keeps the person's name, and authorizes exactly this machine's device.

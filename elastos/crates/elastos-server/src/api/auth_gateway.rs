@@ -1940,7 +1940,14 @@ pub(in crate::api) fn principal_root_recovery_status_for_verified_principal(
     if !recovery_configured {
         required_actions.push("verify_recovery_before_public_guest_hosting".to_string());
     }
-    if !protection_covers_current_profile(data_dir, principal_id, localhost_root, &protection)? {
+    // A Profile that cannot be read asks for no new Kit: this status is what the
+    // person needs to bring the Profile back.
+    let covered =
+        protection_covers_current_profile(data_dir, principal_id, localhost_root, &protection);
+    if !covered.unwrap_or_else(|error| {
+        tracing::warn!("Recovery status without the Profile: {error:#}");
+        true
+    }) {
         required_actions.push("download_recovery_kit_with_profile".to_string());
     }
     Ok(PrincipalRootRecoveryStatusV1 {
@@ -2724,6 +2731,7 @@ async fn full_recovery_bundle_import_inner(
     .await;
     // The session began before the Profile was back. What was restored stays:
     // without this, the session has no identity until it is refreshed.
+    let auth_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
     if let Some(token) = &recovery_response.home_token {
         let bound = super::gateway::require_carried_home_launch_token(
             &state.data_dir,
@@ -2732,7 +2740,7 @@ async fn full_recovery_bundle_import_inner(
         )
         .and_then(|home| {
             let id = home.context.session_id().to_string();
-            crate::auth::load_active_session_grant(&state.data_dir, &id, crate::auth::now_ts())
+            crate::auth::load_active_session_grant(&auth_dir, &id, crate::auth::now_ts())
         })
         .and_then(|grant| bind_session(state, grant));
         match bound {
@@ -2743,8 +2751,7 @@ async fn full_recovery_bundle_import_inner(
             Err(error) => tracing::warn!("the recovered session has no identity yet: {error:#}"),
         }
     } else {
-        let dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
-        if let Err(error) = crate::principal_did::bind_active(&dir, context.session_id()) {
+        if let Err(error) = crate::principal_did::bind_active(&auth_dir, context.session_id()) {
             tracing::warn!("the session has no identity until it is refreshed: {error:#}");
         }
     }

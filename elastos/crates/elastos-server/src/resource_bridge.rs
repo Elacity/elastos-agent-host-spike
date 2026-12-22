@@ -4619,7 +4619,7 @@ async fn handle_request_with_launch(
                     }));
                 }
                 if let Some(reason) =
-                    crate::principal_did::nobody_to_ask(resource, ctx.principal_did.as_deref())
+                    crate::principal_did::why_it_cannot_ask(resource, ctx.principal_did.as_deref())
                 {
                     return Ok(serde_json::json!({
                         "id": id,
@@ -9406,6 +9406,38 @@ pub(crate) mod tests {
                 response["response"]["message"],
                 "principal-root storage requires an in-runtime protected storage bridge"
             );
+        }
+    }
+
+    /// An app that runs for nobody with an identity hears so at once, and does
+    /// not wait for an answer that nobody can give. One that runs for a person
+    /// asks by the exact name, or not at all.
+    #[tokio::test]
+    async fn an_app_asks_who_the_person_is_by_name_and_only_a_person() {
+        let person = Some("did:key:person".to_string());
+        let exact = "a right that is only about the person is asked by its exact name";
+        let nobody = "this app runs for nobody with a public identity";
+        let asked = [
+            ("localhost://people/self/identity", None, nobody),
+            ("elastos://people/self/identity", None, nobody),
+        ]
+        .into_iter()
+        .chain(crate::principal_did::ODD_SPELLINGS.map(|odd| (odd, person.clone(), exact)));
+        for (resource, did, reason) in asked {
+            let mut bridge = bridge_context();
+            bridge.principal_did = did;
+            bridge.manifest_capabilities = any_action(vec![resource.into()]);
+            let line = serde_json::json!({
+                "id": 47,
+                "request": {"type": "request_capability", "resource": resource, "action": "read"},
+            });
+            let pending = bridge.pending_store.clone();
+            let answer = handle_request(&line.to_string(), &Some(bridge))
+                .await
+                .unwrap();
+            assert_eq!(answer["response"]["code"], "denied", "{resource}: {answer}");
+            assert_eq!(answer["response"]["message"], reason, "{resource}");
+            assert!(pending.list_requests().await.is_empty(), "{resource}");
         }
     }
 

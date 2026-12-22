@@ -589,6 +589,8 @@ struct RuntimeCapabilityPendingRequest {
     resource: String,
     action: String,
     requested_at: u64,
+    #[serde(flatten)]
+    asking: crate::runtime::AskingApp,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

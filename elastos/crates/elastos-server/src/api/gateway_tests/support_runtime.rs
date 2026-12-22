@@ -724,6 +724,23 @@ fn stale_step_up_token_for_app_context(
     .unwrap()
 }
 
+/// The person's identity, and one of Home's own apps as they open it after a
+/// sign-in that binds it.
+#[cfg(unix)]
+fn signed_in_app(
+    dir: &std::path::Path,
+    app: &str,
+    authority: &TestPasskeyAuthority,
+) -> (String, String) {
+    let mut session = crate::principal_did::bind_active(dir, &authority.session_id).unwrap();
+    session.session_id = format!("auth:{}", uuid_like_token());
+    session.grant_id = format!("grant:{}", uuid_like_token());
+    session.apps = vec![app.to_string()];
+    crate::auth::store_session_grant(dir, session.clone()).unwrap();
+    let token = issue_home_launch_token_for_auth_grant(dir, app, &session).unwrap();
+    (session.principal_did.unwrap(), token)
+}
+
 fn app_token_for_authority(
     data_dir: &std::path::Path,
     app: &str,

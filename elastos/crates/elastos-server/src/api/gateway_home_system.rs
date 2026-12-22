@@ -419,7 +419,7 @@ async fn build_home_summary(
                         .await
                         .unwrap_or_default()
                 });
-            let contact_authority = load_configured_contact_authority_for_context(
+            let contact_authority = contact_authority_to_open_home(
                 &state.data_dir,
                 context,
                 state.collaboration_discovery_service.as_ref(),
@@ -551,11 +551,8 @@ pub(super) async fn people_summary(
     let community_names = community_member_names_or_none(&state).await;
     match tokio::task::spawn_blocking(move || {
         let mut state = home_state(&data_dir);
-        let contact_authority = load_configured_contact_authority_for_context(
-            &data_dir,
-            &context,
-            discovery_service.as_ref(),
-        )?;
+        let contact_authority =
+            contact_authority_to_open_home(&data_dir, &context, discovery_service.as_ref())?;
         apply_profile_people_authority(
             &mut state.people,
             contact_authority.as_ref().map(|authority| &authority.store),
@@ -584,8 +581,7 @@ pub(super) async fn people_summary(
         // It is there without a community service, which contacts need.
         let profile_id = match contact_authority.as_ref() {
             Some(authority) => Some(authority.profile.document().profile_did.clone()),
-            None => load_profile_authority_for_context(&data_dir, &context)
-                .unwrap_or_default()
+            None => profile_to_open_home(&data_dir, &context)
                 .map(|profile| profile.document().profile_did.clone()),
         };
         Ok::<_, anyhow::Error>(serde_json::json!({
@@ -1191,6 +1187,38 @@ pub(super) fn load_configured_contact_authority_for_context(
     configured_contact_authority_from_profile(data_dir, context, discovery_service, profile)
         .map(Some)
 }
+/// The person's Profile for what Home shows or opens. One that cannot be read
+/// counts as none there, so that Home, its Inbox and every app still open. An
+/// action that needs the Profile reads it itself, and is refused.
+pub(super) fn profile_to_open_home(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> Option<crate::collaboration_profile_authority::VerifiedCollaborationProfileDocument> {
+    load_profile_authority_for_context(data_dir, context).unwrap_or_else(|error| {
+        tracing::warn!("Home opens without this person's Profile: {error:#}");
+        None
+    })
+}
+
+/// [`load_configured_contact_authority_for_context`] for what Home shows or
+/// opens, by the rule of [`profile_to_open_home`].
+pub(super) fn contact_authority_to_open_home(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    discovery_service: Option<
+        &crate::collaboration_discovery_runtime::CollaborationDiscoveryService,
+    >,
+) -> anyhow::Result<Option<ConfiguredContactAuthority>> {
+    let Some(service) = discovery_service else {
+        return Ok(None);
+    };
+    profile_to_open_home(data_dir, context)
+        .map(|profile| {
+            configured_contact_authority_from_profile(data_dir, context, service, profile)
+        })
+        .transpose()
+}
+
 pub(super) fn configured_contact_authority_from_profile(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
@@ -3151,8 +3179,7 @@ fn apply_services_peer_authority(
     >,
     services: &mut HomeServicesSummary,
 ) -> anyhow::Result<()> {
-    let authority =
-        load_configured_contact_authority_for_context(data_dir, context, discovery_service)?;
+    let authority = contact_authority_to_open_home(data_dir, context, discovery_service)?;
     let read = authority
         .as_ref()
         .map(|authority| authority.store.read_only_snapshot())
@@ -6680,7 +6707,7 @@ async fn home_realtime_snapshot(
     let mut home_state = tokio::task::spawn_blocking(move || home_state(&data_dir))
         .await
         .unwrap_or_default();
-    let contact_authority = load_configured_contact_authority_for_context(
+    let contact_authority = contact_authority_to_open_home(
         &state.data_dir,
         context,
         state.collaboration_discovery_service.as_ref(),
