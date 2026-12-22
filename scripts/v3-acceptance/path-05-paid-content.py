@@ -123,6 +123,11 @@ class Person:
         home.jar, home.passkey, home.token, home.system_token, home.principal = self.before
 
 
+def press(home, app, action, revision):
+    """The request Home's own page sends when a person presses a button (pressHomeV2Frame)."""
+    return home.post("/api/apps/home/press", {"app": app, "revision": revision, "action": action})
+
+
 class Screen:
     """The paid app's screen in Home, as its person sees and uses it."""
 
@@ -144,7 +149,8 @@ class Screen:
         raise NoResult(f"the paid app shows nothing new: {reply}")
 
     def press(self, action):
-        self.home.press(self.app, action, self.revision)
+        reply = press(self.home, self.app, action, self.revision)
+        assert reply.status == 204, f"Home's page cannot press {action}: {reply}"
         return self.read()
 
     def paste(self, proof):
@@ -334,8 +340,7 @@ def paid_path(home, chain):
         refused(home, cid, 403, denied, "another person on this Home")
         seen = home.get(f"/api/apps/home/frame?app={first.app}")
         assert seen.status == 200 and seen.json == {"revision": 0, "nodes": []}, f"another person's screen: {seen}"
-        press = {"app": first.app, "action": "again", "revision": first.revision}
-        pressed = home.post("/api/apps/home/frame/press", press)
+        pressed = press(home, first.app, "again", first.revision)
         assert pressed.status == 409 and "belongs to another principal" in pressed.text, f"another's press: {pressed}"
 
     with holder:
@@ -349,9 +354,8 @@ def paid_path(home, chain):
         second = Screen(home, reply.json["id"])
         second.locked("item does not match", "an app whose code sells another item")
         first.paste(second.proof).locked("item does not match", "a proof from another app")
-        unknown = home.post("/api/apps/home/frame/press", {"app": first.app, "action": "none",
-                                                           "revision": first.revision})
-        assert unknown.status != 200 and "does not declare this action" in unknown.text, f"an unknown button: {unknown}"
+        unknown = press(home, first.app, "none", first.revision)
+        assert unknown.status == 409 and "does not declare this action" in unknown.text, f"an unknown button: {unknown}"
         reply = home.launch(cid)
         assert reply.status == 200 and reply.json["id"] != first.app, f"no second session: {reply}"
         again = Screen(home, reply.json["id"])
