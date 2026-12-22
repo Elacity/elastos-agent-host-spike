@@ -1034,28 +1034,35 @@ pub async fn home_launch_resident(
         let shell =
             gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
                 .await?;
+        let sent = async {
+            let answer = client
+                .post(format!("{}/api/launch/resident", coords.api_url))
+                .bearer_auth(shell)
+                .header("x-elastos-home-token", grant)
+                .json(&json!({"cid": request.cid}))
+                .send()
+                .await?;
+            let status = answer.status();
+            let content_type = answer.headers().get("content-type").cloned();
+            let bytes = answer.bytes().await?;
+            let launch = match status.is_success() {
+                true => {
+                    let launched: serde_json::Value = serde_json::from_slice(&bytes)?;
+                    launched["id"].as_str().map(str::to_string)
+                }
+                false => None,
+            };
+            Ok(((status, content_type, bytes), launch))
+        };
         #[cfg(unix)]
-        let _launching = super::home_door::launching(&state.data_dir);
-        let answer = client
-            .post(format!("{}/api/launch/resident", coords.api_url))
-            .bearer_auth(shell)
-            .header("x-elastos-home-token", grant)
-            .json(&json!({"cid": request.cid}))
-            .send()
-            .await?;
-        let status = answer.status();
-        let content_type = answer.headers().get("content-type").cloned();
-        let bytes = answer.bytes().await?;
-        if status.is_success() {
-            let launched: serde_json::Value = serde_json::from_slice(&bytes)?;
-            #[cfg(unix)]
-            super::home_door::record_launch(
-                &state.data_dir,
-                launched["id"].as_str().unwrap_or_default(),
-                &request.cid,
-                &context,
-            );
-        }
+        let answer =
+            super::home_door::open_app(&state.data_dir, &request.cid, &context, sent).await?;
+        #[cfg(not(unix))]
+        let answer = {
+            let sent: anyhow::Result<(_, Option<String>)> = sent.await;
+            sent?.0
+        };
+        let (status, content_type, bytes) = answer;
         let mut response = (status, bytes).into_response();
         if let Some(content_type) = content_type {
             response.headers_mut().insert("content-type", content_type);

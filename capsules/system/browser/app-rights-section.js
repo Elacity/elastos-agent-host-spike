@@ -1,0 +1,71 @@
+const PATH = "/api/apps/system/app-rights";
+
+export function bindAppRights(document, fetchJson, shellHeaders) {
+  const section = document.querySelector("#app-rights");
+  const list = section.querySelector("#app-rights-list");
+  const status = section.querySelector("[role=status]");
+
+  function show({ apps }) {
+    list.replaceChildren(...apps.map(({ launch, app, rights }) => {
+      const row = document.createElement("div");
+      row.className = "pc2-group-row";
+      const name = document.createElement("div");
+      name.className = "pc2-card-label";
+      name.textContent = app;
+      row.append(name);
+      for (const right of rights) row.append(rightRow(launch, app, right));
+      if (!rights.length) row.append(text("This app has no rights that you approved."));
+      return row;
+    }));
+    section.hidden = false;
+    if (!apps.length) list.append(text("No app is open."));
+  }
+
+  function text(words) {
+    const line = document.createElement("div");
+    line.className = "pc2-card-sublabel";
+    line.textContent = words;
+    return line;
+  }
+
+  function rightRow(launch, app, right) {
+    const row = document.createElement("div");
+    row.className = "pc2-card-row";
+    const button = document.createElement("button");
+    button.className = "pc2-btn";
+    button.type = "button";
+    button.textContent = "Withdraw";
+    button.setAttribute("aria-label", `Withdraw: ${right.sentence}`);
+    button.onclick = async () => {
+      button.disabled = true;
+      status.textContent = "";
+      try {
+        show(await fetchJson(`${PATH}/withdraw`, {
+          method: "POST",
+          headers: shellHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify({ launch, right: right.id }),
+        }));
+        status.textContent = `${app} no longer has that right.`;
+      } catch (error) {
+        await load();
+        status.textContent = error.status === 404
+          ? "This app no longer has that right."
+          : error.status === 502
+            ? "The right is gone for messages. The app may still use it for other things until Home starts again."
+            : "Home could not take the right back. Try again.";
+      }
+    };
+    row.append(text(right.sentence), button);
+    return row;
+  }
+
+  async function load() {
+    try {
+      show(await fetchJson(PATH, { headers: shellHeaders() }));
+      status.textContent = "";
+    } catch {
+      section.hidden = true;
+    }
+  }
+  return load;
+}

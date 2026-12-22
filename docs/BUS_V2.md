@@ -98,9 +98,11 @@ and no file or right comes with it. In an installed Home, apps run in a process
 that has no contacts. It passes the two calls to Home through a private
 [door](../elastos/crates/elastos-server/src/api/home_door.rs), where Home checks
 the person, the app, the grant and the limits from its own record. Messages are
-available to apps that a person opens by their bundle, on macOS and Linux. No
-Home screen withdraws one of these grants from a running app. They end with the
-app, a sign-out or a Home lock.
+available to apps that a person opens by their bundle, on macOS and Linux. A
+person sees what each of these running apps may do in System, under Security,
+and takes a right back there. The next call is refused, an open wait ends, and
+the app has to ask again in Inbox. Every right also ends with the app, a sign-out
+or a Home lock.
 
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch

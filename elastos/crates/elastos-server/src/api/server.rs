@@ -153,8 +153,7 @@ pub(crate) fn shell_capability_routes(
         .route("/api/capability/grant", post(handlers::grant_request))
         .route("/api/capability/deny", post(handlers::deny_request))
         // Revoke endpoints. Home keeps its own record of what a person allowed
-        // an app it opened (`home_door`): a Home route that calls these for
-        // such an app must end that record too.
+        // an app it opened (`home_door`): `gateway_app_rights` ends both.
         .route("/api/capability/:id", delete(handlers::revoke_capability))
         .route(
             "/api/capability/revoke-all",

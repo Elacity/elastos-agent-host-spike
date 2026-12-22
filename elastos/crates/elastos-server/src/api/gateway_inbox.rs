@@ -672,6 +672,21 @@ pub(super) fn append_runtime_capability_notifications(
     }
 }
 
+/// What an app's right means, in the words of the card that asks for it.
+/// System shows an approved right in the same words.
+#[cfg(unix)]
+pub(super) fn app_right_sentence(app: &str, resource: &str, action: &str) -> String {
+    match resource {
+        "elastos://messaging/inbox/send" => {
+            format!("{app} wants to send messages to your contacts as you.")
+        }
+        "elastos://messaging/inbox/next_event" => {
+            format!("{app} wants to read messages that your contacts send to your apps.")
+        }
+        resource => format!("{app} requests {action} access to {resource}."),
+    }
+}
+
 #[cfg(unix)]
 fn card_request(request: &RuntimeCapabilityPendingRequest) -> super::super::home_door::Request<'_> {
     super::super::home_door::Request {
@@ -716,17 +731,7 @@ fn capability_request_body(
         use super::super::home_door::{show_card, Shown};
         match show_card(data_dir, principal_id, &card_request(request)) {
             Shown::Theirs(app) => {
-                return Some(match request.resource.as_str() {
-                    "elastos://messaging/inbox/send" => {
-                        format!("{app} wants to send messages to your contacts as you.")
-                    }
-                    "elastos://messaging/inbox/next_event" => {
-                        format!(
-                            "{app} wants to read messages that your contacts send to your apps."
-                        )
-                    }
-                    resource => format!("{app} requests {} access to {resource}.", request.action),
-                });
+                return Some(app_right_sentence(&app, &request.resource, &request.action));
             }
             Shown::Hidden => return None,
             Shown::Unknown => {}
@@ -1772,10 +1777,37 @@ fn sign_agent_grant(
     )
 }
 
-/// Withdraws a grant in the Runtime behind `coords`. Only agents use it. Home
-/// also remembers what a person allowed an app it opened, in `home_door`. A
-/// route that withdraws such an app's grant must end it there too, or the app
-/// keeps using messages: `home_door` has to learn that call first.
+/// Withdraws grants of an app in the Runtime that runs apps, each of them also
+/// when another fails. The caller has ended the right in `home_door` first.
+#[cfg(unix)]
+pub(super) async fn withdraw_app_grants(
+    data_dir: &std::path::Path,
+    request_ids: &[String],
+) -> anyhow::Result<()> {
+    let coords = load_live_runtime_coords(data_dir)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
+    let client = crate::tls_provider::reqwest_client_builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let shell = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
+    let mut withdrawn = Ok(());
+    for id in request_ids {
+        let answer = client
+            .delete(format!("{}/api/capability/{id}", coords.api_url))
+            .header(AUTHORIZATION, format!("Bearer {shell}"))
+            .send()
+            .await
+            .and_then(|answer| answer.error_for_status());
+        if let Err(error) = answer {
+            withdrawn = Err(error.into());
+        }
+    }
+    withdrawn
+}
+
+/// Withdraws an agent's grant in the Runtime behind `coords`. An app's right
+/// is also on record in `home_door`; `gateway_app_rights` withdraws both.
 async fn revoke_capability(coords: &crate::runtime_control::RuntimeCoords, request_id: &str) {
     let Ok(client) = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))

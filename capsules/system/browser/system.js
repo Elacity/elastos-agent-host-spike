@@ -10,6 +10,7 @@ import {
 import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 import { createHomeBackgroundImage } from "/apps/home/home-background-image.js?v=home-20261101d";
 import { bindWebAccess } from "./www-section.js";
+import { bindAppRights } from "./app-rights-section.js";
 import { bindAgents } from "./agents-section.js";
 
 const errorNode = document.querySelector(".system-error");
@@ -218,6 +219,9 @@ const backgroundImage = createHomeBackgroundImage({
 });
 
 const loadWebAccess = bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyStepUp);
+const loadAppRights = bindAppRights(document, fetchJson, shellHeaders);
+document.querySelector('.settings-sidebar-item[data-settings="security"]')
+  ?.addEventListener("click", () => loadAppRights());
 let loadAgents = () => {};
 configureUpdateNotice();
 boot().catch((error) => {

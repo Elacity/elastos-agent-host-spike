@@ -667,6 +667,23 @@ def messaging_must_be_pinned(home, bundle):
         f"refused, but not because of messaging: {why}"
 
 
+def take_right_back(home, app, sentence):
+    """What the Withdraw button in System does: the person's running apps, and one right less."""
+    path, system = "/api/apps/system/app-rights", home.open_app("system")
+    listed = home.app(path, token=system)
+    assert listed.status == 200, f"System does not show what the running apps may do: {listed}"
+    rows = [row for row in listed.json["apps"] if row["launch"] == app]
+    rights = [right["id"] for row in rows for right in row["rights"] if right["sentence"] == sentence]
+    assert len(rights) == 1, f"System does not show this right once, in the words of its card: {listed.json}"
+    change = {"launch": app, "right": rights[0]}
+    other = home.app(path + "/withdraw", change, token=home.open_app("inbox"))
+    assert other.status in (401, 403), f"another app than System could withdraw a right: {other}"
+    done = home.app(path + "/withdraw", change, token=system)
+    assert done.status == 200, f"the person cannot take the right back: {done}"
+    left = [right["id"] for row in done.json["apps"] for right in row["rights"]]
+    assert rights[0] not in left, f"the right is still shown: {done.json}"
+
+
 def messages_to_people(case):
     alice, bob = people_home(case, "alice"), people_home(case, "bob")
     join_homes(alice, bob)
@@ -748,6 +765,19 @@ def messages_to_people(case):
     assert set(answers.values()) == {"refused|rejected|this person is not one of your verified contacts"}, \
         f"not every unknown name gets the one same refusal: {answers}"
 
+    # Alice takes sending back from the running app. It can ask again, and she is asked again.
+    take_right_back(alice, sender.app, "people-chat wants to send messages to your contacts as you.")
+    reply = sender.type(f"send|{bob_did}|after the withdrawal")
+    assert reply.startswith("refused|no-capability|"), f"an app still sent after its right was withdrawn: {reply}"
+    approvals = len(alice.approved)
+    assert sender.type("ask|send") == "granted", "the owner allowed sending again, but the app did not get it"
+    assert len(alice.approved) == approvals + 1, "a withdrawn right came back without a new request in Inbox"
+    again = "after a new approval " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{again}")
+    assert reply.startswith("sent|"), f"a message after a new approval was not sent: {reply}"
+    got = receiver.type("next")
+    assert got == f"received|{reply[5:]}|{alice_did}|{again}", f"Bob's app got something else than the message after the new approval: {got}"
+
     # A message has a size limit, and an app attaches only what it may read itself.
     reply = sender.type(f"send large|{bob_did}")
     assert reply.startswith("refused|payload-too-large|"), f"a message over 32 KiB was not refused for its size: {reply}"
@@ -772,7 +802,7 @@ def messages_to_people(case):
     got = receiver.type("next")
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
     return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; an attachment the app may read arrives; every name that "
-            "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
+            "is no verified contact gets the same refusal, also after a contact is removed; a person takes a right back from a running app in System, and the app must ask again; an app that was not allowed, "
             "did not declare or did not pin messaging is refused, and so are the generic call for messages, one that opens its own connection, a message that is too "
             "large, and an attachment the app may not read")
 

@@ -290,6 +290,8 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     approve(root.path(), true);
     let stager = stager(root.path()).await;
     let cid = stage(&stager, root.path(), "owner-resident", true).await;
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let _door = crate::api::home_door::host(root.path(), registry);
     let app = gateway_router(test_state(root.path()));
     // The front door rejects frame provenance before the JSON extractor.
     let opaque = app
@@ -385,6 +387,39 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     assert_eq!(event["signer_did"], did(&key(139).verifying_key()));
     assert_eq!(event["owner"], owner.principal_id);
     assert_eq!(event["session_id"], id);
+
+    // System shows this open app to its person. Only System may, and a right
+    // that the app does not have cannot be withdrawn.
+    let rights = "/api/apps/system/app-rights";
+    let ask = |path: String, token: &str, body: Option<Value>| {
+        let request = test_browser_request("localhost:61180", "null")
+            .method(if body.is_some() { "POST" } else { "GET" })
+            .uri(path)
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-elastos-home-token", token)
+            .body(Body::from(
+                body.map(|body| body.to_string()).unwrap_or_default(),
+            ))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    let shown = ask(rights.into(), &owner.system_token, None).await.unwrap();
+    assert_eq!(shown.status(), StatusCode::OK);
+    let shown = axum::body::to_bytes(shown.into_body(), 4096).await.unwrap();
+    let shown: Value = serde_json::from_slice(&shown).unwrap();
+    let open = json!({"launch": id, "app": "owner-resident", "rights": []});
+    assert_eq!(shown, json!({"apps": [open]}));
+    let withdraw = format!("{rights}/withdraw");
+    let none = json!({"launch": id, "right": "never approved"});
+    for (token, expected) in [
+        (&owner.system_token, StatusCode::NOT_FOUND),
+        (&owner.people_token, StatusCode::FORBIDDEN),
+    ] {
+        let answer = ask(withdraw.clone(), token, Some(none.clone()))
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), expected);
+    }
 
     // The exported CLI grant reaches this same owner route.
     let cli = owner_cli_home_launch_grant(root.path(), &owner);

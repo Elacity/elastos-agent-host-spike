@@ -62,6 +62,9 @@ pub(crate) use gateway_browser::gateway_browser_operator::{
 pub(crate) use gateway_browser::gateway_browser_remote::invoke as invoke_remote_browser_engine;
 pub(crate) use gateway_browser::gateway_browser_remote::provider_transport_ready as browser_remote_provider_transport_ready;
 pub(crate) use gateway_browser_internet::{legacy_browser_exit_enabled, BrowserInternetService};
+#[cfg(unix)]
+#[path = "gateway_app_rights.rs"]
+mod gateway_app_rights;
 #[path = "gateway_capsule_catalog.rs"]
 mod gateway_capsule_catalog;
 #[path = "gateway_collaboration_presence.rs"]
@@ -1260,6 +1263,20 @@ fn gateway_routes(
             "/api/apps/system/community/presence",
             get(system_community_presence_get).post(system_community_presence_update),
         )
+        .route("/api/apps/system/app-rights", {
+            #[cfg(unix)]
+            let route = get(gateway_app_rights::read);
+            #[cfg(not(unix))]
+            let route = get(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
+        .route("/api/apps/system/app-rights/withdraw", {
+            #[cfg(unix)]
+            let route = post(gateway_app_rights::withdraw).layer(DefaultBodyLimit::max(1024));
+            #[cfg(not(unix))]
+            let route = post(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
         .route("/api/apps/system/www-policy", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let route = get(gateway_home_system_www::read)

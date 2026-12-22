@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { bindAppRights } from "../capsules/system/browser/app-rights-section.js";
+
+function element() {
+  const children = [];
+  return {
+    children, append: (...nodes) => children.push(...nodes),
+    replaceChildren: (...nodes) => { children.splice(0, children.length, ...nodes); },
+    setAttribute(name, value) { this[name] = value; },
+  };
+}
+
+function panel(replies) {
+  const list = element(), status = {};
+  const section = { hidden: true, querySelector: key => key === "[role=status]" ? status : list };
+  const document = { querySelector: () => section, createElement: element };
+  const calls = [];
+  const load = bindAppRights(document, async (path, init) => {
+    assert.equal(init.headers["x-elastos-home-token"], "system");
+    calls.push([path, init.method ?? "GET", init.body && JSON.parse(init.body)]);
+    const reply = replies.shift();
+    if (reply.status) throw Object.assign(new Error(), reply);
+    return reply;
+  }, extra => ({ ...extra, "x-elastos-home-token": "system" }));
+  const words = node => [node.textContent, ...(node.children ?? []).flatMap(words)].filter(Boolean);
+  const buttons = node => node.onclick ? [node] : (node.children ?? []).flatMap(buttons);
+  return { section, list, status, calls, load, words: () => words(list), buttons: () => buttons(list) };
+}
+
+const sentence = "Chat wants to send messages to your contacts as you.";
+const open = rights => ({ apps: [{ launch: "l-1", app: "Chat", rights }] });
+const right = { id: "r-1", sentence };
+
+test("each open app is shown with its rights, and one press takes a right back", async () => {
+  const view = panel([open([right]), open([])]);
+  await view.load();
+  assert.equal(view.section.hidden, false);
+  assert.deepEqual(view.words(), ["Chat", sentence, "Withdraw"]);
+  const [withdraw] = view.buttons();
+  assert.equal(withdraw["aria-label"], `Withdraw: ${sentence}`);
+  await withdraw.onclick();
+  assert.deepEqual(view.calls[1], ["/api/apps/system/app-rights/withdraw", "POST", { launch: "l-1", right: "r-1" }]);
+  assert.deepEqual(view.words(), ["Chat", "This app has no rights that you approved."]);
+  assert.equal(view.status.textContent, "Chat no longer has that right.");
+});
+
+test("no open app, and a name with markup stays text", async () => {
+  const view = panel([{ apps: [] }, open([{ id: "r-1", sentence: "<b>x</b>" }])]);
+  await view.load();
+  assert.deepEqual(view.words(), ["No app is open."]);
+  await view.load();
+  assert.deepEqual(view.words(), ["Chat", "<b>x</b>", "Withdraw"]);
+});
+
+test("a withdrawal that did not fully work says so and shows what is true now", async () => {
+  for (const [status, words] of [[502, /gone for messages/], [404, /no longer has that right/], [500, /Try again/]]) {
+    const view = panel([open([right]), { status }, open(status === 500 ? [right] : [])]);
+    await view.load();
+    await view.buttons()[0].onclick();
+    assert.match(view.status.textContent, words);
+    assert.equal(view.calls.length, 3);
+    assert.equal(view.buttons().length, status === 500 ? 1 : 0);
+  }
+});
+
+test("the part stays hidden when Home cannot answer", async () => {
+  const view = panel([{ status: 501 }]);
+  await view.load();
+  assert.equal(view.section.hidden, true);
+});
