@@ -922,7 +922,8 @@ def messages_to_people(case):
 
     # The same button takes back a file that has nothing to do with messages, and what the app may attach.
     note = "a note of this Home " + os.urandom(8).hex()
-    file = alice.data / NOTE.removeprefix("localhost://")
+    apps_home = alice.data / "managed-runtimes/home/home" / alice.data.relative_to(alice.folder)  # of the process that runs apps
+    file = apps_home / NOTE.removeprefix("localhost://")
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text(note)
     assert sender.type(f"ask to read|{NOTE}") == "granted", "the owner allowed the file, but the app did not get it"
