@@ -1319,6 +1319,7 @@ pub fn verify_installed_component_start(
 /// `None` for a source Home in `dev_mode` without a release. It does not read
 /// the program: the caller pins this digest, and the start checks it on the
 /// very bytes it runs.
+#[cfg(unix)]
 pub(crate) fn installed_component_digest(
     data_dir: &Path,
     name: &str,
