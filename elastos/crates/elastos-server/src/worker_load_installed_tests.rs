@@ -328,22 +328,48 @@ async fn worker_refuses_empty_or_oversized_components_before_launch() {
     }
 }
 
+/// The `count` processes that are new since `before`. A surplus is named.
+pub(crate) fn new_children(before: &std::collections::HashSet<u32>, count: usize) -> Vec<u32> {
+    let new: Vec<_> = children().difference(before).copied().collect();
+    if new.len() != count {
+        let listed = Command::new("ps")
+            .args(["-axwwo", "pid=,ppid=,etime=,stat=,command="])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        let own = |line: &&str| {
+            let pid = line.split_whitespace().next().unwrap();
+            new.iter().any(|new| new.to_string() == pid)
+        };
+        let named: Vec<_> = listed.lines().filter(own).collect();
+        panic!("{count} expected, {new:?}: {named:#?}");
+    }
+    new
+}
+
+/// The live processes this one started, and those it has not reaped. One that is
+/// already ending (state E) is left out: `ps` lists a test helper of this
+/// program for a moment after it was waited for.
 pub(crate) fn children() -> std::collections::HashSet<u32> {
     let mut ps = Command::new("ps");
-    ps.args(["-axo", "pid=,ppid="])
+    ps.args(["-axo", "pid=,ppid=,stat="])
         .stdout(std::process::Stdio::piped());
     let probe = ps.spawn().unwrap();
     let id = probe.id();
     let output = probe.wait_with_output().unwrap();
     assert!(output.status.success());
-    let rows = String::from_utf8(output.stdout).unwrap();
-    rows.lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace().map(|s| s.parse::<u32>().unwrap());
-            let pid = fields.next()?;
-            (pid != id && fields.next()? == std::process::id()).then_some(pid)
-        })
-        .collect()
+    let mut found = std::collections::HashSet::new();
+    for line in String::from_utf8(output.stdout).unwrap().lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [pid, parent, state] = fields[..] else {
+            panic!("a process line of three fields: {line:?}");
+        };
+        let (pid, parent): (u32, u32) = (pid.parse().unwrap(), parent.parse().unwrap());
+        if pid != id && parent == std::process::id() && !state.contains('E') {
+            found.insert(pid);
+        }
+    }
+    found
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -461,8 +487,7 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
             assert_eq!(take_worker_transfers().len(), 1);
         } else {
             let mut activation = start.await?;
-            let live: Vec<_> = children().difference(&before).copied().collect();
-            assert_eq!(live.len(), 1);
+            let live = new_children(&before, 1);
             assert_eq!(take_worker_transfers(), live);
             assert_eq!(provider.status(&handle).await?, CapsuleStatus::Running);
             let result = provider.stop_resident(&handle).await;

@@ -11135,7 +11135,7 @@ mod tests {
             let started = Instant::now();
             provider.start(&handle).await.unwrap();
             let ending = invoke_ending(&provider, &handle).await;
-            assert!(ending.contains("Denied(\"the grant is"), "{ending}");
+            assert!(ending.contains("the grant is closed"), "{ending}");
             assert!(started.elapsed() < V2_HOST_DEADLINE, "{ending}");
         }
     }
