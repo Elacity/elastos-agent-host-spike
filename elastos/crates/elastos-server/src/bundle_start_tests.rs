@@ -13842,6 +13842,26 @@ async fn a_slow_start_gives_way_to_an_update_and_a_removal() -> anyhow::Result<(
         let rows = home.runtime.list_capsules().await;
         assert!(rows.iter().all(|row| row.ended_at.is_some()), "{rows:?}");
     }
+
+    // An app that is not installed starts slowly. Meanwhile the very same files
+    // are installed as another publisher's app, so this copy does not open.
+    let other = key(165);
+    home.trust(&[&publisher, &other]).await;
+    let last = stage_notes(&home, &publisher, "0.3.0", &["read"]).await;
+    let held = turn.clone().lock_owned().await;
+    let waiting = Arc::strong_count(&turn);
+    let slow = tokio::spawn(start(&last));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while Arc::strong_count(&turn) == waiting {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert_eq!(stage_notes(&home, &other, "0.3.0", &["read"]).await, last);
+    install_or_update_staged_app(&home.runtime, &data, &last).await?;
+    drop(held);
+    let refused = slow.await?.unwrap_err();
+    assert_eq!(refused.code(), "bundle_publisher_changed", "{refused}");
     Ok(())
 }
 

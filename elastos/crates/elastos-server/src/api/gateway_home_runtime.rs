@@ -949,12 +949,16 @@ fn runtime_launch_response(
     text: &str,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     if status == StatusCode::FORBIDDEN {
-        if let Some(error) = serde_json::from_str::<serde_json::Value>(text)
-            .ok()
-            .filter(|error| error["code"] == "bundle_revoked")
-        {
+        // The owner reads these two causes. Home knows the first one by name.
+        let error = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+        let told = match error["code"].as_str() {
+            Some("bundle_revoked") => Some("bundle_revoked"),
+            Some("bundle_publisher_changed") => Some("failed"),
+            _ => None,
+        };
+        if let Some(status) = told {
             return Ok(GatewayRuntimeLaunchOutcome {
-                status: "bundle_revoked".into(),
+                status: status.into(),
                 capsule_id: None,
                 detail: error["error"].as_str().map(str::to_owned),
             });

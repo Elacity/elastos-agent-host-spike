@@ -834,10 +834,38 @@ async fn another_publisher_cannot_take_over_an_installed_app() -> Result<()> {
     let first = fs::read(&stored)?;
     fs::write(&stored, fs::read(&sig)?)?;
     let refused = rt.start_resident_by_bundle(data, cid, user()).await;
+    let refused = refused.unwrap_err();
     assert_eq!(
-        refused.unwrap_err(),
-        BundleRefusal::InstalledFromAnotherPublisher
+        refused,
+        BundleRefusal::PublisherChanged(key.fingerprint().into())
     );
+    let told = refused.to_string();
+    assert!(
+        told.contains("Get the app again from the publisher"),
+        "{told}"
+    );
+    assert!(
+        !told.contains("emove"),
+        "that would hide the saved data: {told}"
+    );
+    // Home shows the owner this cause.
+    let (app, shell, _, _) = server(&rt, data, None).await;
+    let reply = APP_RUNTIME.scope((app, shell), open(data)).await?;
+    assert_eq!(reply["code"], "runtime_launch_failed", "{reply}");
+    let detail = reply["message"].as_str().unwrap();
+    assert!(
+        told.ends_with(detail) && detail.contains(key.fingerprint()),
+        "{reply}"
+    );
+    // And the other publisher's copy is not installed beside the first.
+    let beside = install_or_update_staged_app(&rt, data, cid)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        beside.downcast_ref(),
+        Some(&BundleRefusal::InstalledFromAnotherPublisher)
+    );
+    assert_eq!(list_installed_apps(data)?.len(), 1);
     fs::write(&stored, first)?;
 
     // Once the app is removed, the files are free for the other publisher.
@@ -852,6 +880,82 @@ async fn another_publisher_cannot_take_over_an_installed_app() -> Result<()> {
     end_removal(data, &removal)?;
     let staged = stage_bundle(&rt, data, &files, &sig).await?;
     assert_eq!(staged.signer_did, signed.signer_did);
+    Ok(())
+}
+
+/// Storing files and installing them can overlap. Whatever comes first, the
+/// list and the stored signature name the same publisher, and the app opens.
+#[tokio::test]
+async fn overlapping_store_and_install_leave_an_app_that_opens() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, _, _) = homes(remote, data).await?;
+    let old = publish(remote, "0.1.0", false)?;
+    install(data, &rt, remote, &old).await?;
+    let opens = async |expected: &str| -> Result<()> {
+        let app = list_installed_apps(data)?.remove(0);
+        assert_eq!(
+            (app.active_cid.as_str(), app.publisher_did.as_str()),
+            (expected, key.did())
+        );
+        let who = Some(BridgePrincipal::for_test("person:local:notes"));
+        let (copy, accepted) = rt.start_resident_by_bundle(data, expected, who).await?;
+        assert_eq!(accepted.signer_did, key.did());
+        rt.stop_capsule_by_id(copy.id.as_str()).await?;
+        Ok(())
+    };
+    // The same files, signed by their publisher and by this Home's own key.
+    let signed = |version: &str| -> Result<(String, [std::path::PathBuf; 2])> {
+        let entry = publish(remote, version, false)?;
+        let theirs = data.join(format!("{version}.first.json"));
+        fs::write(&theirs, &entry.bundle_signature_json)?;
+        let other = data.join(format!("{version}.other.json"));
+        crate::publisher_key::sign_bundle(data, &remote.join(version), Some(&other))?;
+        Ok((entry.bundle_cid, [theirs, other]))
+    };
+
+    // The other signature arrives after the update was checked and before it is
+    // written down. The update is refused, and the old version still opens.
+    let (next, [theirs, other]) = signed("0.2.0")?;
+    let files = remote.join("0.2.0");
+    stage_bundle(&rt, data, &files, &theirs).await?;
+    let checked = rt.admit_app_install(data, &next).await?;
+    stage_bundle(&rt, data, &files, &other).await?;
+    let request = crate::app_install::Request::Owner(None);
+    let refused = install_admitted(data, &next, checked, request).await;
+    let refused = refused.unwrap_err();
+    assert!(
+        matches!(
+            refused.downcast_ref(),
+            Some(BundleRefusal::PublisherChanged(_))
+        ),
+        "{refused:#}"
+    );
+    opens(&old.bundle_cid).await?;
+    // From its own publisher again, the update goes through.
+    stage_bundle(&rt, data, &files, &theirs).await?;
+    install_or_update_staged_app(&rt, data, &next).await?;
+    opens(&next).await?;
+
+    // Both at the same time, again and again.
+    let mut active = next;
+    for minor in 3..9 {
+        let version = format!("0.{minor}.0");
+        let (cid, [theirs, other]) = signed(&version)?;
+        let files = remote.join(&version);
+        stage_bundle(&rt, data, &files, &theirs).await?;
+        let (installed, stored) = tokio::join!(
+            install_or_update_staged_app(&rt, data, &cid),
+            stage_bundle(&rt, data, &files, &other),
+        );
+        assert!(installed.is_err() || stored.is_err(), "both went through");
+        if installed.is_ok() {
+            active = cid;
+        }
+        opens(&active).await?;
+    }
     Ok(())
 }
 
@@ -967,6 +1071,15 @@ async fn a_start_from_the_staged_folder_is_held_like_any_other() -> Result<()> {
     assert!(still.ended_at.is_none(), "the copy to join is gone");
     let refused = start(&newer).await.unwrap_err().to_string();
     assert!(refused.contains("bundle_not_active_version"), "{refused}");
+
+    // The list says these files are the app of the first publisher. Stored
+    // under the other signature they do not start from their folder either.
+    let list = dir.join("ElastOS/System/Auth/installed-apps.json");
+    let mut text: Value = serde_json::from_slice(&fs::read(&list)?)?;
+    text["apps"][0]["active_cid"] = first.as_str().into();
+    fs::write(&list, text.to_string())?;
+    let refused = start(&first).await.unwrap_err().to_string();
+    assert!(refused.contains("bundle_publisher_changed"), "{refused}");
     Ok(())
 }
 

@@ -1386,7 +1386,7 @@ fn lifecycle(data: &Path) -> Arc<Mutex<Vec<ProviderHost>>> {
         .clone()
 }
 
-type ProviderLifecycle = (
+pub(crate) type ProviderLifecycle = (
     // Tuple fields drop in order: release the file before waking a mutex waiter.
     Option<crate::host_lock::FileLock>,
     tokio::sync::OwnedMutexGuard<Vec<ProviderHost>>,

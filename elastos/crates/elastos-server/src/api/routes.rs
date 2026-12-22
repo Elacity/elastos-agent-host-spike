@@ -674,6 +674,9 @@ pub async fn launch_capsule(
                 BundleRefusal::Revoked { reason, .. } => (StatusCode::FORBIDDEN, serde_json::json!({
                     "code":"bundle_revoked", "error": format!("Revoked by publisher: {reason}")
                 }).to_string()),
+                BundleRefusal::PublisherChanged(key) => (StatusCode::FORBIDDEN, serde_json::json!({
+                    "code":"bundle_publisher_changed", "error": crate::bundle_admission::publisher_changed(key)
+                }).to_string()),
                 _ => (StatusCode::BAD_REQUEST, error.code().to_owned()),
             }
             })?;
