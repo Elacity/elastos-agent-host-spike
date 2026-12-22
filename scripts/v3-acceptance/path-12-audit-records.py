@@ -213,14 +213,16 @@ def reviewed(home):
     judges, area = {}, None
     for line in text.splitlines():
         if line.startswith("    ") and area:
-            judges[area] += " judged it " in line
+            if " judged it " in line:
+                judges[area].add(line.split()[0])
         elif line.startswith("  ") and line.endswith(" files"):
             area = line.split(":")[0].strip()
-            judges[area] = 0
+            judges[area] = set()
     assert set(judges) == set(AREAS), f"the review names other areas: {sorted(judges)}"
-    few = [area for area in AREAS if judges[area] < 2]
+    few = [area for area in AREAS if len(judges[area]) < 2]
     assert not few, f"fewer than two families judged {few}"
     assert "Not covered: messages between Homes." in text, "the review does not say what it leaves out"
+    assert "Trusted files in no area, by reason:" in text, "the review does not name the trusted files it leaves out"
 
 
 def changed_review(home):

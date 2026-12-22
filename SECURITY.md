@@ -241,7 +241,9 @@ verifies only when no Critical or High finding is listed below, and when the
 person who signed it accepted every listed finding by name. It covers six areas:
 admission, confinement, the embedded loader, the secure storage area, paid
 content, and sign-in with sessions, permissions and updates. It does not cover
-messages between Homes.
+messages between Homes. It also leaves out 85 trusted files that the scope lists
+as `outside`, each with a reason; the largest group is what an app may do while
+it runs. The command shows these reasons before a person signs.
 
 ## Open Findings
 

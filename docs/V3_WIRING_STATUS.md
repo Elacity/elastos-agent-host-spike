@@ -101,7 +101,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | CC-1 signs a bundle CID with the publisher key | wired `sign_bundle` at `elastos/crates/elastos-server/src/trust_cmd.rs:60` | Yes |
 | KIT-1 and KIT-2 scaffold the guest SDK and sign embedded records in a reproducible build | not yet wired — the builder uses the single Bus v2 WIT file at `build_cmd.rs:15` and signs only the bundle in a separate command (U17) | No. The guest SDK, builder image and module record crate are separate. |
 | CC-1 serves the embedded preview through `dev_loader_router` | not yet wired — the CLI has no preview server to mount the router (U18) | Yes for the loader at `dev_loader.rs:48,99` via `lib.rs:93` |
-| SEC-AUD verifies a signed internal review with `verify_signed_audit_record` | wired `verify_signed_audit_record` at `elastos/crates/elastos-server/src/security_cmd.rs:310` | Yes. `elastos security verify-audit` runs it. No signed review exists yet. |
+| SEC-AUD verifies a signed internal review with `verify_signed_audit_record` | wired `verify_signed_audit_record` at `elastos/crates/elastos-server/src/security_cmd.rs:320` | Yes. `elastos security verify-audit` runs it. No signed review exists yet. |
 
 PERF-1 measures performance (`scripts/perf1-gate.py`), E2E-1 records journeys
 (`scripts/lib/e2e-journey-common.mjs`), and DEMO-RONG checks release claims

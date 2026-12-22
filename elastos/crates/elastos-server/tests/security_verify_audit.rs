@@ -155,10 +155,12 @@ fn verify_audit_accepts_valid_fixture_and_boundary_inputs() {
         "Custodian-signed internal AI security review",
         fx.custodian_did.as_str(),
         SCHEMA,
-        "  sign-in-and-updates: 67 files",
+        "  sign-in-and-updates: 75 files",
         "    codex judged it (wrote 0 %)",
         COMMIT,
-        "Not covered: messages between Homes",
+        "Not covered: messages between Homes.",
+        "Trusted files in no area, by reason:",
+        "  what an app is and may do while it runs: ",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?}: {stdout}");
     }
@@ -497,6 +499,8 @@ fn a_person_signs_a_review_only_after_reading_it() {
         "    gemini judged it (wrote 0 %)",
         "Asked, but declined to review: glm",
         "Not covered: messages between Homes.",
+        "Trusted files in no area, by reason:",
+        "  what an app is and may do while it runs: ",
         "review by 4 AI families",
         "Findings that stay open (1):",
         "Low: Slow requests (followed up in #86)",
@@ -507,10 +511,11 @@ fn a_person_signs_a_review_only_after_reading_it() {
         assert!(screen.contains(shown), "missing {shown:?}: {screen}");
     }
     let pin = [fx.custodian_did.as_str()];
-    ok(
+    let shown = ok(
         &fx.run(&signed, Some(&fx.repo), &pin, None),
         "signed by a person",
     );
+    assert!(shown.contains("Asked, but declined to review: glm"));
     // A signed review is never replaced.
     let before = fs::read(&signed).unwrap();
     let (ended, _) = sign_in_terminal(&fx, &draft, &key, "SIGN");

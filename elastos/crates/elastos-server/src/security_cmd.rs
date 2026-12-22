@@ -176,7 +176,10 @@ fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Who read and who judged each area, who declined, and what no area contains.
-fn who_reviewed(record: &elastos_server::audit_record::SecurityAuditRecordV1) -> String {
+fn who_reviewed(
+    record: &elastos_server::audit_record::SecurityAuditRecordV1,
+    outside: &[(String, usize)],
+) -> String {
     use std::fmt::Write as _;
     let mut text = String::new();
     if !record.declined.is_empty() {
@@ -202,11 +205,18 @@ fn who_reviewed(record: &elastos_server::audit_record::SecurityAuditRecordV1) ->
         "Not covered: {}.",
         elastos_server::audit_record::NOT_COVERED
     );
+    text.push_str("Trusted files in no area, by reason:\n");
+    for (reason, files) in outside {
+        let _ = writeln!(text, "  {reason}: {files}");
+    }
     text
 }
 
 /// The review in plain words, as the person who signs it reads it.
-fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) -> String {
+fn review_summary(
+    record: &elastos_server::audit_record::SecurityAuditRecordV1,
+    outside: &[(String, usize)],
+) -> String {
     use std::fmt::Write as _;
     let mut text = format!(
         "You are about to sign the internal security review of ElastOS.\n\n\
@@ -216,7 +226,7 @@ fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) 
     for r in &record.reviewers {
         let _ = writeln!(text, "  {} ({}): {}", r.family, r.model, r.report_path);
     }
-    text.push_str(&who_reviewed(record));
+    text.push_str(&who_reviewed(record, outside));
     let (open, fixed): (Vec<_>, Vec<_>) = record
         .findings
         .iter()
@@ -261,7 +271,7 @@ fn run_sign_review(file: &Path, repo: &Path, key: PathBuf, out: &Path) -> anyhow
         .map_err(|error| anyhow::anyhow!("Nothing was signed. {error}."))?;
     print!(
         "{}\nType SIGN to sign it. Anything else stops: ",
-        review_summary(&record)
+        review_summary(&record, &elastos_server::audit_record::outside(repo)?)
     );
     std::io::stdout().flush()?;
     let mut answer = String::new();
@@ -308,6 +318,7 @@ fn run_verify_audit(file: &Path, repo: &Path, custodians: &[String]) -> anyhow::
     let bytes = read_envelope_file(file)?;
     let pins: Vec<&str> = custodians.iter().map(String::as_str).collect();
     let record = elastos_server::audit_record::verify_signed_audit_record(&bytes, &pins, repo)?;
+    let outside = elastos_server::audit_record::outside(repo)?;
     print!(
         "Verified: Custodian-signed internal AI security review\n\
          \x20 Schema:    {}\n\
@@ -318,7 +329,7 @@ fn run_verify_audit(file: &Path, repo: &Path, custodians: &[String]) -> anyhow::
         record.commit,
         record.human_signoff.custodian_did,
         record.findings.len(),
-        who_reviewed(&record),
+        who_reviewed(&record, &outside),
     );
     Ok(())
 }

@@ -1857,6 +1857,7 @@ mod tests {
         for error in [
             mgr.revoke_all("test").unwrap_err(),
             mgr.store.persist().await.unwrap_err(),
+            mgr.store.revoke_token(TokenId::new()).await.unwrap_err(),
         ] {
             assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         }

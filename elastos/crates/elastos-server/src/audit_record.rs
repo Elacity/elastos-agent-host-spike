@@ -4,7 +4,13 @@ use ed25519_dalek::SigningKey;
 use elastos_identity::decode_did_key_public;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fmt, fs::File, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    fs::File,
+    io::Read,
+    path::Path,
+};
 
 const DOMAIN: &str = "elastos.security-audit.v1";
 const SCHEMA: &str = "elastos.security-audit.record/v1";
@@ -26,7 +32,7 @@ const SCOPE: &str = "docs/security-audit/SCOPE.json";
 const TRUSTED: &str = "elastos/trusted-code.json";
 /// The digest of the file lists in SCOPE.json, sorted, in the order of [`SURFACES`].
 /// Only a deliberate change here can take a file out of the review.
-const REVIEWED: &str = "1beb1b1054648f02262308851fdd4133f83aa3561ad9baaaa7f2c858c7d5c2df";
+const REVIEWED: &str = "658f7a58ef3b53585a29ffa7a403145106c4d26f0ff29c0ff982a3284eab61a1";
 /// Decision files that trusted-code.json cannot list, because they use `include!`.
 const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -434,7 +440,13 @@ struct Scope {
     enclave_wipe: Vec<String>,
     paid_proof: Vec<String>,
     sign_in_and_updates: Vec<String>,
+    /// Trusted files that belong to no surface, each named under its reason.
+    outside: Outside,
 }
+
+type Outside = BTreeMap<String, Vec<String>>;
+/// The sorted files of each surface, and the trusted files outside of them by reason.
+type ScopeLists = ([Vec<String>; 6], Outside);
 
 #[derive(Deserialize)]
 struct Trusted {
@@ -607,12 +619,13 @@ fn find_tests(path: &str, mut text: &str, missing: &mut HashSet<&str>) {
 }
 
 /// The files each surface must cover, in the order of [`SURFACES`]. A trusted-code
-/// file that belongs to a surface but is not listed there is refused.
+/// file that belongs to a surface but is not listed there is refused, and so is one
+/// that stands neither in a surface nor in the list of files outside.
 fn coverage(
     root: &Path,
     manifest: &[u8],
     inventory: &[u8],
-) -> Result<[Vec<String>; 6], AuditRecordError> {
+) -> Result<ScopeLists, AuditRecordError> {
     let object = |bytes: &[u8]| bytes.trim_ascii_start().starts_with(b"{");
     require(object(manifest), "Expected a scope object")?;
     require(object(inventory), "Expected a trusted code object")?;
@@ -638,6 +651,8 @@ fn coverage(
     let prefixes: [&str; 6] = [
         "bundle-identity runtime/src/signature/ server/src/bundle_admission
          server/src/release_closure server/src/installed_release server/src/provider_install
+         server/src/bundle_revocation server/src/api/gateway_home_publisher_trust
+         server/src/provider_claims server/src/stage_cmd
          server/src/agent_admission server/src/runtime.rs server/src/loader_census",
         "runtime/src/provider/ provider-fence/ component-worker/ common/src/worker_load
          compute/src/providers/component/worker.rs server/src/server_infra
@@ -647,11 +662,14 @@ fn coverage(
         "protected-content- server/src/protected_content_ server/src/access_gate
          server/src/runtime.rs",
         "identity/ auth/ runtime/src/capability/ runtime/src/session/ runtime/src/auth
-         server/src/auth server/src/home_audit server/src/crypto server/src/signature_envelope
+         server/src/auth server/src/home_audit server/src/audit_record server/src/crypto server/src/signature_envelope
          server/src/update server/src/api/auth_ server/src/api/middleware
          server/src/api/gateway_passkey_ server/src/api/gateway_wallet_signin
          server/src/api/gateway_walletconnect server/src/api/routes.rs
-         server/src/capsule_record server/src/setup.rs
+         server/src/capsule_record server/src/setup.rs common/src/localhost.rs
+         server/src/provider_resource server/src/resource_bridge
+         server/src/api/gateway_home_system.rs server/src/api/handlers/provider
+         server/src/api/handlers/storage server/src/api/handlers/namespace
          server/src/api/home_lock_gateway server/src/api/gateway_home_token
          server/src/api/gateway_home_cli_mint server/src/api/gateway_frontdoor
          server/src/api/gateway_home_update server/src/api/handlers/capability
@@ -685,10 +703,33 @@ fn coverage(
             "Missing admission decision file",
         )?;
     }
-    Ok(groups)
+    let mut outside = scope.outside;
+    outside.values_mut().for_each(|files| files.sort_unstable());
+    let mut named: Vec<&String> = outside.values().flatten().collect();
+    named.sort_unstable();
+    let mut left_over: Vec<&String> = trusted.files.iter().collect();
+    left_over.retain(|file| !groups.iter().any(|paths| paths.binary_search(file).is_ok()));
+    left_over.sort_unstable();
+    require(
+        left_over == named,
+        "A trusted file has no place in the scope",
+    )?;
+    Ok((groups, outside))
 }
 
-fn scope_digest(scope: &[Vec<String>; 6]) -> String {
+/// How many trusted files stand in no surface, by reason. For a checked record these
+/// are the lists that this program carries.
+pub fn outside(root: &Path) -> Result<Vec<(String, usize)>, AuditRecordError> {
+    let lists = coverage(root, &read(root, SCOPE)?.bytes, &read(root, TRUSTED)?.bytes)?;
+    require(
+        scope_digest(&lists) == REVIEWED,
+        "Audit scope membership changed",
+    )?;
+    let rows = lists.1.into_iter();
+    Ok(rows.map(|(reason, files)| (reason, files.len())).collect())
+}
+
+fn scope_digest(scope: &ScopeLists) -> String {
     let lists = serde_json::to_vec(scope).unwrap_or_default();
     hex::encode(Sha256::digest(lists))
 }
@@ -772,7 +813,8 @@ fn check_record(
             "Reviewers share a report file",
         )?;
         require(report.digest() == r.report_sha256, "Report digest mismatch")?;
-        let text = String::from_utf8_lossy(&report.bytes);
+        let text = std::str::from_utf8(&report.bytes)
+            .map_err(|_| AuditRecordError("A report is not text"))?;
         let title = format!("# SEC-AUD / {}", r.family);
         let own = text.lines().next() == Some(title.as_str());
         require(own, "A report belongs to another family")?;
@@ -814,7 +856,7 @@ fn check_record(
         signed.sort_unstable();
         let expected = SURFACES
             .iter()
-            .zip(&scope)
+            .zip(&scope.0)
             .find(|(name, _)| **name == s.name);
         let same = expected.is_some_and(|(_, paths)| signed.iter().eq(paths.iter()));
         require(same, "Audited files differ from the audit scope")?;
@@ -911,7 +953,9 @@ mod tests {
         let read =
             SURFACES.map(|name| json!({"surface":name,"written_percent":0,"repaired":false}));
         let scope = SURFACES.map(|name| (name.to_string(), json!(paths)));
-        fs::write(root.join(SCOPE), Value::from_iter(scope).to_string()).unwrap();
+        let mut scope = Value::from_iter(scope);
+        scope["outside"] = json!({});
+        fs::write(root.join(SCOPE), scope.to_string()).unwrap();
         let trusted = json!({"schema":"elastos.trusted-code/v1","files":[path]});
         fs::write(root.join(TRUSTED), trusted.to_string()).unwrap();
         let reviewers = ["gemini", "codex", "grok", "deepseek"].map(|family| {
@@ -1682,6 +1726,40 @@ mod scope_tests {
                 reject(&row, &trusted, reason);
             }
         }
+    }
+
+    #[test]
+    fn every_trusted_file_has_a_place() {
+        let (scope, trusted) = lists();
+        let refusal = "A trusted file has no place in the scope";
+        let reasons = scope["outside"].as_object().unwrap();
+        assert!(!reasons.is_empty());
+        for reason in reasons.keys() {
+            let change = |edit: fn(&mut Vec<Value>)| {
+                let mut row = scope.clone();
+                edit(row["outside"][reason].as_array_mut().unwrap());
+                reject(&row, &trusted, refusal);
+            };
+            change(|files| drop(files.pop()));
+            // No file twice, and none that is not trusted or that a surface covers.
+            change(|files| files.push(files[0].clone()));
+            change(|files| files.push(json!("README.md")));
+            change(|files| {
+                files.push(json!(
+                    "elastos/crates/elastos-server/src/bundle_admission.rs"
+                ))
+            });
+            let mut renamed = scope.clone();
+            let files = renamed["outside"].as_object_mut().unwrap().remove(reason);
+            renamed["outside"]["another reason"] = files.unwrap();
+            reject(&renamed, &trusted, "Audit scope membership changed");
+        }
+        let mut trusted = trusted;
+        trusted["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("elastos/new.rs"));
+        reject(&scope, &trusted, refusal);
     }
 
     #[test]
