@@ -6,12 +6,14 @@ import json
 import os
 import re
 import select
+import shutil
 import ssl
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import v3home
 from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, sha
@@ -277,14 +279,37 @@ def switch_media_on(home, allowed):
     sign_in(home)
 
 
+def press_allow_in_a_browser(home, hosts):
+    """The owner in Home's own page: reads the sentence, presses Allow, reads the box, uses the passkey, sees the item."""
+    real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
+    module = os.environ.get("ELASTOS_PLAYWRIGHT_MODULE") or next(
+        (str(path) for path in (real / ".local/pw/node_modules/playwright-core/index.js",) if path.is_file()), None)
+    node = shutil.which("node") or next((str(path) for path in (real / ".local/bin/node",) if path.is_file()), None)
+    if not module or not node:
+        raise NoResult("this machine has no browser for tests, so nobody pressed Allow")
+    key = subprocess.run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in", str(home.passkey.path)],
+                         check=True, capture_output=True).stdout
+    home.passkey.count += 1000
+    owner = {"name": "Owner", "id": base64.b64encode(home.passkey.id).decode(), "key": base64.b64encode(key).decode(),
+             "count": home.passkey.count, "hosts": hosts}
+    pictures = home.folder / "pictures"
+    pictures.mkdir()
+    # The passkey goes through standard input: a command line can be read by others.
+    done = subprocess.run([node, str(ROOT / "scripts/web-access-browser.mjs"), home.origin, ITEM, str(pictures)],
+                          env=dict(home.env, HOME=str(real), ELASTOS_PLAYWRIGHT_MODULE=module),
+                          input=json.dumps(owner), capture_output=True, text=True, timeout=600)
+    home.passkey.count += 1000
+    home.record(home.running, "Marketplace in a browser")
+    if "BROWSER DID NOT START" in done.stderr:
+        raise NoResult(f"the browser for tests did not start: {done.stderr[-400:]}")
+    assert done.returncode == 0, f"Marketplace in Home's page: {done.stderr[-900:]}"
+    assert done.stdout.count("PASS ") == 2, f"not every size was tried: {done.stdout}"
+
+
 def allow_from_marketplace(home, allowed):
     """What Marketplace does on an updated Home: its page asks, the owner allows, and other people's items appear."""
     switch_media_on(home, allowed)
     token, needs = home.open_app("marketplace"), "/api/apps/marketplace/web-access"
-    page = home.get("/apps/marketplace/web-access.js").text
-    assert "Marketplace needs your permission to" in page, "the installed Marketplace has no sentence that asks"
-    box = home.get("/apps/home/web-access-confirm.js").text
-    assert "home-web-access" in box, "the installed Home has no box that lists the addresses before the passkey"
 
     def shelf():
         """What the page reads for Media: whether it shows Media at all, and the items it puts there."""
@@ -301,9 +326,7 @@ def allow_from_marketplace(home, allowed):
     assert {("items", "127.0.0.1"), ("purchases", "127.0.0.1")} <= asked_for, f"Marketplace does not ask for what Media needs: {seen}"
     hosts = list(dict.fromkeys(row["host"] for row in seen.json["needs"]))  # the button sends all that the page names
     assert set(hosts) <= {"127.0.0.1", "localhost", "gateway.invalid"}, f"this test would reach a real address: {hosts}"
-    change = {"hosts": hosts}
-    done = home.app(needs, dict(change, step_up_token=home.step_up("web-access.allow", change, token)), token=token)
-    assert done.status == 200 and done.json == {"allowed": hosts}, f"the owner's Allow in Marketplace fails: {done}"
+    press_allow_in_a_browser(home, hosts)
     assert shelf() == [ITEM] and allowed.asked, "Media shows no item after the owner allowed its address"
     assert not home.app(needs, token=token).json["needs"], "Marketplace keeps asking for what the owner allowed"
 
@@ -363,7 +386,7 @@ def web_access(case):
         hosted = " and an encrypted online model connection"
     updated_home_says_so_once(home)
     allow_from_marketplace(home, allowed)
-    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once, and Media in Marketplace gets its item once the owner allows the address there; the owner saves the list in System, it survives a restart and "
+    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once, and in a real browser the owner presses Allow in Marketplace, confirms with the passkey, and the item appears; the owner saves the list in System, it survives a restart and "
             "another app cannot change it; an address works once the owner allows it with a passkey, another "
             f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance{hosted}")
 

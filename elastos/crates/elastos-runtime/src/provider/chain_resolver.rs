@@ -206,41 +206,6 @@ fn replay_config(config: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static HELD_POINT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(not(test))]
-async fn hold_at(_point: u8) {}
-
-/// Test seam: `replace_now` is held up at the armed point, so that other
-/// callers can overtake it there.
-#[cfg(test)]
-async fn hold_at(point: u8) {
-    if HELD_POINT.with(|slot| slot.get()) == point {
-        HELD_POINT.with(|slot| slot.set(0));
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-}
-
-/// Holds up the next `replace_now`: 1 before it has the lock, 2 while no
-/// helper runs.
-#[cfg(all(
-    test,
-    not(elastos_unsupported_os_check),
-    any(
-        target_os = "macos",
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    )
-))]
-pub(super) fn arm_hold(point: u8) {
-    HELD_POINT.with(|slot| slot.set(point));
-}
-
 /// The next Init the helper accepts meets a restart before it is recorded.
 #[cfg(all(
     test,
@@ -375,6 +340,8 @@ pub(super) struct ChainResolver {
     /// are recorded in the order the helper took them.
     init_order: AsyncMutex<()>,
     off: AtomicBool,
+    /// The helper was ended on purpose. The next request starts a new one.
+    stopped: AtomicBool,
     generation: AtomicU64,
     restarts: AtomicU64,
 }
@@ -416,6 +383,7 @@ impl ChainResolver {
             restart: AsyncMutex::new(()),
             init_order: AsyncMutex::new(()),
             off: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
         })
@@ -449,6 +417,7 @@ impl ChainResolver {
             restart: AsyncMutex::new(()),
             init_order: AsyncMutex::new(()),
             off: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
         })
@@ -541,9 +510,11 @@ impl ChainResolver {
 
     /// `None` means the call uses the bridge it already has. `Some` is the
     /// helper started after a previous change. An error is the whole dispatch.
+    /// Checking the program's file may take `limit`; then this call gives up.
     pub(super) async fn before(
         &self,
         host: &ProviderBridge,
+        limit: std::time::Duration,
     ) -> Result<(Option<Arc<ProviderBridge>>, u64), BridgeError> {
         let lock = self.restart.lock().await;
         if !self.needs_restart()? {
@@ -551,7 +522,10 @@ impl ChainResolver {
         }
         // Dispatch keeps its restart lock available while file verification runs.
         drop(lock);
-        let prepared = super::os_entry::prepare_executable(&self.inputs.binary).await;
+        let prepare = super::os_entry::prepare_executable(&self.inputs.binary);
+        let prepared = tokio::time::timeout(limit, prepare)
+            .await
+            .map_err(|_| BridgeError::Timeout)?;
         let _lock = self.restart.lock().await;
         if self.needs_restart()? {
             self.restart_once(host, prepared).await?;
@@ -559,30 +533,27 @@ impl ChainResolver {
         Ok(self.sampled())
     }
 
-    /// Ends every open chain request at once by replacing the helper that
-    /// holds it. Callers that meet here share one restart.
-    pub(super) async fn replace_now(&self, host: &ProviderBridge) -> Result<(), BridgeError> {
-        let seen = self.generation();
-        hold_at(1).await;
-        // One lock from here until the new helper runs: a request that comes
-        // meanwhile waits for it, and nobody stops a helper started since.
+    /// Ends every open chain request at once by ending the helper that holds
+    /// it, unless that helper is already another one than `seen`.
+    pub(super) async fn stop(&self, host: &ProviderBridge, seen: u64) {
         let _lock = self.restart.lock().await;
-        if self.off.load(Ordering::Acquire) || self.generation() != seen {
-            return Ok(());
+        if self.stopped.load(Ordering::Acquire) || self.generation() != seen {
+            return;
         }
+        // Marked before it ends: from here every request starts a new helper.
+        self.stopped.store(true, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
         let live = self.live();
-        live.as_deref()
-            .unwrap_or(host)
-            .abandon_child_for_restart()
-            .await;
-        hold_at(2).await;
-        let prepared = super::os_entry::prepare_executable(&self.inputs.binary).await;
-        self.restart_once(host, prepared).await
+        let live = live.as_deref().unwrap_or(host);
+        live.abandon_child_for_restart().await;
     }
 
     fn needs_restart(&self) -> Result<bool, BridgeError> {
         if self.off.load(Ordering::Acquire) {
             return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(true);
         }
         Ok(read_identity(&self.inputs.resolv)
             .is_ok_and(|now| now != *self.held.lock().unwrap_or_else(|err| err.into_inner())))
@@ -670,6 +641,7 @@ impl ChainResolver {
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = replacement;
         *self.held.lock().unwrap_or_else(|err| err.into_inner()) = now;
+        self.stopped.store(false, Ordering::Release);
         // A call that sampled the generation during the spawn has to see a
         // second change, or it treats this helper as the one it already held.
         self.generation.fetch_add(1, Ordering::Release);
@@ -749,7 +721,7 @@ mod tests {
         );
         let result = super::super::checked_executable::assert_verification_progress(
             &path,
-            resolver.before(&host),
+            resolver.before(&host, REQUEST_LIMIT),
             || {
                 assert!(
                     resolver.restart.try_lock().is_ok(),
@@ -802,6 +774,49 @@ mod tests {
     ))]
     async fn restart_shutdown_recheck_progress() {
         check_restart_progress(true).await;
+    }
+
+    const REQUEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A program check that hangs: the request ends at its own limit, and
+    /// neither the next request nor shutdown finds the lock taken.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    async fn a_hanging_check_after_a_removal_ends_the_request() {
+        use super::*;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("hanging");
+        let resolver = ChainResolver::changed_for_test(&path, home.path());
+        *resolver.held.lock().unwrap() = read_identity(&resolver.inputs.resolv).unwrap();
+        let host = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            tokio::io::sink(),
+        );
+        assert!(!resolver.needs_restart().unwrap());
+        resolver.stop(&host, resolver.generation()).await;
+        // The check stays stuck until this test lets it go, after the request.
+        let (_gate, entered, release) = super::super::checked_executable::arm_verify_gate(&path);
+        let limit = std::time::Duration::from_millis(50);
+        let result = resolver.before(&host, limit).await;
+        assert!(matches!(result, Err(BridgeError::Timeout)));
+        assert!(resolver.restart.try_lock().is_ok(), "shutdown can go on");
+        entered
+            .recv_timeout(REQUEST_LIMIT)
+            .expect("the check began");
+        release.send(()).unwrap();
+        assert!(
+            resolver.needs_restart().unwrap(),
+            "the next one tries again"
+        );
     }
 
     use super::{read_identity, ResolverIdentity};
@@ -1227,41 +1242,28 @@ mod tests {
                 .unwrap();
             held.set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .unwrap();
-            let (left, right) = tokio::join!(
+            tokio::join!(
                 started.bridge.end_chain_requests(),
                 started.bridge.end_chain_requests()
             );
-            left.unwrap();
-            right.unwrap();
             assert!(open.await.unwrap().is_err());
             // The kernel closed the helper's connection: the read reaches its end.
             let ended = tokio::task::spawn_blocking(move || {
                 std::io::Read::read_to_end(&mut held, &mut Vec::new())
             });
             ended.await.unwrap().unwrap();
-            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
-            let after = networks(&started.bridge).await.unwrap();
+            // Nothing runs now. The next request starts one helper for all.
+            assert_eq!(started.bridge.chain_resolver_restarts(), 0);
+            let seen = started.bridge.chain_generation();
+            let (after, same) = tokio::join!(networks(&started.bridge), networks(&started.bridge));
+            let after = after.unwrap();
             assert_eq!(after["data"]["networks"][0]["id"], "slow", "{after}");
-            // One caller is held up while it chooses, and another withdraws
-            // meanwhile. The helper that is running afterwards must answer.
-            super::super::arm_hold(1);
-            let (held_up, other) = tokio::join!(
-                started.bridge.end_chain_requests(),
-                started.bridge.end_chain_requests()
-            );
-            held_up.unwrap();
-            other.unwrap();
-            let after = networks(&started.bridge).await.unwrap();
-            assert_eq!(after["status"], "ok", "{after}");
-            // A request that comes while no helper runs waits for the new one.
-            super::super::arm_hold(2);
-            let late = async {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                networks(&started.bridge).await
-            };
-            let (ended, answer) = tokio::join!(started.bridge.end_chain_requests(), late);
-            ended.unwrap();
-            assert_eq!(answer.unwrap()["status"], "ok");
+            assert_eq!(same.unwrap(), after);
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
+            // A removal that was decided before that start leaves it alone.
+            started.bridge.end_chain_requests_of(seen).await;
+            assert_eq!(networks(&started.bridge).await.unwrap(), after);
+            assert_eq!(started.bridge.chain_resolver_restarts(), 1);
             assert_eq!(started.bridge.chain_addresses(None).len(), 1);
             started.bridge.shutdown().await.unwrap();
         }

@@ -139,9 +139,7 @@ impl OwnerAllowedChain {
             tokio::select! {
                 biased;
                 url = withdrawn(&home, &urls) => {
-                    if let Err(error) = bridge.end_chain_requests().await {
-                        tracing::warn!(%error, "chain helper did not restart after web access ended");
-                    }
+                    bridge.end_chain_requests().await;
                     Err(Some(url))
                 }
                 answer = send => Ok(answer),

@@ -1819,6 +1819,36 @@ impl ProviderBridge {
             )
         )
     ))]
+    pub(super) fn chain_generation(&self) -> u64 {
+        self.chain_resolver().unwrap().generation()
+    }
+
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    pub(super) async fn end_chain_requests_of(&self, seen: u64) {
+        self.chain_resolver().unwrap().stop(self, seen).await;
+    }
+
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn chain_resolver_restarts(&self) -> u64 {
         self.chain_resolver()
             .map(|resolver| resolver.restarts())
@@ -1856,12 +1886,11 @@ impl ProviderBridge {
         })
     }
 
-    /// Ends every chain request in progress, with its connection, and starts
-    /// a clean helper. Other helpers have no replacement plan and are left.
-    pub async fn end_chain_requests(&self) -> Result<(), BridgeError> {
-        match self.chain_resolver() {
-            Some(resolver) => resolver.replace_now(self).await,
-            None => Ok(()),
+    /// Ends every chain request in progress, with its connection. The next
+    /// request starts a clean helper. Other helpers are left alone.
+    pub async fn end_chain_requests(&self) {
+        if let Some(resolver) = self.chain_resolver() {
+            resolver.stop(self, resolver.generation()).await;
         }
     }
 
@@ -2855,7 +2884,7 @@ impl ProviderBridge {
                 target: None,
             });
         };
-        let (target, observed) = resolver.before(self).await?;
+        let (target, observed) = resolver.before(self, REQUEST_TIMEOUT).await?;
         self.race_restart_during_dispatch().await?;
         Ok(ChainHop {
             observed,
@@ -2875,7 +2904,7 @@ impl ProviderBridge {
             let _ = std::fs::rename(&next, &path);
         }
         if let Some(resolver) = self.chain_resolver() {
-            resolver.before(self).await?;
+            resolver.before(self, REQUEST_TIMEOUT).await?;
         }
         Ok(())
     }
@@ -2899,7 +2928,7 @@ impl ProviderBridge {
             let _ = std::fs::rename(&next, &path);
         }
         if let Some(resolver) = self.chain_resolver() {
-            resolver.before(self).await?;
+            resolver.before(self, REQUEST_TIMEOUT).await?;
         }
         Ok(())
     }

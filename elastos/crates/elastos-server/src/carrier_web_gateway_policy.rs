@@ -110,11 +110,14 @@ pub(super) fn warn_of_unsigned_section(data_dir: &Path) {
 }
 
 /// The owner would allow more publishers' addresses than Home can sign.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug)]
 pub(crate) struct TooManyGateways;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl std::error::Error for TooManyGateways {}
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl std::fmt::Display for TooManyGateways {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -124,34 +127,57 @@ impl std::fmt::Display for TooManyGateways {
     }
 }
 
-/// Every gateway of Home's trusted sources that Home can sign. One is left out
-/// when its source does not say which publisher answers there.
+/// A gateway's address as its source names it, and what Home can sign for it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn trusted_gateways(data_dir: &Path) -> Result<Vec<(RawEntry, AllowlistEntry)>> {
+type TrustedGateway = (String, Option<(RawEntry, AllowlistEntry)>);
+
+/// The gateways of Home's trusted sources, and for each what Home can sign.
+/// That is nothing when its source does not say which publisher answers there.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn trusted_gateways(data_dir: &Path) -> Result<Vec<TrustedGateway>> {
     let mut trusted = Vec::new();
     for source in crate::sources::load_trusted_sources(data_dir)?.sources {
-        let Ok(publisher) = source.publisher_node_id.parse::<iroh::PublicKey>() else {
-            continue;
-        };
+        let publisher = source.publisher_node_id.parse::<iroh::PublicKey>().ok();
+        let did = publisher
+            .as_ref()
+            .map(super::public_key_to_did)
+            .transpose()?;
         for origin in crate::sources::normalize_gateways(&source.gateways) {
-            let raw = RawEntry {
-                origin,
-                gateway_did: super::public_key_to_did(&publisher)?,
-                spki_sha256_pins: None,
-                peer_dids: Vec::new(),
-            };
-            if let Ok(entry) = validate_entry(&raw, false) {
-                trusted.push((raw, entry));
-            }
+            let entry = did.clone().and_then(|gateway_did| {
+                let raw = RawEntry {
+                    origin: origin.clone(),
+                    gateway_did,
+                    spki_sha256_pins: None,
+                    peer_dids: Vec::new(),
+                };
+                let entry = validate_entry(&raw, false).ok()?;
+                Some((raw, entry))
+            });
+            trusted.push((origin, entry));
         }
     }
     Ok(trusted)
 }
 
-/// Whether allowing this host gives Home a publisher's gateway to use.
+/// What the owner's yes to a host would give Home. Two publishers can share a
+/// host, so one gateway there can be usable while another is not.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn can_sign_host(data_dir: &Path, host: &str) -> bool {
-    trusted_gateways(data_dir).is_ok_and(|trusted| trusted.iter().any(|(_, e)| e.host == host))
+#[derive(Default)]
+pub(crate) struct HostGateways {
+    pub usable: bool,
+    pub incomplete: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn gateways_on(data_dir: &Path, host: &str) -> HostGateways {
+    let mut found = HostGateways::default();
+    for (origin, entry) in trusted_gateways(data_dir).unwrap_or_default() {
+        if Url::parse(&origin).is_ok_and(|url| url.host_str() == Some(host)) {
+            found.usable |= entry.is_some();
+            found.incomplete |= entry.is_none();
+        }
+    }
+    found
 }
 
 /// The list with the gateways of Home's trusted sources added, for each
@@ -165,6 +191,7 @@ pub(crate) fn with_trusted_gateways(
     let mut section = load_section(data_dir)?.unwrap_or_default();
     let before = serde_json::to_vec(&section)?;
     let trusted = trusted_gateways(data_dir)?;
+    let trusted: Vec<_> = trusted.into_iter().filter_map(|(_, entry)| entry).collect();
     // Home can sign a plain entry again later. One with pins or peers is kept.
     let plain = |raw: &RawEntry| raw.spki_sha256_pins.is_none() && raw.peer_dids.is_empty();
     for (raw, entry) in &trusted {
@@ -494,6 +521,39 @@ pub(super) mod tests {
         .unwrap();
         assert!(load_from_data_dir(dir.path()).unwrap().is_empty());
         assert!(!dir.path().join("carrier").join(FILE).try_exists().unwrap());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn two_publishers_on_one_host_are_told_apart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let node = iroh::SecretKey::from_bytes(&[46; 32]).public().to_string();
+        let mut sources = crate::sources::TrustedSourcesConfig::empty();
+        for (name, gateway, node) in [
+            ("Whole", "https://shared.example", node.as_str()),
+            ("Part", "https://shared.example:8443", ""),
+            ("Alone", "https://alone.example", node.as_str()),
+        ] {
+            sources
+                .sources
+                .push(serde_json::from_value(serde_json::json!({
+                    "name":name, "gateways":[gateway], "publisher_node_id":node
+                }))?);
+        }
+        crate::sources::save_trusted_sources(dir.path(), &sources)?;
+        for (host, usable, incomplete) in [
+            ("shared.example", true, true),
+            ("alone.example", true, false),
+            ("other.example", false, false),
+        ] {
+            let found = gateways_on(dir.path(), host);
+            assert_eq!(
+                (found.usable, found.incomplete),
+                (usable, incomplete),
+                "{host}"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -1,7 +1,7 @@
 //! What an app still needs from the owner's web access list, the button that
 //! allows it, and the one notice for a Home that was updated.
 use super::*;
-use crate::carrier::web_gateway_policy::{can_sign_host, TooManyGateways};
+use crate::carrier::web_gateway_policy::{gateways_on, TooManyGateways};
 use crate::carrier_www::{allow_hosts_if, allows_host, can_list, was_saved, InvalidPolicy};
 use crate::chain_web_access::ADDRESSES_OP;
 
@@ -72,7 +72,7 @@ async fn needs(state: &GatewayState, app: &str) -> Vec<Need> {
         // A publisher is asked only when the copy that Home knows stopped
         // answering, so its address is named once Home refused it.
         for (host, ..) in crate::carrier_www::recent_refusals(home) {
-            if can_sign_host(home, &host) {
+            if gateways_on(home, &host).usable {
                 add(Some(host), "apps", None);
             }
         }
@@ -88,18 +88,6 @@ pub(super) async fn asked_in_apps(state: &GatewayState) -> Vec<String> {
     // A publisher's address is Home's own need: its refusal stays in Inbox.
     let hosts = asked.into_iter().filter(|need| need.purpose != "apps");
     hosts.map(|need| need.host).collect()
-}
-
-/// The publisher's address that Home was refused and that no owner's yes can
-/// repair: its entry here does not say who answers there.
-pub(super) fn incomplete_publisher(home: &FsPath, host: &str) -> bool {
-    let sources = crate::sources::load_trusted_sources(home).map(|config| config.sources);
-    let mut gateways = sources
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|s| s.gateways);
-    let named = |url: String| url::Url::parse(&url).is_ok_and(|url| url.host_str() == Some(host));
-    gateways.any(named) && !can_sign_host(home, host)
 }
 
 fn is_owner(home: &FsPath, context: &HomeLaunchTokenContext) -> bool {
