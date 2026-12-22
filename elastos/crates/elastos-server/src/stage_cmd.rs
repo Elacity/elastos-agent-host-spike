@@ -217,7 +217,11 @@ async fn stage_bundle_observed(
         .admit_staged_bundle(signature, &bundle, &report, STAGING_BUNDLE_WALK_BUDGET, data_dir)
         .await?;
 
-    let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
+    // Wait up to 10 s for another process that holds the signature lock.
+    // The list is read only after this lock is held.
+    let _lifecycle = crate::app_install::wait_for_signature_lock(data_dir)
+        .await
+        .map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
     let persist = || -> anyhow::Result<bool> {
@@ -1200,18 +1204,19 @@ mod tests {
         // walk, so they add no site of their own.
         assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all twenty-one calls: the bundle verifiers,
+        // The same budget binds all twenty-two calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
         // folder_or_archive_cid uses the release budget for admission.
+        // Legacy pin recovery walks each installed slot under what is left.
         let mut closure_walks = 0;
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
         // Trusted standalone admission adds its root walk. The preview snapshot
         // checks its copied bytes with the same bounded walk.
-        assert_eq!(closure_walks, 21, "the closure walks the server makes");
+        assert_eq!(closure_walks, 22, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

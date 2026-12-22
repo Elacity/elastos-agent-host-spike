@@ -1071,6 +1071,262 @@ async fn installed_pins_keep_their_own_publishers_during_staging_and_install() -
     Ok(())
 }
 
+/// After a pin's stored signature changes hands, a later install of that
+/// pin's app, or of another app that pins the same files, is refused.
+#[tokio::test]
+async fn install_refuses_a_pin_whose_publisher_changed() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, helper_key, _) = homes(remote, data).await?;
+    let stage = async |name: &str, version: &str, pin: Option<(&str, &str)>| -> Result<String> {
+        let folder = remote.join(format!("{name}-{version}"));
+        write_component(&folder, name, version, false, pin)?;
+        let signed = crate::publisher_key::sign_bundle(remote, &folder, None)?;
+        Ok(stage_bundle(&rt, data, &folder, &signed.signature_file)
+            .await?
+            .cid)
+    };
+    let helper = remote.join("helper-pin");
+    write_component(&helper, "helper", "0.1.0", false, None)?;
+    let helper_signed = crate::publisher_key::sign_bundle(data, &helper, None)?;
+    let leaf = stage_bundle(&rt, data, &helper, &helper_signed.signature_file)
+        .await?
+        .cid;
+    let root = stage("notes-app", "0.1.0", Some(("helper", &leaf))).await?;
+    install_or_update_staged_app(&rt, data, &root).await?;
+    let stored = crate::bundle_admission::bundle_signature_path(data, &leaf.parse()?);
+    let first = fs::read(&stored)?;
+    let other = remote.join("helper-other.sig.json");
+    crate::publisher_key::sign_bundle(remote, &helper, Some(&other))?;
+    fs::write(&stored, fs::read(&other)?)?;
+    let changed = BundleRefusal::PublisherChanged(helper_key.fingerprint().into());
+    let list = data.join("ElastOS/System/Auth/installed-apps.json");
+    let before = fs::read(&list)?;
+
+    let next = stage("notes-app", "0.2.0", Some(("helper", &leaf))).await?;
+    let err = install_or_update_staged_app(&rt, data, &next)
+        .await
+        .unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&changed));
+    assert_eq!(fs::read(&list)?, before);
+
+    let other_app = stage("other-app", "0.1.0", Some(("helper", &leaf))).await?;
+    let err = install_or_update_staged_app(&rt, data, &other_app)
+        .await
+        .unwrap_err();
+    assert_eq!(err.downcast_ref(), Some(&changed));
+    assert_eq!(fs::read(&list)?, before);
+    assert_eq!(list_installed_apps(data)?.len(), 1);
+    assert_eq!(list_installed_apps(data)?[0].publisher_did, key.did());
+
+    fs::write(&stored, first)?;
+    install_or_update_staged_app(&rt, data, &next).await?;
+    Ok(())
+}
+
+fn lab_cid_for(n: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(n.to_le_bytes());
+    let mut bytes = vec![0x01, 0x70, 0x12, 0x20];
+    bytes.extend_from_slice(&digest);
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut text = String::from("b");
+    let (mut bits, mut held) = (0u32, 0u32);
+    for byte in bytes {
+        bits = (bits << 8) | u32::from(byte);
+        held += 8;
+        while held >= 5 {
+            held -= 5;
+            text.push(alphabet[(bits >> held) as usize & 31] as char);
+        }
+        bits &= (1 << held) - 1;
+    }
+    if held > 0 {
+        text.push(alphabet[(bits << (5 - held)) as usize & 31] as char);
+    }
+    text
+}
+
+/// The documented maxima of the installed list still fit, and the owner can
+/// remove an app after the list is that large.
+#[tokio::test]
+async fn a_full_installed_list_still_lets_the_owner_remove_an_app() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, _, _) = homes(publisher.path(), data).await?;
+    let old = publish(publisher.path(), "0.1.0", false)?;
+    install(data, &rt, publisher.path(), &old).await?;
+    let sample = lab_cid_for(1);
+    sample.parse::<elastos_bundle_identity::LabCid>()?;
+    let mut n = 1u64;
+    let mut next_cid = || {
+        let cid = lab_cid_for(n);
+        n += 1;
+        cid
+    };
+    let mut apps = Vec::new();
+    let mut pins = serde_json::Map::new();
+    for i in 0..128 {
+        let active = next_cid();
+        let previous = next_cid();
+        let declined = next_cid();
+        let pending = next_cid();
+        for root in [&active, &previous, &declined, &pending] {
+            let members: Vec<_> = (0..15).map(|_| json!([next_cid(), key.did()])).collect();
+            pins.insert(root.clone(), json!(members));
+        }
+        apps.push(json!({
+            "publisher_did": key.did(),
+            "app_name": format!("app-{i:03}"),
+            "active_cid": active,
+            "active_version": "0.1.0",
+            "approved_asks": [],
+            "previous_cid": previous,
+            "pending_update": {
+                "cid": pending,
+                "version": "0.2.0",
+                "asks": [{"resource":"localhost://Users/self/Documents/*","actions":["write"]}]
+            },
+            "declined_cid": declined,
+            "install_number": i + 1,
+            "updated_at": 1
+        }));
+    }
+    let ledger = json!({
+        "schema": "elastos.apps.installed-ledger/v1",
+        "apps": apps,
+        "pins": pins,
+        "number": 128
+    });
+    let list = data.join("ElastOS/System/Auth/installed-apps.json");
+    fs::write(&list, serde_json::to_vec_pretty(&ledger)?)?;
+    assert_eq!(list_installed_apps(data)?.len(), 128);
+    let removal = Removal {
+        publisher_did: key.did().into(),
+        app_name: "app-000".into(),
+        install_number: 1,
+    };
+    begin_removal(data, &removal)?;
+    end_removal(data, &removal)?;
+    assert_eq!(list_installed_apps(data)?.len(), 127);
+
+    let mut too_big = fs::read(&list)?;
+    too_big.resize(2 * 1024 * 1024 + 1, b' ');
+    fs::write(&list, &too_big)?;
+    let err = list_installed_apps(data).unwrap_err();
+    assert_eq!(err.to_string(), "Installed app ledger too large");
+    Ok(())
+}
+
+fn hold_signature_lock_in_another_process(
+    data: &Path,
+    hold_ms: u64,
+) -> Result<std::process::Child> {
+    const CHILD: &str = "ELASTOS_TEST_STAGE_LOCK_HOME";
+    const HOLD: &str = "ELASTOS_TEST_STAGE_LOCK_MS";
+    if let (Ok(path), Ok(ms)) = (std::env::var(CHILD), std::env::var(HOLD)) {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(Path::new(&path).join(".provider-bundle.lock"))?;
+        file.lock()?;
+        std::thread::sleep(std::time::Duration::from_millis(ms.parse()?));
+        std::process::exit(0);
+    }
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "cc4_update_revoke_tests::stage_bundle_waits_for_the_signature_lock",
+            "--nocapture",
+        ])
+        .env(CHILD, data)
+        .env(HOLD, hold_ms.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let lock = data.join(".provider-bundle.lock");
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        if lock.exists() {
+            if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&lock) {
+                if file.try_lock().is_err() {
+                    return Ok(child);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    anyhow::bail!("the other process did not take the signature lock");
+}
+
+struct KillChild(std::process::Child);
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Staging waits for another process that holds the signature lock.
+#[tokio::test]
+async fn stage_bundle_waits_for_the_signature_lock() -> Result<()> {
+    const CHILD: &str = "ELASTOS_TEST_STAGE_LOCK_HOME";
+    if std::env::var_os(CHILD).is_some() {
+        let _ = hold_signature_lock_in_another_process(Path::new(""), 0)?;
+        return Ok(());
+    }
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, _, _, _) = homes(remote, data).await?;
+    let folder = remote.join("wait-helper");
+    write_component(&folder, "wait-helper", "0.1.0", false, None)?;
+    let signed = crate::publisher_key::sign_bundle(remote, &folder, None)?;
+    let mut child = KillChild(hold_signature_lock_in_another_process(data, 800)?);
+    stage_bundle(&rt, data, &folder, &signed.signature_file).await?;
+    let _ = child.0.wait();
+    Ok(())
+}
+
+/// A signature lock that stays busy past the wait is a plain refusal.
+#[tokio::test]
+async fn stage_bundle_refuses_when_the_signature_lock_stays_busy() -> Result<()> {
+    const CHILD: &str = "ELASTOS_TEST_STAGE_LOCK_HOME";
+    if std::env::var_os(CHILD).is_some() {
+        let _ = hold_signature_lock_in_another_process(Path::new(""), 0)?;
+        return Ok(());
+    }
+    let publisher = tempfile::tempdir()?;
+    let remote = publisher.path();
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, _, _, _) = homes(remote, data).await?;
+    let folder = remote.join("busy-helper");
+    write_component(&folder, "busy-helper", "0.1.0", false, None)?;
+    let signed = crate::publisher_key::sign_bundle(remote, &folder, None)?;
+    let mut child = KillChild(hold_signature_lock_in_another_process(data, 12_000)?);
+    let started = std::time::Instant::now();
+    let err = stage_bundle(&rt, data, &folder, &signed.signature_file)
+        .await
+        .unwrap_err();
+    assert!(started.elapsed() >= std::time::Duration::from_secs(10));
+    assert_eq!(
+        err,
+        BundleRefusal::Store("Home is busy with other files. Try again.".into())
+    );
+    let _ = child.0.kill();
+    let _ = child.0.wait();
+    Ok(())
+}
+
 #[tokio::test]
 async fn pins_follow_pending_declined_and_previous_versions() -> Result<()> {
     let publisher = tempfile::tempdir()?;

@@ -16,7 +16,8 @@ const SCHEMA: &str = "elastos.apps.installed-ledger/v1";
 const MAX_INSTALLED_APPS: usize = 128;
 /// Removals that have started and not ended.
 const MAX_OPEN_REMOVALS: usize = 32;
-const MAX_LEDGER_BYTES: usize = 256 * 1024;
+/// 128 apps, each with four versions of 15 pins, stay under this.
+const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
 const FILE: &str = "ElastOS/System/Auth/installed-apps.json";
 
 #[derive(Serialize, Deserialize)]
@@ -439,7 +440,7 @@ pub(crate) async fn install_admitted(
     // Two locks, always in this order: the one under which bundles and their
     // signatures are stored, and inside `commit` the one of the list. So the
     // list never names a publisher that the stored files do not have.
-    let stored = hold_stored_bundles(&dir).await?;
+    let stored = wait_for_signature_lock(&dir).await?;
     tokio::task::spawn_blocking(move || {
         // Held here and not by the caller: a request that is cancelled goes
         // away, and this work goes on.
@@ -450,7 +451,10 @@ pub(crate) async fn install_admitted(
 }
 
 /// Another process may hold the lock for a moment, so wait a little for it.
-async fn hold_stored_bundles(dir: &Path) -> Result<crate::provider_install::ProviderLifecycle> {
+/// 100 attempts, 100 ms apart: 10 s. The list lock is taken only after this.
+pub(crate) async fn wait_for_signature_lock(
+    dir: &Path,
+) -> Result<crate::provider_install::ProviderLifecycle> {
     let busy = |error: &anyhow::Error| {
         let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
         kind == Some(io::ErrorKind::WouldBlock)
@@ -694,7 +698,10 @@ fn commit(
     _: InstalledAppRecord,
     _: &BundleMembers,
     _: &[(String, crate::bundle_admission::AcceptedSignature)],
-    _: Request,
+    request: Request,
 ) -> Result<InstalledAppRecord> {
+    match request {
+        Request::Owner(_) | Request::Refresh | Request::Approve => {}
+    }
     anyhow::bail!("Installed app storage unsupported")
 }

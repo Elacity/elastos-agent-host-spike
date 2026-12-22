@@ -499,9 +499,9 @@ pub(crate) fn legacy_installed_pins(
     root: &str,
 ) -> Result<SignedMembers, BundleRefusal> {
     let mut left = BUNDLE_WALK_BUDGET;
-    let mut open = |id: &LabCid| {
-        let walked = walk_folder(&locate_bundle_slot(dir, id)?, left)?;
-        left = budget_after(left, &walked.report);
+    let open = |id: &LabCid, left: &mut Budget| {
+        let walked = walk_folder(&locate_bundle_slot(dir, id)?, *left)?;
+        *left = budget_after(*left, &walked.report);
         if walked.bundle.cid() != *id {
             return Err(BundleRefusal::CidMismatch {
                 asked: id.to_string(),
@@ -520,7 +520,7 @@ pub(crate) fn legacy_installed_pins(
         cid.parse::<LabCid>()
             .map_err(|_| BundleRefusal::CidFormInvalid(cid.into()))
     };
-    let (name, pins) = open(&parse(root)?)?;
+    let (name, pins) = open(&parse(root)?, &mut left)?;
     let mut members = Vec::new();
     judge_closure(root, &name, pins, (), |_, _, cid, ()| {
         let id = parse(cid)?;
@@ -534,7 +534,7 @@ pub(crate) fn legacy_installed_pins(
             });
         }
         members.push((cid.to_owned(), signature.signer_did));
-        Ok(open(&id)?.1)
+        Ok(open(&id, &mut left)?.1)
     })?;
     Ok(members)
 }
