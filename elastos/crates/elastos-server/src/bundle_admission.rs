@@ -1298,6 +1298,32 @@ fn record_manifest(bytes: Option<&[u8]>) -> Result<CapsuleManifest, BundleRefusa
 /// Folder of a component bundle that holds its parts, one `<name>.wasm` each.
 pub(crate) const PARTS_FOLDER: &str = "modules/";
 
+/// What an app brings beside its program: the files of its parts folder and
+/// its `record.json`, by bundle path. A start that does not keep the walk
+/// carries these on, so that it can check and load the app's parts.
+pub(crate) type AppFiles = Vec<(String, Vec<u8>)>;
+
+pub(crate) fn app_files(bundle: &CheckedBundle) -> AppFiles {
+    let files = bundle.entries().iter();
+    files
+        .filter(|entry| entry.path.starts_with(PARTS_FOLDER) || entry.path == MODULE_RECORD_FILE)
+        .map(|entry| (entry.path.clone(), entry.content.clone()))
+        .collect()
+}
+
+/// The same files of a development folder, which no start walks as a whole.
+/// A folder without them can hold anything else and is not walked here.
+pub(crate) fn development_app_files(folder: &Path) -> Result<AppFiles, BundleRefusal> {
+    let brings = [PARTS_FOLDER.trim_end_matches('/'), MODULE_RECORD_FILE];
+    if !brings
+        .iter()
+        .any(|name| folder.join(name).symlink_metadata().is_ok())
+    {
+        return Ok(Vec::new());
+    }
+    walk_folder(folder, BUNDLE_WALK_BUDGET).map(|walked| app_files(&walked.bundle))
+}
+
 /// The parts a bundle brings, by name. Every file in the parts folder is a
 /// part, so a file that cannot be one is refused.
 pub(crate) fn app_parts<'a>(
@@ -1317,7 +1343,7 @@ pub(crate) fn app_parts<'a>(
             why,
         };
         let name = match file.strip_suffix(".wasm") {
-            Some(name) if !name.is_empty() && !name.contains('/') => name,
+            Some(name) if elastos_module_record::check_name(name).is_ok() => name,
             _ => return Err(refused(file, PartRefusal::BadFile)),
         };
         let size = bytes.len();
@@ -1372,9 +1398,10 @@ pub(crate) fn admit_module_record(
 }
 
 /// A bundle that brings parts loads them or does not start.
-pub(crate) fn refuse_unsigned_parts(bundle: &CheckedBundle) -> Option<BundleRefusal> {
-    let mut files = bundle.entries().iter();
-    let file = files.find_map(|entry| entry.path.strip_prefix(PARTS_FOLDER))?;
+pub(crate) fn refuse_unsigned_parts<'a>(
+    mut paths: impl Iterator<Item = &'a str>,
+) -> Option<BundleRefusal> {
+    let file = paths.find_map(|path| path.strip_prefix(PARTS_FOLDER))?;
     Some(BundleRefusal::Part {
         name: file.strip_suffix(".wasm").unwrap_or(file).to_string(),
         why: PartRefusal::Unsigned,

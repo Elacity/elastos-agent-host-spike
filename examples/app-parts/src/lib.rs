@@ -11,9 +11,9 @@
 //! ```
 //!
 //! The build signs this program together with the name and SHA-256 of each
-//! file in `modules/`. Home checks them when the app is installed and again at
-//! every start. The app checks them once more here, with the same code, and
-//! then asks ElastOS to run exactly the bytes it checked.
+//! file in `modules/`. Home checks them when `elastos stage-bundle` installs the
+//! app and again at every start. The app checks them once more here, with the
+//! same code, and then asks ElastOS to run exactly the bytes it checked.
 wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
 
 use elastos::bus::modules;
