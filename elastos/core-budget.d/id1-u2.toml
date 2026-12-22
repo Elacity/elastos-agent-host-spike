@@ -1,2 +1,2 @@
-delta = 235
-reason = "ID-1 unit 2 signs the optional principal in version 2 grants, reads version 1 for revocation, and keeps the principal on pending requests"
+delta = 236
+reason = "ID-1 unit 2 signs the optional principal in version 2 grants, reads version 1 for revocation, and keeps the principal on pending requests and on a file picked in Home"

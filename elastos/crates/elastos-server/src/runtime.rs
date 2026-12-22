@@ -1292,9 +1292,7 @@ pub(crate) struct FrameFileGrant {
 
 impl FrameFileGrant {
     pub(crate) fn encode(&self) -> std::result::Result<(String, String), &'static str> {
-        let grant = self
-            .token
-            .to_base64()
+        let grant = crate::app_grant_id::id_for_app(&self.token)
             .map_err(|_| "Home could not issue the grant")?;
         Ok((grant, self.token.resource().to_string()))
     }
@@ -2733,14 +2731,16 @@ impl Runtime {
             return Err("the app cannot read this file");
         }
         let resource = ResourceId::new(uri);
+        let person = self.bridge_principal_did(app);
         let (request, token) = authority.pending_store.record_approved_session_grant(
             elastos_runtime::session::SessionId(app.to_owned()),
             resource.clone(),
             Action::Read,
             "Selected in the Home file picker".into(),
             || {
-                authority.capability_manager.grant(
+                authority.capability_manager.grant_for_principal_did(
                     app,
+                    person,
                     resource,
                     Action::Read,
                     TokenConstraints::default(),
@@ -2931,7 +2931,6 @@ impl Runtime {
     }
 
     /// Whose identity a running app has, by its id.
-    #[cfg(test)]
     pub(crate) fn bridge_principal_did(&self, session_id: &str) -> Option<String> {
         self.bridge_principal_dids
             .read()

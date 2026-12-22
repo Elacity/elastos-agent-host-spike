@@ -2023,7 +2023,8 @@ async fn managed_picker_journey(case: PickerCase) {
     ))
     .unwrap();
     std::fs::write(folder.join(&manifest.entrypoint), bytes).unwrap();
-    let person = crate::resource_bridge::BridgePrincipal::for_test(principal);
+    let identity = "did:key:z6MkPickerPerson";
+    let person = crate::resource_bridge::BridgePrincipal::for_test_with_did(principal, identity);
     let (handle, _) = runtime
         .start_local_with_signer(&folder, vec![], Some(person), Some(name), None)
         .await
@@ -2179,7 +2180,7 @@ async fn managed_picker_journey(case: PickerCase) {
             .validate(token, id, Action::Read, &resource, None)
             .await
             .unwrap();
-        let encoded = token.to_base64().unwrap();
+        let encoded = crate::app_grant_id::id_for_app(token).unwrap();
         provider
             .testing_hold_grant(&handle.id, &encoded, resource.as_str(), "read")
             .await;
@@ -2226,8 +2227,11 @@ async fn managed_picker_journey(case: PickerCase) {
     assert_eq!(token.capsule(), id);
     assert_eq!(token.resource(), &row.resource);
     assert_eq!(token.action(), Action::Read);
+    // The grant is this person's, and the app cannot read that from its id.
+    assert_eq!(token.principal_did(), Some(identity));
+    assert_eq!(row.principal_did.as_deref(), Some(identity));
     assert!(manager.can_still_validate(token).await);
-    let grant = token.to_base64().unwrap();
+    let grant = crate::app_grant_id::id_for_app(token).unwrap();
     let read = || provider.testing_picker_read(&handle.id, &grant, "elastos://picker/selection");
     assert_eq!(read().await.unwrap(), chosen.as_bytes());
     assert_eq!(
@@ -2320,7 +2324,7 @@ async fn managed_picker_journey(case: PickerCase) {
         assert_eq!(read().await, Err("denied: the grant is closed".into()));
         let rows = pending.list_requests().await;
         let kept = rows.iter().find(|row| row.is_granted()).unwrap();
-        let kept = kept.granted_token().unwrap().to_base64().unwrap();
+        let kept = crate::app_grant_id::id_for_app(kept.granted_token().unwrap()).unwrap();
         let read = || provider.testing_picker_read(&handle.id, &kept, "elastos://picker/selection");
         assert_eq!(read().await.unwrap(), chosen.as_bytes());
         // An ordinary grant pushes out the oldest file as a newer file does.
@@ -2340,7 +2344,7 @@ async fn managed_picker_journey(case: PickerCase) {
         for row in pending.list_requests().await {
             if let Some(token) = row.granted_token().filter(|_| row.is_granted()) {
                 if manager.can_still_validate(token).await {
-                    held.push(token.to_base64().unwrap());
+                    held.push(crate::app_grant_id::id_for_app(token).unwrap());
                 }
             }
         }
