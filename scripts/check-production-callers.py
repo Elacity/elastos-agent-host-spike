@@ -17,9 +17,15 @@ built the way a release is built: no tests, default Cargo features only. Finding
 Known cases are in scripts/production-callers-allow.json, each with an owner and a reason. That list
 may only shrink: a listed case that is fixed must be removed, and `--base REF` refuses a new line.
 
+REPORT ONLY for now: a public function that nobody in the shipped program reaches, in a file where something else
+is reached. The ones of 22 Dec 2026 are in scripts/production-callers-unreached.txt. A new one is printed and fails
+nothing while the core of v3 lands. The scoreboard owner sets UNREACHED_BLOCKS to True on the day the last core
+check is on main, and then also refuses new lines in that file against --base.
+
   check-production-callers.py                check, exit 1 on a finding that is not listed
   check-production-callers.py --base REF     also refuse lines REF's list does not have
   check-production-callers.py --prune        remove the fixed lines from the list
+  check-production-callers.py --unreached    every such public function, as that file lists them
   check-production-callers.py --json         every finding as JSON
   check-production-callers.py --why FILE:FN  how main reaches a function
   check-production-callers.py --entry-points only the v3 entry points, as a table
@@ -44,6 +50,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = "scripts/production-callers.json"
 ALLOW = "scripts/production-callers-allow.json"
+UNREACHED = "scripts/production-callers-unreached.txt"
+UNREACHED_BLOCKS = False
 
 TOKEN = re.compile(r"""
     (?P<space>\s+) | (?P<line>//[^\n]*) | (?P<block>/\*)
@@ -884,6 +892,7 @@ def analyse(root, config):
         if item.kind == "fn":
             by_file[item.file].append(item)
     v3 = config["v3_files"]
+    source.unreached = {}  # "file name": line
     for file, items in sorted(by_file.items()):
         reached = [item for item in items if item in live]
         if not reached:
@@ -895,6 +904,12 @@ def analyse(root, config):
                     name = f"{item.owner}::{item.name}" if item.owner else item.name
                     source.find("unreachable-fn", file, name, item.line,
                                 "no caller is reachable from the shipped program")
+        else:
+            lines = (root / file).read_text(encoding="utf-8").splitlines()
+            for item in items:
+                if item not in live and lines[item.line - 1].lstrip().startswith("pub "):
+                    source.unreached[f"{file} {item.owner}::{item.name}" if item.owner
+                                     else f"{file} {item.name}"] = item.line
 
     # The declared v3 entry points.
     index = defaultdict(list)
@@ -986,6 +1001,7 @@ def main(argv=None):
     parser.add_argument("--base", help="refuse allow-list lines that this commit's list does not have")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--prune", action="store_true", help="remove the lines of the list that are fixed")
+    parser.add_argument("--unreached", action="store_true")
     parser.add_argument("--entry-points", action="store_true")
     parser.add_argument("--why", metavar="FILE:FUNCTION", help="show how main reaches a function, or that it does not")
     options = parser.parse_args(argv)
@@ -1000,6 +1016,10 @@ def main(argv=None):
                 while item in graph.parent and graph.parent[item]:
                     item = graph.parent[item]
                     print(f"    from {item.file}:{item.line} {item.kind} {item.key}")
+        return 0
+    unreached = graph.source.unreached
+    if options.unreached:
+        print("\n".join(sorted(unreached)))
         return 0
     if options.json:
         print(json.dumps({"entry_points": rows, "findings": findings}, indent=1, sort_keys=True))
@@ -1027,11 +1047,21 @@ def main(argv=None):
         problems += weaker(root, old_config, config) if old_config else []
         for key in sorted(set(allowed) - set(before["allowed"] if before else allowed)):
             problems.append(f"{ALLOW}: `{key}` is a new line; connect the code instead (the list may only shrink)")
+    known = {line for line in ((root / UNREACHED).read_text().splitlines() if (root / UNREACHED).is_file() else ())
+             if line and not line.startswith("#")}
+    for name in sorted(set(unreached) - known):
+        file, function = name.split(" ", 1)
+        new = f"{file}:{unreached[name]}: new public function that the shipped program never reaches: {function}"
+        if UNREACHED_BLOCKS:
+            problems.append(new)
+        else:
+            print(f"report only: {new}")
     for problem in problems:
         print(problem)
     connected = sum(row["state"] == "CONNECTED" for row in rows)
     print(f"check-production-callers: {len(problems)} problems; {len(allowed)} known cases listed; "
-          f"{connected} of {len(rows)} v3 entry points connected")
+          f"{connected} of {len(rows)} v3 entry points connected; report only: {len(set(unreached) - known)} new and "
+          f"{len(set(unreached) & known)} known public functions that nobody reaches")
     return 1 if problems else 0
 
 

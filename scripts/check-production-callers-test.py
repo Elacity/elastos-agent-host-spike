@@ -7,6 +7,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("callers", Path(__file__).with_name("check-production-callers.py"))
@@ -107,6 +108,21 @@ class CallersTest(unittest.TestCase):
         self.assertEqual(self.check()[0], 0, self.check()[1])
         self.plant(SERVER + "Cargo.toml", 'src/tool.rs"\n', 'src/tool.rs"\nrequired-features = ["off"]\n')
         self.caught("entry-point: Vault::lock")
+
+    def test_a_new_public_function_that_only_tests_reach_is_reported(self):
+        """In a file where something else is reached. It fails nothing until UNREACHED_BLOCKS is set."""
+        self.plant(SERVER + "src/api.rs", "fn helper() {}", "fn helper() {}\npub mod probe {\n    pub fn report() {}\n"
+                   "    #[test]\n    fn t() { report() }\n}")
+        with unittest.mock.patch.object(callers, "UNREACHED_BLOCKS", False):
+            code, out = self.check()
+        self.assertEqual(code, 0, out)
+        self.assertIn("report only: " + SERVER + "src/api.rs:4: new public function", out)
+        self.write(callers.UNREACHED, "# known\n" + self.check("--unreached")[1])
+        code, known = self.check()
+        self.assertEqual((code, "new public function" in known), (0, False), known)
+        self.plant(SERVER + "src/api.rs", "pub fn report() {}", "pub fn report() {}\n    pub fn another() {}")
+        with unittest.mock.patch.object(callers, "UNREACHED_BLOCKS", True):
+            self.caught("another")
 
     def test_naming_a_function_is_not_calling_it(self):
         self.plant(SERVER + "src/live.rs", "Vault::open().lock();", "Vault::open(); let _unused = Vault::lock;")
