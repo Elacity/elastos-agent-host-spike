@@ -96,6 +96,14 @@ def build_documents(home):
     shutil.copy2(source / name, home.data / "capsules/documents" / name)
 
 
+def record_documents(home):
+    """What setup records of an app it installs. Home prepares and opens an installed folder only with it."""
+    folder = (home.data / "capsules/documents").resolve()
+    named = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)],
+                           capture_output=True, text=True, timeout=600, check=True).stdout.split()[-1]
+    (home.data / "capsules/install-cids.json").write_text(json.dumps({str(folder): named}))
+
+
 def documents(home):
     """Open Documents with a file, as Library does. Home prepares this app after a person signs in."""
     summary = home.ok("/api/apps/home/summary")
@@ -175,7 +183,9 @@ def recorded(home, app):
 # `start()` runs `elastos gateway`, as people do.
 with Case("CORE-3") as case:
     v3home.PAGES = (*v3home.PAGES, "library", "documents")
-    home = case.home().install(build_documents).start()
+    home = case.home().install(build_documents)
+    record_documents(home)
+    home.start()
     home.enrol()
     _, bundle = home.new_app()
     accepted, cid = home.install_app(bundle)
