@@ -48,8 +48,35 @@ fn validate_for_contract(contract: Option<&str>, component: &[u8]) -> anyhow::Re
     match contract {
         None => Ok(()),
         Some(BUS_V2_CONTRACT) => validate_bus_v2(component),
+        Some("elastos:core@0.1") => validate_modular(component, false),
+        Some("elastos:core@0.1+elastos:ui@0.2") => validate_modular(component, true),
         Some(other) => anyhow::bail!("unsupported component bus contract {other:?}"),
     }
+}
+
+// The standalone encoder shares this source and the canonical WIT bytes.
+fn validate_modular(bytes: &[u8], ui: bool) -> anyhow::Result<()> {
+    let DecodedWasm::Component(mut pins, id) = wit_component::decode(bytes)? else {
+        anyhow::bail!("expected a component");
+    };
+    let decoded = std::mem::take(&mut pins);
+    let world = &decoded.worlds[id];
+    let wit = include_str!("../../../../wit/packages/core-0.1/package.wit");
+    let core = pins.push_str("core", wit)?;
+    let imports = &pins.worlds[pins.packages[core].worlds["core"]].imports;
+    for key in world.imports.keys() {
+        let name = decoded.name_world_key(key);
+        let core = imports.keys().any(|k| pins.name_world_key(k) == name);
+        if !(core || ui && name == "elastos:ui/ui@0.2.0") {
+            anyhow::bail!("component import {name} is not pinned");
+        }
+    }
+    let lifecycle = "elastos:core/lifecycle@0.1.0";
+    let mut names = world.exports.keys().map(|k| decoded.name_world_key(k));
+    if !names.any(|n| n == lifecycle) {
+        anyhow::bail!("component must export {lifecycle}");
+    }
+    Ok(())
 }
 
 /// Decodes the emitted component and checks it against the Bus v2 host
@@ -130,18 +157,31 @@ mod tests {
     // This test runs in both the server and the standalone componentizer.
     // Admission checks instance names. The committed fixture exercises run.
     fn component_importing(name: &str) -> Vec<u8> {
+        component_with_export(name, REQUIRED_V2_EXPORT)
+    }
+
+    fn component_with_export(name: &str, lifecycle_export: &str) -> Vec<u8> {
         use wasm_encoder::{ComponentBuilder, ComponentExportKind, ComponentTypeRef, InstanceType};
 
         let mut component = ComponentBuilder::default();
         let ty = component.type_instance(None, &InstanceType::new());
         let instance = component.import(name, ComponentTypeRef::Instance(ty));
         component.export(
-            REQUIRED_V2_EXPORT,
+            lifecycle_export,
             ComponentExportKind::Instance,
             instance,
             None,
         );
         component.finish()
+    }
+
+    #[test]
+    fn modular_encoder_requires_the_ui_pin() {
+        let ui = component_with_export("elastos:ui/ui@0.2.0", "elastos:core/lifecycle@0.1.0");
+        let err = validate_for_contract(Some("elastos:core@0.1"), &ui).unwrap_err();
+        let expected = "component import elastos:ui/ui@0.2.0 is not pinned";
+        assert_eq!(err.to_string(), expected);
+        validate_for_contract(Some("elastos:core@0.1+elastos:ui@0.2"), &ui).unwrap();
     }
 
     #[test]

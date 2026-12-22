@@ -96,7 +96,7 @@ fn load_capsule_manifest(
     if manifest.has_pinned_requirements() {
         bail!("pinned requirements need signed bundle admission");
     }
-    if manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
+    if manifest.uses_bounded_bus() {
         bail!(crate::runtime::BOUNDED_V2_REFUSAL);
     }
     if manifest.name != name {
@@ -385,6 +385,9 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("POST /api/capsules"), "{message}");
+        crate::build_cmd::pin_core(directory.path());
+        let err = load_capsule_manifest(directory.path(), "v2-app").unwrap_err();
+        assert_eq!(err.to_string(), crate::runtime::BOUNDED_V2_REFUSAL);
         write(
             "v1-app",
             elastos_common::ELASTOS_BUS_V1_CONTRACT,

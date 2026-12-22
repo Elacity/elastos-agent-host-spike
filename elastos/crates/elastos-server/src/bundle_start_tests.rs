@@ -11894,8 +11894,6 @@ async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_princ
 /// Reading an absent device identity leaves the Home without identity files.
 #[tokio::test]
 async fn start_resident_by_bundle_binds_guest_context() {
-    use elastos_compute::ComputeProvider;
-
     let publisher = key(137);
     let home = Home::trusting(&[&publisher]).await;
     empty_installed_inventory(&home.data());
@@ -11911,6 +11909,37 @@ async fn start_resident_by_bundle_binds_guest_context() {
             &publisher,
         )
         .await;
+    check_guest_context(home, cid).await;
+}
+
+pub(crate) fn modular_manifest() -> serde_json::Value {
+    let mut m: serde_json::Value = serde_json::from_str(&manifest("modular-context")).unwrap();
+    m.as_object_mut().unwrap().remove("bus_contract");
+    m.as_object_mut().unwrap().remove("wit_world_sha256");
+    let id = "elastos:core@0.1";
+    m["wit_interfaces"][id] = elastos_common::wit_interface_sha256(id).unwrap().into();
+    m
+}
+
+#[tokio::test]
+async fn modular_bundle_requires_a_resident_start() {
+    let publisher = key(137);
+    let home = Home::trusting(&[&publisher]).await;
+    empty_installed_inventory(&home.data());
+    let guest = include_str!("../../../tests/fixtures/components/v2-context.wat")
+        .replace("elastos:bus/", "elastos:core/")
+        .replace("@2.0.0", "@0.1.0");
+    let bytes = wat::parse_str(guest).unwrap();
+    let json = modular_manifest().to_string();
+    let cid = home.staged("modular", &json, &bytes, &publisher).await;
+    let err = home.run(&cid, Some(PERSON)).await.unwrap_err();
+    let refusal = crate::runtime::BOUNDED_V2_REFUSAL;
+    assert_eq!(err.to_string(), format!("bundle_start_failed: {refusal}"));
+    check_guest_context(home, cid).await;
+}
+
+async fn check_guest_context(home: Home, cid: String) {
+    use elastos_compute::ComputeProvider;
     let component = home.runtime.component_guests().unwrap();
     #[cfg(unix)]
     let devices = ["-", "existing"];

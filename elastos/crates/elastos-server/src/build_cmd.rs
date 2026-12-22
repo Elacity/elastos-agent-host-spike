@@ -25,7 +25,7 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let (manifest, _) = checked_entry(&dir)?;
     let entry = Path::new(&manifest.entrypoint);
     contained_output(&dir, entry)?;
-    let component = build_component(&dir)?;
+    let component = build_component(&dir, &manifest)?;
     let out = write_component(&dir, entry, &component)?;
     println!(
         "{}  {}",
@@ -46,7 +46,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     checked_bundle_path(&dir, &out)?;
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
-    let component = build_component(&dir)?;
+    let component = build_component(&dir, &manifest)?;
     let cid = assemble_clean_bundle(&dir, &manifest, &bytes, &component, &out)?;
     if options.json {
         let receipt = serde_json::json!({
@@ -61,7 +61,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
+fn check_legacy_wit(dir: &Path) -> anyhow::Result<()> {
     // One byte past the embedded contract is enough to tell a longer file
     // from a match, and the read stops there.
     // A missing file is a contract mismatch. Permission errors and other I/O
@@ -73,6 +73,26 @@ fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
         Ok(_) | Err(_) => {
             anyhow::bail!("{WIT_FILE} does not match the embedded Bus v2 WIT");
         }
+    }
+    Ok(())
+}
+
+fn build_component(dir: &Path, manifest: &CapsuleManifest) -> anyhow::Result<Vec<u8>> {
+    let mut pins = Vec::new();
+    for id in manifest.wit_interfaces.keys() {
+        let pkg = elastos_common::pinned_wit_package(id).expect("validated pin");
+        let folder = id.trim_start_matches("elastos:").replace('@', "-");
+        let path = format!("wit/{folder}/package.wit");
+        let bytes = read_wit(&dir.join(&path))
+            .map_err(|e| anyhow::anyhow!("Cannot read {path} for {id} ({})", e.kind()))?;
+        if bytes != pkg.wit_bytes {
+            anyhow::bail!("{path} does not match {id}");
+        }
+        pins.push(id.as_str());
+    }
+    if pins.is_empty() {
+        check_legacy_wit(dir)?;
+        pins.push(ELASTOS_BUS_V2_CONTRACT);
     }
     let cdylib = one_cdylib(dir)?;
     let scratch = tempfile::tempdir()?;
@@ -105,7 +125,7 @@ fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
         .join(format!("{cdylib}.wasm"));
     let core = std::fs::read(&core_path)
         .map_err(|_| anyhow::anyhow!("missing built core module {}", core_path.display()))?;
-    let component = encode::componentize_core(&core, Some(ELASTOS_BUS_V2_CONTRACT))?;
+    let component = encode::componentize_core(&core, Some(&pins.join("+")))?;
     scan_forbidden_host_paths(&component, &remaps.forbidden_paths)?;
     Ok(component)
 }
@@ -343,7 +363,7 @@ fn checked_entry(dir: &Path) -> anyhow::Result<(CapsuleManifest, Vec<u8>)> {
     if manifest.execution != Some(CapsuleExecution::Component) {
         anyhow::bail!("manifest execution must be component");
     }
-    if manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT) {
+    if !manifest.uses_bounded_bus() {
         anyhow::bail!("manifest bus_contract must be {ELASTOS_BUS_V2_CONTRACT}");
     }
     let entry = Path::new(&manifest.entrypoint);
@@ -848,6 +868,18 @@ fn cargo_failed(verb: &str, output: &std::process::Output) -> anyhow::Error {
 }
 
 #[cfg(test)]
+pub(crate) fn pin_core(dir: &Path) {
+    let file = dir.join("capsule.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let keys = m.as_object_mut().unwrap();
+    keys.remove("bus_contract");
+    keys.remove("wit_world_sha256");
+    let id = "elastos:core@0.1";
+    m["wit_interfaces"][id] = elastos_common::wit_interface_sha256(id).unwrap().into();
+    std::fs::write(file, m.to_string()).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -897,6 +929,22 @@ mod tests {
             _ => panic!("build-capsule did not parse the directory"),
         }
         assert!(crate::Cli::try_parse_from(["elastos", "build-capsule"]).is_err());
+    }
+
+    #[test]
+    fn modular_build_checks_package_bytes_before_cargo() {
+        let _guard = build_lock();
+        let (_dir, project) = generated();
+        super::pin_core(&project);
+        let path = project.join("wit/core-0.1");
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("package.wit");
+        let wit = include_bytes!("../../../wit/packages/core-0.1/package.wit");
+        std::fs::write(&file, wit).unwrap();
+        assert!(super::checked_entry(&project).is_ok());
+        std::fs::write(file, &wit[1..]).unwrap();
+        let expected = "wit/core-0.1/package.wit does not match elastos:core@0.1";
+        assert_eq!(run(project).unwrap_err().to_string(), expected);
     }
 
     #[test]

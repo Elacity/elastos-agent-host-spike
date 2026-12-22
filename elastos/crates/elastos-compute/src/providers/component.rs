@@ -52,6 +52,74 @@ mod v2 {
     });
 }
 
+mod modular {
+    use super::{v2::elastos::bus, Component, ComponentState, HasSelf, Linker};
+    wasmtime::component::bindgen!({
+        path: ["../../wit/packages/core-0.1", "../../wit/packages/ui-0.2"],
+        inline: "package elastos:host; world pinned { import elastos:ui/ui@0.2.0; export elastos:core/lifecycle@0.1.0; }",
+        world: "elastos:host/pinned",
+        with: { "elastos:core/types": super::v2::elastos::bus::types },
+    });
+
+    pub(super) enum Bindings {
+        Pinned(Pinned),
+        Legacy(super::v2::ProductCapsuleV2),
+    }
+
+    impl Bindings {
+        pub(super) async fn instantiate_async(
+            store: &mut wasmtime::Store<ComponentState>,
+            component: &Component,
+            linker: &Linker<ComponentState>,
+        ) -> wasmtime::Result<Self> {
+            match store.data().modular.clone() {
+                Some(pre) => pre.instantiate_async(store).await.map(Self::Pinned),
+                None => super::v2::ProductCapsuleV2::instantiate_async(store, component, linker)
+                    .await
+                    .map(Self::Legacy),
+            }
+        }
+    }
+
+    // Bind the same host functions (including trappable random.fill) under
+    // exact package names. Wasmtime alone accepts absent empty instances.
+    pub(super) fn prepare(
+        component: &Component,
+        ui: bool,
+    ) -> wasmtime::Result<PinnedPre<ComponentState>> {
+        let mut linker = Linker::<ComponentState>::new(component.engine());
+        let ty = component.component_type();
+        let lifecycle = "elastos:core/lifecycle@0.1.0";
+        if !ty.exports(component.engine()).any(|(n, _)| n == lifecycle) {
+            wasmtime::bail!("component must export {lifecycle}");
+        }
+        for (name, _) in ty.imports(component.engine()) {
+            macro_rules! bind {
+                ($module:ident) => {
+                    bus::$module::add_to_linker_instance::<_, HasSelf<_>>(
+                        &mut linker.instance(name)?,
+                        |s| s,
+                    )?
+                };
+            }
+            match name {
+                "elastos:core/types@0.1.0" => bind!(types),
+                "elastos:core/runtime@0.1.0" => bind!(runtime),
+                "elastos:core/identity@0.1.0" => bind!(identity),
+                "elastos:core/capabilities@0.1.0" => bind!(capabilities),
+                "elastos:core/providers@0.1.0" => bind!(providers),
+                "elastos:core/clock@0.1.0" => bind!(clock),
+                "elastos:core/random@0.1.0" => bind!(random),
+                "elastos:ui/ui@0.2.0" if ui => {
+                    elastos::ui::ui::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                }
+                _ => wasmtime::bail!("component import {name} is not pinned"),
+            }
+        }
+        PinnedPre::new(linker.instantiate_pre(component)?)
+    }
+}
+
 type V2BusError = v2::elastos::bus::types::BusError;
 type V2Result<T> = std::result::Result<T, V2BusError>;
 
@@ -209,6 +277,7 @@ struct LaunchContext {
 }
 
 struct ComponentActivation {
+    modular: Option<modular::PinnedPre<ComponentState>>,
     launch: LaunchContext,
     #[cfg(test)]
     observed_context: Option<(Option<String>, String, Option<String>)>,
@@ -471,6 +540,7 @@ const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
 const BOOK_CLOSED: &str = "the grant book is closed";
 
 struct ComponentState {
+    modular: Option<modular::PinnedPre<ComponentState>>,
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
@@ -1229,7 +1299,7 @@ impl ComponentProvider {
         {
             return Err(refused());
         }
-        if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT) {
+        if !instance.manifest.uses_bounded_bus() {
             return Err(refused());
         }
         if instance.stop_requested.load(Ordering::Acquire)
@@ -1390,7 +1460,9 @@ impl ComponentProvider {
         entry.run_deadline = Duration::from_secs(30);
         if v2 {
             entry.status = CapsuleStatus::Running;
-            entry.manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            if !entry.manifest.is_modular_bus() {
+                entry.manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            }
         }
         true
     }
@@ -1600,7 +1672,7 @@ impl ComponentProvider {
         .map_err(|_| ElastosError::Compute("Component compiler is unavailable".into()))?;
         #[cfg(test)]
         let worker_gate = self.worker_gate.lock().unwrap().take();
-        let is_v2 = manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+        let is_v2 = manifest.uses_bounded_bus();
         let (engine, component) =
             tokio::task::spawn_blocking(move || -> Result<(Engine, Component)> {
                 let _compile_permit = compile_permit;
@@ -1614,16 +1686,23 @@ impl ComponentProvider {
             .map_err(|err| {
                 ElastosError::Compute(format!("Component load task join error: {err}"))
             })??;
+        let ui = manifest.wit_interfaces.contains_key("elastos:ui@0.2");
+        let modular = manifest
+            .is_modular_bus()
+            .then(|| modular::prepare(&component, ui))
+            .transpose()
+            .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         let id = CapsuleId::new(format!("component-{}", uuid::Uuid::new_v4()));
 
         let mut instances = self.instances.write().await;
         let grants = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
-        if manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
+        if manifest.uses_bounded_bus() {
             self.host_state.register_guest(id.clone(), grants.clone());
         }
         instances.insert(
             id.clone(),
             ComponentActivation {
+                modular,
                 launch: LaunchContext {
                     session: id.0.clone(),
                     ..LaunchContext::default()
@@ -1747,6 +1826,7 @@ impl ComponentProvider {
         #[cfg(test)]
         let exit_gate = instance.exit_gate.clone();
         let state = ComponentState {
+            modular: instance.modular.clone(),
             launch: instance.launch.clone(),
             sealed: instance.sealed,
             grants: instance.grants.clone(),
@@ -2083,13 +2163,11 @@ impl ComponentProvider {
                 "ComponentProvider only accepts elastos.component/v1 manifests".into(),
             ));
         }
-        // Unit 5 replaces this refusal with modular linking.
-        // Test: provider_refuses_modular_manifest_before_v1_load
-        if manifest.is_modular_bus() {
-            return Err(ElastosError::InvalidManifest(
-                "modular component capsules cannot load: this Runtime does not yet link wit_interfaces"
-                    .into(),
-            ));
+        for id in manifest.wit_interfaces.keys() {
+            if !matches!(id.as_str(), "elastos:core@0.1" | "elastos:ui@0.2") {
+                let reason = format!("This Runtime cannot link {id}");
+                return Err(ElastosError::InvalidManifest(reason));
+            }
         }
         Ok(())
     }
@@ -2191,8 +2269,10 @@ impl ComponentProvider {
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
         let mut linker = Linker::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        if state.modular.is_none() {
+            v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+                .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        }
         let end = Self::run_v2_linked(
             engine,
             component,
@@ -2284,7 +2364,7 @@ impl ComponentProvider {
             }
         });
         let bindings =
-            match v2::ProductCapsuleV2::instantiate_async(&mut store, &component, &linker).await {
+            match modular::Bindings::instantiate_async(&mut store, &component, &linker).await {
                 Ok(bindings) => bindings,
                 Err(err) => {
                     if let Some(order) = &control.exit_order {
@@ -2316,12 +2396,11 @@ impl ComponentProvider {
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
         ready(Ok(())).await?;
+        use modular::Bindings::*;
         let ran = store
-            .run_concurrent(async move |accessor| {
-                bindings
-                    .elastos_bus_lifecycle()
-                    .call_run(accessor, events)
-                    .await
+            .run_concurrent(async move |accessor| match bindings {
+                Pinned(g) => g.elastos_core_lifecycle().call_run(accessor, events).await,
+                Legacy(g) => g.elastos_bus_lifecycle().call_run(accessor, events).await,
             })
             .await;
         if store.data().ended_by_stop {
@@ -3070,7 +3149,7 @@ fn bridge_failure(err: String) -> elastos::bus::types::BusError {
 /// A v2 guest that is running, stopping, or still has a worker that has not
 /// joined. A stop/start loop cannot pass the cap by leaving the thread up.
 fn v2_slot(item: &ComponentActivation) -> bool {
-    item.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
+    item.manifest.uses_bounded_bus()
         && (item.starting
             || item.join.is_some()
             || matches!(
@@ -3152,9 +3231,7 @@ impl ResidentLifecycle for ComponentProvider {
             .get(&handle.id)
             .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?
             .manifest
-            .bus_contract
-            .as_deref()
-            == Some(ELASTOS_BUS_V2_CONTRACT);
+            .uses_bounded_bus();
         if is_v2 {
             return self.start_v2_resident(handle).await;
         }
@@ -3286,7 +3363,7 @@ impl ComputeProvider for ComponentProvider {
     /// caller uses [`ComponentProvider::start_resident`] and waits for the end.
     async fn start(&self, handle: &CapsuleHandle) -> Result<()> {
         let mut resident = self.start_resident(handle).await?;
-        if resident.handle.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
+        if resident.handle.manifest.uses_bounded_bus() {
             return Ok(());
         }
         match resident.ended().await {
@@ -3311,7 +3388,7 @@ impl ComputeProvider for ComponentProvider {
             return Ok(());
         };
         let id = handle.id.clone();
-        let v2 = instance.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+        let v2 = instance.manifest.uses_bounded_bus();
         if !v2 && instance.status == CapsuleStatus::Running {
             // A resident v1 activation is ended by its own epoch callback; the
             // worker removes the entry when the run ends.
@@ -3610,6 +3687,7 @@ impl ComponentState {
         principal_id: Option<String>,
     ) -> Self {
         Self {
+            modular: None,
             sealed: false,
             hostcall,
             launch: LaunchContext {
@@ -4449,8 +4527,11 @@ impl v2::elastos::bus::types::Host for ComponentState {}
 
 impl v2::elastos::bus::runtime::Host for ComponentState {
     fn info(&mut self) -> v2::elastos::bus::runtime::RuntimeInfo {
+        let legacy = ELASTOS_BUS_V2_CONTRACT;
+        let core = "elastos:core@0.1.0";
+        let abi = if self.modular.is_some() { core } else { legacy };
         v2::elastos::bus::runtime::RuntimeInfo {
-            abi: ELASTOS_BUS_V2_CONTRACT.into(),
+            abi: abi.into(),
             runtime_version: env!("CARGO_PKG_VERSION").into(),
             capsule_cid: self.launch.cid.clone(),
         }
@@ -5096,16 +5177,16 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
     }
 }
 
-impl v2::elastos::bus::ui::Host for ComponentState {}
-impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
-    async fn present(
-        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-        document: Vec<v2::elastos::bus::ui::Block>,
-    ) -> std::result::Result<(), v2::elastos::bus::types::BusError> {
+impl ComponentState {
+    async fn present_blocks<T>(
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        document: Vec<T>,
+        convert: fn(T) -> Block,
+    ) -> V2Result<()> {
         let (opened, bucket, prepared) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
-            let blocks = document.into_iter().map(host_block).collect();
+            let blocks = document.into_iter().map(convert).collect();
             let prepared = access.get().present_parts(blocks);
             (opened, bucket, prepared)
         });
@@ -5198,9 +5279,23 @@ fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, g
     }
 }
 
-fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::Block {
+// The UI packages share frame and grant checks. The legacy package
+// alone has table, card and status-badge blocks.
+macro_rules! ui_blocks {
+    ($ui:ident, $($extra:tt)*) => {
+impl $ui::Host for ComponentState {}
+impl $ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn present(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        document: Vec<$ui::Block>,
+    ) -> V2Result<()> {
+        ComponentState::present_blocks(accessor, document, host_block).await
+    }
+}
+
+fn host_block(block: $ui::Block) -> crate::providers::bus2_ui::Block {
     use crate::providers::bus2_ui::{Block, FrameControl, Tab};
-    use v2::elastos::bus::ui::Block as Guest;
+    use $ui::Block as Guest;
     match block {
         Guest::Heading((level, spans)) => Block::Heading {
             level,
@@ -5221,9 +5316,7 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             items: items.into_iter().map(host_item).collect(),
         },
         Guest::Choice(choice) => host_choice(choice),
-        Guest::Table(t) => Block::Table(t.headers, t.rows),
-        Guest::Card(c) => Block::Card(c.title, c.body),
-        Guest::StatusBadge(b) => Block::StatusBadge(b.label, b.state),
+        $($extra)*
         Guest::Tabs(tabs) => Block::Tabs {
             tabs: tabs
                 .into_iter()
@@ -5269,8 +5362,8 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
     }
 }
 
-fn host_choice(choice: v2::elastos::bus::ui::Choice) -> Block {
-    use v2::elastos::bus::ui::ChoiceState;
+fn host_choice(choice: $ui::Choice) -> Block {
+    use $ui::ChoiceState;
     Block::Choice {
         action: choice.control.action,
         spans: choice.control.label.into_iter().map(host_span).collect(),
@@ -5286,9 +5379,9 @@ fn host_choice(choice: v2::elastos::bus::ui::Choice) -> Block {
     }
 }
 
-fn host_span(span: v2::elastos::bus::ui::Span) -> crate::providers::bus2_ui::Span {
+fn host_span(span: $ui::Span) -> crate::providers::bus2_ui::Span {
     use crate::providers::bus2_ui::Span as Host;
-    use v2::elastos::bus::ui::Span as Guest;
+    use $ui::Span as Guest;
     match span {
         Guest::Plain(text) => Host::Plain(text),
         Guest::Strong(text) => Host::Strong(text),
@@ -5297,18 +5390,18 @@ fn host_span(span: v2::elastos::bus::ui::Span) -> crate::providers::bus2_ui::Spa
     }
 }
 
-fn host_item(item: v2::elastos::bus::ui::Item) -> crate::providers::bus2_ui::Item {
+fn host_item(item: $ui::Item) -> crate::providers::bus2_ui::Item {
     use crate::providers::bus2_ui::Item as Host;
-    use v2::elastos::bus::ui::Item as Guest;
+    use $ui::Item as Guest;
     match item {
         Guest::Spans(spans) => Host::Spans(spans.into_iter().map(host_span).collect()),
         Guest::Blocks(blocks) => Host::Blocks(blocks.into_iter().map(host_nested).collect()),
     }
 }
 
-fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui::Block {
+fn host_nested(block: $ui::Nested) -> crate::providers::bus2_ui::Block {
     use crate::providers::bus2_ui::{Block, Item};
-    use v2::elastos::bus::ui::Nested as Guest;
+    use $ui::Nested as Guest;
     match block {
         Guest::Heading((level, spans)) => Block::Heading {
             level,
@@ -5352,6 +5445,21 @@ fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui
             empty: false,
         },
     }
+}
+    };
+}
+
+use v2::elastos::bus::ui as legacy_ui;
+ui_blocks!(legacy_ui,
+        legacy_ui::Block::Table(t) => Block::Table(t.headers, t.rows),
+        legacy_ui::Block::Card(c) => Block::Card(c.title, c.body),
+        legacy_ui::Block::StatusBadge(b) => Block::StatusBadge(b.label, b.state),
+);
+
+mod pinned_ui {
+    use super::modular::elastos::ui::ui;
+    use super::{Block, Choice, ComponentState, HasSelf, V2Result};
+    ui_blocks!(ui,);
 }
 
 #[cfg(test)]
@@ -5783,8 +5891,32 @@ mod tests {
         manifest.validate().unwrap();
         assert!(manifest.is_modular_bus());
         let bytes = std::fs::read(path.join(&manifest.entrypoint)).unwrap();
-        let expected =
-            "modular component capsules cannot load: this Runtime does not yet link wit_interfaces";
+        let guest = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
+            .replace("elastos:bus/", "elastos:core/")
+            .replace("@2.0.0", "@0.1.0");
+        let runtime = r#"(component (import "elastos:core/runtime@0.1.0" (instance))"#;
+        let guest = guest.replace("(component", runtime);
+        let ui = r#"(component (import "elastos:ui/ui@0.2.0" (instance))"#;
+        let extra = wat::parse_str(guest.replace("(component", ui)).unwrap();
+        let core = wat::parse_str(guest).unwrap();
+        let mut m = manifest.clone();
+        for wasm in [core, extra.clone()] {
+            let loaded = provider.load_checked(wasm, m.clone(), false).await;
+            assert!(loaded.is_ok(), "{loaded:?}");
+            let handle = loaded.unwrap();
+            let mut resident = provider.start_resident(&handle).await.unwrap();
+            provider.stop(&handle).await.unwrap();
+            assert_eq!(resident.ended().await, ActivationOutcome::Stopped);
+            let id = "elastos:ui@0.2";
+            if !m.wit_interfaces.contains_key(id) {
+                let attempt = provider.load_checked(extra.clone(), m.clone(), false).await;
+                let expected = "component import elastos:ui/ui@0.2.0 is not pinned";
+                assert!(matches!(attempt, Err(ElastosError::InvalidManifest(s)) if s == expected));
+                m.wit_interfaces
+                    .insert(id.into(), elastos_common::wit_interface_sha256(id).unwrap());
+            }
+        }
+        let expected = "component must export elastos:core/lifecycle@0.1.0";
 
         let err = provider
             .load_admitted(bytes.clone(), manifest.clone())
