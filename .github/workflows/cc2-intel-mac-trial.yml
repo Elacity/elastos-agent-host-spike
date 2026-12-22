@@ -1,0 +1,121 @@
+name: CC-2 Intel Mac trial
+
+# One question: can GitHub's Intel Mac runner build elastos, start a Linux virtual
+# machine and run the hermetic capsule build live? It runs only on a push to this
+# trial branch, nothing waits for it, and it is not part of the CC-2 check.
+on:
+  push:
+    branches: [claude/own-cc-2-intel-mac]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cc2-intel-mac-trial
+  cancel-in-progress: true
+
+jobs:
+  hermetic-build:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: what this runner is
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          sysctl kern.hv_support || true
+          df -h "$RUNNER_TEMP"
+      - name: build elastos for an Intel Mac
+        timeout-minutes: 60
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+          CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/build
+        run: |
+          (cd elastos && time cargo build --locked -p elastos-server --bin elastos)
+          cp "$CARGO_TARGET_DIR/debug/elastos" "$RUNNER_TEMP/elastos"
+          du -sh "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
+          rm -rf "$RUNNER_TEMP/target" "$RUNNER_TEMP/build"
+          file "$RUNNER_TEMP/elastos"
+          "$RUNNER_TEMP/elastos" --version
+          df -h "$RUNNER_TEMP"
+      # Every file is checked before anything in it runs. GitHub's release pages publish the
+      # SHA-256 of the first two and the disk image, Docker's site that of its command-line
+      # tool, and Colima 0.10.3 names the SHA-512 of the disk image it accepts.
+      - name: download and check the four pinned files
+        run: |
+          mkdir "$RUNNER_TEMP/files" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/lima" "$RUNNER_TEMP/docker"
+          cd "$RUNNER_TEMP/files"
+          get() { curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$1" "$2"; }
+          get colima https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64
+          get lima.tar.gz https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz
+          get docker.tgz https://download.docker.com/mac/static/stable/x86_64/docker-29.10.2.tgz
+          get disk.raw.gz https://github.com/abiosoft/colima-core/releases/download/v0.10.4/ubuntu-24.04-minimal-cloudimg-amd64-docker.raw.gz
+          shasum -a 256 --check --strict <<'SUMS'
+          3082737fe8a98afda11cba7d9a20b6e56fe80c6153464beda04bec630758770b  colima
+          56a2c9f6a78267d333ebd48da3e254898dc5dce81eb16757e8908404de909baf  lima.tar.gz
+          9c6e016313cca6e838e902a8506e3da2aed0ebcbe0f1d40ca483e65e5523a14d  docker.tgz
+          4cd967d2c58aa6971621343d372255b14ffbfe28a185cda0e3c34ac8a1eb15e6  disk.raw.gz
+          SUMS
+          shasum -a 512 --check --strict <<'SUMS'
+          27652801b6606b457f4f34836358c0e9978aeb98757d0271165e3f09672f930ccc2d957e15726f7e7f22c302b20a3d30c64ead68adaa5f24a4f959cd34b56b5b  disk.raw.gz
+          SUMS
+          ls -l
+          install -m 755 colima "$RUNNER_TEMP/bin/colima"
+          tar -xzf lima.tar.gz -C "$RUNNER_TEMP/lima"
+          tar -xzf docker.tgz -C "$RUNNER_TEMP/docker"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/lima/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/docker/docker" >> "$GITHUB_PATH"
+      - name: start the Linux virtual machine
+        timeout-minutes: 20
+        run: |
+          command -v colima limactl docker
+          limactl --version
+          time colima start --runtime docker --vm-type vz --mount-type virtiofs --mount "$RUNNER_TEMP:w" \
+            --cpus 4 --memory 6 --disk 20 --ssh-config=false --disk-image "$RUNNER_TEMP/files/disk.raw.gz"
+          rm "$RUNNER_TEMP/files/disk.raw.gz"
+          docker version
+          df -h "$RUNNER_TEMP"
+      - name: fetch the pinned builder image
+        run: |
+          image=$(jq -er '.builder_image' tools/capsule-builder/builder-pin.json)
+          [[ "$image" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]
+          time docker pull --platform=linux/amd64 "$image"
+          df -h "$RUNNER_TEMP"
+      - name: run the whole CC-2 build check live on this Mac
+        timeout-minutes: 40
+        run: |
+          # The virtual machine sees only this folder, so the build's scratch files go there.
+          mkdir "$RUNNER_TEMP/scratch"
+          export TMPDIR="$RUNNER_TEMP/scratch"
+          (cd "$RUNNER_TEMP" && ./elastos init cc2-app --type bus2 > /dev/null)
+          cargo fetch --locked --manifest-path "$RUNNER_TEMP/cc2-app/Cargo.toml"
+          time scripts/cc2-cross-os-cid-check.sh build --elastos "$RUNNER_TEMP/elastos" \
+            --scaffold "$RUNNER_TEMP/cc2-app" --out-receipt "$RUNNER_TEMP/receipt.json"
+          # The script's note says "Mac Studio"; this one was made here.
+          jq 'del(.note)' "$RUNNER_TEMP/receipt.json"
+          for key in bundle_cid component_sha256; do
+            live=$(jq -er ".$key" "$RUNNER_TEMP/receipt.json")
+            studio=$(jq -er ".$key" tools/capsule-builder/macos-receipt.json)
+            echo "$key: Intel Mac $live, Mac Studio receipt $studio"
+            [[ "$live" == "$studio" ]]
+          done
+      - name: what the virtual machine said
+        if: failure()
+        run: |
+          df -h "$RUNNER_TEMP" || true
+          colima status || true
+          for log in "$HOME"/.colima/_lima/colima/{ha.stderr,serial*}.log; do
+            [ -f "$log" ] && { echo "== $log"; tail -n 60 "$log"; }
+          done
+          true
