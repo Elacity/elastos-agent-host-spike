@@ -279,6 +279,10 @@ pub(super) async fn home_launch(
             )
         })?
     };
+    let opening = launch
+        .as_ref()
+        .filter(|_| target_summary.attach_kind == "component")
+        .and_then(|summary| summary.capsule_id.clone());
     let capsule_id = launch.as_ref().and_then(|summary| {
         let id = summary.capsule_id.as_ref()?;
         let single =
@@ -306,6 +310,7 @@ pub(super) async fn home_launch(
         launch_status: launch.as_ref().map(|summary| summary.status.clone()),
         launch_detail: launch.as_ref().and_then(|summary| summary.detail.clone()),
         capsule_id,
+        opening,
     }))
 }
 

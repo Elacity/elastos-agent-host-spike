@@ -3113,31 +3113,84 @@ async fn signing_out_ends_a_first_frame_read_in_the_app_runtime() {
         let (status, body) = read.await.unwrap();
         assert_eq!(body.contains("private words"), !leaves, "{name}: {body}");
         assert_eq!(status == StatusCode::OK, !leaves, "{name}: {status} {body}");
-        if !leaves {
-            // Handed another document, the app still holds the first one's
-            // frame. The page asks for a frame other than the one it showed.
-            let next = {
-                let (app, token) = (app.clone(), owner.home_token.clone());
-                let query = "app=documents&after=1";
-                tokio::spawn(async move { frame_body(&app, &token, query).await })
-            };
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(!next.is_finished(), "the earlier document was answered");
-            provider.testing_store_v2_frame(
-                handle.id.as_str(),
-                Some(principal),
-                vec![Block::Paragraph {
-                    spans: vec![Span::Plain("next document".into())],
-                }],
-            );
-            let (status, body) = next.await.unwrap();
-            assert_eq!(status, StatusCode::OK);
-            assert!(body.contains("next document"), "{body}");
-        }
         ComputeProvider::stop(provider.as_ref(), &handle)
             .await
             .unwrap();
     }
+    task.abort();
+}
+
+/// A document opening starts a new app under one name. Asked by the opening's
+/// own id, Home answers with that one's frame or with nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_frame_asked_by_opening_is_never_an_earlier_ones() {
+    use elastos_compute::providers::bus2_ui::{Block, Span};
+    use elastos_compute::ComputeProvider;
+
+    const NOTHING: &str = r#"{"nodes":[],"revision":0}"#;
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let person = |name: &str| {
+        passkey_authority_with_name_role_credential(
+            dir.path(),
+            Some(name),
+            crate::auth::RuntimePrincipalRole::Admin,
+            name,
+        )
+    };
+    let (owner, other) = (person("opening-owner"), person("opening-other"));
+    let principal = owner.principal_id.as_str();
+    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    let secret = "frame-by-opening";
+    let (api_url, task, _, _, _) = spawn_frame_runtime(dir.path(), runtime.clone(), secret).await;
+    write_frame_coords(dir.path(), &api_url, secret);
+    let app = gateway_router(test_state(dir.path()));
+    let paint = |id: &str, text: &str| {
+        let spans = vec![Span::Plain(text.into())];
+        provider.testing_store_v2_frame(id, Some(principal), vec![Block::Paragraph { spans }]);
+    };
+    let ask = |token: &str, opening: &str| {
+        let (app, token) = (app.clone(), token.to_string());
+        let query = format!("app={opening}");
+        async move { frame_body(&app, &token, &query).await }
+    };
+
+    let first = started_v2_resident(&provider).await;
+    register_documents_resident(&runtime, first.id.as_str(), principal).await;
+    paint(first.id.as_str(), "first document");
+    let (_, body) = ask(&owner.home_token, first.id.as_str()).await;
+    assert!(body.contains("first document"), "{body}");
+
+    // The next document replaces it and is slower than one read waits.
+    let second = started_v2_resident(&provider).await;
+    register_documents_resident(&runtime, second.id.as_str(), principal).await;
+    ComputeProvider::stop(provider.as_ref(), &first)
+        .await
+        .unwrap();
+    runtime
+        .hold_capsule_registry_for_test()
+        .await
+        .remove(first.id.as_str());
+    let (status, body) = ask(&owner.home_token, second.id.as_str()).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, NOTHING));
+    let read = tokio::spawn(ask(&owner.home_token, second.id.as_str()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    paint(second.id.as_str(), "second document");
+    let (_, body) = read.await.unwrap();
+    assert!(body.contains("second document"), "{body}");
+
+    // The opening that is over has nothing, and an id is not a permission.
+    let (_, body) = ask(&owner.home_token, first.id.as_str()).await;
+    assert_eq!(body, NOTHING);
+    let (_, body) = ask(&other.home_token, second.id.as_str()).await;
+    assert_eq!(body, NOTHING);
     task.abort();
 }
 
@@ -12572,6 +12625,8 @@ async fn test_home_launch_validates_shell_targets() {
     assert_eq!(payload["attach_kind"], "component");
     assert_eq!(payload["launch_status"], "launched");
     assert_eq!(payload["capsule_id"], "documents");
+    // The page knows the app by its name and this opening by its own id.
+    assert_eq!(payload["opening"], "wasm-documents-instance");
     assert_eq!(payload["route"], "");
 
     for path in ["/apps/documents/", "/apps/documents/documents.js"] {

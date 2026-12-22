@@ -1007,6 +1007,10 @@ struct HomeLaunchResponse {
     launch_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capsule_id: Option<String>,
+    /// The running app this launch opened, by its own id. A document opening
+    /// starts a new one, so the page can tell its frame from the last one's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opening: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

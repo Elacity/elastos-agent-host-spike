@@ -155,8 +155,9 @@ test("Escape on the Documents frame calls showV2App(\"\")", () => {
   assert.equal(opened.frame.dataset.app, undefined);
 });
 
-// The real host functions drive the real renderer.
-test("neither a closed document nor its late answer shows when the next one opens", async () => {
+// The real host functions drive the real renderer. Every document opening has
+// its own id, and only the frame of the current one is ever painted.
+async function openings() {
   const { startHomeFrame } = await import("../capsules/home/browser/home-frame.js");
   const doc = { body: {}, activeElement: null, createElement: (tag) => node(tag) };
   function node(tag) {
@@ -178,54 +179,103 @@ test("neither a closed document nor its late answer shows when the next one open
     });
   }
   const panel = node("section");
-  const { context } = host(panel);
-  const words = (item) => (item.textContent || "") + (item.children || []).map(words).join(" ");
-  const visible = () => (panel.hidden ? "" : words(panel));
-  const asked = [];
-  const timer = startHomeFrame(panel, (_signal, after) => {
+  const { context, close } = host(panel);
+  // A browser gives the focus to a control only while it is shown.
+  close.focus = () => { if (!panel.hidden) doc.activeElement = close; };
+  const page = { panel, doc, close, asked: [], background: false };
+  startHomeFrame(panel, () => {
     if (!panel.dataset.app) return Promise.resolve({ revision: 0, nodes: [] });
-    return new Promise((answer) => asked.push({ after, answer }));
-  }, 60000, {
-    deadlineMs: 60000,
+    return new Promise((answer) => page.asked.push({ opening: panel.dataset.opening, answer }));
+  }, 2000, {
+    hidden: () => page.background,
+    setInterval: (tick) => { page.poll = tick; return 0; },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
     onRefresh: (repoll) => { context.repoll = repoll; vm.runInContext("refreshV2Frame = repoll", context); },
   });
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
-  const page = (revision, text) => ({ revision, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text }] }] });
-  try {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 2));
+  const words = (item) => (item.textContent || "") + (item.children || []).map(words).join(" ");
+  page.shows = () => words(panel);
+  page.open = async (opening) => { context.showV2App("documents", opening); await settle(); };
+  page.shut = async () => { context.showV2App(""); await settle(); };
+  page.answer = async (index, text) => {
+    page.asked[index].answer(text === ""
+      ? { revision: 0, nodes: [] }
+      : { revision: index + 1, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text }] }] });
     await settle();
-    context.showV2App("documents", true);
-    await settle();
-    asked[0].answer(page(3, "first document"));
-    await settle();
-    assert.match(visible(), /first document/);
+  };
+  page.tick = async () => { page.poll(); await settle(); };
+  await settle();
+  await page.open("one");
+  await page.answer(0, "first document");
+  assert.match(page.shows(), /first document/);
+  return page;
+}
 
-    // Closed: gone at once, not on the next poll.
-    context.showV2App("");
-    assert.doesNotMatch(words(panel), /first document/);
-    await settle();
-    context.showV2App("documents", true);
-    assert.doesNotMatch(words(panel), /first document/);
-    await settle();
-    assert.equal(asked[1].after, 3, "the app still holds the first document's frame");
+test("a closed document is gone at once and never greets the next opening", async () => {
+  const page = await openings();
+  await page.shut();
+  assert.doesNotMatch(page.shows(), /first document/);
+  await page.open("two");
+  assert.doesNotMatch(page.shows(), /first document/);
+  assert.equal(page.asked[1].opening, "two");
+  await page.answer(1, "second document");
+  assert.match(page.shows(), /second document/);
+});
 
-    // Another document while it shows and a read is out.
-    context.showV2App("documents", true);
-    await settle();
-    assert.equal(asked.length, 3);
-    asked[1].answer(page(4, "second document"));
-    await settle();
-    assert.doesNotMatch(words(panel), /second document/);
-    asked[2].answer(page(5, "third document"));
-    await settle();
-    assert.match(visible(), /third document/);
+test("no answer asked for by an earlier opening is painted, however it is late", async () => {
+  // Still out when the next document opens.
+  const page = await openings();
+  await page.tick();
+  await page.open("two");
+  await page.answer(1, "first document");
+  assert.doesNotMatch(page.shows(), /first document/);
 
-    // Clicking the same app again hands it nothing new: what it shows stays.
-    context.showV2App("documents");
-    assert.match(visible(), /third document/);
-    await settle();
-    assert.equal(asked[3].after, 0);
-  } finally {
-    for (const { answer } of asked) answer(page(6, ""));
-    clearInterval(timer);
+  // In hand in the very moment the next one opens.
+  page.asked[2].answer({ revision: 9, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "second document" }] }] });
+  await null;
+  await page.open("three");
+  assert.doesNotMatch(page.shows(), /second document/);
+
+  // Out while the person is in another tab.
+  page.background = true;
+  await page.open("four");
+  await page.answer(3, "third document");
+  page.background = false;
+  await page.tick();
+  assert.doesNotMatch(page.shows(), /third document/);
+  assert.equal(page.asked.at(-1).opening, "four");
+});
+
+test("a slow document shows nothing until it paints, for as long as that takes", async () => {
+  const page = await openings();
+  await page.open("two");
+  for (let index = 1; index <= 5; index += 1) {
+    await page.answer(index, "");
+    assert.doesNotMatch(page.shows(), /first|second/);
+    await page.tick();
+    assert.equal(page.asked[index + 1].opening, "two");
   }
+  await page.answer(6, "second document");
+  assert.match(page.shows(), /second document/);
+});
+
+test("opening a document gives Close the keyboard, and leaves someone who moved on", async () => {
+  const page = await openings();
+  const desktop = { tag: "iframe" };
+  page.doc.activeElement = desktop;
+  await page.open("two");
+  assert.equal(page.doc.activeElement, page.close);
+  await page.answer(1, "second document");
+  assert.equal(page.doc.activeElement, page.close);
+  await page.open("three");
+  page.doc.activeElement = desktop;
+  await page.answer(2, "third document");
+  assert.equal(page.doc.activeElement, desktop);
+});
+
+test("opening the same running app again keeps what it shows", async () => {
+  const page = await openings();
+  await page.open("one");
+  assert.match(page.shows(), /first document/);
 });

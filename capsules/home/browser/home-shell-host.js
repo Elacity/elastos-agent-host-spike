@@ -292,25 +292,31 @@ let refreshV2Frame = null;
 const homeV2Frame = document.getElementById("home-v2-frame");
 const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 
-// `redraws`: this launch handed the app something new to show.
-function showV2App(id, redraws = false) {
+// `opening` is the id of the running app that this launch opened. The frame of
+// that one app is all the panel ever shows.
+function showV2App(id, opening = "") {
   const next = typeof id === "string" ? id : "";
-  const changed = next !== shownV2App;
+  const changed = next !== shownV2App ||
+    (next !== "" && opening !== (homeV2Frame?.dataset.opening || ""));
   shownV2App = next;
   if (!homeV2Frame) return;
   if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   if (shownV2App) {
     homeV2Frame.dataset.app = shownV2App;
+    if (opening) homeV2Frame.dataset.opening = opening;
+    else delete homeV2Frame.dataset.opening;
+    // The refresh clears and hides what was shown before. The empty panel is
+    // shown after it, because a hidden Close button cannot take the focus.
+    if (typeof refreshV2Frame === "function") refreshV2Frame();
     homeV2Frame.hidden = false;
-    if (typeof refreshV2Frame === "function") refreshV2Frame({ opened: changed || redraws, redraws });
     const close = homeV2CloseButton(homeV2Frame);
     if (changed && close && typeof close.focus === "function") close.focus();
   } else {
     delete homeV2Frame.dataset.app;
+    delete homeV2Frame.dataset.opening;
+    if (changed && typeof refreshV2Frame === "function") refreshV2Frame();
     homeV2Frame.hidden = true;
     if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
-    // A closed app's words must not wait behind the next person or document.
-    if (changed && typeof refreshV2Frame === "function") refreshV2Frame({ opened: true });
   }
 }
 
@@ -740,7 +746,7 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     capsuleId &&
     (!launched.launch_status || launched.launch_status === "launched")
   ) {
-    showV2App(capsuleId, Boolean(query.uri));
+    showV2App(capsuleId, typeof launched.opening === "string" ? launched.opening : "");
   }
   return launched;
 }
@@ -3330,11 +3336,10 @@ if (homeV2Frame) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(3000),
   });
-  startHomeFrame(homeV2Frame, (signal, after) => {
-    const app = homeV2Frame.dataset.app || "";
+  startHomeFrame(homeV2Frame, (signal) => {
+    const app = homeV2Frame.dataset.opening || homeV2Frame.dataset.app || "";
     if (!app) return Promise.resolve({ revision: 0, nodes: [] });
-    const newer = after ? "&after=" + after : "";
-    return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app) + newer, { signal });
+    return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
   }, 2000, {
     checkAuthority: createHomeAuthorityCheck,
     press: pressHomeV2Frame,
