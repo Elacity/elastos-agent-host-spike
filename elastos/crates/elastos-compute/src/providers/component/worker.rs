@@ -1,22 +1,25 @@
 //! Single-use engine entry for the confined worker.
+use super::super::module_instantiate::{compile_part, ModuleBundle};
 use super::app_bus::{AppPort, EventPipe};
 use super::{
     ActivationOutcome, ComponentProvider, ComponentState, EngineProfile, Linker, V2End,
     V2RunControl, V2_FUEL_SLICE,
 };
+use elastos_common::worker_load::WireError;
 use elastos_common::worker_load::{
-    app::{pack, unpack},
-    MadeFor, Outcome,
+    app::{pack, unpack, Program, Source},
+    MadeFor, Outcome, MAX_TOTAL_BYTES,
 };
 use elastos_common::ElastosError;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use wasmtime::component::Component;
-use wasmtime::Engine;
+use wasmtime::{Engine, Module};
 
 #[cfg(test)]
 std::thread_local! {
@@ -46,6 +49,7 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "elastos:bus/clock@2.0.0",
     "elastos:bus/random@2.0.0",
     "elastos:bus/ui@2.0.0",
+    "elastos:bus/modules@2.0.0",
     "elastos:core/types@0.1.0",
     "elastos:core/runtime@0.1.0",
     "elastos:core/identity@0.1.0",
@@ -204,7 +208,11 @@ fn run_with_state(
     ready: impl FnOnce(),
     state: ComponentState,
 ) -> io::Result<Outcome> {
-    let GuestBytes::Compiled(engine, component) = code.load(false)? else {
+    let creators = state
+        .port
+        .as_ref()
+        .map_or(Vec::new(), |port| port.creators());
+    let (GuestBytes::Compiled(engine, component), _) = code.load(false, creators)? else {
         return Ok(Outcome::Trapped);
     };
     // The other bus's lifecycle export is a protocol mismatch. The process
@@ -276,7 +284,11 @@ fn run_v2(
         };
         (marked(STOP_GRACE_MARKER), slice, pause)
     };
-    let GuestBytes::Compiled(engine, component) = code.load(true)? else {
+    let creators = state
+        .port
+        .as_ref()
+        .map_or(Vec::new(), |port| port.creators());
+    let (GuestBytes::Compiled(engine, component), parts) = code.load(true, creators)? else {
         return Ok(Outcome::Trapped);
     };
     // The other bus's lifecycle export is a protocol mismatch. The process
@@ -289,6 +301,10 @@ fn run_v2(
     }
     let mut linker = Linker::new(&engine);
     let mut state = state;
+    // Every part has its program or its refusal, so nothing compiles here.
+    let compiler = Arc::new(Semaphore::new(0));
+    compiler.close();
+    state.modules = parts.map(|parts| (parts, compiler));
     let linked = match &state.port {
         Some(port) => match port.pins() {
             Some(pins) => {
@@ -455,10 +471,11 @@ impl AppCode {
         }
     }
 
-    fn load(self, v2: bool) -> io::Result<GuestBytes> {
+    /// `creators` signed the app's parts. Home named them to this worker.
+    fn load(self, v2: bool, creators: Vec<String>) -> io::Result<(GuestBytes, Parts)> {
         match self {
-            Self::Component(bytes) => component_for(&bytes, v2),
-            Self::Compiled(message, app) => load_compiled(message, &app, v2),
+            Self::Component(bytes) => Ok((component_for(&bytes, v2)?, None)),
+            Self::Compiled(message, app) => load_compiled(message, &app, v2, creators),
         }
     }
 }
@@ -486,31 +503,98 @@ fn engine_name(engine: &Engine) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// Compiles an app for a worker of its own to run, and says what it was made
-/// from. `None` when no compiler takes these bytes.
-pub fn compile_app(bytes: &[u8], v2: bool) -> io::Result<Option<Vec<u8>>> {
-    let GuestBytes::Compiled(engine, component) = component_for(bytes, v2)? else {
+/// The parts an app may call, with their programs.
+type Parts = Option<Arc<ModuleBundle>>;
+
+fn invalid<E>(_: E) -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+/// Takes the next `size` bytes off `bytes`.
+fn take<'a>(bytes: &mut &'a [u8], size: usize) -> io::Result<&'a [u8]> {
+    let (taken, rest) = bytes.split_at_checked(size).ok_or_else(|| invalid(()))?;
+    *bytes = rest;
+    Ok(taken)
+}
+
+/// An app's own bytes with its parts, for the worker that compiles them.
+pub fn pack_source<'a>(
+    app: &[u8],
+    parts: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> std::result::Result<Vec<u8>, WireError> {
+    let (mut source, mut bytes) = (Source { parts: Vec::new() }, app.to_vec());
+    for (name, part) in parts {
+        source.parts.push((name.to_owned(), part.len()));
+        bytes.extend(part);
+    }
+    pack(&source, &bytes)
+}
+
+/// Compiles an app and its parts for a worker of its own to run, and says what
+/// they were made from. `None` when no compiler takes the app. A part that no
+/// compiler takes is refused when the app calls it, as it always was.
+pub fn compile_app(message: Vec<u8>, v2: bool) -> io::Result<Option<Vec<u8>>> {
+    let (source, bytes): (Source, _) = unpack(message).map_err(invalid)?;
+    let again = pack(&source, &bytes).map_err(io::Error::other)?;
+    let parts = source
+        .parts
+        .iter()
+        .try_fold(0usize, |sum, (_, size)| sum.checked_add(*size));
+    let app = parts.and_then(|parts| bytes.len().checked_sub(parts));
+    let app = app.filter(|size| (1..=MAX_TOTAL_BYTES).contains(&(*size as u64)));
+    let mut rest = bytes.as_slice();
+    let app = take(&mut rest, app.ok_or_else(|| invalid(()))?)?;
+    let GuestBytes::Compiled(engine, component) = component_for(app, v2)? else {
         return Ok(None);
     };
-    let app = elastos_module_record::content_sha256(bytes);
-    let made = MadeFor {
-        app: app.iter().map(|byte| format!("{byte:02x}")).collect(),
-        engine: engine_name(&engine),
+    let digest = elastos_module_record::content_sha256(app);
+    let mut programs = component.serialize().map_err(io::Error::other)?;
+    let mut program = Program {
+        made: MadeFor {
+            app: elastos_module_record::encode_lower_hex(&digest),
+            engine: engine_name(&engine),
+        },
+        size: programs.len(),
+        parts: Vec::new(),
     };
-    let code = component.serialize().map_err(io::Error::other)?;
-    pack(&made, &code).map(Some).map_err(io::Error::other)
+    for (name, size) in source.parts {
+        let part = take(&mut rest, size)?;
+        let engine = resolve_engine(false).map_err(io::Error::other)?;
+        let made = match compile_part(&engine, part) {
+            Ok(module) => {
+                let part = module.serialize().map_err(io::Error::other)?;
+                programs.extend(&part);
+                Ok(part.len())
+            }
+            Err(why) => Err(why.to_owned()),
+        };
+        program.parts.push((name, made));
+    }
+    if !program.parts.is_empty() {
+        // The app may ask for its own source, and its worker checks the parts.
+        programs.extend(again);
+    }
+    pack(&program, &programs)
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 /// Loads a compiled program, and only the one Home asked for: made from this
 /// app, by this engine with these settings. Its bytes are the ones Home noted
 /// when the compiling worker handed them over; custody has checked that.
-fn load_compiled(message: Vec<u8>, app: &MadeFor, v2: bool) -> io::Result<GuestBytes> {
-    let (made, code): (MadeFor, _) =
-        unpack(message).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+fn load_compiled(
+    message: Vec<u8>,
+    app: &MadeFor,
+    v2: bool,
+    creators: Vec<String>,
+) -> io::Result<(GuestBytes, Parts)> {
+    let (program, bytes): (Program, _) = unpack(message).map_err(invalid)?;
     let engine = resolve_engine(v2).map_err(io::Error::other)?;
-    if made != *app || made.engine != engine_name(&engine) {
-        return Err(io::ErrorKind::InvalidData.into());
+    if program.made != *app || program.made.engine != engine_name(&engine) {
+        return Err(invalid(()));
     }
+    let mut rest = bytes.as_slice();
+    let code = take(&mut rest, program.size)?;
     // SAFETY: `deserialize` runs machine code, so the bytes must come from
     // `serialize` of this engine. Home got them over a pipe of its own from a
     // worker with this very program file, and the checks above and in custody
@@ -518,8 +602,43 @@ fn load_compiled(message: Vec<u8>, app: &MadeFor, v2: bool) -> io::Result<GuestB
     // could still answer with code of its own. That code is only ever loaded
     // here, in the confined worker of the same app, where it can do what the
     // app could do by taking over a compiler in this process.
-    let component = unsafe { Component::deserialize(&engine, &code) }.map_err(io::Error::other)?;
-    Ok(GuestBytes::Compiled(engine, component))
+    let component = unsafe { Component::deserialize(&engine, code) }.map_err(io::Error::other)?;
+    let guest = GuestBytes::Compiled(engine, component);
+    if program.parts.is_empty() {
+        return Ok((guest, None));
+    }
+    let engine = resolve_engine(false).map_err(io::Error::other)?;
+    let (mut compiled, mut refused) = (BTreeMap::new(), BTreeMap::new());
+    for (name, made) in program.parts {
+        match made {
+            Ok(size) => {
+                let code = take(&mut rest, size)?;
+                // SAFETY: as above. A part's program comes in the same answer.
+                let part = unsafe { Module::deserialize(&engine, code) };
+                compiled.insert(name, part.map_err(io::Error::other)?);
+            }
+            Err(why) => drop(refused.insert(name, why)),
+        }
+    }
+    // The source is checked like Home did: the app is the one Home named, and
+    // its signed record names these parts by their bytes.
+    let (source, bytes): (Source, _) = unpack(rest.to_vec()).map_err(invalid)?;
+    let mut rest = bytes.as_slice();
+    let parts: usize = source.parts.iter().map(|(_, size)| size).sum();
+    let root = take(
+        &mut rest,
+        bytes.len().checked_sub(parts).ok_or_else(|| invalid(()))?,
+    )?;
+    let digest = elastos_module_record::content_sha256(root);
+    if elastos_module_record::encode_lower_hex(&digest) != app.app {
+        return Err(invalid(()));
+    }
+    let mut parts = Vec::with_capacity(source.parts.len());
+    for (name, size) in source.parts {
+        parts.push((name, take(&mut rest, size)?.to_vec()));
+    }
+    let bundle = ModuleBundle::new(root.to_vec(), creators, parts).map_err(invalid)?;
+    Ok((guest, Some(Arc::new(bundle.ready_made(compiled, refused)))))
 }
 
 fn resolve_engine(v2: bool) -> elastos_common::Result<Engine> {
@@ -615,6 +734,7 @@ mod tests {
             ("clock", "now-ms", false, true),
             ("random", "fill", false, true),
             ("ui", "present", false, true),
+            ("modules", "instantiate", false, true),
         ] {
             for (is_v2, version, expected) in [(false, "1.0.0", v1), (true, "2.0.0", v2)] {
                 let name = format!("elastos:bus/{interface}@{version}");
@@ -665,13 +785,11 @@ mod tests {
         listed.sort_unstable();
         probed.sort_unstable();
         assert_eq!(probed, listed);
+        // This one is bound, but Home does not answer it for a worker yet.
+        // Until it does, an app that needs it is refused by its name.
         let inbox = "elastos:messaging/inbox@0.1.0";
         assert!(linked(true, inbox, "send"), "{inbox}");
-        // These two are bound, but Home does not answer them for a worker yet.
-        // Until it does, an app that needs one is refused by its name.
-        for name in ["elastos:bus/modules@2.0.0", inbox] {
-            assert!(!super::LINKED_INTERFACES.contains(&name), "{name}");
-        }
+        assert!(!super::LINKED_INTERFACES.contains(&inbox), "{inbox}");
     }
 
     #[test]

@@ -1035,7 +1035,10 @@ pub async fn home_launch_resident(
         let coords = load_live_runtime_coords(&state.data_dir)
             .await
             .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-        let client = capsule_launch_client_builder().build()?;
+        // The Runtime answers when the app is ready or has failed.
+        let client = capsule_launch_client_builder()
+            .timeout(super::gateway::HOME_LAUNCH_LIMIT)
+            .build()?;
         let shell =
             gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
                 .await?;

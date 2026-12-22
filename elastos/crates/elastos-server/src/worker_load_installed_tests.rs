@@ -515,7 +515,8 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
                         start_by: None,
                     };
                     let worker = worker_load_home::pinned_worker(&path).expect("installed worker");
-                    let run = worker_load_home::run_app(&path, &worker, bytes, request, None);
+                    let workers = worker_load_home::Workers::new(&path);
+                    let run = workers.run_app(&worker, bytes, request);
                     worker_load_home::resident_result(run.await)
                 },
             )
@@ -751,8 +752,14 @@ async fn open(provider: &ComponentProvider, app: Vec<u8>) -> elastos_common::Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_program_made_from_an_app_opens_it() {
     let (_home, workers, provider) = workers().await;
-    let prepare = |folder: &'static str, app| {
-        provider.prepare(Path::new(folder), app, app_manifest("prepared"))
+    let prepare = |folder: &'static str, app: Vec<u8>| {
+        let provider = &provider;
+        async move {
+            let manifest = app_manifest("prepared");
+            provider
+                .prepare(Path::new(folder), &app, &[], manifest)
+                .await
+        }
     };
     prepare("a", parked_guest()).await.unwrap();
     prepare("b", other_guest()).await.unwrap();
@@ -770,10 +777,74 @@ async fn only_the_program_made_from_an_app_opens_it() {
     let mut engine = (*a).clone();
     engine.app.engine = "0".repeat(16);
     for wrong in [swapped, anothers, engine] {
-        *workers.kept.lock().unwrap() = vec![("a".into(), Arc::new(wrong))];
+        *workers.kept.lock().unwrap() = vec![(Some("a".into()), Arc::new(wrong))];
         open(&provider, parked_guest()).await.unwrap_err();
         assert!(workers.kept.lock().unwrap().is_empty());
         open(&provider, parked_guest()).await.unwrap();
+    }
+}
+
+/// An app opened before it was prepared is compiled once: the preparing takes
+/// the program that the press left. While the app runs, nothing else in this
+/// process holds its program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_early_press_leaves_its_program_to_the_preparing() {
+    let (_home, workers, provider) = workers().await;
+    let app = provider
+        .load_admitted(parked_guest(), app_manifest("early"))
+        .await
+        .unwrap();
+    provider.start(&app).await.unwrap();
+    let left = {
+        let kept = workers.kept.lock().unwrap();
+        assert_eq!((kept.len(), &kept[0].0), (1, &None));
+        kept[0].1.clone()
+    };
+    assert_eq!(Arc::strong_count(&left), 2, "the list and this test");
+    let (bytes, manifest) = (parked_guest(), app_manifest("early"));
+    let prepare = provider.prepare(Path::new("early"), &bytes, &[], manifest);
+    prepare.await.unwrap();
+    {
+        let kept = workers.kept.lock().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0.as_deref(), Some(Path::new("early")));
+        assert!(Arc::ptr_eq(&kept[0].1, &left), "it was compiled again");
+    }
+    provider.stop(&app).await.unwrap();
+}
+
+/// Neither the number of programs nor their bytes grow beyond the limits, and
+/// nothing is compiled that could not be kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_programs_stay_within_their_limits() {
+    use worker_load_home::{KEPT_APPS, KEPT_BYTES};
+    let (_home, workers, provider) = workers().await;
+    let prepare = |app: Vec<u8>| {
+        let provider = &provider;
+        async move {
+            let manifest = app_manifest("one-more");
+            provider
+                .prepare(Path::new("one-more"), &app, &[], manifest)
+                .await
+        }
+    };
+    prepare(parked_guest()).await.unwrap();
+    let one = workers.kept.lock().unwrap().pop().unwrap().1;
+    let place = |n: usize| Some(PathBuf::from(format!("app-{n}")));
+    *workers.kept.lock().unwrap() = (0..KEPT_APPS).map(|n| (place(n), one.clone())).collect();
+    prepare(other_guest()).await.unwrap();
+    assert_eq!(workers.kept.lock().unwrap().len(), KEPT_APPS);
+
+    for (left, kept) in [(0, 1), (1, 1), (one.program.len() * 2, 2)] {
+        let mut large = (*one).clone();
+        large.program = vec![0; KEPT_BYTES - left];
+        *workers.kept.lock().unwrap() = vec![(place(0), Arc::new(large))];
+        prepare(other_guest()).await.unwrap();
+        assert_eq!(
+            workers.kept.lock().unwrap().len(),
+            kept,
+            "{left} bytes left"
+        );
     }
 }
 
@@ -792,13 +863,20 @@ async fn an_app_whose_compiler_died_opens_at_the_next_press() {
         let provider = provider.clone();
         async move { open(&provider, parked_guest()).await }
     });
-    let compiler = loop {
-        if let Some(compiler) = children().difference(&before).next() {
-            break *compiler;
+    let compiler = async {
+        loop {
+            if let Some(compiler) = children().difference(&before).next() {
+                break *compiler;
+            }
+            tokio::task::yield_now().await;
         }
     };
+    let within = std::time::Duration::from_secs(20);
+    let compiler = tokio::time::timeout(within, compiler).await.unwrap();
     assert_eq!(unsafe { libc::kill(compiler as i32, libc::SIGKILL) }, 0);
     let error = opening.await.unwrap().unwrap_err().to_string();
+    // The refusal says that the compiler died, so it was the first process.
+    assert!(error.contains("app_not_prepared"), "{error}");
     assert!(error.contains("compiles this app stopped"), "{error}");
     open(&provider, parked_guest()).await.unwrap();
     assert_eq!(children(), before);
@@ -834,6 +912,40 @@ async fn a_prepared_program_goes_with_its_app() {
     count(0).await;
 }
 
+/// A withdrawn app loses its program, and it is not prepared again. A folder
+/// that this Home never admitted is not compiled either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_or_foreign_app_is_not_prepared() {
+    let (_, home, folder) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    let foreign = signed_app(&data, "foreign", true, &other_guest(), None);
+    let workers = Arc::new(worker_load_home::Workers::new(&data));
+    let runtime = Arc::new(runtime_of(&data, workers.clone().provider()).await);
+    let within = std::time::Duration::from_secs(30);
+    let count = |wanted: usize| {
+        let workers = workers.clone();
+        async move {
+            while workers.kept.lock().unwrap().len() != wanted {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+    runtime.prepare_apps(vec![foreign, folder.clone()]);
+    tokio::time::timeout(within, count(1)).await.unwrap();
+    assert_eq!(workers.kept.lock().unwrap()[0].0.as_ref(), Some(&folder));
+    let publisher = SigningKey::from_bytes(&[0x71; 32]);
+    let cid = crate::setup::recorded_install_cid(&data, &folder).unwrap();
+    let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+    crate::bundle_revocation::record_revocations(&data, &[notice]).unwrap();
+    tokio::time::timeout(within, count(0)).await.unwrap();
+    let component = runtime.component_guests().unwrap();
+    assert!(matches!(
+        runtime.prepare_app(&component, &folder).await,
+        Ok(None)
+    ));
+    assert!(start(&runtime, &folder).await.is_err());
+}
+
 /// Preparing gives the compiler up to a person's press, and goes on after it.
 #[tokio::test]
 async fn a_press_goes_before_preparing() {
@@ -855,6 +967,7 @@ async fn a_press_goes_before_preparing() {
         fn prepare(
             self: Arc<Self>,
             _: PathBuf,
+            _: [u8; 32],
             _: Vec<u8>,
             _: CapsuleManifest,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
@@ -867,7 +980,7 @@ async fn a_press_goes_before_preparing() {
                 Ok(())
             })
         }
-        fn keep(&self, _: &dyn Fn(&Path) -> bool) {}
+        fn keep(&self, _: &dyn Fn(Option<&Path>) -> bool) {}
     }
     let slow = Arc::new(Slow::default());
     let told = Arc::new(tokio::sync::Semaphore::new(0));
@@ -876,7 +989,7 @@ async fn a_press_goes_before_preparing() {
         let provider = provider.clone();
         async move {
             let manifest = app_manifest("prepared");
-            provider.prepare(Path::new("a"), Vec::new(), manifest).await
+            provider.prepare(Path::new("a"), b"", &[], manifest).await
         }
     });
     let reach = |count: usize, slow: Arc<Slow>| async move {

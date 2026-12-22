@@ -372,15 +372,18 @@ pub type WorkerLauncher = Arc<
 /// Compiled programs that wait in memory for the apps a person will open.
 pub trait AppPreparer: Send + Sync {
     /// Compiles this folder's app in a worker of its own and keeps the program,
-    /// if there is room. Nothing to do when it is kept already.
+    /// if there is room. Nothing to do when it is kept already. `source` is the
+    /// app, of this digest, with its parts.
     fn prepare(
         self: Arc<Self>,
         folder: PathBuf,
-        app: Vec<u8>,
+        app: [u8; 32],
+        source: Vec<u8>,
         manifest: CapsuleManifest,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send>>;
-    /// Drops the programs of every folder for which this is false.
-    fn keep(&self, folder: &dyn Fn(&Path) -> bool);
+    /// Drops the programs of every folder for which this is false. `None` is
+    /// a program that an early press left, which no folder has taken yet.
+    fn keep(&self, folder: &dyn Fn(Option<&Path>) -> bool);
 }
 
 /// Only a test build may run an app inside the calling process. A program
@@ -1139,9 +1142,13 @@ impl ComponentProvider {
     pub async fn prepare(
         &self,
         folder: &Path,
-        app: Vec<u8>,
+        app: &[u8],
+        parts: &[(String, Vec<u8>)],
         manifest: CapsuleManifest,
     ) -> std::result::Result<(), String> {
+        let digest = elastos_module_record::content_sha256(app);
+        let parts = parts.iter().map(|(name, part)| (name.as_str(), &part[..]));
+        let source = worker::pack_source(app, parts).map_err(|err| err.to_string())?;
         let Some(preparer) = self.preparer.get() else {
             return Ok(());
         };
@@ -1153,7 +1160,7 @@ impl ComponentProvider {
             tokio::select! {
                 biased;
                 _ = launching.wait_for(|launches| *launches > 0) => {}
-                made = preparer.clone().prepare(folder.into(), app.clone(), manifest.clone()) => {
+                made = preparer.clone().prepare(folder.into(), digest, source.clone(), manifest.clone()) => {
                     return made;
                 }
             }
@@ -1161,7 +1168,7 @@ impl ComponentProvider {
     }
 
     /// Drops the prepared programs of every folder for which this is false.
-    pub fn keep_prepared(&self, folder: &dyn Fn(&Path) -> bool) {
+    pub fn keep_prepared(&self, folder: &dyn Fn(Option<&Path>) -> bool) {
         if let Some(preparer) = self.preparer.get() {
             preparer.keep(folder);
         }
@@ -6911,18 +6918,29 @@ mod tests {
             if tamper {
                 *child.last_mut().unwrap() ^= 1;
             }
-            let provider = ComponentProvider::new();
-            let bundle = signed(module_guest(&child), Some(pin));
-            let handle = load_v2_fixture(&provider, bundle.root.clone()).await;
-            let id = &handle.id;
-            provider.set_module_bundle(id, bundle).await.unwrap();
-            let _resident = provider.start_resident(&handle).await.unwrap();
-            let ending = v2_ending(&provider, &handle).await;
-            if tamper {
-                let expected = "the app ended: denied: dependency hash mismatch: helper";
-                assert!(ending.ends_with(expected), "{ending}");
-            } else {
-                assert_eq!(ending, "returned");
+            // In this process, and with the two workers of an installed Home.
+            let worker = super::app_bus::tests::joined_and(true);
+            for (provider, in_worker) in [(ComponentProvider::new(), false), (worker, true)] {
+                let bundle = signed(module_guest(&child), Some(pin));
+                let handle = load_v2_fixture(&provider, bundle.root.clone()).await;
+                let id = &handle.id;
+                provider.set_module_bundle(id, bundle).await.unwrap();
+                provider.set_activation_order(id, Arc::default()).await;
+                let mut resident = provider.start_resident(&handle).await.unwrap();
+                let ending = if in_worker {
+                    match resident.ended().await {
+                        ActivationOutcome::Returned => "returned".into(),
+                        ending => format!("{ending}"),
+                    }
+                } else {
+                    v2_ending(&provider, &handle).await
+                };
+                if tamper {
+                    let expected = "the app ended: denied: dependency hash mismatch: helper";
+                    assert!(ending.ends_with(expected), "{ending}");
+                } else {
+                    assert_eq!(ending, "returned", "worker: {in_worker}");
+                }
             }
         }
     }

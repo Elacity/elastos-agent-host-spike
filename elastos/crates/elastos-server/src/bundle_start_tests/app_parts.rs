@@ -115,8 +115,11 @@ async fn start_resident(home: &Home, cid: &str) -> Result<String, BundleRefusal>
 async fn shows_the_answer(home: &Home, id: &str, who: &str, label: &str) {
     let state = home.runtime.host_state();
     for _ in 0..1000 {
-        let shown = crate::component::v2_frame_answer(state.as_ref(), who, id).await;
-        let shown = String::from_utf8(shown.unwrap()).unwrap();
+        let shown = state.read_v2_frame(Some(who), id).map(|frame| {
+            let shown = crate::component::v2_frame_answer(&frame).unwrap();
+            String::from_utf8(shown).unwrap()
+        });
+        let shown = shown.unwrap_or_default();
         // `part` answers with the first letter, one higher.
         if shown.contains(r#""text":"i""#) {
             let app = home.runtime.get_capsule(id).await.unwrap();

@@ -1,6 +1,7 @@
 //! Real guests, with the two ends joined by channels instead of a process.
-use super::super::worker::{run_v1_app, run_v2_app, AppCode, WorkerStop, GUEST_ERROR};
+use super::super::worker::{compile_app, run_v1_app, run_v2_app, AppCode, WorkerStop, GUEST_ERROR};
 use super::*;
+use elastos_common::worker_load::app::Program;
 use serde_json::json;
 use tokio::task::JoinSet;
 
@@ -16,18 +17,26 @@ async fn join_ends(mut job: WorkerJob, name_error: bool) -> WorkerEnd {
     .unwrap();
     let stop = Arc::new(WorkerStop::default());
     let v2 = job.manifest.uses_bounded_bus();
-    let (ready, bytes) = (job.ready, job.bytes);
+    let (ready, source) = (job.ready, job.bus.source(&job.bytes).unwrap());
     let mut guest = tokio::task::spawn_blocking({
         let (port, stop) = (port.clone(), stop.clone());
         move || {
             GUEST_ERROR.set(None);
+            // One worker compiles the app with its parts, and one runs it.
+            let program = match compile_app(source, v2) {
+                Ok(Some(program)) => program,
+                Ok(None) => return (Ok(Outcome::Trapped), None),
+                Err(error) => return (Err(error), None),
+            };
+            let (Program { made, .. }, _) = unpack(program.clone()).unwrap();
+            let code = AppCode::Compiled(program, made);
             let end = if v2 {
-                run_v2_app(AppCode::Component(bytes), &stop, &port, || {
+                run_v2_app(code, &stop, &port, || {
                     let _ = ready.send(());
                     Ok(())
                 })
             } else {
-                run_v1_app(AppCode::Component(bytes), &stop, &port, || {
+                run_v1_app(code, &stop, &port, || {
                     let _ = ready.send(());
                 })
             };

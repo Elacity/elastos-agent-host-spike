@@ -1,7 +1,7 @@
 # Which v3 paths does the release build use?
 
-Home runs Components inside Runtime. The separate worker can run guests, but
-Home does not start it. The [release matrix](V3_TRUTH_IN_LABELING.md) describes
+Home runs each app in a separate confined worker, and another worker compiles
+it. The [release matrix](V3_TRUTH_IN_LABELING.md) describes
 the product scope. This table traces the subsystems merged since 1 December
 2026, including the parts that still need a caller.
 
@@ -56,11 +56,10 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | KT3 starts an owner-selected resident by bundle CID | wired `start_resident_by_bundle` at `elastos/crates/elastos-server/src/api/routes.rs:1476` | Yes. This route is separate from the Home app list. |
 | APP-2 selects typed frames for Bus v2 Components | wired `is_typed_frame_contract` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:517` | Yes. Documents declares this contract in `capsules/documents/capsule.json:9-10`. |
 | APP-2 checks the selector for a Component launch other than Documents | wired `component_input` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:262` | Yes. Selectors alone do not convert a web app. |
-| CORE-3 compiles admitted Components in Runtime | wired `compile_component` at `elastos/crates/elastos-compute/src/providers/component.rs:1650` | Yes. Folder, bundle and resident loads use `runtime.rs:5296,5802,5914`. |
-| CORE-3 starts a Bus v2 resident on a Runtime thread | wired `start_v2_resident` at `elastos/crates/elastos-compute/src/providers/component.rs:3247` | Yes. Thread creation is in the same file at line 1863. |
-| CORE-3 supplies the confined `elastos-component-worker` executable | not yet wired — the release and Home installation omit the worker (U06) | No. Separate binary for supported hosts, gated in `elastos-component-worker/src/main.rs:13-18`. |
-| CORE-3 runs Bus v1 and v2 guests in the worker with a Home bridge | not yet wired — the worker handles Run, GuestReady and Ended but lacks the full call, frame and stop channel (U07) | No for the channel. Separate worker dispatch at `elastos-component-worker/src/load.rs:87` and `elastos-component-worker/src/resident.rs:58,63` calls `run_v1` or `run_v2_guest`. Shared guest helpers compile in `elastos-compute/src/providers/mod.rs:15`. |
-| CORE-3 launches Home Components in that worker | not yet wired — Home still uses the in-process loader and resident thread (U08) | No worker selection in Home |
+| CORE-3 compiles an app and its parts in a worker of its own, never in Home | wired `compile` at `elastos/crates/elastos-server/src/worker_load_home.rs:210` | Yes. The worker does it in `elastos-compute/src/providers/component/worker.rs:536`. The in-process compiler is reached in test builds only. |
+| CORE-3 supplies the confined `elastos-component-worker` executable | wired `installed_component_digest` at `elastos/crates/elastos-server/src/worker_load_home.rs:331` | Separate binary. The signed release names it, setup installs it, and a missing or changed one refuses every app. |
+| CORE-3 runs Bus v1 and v2 guests in the worker, and Home answers their calls | wired `run_app` at `elastos/crates/elastos-server/src/worker_load_home.rs:147` | Yes. Home's end is `WorkerBus` in `elastos-compute/src/providers/component/app_bus.rs:488`. Messages between people are not answered there yet: such an app is refused by name. |
+| CORE-3 launches every app of a Home in that worker | wired `app_provider` at `elastos/crates/elastos-server/src/main.rs:2822` | Yes on Unix. Other hosts refuse apps. |
 | KIT-1 reads the resident frame for its principal | wired `resident_frame_body` at `elastos/crates/elastos-server/src/api/routes.rs:169` | Yes |
 | KIT-1 delivers text, changes and button presses to a resident | wired `submit_v2_frame` at `elastos/crates/elastos-server/src/api/routes.rs:332` | Yes. Change and press use `api/routes.rs:390,430`. |
 | APP-1 maps archive operations to read and write permissions | wired `provider_operation_action` at `elastos/crates/elastos-server/src/resource_bridge.rs:3731` | Yes. Mappings in `provider_resource.rs:461-479`. |

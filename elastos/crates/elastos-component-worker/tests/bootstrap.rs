@@ -822,14 +822,15 @@ where
 /// The test app's program, compiled by a confined worker of its own, and what
 /// that worker says it was made from.
 async fn compiled_app() -> (Vec<u8>, serde_json::Value) {
-    use elastos_common::worker_load::app::unpack;
+    use elastos_common::worker_load::app::{pack, unpack};
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
     let (_data, worker) = confined_worker(Path::new(WORKER)).await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
     let app = v2_bytes("app");
-    let (mut order, seq) = load_all(&mut channel, &app).await;
+    let source = pack(&json!({"parts": []}), &app).unwrap();
+    let (mut order, seq) = load_all(&mut channel, &source).await;
     order["op"] = json!("compile");
     order["seq"] = json!(seq);
     order["bus"] = json!(2);
@@ -837,7 +838,8 @@ async fn compiled_app() -> (Vec<u8>, serde_json::Value) {
     let program = read_message(&mut channel).await;
     channel.shutdown().await.unwrap();
     assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
-    let (made, _): (serde_json::Value, _) = unpack(program.clone()).unwrap();
+    let (answer, _): (serde_json::Value, _) = unpack(program.clone()).unwrap();
+    let made = answer["made"].clone();
     assert_eq!(made["app"], hex::encode(Sha256::digest(&app)));
     (program, made)
 }
@@ -870,7 +872,7 @@ async fn an_apps_worker_refuses_anything_but_its_own_program() {
     let other = json!({"app": "0".repeat(64), "engine": made["engine"]});
     let engine = json!({"app": made["app"], "engine": "0".repeat(16)});
     let start = json!({"start": {"principal": "person", "capsule": "app", "session": "live",
-        "device": null, "cid": null, "sealed": false}});
+        "device": null, "cid": null, "sealed": false, "creators": []}});
     for (bytes, made, runs) in [
         (&program, &made, true),
         (&program, &other, false),
@@ -948,7 +950,7 @@ async fn confined_v2_app_calls_home() {
         send_app(
             &mut channel,
             &json!({"start": {"principal": "person", "capsule": "app", "session": "live",
-                "device": null, "cid": null, "sealed": false}}),
+                "device": null, "cid": null, "sealed": false, "creators": []}}),
         )
         .await;
         let mut ready = read_loaded(&mut channel).await;

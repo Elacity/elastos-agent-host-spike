@@ -86,7 +86,7 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write + Send + 'static) -> i
         .ok_or(io::ErrorKind::UnexpectedEof)?;
     let order = custody.loaded.order(&body, custody.next_index);
     let (bus, app) = match order.map_err(wire_error)? {
-        Order::Compile { bus } => return compile(&custody, bus == 2, output),
+        Order::Compile { bus } => return compile(custody, bus == 2, output),
         Order::Run { bus, app } => (bus, app),
     };
     let start = match app {
@@ -100,8 +100,8 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write + Send + 'static) -> i
 
 /// Compiles the one app this process holds, hands the program to Home and
 /// ends. The app itself never runs here.
-fn compile(custody: &Custody, v2: bool, mut output: impl Write) -> io::Result<()> {
-    match elastos_compute::providers::compile_app(&custody.bytes, v2)? {
+fn compile(mut custody: Custody, v2: bool, mut output: impl Write) -> io::Result<()> {
+    match elastos_compute::providers::compile_app(std::mem::take(&mut custody.bytes), v2)? {
         Some(program) => {
             let mut sent = 0;
             while sent < program.len() {

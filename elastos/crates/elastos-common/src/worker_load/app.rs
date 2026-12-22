@@ -33,6 +33,30 @@ pub struct Context {
     /// The interface packages this app pins, one by one. None is an app of a
     /// whole bus contract. Home has checked the app's imports against them.
     pub pins: Option<Vec<String>>,
+    /// Whose signature Home accepted for this app's parts. The worker checks
+    /// the parts it got against that signature once more.
+    pub creators: Vec<String>,
+}
+
+/// What a compiling worker is given: the app's own bytes, then its parts.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    /// The name and size of each part, in the order of their bytes.
+    pub parts: Vec<(String, usize)>,
+}
+
+/// What a compiling worker answers. The app's program is followed by the
+/// program of each part that has one, and then, for an app with parts, by the
+/// source it was made from.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Program {
+    pub made: super::MadeFor,
+    /// The size of the app's own program.
+    pub size: usize,
+    /// Each part's name with the size of its program, or why it has none.
+    pub parts: Vec<(String, Result<usize, String>)>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

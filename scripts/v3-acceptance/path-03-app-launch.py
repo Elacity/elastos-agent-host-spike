@@ -4,6 +4,8 @@ The shared v3-acceptance runner supplies v3home and takes this branch's file.
 A Mac starts a private checked copy of the worker, so its name says nothing:
 the worker is found there by the bytes it runs.
 """
+import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -12,6 +14,8 @@ import runpy
 import shutil
 import signal
 import sys
+import threading
+import urllib.parse
 import urllib.request
 
 from v3home import ROOT, Case, NoResult, NotConnected, confined, edit_manifest
@@ -38,6 +42,60 @@ def workers(home):
         except OSError:
             pass  # It ended, or the command has arguments and is another program.
     return found
+
+
+class Watch:
+    """Every worker process that lives while this is open, also one that ends soon: a worker that
+    compiles an app is there for a tenth of a second or more, and this looks many times in that."""
+
+    def __init__(self, home):
+        self.home, self.seen, self.over = home, set(), threading.Event()
+        self.before = set(workers(home))
+        self.thread = threading.Thread(target=self.look, daemon=True)
+
+    def look(self):
+        programs = {}  # the bytes behind a private copy's path never change
+        installed = hashlib.sha256((self.home.data / "bin" / WORKER).read_bytes()).digest()
+        while not self.over.is_set():
+            for pid, command in self.home.children():
+                if pid in self.seen or pid in self.before:
+                    continue
+                if sys.platform != "darwin":
+                    if command.startswith(str(self.home.data)) and command.endswith(f"/bin/{WORKER}"):
+                        self.seen.add(pid)
+                    continue
+                with contextlib.suppress(OSError):
+                    if command not in programs:
+                        programs[command] = hashlib.sha256(Path(command).read_bytes()).digest()
+                    if programs[command] == installed:
+                        self.seen.add(pid)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.over.set()
+        self.thread.join(30)
+
+    def split(self):
+        """(ended, still there), of the workers that were started."""
+        alive = set(workers(self.home))
+        return self.seen - alive, self.seen & alive
+
+
+def documents(home):
+    """Open Documents with a file, as Library does. Home prepares this app after a person signs in."""
+    summary = home.ok("/api/apps/home/summary")
+    library = home.ok("/api/apps/home/launch", {"target": "library", "query": {"home_origin": home.origin}})
+    fragment = urllib.parse.parse_qs(urllib.parse.urlsplit(library["route"]).fragment)
+    uri = summary["browser_state"]["localhost_root"] + "/Documents/path-03.md"
+    written = home.app("/api/provider/object/write", token=fragment["home_token"][0], body={
+        "uri": uri, "data": base64.b64encode(b"# Prepared\n").decode()})
+    assert written.status == 200, f"the document is not saved: {written}"
+    opened = home.ok("/api/apps/home/launch", {"target": "documents", "query": {"home_origin": home.origin, "uri": uri}})
+    assert opened.get("launch_status") in (None, "", "launched"), f"Documents does not open: {opened}"
+    return home.frame(opened["capsule_id"], "Prepared")
 
 
 def one_new(home, known):
@@ -128,13 +186,27 @@ with Case("CORE-3") as case:
             assert later["revision"] > screen["revision"], "the press did not bring a later screen"
             return later
 
-        first, last_screen = start(cid)
+        # Nobody prepared this app. One worker compiles it and ends, and another runs it.
+        with Watch(home) as early:
+            first, last_screen = start(cid)
+        compiler, running = early.split()
         if not workers(home):
             listed = WORKER in json.loads((home.data / "components.json").read_text())["external"]
             raise NotConnected("the app starts and answers a press, but no worker process exists"
                                + ("" if listed else f"; {WORKER} is not even installed"))
+        assert len(compiler) == 1 and len(running) == 1, \
+            f"an app opened too early has {len(compiler)} ended and {len(running)} running workers: its own compiles it"
         # Only the first app runs, so this process is the first app's.
         lost = one_new(home, ())
+        # The same app once more starts from the program that the first press left.
+        with Watch(home) as again:
+            third, _ = start(cid)
+        compiler, running = again.split()
+        assert not compiler and len(running) == 1, "an app that was compiled a moment ago is compiled again"
+        assert third != first, "the third launch gave the first app again"
+        stop, = running
+        os.kill(stop, signal.SIGKILL)
+        assert home.until(lambda: stop not in dict(home.children()), 60), "the third app's worker is still there"
         second, screen = start(pinned)
         kept = one_new(home, (lost,))
         assert first != second, "the second launch gave the first app again"
@@ -166,6 +238,18 @@ with Case("CORE-3") as case:
         press(second, screen, "Presses: 2")
         assert set(workers(home)) == {kept}, "the other app's worker process changed"
         assert home.get("/healthz").status == 200, "Home stopped when an app's worker was killed"
+        # What Home's page asks for after a person signs in. Home then prepares the apps in its launcher.
+        with Watch(home) as preparing:
+            home.ok("/api/apps/home/runtime/ensure", {})
+            assert home.until(lambda: preparing.split()[0], 60), "no app was prepared after sign-in"
+            quiet = lambda: not preparing.split()[1]
+            assert home.until(quiet, 60), "a worker that only prepares an app goes on running"
+        with Watch(home) as prepared:
+            documents(home)
+        compiler, running = prepared.split()
+        assert not compiler and len(running) == 1, "Documents was prepared, and is compiled again when it opens"
         # The second app pins its interfaces one by one, the first names a whole contract.
         proven("each app runs in its own confined worker under elastos gateway; killing one app's worker "
-               "ends that app only, and the other app still answers a press. Seen: " + facts["report"](seen))
+               "ends that app only, and the other app still answers a press. An app is compiled by a worker of its "
+               "own that ends: at the press when it was opened too early, once for the same app, and before the press "
+               "for Documents, which then starts from the prepared program. Seen: " + facts["report"](seen))

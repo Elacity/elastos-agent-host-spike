@@ -1165,6 +1165,8 @@ test("an immediate launch refusal explains the cause and cancels the opening not
     ["runtime_unavailable", "Home could not reach Runtime. Open Home again."],
     ["runtime_attach_failed", "Home could not connect to the running Runtime. Open Home again."],
     ["managed local runtime could not start", "Home could not start Runtime. Open Home again."],
+    ["runtime launch failed (400 Bad Request): the app did not start: Compute error: app_not_prepared: the program that compiles this app stopped: early eof",
+      "This app could not be prepared. Open it again."],
     ["runtime launch failed (400 Bad Request): Invalid manifest", "Runtime refused to open this app."],
   ]) {
     const h = homeLaunchHarness();

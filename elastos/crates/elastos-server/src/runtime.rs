@@ -5511,7 +5511,9 @@ impl Runtime {
         let Some(component) = self.component_provider.clone() else {
             return;
         };
-        component.keep_prepared(&|folder| folders.iter().any(|listed| listed == folder));
+        component.keep_prepared(&|folder| {
+            folder.is_none_or(|folder| folders.iter().any(|listed| listed == folder))
+        });
         let runtime = Arc::downgrade(self);
         let task = tokio::spawn(async move {
             let mut ready = Vec::new();
@@ -5525,12 +5527,18 @@ impl Runtime {
                     Err(why) => tracing::debug!(folder = %folder.display(), %why, "not prepared"),
                 }
             }
+            let listed = |ready: &[(PathBuf, String, PathBuf)], folder: &Path| {
+                ready.iter().any(|(kept, ..)| kept == folder)
+            };
+            // Of the programs that early presses left, only listed apps' stay.
+            component.keep_prepared(&|folder| folder.is_some_and(|folder| listed(&ready, folder)));
             while runtime.strong_count() > 0 && !ready.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 ready.retain(|(folder, cid, data)| {
                     folder.join("capsule.json").is_file() && !withdrawn(data, cid)
                 });
-                component.keep_prepared(&|folder| ready.iter().any(|(kept, ..)| kept == folder));
+                component
+                    .keep_prepared(&|folder| folder.is_none_or(|folder| listed(&ready, folder)));
             }
         });
         let before = (self.preparing.lock().expect("preparing")).replace(task.abort_handle());
@@ -5541,7 +5549,7 @@ impl Runtime {
 
     /// Prepares one installed app. `None` for a folder that has no app with a
     /// program of this kind, or that this Home reads only when it is opened.
-    async fn prepare_app(
+    pub(crate) async fn prepare_app(
         &self,
         component: &ComponentProvider,
         folder: &Path,
@@ -5556,7 +5564,31 @@ impl Runtime {
         if !start.manifest.is_component_capsule() || withdrawn(&data, &cid) {
             return Ok(None);
         }
-        let made = component.prepare(folder, start.entrypoint, start.manifest);
+        // The same gates as a launch: this Home admitted the folder's bytes,
+        // and the app imports nothing it may not have.
+        if let FolderIdentity::Walk(walked, _) = &start.cid {
+            self.accept_folder_start(folder, &start.manifest, walked, Some(&data))
+                .await?;
+        }
+        crate::component::validate_component_imports_for_manifest(
+            &start.entrypoint,
+            &start.manifest,
+        )
+        .map_err(ElastosError::InvalidManifest)?;
+        let refused = |refusal: BundleRefusal| ElastosError::InvalidManifest(refusal.to_string());
+        let parts = match &start.cid {
+            FolderIdentity::Walk(_, bundle) => {
+                let files = bundle.entries().iter();
+                bundle_admission::app_parts(files.map(|file| (&file.path[..], &file.content[..])))
+            }
+            #[cfg(unix)]
+            FolderIdentity::Archive(_, files) => {
+                let files = files.iter();
+                bundle_admission::app_parts(files.map(|(path, file)| (&path[..], &file[..])))
+            }
+        }
+        .map_err(refused)?;
+        let made = component.prepare(folder, &start.entrypoint, &parts, start.manifest);
         made.await.map_err(ElastosError::Compute)?;
         Ok(Some((cid, data)))
     }

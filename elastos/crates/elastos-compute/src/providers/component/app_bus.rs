@@ -188,6 +188,10 @@ impl AppPort {
     }
 
     /// The interface packages this guest pins, if it is of that kind.
+    pub(super) fn creators(&self) -> Vec<String> {
+        self.context.creators.clone()
+    }
+
     pub(super) fn pins(&self) -> Option<&[String]> {
         self.context.pins.as_deref()
     }
@@ -513,8 +517,20 @@ impl WorkerBus {
             cid: state.launch.cid.clone(),
             sealed: state.sealed,
             pins: self.pins.clone(),
+            creators: state
+                .modules
+                .as_ref()
+                .map_or(Vec::new(), |(parts, _)| parts.trusted_creators.clone()),
         };
         pack(&FromHome::Start(context), &[])
+    }
+
+    /// What the worker that compiles this app is given: these bytes, which
+    /// Home admitted, and the parts it checked for them.
+    pub fn source(&self, app: &[u8]) -> std::result::Result<Vec<u8>, WireError> {
+        let state = self.state.lock().expect("app state");
+        let parts = state.modules.as_ref().map(|(parts, _)| parts.parts());
+        super::worker::pack_source(app, parts.into_iter().flatten())
     }
 
     /// One message from the worker. An error is a broken worker, not a refused

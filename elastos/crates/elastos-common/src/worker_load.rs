@@ -16,8 +16,8 @@ pub const MAX_FRAME_BODY: usize = 64 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 32 * 1024;
 /// The largest app.
 pub const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
-/// The largest load. A compiled app is larger than its bytes.
-pub const MAX_COMPILED_BYTES: u64 = app::MAX_MESSAGE as u64;
+/// The largest load: a compiled program, or an app with all its parts.
+pub const MAX_LOAD_BYTES: u64 = app::MAX_MESSAGE as u64;
 pub const MAX_ENCODED_CHUNK: usize = MAX_CHUNK_BYTES.div_ceil(3) * 4;
 pub const MAX_METADATA_BYTES: usize = 1024;
 const MAX_DEPTH: usize = 32;
@@ -170,7 +170,7 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
     let fields = value.as_object().ok_or(WireError::Field("record"))?;
     let op = string(fields, "op")?;
     let specific: &[&str] = match op {
-        "load" => &["index", "chunk", "admitted", "compiled"],
+        "load" => &["index", "chunk", "admitted", "large"],
         "loaded" | "stop" | "guest_ready" => &["digest"],
         "compile" => &["digest", "bus"],
         "run" => &["digest", "bus", "calls", "app", "engine"],
@@ -199,10 +199,10 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
         return Err(WireError::Field("seq"));
     }
     let total = number(fields, "total")?;
-    // A load beyond an app's own limit says that it is a compiled program.
-    let program = op != "load" || fields.get("compiled") == Some(&Value::Bool(true));
-    let limit = if program {
-        MAX_COMPILED_BYTES
+    // A load beyond the limit of one app says so.
+    let large = op != "load" || fields.get("large") == Some(&Value::Bool(true));
+    let limit = if large {
+        MAX_LOAD_BYTES
     } else {
         MAX_TOTAL_BYTES
     };
@@ -365,7 +365,7 @@ impl Load {
             record["admitted"] = serde_json::json!({"digest": hex::encode(admitted.digest)});
         }
         if self.total > MAX_TOTAL_BYTES {
-            record["compiled"] = true.into();
+            record["large"] = true.into();
         }
         write_frame(output, &serde_json::to_vec(&record)?)
     }
@@ -438,9 +438,9 @@ impl Loaded {
     /// Home's one order for this load.
     pub fn order(&self, body: &[u8], chunks: u64) -> Result<Order, WireError> {
         let order = self.read_order(body, chunks)?;
-        // Only a compiled program may be larger than the largest app.
-        let program = matches!(order, Order::Run { app: Some(_), .. });
-        if self.total > MAX_TOTAL_BYTES && !program {
+        // What runs uncompiled is one app and nothing beside it.
+        let bare = matches!(order, Order::Run { app: None, .. });
+        if self.total > MAX_TOTAL_BYTES && bare {
             return Err(WireError::Field("total"));
         }
         Ok(order)
@@ -1296,13 +1296,13 @@ mod tests {
             let body = serde_json::to_vec(&record).unwrap();
             assert!(ack().order(&body, 1).is_err(), "without {gone:?}");
         }
-        // A program may be larger than the largest app. An app may not.
+        // A program may be larger than the largest app. A bare app may not.
         let large = || Loaded {
             total: MAX_TOTAL_BYTES + 1,
             ..ack()
         };
         let mut frames = Vec::new();
-        large().write_compile(&mut frames, 1, &manifest).unwrap();
+        large().write_run(&mut frames, 1, &manifest).unwrap();
         let body = read_frame(&mut frames.as_slice()).unwrap().unwrap();
         assert!(large().order(&body, 1).is_err());
     }

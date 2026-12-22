@@ -14,16 +14,18 @@ use crate::worker_resident::{drive, Resident};
 use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::Outcome;
 use elastos_common::worker_load::{
-    app::{is_app_frame, unpack, Assembly},
-    body_length, Admitted, Load, Loaded, MadeFor, MAX_CHUNK_BYTES, MAX_COMPILED_BYTES,
-    MAX_TOTAL_BYTES,
+    app::{is_app_frame, unpack, Assembly, Program},
+    body_length, Admitted, Load, Loaded, MadeFor, MAX_CHUNK_BYTES, MAX_LOAD_BYTES, MAX_TOTAL_BYTES,
 };
 use elastos_common::{CapsuleManifest, ProviderAuthority};
 use elastos_compute::providers::{
     AppPreparer, ComponentProvider, DriverCause, WorkerJob, WorkerLauncher, WorkerStart,
     LINKED_INTERFACES,
 };
-use elastos_runtime::provider::{bridge::WorkerChannel, CheckedExecutable, ProviderBridge};
+use elastos_runtime::provider::{
+    bridge::{BridgeError, WorkerChannel},
+    CheckedExecutable, ProviderBridge,
+};
 use futures_util::future::Either;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -91,14 +93,16 @@ pub(super) struct Made {
 
 /// Prepared programs are held in memory only, up to these limits. What does
 /// not fit is compiled when its app is opened.
-const KEPT_APPS: usize = 32;
-const KEPT_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const KEPT_APPS: usize = 32;
+pub(super) const KEPT_BYTES: usize = 64 * 1024 * 1024;
 
 /// The workers of one Home, and the programs prepared for its apps. Home holds
 /// those programs as plain bytes. It never loads or runs one.
 pub(super) struct Workers {
     home: PathBuf,
-    pub kept: Mutex<Vec<(PathBuf, Arc<Made>)>>,
+    /// Each with the folder it was prepared for, or none yet after a press that
+    /// came before the preparing.
+    pub kept: Mutex<Vec<(Option<PathBuf>, Arc<Made>)>>,
 }
 
 impl Workers {
@@ -143,17 +147,7 @@ impl Workers {
                             #[cfg(test)]
                             run_sent: None,
                         };
-                        let kept = workers.find(&digest_of(&job.bytes), &worker.1);
-                        let prepared = kept.clone();
-                        let run = run_app(&workers.home, &worker, job.bytes, resident, kept);
-                        let end = resident_result(run.await);
-                        if let (Err(_), Some(prepared)) = (&end, prepared) {
-                            // It may be the program's fault. The next press
-                            // compiles the app again.
-                            let mut kept = workers.kept.lock().expect("prepared apps");
-                            kept.retain(|(_, made)| !Arc::ptr_eq(made, &prepared));
-                        }
-                        end
+                        resident_result(workers.run_app(&worker, job.bytes, resident).await)
                     })
                 });
                 Ok(start)
@@ -169,49 +163,119 @@ impl Workers {
             .map_err(|err| format!("{err:#}"))
     }
 
-    fn find(&self, app: &str, worker: &str) -> Option<Arc<Made>> {
-        let kept = self.kept.lock().expect("prepared apps");
-        let made = kept.iter().map(|(_, made)| made);
-        made.clone()
-            .find(|made| made.app.app == app && made.worker == worker)
-            .cloned()
+    /// The program made from this app by this worker. A prepared app takes it
+    /// for its folder, if a press left it here before.
+    fn find(&self, app: &str, worker: &str, folder: Option<&Path>) -> Option<Arc<Made>> {
+        let mut kept = self.kept.lock().expect("prepared apps");
+        let same = |made: &Made| made.app.app == app && made.worker == worker;
+        let (place, made) = kept.iter_mut().find(|(_, made)| same(made))?;
+        if place.is_none() {
+            *place = folder.map(Path::to_owned);
+        }
+        Some(made.clone())
     }
+
+    /// Whether one more program may be kept, as far as is known before it is
+    /// made.
+    fn has_room(&self) -> bool {
+        let kept = self.kept.lock().expect("prepared apps");
+        kept.len() < KEPT_APPS && held(&kept) < KEPT_BYTES
+    }
+
+    fn hold(&self, folder: Option<PathBuf>, made: Arc<Made>) {
+        let mut kept = self.kept.lock().expect("prepared apps");
+        if kept.len() < KEPT_APPS && held(&kept) + made.program.len() <= KEPT_BYTES {
+            kept.push((folder, made));
+        }
+    }
+
+    /// Runs one app in a worker of its own. That worker does not compile: it
+    /// loads the program kept for this app, or one that another worker makes
+    /// now. The two together have the time that one start always had. While the
+    /// app runs, only the digest of its program stays here.
+    pub(super) async fn run_app(
+        &self,
+        worker: &(CheckedExecutable, String),
+        app: Vec<u8>,
+        mut resident: Resident,
+    ) -> Completion {
+        let start_by = Instant::now() + EXCHANGE;
+        let name = digest_of(&app);
+        let made = match self.find(&name, &worker.1, None) {
+            Some(made) => made,
+            None => {
+                let manifest = resident.manifest.clone();
+                let bus = resident.bus.as_ref().context("an app has a bus")?;
+                let source = bus.source(&app)?;
+                let made = tokio::select! {
+                    biased;
+                    _ = &mut resident.stop => return Err(resident.stopped_before_run()),
+                    made = compile(&self.home, worker, &name, source, &manifest, start_by) => made?,
+                };
+                let made = match made {
+                    Either::Left(made) => Arc::new(made),
+                    Either::Right(outcome) => return Ok(Either::Right(outcome)),
+                };
+                if manifest.agent.is_none() {
+                    // The app was opened too early. Preparing it takes this one.
+                    self.hold(None, made.clone());
+                }
+                made
+            }
+        };
+        drop(app);
+        let digest = made.digest;
+        resident.made = Some((made.app.clone(), digest));
+        resident.start_by = Some(start_by);
+        let program = made.program.clone();
+        drop(made);
+        let work = Work::Run(Box::new(resident));
+        let end = spawn(&self.home, &worker.0, program, work).await;
+        if end.as_ref().is_err_and(|err| !err.is::<StartFailure>()) {
+            // It may be the program's fault. The next press compiles again.
+            let mut kept = self.kept.lock().expect("prepared apps");
+            kept.retain(|(_, made)| made.digest != digest);
+        }
+        end
+    }
+}
+
+fn held(kept: &[(Option<PathBuf>, Arc<Made>)]) -> usize {
+    kept.iter().map(|(_, made)| made.program.len()).sum()
 }
 
 impl AppPreparer for Workers {
     fn prepare(
         self: Arc<Self>,
         folder: PathBuf,
-        app: Vec<u8>,
+        app: [u8; 32],
+        source: Vec<u8>,
         manifest: CapsuleManifest,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send>> {
         Box::pin(async move {
             let worker = self.worker().await?;
-            if self.find(&digest_of(&app), &worker.1).is_some() {
+            let app = hex::encode(app);
+            if self.find(&app, &worker.1, Some(&folder)).is_some() {
                 return Ok(());
             }
             // The folder has another app now, or there is another worker.
-            self.keep(&|kept| kept != folder);
-            if self.kept.lock().expect("prepared apps").len() >= KEPT_APPS {
+            self.keep(&|kept| kept != Some(folder.as_path()));
+            if !self.has_room() {
                 return Ok(());
             }
             let end = Instant::now() + EXCHANGE;
-            let made = compile(&self.home, &worker, app, &manifest, end).await;
+            let made = compile(&self.home, &worker, &app, source, &manifest, end).await;
             let Either::Left(made) = made.map_err(|err| format!("{err:#}"))? else {
                 return Err("no compiler takes it".into());
             };
-            let mut kept = self.kept.lock().expect("prepared apps");
-            let held: usize = kept.iter().map(|(_, made)| made.program.len()).sum();
-            if held + made.program.len() <= KEPT_BYTES {
-                kept.push((folder, Arc::new(made)));
-            }
+            self.hold(Some(folder), Arc::new(made));
             Ok(())
         })
     }
 
-    fn keep(&self, folder: &dyn Fn(&Path) -> bool) {
+    fn keep(&self, folder: &dyn Fn(Option<&Path>) -> bool) {
         let mut kept = self.kept.lock().expect("prepared apps");
-        kept.retain(|(path, _)| folder(path));
+        kept.retain(|(path, _)| folder(path.as_deref()));
     }
 }
 
@@ -219,56 +283,31 @@ fn digest_of(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Runs one app in a worker of its own. That worker does not compile: it loads
-/// the program kept for this app, or one that another worker makes now. The
-/// two together have the time that one start always had.
-pub(super) async fn run_app(
-    home: &Path,
-    worker: &(CheckedExecutable, String),
-    app: Vec<u8>,
-    mut resident: Resident,
-    kept: Option<Arc<Made>>,
-) -> Completion {
-    let start_by = Instant::now() + EXCHANGE;
-    let made = match kept {
-        Some(made) => made,
-        None => {
-            let manifest = resident.manifest.clone();
-            let made = tokio::select! {
-                biased;
-                _ = &mut resident.stop => return Err(resident.stopped_before_run()),
-                made = compile(home, worker, app, &manifest, start_by) => made?,
-            };
-            match made {
-                Either::Left(made) => Arc::new(made),
-                Either::Right(outcome) => return Ok(Either::Right(outcome)),
-            }
-        }
-    };
-    resident.made = Some((made.app.clone(), made.digest));
-    resident.start_by = Some(start_by);
-    let work = Work::Run(Box::new(resident));
-    spawn(home, &worker.0, made.program.clone(), work).await
-}
-
-/// Has one worker compile one app. It ends with its answer.
+/// Has one worker compile one app with its parts. It ends with its answer.
 async fn compile(
     home: &Path,
     worker: &(CheckedExecutable, String),
-    app: Vec<u8>,
+    wanted: &str,
+    source: Vec<u8>,
     manifest: &CapsuleManifest,
     end: Instant,
 ) -> Result<Either<Made, Outcome>> {
-    let wanted = digest_of(&app);
     let (answer, program) = oneshot::channel();
     let work = Work::Compile(Box::new(manifest.clone()), answer, end);
-    let done = spawn(home, &worker.0, app, work).await;
-    let stopped = |err| anyhow::anyhow!("the program that compiles this app stopped: {err:#}");
+    let done = spawn(home, &worker.0, source, work).await;
+    let stopped = |err: anyhow::Error| {
+        let why = format!("{err:#}");
+        if why.contains("app_worker_unavailable") {
+            return anyhow::anyhow!(why);
+        }
+        tracing::warn!(%why, "the program that compiles an app stopped");
+        anyhow::anyhow!("app_not_prepared: the program that compiles this app stopped: {why}")
+    };
     match done.map_err(stopped)? {
         Either::Right(outcome) => Ok(Either::Right(outcome)),
         Either::Left(_) => {
             let program = program.await?;
-            let (app, _): (MadeFor, _) = unpack(program.clone())?;
+            let (Program { made: app, .. }, _) = unpack(program.clone())?;
             ensure!(app.app == wanted, "a program was compiled from another app");
             Ok(Either::Left(Made {
                 app,
@@ -331,9 +370,16 @@ pub(super) async fn spawn(
         Work::Run(resident) => Some(resident),
         _ => None,
     };
-    let limit = match resident {
-        Some(resident) if resident.made.is_some() => MAX_COMPILED_BYTES,
-        _ => MAX_TOTAL_BYTES,
+    let bare = match &work {
+        Work::Run(resident) => resident.made.is_none(),
+        Work::Compile(..) => false,
+        #[cfg(test)]
+        Work::LoadOnly => true,
+    };
+    let limit = if bare {
+        MAX_TOTAL_BYTES
+    } else {
+        MAX_LOAD_BYTES
     };
     ensure!(
         (1..=limit).contains(&(bytes.len() as u64)),
@@ -353,7 +399,12 @@ pub(super) async fn spawn(
     let confined =
         ProviderBridge::spawn_path_allow(WORKER, &authority, executable, home, Default::default())
             .await
-            .map_err(|why| anyhow::anyhow!("app_worker_unavailable: {why}"))?;
+            .map_err(|why| match why {
+                // Missing or not the signed bytes. One that merely died says
+                // so itself, and another press may help.
+                BridgeError::Refused(why) => anyhow::anyhow!("app_worker_unavailable: {why}"),
+                why => why.into(),
+            })?;
     let exit = confined.bridge().clone_exit_watch().await;
     let supervised = resident.is_some();
     if exit.is_none() {
@@ -416,6 +467,8 @@ async fn exchange<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         match work {
             Work::Run(mut request) => {
                 let noted = request.made.as_ref().map(|(_, digest)| *digest);
+                // Compiling may have used some of the time to start.
+                let end = request.start_by.map_or(end, |by| by.min(end));
                 let receipt = tokio::select! {
                     biased;
                     _ = &mut request.stop => return Err(request.stopped_before_run()),
