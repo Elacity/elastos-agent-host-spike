@@ -52,11 +52,17 @@ impl AdmittedRuntime {
 /// An installed Home admits only bytes that match its signed release.
 /// A source Home with no release continues only through `dev_mode = true`.
 pub fn checked_running_runtime(data_dir: &Path) -> anyhow::Result<AdmittedRuntime> {
-    admit_runtime(
-        data_dir,
-        || Ok(crate::running_executable::RunningExecutable::current()?.sha256),
-        || Ok(std::env::current_exe()?),
-    )
+    admit_runtime(data_dir, running_sha256, || Ok(std::env::current_exe()?))
+}
+
+#[cfg(unix)]
+fn running_sha256() -> anyhow::Result<String> {
+    crate::running_executable::RunningExecutable::launch_sha256()
+}
+
+#[cfg(not(unix))]
+fn running_sha256() -> anyhow::Result<String> {
+    Ok(crate::running_executable::RunningExecutable::current()?.sha256)
 }
 
 fn admit_runtime(
@@ -1559,6 +1565,64 @@ ns['main']()
         std::fs::write(&path, b"replaced-path").unwrap();
         let digest = held.held_content_sha256();
         assert_eq!(digest, hex::encode(sha2::Sha256::digest(b"held-bytes")));
+    }
+
+    /// The kept hash speeds up the launch check only. Here it is as wrong as it
+    /// can be: it says "good" for bytes that are not. The start check refuses
+    /// them by reading them, with that kept result still in memory.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_good_hash_never_lets_changed_bytes_start() {
+        use crate::program_digest::tests::{full_reads, plant};
+        let folder = tempfile::tempdir().unwrap();
+        let install = folder.path().join("runtime");
+        std::fs::write(&install, b"signed program").unwrap();
+        std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let install = std::fs::canonicalize(install).unwrap();
+        let fixture = crate::installed_release::tests::Fixture::bound_to(&install);
+        let good = hex::encode(sha2::Sha256::digest(b"signed program"));
+        let admit = || admit_runtime(&fixture.data, || Ok(good.clone()), || Ok(install.clone()));
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        // An unchanged program is read once, checked every time, and starts.
+        settle();
+        admit().unwrap();
+        let reads = full_reads();
+        let admitted = admit().unwrap();
+        assert_eq!(full_reads(), reads, "the kept hash answered");
+        admitted.prepare().unwrap();
+
+        // Changed bytes: the launch check reads them and refuses.
+        std::fs::write(&install, b"forged program").unwrap();
+        assert!(admit().is_err());
+
+        // The worst case: "good" is kept for exactly these changed bytes.
+        settle();
+        plant(&install, &good);
+        let reads = full_reads();
+        let admitted = admit().expect("the kept result says the installation matches");
+        let Err(refused) = admitted.prepare() else {
+            panic!("changed bytes were started");
+        };
+        assert!(
+            format!("{refused:#}").contains("differs from signed release digest"),
+            "{refused:#}"
+        );
+        admit().expect("the kept result was not dropped");
+        assert_eq!(full_reads(), reads, "the start check refused on its own");
+
+        // Setup, update and repair do not ask the kept result.
+        let source = setup::installed_release_source(&fixture.data)
+            .unwrap()
+            .unwrap();
+        let full = crate::installed_release::read_signed_release(
+            &fixture.data,
+            &install,
+            &source,
+            false,
+            false,
+        );
+        assert!(full.is_err(), "a full check used the kept hash");
     }
 
     /// Parent admits the test binary, `prepare` makes the macOS private copy,
