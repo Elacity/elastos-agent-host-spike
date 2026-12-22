@@ -42,6 +42,8 @@ const HEADLESS = process.env.HOME_VIRTUAL_AUTH_HEADED !== "1";
 const PRESERVE_PROFILE = process.env.HOME_VIRTUAL_AUTH_PRESERVE_PROFILE === "1";
 const CLEANUP_PASSKEY = process.env.HOME_VIRTUAL_AUTH_CLEANUP !== "0";
 const INCLUDE_BROWSER = process.env.HOME_VIRTUAL_AUTH_BROWSER === "1";
+// What the owner of a test Home types to lock and unlock it.
+const HOME_PASSPHRASE = "virtual passkey Home phrase";
 const CHECK_BROWSER_VIEWER_PREFLIGHT = process.env.HOME_VIRTUAL_AUTH_BROWSER_VIEWER_PREFLIGHT === "1";
 const CHECK_BROWSER_EMPTY_CLOSE = process.env.HOME_VIRTUAL_AUTH_BROWSER_EMPTY_CLOSE === "1";
 const CHECK_APP_MATRIX = process.env.HOME_VIRTUAL_AUTH_APP_MATRIX === "1";
@@ -832,9 +834,6 @@ function captureNextPasskeyToken(page, timeoutMs = 30_000) {
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-
-// The passphrase that this journey's owner sets after the update.
-const HOME_PASSPHRASE = "virtual passkey Home phrase";
 
 async function browserApi(page, token, path, { method = "GET", body = null, timeoutMs = null } = {}) {
   return page.evaluate(async ({ token, path, method, body, timeoutMs }) => {

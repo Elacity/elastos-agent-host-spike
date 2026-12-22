@@ -4707,6 +4707,7 @@ import { createHash, randomUUID } from "node:crypto";
 const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
 const request_id = "a".repeat(32);
 const HOME_PASSPHRASE = "the phrase of the page test";
+const openHomeKeys = async () => {};
 const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
 const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
 let now, approvals, opens, verified, readyAt, dropAt, stage, nextFrom = 4;
