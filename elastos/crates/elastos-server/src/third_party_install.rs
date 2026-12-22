@@ -76,12 +76,13 @@ pub async fn install_discovered_capsule(
         p.detached_signature.clone(),
     )?;
     ensure!(json!(actual) == json!(p), mismatch);
-    // Everything that can refuse the app is asked before it is stored.
+    // What Home knows already can refuse the app before anything of it is stored.
     app_install::may_install(home, p)?;
     let withdrawn = crate::bundle_revocation::load_revocations(home)?;
     crate::bundle_admission::check_bundle_not_revoked(&withdrawn, cid, &p.publisher_did)?;
-    // The whole app and all it pins are admitted first, and only then is it
-    // opened once, like every other install.
+    // The app and all it pins are admitted, and only then is it opened once.
+    // Storing and listing it below check again, because Home can have changed,
+    // and what they refuse then can leave its files in the store.
     runtime
         .admit_app_offer(home, &signature, &bundle, &report)
         .await

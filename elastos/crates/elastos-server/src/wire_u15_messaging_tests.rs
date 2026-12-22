@@ -245,6 +245,8 @@ mod live_two_homes {
                     "platforms": {
                         platform.clone(): {
                             "url": "https://example.invalid/elastos-component-worker",
+                            "release_path": "elastos-component-worker",
+                            "cid": raw_cid(&worker_bytes),
                             "checksum": worker_sha,
                             "size": worker_bytes.len(),
                         }

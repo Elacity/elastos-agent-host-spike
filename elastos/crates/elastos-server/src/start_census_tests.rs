@@ -641,6 +641,300 @@ fn every_capsule_load_spawn_and_registration_is_listed_with_its_gate() {
 /// that has one: how often, and the gate before it.
 const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
     (
+        "elastos-server/src/setup/verified_executable.rs",
+        "prepare_in_place",
+        "prepare",
+        1,
+        "no app: the verified bytes of an installed program",
+    ),
+    (
+        "elastos-server/src/setup.rs",
+        "prepare_installed_component",
+        "prepare",
+        1,
+        "no app: the verified bytes of an installed program",
+    ),
+    (
+        "elastos-server/src/protected_content_pool_open.rs",
+        "prepare",
+        "prepare",
+        1,
+        "no app: a request to the custody server",
+    ),
+    (
+        "elastos-server/src/gateway_cmd.rs",
+        "run_gateway_direct_with_ready",
+        "prepare",
+        1,
+        "no app: the archives of the release, for a restart",
+    ),
+    (
+        "elastos-server/src/update_controller.rs",
+        "exec_controller",
+        "prepare",
+        1,
+        "no app: Home's own checked program",
+    ),
+    (
+        "elastos-server/src/update_controller.rs",
+        "spawn",
+        "prepare",
+        1,
+        "no app: Home's own checked program",
+    ),
+    (
+        "elastos-server/src/binaries.rs",
+        "prepare",
+        "prepare",
+        1,
+        "no app: the checked bytes of an installed program",
+    ),
+    (
+        "elastos-runtime/src/provider/bridge.rs",
+        "spawn_path_allow_with",
+        "prepare",
+        1,
+        "no app: the helper that names chain addresses",
+    ),
+    (
+        "elastos-component-worker/src/main.rs",
+        "",
+        "run_v1",
+        1,
+        "the import",
+    ),
+    (
+        "elastos-component-worker/src/resident.rs",
+        "",
+        "AppCode",
+        1,
+        "the import",
+    ),
+    (
+        "elastos-component-worker/src/resident.rs",
+        "",
+        "run_v1_app",
+        1,
+        "the import",
+    ),
+    (
+        "elastos-component-worker/src/resident.rs",
+        "",
+        "run_v2_app",
+        1,
+        "the import",
+    ),
+    (
+        "elastos-component-worker/src/resident.rs",
+        "",
+        "run_v2_guest",
+        1,
+        "the import",
+    ),
+    (
+        "elastos-component-worker/src/resident.rs",
+        "run",
+        "AppCode",
+        2,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-component-worker/src/resident.rs",
+        "run",
+        "run_v1",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-component-worker/src/resident.rs",
+        "run",
+        "run_v1_app",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-component-worker/src/resident.rs",
+        "run",
+        "run_v2_app",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-component-worker/src/resident.rs",
+        "run",
+        "run_v2_guest",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "run_v1",
+        "AppCode",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "run_v1_app",
+        "AppCode",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "run_v1_epoch_test",
+        "AppCode",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "run_v2",
+        "AppCode",
+        3,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "run_v2_app",
+        "AppCode",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "run_v2_guest",
+        "AppCode",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "run_with_state",
+        "AppCode",
+        1,
+        "inside the confined worker, on the bytes Home sent",
+    ),
+    (
+        "elastos-compute/src/providers/mod.rs",
+        "",
+        "AppCode",
+        1,
+        "the name the worker program uses",
+    ),
+    (
+        "elastos-compute/src/providers/mod.rs",
+        "",
+        "run_v1",
+        1,
+        "the name the worker program uses",
+    ),
+    (
+        "elastos-compute/src/providers/mod.rs",
+        "",
+        "run_v1_app",
+        1,
+        "the name the worker program uses",
+    ),
+    (
+        "elastos-compute/src/providers/mod.rs",
+        "",
+        "run_v2_app",
+        1,
+        "the name the worker program uses",
+    ),
+    (
+        "elastos-compute/src/providers/mod.rs",
+        "",
+        "run_v2_guest",
+        1,
+        "the name the worker program uses",
+    ),
+    (
+        "elastos-server/src/api/gateway_home_terminal.rs",
+        "start_home_terminal_session",
+        "prepare",
+        1,
+        "no app: Home's own checked program",
+    ),
+    (
+        "elastos-server/src/chat_cmd.rs",
+        "return_to_home_if_requested",
+        "prepare",
+        1,
+        "no app: Home's own checked program",
+    ),
+    (
+        "elastos-server/src/home_cmd.rs",
+        "run_action",
+        "prepare",
+        1,
+        "no app: Home's own checked program",
+    ),
+    (
+        "elastos-server/src/home_cmd.rs",
+        "run_capsule_action",
+        "prepare",
+        1,
+        "no app: Home's own checked program",
+    ),
+    (
+        "elastos-server/src/runtime_control.rs",
+        "ensure_managed_runtime",
+        "prepare",
+        1,
+        "no app: Home's own checked program",
+    ),
+    (
+        "elastos-server/src/custody_consent.rs",
+        "sign",
+        "prepare",
+        1,
+        "no app: a notice to sign",
+    ),
+    (
+        "elastos-server/src/custody_owner_requests.rs",
+        "sign",
+        "prepare",
+        1,
+        "no app: a notice to sign",
+    ),
+    (
+        "elastos-server/src/custody_pool_notices.rs",
+        "sign",
+        "prepare",
+        1,
+        "no app: a notice to sign",
+    ),
+    (
+        "elastos-server/src/custody_pool_notices.rs",
+        "sign_descriptor",
+        "prepare",
+        1,
+        "no app: a notice to sign",
+    ),
+    (
+        "elastos-server/src/custody_pool_service.rs",
+        "answer",
+        "prepare",
+        1,
+        "no app: a request to the custody server",
+    ),
+    (
+        "elastos-server/src/protected_content_pool_open.rs",
+        "prepare_servers",
+        "prepare",
+        1,
+        "no app: a request to the custody server",
+    ),
+    (
+        "elastos-server/src/update.rs",
+        "prepare_release",
+        "prepare",
+        1,
+        "no app: the files of an update",
+    ),
+    (
         "elastos-component-worker/src/load.rs",
         "compile",
         "compile_app",
@@ -1004,6 +1298,11 @@ const COMPILER_NAMES: &[&str] = &[
     "compile_component",
     "compile_app",
     "compile_part",
+    "run_v1",
+    "run_v1_app",
+    "run_v2_guest",
+    "run_v2_app",
+    "AppCode",
     "load_compiled",
     "guest_bytes",
     "from_binary",
@@ -1045,16 +1344,22 @@ fn compiler_mentions(
                 &["compile", "spawn", "prepare", "launcher", "preparing"]
             }
             "elastos-compute/src/providers/component.rs" => &["prepare", "launcher"],
-            // Elsewhere other things are prepared too.
-            _ if file.starts_with("elastos-compute/") => &["prepare"],
-            _ => &[],
+            _ => &["prepare"],
         };
         for name in COMPILER_NAMES.iter().chain(private) {
             for (at, _) in code.match_indices(name) {
                 let (before, after) = (&code[..at], &code[at + name.len()..]);
                 let part = before.ends_with(word) || after.starts_with(word);
+                // Elsewhere a function of this name can be anything, a method not.
+                let method = file.starts_with("elastos-compute/")
+                    || file.ends_with("/worker_load_home.rs")
+                    || before.trim_end().ends_with('.')
+                    || before.strip_suffix("::").is_some_and(|path| {
+                        let of = path.rsplit(|c| !word(c)).next().unwrap_or_default();
+                        of.starts_with(|c: char| c.is_ascii_uppercase())
+                    });
                 let other = private.contains(name)
-                    && (before.ends_with("tokio::") || !after.starts_with('('));
+                    && (before.ends_with("tokio::") || !after.starts_with('(') || !method);
                 if part || other || before.trim_end().ends_with("fn") {
                     continue;
                 }
@@ -1158,6 +1463,32 @@ fn an_added_way_to_a_compiler_is_found() {
         (
             "../../elastos-compute/src/providers/component/worker.rs",
             "use wasmtime::component::Component as C; C::new(&e, b);",
+        ),
+        ("api/gateway.rs", "provider.prepare(bytes, manifest);"),
+        (
+            "main.rs",
+            "ComponentProvider::prepare(&c, bytes, manifest);",
+        ),
+        ("main.rs", "x\n    .prepare(bytes, manifest);"),
+        (
+            "../../elastos-component-worker/src/load.rs",
+            "run_v1(b, &s, r);",
+        ),
+        (
+            "../../elastos-component-worker/src/load.rs",
+            "run_v1_app(c, &s, &p, r);",
+        ),
+        (
+            "../../elastos-component-worker/src/load.rs",
+            "run_v2_guest(b, &s, r);",
+        ),
+        (
+            "../../elastos-component-worker/src/load.rs",
+            "run_v2_app(c, &s, &p, r);",
+        ),
+        (
+            "../../elastos-component-worker/src/load.rs",
+            "let c = AppCode::Compiled(b, a);",
         ),
         (
             "../../elastos-compute/src/providers/component/worker.rs",
