@@ -60,8 +60,8 @@ function host(frame = control("section")) {
     },
   });
   vm.runInContext('let shownV2App = ""; let refreshV2Frame = null;', context);
-  const count = hostSource.match(/^(?:let v2(?:Openings|Closings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
-  assert.equal(count.length, 4);
+  const count = hostSource.match(/^(?:let v2(?:Openings|Newest|Closings|LaunchTurn)|const V2_LAUNCH_DEADLINE_MS) = .*;$/gm);
+  assert.equal(count.length, 5);
   vm.runInContext(count.join("\n"), context);
   vm.runInContext(
     ["showV2App", "homeV2CloseButton", "dismissHomeV2Frame", "acceptDesktopEscape", "onHomeV2FrameEscape", "bindHomeV2FrameDismiss"]
@@ -456,6 +456,26 @@ opening("a late refusal of a press is not shown under the next document", async 
   assert.match(page.shows(), /third document/);
 });
 
+opening("a late refusal is not shown when the same running app was closed and opened again", async (page) => {
+  const withButton = { revision: 1, nodes: [
+    { kind: "button", action: "view.outline", spans: [{ style: "plain", text: "Outline" }], disabled: false },
+  ] };
+  await page.open("two");
+  page.asked[1].resolve(withButton);
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  let answer;
+  page.pressAnswer = new Promise((resolve) => { answer = resolve; });
+  const buttons = (item) => [item, ...(item.children || []).flatMap(buttons)];
+  buttons(page.panel).find((item) => item.dataset?.action === "view.outline").click();
+  await page.shut();
+  await page.open("two");
+  page.asked[2].resolve(withButton);
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  answer({ ok: false, status: 409, text: async () => "the app is not running" });
+  await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.equal(page.status.textContent, "");
+});
+
 opening("an app that Home still listed as a window opens no closed or older panel", async (page) => {
   // It became a panel app after the page read its list.
   page.targets.push({ target: "documents", attach_kind: "iframe" });
@@ -469,10 +489,16 @@ opening("an app that Home still listed as a window opens no closed or older pane
   assert.equal(page.panel.dataset.opening, undefined);
 
   await page.request("localhost://Users/self/four.md");
-  page.targets.length = 1;
-  await page.open("five");
+  await page.request("localhost://Users/self/five.md");
+  await page.started(4, "five");
   await page.started(3, "four");
-  assert.equal(page.panel.dataset.opening, "five");
+  assert.equal(page.panel.dataset.opening, "five", "both were listed as windows");
+
+  await page.request("localhost://Users/self/six.md");
+  page.targets.length = 1;
+  await page.open("seven");
+  await page.started(5, "six");
+  assert.equal(page.panel.dataset.opening, "seven");
 });
 
 opening("a field in the request takes no document out of the order", async (page) => {
