@@ -1497,7 +1497,6 @@ impl Controller {
             .is_ok_and(|proof| proof.is_ok())
                 && child.observed_exit()?.is_none()
                 && process_start(pid).as_deref() == Some(start.as_str())
-                && self.readiness_now() < deadline
             {
                 self.host_ready = true;
                 return Ok(());

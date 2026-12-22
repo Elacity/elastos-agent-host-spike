@@ -427,8 +427,13 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
                             && entry.original.is_some()
                             && journal.phase != Phase::Prepared
                             && item.path() == delivery(tx, index, false);
+                        // Restore moves a failed folder here only to delete it. Power can
+                        // fail halfway through that; nothing reads it again.
+                        let discarded = candidate
+                            && journal.phase == Phase::Recovering
+                            && item.path() == delivery(tx, index, true);
                         anyhow::ensure!(
-                            state(&item.path())?
+                            discarded || state(&item.path())?
                                 == if candidate {
                                     entry.candidate.clone()
                                 } else {
@@ -623,15 +628,27 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
                 anyhow::ensure!(state(&parked)? == entry.original, "rollback changed");
                 Ok(())
             };
+            // Take a folder off its live path in one step; cleanup deletes it later.
+            // Deleting it in place could leave half of it there after a power cut,
+            // and recovery refuses a folder it does not recognize.
+            let discard = || -> anyhow::Result<()> {
+                let discarded = delivery(tx, index, true);
+                if state(&destination)?.is_some() {
+                    remove(&discarded)?;
+                    fs::rename(&destination, &discarded)?;
+                    sync_directory(discarded.parent().unwrap())?;
+                }
+                Ok(())
+            };
             if entry.original.is_some() && state(&parked)? != entry.original {
                 refill()?;
             }
-            remove(&destination)?;
+            discard()?;
             if entry.original.is_some() {
                 fs::rename(&parked, &destination)?;
                 if state(&destination)? != entry.original {
                     refill()?;
-                    remove(&destination)?;
+                    discard()?;
                     fs::rename(&parked, &destination)?;
                 }
                 sync_directory(recorded.parent().unwrap())?;

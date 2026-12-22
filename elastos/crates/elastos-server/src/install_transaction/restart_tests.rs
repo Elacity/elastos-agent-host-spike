@@ -400,36 +400,90 @@ fn candidate_success_retains_verified_rollback_until_exact_generation_is_ready()
 }
 
 #[test]
-fn automatic_rollback_receipt_requires_a_verified_ready_previous_generation() {
+fn automatic_rollback_receipt_follows_a_ready_home_and_never_holds_it_back() {
+    for linked in [false, true] {
+        let fixture = RestartFixture::new();
+        let writer = fixture.activated();
+        let path = fixture.data.join("update-controller/last-rollback.json");
+        started(&writer, false);
+        writer.restore_for_restart().unwrap();
+        let previous = started(&writer, true);
+        assert!(writer.finish_restart().is_err());
+        assert!(!path.exists());
+        writer
+            .record_ready(&previous.generation, PREVIOUS_PID)
+            .unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
+        let owner_data = fixture.data.join("owner-data");
+        let before = fs::read(&owner_data).unwrap();
+        if linked {
+            std::os::unix::fs::symlink(&owner_data, &path).unwrap();
+        }
+        // The previous Home is verified and ready. A record that cannot be
+        // saved is reported; it must not stop that Home from starting again.
+        writer.finish_restart().unwrap();
+        assert_no_transaction_scratch(&writer);
+        assert_eq!(fs::read(&owner_data).unwrap(), before);
+        assert_eq!(fs::read_link(&path).is_ok(), linked);
+        if !linked {
+            let event: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(event["event"], "update.rollback.automatic");
+            assert_eq!(event["request_id"], previous.plan.request_id);
+            assert_eq!(event["generation"], previous.generation);
+            assert_eq!(event["from"], "0.7.1");
+            assert_eq!(event["to"], "0.7.0");
+        }
+    }
+}
+
+/// A power cut while a failed app folder is deleted must not leave half of it
+/// installed: recovery accepts only a whole folder or none.
+#[test]
+fn power_loss_while_a_failed_support_folder_is_deleted_still_restores() -> anyhow::Result<()> {
     let fixture = RestartFixture::new();
-    let writer = fixture.activated();
-    let path = fixture.data.join("update-controller/last-rollback.json");
-    started(&writer, false);
-    writer.restore_for_restart().unwrap();
-    let previous = started(&writer, true);
-    assert!(writer.finish_restart().is_err());
-    assert!(!path.exists());
-    writer
-        .record_ready(&previous.generation, PREVIOUS_PID)
-        .unwrap();
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(path.parent().unwrap())
-        .unwrap();
-    std::os::unix::fs::symlink(fixture.data.join("owner-data"), &path).unwrap();
-    let before = fixture.snapshot();
-    assert!(writer.finish_restart().is_err());
-    assert_eq!(fixture.snapshot(), before);
-    fs::remove_file(&path).unwrap();
-    writer.finish_restart().unwrap();
-    assert!(path.is_file(), "missing automatic rollback receipt");
-    let event: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(event["event"], "update.rollback.automatic");
-    assert_eq!(event["request_id"], previous.plan.request_id);
-    assert_eq!(event["generation"], previous.generation);
-    assert_eq!(event["from"], "0.7.1");
-    assert_eq!(event["to"], "0.7.0");
+    let writer = fixture.writer();
+    let live = fixture.data.join("tools/app");
+    let candidate = fixture.root.path().join("candidate");
+    for (folder, bytes) in [(&live, b"old"), (&candidate, b"new")] {
+        fs::create_dir_all(folder)?;
+        for name in ["first", "second"] {
+            write_new(&folder.join(name), bytes, 0o600)?;
+        }
+    }
+    prepare_release(&writer);
+    writer.prepare_support(&[("tools/app".into(), candidate)])?;
+    writer.activate_artifacts_for_support()?;
+    assert_eq!(fs::read(live.join("first"))?, b"new");
+    let mut journal = writer.read_journal()?.unwrap();
+    journal.phase = Phase::Recovering;
+    writer.write_journal(&journal)?;
+    support::restore(&writer, &journal.support)?;
+    assert_eq!(fs::read(live.join("first"))?, b"old");
+    // The whole failed folder left the live path in one step.
+    let scratch = fixture.data.join(support::SCRATCH);
+    let discarded = scratch.join("activate-0");
+    for name in ["first", "second"] {
+        assert_eq!(
+            fs::read(discarded.join(name)).ok().as_deref(),
+            Some(&b"new"[..])
+        );
+    }
+    // Power fails with that folder half deleted, before the old one is back.
+    fs::remove_file(discarded.join("first"))?;
+    fs::rename(&live, scratch.join("restore-0"))?;
+    drop(writer);
+    let writer = fixture.writer();
+    writer.recover()?;
+    fixture.assert_release(&writer, true);
+    for name in ["first", "second"] {
+        assert_eq!(fs::read(live.join(name))?, b"old");
+    }
     assert_no_transaction_scratch(&writer);
+    Ok(())
 }
 
 #[test]

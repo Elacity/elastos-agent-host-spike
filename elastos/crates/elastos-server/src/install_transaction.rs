@@ -1120,12 +1120,13 @@ impl InstallTransaction {
         self.write_journal(&journal)
     }
 
-    /// Caller first stops and reaps its exact candidate generation and acquires the host lock.
+    /// [`Self::restore_for_restart`], then check the restored support.
     pub(crate) fn auto_rollback_failed_generation(&self) -> anyhow::Result<()> {
         self.restore_for_restart()?;
         crate::update::verify_restart_support(self)
     }
 
+    /// Caller first stops and reaps its exact candidate generation and acquires the host lock.
     pub(crate) fn restore_for_restart(&self) -> anyhow::Result<()> {
         let record = self.restart_record()?;
         if matches!(
@@ -1195,9 +1196,13 @@ impl InstallTransaction {
         }
         support::require_installed(self, &journal.support, previous)?;
         if previous {
-            // A failed receipt write leaves PreviousReady resumable. Replaying
-            // the same journal replaces the same receipt before retiring it.
-            crate::update_controller::record_automatic_rollback(&self.data_dir, restart)?;
+            // The previous Home is verified and ready. This record informs the
+            // owner; losing it must not keep that Home from starting again.
+            if let Err(error) =
+                crate::update_controller::record_automatic_rollback(&self.data_dir, restart)
+            {
+                eprintln!("Home returned to its previous version, but could not save a record of it: {error:#}");
+            }
         }
         // The release is final here: support verification is done and no
         // rollback can follow, so each support folder that is a component

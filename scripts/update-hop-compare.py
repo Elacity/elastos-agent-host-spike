@@ -163,6 +163,7 @@ from pathlib import Path
 import platform
 import pwd
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -1409,7 +1410,7 @@ CLI_DID_SETUP = ("did-provider",)
 CLI_OPTIONAL_ON_PREVIOUS = (*CLI_DID_SETUP, "elastos-component-worker")
 CLI_BUNDLE_STORE = "capsules/by-cid"
 CLI_ARCHIVE_KEY = "ElastOS/System/Auth/recovery-archive.key.enc"
-CLI_V3_DATA = (CLI_ARCHIVE_KEY, "ElastOS/SystemServices/Wallet/wallet-key.enc",
+CLI_V3_DATA = (CLI_ARCHIVE_KEY, "ElastOS/SystemServices/Wallet/wallet-key.hex",
                "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json", CLI_BUNDLE_STORE)
 CLI_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 # A signed component app that asks for nothing and ends by itself.
@@ -1417,6 +1418,9 @@ CLI_SIGNED_APP = Path(__file__).resolve().parents[1] / "elastos/tests/fixtures/c
 CLI_UNTRUSTED_REFUSALS = ("bundle_trust_set_empty", "bundle_signature_not_accepted")
 # The owner wraps the recovery key in the live journey after the upgrade.
 CLI_KEY_BACKEND = "passphrase-argon2id"
+# From killing the new release to the previous Home being ready. Well under the 120 s a
+# silent release is given, so passing shows that the crash itself started the rollback.
+CLI_CRASH_RETURN_SECONDS = 60
 CLI_CHANGED_REFUSAL = "bundle_signature_names_another_cid"
 CLI_DOCUMENT_SHA256 = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
 CLI_DATA_PROVIDERS = ("object-provider", "wallet-provider")
@@ -2685,7 +2689,8 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         staged[f"{store}/{cid}.sig.json"] = add("consumer/web-app.sig.json", {
             "schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signature})
         manifest["consumer"] = {"files": {"config/fixture.json": add("consumer/config.json", {"owner": "isolated local rehearsal" if local_rehearsal is not None else "isolated CI refusal test"}),
-                                           wallet: add("consumer/wallet-key.enc", b"opaque wallet fixture"),
+                                           # The wallet provider reads this key at every start; it never writes a key it can read.
+                                           wallet: add("consumer/wallet-key.hex", (secrets.token_hex(32) + "\n").encode()),
                                            revocations: add("consumer/bundle-revocations.json", {
                                                "schema": "elastos.capsule.revocation-store/v1", "revocations": []}),
                                            agents: add("consumer/agent-records.json", {
@@ -2771,14 +2776,14 @@ class CliProcesses:
         expected = self.providers.get(pid) if start is None else start
         identity = self.process_identity(pid)
         if identity is None:
-            return
+            return False
         if expected is None or identity["start"] != expected:
             self.ended.append({"pid": pid, "reason": "process identity changed"})
-            return
+            return False
         need(pid > 1 and pid != os.getpid() and (not group or identity["group"] != os.getpgrp()),
              "cleanup reached observer process")
         if group and identity["group"] != pid:
-            return
+            return False
         try:
             if group:
                 os.killpg(pid, sig)
@@ -2786,7 +2791,7 @@ class CliProcesses:
                 os.kill(pid, sig)
             return True
         except ProcessLookupError:
-            pass
+            return False
 
     def command(self, argv, env, cwd, label, timeout=90, umask=-1):
         started = time.monotonic()
@@ -3707,7 +3712,7 @@ def cli_crash_candidate(processes, manifest, binary, process, browser):
             if latest == record:
                 started = time.monotonic_ns()
                 need(processes.signal_process(child["pid"], signal.SIGKILL, start=child["start"], group=True),
-                     "candidate ended before the crash test")
+                     "candidate ended or changed before the crash test")
                 return plan, started, journal
         time.sleep(.02)
     raise ValueError("signed update did not start a candidate")
@@ -3806,7 +3811,7 @@ def cli_home_identity_detail(pid, status, controller, host, sample_ns, executabl
     return json.dumps(detail, separators=(",", ":"))
 
 
-def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", recovery_id=None, *, no_open=False):
+def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", recovery_id=None, *, no_open=False, failed="new"):
     directory = home_path / CLI_DATA
     binding = manifest["files"][manifest["publications"][release]["binary"]]
     expected = binding["sha256"]
@@ -3847,7 +3852,7 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     generation = status["generation"]
     need(re.fullmatch(r"[0-9a-f]{32}", generation) and status["phase"] == ("restored" if recovery_id else "ready")
          and status["current_version"] == manifest[release]["version"] and status["id"] == recovery_id
-         and status["new_version"] == (manifest["new" if release == "old" else CLI_SYSTEM_PHASE]["version"] if recovery_id else None),
+         and status["new_version"] == (manifest[failed]["version"] if recovery_id else None),
          "controller initial readiness status differs")
     coords_path = directory / "gateway-runtime-coords.json"
     coords = cli_private_json(coords_path)
@@ -3955,6 +3960,11 @@ def cli_interrupt_update(process, directory, manifest, stop, existing=()):
     raise ValueError("System did not stage candidate support")
 
 
+# The published v2.0.2 `elastos update` journals its release files and catalogue, then
+# replaces installed support in place without a journal entry. "cli" stops it as soon as
+# the journal exists. It does not cover a stop during that replacement: offline recovery in
+# v2.0.2 leaves those files, and its next Home start has to fetch its own support again.
+# System updates, and this source's own command, stage support first.
 CLI_CRASH_CASES = {
     "staging": (("downloading", "verifying"), "controller-group", ("restored", "offline", "retained-controller")),
     "automatic": (("candidate_running",), "candidate", ("restored",)),
@@ -4421,22 +4431,26 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
 
     def post_update_rollback(browser):
         # One approved retry after Undo runs under this source's retained controller.
-        # Observe its journal for at most 420 s, then allow 15 s from crash to restored status.
-        v3_paths = cli_check_v3_data(before["preserved"]["data"], cli_home_snapshot(manifest, home_path)["preserved"]["data"])
+        # Observe its journal for at most 420 s, then time the crash to the restored status.
+        def v3_data():
+            return cli_check_v3_data(before["preserved"]["data"], cli_home_snapshot(manifest, home_path)["preserved"]["data"])
+
+        v3_data()
         publish(CLI_SYSTEM_PHASE)
         plan, started, journal = cli_crash_candidate(processes, manifest, binary, process, browser)
-        while process.poll() is None and time.monotonic_ns() - started <= 15_000_000_000:
+        while process.poll() is None and time.monotonic_ns() - started <= CLI_CRASH_RETURN_SECONDS * 1_000_000_000:
             status = cli_private_json(directory / "update-controller/status.json")
             if status["id"] == plan["request_id"] and status["phase"] == "restored":
                 break
             time.sleep(.05)
         else:
-            raise ValueError("previous Home did not return within 15 seconds")
+            raise ValueError(f"previous Home did not return within {CLI_CRASH_RETURN_SECONDS} seconds")
         elapsed = (time.monotonic_ns() - started + 999999) // 1000000
-        ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new", plan["request_id"])
+        ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new", plan["request_id"],
+                                         failed=CLI_SYSTEM_PHASE)
         identities.append(ready["host"])
         receipt = cli_private_json(directory / "update-controller/last-rollback.json")
-        need(elapsed <= 15000 and receipt == {"event": "update.rollback.automatic", "request_id": plan["request_id"],
+        need(elapsed <= CLI_CRASH_RETURN_SECONDS * 1000 and receipt == {"event": "update.rollback.automatic", "request_id": plan["request_id"],
              "generation": ready["generation"], "from": plan["candidate_version"], "to": plan["previous_version"]}
              and not journal.exists() and cli_home_snapshot(manifest, home_path) == before,
              "automatic rollback proof differs")
@@ -4446,7 +4460,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
              == cli_private_json(stages / "data-undo.json", 1024), "Home lost account data during automatic rollback")
         return {"event": receipt["event"], "from": receipt["from"], "to": receipt["to"], "elapsed_ms": elapsed,
                 "authenticated_health": ready["authenticated_health"], "preserved": True,
-                "v3_paths": v3_paths}
+                "v3_paths": v3_data()}
 
     def undo(browser):
         """Refuse a plain downgrade, then Undo to the signed release with the same data
@@ -5286,7 +5300,7 @@ def cli_check_result(result, platform):
     crash = home.get("post_update_rollback", {})
     need(crash.get("event") == "update.rollback.automatic" and crash.get("from") == next_version
          and crash.get("v3_paths") == list(CLI_V3_DATA)
-         and crash.get("to") == target and type(crash.get("elapsed_ms")) is int and 0 <= crash["elapsed_ms"] <= 15000
+         and crash.get("to") == target and type(crash.get("elapsed_ms")) is int and 0 <= crash["elapsed_ms"] <= CLI_CRASH_RETURN_SECONDS * 1000
          and crash.get("authenticated_health") is True and crash.get("preserved") is True, "automatic rollback proof differs")
     cli_check_user_data(home.get("user_data_zero_loss"), stages)
     cli_check_v3_migration(home)

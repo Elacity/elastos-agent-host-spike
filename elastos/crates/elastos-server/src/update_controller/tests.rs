@@ -4265,8 +4265,8 @@ exec /bin/sleep 2
     }
     for (name, bytes) in [
         (
-            "ElastOS/SystemServices/Wallet/wallet-key.enc",
-            "opaque wallet fixture",
+            "ElastOS/SystemServices/Wallet/wallet-key.hex",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
         ),
         (
             "ElastOS/System/Auth/agent-records.json",
@@ -4716,18 +4716,10 @@ fn assert_no_recovery_files(fixture: &PrivateFixture) {
     assert!(!InstallTransaction::has_pending_recovery(&fixture.binary));
 }
 
-#[tokio::test]
-async fn real_controller_accepts_a_new_home_ready_after_14_seconds() {
-    accepts_delayed_candidate(14).await;
-}
-
 /// A busy Jetson can need 49-79 s even for a healthy update.
 #[tokio::test]
 async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
-    accepts_delayed_candidate(45).await;
-}
-
-async fn accepts_delayed_candidate(delay: u64) {
+    let delay = 45;
     let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,

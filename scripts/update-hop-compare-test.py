@@ -2231,7 +2231,7 @@ class CliFixtureTests(unittest.TestCase):
     def test_v3_update_preserves_keys_records_and_staged_bundles(self):
         home, directory, *_ = self.initial_home_fixture()
         self.manifest["preserve"]["support"] = ["fixture-tools"]
-        for relative in ("ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.enc",
+        for relative in ("ElastOS/System/Auth/recovery-archive.key.enc", "ElastOS/SystemServices/Wallet/wallet-key.hex",
                          "ElastOS/System/Auth/bundle-revocations.json", "ElastOS/System/Auth/agent-records.json",
                          "capsules/by-cid/example/nested/note: 🐚"):
             with self.subTest(relative=relative):
@@ -2975,7 +2975,7 @@ class CliFixtureTests(unittest.TestCase):
                     signal.assert_called_once_with(43, observer.signal.SIGKILL, start="born", group=True)
                 else:
                     error = {"wrong child": "candidate differs from the signed update",
-                             "gone": "candidate ended before the crash test"}.get(case, "signed update did not start a candidate")
+                             "gone": "candidate ended or changed before the crash test"}.get(case, "signed update did not start a candidate")
                     with self.assertRaisesRegex(ValueError, "^" + error + "$"):
                         observer.cli_crash_candidate(*args)
                     self.assertEqual(signal.call_count, int(case == "gone"))
@@ -3039,6 +3039,7 @@ class CliFixtureTests(unittest.TestCase):
         generated, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
         old = observer.cli_support_view(manifest, "old")["consumer"]["files"]
         self.assertNotIn(observer.CLI_V3_DATA[0], old)  # Home wraps its own recovery key after cutover.
+        self.assertRegex((generated / old[observer.CLI_V3_DATA[1]]).read_text(), r"\A[0-9a-f]{64}\n\Z")
         for path in observer.CLI_V3_DATA[1:4]:
             self.assertIn(path, old)
             self.assertGreater((generated / old[path]).stat().st_size, 0)
@@ -4183,13 +4184,13 @@ class CliFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "staging"):
             self.run_system_crashes("candidate_running")
 
-    def test_post_update_rollback_requires_health_preservation_and_fifteen_second_limit(self):
-        for key, wrong in (("event", "manual"), ("from", "wrong"), ("to", "wrong"), ("elapsed_ms", 15001),
+    def test_post_update_rollback_requires_health_preservation_and_a_prompt_return(self):
+        for key, wrong in (("event", "manual"), ("from", "wrong"), ("to", "wrong"), ("elapsed_ms", 60001),
                            ("elapsed_ms", -1), ("elapsed_ms", True), ("authenticated_health", False), ("preserved", False),
                            ("v3_paths", list(observer.CLI_V3_DATA[:-1]))):
             result = self.hop_result()
             row = result["paths"]["m1-install"]["checks"]["initial-home"]["post_update_rollback"]
-            row["elapsed_ms"] = 15000
+            row["elapsed_ms"] = 60000
             self.assertEqual(observer.cli_check_result(result, result["platform"])["status"], "passed")
             row[key] = wrong
             with self.subTest(key=key, wrong=wrong), self.assertRaisesRegex(ValueError, "automatic rollback proof differs"):
