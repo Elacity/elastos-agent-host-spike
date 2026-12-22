@@ -20934,10 +20934,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         .unwrap();
         let report = ended.cause.unwrap();
         let expected = format!("M{delivered}|");
-        assert!(
-            report.ends_with(&format!("Denied({expected:?})")),
-            "{report}"
-        );
+        assert!(report.ends_with(&format!("denied: {expected}")), "{report}");
         if !expected.is_empty() {
             assert_eq!(report.matches(&expected).count(), 1);
         }
@@ -21012,10 +21009,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     .unwrap();
     let report = ended.cause.unwrap();
     let expected = format!("M{readable}|");
-    assert!(
-        report.ends_with(&format!("Denied({expected:?})")),
-        "{report}"
-    );
+    assert!(report.ends_with(&format!("denied: {expected}")), "{report}");
     assert!(!report.contains(&managed.document_uri), "{report}");
     provider.stop(&raw_handle).await.unwrap();
     let documents = DocumentOpen {

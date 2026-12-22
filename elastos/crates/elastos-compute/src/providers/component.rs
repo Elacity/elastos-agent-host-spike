@@ -2389,6 +2389,13 @@ impl ComponentProvider {
         let stopped = control.stop_requested.load(Ordering::Acquire);
         match guest {
             Err(V2BusError::Denied(_)) if stopped => Ok(V2End::Stopped),
+            Err(V2BusError::Denied(message)) => {
+                // A person reads this one: the app's own words, on one line.
+                let words = message.replace(char::is_control, " ");
+                Err(ElastosError::Compute(format!(
+                    "the app ended: denied: {words}"
+                )))
+            }
             Err(err) => Err(ElastosError::Compute(format!(
                 "V2 lifecycle denied: {err:?}"
             ))),
@@ -5718,8 +5725,8 @@ mod tests {
             let _resident = provider.start_resident(&handle).await.unwrap();
             let ending = v2_ending(&provider, &handle).await;
             if tamper {
-                let expected = r#"Denied("dependency hash mismatch: helper")"#;
-                assert!(ending.contains(expected), "{ending}");
+                let expected = "the app ended: denied: dependency hash mismatch: helper";
+                assert!(ending.ends_with(expected), "{ending}");
             } else {
                 assert_eq!(ending, "returned");
             }
@@ -6271,7 +6278,7 @@ mod tests {
         let ending = v2_ending(&provider, &handle).await;
         let expected = format!("M{uri}|");
         assert!(
-            ending.contains(&format!("Denied({expected:?})")),
+            ending.ends_with(&format!("denied: {expected}")),
             "the guest did not report the launch document: {ending}"
         );
         assert_eq!(
@@ -6435,7 +6442,7 @@ mod tests {
             let expected =
                 document.map_or_else(|| "Mlater|".to_string(), |uri| format!("M{uri}|Mlater|"));
             assert!(
-                ending.ends_with(&format!("Denied({expected:?})")),
+                ending.ends_with(&format!("denied: {expected}")),
                 "guest report: {ending}"
             );
             if let Some(uri) = document {
