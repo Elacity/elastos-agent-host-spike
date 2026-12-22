@@ -16,7 +16,7 @@ with Case("CC-1", "CC-2", "KIT-1") as case:
             raise NotConnected("a new app can be created and built, but the preview command that CC-1 also promises "
                                "does not exist")
         built = json.loads(home.build_app(project, "--replace", "--json"))
-        program = app_journey.Program(home.elastos, home.env, home.used)
+        program = app_journey.Program(home.elastos, home.env, lambda what: home.record(home.installed(), what))
         signed = json.loads(program.run(project, "capsule", "sign", "--json"))
         # In the preview: no Home is needed, and the Home beside it stays as it is.
         store = home.data / "capsules/by-cid"
