@@ -1692,7 +1692,9 @@ exit 1
         let files = vec![("helper".to_string(), shipped)];
         elastos_module_record::load_signed_wasm_dependencies(&app, files, &[&did]).unwrap();
         fs::rename(&out, root.join("second")).unwrap();
-        fs::write(&part, project.to_str().unwrap()).unwrap();
+        // The build scans for the folder's real path. On a Mac /var is a link.
+        let real = project.canonicalize().unwrap();
+        fs::write(&part, real.to_str().unwrap()).unwrap();
         refuse(&image, "module helper contains an unremapped host path");
         fs::remove_dir_all(project.join("modules")).unwrap();
         fs::remove_file(root.join(KEY)).unwrap();
@@ -1715,18 +1717,18 @@ exit 1
             assert!(!out.exists());
         };
         refuse_leak("cargo-home");
-        // Home refuses a component with two module records, so the build must too.
-        let mut two_records = bus_v2_core();
-        for _ in 0..2 {
+        // The build puts the one record in, so a program that brings its own is refused.
+        let mut records = bus_v2_core();
+        for _ in 1..=2 {
             use wasm_encoder::Section;
             wasm_encoder::CustomSection {
                 name: "elastos.module.v1".into(),
                 data: (&[][..]).into(),
             }
-            .append_to(&mut two_records);
+            .append_to(&mut records);
+            fs::write(root.join("core.wasm"), &records).unwrap();
+            refuse(&image, "duplicate elastos.module.v1 custom section");
         }
-        fs::write(root.join("core.wasm"), two_records).unwrap();
-        refuse(&image, "more than one");
         fs::write(root.join("core.wasm"), bus_v2_core()).unwrap();
         // Without --builder-image the command asks for the embedded pin.
         refuse(
