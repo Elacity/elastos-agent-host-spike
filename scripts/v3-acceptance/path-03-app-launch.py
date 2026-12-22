@@ -5,7 +5,6 @@ A Mac starts a private checked copy of the worker, so its name says nothing:
 the worker is found there by the bytes it runs.
 """
 import base64
-import contextlib
 import hashlib
 import json
 import os
@@ -14,76 +13,14 @@ import runpy
 import shutil
 import signal
 import subprocess
-import sys
-import threading
 import urllib.parse
 import urllib.request
 
 import v3home
+from app_workers import WORKER, Watch, workers
 from v3home import ROOT, Case, NoResult, NotConnected, confined, edit_manifest
 
-WORKER = "elastos-component-worker"
 facts = runpy.run_path(str(Path(__file__).resolve().parents[1] / "app_worker_facts.py"))
-
-
-def workers(home):
-    """{pid: command} of the processes that run this Home's installed worker."""
-    installed = home.data / "bin" / WORKER
-    if not installed.is_file():
-        return {}
-    digest = hashlib.sha256(installed.read_bytes()).digest()
-    found = {}
-    for pid, command in home.children():
-        if sys.platform != "darwin":
-            if command.startswith(str(home.data)) and command.endswith(f"/bin/{WORKER}"):
-                found[pid] = command
-            continue
-        try:
-            if hashlib.sha256(Path(command).read_bytes()).digest() == digest:
-                found[pid] = command
-        except OSError:
-            pass  # It ended, or the command has arguments and is another program.
-    return found
-
-
-class Watch:
-    """Every worker process that lives while this is open, also one that ends soon: a worker that
-    compiles an app is there for a tenth of a second or more, and this looks many times in that."""
-
-    def __init__(self, home):
-        self.home, self.seen, self.over = home, set(), threading.Event()
-        self.before = set(workers(home))
-        self.thread = threading.Thread(target=self.look, daemon=True)
-
-    def look(self):
-        programs = {}  # the bytes behind a private copy's path never change
-        installed = hashlib.sha256((self.home.data / "bin" / WORKER).read_bytes()).digest()
-        while not self.over.is_set():
-            for pid, command in self.home.children():
-                if pid in self.seen or pid in self.before:
-                    continue
-                if sys.platform != "darwin":
-                    if command.startswith(str(self.home.data)) and command.endswith(f"/bin/{WORKER}"):
-                        self.seen.add(pid)
-                    continue
-                with contextlib.suppress(OSError):
-                    if command not in programs:
-                        programs[command] = hashlib.sha256(Path(command).read_bytes()).digest()
-                    if programs[command] == installed:
-                        self.seen.add(pid)
-
-    def __enter__(self):
-        self.thread.start()
-        return self
-
-    def __exit__(self, *_):
-        self.over.set()
-        self.thread.join(30)
-
-    def split(self):
-        """(ended, still there), of the workers that were started."""
-        alive = set(workers(self.home))
-        return self.seen - alive, self.seen & alive
 
 
 def build_documents(home):
