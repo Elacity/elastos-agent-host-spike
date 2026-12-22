@@ -197,6 +197,32 @@ test("a fast double-click sends one press", async () => {
   assert.equal(presses[1].revision, 7);
 });
 
+test("a button inside a list sends one press per screen, as any other", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const presses = [];
+  const send = async (press) => { presses.push(press.revision); };
+  const button = { kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false };
+  const nodes = [{ kind: "list", ordered: false, items: [{ blocks: [button] }] }];
+  const find = (node) => node.tag === "button" && node.dataset.action === "save"
+    ? node : (node.children || []).map(find).find(Boolean);
+  paintFrame(panel, { revision: 7, nodes }, undefined, send);
+  const nested = find(panel);
+  await nested.click();
+  await nested.click();
+  assert.deepEqual(presses, [7]);
+  // Something else on the same screen changed, and the button is still the same one.
+  paintFrame(panel, { revision: 7, nodes: [...nodes, { kind: "rule" }] }, undefined, send);
+  assert.equal(find(panel), nested);
+  await nested.click();
+  assert.deepEqual(presses, [7], "the same screen takes no second press");
+  paintFrame(panel, { revision: 8, nodes }, undefined, send);
+  await find(panel).click();
+  paintFrame(panel, { revision: 9, nodes }, undefined, send);
+  await find(panel).click();
+  assert.deepEqual(presses, [7, 8, 9]);
+});
+
 test("a button from an earlier paint or sign-in cannot send a press", async () => {
   const nodes = [{ kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false }];
   const kept = root();
