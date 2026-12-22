@@ -949,7 +949,8 @@ fn commit_claim(expected: &MintRecord, secret: &str, nonce: u64) -> anyhow::Resu
     }
     refuse_wrong_secret(secret, &live)?;
     refuse_if_expired(&live, now_ts())?;
-    if live.operation != OPERATION || live.operation != expected.operation {
+    if live.operation != operation_of(live.change.as_ref()) || live.operation != expected.operation
+    {
         anyhow::bail!(MISMATCH);
     }
     refuse_unless_approved(&live)?;

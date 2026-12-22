@@ -32,6 +32,7 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_home_launch_token", (true, "")),
         ("require_home_launch_token_context", (true, "")),
         ("require_home_page_or_cli_launch_context", (true, "")),
+        ("require_app_change_grant", (true, "")),
         (
             "require_home_page_launch_request",
             (false, "Page provenance only"),
@@ -497,6 +498,13 @@ fn rows() -> Vec<AuthorityRow> {
             "require_home_token_context",
             1,
             "runtime-admin:human admin passkey before cli mint begin, approve, cancel, or waiting",
+        ),
+        row(
+            CLI_MINT,
+            "owner",
+            "require_app_change_grant",
+            1,
+            "runtime-admin:human Home owner approved exactly this app install or removal with a passkey",
         ),
         row(
             ROUTES,

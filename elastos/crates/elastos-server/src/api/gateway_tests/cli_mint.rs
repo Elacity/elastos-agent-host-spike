@@ -191,6 +191,11 @@ fn rewrite_record(request_id: &str, field: &str, value: &str) {
 }
 
 fn assertion(challenge: &str, signature_ok: bool) -> Value {
+    assertion_at(challenge, signature_ok, 1)
+}
+
+/// A passkey counts its uses. Home refuses a count that does not rise.
+fn assertion_at(challenge: &str, signature_ok: bool, count: u32) -> Value {
     let client = serde_json::json!({
         "challenge": challenge,
         "origin": ORIGIN,
@@ -199,7 +204,7 @@ fn assertion(challenge: &str, signature_ok: bool) -> Value {
     let client_bytes = serde_json::to_vec(&client).unwrap();
     let mut auth = Sha256::digest(RP_ID.as_bytes()).to_vec();
     auth.push(0x05);
-    auth.extend_from_slice(&1u32.to_be_bytes());
+    auth.extend_from_slice(&count.to_be_bytes());
     let mut signed = auth.clone();
     signed.extend_from_slice(&Sha256::digest(&client_bytes));
     let signature = if signature_ok {
@@ -2147,12 +2152,12 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
         let parsed = serde_json::from_str::<Value>(&body).unwrap();
         parsed["request_id"].as_str().unwrap().to_string()
     };
-    let approve_and_claim = async |id: &str| {
+    let approve_and_claim = async |id: &str, count: u32| {
         let (status, body) = begin(&app, &token, id).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let begun = serde_json::from_str::<Value>(&body).unwrap();
         let challenge = begun["options"]["publicKey"]["challenge"].as_str().unwrap();
-        let (status, body) = approve(&app, &token, id, assertion(challenge, true)).await;
+        let (status, body) = approve(&app, &token, id, assertion_at(challenge, true, count)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, body) = claim(&app, id, SECRET).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -2187,7 +2192,7 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
     );
 
     // Approved: this change passes the owner check. The app is not installed.
-    let grant = approve_and_claim(&id).await;
+    let grant = approve_and_claim(&id, 1).await;
     assert_eq!(
         send(remove, &grant, change.clone()).await,
         StatusCode::NOT_FOUND
@@ -2221,7 +2226,7 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
     }
 
     // The general terminal grant did not grow.
-    let general = approve_and_claim(&request(None).await).await;
+    let general = approve_and_claim(&request(None).await, 2).await;
     assert_eq!(
         send(remove, &general, change.clone()).await,
         StatusCode::FORBIDDEN
@@ -2231,7 +2236,7 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
     let skew =
         super::super::gateway_home_cli_mint::set_cli_mint_signature_skew_for_test(dir.path(), -400);
     let id = request(Some(&change)).await;
-    let old = approve_and_claim(&id).await;
+    let old = approve_and_claim(&id, 3).await;
     drop(skew);
     assert_eq!(send(remove, &old, change).await, StatusCode::FORBIDDEN);
 }
