@@ -993,7 +993,7 @@ function homeLaunchHarness() {
     isSingleWindowTarget: () => false, targetById: () => null,
     ensureDesktopForNewLaunch() {}, ignoreRepeatedAction: () => false,
     requestId: () => String(posts.length), postToHome: message => posts.push(message),
-    renderSystemErrorWindow: spec => windows.push(spec), refusalText: () => "", console: { error() {} },
+    renderSystemErrorWindow: spec => windows.push(spec), console: { error() {} },
     document: {
       createElement: () => ({ setAttribute() {}, remove() { notices.delete(this); } }),
       body: { appendChild: node => notices.add(node) },
@@ -1006,6 +1006,8 @@ function homeLaunchHarness() {
   });
   vm.runInContext([
     extractFunction(homeShellHostSource, "launchHomeTarget"),
+    homeShellWindowsSource.slice(homeShellWindowsSource.indexOf("function refusalText("),
+      homeShellWindowsSource.indexOf("function launchDidFail(")),
     ...["requestHome", "settleRequest"].map(name => extractFunction(homeGuiShellSource, name)),
     ...["openTarget", "launchActionKey", "normalizedLaunchQuery", "launchBrowserTargetWindow",
       "createBrowserTargetWindow", "launchDidFail", "launchFailureError",
@@ -1065,9 +1067,24 @@ test("a lost launch reply, Home deadline or missing shell reply leaves the outco
   }
 });
 
+test("Home deadline before dispatch tells the person the app did not start", async () => {
+  const h = homeLaunchHarness();
+  h.open();
+  await h.advance(300_000);
+  const copy = "The app did not start. Home ran out of time before it could send the request. Try again.";
+  const detail = JSON.stringify({ code: "runtime_launch_deadline", error: copy });
+  h.context.settleRequest({ requestId: "0", status: 503, error: `request failed: 503 Service Unavailable ${detail}` });
+  await tick();
+  assert.equal(h.windows[0].headline, "Could not open Documents");
+  assert.equal(h.windows[0].copy, copy);
+  assert.equal(h.posts.length, 1);
+  assert.deepEqual(h.shown, []);
+  assert.equal(h.notices.size + h.timers.size + h.context.pendingWindowLaunches.size, 0);
+});
+
 test("an immediate launch refusal explains the cause and cancels the opening notice", async () => {
   for (const [detail, copy] of [
-    ["runtime_launch_deadline", "Home ran out of time before it could send the request. Try again."],
+    ["runtime_launch_deadline", "The app did not start. Home ran out of time before it could send the request. Try again."],
     ["runtime_unavailable", "Home could not reach Runtime. Open Home again."],
     ["runtime_attach_failed", "Home could not connect to the running Runtime. Open Home again."],
     ["managed local runtime could not start", "Home could not start Runtime. Open Home again."],

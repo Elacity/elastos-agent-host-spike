@@ -1914,7 +1914,7 @@ function launchFailureError(launched) {
   } else if (launched.launch_status === "unconfirmed") {
     error.launchUnconfirmed = true;
   } else if (detail === "runtime_launch_deadline") {
-    error.userMessage = "Home ran out of time before it could send the request. Try again.";
+    error.userMessage = "The app did not start. Home ran out of time before it could send the request. Try again.";
   } else if (detail === "runtime_unavailable") {
     error.userMessage = "Home could not reach Runtime. Open Home again.";
   } else if (detail === "runtime_attach_failed") {
