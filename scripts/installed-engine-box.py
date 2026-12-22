@@ -1009,7 +1009,9 @@ def stage(arguments, home, data):
 
     def component(name, provides=None):
         binary = data / "bin" / name
-        info = {"install_path": f"bin/{name}", "checksum": "sha256:" + sha256(binary),
+        # The name in the release gives the program its signed record.
+        info = {"release_path": f"{name}-{key_platform}", "install_path": f"bin/{name}",
+                "checksum": "sha256:" + sha256(binary),
                 "size": binary.stat().st_size}
         entry = {"version": "0.1.0", "install_path": f"bin/{name}", "description": name, "platforms": {key_platform: info}}
         if provides:
