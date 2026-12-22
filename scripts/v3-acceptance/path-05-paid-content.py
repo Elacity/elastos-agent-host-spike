@@ -11,12 +11,13 @@ import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-from v3home import LIMIT, ROOT, Case, NoResult
+from v3home import LIMIT, ROOT, Case, NoResult, script
 
 APP = ROOT / "elastos/tests/fixtures/components/bus-v2-paid"
 CONTRACT = "0x" + "ab" * 20
@@ -160,40 +161,46 @@ def allow_chain(home):
     assert saved.status == 200, f"the owner cannot allow the test's chain: {saved}"
 
 
-def key_of(did):
-    """The 32 key bytes in a did:key address, as hex."""
-    number = 0
-    for letter in did[len("did:key:z"):]:
-        number = number * 58 + "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".index(letter)
-    return number.to_bytes(34, "big")[2:].hex()
-
-
 def add_app(home, program):
-    """Put the paid app in this Home as a folder, with an icon. Its publisher signs the app with a key made here."""
-    folder = home.data / "capsules" / INSTALLED
-    write_app(folder, INSTALLED, program)
-    key = home.folder / "app-publisher.key"
-    key.write_text(os.urandom(32).hex())
-    key.chmod(0o600)
-    home.run("sign", folder, "--key", key)
-    # Home judges a folder's own signature by the keys in its settings, not by publishers approved for bundles.
-    did = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key", key, stdin=b"-"))
-    with (home.data / "config.toml").open("a") as settings:
-        settings.write(f'trusted_keys = ["{key_of(did["signer_did"])}"]\n')
-    path = home.data / "components.json"
+    """Add the paid app to the apps this Home's release brings, and keep the release's key for `accept_app`.
+
+    A signed Home starts an app from its folder only when the release's own key vouches for it."""
+    write_app(home.data / "capsules" / INSTALLED, INSTALLED, program)
+    path, place = home.data / "components.json", f"capsules/{INSTALLED}"
     release = json.loads(path.read_text())
-    release["external"][INSTALLED] = {"install_path": f"capsules/{INSTALLED}", "description": "A paid test app"}
+    release["external"][INSTALLED] = {
+        "install_path": place, "description": "A paid test app", "platforms": {"*": {
+            "cid": "", "checksum": "", "size": 0, "release_path": f"{INSTALLED}.tar.gz",
+            "extract_path": INSTALLED, "install_path": place}}}
     path.write_text(json.dumps(release, sort_keys=True) + "\n")
+    command = home.elastos
+    home.release_key = home.folder / "release.key"
+
+    # The release is signed with a key that is made for this Home and then deleted. Copy it while it is in use.
+    def environment(_home):
+        key = home.data / ".ci-publisher.key"
+        if key.is_file() and not home.release_key.exists():
+            shutil.copy(key, home.release_key)
+            home.release_key.chmod(0o600)
+        return home.env
+
+    def sign_release():
+        helper = script("release-fixture-records").stage_bundle_helper(
+            Path(os.environ["V3_BIN"]) / "bundle-cid", parent=Path(os.environ["V3_SAFE"]))
+        script("holder-canary-fixture").sign_install(home.folder, home.data, command, environment,
+                                                     freeze_installed=True, bundle_cid_bin=helper)
+
+    home.sign_release = sign_release
 
 
 def accept_app(home):
-    """The owner approves that publisher, and Home accepts the exact bytes of the folder."""
+    """Home records the exact bytes it downloads. This Home has no place to download from, so it is given the same
+    folder as a bundle that the release's key signed."""
     folder = home.data / "capsules" / INSTALLED
     cid = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)], check=True,
                          capture_output=True, text=True).stdout.strip()
     signed = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key",
-                                 home.folder / "app-publisher.key", stdin=cid.encode()))
-    home.trust_publisher(signed, INSTALLED)
+                                 home.release_key, stdin=cid.encode()))
     signature = home.folder / f"{INSTALLED}.sig.json"
     signature.write_text(json.dumps({"schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signed}))
     accepted, why = home.stage(folder, signature)
