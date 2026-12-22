@@ -7,32 +7,38 @@ the app and the service live in Home's second process.
 import json
 import re
 import shutil
+import sys
 import time
 
-from v3home import NoResult, edit_manifest
+from v3home import ROOT, NoResult, edit_manifest
 
 NEW, OLD = "localhost://did/get_did", "elastos://did/get_did"
 # Names that look like the service: other capitals, one letter from another alphabet, and one more part.
 LOOKALIKES = ["localhost://DID/get_did", "localhost://Did/get_did", "elastos://DID/get_did", "elastos://Did/get_did",
-              "localhost://dіd/get_did", "elastos://dіd/get_did", "localhost://did.x/get_did"]
-# What each step asks the owner for, then what it calls. Without a request there is no grant.
-STEPS = ([("", NEW), ("", OLD), (NEW, NEW), (NEW, OLD), (OLD, NEW), (OLD, OLD)]
-         + [(NEW, name) for name in LOOKALIKES] + [(name, name) for name in LOOKALIKES])
+              "localhost://d\u0456d/get_did", "elastos://d\u0456d/get_did", "localhost://did.x/get_did",
+              "elastos://./did/get_did", "localhost:///did/get_did"]
+OTHER = ["sign_chat_message", "get_nickname", "resolve"]
+# What each step asks the owner for, what it calls and the operation. Without a request there is no grant.
+STEPS = ([(ask, name, "get_did") for ask, name in
+          [("", NEW), ("", OLD), (NEW, NEW), (NEW, OLD), (OLD, NEW), (OLD, OLD)]
+          + [(NEW, name) for name in LOOKALIKES] + [(name, name) for name in LOOKALIKES]]
+         + [(f"localhost://did/{other}", f"localhost://did/{other}", other) for other in OTHER])
 SERVED = range(2, 6)
+OTHERS = range(len(STEPS) - len(OTHER), len(STEPS))
 
 APP = '''wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
 use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block, Span};
 struct Capsule;
-const STEPS: &[(&str, &str)] = &[STEP_LIST];
-async fn step(ask: &str, name: &str) -> Result<String, String> {
+const STEPS: &[(&str, &str, &str)] = &[STEP_LIST];
+async fn step(ask: &str, name: &str, operation: &str) -> Result<String, String> {
     let grant = if ask.is_empty() { None } else {
         Some(elastos::bus::capabilities::request(
             ask.to_string(), vec!["execute".to_string()], "show my name".to_string(),
         ).await.map_err(|error| format!("request refused: {error:?}"))?.id)
     };
     let (status, body, trailer) = elastos::bus::providers::invoke(InvokeRequest {
-        resource: name.to_string(), operation: "get_did".to_string(), grant, params: b"{}".to_vec(),
+        resource: name.to_string(), operation: operation.to_string(), grant, params: b"{}".to_vec(),
     }, None).await.map_err(|error| format!("call refused: {error:?}"))?;
     let body = body.collect().await;
     trailer.await.map_err(|error| format!("call refused: {error:?}"))?;
@@ -45,8 +51,8 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
             elastos::bus::ui::present(
                 lines.iter().map(|line| Block::Paragraph(vec![Span::Plain(line.clone())])).collect(),
             ).await?;
-            let Some((ask, name)) = STEPS.get(number) else { break };
-            let said = step(ask, name).await.unwrap_or_else(|refusal| refusal);
+            let Some((ask, name, operation)) = STEPS.get(number) else { break };
+            let said = step(ask, name, operation).await.unwrap_or_else(|refusal| refusal);
             lines.push(format!("step {number} {said}"));
             if number + 1 == STEPS.len() { lines[0] = "finished".to_string(); }
         }
@@ -64,7 +70,7 @@ def build(home):
     """The app, built once with the installed program."""
     home.run("capsule", "init", "local-names")
     project = home.folder / "local-names"
-    steps = ", ".join(f'("{ask}", "{name}")' for ask, name in STEPS)
+    steps = ", ".join(f'("{ask}", "{name}", "{operation}")' for ask, name, operation in STEPS)
     (project / "src/lib.rs").write_text(APP.replace("STEP_LIST", steps))
     home.build_app(project)
     return project / "dist/bundle"
@@ -91,13 +97,21 @@ def ask(resource):
     return [{"resource": resource, "actions": ["execute"]}]
 
 
-def answers(home, bundle, reply="approve", seconds=600):
-    """Install the app, open it, answer its requests as the owner: ({step: what it was told}, cards answered)."""
+def install(home, bundle):
     accepted, cid = home.install_app(bundle)
     assert accepted, f"the app {bundle.parent.name} is refused at install: {cid}"
+    return cid
+
+
+def start(home, cid):
     launched = home.launch(cid)
-    assert launched.status == 200, f"the app {bundle.parent.name} does not start: {launched}"
-    app, inbox, cards = launched.json["id"], home.open_app("inbox"), set()
+    assert launched.status == 200, f"the app does not start: {launched}"
+    return launched.json["id"]
+
+
+def answers(home, app, reply="approve", seconds=600):
+    """Answer the requests of an open app as the owner: ({step: what it was told}, cards answered)."""
+    inbox, cards = home.open_app("inbox"), set()
     deadline, lines = time.monotonic() + seconds, []
     while time.monotonic() < deadline:
         summary = home.app("/api/apps/inbox/summary", token=inbox).text
@@ -109,6 +123,7 @@ def answers(home, bundle, reply="approve", seconds=600):
         lines = [line for line in ("".join(span["text"] for span in node.get("spans", ())) for node in nodes) if line]
         if lines and lines[0] == "finished":
             told = {int(line.split(" ", 2)[1]): line.split(" ", 2)[2] for line in lines[1:]}
+            print(f"{app}: {told}", file=sys.stderr)
             assert sorted(told) == list(range(len(STEPS))), f"the app did not show every step: {lines}"
             return told, len(cards)
         time.sleep(0.3)
@@ -128,6 +143,22 @@ def old_records(home):
     assert '"elastos://did/*"' in rows.read_text(), "the record of the service was not changed"
 
 
+def new_records(home):
+    """An update of the same Home: the records of the new release in place of the old ones, signed again."""
+    path = home.data / "components.json"
+    rows, shipped = json.loads(path.read_text()), json.loads((ROOT / "components.json").read_text())["external"]
+    for name, row in rows["external"].items():
+        if "provider_runtime" not in row:
+            continue
+        row["provider_runtime"] = shipped[name]["provider_runtime"]
+        for folder in ("capsules", "elastos/capsules"):
+            if (ROOT / folder / name / "capsule.json").is_file():
+                shutil.copy2(ROOT / folder / name / "capsule.json", home.data / "capsules" / name / "capsule.json")
+    path.write_text(json.dumps(rows, sort_keys=True) + "\n")
+    assert '"localhost://did/*"' in path.read_text(), "the record of the service was not updated"
+    home.sign_release()
+
+
 def home_identity(home):
     shown = re.search(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", home.run("identity", "show"))
     assert shown, "the Home shows no identity of its own"
@@ -144,7 +175,12 @@ def served(home, told, mine, name):
     for step in SERVED:
         assert identity(told[step]) == mine, (f"{name}, {STEPS[step]}: the answer is not this Home's identity {mine}: "
                                               f"{told[step]}; {second_process_said(home)}")
-    refused(told, [step for step in range(len(STEPS)) if step not in SERVED], f"{name} reached a service it must not")
+    refused(told, [step for step in range(len(STEPS)) if step not in (*SERVED, *OTHERS)],
+            f"{name} reached a service it must not")
+    # The process that runs the apps has a key of its own. Nothing may answer with it.
+    for step in OTHERS:
+        assert "an app can only read this Home's identity" in told[step], \
+            f"{name}, {STEPS[step]}: another operation than reading the identity was answered: {told[step]}"
 
 
 def turned_away(home, folder, code, what, at_launch=False):
@@ -162,9 +198,12 @@ def turned_away(home, folder, code, what, at_launch=False):
 
 
 def identity(line):
-    """The identity a step was answered with, or None when it was refused."""
-    found = re.fullmatch(r"answered ok .*?(did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44})\b.*", line)
-    return found.group(1) if found else None
+    """The identity a step was answered with, in the field that holds it, or None."""
+    if not line.startswith("answered ok {"):
+        return None
+    answer = json.loads(line[len("answered ok "):])
+    found = answer.get("data", answer).get("did")
+    return found if re.fullmatch(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", str(found)) else None
 
 
 def refused(told, steps, why):
@@ -178,32 +217,49 @@ def prove(case, home, proven):
 
     # An app that asks by the new name, and one written with the old name: both names mean the same service.
     for name, asks in (("new-name", "localhost://did/*"), ("old-name", "elastos://did/*")):
-        told, cards = answers(home, variant(home, built, name, asks=ask(asks)))
+        bundle = variant(home, built, name, asks=ask(asks))
+        cid = install(home, bundle)
+        told, cards = answers(home, start(home, cid))
         served(home, told, mine, name)
         assert cards, "the owner was never asked"
+        # The same app as a person opens it, once the installed program can add it to Home.
+        if home.has_command("capsule", "install"):
+            home.add_app(bundle, cid)
+            told, _ = answers(home, home.open_from_launcher(name, cid))
+            served(home, told, mine, f"{name}, opened from Home's launcher")
 
-    # A Home whose own records still hold the old names serves the same app.
+    # A Home that was set up while its own records had the old names, with its owner and their app, is updated.
     older = case.home("older").install(old_records).start()
     older.enrol()
-    told, _ = answers(older, variant(older, built, "old-name", asks=ask("elastos://did/*")))
-    served(older, told, home_identity(older), "old-name in a Home with old records")
+    before, cid = home_identity(older), install(older, variant(older, built, "old-name", asks=ask("elastos://did/*")))
+    served(older, answers(older, start(older, cid))[0], before, "old-name in a Home with old records")
+    older.stop()
+    new_records(older)
+    older.start()
+    assert older.get("/api/apps/home/summary").status == 200, "the owner is not signed in after the update"
+    assert home_identity(older) == before, "the update changed the identity of the Home"
+    served(older, answers(older, start(older, cid))[0], before, "old-name after the update")
     older.stop()
 
     # No request in the manifest, or an owner who says no: every step is refused.
-    told, cards = answers(home, variant(home, built, "never-asked", asks=ask("localhost://inspect/*")))
+    told, cards = answers(home, start(home, install(home, variant(
+        home, built, "never-asked", asks=ask("localhost://inspect/*")))))
     refused(told, every, "an app that never named the service was served")
     assert not cards, "the owner was asked for something the app's manifest does not name"
-    told, cards = answers(home, variant(home, built, "owner-said-no", asks=ask("localhost://did/*")), reply="deny")
+    told, cards = answers(home, start(home, install(home, variant(
+        home, built, "owner-said-no", asks=ask("localhost://did/*")))), reply="deny")
     refused(told, every, "the owner said no, but the app was served")
     assert cards, "the owner was never asked"
 
     # Never started: a whole scheme, names that are not one exact local service, and names that belong to others.
     for number, (name, code) in enumerate(
-            [(name, "bundle_ask_too_wide") for name in ("localhost://*", "elastos://*", "elastos:///*", "elastos://./*")]
+            [(name, "bundle_ask_too_wide") for name in (
+                "localhost://*", "elastos://*", "elastos:///*", "elastos://./*")]
             + [(name, "bundle_manifest_invalid") for name in (
                 "localhost://DID/*", "elastos://Did/*", "localhost://d\u0456d/*", "elastos://d\u0456d/*",
                 "localhost://System/*", "localhost://users/*", "localhost://elastos/*", "elastos://localhost/*",
-                "elastos://localhost://did/*", "LOCALHOST://*", "localhost://chain/*", "localhost://peer/*",
+                "elastos://localhost://did/*", "LOCALHOST://*", "elastos://./did/*", "elastos://./Did/*",
+                "localhost://chain/*", "localhost://peer/*",
                 "localhost://net/*", "elastos://net/*")]):
         folder = variant(home, built, f"bad-ask-{number}", asks=ask(name))
         turned_away(home, folder, code, f"the ask {name}", at_launch=True)

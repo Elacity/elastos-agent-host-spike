@@ -3,6 +3,7 @@ import hashlib
 import json
 import shutil
 
+import app_parts
 import local_names
 from v3home import ROOT, Case, NotConnected, edit_manifest
 
@@ -90,9 +91,5 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
     with case.check("NS-1") as proven:
         local_names.prove(case, home, proven)
 
-    with case.check("KIT-2"):
-        if not (bundle / "record.json").exists() and b"elastos.module.v1" not in \
-                (bundle / "notes-demo.component.wasm").read_bytes():
-            raise NotConnected("the built and signed app carries no module record, so Home has none to check")
-        raise NotConnected("the app carries a module record; the KIT-2 owner adds a good one that installs and one "
-                           "whose signature is wrong and is refused for exactly that")
+    with case.check("KIT-2") as proven:
+        app_parts.prove(home, proven)
