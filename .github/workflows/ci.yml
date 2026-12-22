@@ -811,8 +811,8 @@ jobs:
   # CC-2: one locked source gives one bundle CID on macOS and on Linux. Only the Linux
   # half is built here. The macOS half is a receipt made on a Mac Studio and committed;
   # it is not a live CI build, because the macOS runners cannot run a Linux container.
-  # The receipt records every input, so a changed input fails this job until someone
-  # makes the receipt again.
+  # The receipt records every input. A changed input fails this job until someone makes
+  # the receipt again. Newer build code alone gives a warning here; the release workflow refuses it.
   cc2-repro-linux:
     name: cc2-repro-linux
     runs-on: ubuntu-24.04

@@ -3424,6 +3424,21 @@ class ReleasePolicyTests(unittest.TestCase):
                             self.assertEqual(calls.read_text().splitlines(),
                                              [engine, "pull", "--platform=linux/amd64", image])
 
+    def test_cc2_stale_mac_half_stops_a_release_and_only_warns_elsewhere(self):
+        command = "scripts/cc2-cross-os-cid-check.sh require-current-receipt"
+        self.assertNotIn(command, SOURCE)
+        release_jobs = jobs((WORKFLOW.parent / "release-package.yml").read_text())
+        admit = steps("admit", release_jobs)
+        checkout, = [i for i, step in enumerate(admit) if "actions/checkout@" in step]
+        check, = [i for i, step in enumerate(admit) if command in step]
+        self.assertLess(checkout, check)
+        self.assertEqual(field(admit[checkout], "ref"), "${{ inputs.source_commit }}")
+        self.assertFalse(step_guard(admit[check]))
+        self.assertNotIn("continue-on-error:", admit[check])
+        # Every other release job waits for admit, so none of them starts without the check.
+        for job in set(release_jobs) - {"admit"}:
+            self.assertIn("admit", re.findall(r"[\w-]+", field(release_jobs[job], "needs")), job)
+
     def test_every_job_is_in_required(self):
         # A job added to ci.yml must join required's needs; only the run controller stays out.
         needed = set(field(JOBS["required"], "needs").strip("[]").split(", "))

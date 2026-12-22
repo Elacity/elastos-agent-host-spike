@@ -21,6 +21,14 @@ struct WasmStd {
     tree_sha256: String,
 }
 
+impl BuilderImage {
+    /// The image and, for the embedded pin, the library digest.
+    pub(super) fn receipt(&self) -> (String, Option<String>) {
+        let library = self.wasm_std.as_ref().map(|pin| pin.tree_sha256.clone());
+        (self.reference.clone(), library)
+    }
+}
+
 impl std::str::FromStr for BuilderImage {
     type Err = &'static str;
 
@@ -298,7 +306,10 @@ directory = "/vendor"
     /// Copy the wasm32 library out of the local Rust install, then check the
     /// copy, so the container sees exactly the bytes that were checked.
     pub(super) fn stage_wasm_std(rustup: &Path, pin: &WasmStd, dest: &Path) -> Result<()> {
-        let fix = format!("Run rustup target add {TARGET} --toolchain {}", pin.channel);
+        let fix = format!(
+            "Run rustup toolchain install {} --target {TARGET}",
+            pin.channel
+        );
         let prefix = format!("{}-", pin.channel);
         let mut installed = Vec::new();
         for item in fs::read_dir(rustup.join("toolchains"))
@@ -607,6 +618,9 @@ mod tests {
         let pin: serde_json::Value = serde_json::from_str(super::PIN).unwrap();
         let image = super::builder_image(None).unwrap();
         assert_eq!(pin["builder_image"].as_str(), Some(&*image.reference));
+        let (reference, library) = image.receipt();
+        assert_eq!(pin["builder_image"], *reference);
+        assert_eq!(pin["wasm_std_tree_sha256"].as_str(), library.as_deref());
         let wasm_std = image.wasm_std.unwrap();
         assert_eq!(pin["rust_channel"].as_str(), Some(&*wasm_std.channel));
         assert_eq!(
@@ -634,12 +648,14 @@ mod tests {
             super::platform::stage_wasm_std(root.path(), &pin, &dest)
                 .map_err(|err| format!("{err:#}"))
         };
-        assert!(attempt("absent").unwrap_err().contains("rustup target add"));
+        assert!(attempt("absent")
+            .unwrap_err()
+            .contains("rustup toolchain install 1.95.0 --target"));
         let toolchains = root.path().join("toolchains");
         fs::create_dir_all(toolchains.join("1.95.0-host/lib/rustlib")).unwrap();
         assert!(attempt("no-target")
             .unwrap_err()
-            .contains("rustup target add"));
+            .contains("rustup toolchain install 1.95.0 --target"));
         let library = toolchains.join("1.95.0-host/lib/rustlib/wasm32-unknown-unknown");
         fs::create_dir_all(library.join("lib")).unwrap();
         fs::write(library.join("a.rlib"), "a").unwrap();

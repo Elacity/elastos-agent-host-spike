@@ -72,6 +72,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     } else {
         None
     };
+    let builder = image.as_ref().map(hermetic::BuilderImage::receipt);
     let dir = options.dir.canonicalize()?;
     let out = options.out.unwrap_or_else(|| dir.join("dist/bundle"));
     if options.json && out.to_str().is_none() {
@@ -106,11 +107,16 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     };
     let cid = assemble_clean_bundle(&dir, &inputs, &manifest, &bytes, &component, &out)?;
     if options.json {
-        let receipt = serde_json::json!({
+        let mut receipt = serde_json::json!({
             "bundle_cid": cid,
             "bundle_dir": out,
             "component_sha256": hex::encode(Sha256::digest(&component)),
         });
+        // Report the builder this build used, so a check need not trust a checkout.
+        if let Some((image, library)) = builder {
+            receipt["builder_image"] = image.into();
+            receipt["wasm_std_tree_sha256"] = library.into();
+        }
         println!("{receipt}");
     } else {
         println!("bundle_cid: {cid}\nbundle_dir: {}", out.display());
@@ -1592,6 +1598,8 @@ exit 1
             receipt["bundle_cid"],
             elastos_server::stage_cmd::bundle_cid(&out).unwrap()
         );
+        assert_eq!(receipt["builder_image"], *image);
+        assert!(receipt["wasm_std_tree_sha256"].is_null());
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
         assert!(out.join("hello.component.wasm").is_file());
         fs::rename(&out, root.join("first")).unwrap();

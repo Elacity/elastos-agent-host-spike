@@ -17,11 +17,7 @@ IMAGE = "registry.example.org/capsule-builder@sha256:" + "11" * 32
 LIBRARY = b"wasm32 library"
 PIN = json.dumps(dict(builder_image_status="built", builder_image=IMAGE, rust_channel="1.0.0",
                       wasm_std_tree_sha256=hashlib.sha256(LIBRARY).hexdigest()))
-MAC = dict(host_os="darwin", host_arch="arm64", starter_source_sha256="22" * 32,
-           cargo_lock_sha256="77" * 32, builder_pin_sha256=hashlib.sha256(PIN.encode()).hexdigest(), wasm_std_tree_sha256="99" * 32,
-           elastos_version="elastos 1.0.0", builder_image=IMAGE,
-           bundle_cid="bafybei" + "a" * 52, component_sha256="33" * 32)
-LINUX = dict(MAC, host_os="linux", host_arch="x86_64")
+CID = "bafybei" + "a" * 52
 OTHER = "bafybei" + "b" * 51 + "a"
 
 
@@ -38,53 +34,6 @@ class CrossOS(unittest.TestCase):
         self.pin.parent.mkdir(parents=True)
         self.pin.write_text(PIN)
 
-    def compare(self, first, second):
-        paths = [self.root / "first.json", self.root / "second.json"]
-        for path, receipt in zip(paths, (first, second)):
-            path.write_text(json.dumps(receipt))
-        return subprocess.run([self.script, "compare", *paths], text=True, capture_output=True)
-
-    def test_matching(self):
-        for pair in ((MAC, LINUX), (LINUX, MAC)):
-            result = self.compare(*pair)
-            self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_different_cids(self):
-        result = self.compare(MAC, dict(LINUX, bundle_cid=OTHER))
-        self.assertNotEqual(result.returncode, 0)
-        for cid in (MAC["bundle_cid"], OTHER):
-            self.assertIn(cid, result.stderr)
-
-    def test_two_matching_receipts_from_an_older_pin(self):
-        old = dict(builder_pin_sha256="88" * 32)
-        result = self.compare(dict(MAC, **old), dict(LINUX, **old))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("differs from this checkout", result.stderr)
-
-    def test_host_pair(self):
-        for second in (MAC, dict(LINUX, host_arch="arm64"), dict(LINUX, host_os="darwin")):
-            self.assertNotEqual(self.compare(MAC, second).returncode, 0, second)
-
-    def test_different_inputs_or_component(self):
-        for field, value in (("starter_source_sha256", "44" * 32), ("cargo_lock_sha256", "44" * 32),
-                             ("builder_pin_sha256", "44" * 32), ("wasm_std_tree_sha256", "44" * 32),
-                             ("elastos_version", "elastos 1.0.1"), ("component_sha256", "55" * 32),
-                             ("builder_image", IMAGE.replace("11", "66"))):
-            result = self.compare(MAC, dict(LINUX, **{field: value}))
-            self.assertNotEqual(result.returncode, 0, field)
-            self.assertIn(field, result.stderr)
-            self.assertEqual("To make it again, on an Apple Silicon Mac" in result.stderr,
-                             field != "component_sha256", field)
-
-    def test_invalid_even_when_equal(self):
-        for cid in (OTHER[:-1], OTHER.upper(), OTHER[:-1] + "b", OTHER[:-1] + "0", "z" + OTHER[1:]):
-            self.assertNotEqual(self.compare(dict(MAC, bundle_cid=cid),
-                                             dict(LINUX, bundle_cid=cid)).returncode, 0, cid)
-        for field in ("bundle_cid", "component_sha256", "starter_source_sha256", "cargo_lock_sha256",
-                      "builder_pin_sha256", "wasm_std_tree_sha256", "elastos_version", "builder_image"):
-            self.assertNotEqual(self.compare(dict(MAC, **{field: None}),
-                                             dict(LINUX, **{field: None})).returncode, 0, field)
-
     def test_build_controls(self):
         script, pin, library = self.script, self.pin, LIBRARY
         rustup = self.root / "rustup"
@@ -92,6 +41,13 @@ class CrossOS(unittest.TestCase):
         installed.parent.mkdir(parents=True)
         installed.write_bytes(library)
         (self.root / "version").write_text("elastos 1.0.0")
+        crates = self.root / "elastos/crates"
+        builder_source = [crates / name for name in (
+            "elastos-server/src/build_cmd.rs", "elastos-server/src/build_cmd/encode.rs",
+            "elastos-bundle-identity/src/lib.rs", "elastos-bundle-identity/src/bin/bundle-cid.rs")]
+        for path in builder_source:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("// builder\n")
         scaffold = self.root / "guest"
         (scaffold / "src").mkdir(parents=True)
         lib = scaffold / "src/lib.rs"
@@ -110,7 +66,7 @@ class CrossOS(unittest.TestCase):
         stale.parent.mkdir()
         stale.write_bytes(b"stale")
         output = self.root / "receipt.json"
-        cli = self.root / "elastos"
+        cli = self.root / "elastos-cli"
         # The no-engine check runs the command with an empty PATH.
         cli.write_text(f"#!{sys.executable}\n" + r'''
 import hashlib, json, os, re, shutil, sys
@@ -154,7 +110,7 @@ else:
     pin = json.loads((root / "tools/capsule-builder/builder-pin.json").read_text())
     found = list(Path(os.environ["RUSTUP_HOME"]).glob("toolchains/1.0.0-*/lib/rustlib/wasm32-unknown-unknown/lib/core.rlib"))
     if not found:
-        refuse("no-library", "Run rustup target add wasm32-unknown-unknown --toolchain 1.0.0")
+        refuse("no-library", "Run rustup toolchain install 1.0.0 --target wasm32-unknown-unknown")
     if hashlib.sha256(found[0].read_bytes()).hexdigest() != pin["wasm_std_tree_sha256"]:
         refuse("changed-library", "the library does not match builder-pin.json")
     lib = src / "src/lib.rs"
@@ -169,7 +125,9 @@ else:
         (out / "src").mkdir()
     (out / "capsule.json").write_text(json.dumps({"entrypoint": "guest.component.wasm"}))
     (out / "guest.component.wasm").write_text(cid)
-    print(json.dumps({"bundle_cid": cid, "component_sha256": hashlib.sha256(cid.encode()).hexdigest()}))
+    print(json.dumps({"bundle_cid": cid, "component_sha256": hashlib.sha256(cid.encode()).hexdigest(),
+                      "builder_image": "other@sha256:" + "0" * 64 if mode == "other-pin" else pin["builder_image"],
+                      "wasm_std_tree_sha256": pin["wasm_std_tree_sha256"]}))
 ''')
         cli.chmod(0o755)
         engine = self.root / "engine/podman"
@@ -191,8 +149,7 @@ else:
             self.assertEqual(result.returncode == 0, mode == "success", (mode, result.stderr))
             self.assertEqual(output.exists(), mode == "success")
         receipt = json.loads(output.read_text())
-        self.assertLessEqual(MAC.keys(), receipt.keys())
-        self.assertEqual(receipt["bundle_cid"], MAC["bundle_cid"])
+        self.assertEqual(receipt["bundle_cid"], CID)
         self.assertEqual(receipt["builder_image"], IMAGE)
         self.assertIn(receipt["bundle_cid"], result.stdout)
         self.assertIn(receipt["component_sha256"], result.stdout)
@@ -206,22 +163,56 @@ else:
         self.assertEqual(first[4], lib.read_text())
         self.assertEqual(changed[4], '"Ttarter"')
 
-        # Compare this build with a receipt from the other system, then change one real input at a time.
-        host = {(MAC["host_os"], MAC["host_arch"]): LINUX}.get((receipt["host_os"], receipt["host_arch"]), MAC)
+        # Compare this live build with a receipt from the other system.
+        halves = {("darwin", "arm64"): ("linux", "x86_64"), ("linux", "x86_64"): ("darwin", "arm64")}
+        live = receipt["host_os"], receipt["host_arch"]
+        if live not in halves:
+            self.skipTest(f"CC-2 has no half for {live}")
+        other = dict(receipt, host_os=halves[live][0], host_arch=halves[live][1])
         committed = self.root / "other-system.json"
-        committed.write_text(json.dumps(dict(receipt, host_os=host["host_os"], host_arch=host["host_arch"])))
-        supported = (receipt["host_os"], receipt["host_arch"]) in {("darwin", "arm64"), ("linux", "x86_64")}
 
-        def against():
+        def against(record):
             calls.write_text("")
-            return subprocess.run([script, "build", "--elastos", cli, "--scaffold", scaffold, "--out-receipt", output,
-                                   "--against", committed], text=True, capture_output=True, env=env)
+            output.write_text("receipt of an older run")
+            committed.write_text(json.dumps(record))
+            result = subprocess.run([script, "build", "--elastos", cli, "--scaffold", scaffold, "--out-receipt", output,
+                                     "--against", committed], text=True, capture_output=True, env=env)
+            self.assertEqual(output.exists(), result.returncode == 0, "only a passing run may leave a receipt")
+            return result
 
-        result = against()
-        self.assertEqual(result.returncode == 0, supported, result.stderr)
-        if supported:
-            self.assertIn("the bundle and component fingerprints match", result.stdout)
-            self.assertIn("receipt from a Mac Studio, not a live build", result.stdout)
+        result = against(other)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("the bundle and component fingerprints match", result.stdout)
+        self.assertIn("(receipt from a Mac Studio, not a live build)", result.stdout)
+        self.assertIn("(built in this run)", result.stdout)
+
+        # A receipt that disagrees with the live build fails, and both values are shown.
+        for field, value in (("bundle_cid", OTHER), ("component_sha256", "55" * 32)):
+            with self.subTest(different=field):
+                result = against(dict(other, **{field: value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{field} differs: {value} != {receipt[field]}", result.stderr)
+
+        # A receipt that cannot count is refused before anything is built.
+        without = [({k: v for k, v in other.items() if k != field}, f"without {field}")
+                   for field in other if field != "note"]
+        relabelled = [(dict(other, host_os=system, host_arch=arch), f"from {system} {arch}")
+                      for system, arch in (live, ("linux", "arm64"), ("darwin", "x86_64"))]
+        bad_cids = [(dict(other, bundle_cid=cid), f"cid {cid}")
+                    for cid in (OTHER[:-1], OTHER.upper(), OTHER[:-1] + "b", OTHER[:-1] + "0", "z" + OTHER[1:])]
+        for record, name in [({}, "empty"), (None, "null"), ([], "list"), *without, *relabelled, *bad_cids]:
+            with self.subTest(receipt=name):
+                self.assertNotEqual(against(record).returncode, 0)
+                self.assertEqual(calls.read_text(), "")
+
+        # The program must have used the pin of this checkout.
+        (self.root / "mode").write_text("other-pin")
+        result = against(other)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("elastos used builder_image", result.stderr)
+        (self.root / "mode").write_text("success")
+
+        # Change one real input at a time. Each must stop the check and say how to remake the receipt.
         edits = (
             ("starter_source_sha256", scaffold / "src/lib.rs", '"Starter"', '"Starter" '),
             ("cargo_lock_sha256", scaffold / "Cargo.lock", "[[package]]", "# changed\n[[package]]"),
@@ -230,22 +221,60 @@ else:
             ("builder_image", pin, "11" * 32, "12" * 32),
             ("elastos_version", self.root / "version", "1.0.0", "1.0.1"),
         )
+        remake = "scripts/cc2-remake-macos-receipt.sh"
         for name, path, old, new in edits:
-            with self.subTest(changed=name):
+            with self.subTest(changed=name, path=path.name):
                 original = path.read_text()
                 self.assertIn(old, original)
                 path.write_text(original.replace(old, new, 1))
-                result = against()
+                result = against(other)
                 path.write_text(original)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("the macOS receipt is stale", result.stderr)
                 self.assertIn(f"  {name}: receipt ", result.stderr)
-                self.assertIn("--out-receipt tools/capsule-builder/macos-receipt.json", result.stderr)
+                self.assertIn(remake, result.stderr)
                 self.assertEqual(calls.read_text(), "", "a stale receipt must stop the check before it builds")
                 # A changed pin also changes the values read from it. Every other input stands alone.
                 named = [line.split(":")[0].strip() for line in result.stderr.splitlines() if ": receipt " in line]
                 self.assertEqual(named, [name] if path != pin or name == "builder_pin_sha256"
                                  else ["builder_pin_sha256", name])
+
+        # Newer build code: a pull request passes with a clear warning, a release check fails.
+        older = "the Mac half is older than the build code; remake it before a release"
+        summary = self.root / "summary.md"
+        env["GITHUB_STEP_SUMMARY"] = str(summary)
+        shipped = self.root / "tools/capsule-builder/macos-receipt.json"
+        shipped.write_text(json.dumps(dict(receipt, host_os="darwin", host_arch="arm64")))
+
+        def release():
+            return subprocess.run([script, "require-current-receipt"], text=True, capture_output=True, env=env)
+
+        self.assertEqual(release().returncode, 0)
+        summary.write_text("")
+        self.assertEqual(against(other).returncode, 0)
+        self.assertEqual(summary.read_text(), "", "a current receipt gives no warning")
+        for path in builder_source:
+            with self.subTest(newer=path.name):
+                path.write_text("// changed\n")
+                summary.write_text("")
+                result = against(other)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"::warning title=CC-2::{older}", result.stdout)
+                self.assertIn(older, summary.read_text())
+                self.assertIn(remake, summary.read_text())
+                # The warning excuses nothing else.
+                self.assertNotEqual(against(dict(other, bundle_cid=OTHER)).returncode, 0)
+                self.assertNotEqual(against(dict(other, builder_image=IMAGE.replace("11", "12"))).returncode, 0)
+                result = release()
+                path.write_text("// builder\n")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("  builder_source_sha256: receipt ", result.stderr)
+                self.assertIn(remake, result.stderr)
+        for record in ({}, None, [], dict(receipt, host_os="linux", host_arch="x86_64")):
+            shipped.write_text(json.dumps(record))
+            self.assertNotEqual(release().returncode, 0, record)
+        shipped.unlink()
+        self.assertNotEqual(release().returncode, 0)
 
     def test_committed_macos_receipt(self):
         repo = CHECK.parents[1]
@@ -253,7 +282,9 @@ else:
         pin = (repo / "tools/capsule-builder/builder-pin.json").read_bytes()
         self.assertEqual((receipt["host_os"], receipt["host_arch"]), ("darwin", "arm64"))
         self.assertIn("Not a live CI build", receipt["note"])
-        remake = "make the macOS receipt again: see scripts/cc2-cross-os-cid-check.sh"
+        # Its value may be older than the build code between releases, but it must be there.
+        self.assertRegex(str(receipt.get("builder_source_sha256")), r"^[0-9a-f]{64}\Z")
+        remake = "make the macOS receipt again: run scripts/cc2-remake-macos-receipt.sh"
         self.assertEqual(receipt["builder_pin_sha256"], hashlib.sha256(pin).hexdigest(), remake)
         for field in ("builder_image", "wasm_std_tree_sha256"):
             self.assertEqual(receipt[field], json.loads(pin)[field], remake)

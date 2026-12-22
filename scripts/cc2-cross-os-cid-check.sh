@@ -23,15 +23,15 @@ def require(condition, message):
         raise SystemExit(f"CC-2: {message}")
 
 
-PIN = Path(sys.argv[1]).resolve().parents[1] / "tools/capsule-builder/builder-pin.json"
+REPO = Path(sys.argv[1]).resolve().parents[1]
+PIN = REPO / "tools/capsule-builder/builder-pin.json"
+BUILDER_SOURCE = ("elastos/crates/elastos-server/src/build_cmd.rs", "elastos/crates/elastos-server/src/build_cmd/*.rs",
+                  "elastos/crates/elastos-bundle-identity/src/**/*.rs")
 MADE_ON_MAC = "Made on a Mac Studio with elastos capsule build --hermetic. Not a live CI build."
-INPUTS = ("starter_source_sha256", "cargo_lock_sha256", "builder_pin_sha256", "wasm_std_tree_sha256",
-          "elastos_version", "builder_image")
-REMAKE = """To make it again, on an Apple Silicon Mac with Docker or Podman and this commit's elastos:
-  elastos init cc2-app --type bus2
-  cargo fetch --locked --manifest-path cc2-app/Cargo.toml
-  scripts/cc2-cross-os-cid-check.sh build --elastos ELASTOS --scaffold cc2-app --out-receipt tools/capsule-builder/macos-receipt.json
-Then commit the new receipt."""
+REMAKE = """To make it again, on an Apple Silicon Mac with Docker or Podman and this commit checked out:
+  scripts/cc2-remake-macos-receipt.sh
+Then commit tools/capsule-builder/macos-receipt.json."""
+OLDER = "the Mac half is older than the build code; remake it before a release"
 
 
 def validate(record):
@@ -41,6 +41,7 @@ def validate(record):
                            ("component_sha256", sha256),
                            ("starter_source_sha256", sha256), ("cargo_lock_sha256", sha256),
                            ("builder_pin_sha256", sha256), ("wasm_std_tree_sha256", sha256),
+                           ("builder_source_sha256", sha256),
                            ("elastos_version", r"elastos \S+"),
                            ("builder_image", r"[^@\s]+@sha256:[0-9a-f]{64}")):
         value = record.get(field)
@@ -53,29 +54,73 @@ def equal(first, second, *fields):
 
 
 def refuse_stale(inputs, receipt):
-    changed = [f"{key}: receipt {receipt.get(key)}, now {inputs[key]}"
-               for key in INPUTS if receipt.get(key) != inputs[key]]
+    require(isinstance(receipt, dict), "the committed file is not a receipt")
+    changed = [f"{key}: receipt {receipt.get(key)}, now {value}"
+               for key, value in inputs.items() if receipt.get(key) != value]
     require(not changed, "the macOS receipt is stale because its inputs changed.\n  "
             + "\n  ".join(changed) + "\n" + REMAKE)
 
 
-def compare(first, second):
-    receipts = {(r["host_os"], r["host_arch"]): r for r in (first, second)}
-    require(set(receipts) == {("darwin", "arm64"), ("linux", "x86_64")},
-            f"expected darwin/arm64 and linux/x86_64, got {set(receipts)}")
-    for receipt in (first, second):
-        validate(receipt)
-    mac, linux = receipts["darwin", "arm64"], receipts["linux", "x86_64"]
-    refuse_stale(linux, mac)
-    # Two old receipts that agree with each other prove nothing about this checkout.
-    current = hashlib.sha256(PIN.read_bytes()).hexdigest()
-    require(linux["builder_pin_sha256"] == current,
-            f"builder_pin_sha256 differs from this checkout: {linux['builder_pin_sha256']} != {current}")
-    for name, receipt in (("macOS arm64 (receipt from a Mac Studio, not a live build)", mac),
-                          ("Linux x86_64", linux)):
-        print(f"CC-2: {name}\n  bundle    {receipt['bundle_cid']}\n  component {receipt['component_sha256']}")
-    equal(mac, linux, "bundle_cid", "component_sha256")
+def load_other_half(path, inputs, host):
+    """Read the committed receipt of the other system. Refuse it before any build if it cannot count.
+
+    Newer build code alone is a warning here: this run still proves the fingerprints equal on
+    Linux, and require-current-receipt stops a release. Every other input must match."""
+    receipt = json.loads(path.read_bytes())
+    refuse_stale({key: value for key, value in inputs.items() if key != "builder_source_sha256"}, receipt)
+    validate(receipt)
+    hosts = {host, (receipt.get("host_os"), receipt.get("host_arch"))}
+    require(hosts == {("darwin", "arm64"), ("linux", "x86_64")},
+            f"expected one half from darwin/arm64 and one from linux/x86_64, got {hosts}")
+    if receipt["builder_source_sha256"] != inputs["builder_source_sha256"]:
+        print(f"::warning title=CC-2::{OLDER}")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as file:
+                file.write(f"**CC-2 warning:** {OLDER}. For this code only the Linux half is proven.\n\n"
+                           f"```text\n{REMAKE}\n```\n")
+    return receipt
+
+
+def pinned_inputs():
+    pin_bytes = PIN.read_bytes()
+    builder = json.loads(pin_bytes)
+    require(builder["builder_image_status"] == "built", "builder-pin.json: builder image not built")
+    return builder, dict(
+        builder_pin_sha256=hashlib.sha256(pin_bytes).hexdigest(),
+        builder_source_sha256=builder_source_hash(),
+        wasm_std_tree_sha256=builder["wasm_std_tree_sha256"],
+        builder_image=builder["builder_image"])
+
+
+def require_current_receipt():
+    """The release check: no release goes out with a Mac half older than its build code."""
+    receipt = json.loads((REPO / "tools/capsule-builder/macos-receipt.json").read_bytes())
+    refuse_stale(pinned_inputs()[1], receipt)
+    validate(receipt)
+    require((receipt.get("host_os"), receipt.get("host_arch")) == ("darwin", "arm64"),
+            "the macOS receipt was not made on an Apple Silicon Mac")
+    print("CC-2: the macOS receipt was made with this build code and pin")
+
+
+def compare(live, committed):
+    """One half is always the build this run just made, so two old receipts can never be compared."""
+    for receipt in sorted((live, committed), key=lambda r: r["host_os"]):
+        how = "built in this run" if receipt is live else "receipt from a Mac Studio, not a live build"
+        print(f"CC-2: {receipt['host_os']} {receipt['host_arch']} ({how})\n"
+              f"  bundle    {receipt['bundle_cid']}\n  component {receipt['component_sha256']}")
+    equal(committed, live, "bundle_cid", "component_sha256")
     print("CC-2: the bundle and component fingerprints match")
+
+
+def builder_source_hash():
+    # The code that builds a capsule and computes its CID. The version string alone
+    # stays the same between commits.
+    digest = hashlib.sha256()
+    for path in sorted(path for pattern in BUILDER_SOURCE for path in REPO.glob(pattern)):
+        digest.update(path.relative_to(REPO).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def source_hash(root):
@@ -140,7 +185,7 @@ def refusals(args, temp, source, builder):
     # The same for the wasm32 library, which comes from the local Rust install.
     empty_rustup = temp / "empty-rustup"
     (empty_rustup / "toolchains").mkdir(parents=True)
-    refuse("no-library", "rustup target add wasm32-unknown-unknown", RUSTUP_HOME=str(empty_rustup))
+    refuse("no-library", f"rustup toolchain install {builder['rust_channel']} --target wasm32-unknown-unknown", RUSTUP_HOME=str(empty_rustup))
     library = "lib/rustlib/wasm32-unknown-unknown"
     rustup = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
     installed = sorted(rustup.glob(f"toolchains/{builder['rust_channel']}-*/{library}"))
@@ -156,9 +201,7 @@ def refusals(args, temp, source, builder):
 
 def build(args, temp):
     args.out_receipt.unlink(missing_ok=True)  # A failed run must not leave an older receipt.
-    pin_bytes = PIN.read_bytes()
-    builder = json.loads(pin_bytes)
-    require(builder["builder_image_status"] == "built", "builder-pin.json: builder image not built")
+    builder, pinned = pinned_inputs()
     first = temp / "a"
     second = temp / "deeper" / "longer capsule path"
 
@@ -169,13 +212,10 @@ def build(args, temp):
     inputs = dict(
         starter_source_sha256=source_hash(first),
         cargo_lock_sha256=hashlib.sha256((first / "Cargo.lock").read_bytes()).hexdigest(),
-        builder_pin_sha256=hashlib.sha256(pin_bytes).hexdigest(),
-        wasm_std_tree_sha256=builder["wasm_std_tree_sha256"],
         elastos_version=subprocess.check_output([args.elastos, "--version"], text=True).strip(),
-        builder_image=builder["builder_image"])
-    macos = json.loads(args.against.read_bytes()) if args.against else None
-    if macos:
-        refuse_stale(inputs, macos)
+        **pinned)
+    host = platform.system().lower(), platform.machine()
+    other = load_other_half(args.against, inputs, host) if args.against is not None else None
     shutil.copytree(first, second)
     (second / ".DS_Store").write_bytes(b"metadata")
     for path in second.rglob("*"):
@@ -191,7 +231,10 @@ def build(args, temp):
         out = temp / name
         # No --builder-image: the command must use the pin it was compiled with.
         result = run("capsule", "build", "--hermetic", directory, "--out", out, "--json")
-        receipt = dict(host_os=platform.system().lower(), host_arch=platform.machine(), **inputs,
+        # What the program says it used, not what this checkout says it should use.
+        for key in ("builder_image", "wasm_std_tree_sha256"):
+            require(result.get(key) == inputs[key], f"elastos used {key} {result.get(key)}, not {inputs[key]}")
+        receipt = dict(host_os=host[0], host_arch=host[1], **inputs,
                        bundle_cid=result["bundle_cid"], component_sha256=result["component_sha256"])
         validate(receipt)
         manifest = json.loads((out / "capsule.json").read_bytes())
@@ -225,11 +268,11 @@ def build(args, temp):
     refusals(args, temp, first, builder)
     if baseline["host_os"] == "darwin":
         baseline = dict(note=MADE_ON_MAC, **baseline)
-    args.out_receipt.write_text(json.dumps(baseline, indent=2) + "\n")
     print(f"CC-2: built on {baseline['host_os']} {baseline['host_arch']}\n"
           f"  bundle    {baseline['bundle_cid']}\n  component {baseline['component_sha256']}")
-    if macos:
-        compare(macos, baseline)
+    if other is not None:
+        compare(baseline, other)
+    args.out_receipt.write_text(json.dumps(baseline, indent=2) + "\n")
 
 
 parser = argparse.ArgumentParser(prog=sys.argv[1])
@@ -239,11 +282,11 @@ build_parser.add_argument("--elastos", required=True)
 for option in ("--scaffold", "--out-receipt"):
     build_parser.add_argument(option, type=Path, required=True)
 build_parser.add_argument("--against", type=Path, help="committed receipt from the other system")
-commands.add_parser("compare").add_argument("receipts", type=Path, nargs=2)
+commands.add_parser("require-current-receipt")
 args = parser.parse_args(sys.argv[2:])
 try:
-    if args.command == "compare":
-        compare(*[json.loads(path.read_bytes()) for path in args.receipts])
+    if args.command == "require-current-receipt":
+        require_current_receipt()
     else:
         with tempfile.TemporaryDirectory(prefix="cc2-") as scratch:
             build(args, Path(scratch))

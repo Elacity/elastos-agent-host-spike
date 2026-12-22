@@ -283,7 +283,7 @@ matches the pin. Fetch the image, the library and the locked crates first.
 
 ```bash
 docker pull --platform=linux/amd64 "$(jq -r .builder_image tools/capsule-builder/builder-pin.json)"
-rustup target add wasm32-unknown-unknown --toolchain 1.95.0
+rustup toolchain install 1.95.0 --target wasm32-unknown-unknown
 cargo fetch --locked --manifest-path hello/Cargo.toml
 elastos capsule build --hermetic hello --out hello-hermetic --json
 ```
@@ -297,8 +297,21 @@ archives are checked. The container compiles with network access disabled.
 The bundle CID and Component SHA-256 should match for the same source on
 macOS arm64 and Linux x86_64. CI builds the Linux half and compares it with
 `tools/capsule-builder/macos-receipt.json`. That receipt was made on a Mac
-Studio; it is not a live CI build. It records its inputs, and CI fails with
-the steps to make it again when one of them changes.
+Studio; it is not a live CI build. It records its inputs. CI fails when the
+starter source, lockfile, image, library, pin or `elastos` version differs, or
+when a fingerprint differs.
+
+When only the build code is newer than the receipt, a pull request and the
+merge queue pass with a warning. Until someone makes the receipt again, only
+the Linux half is proven for the newest build code. A release needs a receipt
+made with its own build code; the release workflow refuses an older one.
+
+To make the receipt again, start Docker or Podman on an Apple Silicon Mac with
+the pinned image, then run this in the checkout and commit the result:
+
+```bash
+scripts/cc2-remake-macos-receipt.sh
+```
 
 ### Content scaffold
 
