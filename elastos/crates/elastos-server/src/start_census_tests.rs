@@ -637,224 +637,531 @@ fn every_capsule_load_spawn_and_registration_is_listed_with_its_gate() {
     assert!(unlisted.is_empty(), "unlisted callers: {unlisted:#?}");
 }
 
-/// Each call that brings an app's bytes to a compiler or starts the program
-/// that has one, with the gate before it.
-const COMPILES: &[(&str, &str, &str, &str)] = &[
+/// Each place that brings an app's bytes to a compiler or starts the program
+/// that has one: how often, and the gate before it.
+const COMPILES: &[(&str, &str, &str, usize, &str)] = &[
     (
-        "elastos-compute/src/providers/component.rs",
-        "load_checked",
-        "launcher(",
-        "each loader above it admits the app; the census of starts lists them",
+        "elastos-component-worker/src/load.rs",
+        "compile",
+        "compile_app",
+        1,
+        "inside the confined worker",
     ),
     (
         "elastos-compute/src/providers/component.rs",
-        "compile_ahead",
-        ".prepare(",
-        "called by prepare_app only, after the one check",
+        "begin_v2_join",
+        "prepare",
+        1,
+        "inside the confined worker: an instance of a compiled app",
     ),
     (
         "elastos-compute/src/providers/component.rs",
-        "load_checked",
-        "compile_component(",
+        "start_v2_resident",
+        "prepare",
+        1,
+        "inside the confined worker: an instance of a compiled app",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "run_v2",
+        "prepare",
+        1,
+        "inside the confined worker: an instance of a compiled app",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "check_startable",
+        "check_v2_startable",
+        1,
         "test builds only: LOCAL_ENGINE",
     ),
     (
         "elastos-compute/src/providers/component.rs",
         "check_startable",
-        "check_v2_startable(",
-        "test builds only: LOCAL_ENGINE",
+        "load_admitted_sealed",
+        1,
+        "called by check_admitted_app only, after the whole check",
     ),
     (
         "elastos-compute/src/providers/component.rs",
         "check_v2_startable",
-        "compile_component(",
+        "compile_component",
+        1,
         "test builds only: LOCAL_ENGINE",
     ),
     (
         "elastos-compute/src/providers/component.rs",
+        "compile_ahead",
+        "prepare",
+        1,
+        "called by prepare_app only, after the one check",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
         "compile_component",
-        "Component::from_binary(",
+        "from_binary",
+        1,
         "test builds only: LOCAL_ENGINE",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "load",
+        "load_admitted",
+        1,
+        "passes on what the loader above it admitted",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "load_admitted",
+        "load_checked",
+        1,
+        "passes on what the loader above it admitted",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "load_admitted_sealed",
+        "load_checked",
+        1,
+        "passes on what the loader above it admitted",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "load_checked",
+        "compile_component",
+        1,
+        "test builds only: LOCAL_ENGINE",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "load_checked",
+        "launcher",
+        1,
+        "passes on what the loader above it admitted",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "load_checked",
+        "prepare",
+        1,
+        "test builds only: LOCAL_ENGINE",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "load_checked",
+        "register_worker",
+        1,
+        "the worker that its launcher started",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "",
+        "compile_part",
+        1,
+        "inside the confined worker: the import",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "compile_app",
+        "compile_part",
+        1,
+        "inside the confined worker; the part was admitted with its app",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "component_for",
+        "guest_bytes",
+        1,
+        "inside the confined worker",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "exports_lifecycle",
+        "guest_bytes",
+        1,
+        "inside the confined worker",
     ),
     (
         "elastos-compute/src/providers/component/worker.rs",
         "guest_bytes",
-        "Component::from_binary(",
+        "from_binary",
+        1,
+        "inside the confined worker",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "load",
+        "load_compiled",
+        1,
         "inside the confined worker",
     ),
     (
         "elastos-compute/src/providers/component/worker.rs",
         "load_compiled",
-        "Component::deserialize(",
+        "Component::deserialize",
+        1,
         "inside the confined worker, after digest and engine match",
     ),
     (
         "elastos-compute/src/providers/component/worker.rs",
         "load_compiled",
-        "Module::deserialize(",
+        "Module::deserialize",
+        1,
         "inside the confined worker, after digest and engine match",
+    ),
+    (
+        "elastos-compute/src/providers/mod.rs",
+        "",
+        "compile_app",
+        1,
+        "the name the worker program uses",
+    ),
+    (
+        "elastos-compute/src/providers/module_instantiate.rs",
+        "compile_child",
+        "compile_part",
+        1,
+        "inside the confined worker; the part was admitted with its app",
     ),
     (
         "elastos-compute/src/providers/module_instantiate.rs",
         "compile_part",
-        "Module::from_binary(",
+        "from_binary",
+        1,
         "inside the confined worker; the part was admitted with its app",
     ),
     (
         "elastos-server/src/api/agent_plane.rs",
         "app_provider",
-        "app_provider(",
+        "app_provider",
+        1,
         "builds the provider; its Runtime admits each start",
     ),
     (
         "elastos-server/src/api/agent_plane.rs",
         "listen",
-        "app_provider(",
+        "app_provider",
+        1,
         "builds the provider; its Runtime admits each start",
     ),
     (
         "elastos-server/src/api/gateway.rs",
         "app_checker",
-        "app_provider(",
+        "app_provider",
+        1,
         "builds the provider for check_admitted_app",
     ),
     (
         "elastos-server/src/main.rs",
         "app_component_provider",
-        "app_provider(",
+        "app_provider",
+        1,
         "builds the provider; its Runtime admits each start",
     ),
     (
         "elastos-server/src/main.rs",
         "app_component_provider",
-        "in_workers(",
+        "in_workers",
+        1,
         "a system without workers: refuses every app",
     ),
     (
         "elastos-server/src/runtime.rs",
         "check_admitted_app",
-        ".check_startable(",
+        "check_startable",
+        1,
         "after the whole closure, asks and imports",
     ),
     (
         "elastos-server/src/runtime.rs",
+        "load_dev_unsigned_component",
+        "load_admitted",
+        1,
+        "the census of starts lists the gate of this start",
+    ),
+    (
+        "elastos-server/src/runtime.rs",
         "prepare_app",
-        ".compile_ahead(",
+        "compile_ahead",
+        1,
         "the one check of a start, on the bytes of the one walk",
+    ),
+    (
+        "elastos-server/src/runtime.rs",
+        "run_signer",
+        "load_admitted",
+        1,
+        "the census of starts lists the gate of this start",
+    ),
+    (
+        "elastos-server/src/runtime.rs",
+        "start_by_bundle",
+        "load_admitted",
+        1,
+        "the census of starts lists the gate of this start",
+    ),
+    (
+        "elastos-server/src/runtime.rs",
+        "start_by_bundle",
+        "load_admitted_sealed",
+        1,
+        "the census of starts lists the gate of this start",
+    ),
+    (
+        "elastos-server/src/runtime.rs",
+        "start_resident_by_bundle_observed",
+        "load_admitted",
+        1,
+        "the census of starts lists the gate of this start",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
         "worker",
-        "pinned_worker(",
-        "installed_component_digest: signed release row and digest",
+        "pinned_worker",
+        1,
+        "installed_component_digest: signed record and digest",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
         "pinned_worker",
-        "installed_component_digest(",
+        "installed_component_digest",
+        1,
         "admit_installed_native_component",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
         "provider",
-        ".launcher(",
+        "in_workers",
+        1,
         "asks for the checked worker before each app",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
         "provider",
-        ".preparing(",
+        "launcher",
+        1,
         "asks for the checked worker before each app",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
         "provider",
-        "in_workers(",
+        "preparing",
+        1,
         "asks for the checked worker before each app",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "launcher",
+        "run_app",
+        1,
+        "an app that load_checked took; checked worker",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
         "prepare",
-        "compile(",
+        "compile",
+        1,
         "called by compile_ahead only; checked worker",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
         "run_app",
-        "compile(",
+        "compile",
+        1,
         "an app that load_checked took; checked worker",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
         "run_app",
-        "spawn(",
+        "spawn",
+        1,
         "an app that load_checked took; checked worker",
     ),
     (
         "elastos-server/src/worker_load_home.rs",
         "compile",
-        "spawn(",
+        "spawn",
+        1,
         "the two callers above; checked worker",
     ),
 ];
+
+/// The names that lead to a compiler. A mention counts: a call, a path such as
+/// `ComponentProvider::compile_ahead(&c, ..)`, a function passed on, an import.
+/// The name of what it is called on does not matter.
+const COMPILER_NAMES: &[&str] = &[
+    "load_admitted",
+    "load_admitted_sealed",
+    "register_worker",
+    "check_startable",
+    "check_v2_startable",
+    "compile_ahead",
+    "in_workers",
+    "app_provider",
+    "pinned_worker",
+    "installed_component_digest",
+    "run_app",
+    "load_checked",
+    "compile_component",
+    "compile_app",
+    "compile_part",
+    "load_compiled",
+    "guest_bytes",
+    "from_binary",
+    "from_trusted_file",
+    "deserialize_file",
+    "deserialize_open_file",
+    "deserialize_raw",
+    "precompile_component",
+    "precompile_module",
+    "Component::new",
+    "Component::from_file",
+    "Component::deserialize",
+    "Module::new",
+    "Module::from_file",
+    "Module::deserialize",
+];
+
+/// The files that may name the engine. A renamed import of it elsewhere fails.
+const ENGINE_FILES: &[&str] = &[
+    "elastos-compute/src/providers/bus2_stream.rs",
+    "elastos-compute/src/providers/component.rs",
+    "elastos-compute/src/providers/component/access.rs",
+    "elastos-compute/src/providers/component/app_bus.rs",
+    "elastos-compute/src/providers/component/worker.rs",
+    "elastos-compute/src/providers/fuel_bucket.rs",
+    "elastos-compute/src/providers/module_instantiate.rs",
+];
+
+/// Every mention of a way to a compiler: (file, function, name) and how often.
+fn compiler_mentions(
+    sources: &BTreeMap<String, String>,
+) -> BTreeMap<(String, String, String), usize> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut found = BTreeMap::new();
+    for (file, text) in sources {
+        let code = code_only(text);
+        let private: &[&str] = match file.as_str() {
+            "elastos-server/src/worker_load_home.rs" => {
+                &["compile", "spawn", "prepare", "launcher", "preparing"]
+            }
+            "elastos-compute/src/providers/component.rs" => &["prepare", "launcher"],
+            // Elsewhere other things are prepared too.
+            _ if file.starts_with("elastos-compute/") => &["prepare"],
+            _ => &[],
+        };
+        for name in COMPILER_NAMES.iter().chain(private) {
+            for (at, _) in code.match_indices(name) {
+                let (before, after) = (&code[..at], &code[at + name.len()..]);
+                let part = before.ends_with(word) || after.starts_with(word);
+                let other = private.contains(name)
+                    && (before.ends_with("tokio::") || !after.starts_with('('));
+                if part || other || before.trim_end().ends_with("fn") {
+                    continue;
+                }
+                let key = (file.clone(), enclosing_fn(&code, at), name.to_string());
+                *found.entry(key).or_default() += 1;
+            }
+        }
+        if code.contains("wasmtime") && !ENGINE_FILES.contains(&file.as_str()) {
+            let key = (file.clone(), String::new(), "wasmtime".to_string());
+            found.insert(key, 1);
+        }
+    }
+    found
+}
+
+/// The sources of Home, the Runtime, the provider and the worker program.
+fn compiler_sources() -> BTreeMap<String, String> {
+    sources_with(&[
+        "elastos-compute/src/lib.rs",
+        "elastos-component-worker/src/main.rs",
+    ])
+}
+
+fn listed_compiles() -> BTreeMap<(String, String, String), usize> {
+    let mut listed = BTreeMap::new();
+    for (file, function, name, calls, gate) in COMPILES {
+        assert!(!gate.is_empty(), "{file} {function}: no gate");
+        let key = (file.to_string(), function.to_string(), name.to_string());
+        assert!(
+            listed.insert(key, *calls).is_none(),
+            "{file} {function} twice"
+        );
+    }
+    listed
+}
+
+/// A caller without a row is found, however it is written. Each one is added to
+/// a copy of the sources.
+#[test]
+fn an_added_way_to_a_compiler_is_found() {
+    let sources = compiler_sources();
+    let listed = listed_compiles();
+    assert_eq!(compiler_mentions(&sources), listed);
+    let server = "elastos-server/src/";
+    for (file, added) in [
+        ("api/routes.rs", "guests.load_admitted(b, m).await;"),
+        (
+            "api/routes.rs",
+            "guests\n    .load_admitted_sealed(b, m).await;",
+        ),
+        ("api/routes.rs", "x.register_worker(b, m, d);"),
+        ("api/routes.rs", "x.compile_ahead(f, b, p, m);"),
+        (
+            "runtime.rs",
+            "ComponentProvider::compile_ahead(&c, f, b, p, m);",
+        ),
+        (
+            "runtime.rs",
+            "ComponentProvider::check_startable(&c, b, m);",
+        ),
+        (
+            "runtime.rs",
+            "let f = ComponentProvider::check_startable; f(&c, b, m);",
+        ),
+        (
+            "runtime.rs",
+            "crate::setup::installed_component_digest(d, n, p);",
+        ),
+        ("runtime.rs", "crate::worker_load_home::app_provider(d);"),
+        ("setup.rs", "Component::from_file(&e, p);"),
+        ("setup.rs", "Module::from_file(&e, p);"),
+        ("setup.rs", "unsafe { Component::deserialize_file(&e, p) };"),
+        (
+            "setup.rs",
+            "use wasmtime::component::Component as C; C::new(&e, b);",
+        ),
+        ("worker_load_home.rs", "compile(h, w, n, s, m, e);"),
+        ("worker_load_home.rs", "spawn(h, w, b, None);"),
+        (
+            "../../elastos-component-worker/src/main.rs",
+            "compile_app(b, m);",
+        ),
+        (
+            "../../elastos-compute/src/providers/component.rs",
+            "compile_component(e, b);",
+        ),
+    ] {
+        let file = match file.strip_prefix("../../") {
+            Some(other) => other.to_string(),
+            None => [server, file].concat(),
+        };
+        let mut changed = sources.clone();
+        let text = changed
+            .get_mut(&file)
+            .unwrap_or_else(|| panic!("no {file}"));
+        text.push_str(&format!("\nfn added_here() {{\n    {added}\n}}\n"));
+        assert_ne!(compiler_mentions(&changed), listed, "{file} hides {added}");
+    }
+}
 
 /// The census above follows a start. An app is also compiled ahead of a press
 /// and tried before an install, and Home does both in the same worker. A new
 /// way there fails this test until it is listed with its gate.
 #[test]
 fn every_way_to_a_compiler_is_listed_with_its_gate() {
-    let calls = [
-        ".check_startable(",
-        ".compile_ahead(",
-        ".preparing(",
-        ".launcher(",
-        "in_workers(",
-        "app_provider(",
-        "pinned_worker(",
-        "installed_component_digest(",
-        "run_app(",
-        "launcher(",
-        "check_v2_startable(",
-        "compile_component(",
-        "compile_app(",
-        "Component::new(",
-        "Component::from_binary(",
-        "Component::deserialize(",
-        "Module::new(",
-        "Module::from_binary(",
-        "Module::deserialize(",
-    ];
-    let mut found: BTreeMap<(String, String, String), usize> = BTreeMap::new();
-    for (file, text) in &sources_with(&["elastos-compute/src/lib.rs"]) {
-        let code = code_only(text);
-        let own = file.ends_with("/worker_load_home.rs");
-        let private: &[&str] = match own {
-            true => &["compile(", "spawn(", ".prepare("],
-            // Elsewhere other things are prepared too.
-            false if file.starts_with("elastos-compute/") => &[".prepare("],
-            false => &[],
-        };
-        for call in calls.iter().chain(private) {
-            for (at, _) in code.match_indices(call) {
-                let before = &code[..at];
-                let named = |c: char| c.is_ascii_alphanumeric() || "_.:".contains(c);
-                if !call.starts_with('.') && before.ends_with(named) || before.ends_with("fn ") {
-                    let path = before.ends_with("::") && !before.ends_with("tokio::");
-                    if !path || before.ends_with("fn ") {
-                        continue;
-                    }
-                }
-                let key = (file.clone(), enclosing_fn(&code, at), call.to_string());
-                *found.entry(key).or_default() += 1;
-            }
-        }
-    }
-    let mut listed = BTreeMap::new();
-    for (file, function, call, gate) in COMPILES {
-        assert!(!gate.is_empty(), "{file} {function}: no gate");
-        let key = (file.to_string(), function.to_string(), call.to_string());
-        *listed.entry(key).or_default() += 1;
-    }
+    let found = compiler_mentions(&compiler_sources());
+    let listed = listed_compiles();
     assert_eq!(found, listed, "a way to a compiler is new, moved or gone");
 
     // The gate itself, before the compile, in each of the functions that call one.

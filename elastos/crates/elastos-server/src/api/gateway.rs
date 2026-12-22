@@ -2874,6 +2874,29 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
         let refused = call(&buyer, "/install", signed(bait)?, 400).await?;
         assert_eq!(refused["code"], code);
     }
+    // Everything about these offers is true, and the app itself is refused: one is
+    // no program, and one has nothing to open. Neither gets as far as the store.
+    for (bytes, code) in [
+        (b"no program".to_vec(), "capsule_request_refused"),
+        (wat::parse_str("(component)")?, "app_cannot_open"),
+    ] {
+        let odd = drafts.join(code);
+        fs::create_dir_all(&odd)?;
+        fs::copy(app.join("capsule.json"), odd.join("capsule.json"))?;
+        fs::write(odd.join("app.component.wasm"), bytes)?;
+        let odd_cid = crate::stage_cmd::bundle_cid(&odd)?;
+        let seal = slots.join(format!("{odd_cid}.sig.json"));
+        crate::publisher_key::sign_bundle(a, &odd, Some(&seal))?;
+        fs::rename(&odd, slots.join(&odd_cid))?;
+        crate::carrier::record_published_bundle(a, &odd_cid)?;
+        let mut offer = published.clone();
+        offer["payload"]["bundle_cid"] = json!(odd_cid);
+        let seal: Value = serde_json::from_slice(&fs::read(&seal)?)?;
+        offer["payload"]["detached_signature"] = seal["signature"].clone();
+        let refused = call(&buyer, "/install", signed(offer)?, 400).await?;
+        assert_eq!(refused["code"], code, "{refused}");
+        assert!(!b.join("capsules/by-cid").exists(), "{code}: it was stored");
+    }
     assert!(!b.join("capsules/by-cid").exists());
     assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
     let listed = |name: String| {
