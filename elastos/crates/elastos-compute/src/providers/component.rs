@@ -5476,7 +5476,8 @@ impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<Compon
         input: Vec<u8>,
     ) -> std::result::Result<Vec<u8>, v2::elastos::bus::types::BusError> {
         let (begun, opened, bucket, wake) = accessor.with(|mut access| {
-            let begun = begin_part(&mut access, module.len().saturating_add(input.len()));
+            let copied = [name.len(), module.len(), input.len()];
+            let begun = begin_part(&mut access, copied.into_iter().sum());
             let opened = charge_access(&mut access);
             let state = access.get();
             (begun, opened, state.fuel_bucket.clone(), state.wake.clone())
@@ -5506,11 +5507,15 @@ impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<Compon
             let copied = answer.len() as u64;
             bucket.lock().expect("fuel").charge_host(copied);
         }
-        // Only a call that waited gives the app a new time slice. A refusal
-        // that comes back at once does not.
-        if waited {
-            accessor.with(|mut access| release_access(&mut access));
-        }
+        // Both ways give the app what the part left. Only a call that waited
+        // gives it a new time slice; a refusal that comes back at once does not.
+        accessor.with(|mut access| {
+            if waited {
+                release_access(&mut access);
+            } else if let Some(bucket) = &bucket {
+                settle_guest_burn(bucket, &mut access);
+            }
+        });
         result
     }
 }
@@ -6192,21 +6197,34 @@ mod tests {
         const BYTES: u64 = 1_000_000;
         let bundle = Arc::new(signed(v2_variant(&[]), Some(b"abc")));
         let parts = Some((bundle, Arc::new(Semaphore::new(1))));
+        let long = "x".repeat(BYTES as usize);
+        let unknown = "dependency not declared in signed module record";
         for (modules, memory, name, why) in [
-            (None, true, "helper", "a verified module bundle is required"),
+            (
+                None,
+                true,
+                "",
+                "a verified module bundle is required".into(),
+            ),
             (
                 parts.clone(),
                 false,
-                "helper",
-                "the app has no memory left to run another part",
+                "",
+                "the app has no memory left to run another part".into(),
             ),
+            (parts.clone(), true, "other", format!("{unknown}: other")),
             (
                 parts.clone(),
                 true,
-                "other",
-                "dependency not declared in signed module record: other",
+                &long,
+                format!("{unknown}: {long:.128}"),
             ),
-            (parts, true, "helper", "dependency hash mismatch: helper"),
+            (
+                parts,
+                true,
+                "helper",
+                "dependency hash mismatch: helper".to_string(),
+            ),
         ] {
             let mut state = ComponentState::new(None, "refused".into(), None);
             state.modules = modules;
@@ -6224,7 +6242,7 @@ mod tests {
                         <HasSelf<ComponentState> as HostWithStore<ComponentState>>::instantiate(
                             accessor,
                             name.into(),
-                            vec![0; BYTES as usize],
+                            vec![0; BYTES as usize - name.len()],
                             vec![],
                         )
                         .await
@@ -6232,15 +6250,15 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(matches!(refused, Err(V2BusError::Denied(s)) if s == why));
-                let mut slot = bucket.lock().unwrap();
+                // The app itself can use all that is left, and nothing more.
+                let rest = store.get_fuel().unwrap();
+                let slot = bucket.lock().unwrap();
+                assert_eq!(rest, slot.lent, "{why}");
                 assert!(slot.host_arm.is_none(), "{why}: a new time slice");
                 assert!(!slot.open);
-                // Lending nothing writes the whole balance as the next loan.
-                slot.lend_part(0);
-                let refill = slot.lent.checked_sub(left).expect(why) as f64;
+                let refill = rest.checked_sub(left).expect(&why) as f64;
                 let most = V2_BUCKET_REFILL_PER_SEC as f64 * began.elapsed().as_secs_f64();
                 assert!(refill <= most, "{why}: {refill} over {most}");
-                store.set_fuel(slot.lent).unwrap();
             }
         }
     }

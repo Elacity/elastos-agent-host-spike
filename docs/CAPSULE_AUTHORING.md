@@ -274,6 +274,9 @@ and calls Home: storage, permissions, messages, parts and the clock.
 `cargo test` runs an app's own tests on your computer without Home; the starter
 has one.
 
+An app's clock starts at 0 and moves only while the app sleeps. It is not the
+time of day, and it does not show how long something took.
+
 `lib/VERSION` names the elastos version that the copy came from. When another
 elastos builds the app and has another library, `build` says so and still uses
 the project's copy. `elastos capsule renew` replaces the copy, together with the
