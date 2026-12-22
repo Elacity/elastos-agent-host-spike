@@ -7,7 +7,9 @@
 //! does not print the secret and it does not take a path of its own.
 //!
 //! `elastos sign-bundle` signs that key over the bundle's CID text and writes
-//! the four-field signature file the existing check already accepts.
+//! the four-field signature file the existing check already accepts. A
+//! component bundle first gets `record.json`, an `elastos.module.v1` record
+//! of its entrypoint signed by the same key, so the CID covers that record.
 
 #[cfg(unix)]
 use std::fs::OpenOptions;
@@ -16,13 +18,14 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
+use elastos_bundle_identity::CheckedBundle;
 use sha2::{Digest, Sha256};
 
 use crate::bundle_admission::{BundleRefusal, BUNDLE_SIGNATURE_DOMAIN, BUNDLE_SIGNATURE_SCHEMA};
 use crate::crypto::domain_separated_sign;
 #[cfg(unix)]
 use crate::crypto::encode_signing_key_did;
-use crate::stage_cmd::bundle_cid;
+use crate::stage_cmd::{bundle_cid, staged_bundle};
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -549,6 +552,8 @@ pub enum SignBundleError {
     Key(anyhow::Error),
     /// The signature file could not be written.
     Io(std::io::Error),
+    /// The bundle's `elastos.module.v1` record was refused or not made.
+    Record(String),
 }
 
 impl std::fmt::Display for SignBundleError {
@@ -563,6 +568,7 @@ impl std::fmt::Display for SignBundleError {
             Self::Walk(error) => write!(formatter, "{error}"),
             Self::Key(error) => write!(formatter, "{error}"),
             Self::Io(error) => write!(formatter, "{error}"),
+            Self::Record(why) => write!(formatter, "{why}"),
         }
     }
 }
@@ -573,7 +579,7 @@ impl std::error::Error for SignBundleError {
             Self::Walk(error) => Some(error),
             Self::Key(error) => Some(error.as_ref()),
             Self::Io(error) => Some(error),
-            Self::SignatureInsideBundle => None,
+            Self::SignatureInsideBundle | Self::Record(_) => None,
         }
     }
 }
@@ -612,8 +618,17 @@ pub fn sign_bundle(
     if signature_inside_bundle(folder, &signature_file) {
         return Err(SignBundleError::SignatureInsideBundle);
     }
-    let cid = bundle_cid(folder).map_err(SignBundleError::Walk)?;
+    let walked = staged_bundle(folder).map_err(SignBundleError::Walk)?;
     let key = open_publisher_key(data_dir).map_err(SignBundleError::Key)?;
+    // Every refusal of the record comes before its write; the CID then
+    // covers the record.
+    let cid = match module_record(&walked, &key)? {
+        Some(record) => {
+            write_module_record(folder, &record).map_err(SignBundleError::Io)?;
+            bundle_cid(folder).map_err(SignBundleError::Walk)?
+        }
+        None => walked.cid().to_string(),
+    };
     let (signature, signer_did) =
         domain_separated_sign(key.signing_key(), BUNDLE_SIGNATURE_DOMAIN, cid.as_bytes());
     let bytes = serde_json::to_vec(&SignatureFile {
@@ -648,6 +663,60 @@ pub fn sign_bundle_json(signed: &SignedBundle) -> anyhow::Result<String> {
         fingerprint: &signed.fingerprint,
         signature_file: &signature_file,
     })?)
+}
+
+/// Bundle file that carries the record `admit_module_record` reads.
+const MODULE_RECORD_FILE: &str = "record.json";
+
+/// The signed `elastos.module.v1` record a component bundle ships, or `None`
+/// when the bundle is not a component or already holds a record that
+/// verifies for this key. A record that does not verify is refused, so the
+/// bundle is not signed with it. The record pins no dependencies.
+fn module_record(
+    bundle: &CheckedBundle,
+    key: &PublisherKey,
+) -> Result<Option<Vec<u8>>, SignBundleError> {
+    use elastos_module_record as record;
+    let Some(manifest) = bundle
+        .entry("capsule.json")
+        .and_then(|bytes| crate::bundle_admission::ordinary_manifest(bytes).ok())
+        .filter(|manifest| manifest.is_component_capsule())
+    else {
+        return Ok(None);
+    };
+    let Some(module) = bundle.entry(&manifest.entrypoint) else {
+        return Ok(None);
+    };
+    if let Some(existing) = bundle.entry(MODULE_RECORD_FILE) {
+        let verified = record::verify_module_record(existing, module, &[], &[key.did()]);
+        if let Err(error) = verified {
+            let why = error.text();
+            return Err(SignBundleError::Record(format!(
+                "{MODULE_RECORD_FILE} in the bundle does not verify for this publisher key: {why}"
+            )));
+        }
+        return Ok(None);
+    }
+    let made = |error: record::ModuleRecordError| {
+        let why = error.text();
+        SignBundleError::Record(format!("the module record cannot be made: {why}"))
+    };
+    let payload = record::canonical_payload_for_module(&manifest.name, key.did(), module, &[])
+        .map_err(made)?;
+    let (signature, did) = domain_separated_sign(key.signing_key(), record::DOMAIN, &payload);
+    let module_sha256 = record::encode_lower_hex(&record::content_sha256(module));
+    record::canonical_record_bytes(&manifest.name, &did, &module_sha256, &[], &signature)
+        .map(Some)
+        .map_err(made)
+}
+
+/// `create_new` refuses a file or link already at the name.
+fn write_module_record(folder: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(folder.join(MODULE_RECORD_FILE))?;
+    std::io::Write::write_all(&mut file, bytes)
 }
 
 fn default_signature_path(folder: &Path) -> Result<PathBuf, SignBundleError> {
@@ -1333,6 +1402,52 @@ mod tests {
         verifier
     }
 
+    /// WIRE-U17: a component bundle gets a record this key signed. A record
+    /// from another key stops `sign_bundle` before it writes anything.
+    /// Deleting the `verify_module_record` call in `module_record` fails the
+    /// refusal half; deleting the record write fails the control half.
+    #[test]
+    fn sign_bundle_refuses_a_module_record_from_another_key() {
+        use elastos_module_record::verify_module_record;
+        use std::fs;
+
+        let manifest = include_str!("../../../../capsules/documents/capsule.json");
+        let parsed: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
+        assert!(parsed.is_component_capsule());
+        let component = |dir: &Path| {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("capsule.json"), manifest).unwrap();
+            let entry = dir.join(&parsed.entrypoint);
+            fs::write(&entry, b"fixture").unwrap();
+            (entry, dir.join(MODULE_RECORD_FILE))
+        };
+        let tempdir = || tempfile::tempdir().unwrap();
+        let (data, other, work) = (tempdir(), tempdir(), tempdir());
+        let (mine, theirs) = (work.path().join("mine"), work.path().join("theirs"));
+        let (entry, record) = component(&mine);
+        let (_, their_record) = component(&theirs);
+        let their_out = work.path().join("theirs.sig.json");
+        sign_bundle(other.path(), &theirs, Some(&their_out)).unwrap();
+        let foreign = fs::read(&their_record).unwrap();
+        fs::write(&record, &foreign).unwrap();
+        let out = work.path().join("mine.sig.json");
+        let error = sign_bundle(data.path(), &mine, Some(&out)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "record.json in the bundle does not verify for this publisher key: untrusted creator"
+        );
+        assert!(!out.exists());
+        assert_eq!(fs::read(&record).unwrap(), foreign);
+
+        fs::remove_file(&record).unwrap();
+        let signed = sign_bundle(data.path(), &mine, Some(&out)).unwrap();
+        let (record, wasm) = (fs::read(&record).unwrap(), fs::read(&entry).unwrap());
+        let did = signed.signer_did.as_str();
+        let verified = verify_module_record(&record, &wasm, &[], &[did]).unwrap();
+        assert_eq!(verified.name, "documents");
+        assert_eq!(signed.cid, bundle_cid(&mine).unwrap());
+    }
+
     #[test]
     fn sign_bundle_output_passes_the_existing_check() {
         let data = tempfile::tempdir().unwrap();
@@ -1343,6 +1458,8 @@ mod tests {
         let signed = sign_bundle(data.path(), &folder, Some(&out)).unwrap();
         assert_eq!(signed.signature_file, out);
         assert!(!out.starts_with(&folder));
+        // A web projection is not a component: its files stay as they were.
+        assert!(!folder.join(MODULE_RECORD_FILE).exists());
         assert_eq!(mode_of(&out), 0o644);
         let sign = function_source("sign_bundle");
         assert!(
