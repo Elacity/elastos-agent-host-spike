@@ -69,7 +69,14 @@ authorizes, and the receiving Home applies the same rule to the sender. Anything
 else is `rejected`. When the recipient's Home gives no answer in time, nobody knows
 whether the message arrived. `send` then answers `timeout` with the message ID as
 its text, and a later `delivered` or `read` event with that ID says that it did. An
-app should show such a message as unconfirmed, not as failed. A Home queues up to 64 messages per person in memory, and one
+app should show such a message as unconfirmed, not as failed. Home waits 30
+seconds for a late answer. After that, a message that did arrive is confirmed when
+one of the recipient's apps is finished with it: `read` then brings `delivered`
+with it, also hours later. The sender's Home remembers this for the last 256
+messages a person's apps sent, until it restarts. A message that never arrived
+stays unconfirmed, and Home does not send it again. `unreachable` means
+that nothing was sent. A recipient's Home that is too old to know messages from
+apps answers `rejected`. A Home queues up to 64 messages per person in memory, and one
 of that person's apps holding a `next_event` grant takes each one; a restart
 of Home drops them.
 

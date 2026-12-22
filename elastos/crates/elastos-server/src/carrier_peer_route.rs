@@ -3,6 +3,8 @@
 //! keys, addresses, an address book and stream transport; the wrapper owns policy.
 
 use super::*;
+use crate::collaboration_direct_messages::app_inbox::APP_DELIVER_OP;
+use crate::collaboration_direct_messages::DIRECT_MESSAGE_PROVIDER_SCHEME;
 
 pub(super) const MAX_REMEMBERED_PEER_TICKETS: usize = 128;
 pub(super) const REMEMBERED_PEER_TICKET_TTL: std::time::Duration =
@@ -273,8 +275,13 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                             // alternate addresses only recover a failed connect.
                             // A lost create reply may hide accepted work. A later
                             // endpoint's refusal cannot settle that first attempt.
+                            // The same is true for an app's message.
                             if bounded
-                                || (invocation.target == "model" && invocation.op == "runs_create")
+                                || matches!(
+                                    (invocation.target.as_str(), invocation.op.as_str()),
+                                    ("model", "runs_create")
+                                        | (DIRECT_MESSAGE_PROVIDER_SCHEME, APP_DELIVER_OP)
+                                )
                             {
                                 break;
                             }
@@ -685,7 +692,8 @@ mod tests {
         async fn finish(send: &mut RequestStream) -> Result<()> {
             let request: serde_json::Value = serde_json::from_slice(&send.bytes)?;
             assert_eq!(request["op"], "provider_invoke");
-            assert_eq!(request["target"], "content");
+            assert!(["content", DIRECT_MESSAGE_PROVIDER_SCHEME]
+                .contains(&request["target"].as_str().unwrap()));
             send.peer.requests.fetch_add(1, Ordering::SeqCst);
             // End the reply only after accepting the complete request, so
             // both EOF and reset exercise a post-connect stream failure.
@@ -885,6 +893,60 @@ mod tests {
             assert_eq!(response["status"], "ok");
             assert_eq!(backend.peer.requests.load(Ordering::SeqCst), 1);
             assert_eq!(backend.peer.dials.load(Ordering::SeqCst), expected_dials);
+        }
+    }
+    /// An app's message goes to one address that takes it, however many the
+    /// ticket has. What the route then says becomes what the app hears.
+    #[tokio::test(start_paused = true)]
+    async fn an_apps_message_is_delivered_at_most_once_and_says_what_became_of_it() {
+        use crate::collaboration_direct_messages::app_inbox::{
+            outcome_of_delivery, NOT_ACCEPTED, NO_ANSWER,
+        };
+        for (answer, expected) in [
+            (Answer::Success, Ok(())),
+            // An older Home that does not know the call answers like this.
+            (Answer::Refused, Err(NOT_ACCEPTED)),
+            (Answer::Silent, Err(NO_ANSWER)),
+            (Answer::DropStream { reset: false }, Err(NO_ANSWER)),
+            (Answer::DropStream { reset: true }, Err(NO_ANSWER)),
+        ] {
+            for reachable_from in [0, 1] {
+                let backend = backend(answer);
+                Route(&backend)
+                    .remember_ticket_route("holder", "fixture")
+                    .await
+                    .unwrap();
+                backend.routes.lock().await.get_mut(&1).unwrap().endpoints = (0..4)
+                    .map(|path| Address {
+                        key: 1,
+                        reachable: path >= reachable_from,
+                        path,
+                    })
+                    .collect();
+                let request = serde_json::json!({"op": APP_DELIVER_OP, "message_id": "m-1"});
+                let reply_wait_ms = Some(500);
+                let invocation = ProviderInvocation {
+                    source: DIRECT_MESSAGE_PROVIDER_SCHEME.into(),
+                    target: DIRECT_MESSAGE_PROVIDER_SCHEME.into(),
+                    op: APP_DELIVER_OP.into(),
+                    request: request.clone(),
+                    transfer: ProviderTransfer::Json,
+                    range: None,
+                    progress: None,
+                    transport: ProviderInvocationTransport::Carrier(
+                        ProviderCarrierRoute::PeerDid {
+                            peer_did: "holder".into(),
+                            timeout_ms: Some(1_000),
+                            reply_wait_ms,
+                        },
+                    ),
+                };
+                let result = Route(&backend)
+                    .invoke_peer_did("holder", &reply_wait_ms, 1, &invocation, request)
+                    .await;
+                assert_eq!(outcome_of_delivery(&result), expected, "{result:?}");
+                assert_eq!(backend.peer.requests.load(Ordering::SeqCst), 1);
+            }
         }
     }
 }

@@ -109,15 +109,34 @@ impl HomeCall {
         Ok(())
     }
 
-    async fn answer(&self, admitted: &Admitted, launch: &str, over: impl Fn() -> bool) -> Value {
+    async fn answer(
+        &self,
+        admitted: &Admitted,
+        launch: &str,
+        since: Instant,
+        over: impl Fn() -> bool,
+    ) -> Value {
         match self {
             HomeCall::Message(call) => {
                 let asker = app_inbox::Asker {
                     person: Some(&admitted.principal_id),
                     app: &admitted.app,
                     launch,
+                    since,
                 };
                 app_inbox::ask(&admitted.registry, &asker, call, over).await
+            }
+        }
+    }
+
+    /// What the app hears when Home had the call and gave no answer.
+    fn no_answer(&self) -> Value {
+        match self {
+            HomeCall::Message(AppCall::Send(message)) => {
+                app_inbox::may_have_arrived(&message.message_id)
+            }
+            HomeCall::Message(AppCall::NextEvent(_)) => {
+                refused("timeout", "Home gave no answer in time")
             }
         }
     }
@@ -808,6 +827,8 @@ async fn answer_call(
     cancelled: Arc<AtomicBool>,
     (id, frames): (u64, mpsc::Sender<Vec<u8>>),
 ) {
+    // The checks below count too, so Home's limit ends before the child's.
+    let since = Instant::now();
     let say = async |answer: Value| {
         if let Some(frame) = frame(&Answer { id, answer }) {
             let _ = frames.send(frame).await;
@@ -835,7 +856,7 @@ async fn answer_call(
         admitted.retired.load(Ordering::Acquire) || crate::auth::now_ts() >= admitted.session_ends
     };
     let over = || cancelled.load(Ordering::Acquire) || ended();
-    let mut answer = call.answer(&admitted, launch, over).await;
+    let mut answer = call.answer(&admitted, launch, since, over).await;
     if !matches!(*call, HomeCall::Message(AppCall::NextEvent(_))) {
         return say(answer).await;
     }
@@ -939,9 +960,10 @@ impl Entrance {
         }
     }
 
-    /// `None` when Home is gone.
+    /// `None` when Home never got the call. When it did and gives no answer,
+    /// because it is slow or gone, the call says what that means.
     async fn ask(&self, launch: &str, call: HomeCall) -> Option<Value> {
-        let timeout = call.timeout();
+        let (timeout, no_answer) = (call.timeout(), call.no_answer());
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = oneshot::channel();
         {
@@ -959,9 +981,8 @@ impl Entrance {
             call,
         })?;
         match tokio::time::timeout(timeout, answered).await {
-            Ok(answer) => answer.ok(),
-            // Home may still do what it was asked.
-            Err(_) => Some(refused("timeout", "Home gave no answer in time")),
+            Ok(Ok(answer)) => Some(answer),
+            _ => Some(no_answer),
         }
     }
 }
@@ -1159,7 +1180,9 @@ mod tests {
     }
 
     fn message(attachments: &[&str]) -> HomeCall {
-        let message = json!({"to": "p", "body": "hi", "attachments": attachments});
+        let message = json!({
+            "message_id": "m-1", "to": "p", "body": "hi", "attachments": attachments,
+        });
         HomeCall::Message(AppCall::Send(serde_json::from_value(message).unwrap()))
     }
 
@@ -1417,7 +1440,8 @@ mod tests {
     async fn a_call_has_a_size_limit() {
         let home = Fixture::new().await;
         home.allow("app-1", SEND_RESOURCE, "message");
-        let large = json!({"to": "p", "body": "x".repeat(MAX_FRAME_BYTES), "attachments": []});
+        let body = "x".repeat(MAX_FRAME_BYTES);
+        let large = json!({"message_id": "m-2", "to": "p", "body": body, "attachments": []});
         let large = HomeCall::Message(AppCall::Send(serde_json::from_value(large).unwrap()));
         assert!(home.child.ask("app-1", large).await.is_none());
         assert_eq!(home.send("app-1").await["status"], "ok");
@@ -1533,6 +1557,25 @@ mod tests {
         panic!("the launch is still open");
     }
 
+    /// Home took the call and is then gone or silent: the message may have
+    /// arrived, and the app gets its ID. A call that Home never got is none.
+    #[tokio::test]
+    async fn a_door_that_breaks_during_a_send_names_the_message() {
+        let home = Fixture::new().await;
+        let (ours, theirs) = StdStream::pair().unwrap();
+        let child = Arc::new(Entrance::new(ours).unwrap());
+        theirs.set_nonblocking(true).unwrap();
+        let (mut taken, kept) = UnixStream::from_std(theirs).unwrap().into_split();
+        let asking = child.clone();
+        let send = tokio::spawn(async move { asking.ask("app-1", message(&[])).await });
+        let _: FromApps = read_frame(&mut taken).await.unwrap();
+        drop((taken, kept));
+        let answer = ended(send).await.unwrap();
+        assert_eq!(answer, app_inbox::may_have_arrived("m-1"));
+        assert!(child.ask("app-1", message(&[])).await.is_none());
+        assert_eq!(home.asked(), 0);
+    }
+
     /// Apps together have a limit, and reaching it does not shut the door.
     #[tokio::test]
     async fn too_many_calls_at_once_are_refused() {
@@ -1635,7 +1678,11 @@ mod tests {
         let answer = second.ask("app-1", message(&[])).await.unwrap();
         assert_eq!(answer["status"], "ok");
         let leftover = home.child.ask("app-1", message(&[])).await;
-        assert!(leftover.is_none(), "{leftover:?}");
+        let shut_out = |answer: &Option<Value>| match answer {
+            None => true,
+            Some(answer) => *answer == app_inbox::may_have_arrived("m-1"),
+        };
+        assert!(shut_out(&leftover), "{leftover:?}");
         for bad in [
             json!({"call": {"id": 9, "launch": "app-1", "call": {"message": {"next_event": {}}},
                 "principal_id": "person:b"}}),
@@ -1643,7 +1690,8 @@ mod tests {
         ] {
             let third = child(home.dir(), 3);
             third.frames.send(frame(&bad).unwrap()).await.unwrap();
-            assert!(third.ask("app-1", message(&[])).await.is_none(), "{bad}");
+            let answer = third.ask("app-1", message(&[])).await;
+            assert!(shut_out(&answer), "{bad}: {answer:?}");
         }
         assert_eq!(home.asked(), 1);
     }

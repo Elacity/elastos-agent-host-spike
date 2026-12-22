@@ -5277,6 +5277,12 @@ fn messaging_error_from_code(code: &str, message: String) -> V2MessagingError {
     }
 }
 
+/// Whether the bridge had taken the call and then gave no answer. A message
+/// may then have arrived.
+fn broke_off_on_its_way(raw: &HostAnswer) -> bool {
+    matches!(raw, Err(why) if why == "timeout" || why == "panicked")
+}
+
 struct PendingMessaging {
     bridge: OpenBridge,
     grant: String,
@@ -5419,6 +5425,9 @@ impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
         body: String,
         attachments: Vec<String>,
     ) -> std::result::Result<String, V2MessagingError> {
+        // The message has its name before it leaves, so whoever stops waiting
+        // for it can say which one it was.
+        let message_id = uuid::Uuid::new_v4().simple().to_string();
         let (opened, bucket, pending) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
@@ -5448,6 +5457,7 @@ impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
                     MESSAGING_SEND_URI,
                     "send",
                     serde_json::json!({
+                        "message_id": message_id,
                         "to": to,
                         "body": body,
                         "attachments": attachments,
@@ -5465,10 +5475,15 @@ impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
             }
         };
         let raw = await_v2_bridge(&pending.bridge, V2_MESSAGING_SEND_DEADLINE).await;
-        let data = accessor.with(|mut access| {
+        let on_its_way = broke_off_on_its_way(&raw);
+        let answer = accessor.with(|mut access| {
             release_access(&mut access);
             access.get().finish_messaging(pending, raw)
-        })?;
+        });
+        if on_its_way {
+            return Err(V2MessagingError::Timeout(message_id));
+        }
+        let data = answer?;
         data.get("message_id")
             .and_then(|v| v.as_str())
             .filter(|id| !id.is_empty())
@@ -6617,6 +6632,22 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), 0);
         for resource in ["elastos://object/stat", "elastos://did/get_did"] {
             assert!(!elastos_common::localhost::has_own_interface(resource));
+        }
+    }
+
+    /// A bridge that took the call and gave no answer leaves the message on
+    /// its way. One that never ran it, or an app that stops, does not.
+    #[test]
+    fn a_call_without_an_answer_may_have_arrived() {
+        for (raw, on_its_way) in [
+            (Err("timeout"), true),
+            (Err("panicked"), true),
+            (Err("stopped"), false),
+            (Err("component bridge is not configured"), false),
+            (Ok("{}"), false),
+        ] {
+            let raw = raw.map(str::to_string).map_err(str::to_string);
+            assert_eq!(broke_off_on_its_way(&raw), on_its_way, "{raw:?}");
         }
     }
 
