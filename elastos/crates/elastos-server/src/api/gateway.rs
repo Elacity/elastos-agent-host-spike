@@ -304,7 +304,7 @@ pub use gateway_home_cli_mint::{run_exported_home_cli_launch_grant, AppChange};
 /// Ask the running Home for a grant that covers this one change.
 #[cfg(unix)]
 pub async fn request_app_change_grant(url: &str, change: &AppChange) -> anyhow::Result<String> {
-    Ok(gateway_home_cli_mint::request_app_change_grant(url, change).await?)
+    gateway_home_cli_mint::request_app_change_grant(url, change).await
 }
 
 #[cfg(unix)]
@@ -971,7 +971,24 @@ async fn install_home_app(
         )
             .into_response(),
         Ok(record) => Json(record).into_response(),
+        Err(error) if error.to_string() == app_install::APPS_CHANGED => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "app_changed",
+                "error": "Your apps changed since you asked. Ask again."
+            })),
+        )
+            .into_response(),
+        Err(error) if error.to_string() == app_install::SAME_NAME => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "app_name_taken",
+                "error": app_install::SAME_NAME
+            })),
+        )
+            .into_response(),
         Err(error) => {
+            tracing::warn!(%error, cid = %request.cid, "Home did not install the app");
             let reason = error
                 .downcast_ref::<crate::bundle_admission::BundleRefusal>()
                 .map_or("App update refused", |e| e.code());
@@ -1036,6 +1053,14 @@ async fn remove_home_app(
                 SavedState::None => "none",
                 SavedState::Pending => "pending",
             };
+            if saved == "pending" {
+                return Json(serde_json::json!({
+                    "removed": record.active_cid,
+                    "saved_state": saved,
+                    "message": "The app is being removed. Home finishes this when it starts next."
+                }))
+                .into_response();
+            }
             Json(serde_json::json!({"removed": record.active_cid, "saved_state": saved}))
                 .into_response()
         }

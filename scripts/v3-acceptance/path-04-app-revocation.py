@@ -57,6 +57,12 @@ def asked(home, sentence, *args, agree=True):
     return waiting.returncode, out, err
 
 
+def not_there(home, name):
+    """Home itself says that it has no such app. An error of Home proves nothing."""
+    reply = home.post("/api/apps/home/launch", {"target": name, "query": {"home_origin": home.origin}})
+    assert 400 <= reply.status < 500, f"Home was asked for {name}, which it does not have: {reply}"
+
+
 def install(home, bundle, entry):
     """The first install: this Home has the app's folder and the signature from the catalog."""
     seal = home.folder / f"{entry['name']}.sig.json"
@@ -66,11 +72,11 @@ def install(home, bundle, entry):
     sentence = f"Install {entry['name']} {entry['version']}."
     if not home.declined:  # once is enough: without the owner's yes the app stays out of Home
         home.declined = True
-        code, out, _ = asked(home, sentence, "capsule", "install", cid, agree=False)
-        assert code, f"the owner declined, but the command says it worked: {out}"
+        code, out, err = asked(home, sentence, "capsule", "install", cid, agree=False)
+        assert code == 1 and "The owner declined this in Home. Nothing changed." in err, \
+            f"the owner declined, but the command ended with {code} and says: {said(err or out)}"
         assert home.ok("/api/home/apps")["apps"] == [], "the owner declined, but Home lists the app"
-        tried = home.post("/api/apps/home/launch", {"target": entry["name"], "query": {"home_origin": home.origin}})
-        assert tried.status != 200, f"the owner declined, but the app opened: {tried}"
+        not_there(home, entry["name"])
     code, out, err = asked(home, sentence, "capsule", "install", cid)
     assert code == 0 and cid in out, f"the owner cannot install the app: {said(err or out)}"
     return cid, err
@@ -179,8 +185,7 @@ with Case("CC-4") as case:
         home.start(env=DIRECT)
         stays_closed(home, second)
         assert all(app["app_name"] != SPARE for app in home.ok("/api/home/apps")["apps"]), "Home still lists it"
-        reply = home.post("/api/apps/home/launch", {"target": SPARE, "query": {"home_origin": home.origin}})
-        assert reply.status != 200 or not reply.json.get("capsule_id"), f"the removed app opened: {reply}"
+        not_there(home, SPARE)
         home.frame(home.open_from_launcher(OTHER, other), "The other app")
         proven("the owner installs with a command that shows what the app wants and waits for their yes; an update "
                "arrives by refresh and the app still has its saved note; a withdrawal stops the running app, no way "
