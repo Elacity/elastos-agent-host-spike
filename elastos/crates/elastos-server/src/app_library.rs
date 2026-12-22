@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
 const VERSION_FILE: &str = "lib/VERSION";
 const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
+const MANIFEST: &str = "capsule.json";
 const FOLDERS: [&str; 2] = ["lib/elastos-capsule-os", "lib/elastos-frame-rules"];
 
 /// Path in the project, and text.
@@ -79,11 +80,15 @@ fn own_digest() -> String {
     digest(own_files().map(|(path, text)| (path, text.as_bytes())))
 }
 
+/// The rest of `lib/VERSION`. A project keeps the text of the elastos that wrote
+/// it, so when this text changes, `recorded` has to know the earlier one too.
+const VERSION_TAIL: &str =
+    "This is the app library of the version above. To replace it with the one of\n\
+     your elastos: elastos capsule renew\n";
+
 fn version_text() -> String {
     format!(
-        "elastos {ELASTOS_VERSION}\n{}\n\
-         This is the app library of the version above. To replace it with the one of\n\
-         your elastos: elastos capsule renew\n",
+        "elastos {ELASTOS_VERSION}\n{}\n{VERSION_TAIL}",
         own_digest()
     )
 }
@@ -106,26 +111,27 @@ fn write_new(path: &Path, text: &str) -> Result<()> {
     Ok(file.write_all(text.as_bytes())?)
 }
 
-/// The version and digest a project's copy was written with. None: the project
-/// has no copy.
-fn recorded(dir: &Path) -> Result<Option<(String, String)>> {
+/// The version and digest a project's copy was written with, and whether the
+/// file is exactly as an elastos wrote it. None: the project has no copy.
+fn recorded(dir: &Path) -> Result<Option<(String, String, bool)>> {
     let text = match std::fs::read_to_string(dir.join(VERSION_FILE)) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context(VERSION_FILE),
     };
-    let mut lines = text.lines();
+    let mut lines = text.splitn(3, '\n');
     let (Some(version), Some(digest)) = (lines.next(), lines.next()) else {
         anyhow::bail!("{VERSION_FILE} is damaged");
     };
-    Ok(Some((version.to_string(), digest.to_string())))
+    let unchanged = lines.next() == Some(VERSION_TAIL);
+    Ok(Some((version.to_string(), digest.to_string(), unchanged)))
 }
 
 /// One line for `capsule build` when this program has another library.
 pub fn renewal_hint(dir: &Path) -> Result<Option<String>> {
     Ok(recorded(dir)?
-        .filter(|(_, digest)| *digest != own_digest())
-        .map(|(version, _)| {
+        .filter(|(_, digest, _)| *digest != own_digest())
+        .map(|(version, ..)| {
             format!(
                 "This app uses the app library of {version}; yours is elastos {ELASTOS_VERSION}. \
                  To renew the app's copy: elastos capsule renew"
@@ -133,59 +139,76 @@ pub fn renewal_hint(dir: &Path) -> Result<Option<String>> {
         }))
 }
 
+/// Every file that `renew` replaces, except `capsule.json`, in the order of the
+/// digest. `lib/VERSION` is not part of the digest that it holds.
+fn library_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for folder in FOLDERS {
+        read_tree(dir, folder, &mut files)?;
+    }
+    files.sort();
+    let wit = std::fs::read(dir.join(WIT_FILE)).context(WIT_FILE)?;
+    files.push((WIT_FILE.to_string(), wit));
+    Ok(files)
+}
+
+fn digest_of(files: &[(String, Vec<u8>)]) -> String {
+    digest(
+        files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), &bytes[..])),
+    )
+}
+
 /// Replace an unchanged copy with this program's library and interface. Returns
 /// the version it replaced, or None when the copy is this program's already.
+///
+/// What it takes away is looked at again before it is deleted. A file that
+/// somebody saved in the meantime stays in a folder that the error names.
 pub fn renew(dir: &Path) -> Result<Option<String>> {
+    renew_with(dir, || ())
+}
+
+fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<String>> {
     let dir = dir.canonicalize()?;
-    let (version, digest_then) = recorded(&dir)?
+    let (version, digest_then, version_unchanged) = recorded(&dir)?
         .context("this folder has no app library to renew; `elastos capsule init` writes one")?;
     if digest_then == own_digest() {
         return Ok(None);
     }
-    let mut now = Vec::new();
-    for folder in FOLDERS {
-        read_tree(&dir, folder, &mut now)?;
-    }
-    let old_wit = std::fs::read(dir.join(WIT_FILE)).context(WIT_FILE)?;
-    now.sort();
-    now.push((WIT_FILE.to_string(), old_wit.clone()));
-    let digest_now = digest(
-        now.iter()
-            .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
-    );
+    let old = library_files(&dir)?;
     ensure!(
-        digest_now == digest_then,
+        version_unchanged && digest_of(&old) == digest_then,
         "lib/ or {WIT_FILE} was changed by hand, and renewing would lose that. \
          Move your change to src/, or keep this copy"
     );
+    let old_version = std::fs::read(dir.join(VERSION_FILE))?;
 
     // The manifest names the interface by its digest.
-    let manifest_path = dir.join("capsule.json");
-    let manifest = std::fs::read_to_string(&manifest_path)?;
+    let manifest = std::fs::read_to_string(dir.join(MANIFEST))?;
+    let old_wit = &old.last().context("missing interface")?.1;
     let [old_pin, new_pin] =
         [&old_wit[..], WIT.as_bytes()].map(|wit| hex::encode(Sha256::digest(wit)));
     ensure!(
         manifest.matches(&old_pin).count() == 1,
-        "capsule.json does not name the interface in {WIT_FILE}"
+        "{MANIFEST} does not name the interface in {WIT_FILE}"
     );
 
-    // Everything new is on disk before the first old folder moves.
+    // Everything new is on disk before the first old file moves.
     let work = tempfile::Builder::new()
         .prefix(".renew-")
         .tempdir_in(&dir)?;
-    write(&work.path().join("new"))?;
-    std::fs::write(
-        work.path().join("new/capsule.json"),
-        manifest.replace(&old_pin, &new_pin),
-    )?;
+    let [new, aside] = ["new", "old"].map(|name| work.path().join(name));
+    write(&new)?;
+    std::fs::write(new.join(MANIFEST), manifest.replace(&old_pin, &new_pin))?;
+    for folder in ["lib", "wit"] {
+        std::fs::create_dir_all(aside.join(folder))?;
+    }
+    before_the_swap();
     let swap = || -> std::io::Result<()> {
-        std::fs::create_dir_all(work.path().join("old/lib"))?;
-        for folder in FOLDERS {
-            std::fs::rename(dir.join(folder), work.path().join("old").join(folder))?;
-            std::fs::rename(work.path().join("new").join(folder), dir.join(folder))?;
-        }
-        for file in [WIT_FILE, "capsule.json", VERSION_FILE] {
-            std::fs::rename(work.path().join("new").join(file), dir.join(file))?;
+        for path in FOLDERS.iter().chain(&[WIT_FILE, MANIFEST, VERSION_FILE]) {
+            std::fs::rename(dir.join(path), aside.join(path))?;
+            std::fs::rename(new.join(path), dir.join(path))?;
         }
         Ok(())
     };
@@ -194,6 +217,17 @@ pub fn renew(dir: &Path) -> Result<Option<String>> {
         anyhow::bail!(
             "could not finish: {error}. The old and the new library are both in {}",
             kept.display()
+        );
+    }
+    let same = library_files(&aside).is_ok_and(|now| now == old)
+        && std::fs::read(aside.join(MANIFEST)).is_ok_and(|now| now == manifest.as_bytes())
+        && std::fs::read(aside.join(VERSION_FILE)).is_ok_and(|now| now == old_version);
+    if !same {
+        let kept = work.keep();
+        anyhow::bail!(
+            "the app library is renewed, but a file changed while this ran. \
+             Nothing is lost: the files from before are in {}",
+            kept.join("old").display()
         );
     }
     Ok(Some(version))
@@ -207,12 +241,17 @@ fn read_tree(dir: &Path, folder: &str, files: &mut Vec<(String, Vec<u8>)>) -> Re
         let path = format!("{folder}/{}", name.to_string_lossy());
         let kind = entry.file_type()?;
         if kind.is_dir() {
+            ensure!(path.matches('/').count() < 8, "{path} is too deep");
             read_tree(dir, &path, files)?;
         } else {
             ensure!(kind.is_file(), "{path} is not a regular file");
             ensure!(
                 files.len() < 64,
                 "{folder} holds files that elastos did not write"
+            );
+            ensure!(
+                entry.metadata()?.len() <= 1024 * 1024,
+                "{path} is larger than any file that elastos writes"
             );
             files.push((path, std::fs::read(entry.path())?));
         }
@@ -244,18 +283,9 @@ mod tests {
         let manifest = fs::read_to_string(dir.join("capsule.json")).unwrap();
         let [new, old] = [WIT, "// earlier\n"].map(|wit| hex::encode(Sha256::digest(wit)));
         fs::write(dir.join("capsule.json"), manifest.replace(&new, &old)).unwrap();
-        let mut files = Vec::new();
-        for folder in FOLDERS {
-            read_tree(&dir, folder, &mut files).unwrap();
-        }
-        files.sort();
-        files.push((WIT_FILE.into(), b"// earlier\n".to_vec()));
-        let digest = digest(
-            files
-                .iter()
-                .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
-        );
-        fs::write(dir.join(VERSION_FILE), format!("elastos 1.0\n{digest}\n")).unwrap();
+        let digest = digest_of(&library_files(&dir).unwrap());
+        let version = format!("elastos 1.0\n{digest}\n{VERSION_TAIL}");
+        fs::write(dir.join(VERSION_FILE), version).unwrap();
         (temp, dir)
     }
 
@@ -315,6 +345,37 @@ mod tests {
             name.to_string_lossy().starts_with(".renew-")
         });
         assert_eq!(left.count(), 0);
+    }
+
+    #[test]
+    fn a_file_saved_while_renew_works_is_kept() {
+        for path in [
+            "lib/elastos-capsule-os/src/ui.rs",
+            "lib/elastos-frame-rules/mine.rs",
+            WIT_FILE,
+            MANIFEST,
+            VERSION_FILE,
+        ] {
+            let (_temp, dir) = earlier_project();
+            let save = || fs::write(dir.join(path), "// mine").unwrap();
+            let said = renew_with(&dir, save).unwrap_err().to_string();
+            let kept = said.rsplit(" are in ").next().unwrap();
+            let kept = fs::read_to_string(Path::new(kept).join(path)).unwrap();
+            assert_eq!(kept, "// mine", "{path}: {said}");
+            assert_eq!(renewal_hint(&dir).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn words_added_to_the_version_file_stop_renewing() {
+        let (_temp, dir) = earlier_project();
+        let text = fs::read_to_string(dir.join(VERSION_FILE)).unwrap() + "my note\n";
+        fs::write(dir.join(VERSION_FILE), &text).unwrap();
+        assert!(renew(&dir)
+            .unwrap_err()
+            .to_string()
+            .contains("changed by hand"));
+        assert_eq!(fs::read_to_string(dir.join(VERSION_FILE)).unwrap(), text);
     }
 
     #[test]

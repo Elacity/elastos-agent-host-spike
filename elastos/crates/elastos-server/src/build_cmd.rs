@@ -202,16 +202,21 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     if options.json && out.to_str().is_none() {
         anyhow::bail!("JSON output requires a UTF-8 bundle path");
     }
+    // First, because an app with an older interface is refused right after it.
+    if let Some(hint) = elastos_server::app_library::renewal_hint(&dir)? {
+        eprintln!("{hint}");
+    }
     let (manifest, bytes) = checked_entry(&dir)?;
     // Check before Cargo and again at assembly in case the path changed.
     bundle_place(&dir, &out, &manifest.name, options.replace)?;
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
-    if let Some(hint) = elastos_server::app_library::renewal_hint(&dir)? {
-        eprintln!("{hint}");
-    }
     let mut modules = collect_modules(&dir)?;
     modules::check_sizes(&modules)?;
+    // A part that somebody else built keeps the same rule as one compiled here.
+    for (name, bytes) in &modules {
+        parts::check_module(bytes).map_err(|error| error.context(format!("the part {name}")))?;
+    }
     let parts = parts::names(&dir)?;
     if let Some(name) = parts.iter().find(|name| modules.contains_key(*name)) {
         anyhow::bail!("the part {name} is in parts/ and in modules/; keep one of them");
@@ -1342,10 +1347,8 @@ mod tests {
                     dir.join("dist/bundle")
                 };
                 let key = dir.with_file_name("test key");
-                let pins = [
-                    ("HELPERS", b"first".as_slice()),
-                    ("myHelper.v2", b"second".as_slice()),
-                ];
+                let (first, second) = (real_part("first"), real_part("second"));
+                let pins = [("HELPERS", &first[..]), ("myHelper.v2", &second[..])];
                 if signed {
                     std::fs::write(&key, [7; 32]).unwrap();
                     args.extend(["--sign-key-file", key.to_str().unwrap()]);
@@ -3324,6 +3327,24 @@ fail("unexpected cargo command " + command)
         assert!(!dir.path().join("hello/hello.component.wasm").exists());
     }
 
+    /// A part that Home would run, with a mark that makes its bytes differ.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    fn real_part(mark: &str) -> Vec<u8> {
+        use wasm_encoder::Section;
+        let mut part = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) i32.const 0)
+                (func (export "run") (param i32 i32) (result i64) i64.const 0))"#,
+        )
+        .unwrap();
+        wasm_encoder::CustomSection {
+            name: "mark".into(),
+            data: mark.as_bytes().into(),
+        }
+        .append_to(&mut part);
+        part
+    }
+
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[test]
     fn capsule_build_copies_modules_and_refuses_a_symlink_by_name() {
@@ -3333,8 +3354,8 @@ fail("unexpected cargo command " + command)
             let out = dir.with_file_name("out");
             let helper = dir.join("modules/helper.wasm");
             fs::create_dir(dir.join("modules")).unwrap();
-            let bytes = b"\0asm\x01\0\0\0";
-            fs::write(&helper, bytes).unwrap();
+            let bytes = real_part("helper");
+            fs::write(&helper, &bytes).unwrap();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
@@ -3533,7 +3554,13 @@ fail("unexpected cargo command " + command)
             fs::create_dir(&helper).unwrap();
             refuse(None, "modules/helper.wasm must be a regular file");
             fs::remove_dir(&helper).unwrap();
-            fs::write(&helper, dir.to_str().unwrap()).unwrap();
+            // A ready part keeps the rule of a compiled one, before anything is signed.
+            fs::write(&key, [7; 32]).unwrap();
+            for bytes in [&b"first"[..], b"\0asm\x01\0\0\0"] {
+                fs::write(&helper, bytes).unwrap();
+                refuse(Some(key.clone()), "the part helper");
+            }
+            fs::write(&helper, real_part(dir.to_str().unwrap())).unwrap();
             refuse(None, "module helper contains an unremapped host path");
             let limit = elastos_server::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes;
             fs::File::create(&helper)
