@@ -242,7 +242,8 @@ elastos capsule dev
 `init` writes a small app with a button and a text field in `src/lib.rs`, with
 every dependency pinned in `Cargo.lock`, and names any tool this computer still
 lacks. `build` writes the app to `dist/bundle` and prints its CID. `sign` makes
-your publisher key the first time and writes `dist/bundle.sig.json`. After a
+your publisher key the first time, adds a signed record of the program to the
+bundle, and writes `dist/bundle.sig.json`; it prints the CID of the signed app. After a
 change, run `elastos capsule build --replace`, then `sign` and `dev` again.
 Without `--replace`, `build` keeps an existing `dist/bundle`.
 
@@ -405,6 +406,12 @@ SHA-256(domain bytes, one zero byte, CID text bytes). If the slot is missing,
 `run` gives the staging command. The staged slot supplies the bytes that run.
 Empty folders are not part of a bundle's name or its stored bytes. The stage
 receipt names each empty folder the walk dropped.
+`elastos sign-bundle my-app-bundle` signs with this Home's publisher key
+instead. For a Component it first writes `record.json`, an
+`elastos.module.v1` record of the entrypoint signed by the same key, so the
+CID it signs covers that record. A `record.json` from another key stops it
+before it writes anything. An app that already carries a signed record inside
+gets no `record.json`, and the command says so.
 Data capsules use an in-process preview; microVM `run` still uses the operator
 runtime. See the [Command runtime matrix](COMMAND_MATRIX.md).
 

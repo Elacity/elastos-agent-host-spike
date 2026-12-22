@@ -8,8 +8,11 @@
 //!
 //! `elastos capsule sign` and `elastos sign-bundle` sign the bundle's CID text
 //! with that key and write the four-field signature file the existing check
-//! already accepts. They also save the public half as `signing.pub`, which is
-//! all that `elastos capsule dev` reads.
+//! already accepts. A component bundle first gets `record.json`, an
+//! `elastos.module.v1` record of its entrypoint signed by the same key, so the
+//! CID covers that record. A component that carries a signed record inside gets
+//! no second one. They also save the public half as `signing.pub`, which is all
+//! that `elastos capsule dev` reads.
 
 #[cfg(unix)]
 use std::fs::OpenOptions;
@@ -18,13 +21,14 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
+use elastos_bundle_identity::CheckedBundle;
 use sha2::{Digest, Sha256};
 
 use crate::bundle_admission::{BundleRefusal, BUNDLE_SIGNATURE_DOMAIN, BUNDLE_SIGNATURE_SCHEMA};
 use crate::crypto::domain_separated_sign;
 #[cfg(unix)]
 use crate::crypto::encode_signing_key_did;
-use crate::stage_cmd::bundle_cid;
+use crate::stage_cmd::{bundle_cid, staged_bundle};
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -615,7 +619,14 @@ pub struct SignedBundle {
     pub signer_did: String,
     pub fingerprint: String,
     pub signature_file: PathBuf,
+    /// The entrypoint carries its own signed record, so no `record.json` was
+    /// written.
+    pub record_inside: bool,
 }
+
+/// What `elastos sign-bundle` prints when [`SignedBundle::record_inside`].
+pub const RECORD_INSIDE_LINE: &str =
+    "This app already carries its signed record inside, so no record.json was added.";
 
 /// Why `sign_bundle` wrote nothing.
 #[derive(Debug)]
@@ -628,6 +639,8 @@ pub enum SignBundleError {
     Key(anyhow::Error),
     /// The signature file could not be written.
     Io(std::io::Error),
+    /// The bundle's `elastos.module.v1` record was refused or not made.
+    Record(String),
 }
 
 impl std::fmt::Display for SignBundleError {
@@ -642,6 +655,7 @@ impl std::fmt::Display for SignBundleError {
             Self::Walk(error) => write!(formatter, "{error}"),
             Self::Key(error) => write!(formatter, "{error}"),
             Self::Io(error) => write!(formatter, "{error}"),
+            Self::Record(why) => write!(formatter, "{why}"),
         }
     }
 }
@@ -652,7 +666,7 @@ impl std::error::Error for SignBundleError {
             Self::Walk(error) => Some(error),
             Self::Key(error) => Some(error.as_ref()),
             Self::Io(error) => Some(error),
-            Self::SignatureInsideBundle => None,
+            Self::SignatureInsideBundle | Self::Record(_) => None,
         }
     }
 }
@@ -692,10 +706,21 @@ pub fn sign_bundle(
     if signature_inside_bundle(folder, &signature_file) {
         return Err(SignBundleError::SignatureInsideBundle);
     }
-    let cid = bundle_cid(folder).map_err(SignBundleError::Walk)?;
+    let walked = staged_bundle(folder).map_err(SignBundleError::Walk)?;
     let key = open_publisher_key(data_dir).map_err(SignBundleError::Key)?;
+    // Every refusal of the record comes before its write; the CID then
+    // covers the record.
+    let record = module_record(&walked, &key)?;
+    let record_inside = matches!(record, RecordStep::Inside);
     #[cfg(unix)]
     save_public_key(data_dir, &key.signing_key().verifying_key()).map_err(SignBundleError::Key)?;
+    let cid = match record {
+        RecordStep::Write(record) => {
+            write_module_record(folder, &record).map_err(SignBundleError::Io)?;
+            bundle_cid(folder).map_err(SignBundleError::Walk)?
+        }
+        RecordStep::Keep | RecordStep::Inside => walked.cid().to_string(),
+    };
     let (signature, signer_did) =
         domain_separated_sign(key.signing_key(), BUNDLE_SIGNATURE_DOMAIN, cid.as_bytes());
     let bytes = serde_json::to_vec(&SignatureFile {
@@ -718,6 +743,7 @@ pub fn sign_bundle(
         signer_did,
         fingerprint: key.fingerprint().to_string(),
         signature_file,
+        record_inside,
     })
 }
 
@@ -730,6 +756,105 @@ pub fn sign_bundle_json(signed: &SignedBundle) -> anyhow::Result<String> {
         fingerprint: &signed.fingerprint,
         signature_file: &signature_file,
     })?)
+}
+
+/// Bundle file that carries the record `admit_module_record` reads.
+const MODULE_RECORD_FILE: &str = "record.json";
+
+enum RecordStep {
+    /// Not a component, or `record.json` already verifies for this key.
+    Keep,
+    Write(Vec<u8>),
+    /// The entrypoint carries its record in a custom section.
+    Inside,
+}
+
+/// The `elastos.module.v1` record step for a bundle. A record that does not
+/// verify for this key is refused, so the bundle is not signed with it. A
+/// record made here pins no dependencies.
+fn module_record(
+    bundle: &CheckedBundle,
+    key: &PublisherKey,
+) -> Result<RecordStep, SignBundleError> {
+    use elastos_module_record as record;
+    let Some(manifest) = bundle
+        .entry("capsule.json")
+        .and_then(|bytes| crate::bundle_admission::ordinary_manifest(bytes).ok())
+        .filter(|manifest| manifest.is_component_capsule())
+    else {
+        return Ok(RecordStep::Keep);
+    };
+    let Some(module) = bundle.entry(&manifest.entrypoint) else {
+        return Ok(RecordStep::Keep);
+    };
+    if record_is_inside(module, bundle.entry(MODULE_RECORD_FILE), key.did())? {
+        return Ok(RecordStep::Inside);
+    }
+    if let Some(existing) = bundle.entry(MODULE_RECORD_FILE) {
+        let verified = record::verify_module_record(existing, module, &[], &[key.did()]);
+        if let Err(error) = verified {
+            let why = error.text();
+            return Err(SignBundleError::Record(format!(
+                "{MODULE_RECORD_FILE} in the bundle does not verify for this publisher key: {why}"
+            )));
+        }
+        return Ok(RecordStep::Keep);
+    }
+    let made = |error: record::ModuleRecordError| {
+        let why = error.text();
+        SignBundleError::Record(format!("the module record cannot be made: {why}"))
+    };
+    let payload = record::canonical_payload_for_module(&manifest.name, key.did(), module, &[])
+        .map_err(made)?;
+    let (signature, did) = domain_separated_sign(key.signing_key(), record::DOMAIN, &payload);
+    let module_sha256 = record::encode_lower_hex(&record::content_sha256(module));
+    record::canonical_record_bytes(&manifest.name, &did, &module_sha256, &[], &signature)
+        .map(RecordStep::Write)
+        .map_err(made)
+}
+
+/// Whether `module` carries its own record. Home takes that record out before
+/// it hashes the module, so a `record.json` over the whole file would make it
+/// refuse the app. The record inside must be this key's, and a `record.json`
+/// beside it must be the same bytes. The parts it pins are Home's to check:
+/// `DependencyListMismatch` comes only after creator, signature and hash hold.
+fn record_is_inside(
+    module: &[u8],
+    sidecar: Option<&[u8]>,
+    did: &str,
+) -> Result<bool, SignBundleError> {
+    use elastos_module_record::{
+        module_record_sections, split_module_record, verify_signed_wasm, ModuleRecordError,
+    };
+    let refused = |error: ModuleRecordError| {
+        let why = error.text();
+        SignBundleError::Record(format!(
+            "the signed record inside the app does not verify for this publisher key: {why}"
+        ))
+    };
+    if !module.starts_with(b"\0asm") || module_record_sections(module).map_err(refused)? == 0 {
+        return Ok(false);
+    }
+    match verify_signed_wasm(module, &[], &[did]) {
+        Ok(_) | Err(ModuleRecordError::DependencyListMismatch) => {}
+        Err(error) => return Err(refused(error)),
+    }
+    let (_, inside) = split_module_record(module).map_err(refused)?;
+    if sidecar.is_some_and(|sidecar| sidecar != inside) {
+        return Err(SignBundleError::Record(format!(
+            "{MODULE_RECORD_FILE} differs from the signed record inside the app"
+        )));
+    }
+    Ok(true)
+}
+
+/// `create_new` refuses a file or link already at the name.
+fn write_module_record(folder: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(folder.join(MODULE_RECORD_FILE))?;
+    std::io::Write::write_all(&mut file, bytes)
 }
 
 /// Where [`sign_bundle`] puts the signature when it is not told.
@@ -1416,6 +1541,147 @@ mod tests {
         verifier
     }
 
+    /// WIRE-U17: a component bundle gets a record this key signed. A record
+    /// from another key stops `sign_bundle` before it writes anything.
+    /// Deleting the `verify_module_record` call in `module_record` fails the
+    /// refusal half; deleting the record write fails the control half.
+    #[test]
+    fn sign_bundle_refuses_a_module_record_from_another_key() {
+        use elastos_module_record::verify_module_record;
+        use std::fs;
+
+        let manifest = include_str!("../../../../capsules/documents/capsule.json");
+        let parsed: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
+        assert!(parsed.is_component_capsule());
+        let component = |dir: &Path| {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("capsule.json"), manifest).unwrap();
+            let entry = dir.join(&parsed.entrypoint);
+            fs::write(&entry, b"fixture").unwrap();
+            (entry, dir.join(MODULE_RECORD_FILE))
+        };
+        let tempdir = || tempfile::tempdir().unwrap();
+        let (data, other, work) = (tempdir(), tempdir(), tempdir());
+        let (mine, theirs) = (work.path().join("mine"), work.path().join("theirs"));
+        let (entry, record) = component(&mine);
+        let (_, their_record) = component(&theirs);
+        let their_out = work.path().join("theirs.sig.json");
+        sign_bundle(other.path(), &theirs, Some(&their_out)).unwrap();
+        let foreign = fs::read(&their_record).unwrap();
+        fs::write(&record, &foreign).unwrap();
+        let out = work.path().join("mine.sig.json");
+        let error = sign_bundle(data.path(), &mine, Some(&out)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "record.json in the bundle does not verify for this publisher key: untrusted creator"
+        );
+        assert!(!out.exists());
+        assert_eq!(fs::read(&record).unwrap(), foreign);
+
+        fs::remove_file(&record).unwrap();
+        let signed = sign_bundle(data.path(), &mine, Some(&out)).unwrap();
+        let (record, wasm) = (fs::read(&record).unwrap(), fs::read(&entry).unwrap());
+        let did = signed.signer_did.as_str();
+        let verified = verify_module_record(&record, &wasm, &[], &[did]).unwrap();
+        assert_eq!(verified.name, "documents");
+        assert_eq!(signed.cid, bundle_cid(&mine).unwrap());
+    }
+
+    /// An app that carries its record inside gets no `record.json`, with or
+    /// without pinned parts. Deleting the `record_is_inside` call fails the
+    /// first half; accepting its other errors fails the refusals.
+    #[test]
+    fn sign_bundle_leaves_an_app_with_a_record_inside_alone() {
+        use elastos_module_record as record;
+        use std::fs;
+        use wasm_encoder::{Encode, Section};
+
+        let manifest = include_str!("../../../../capsules/documents/capsule.json");
+        let parsed: elastos_common::CapsuleManifest = serde_json::from_str(manifest).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let bare = b"\0asm\x0d\0\x01\0".to_vec();
+        // The bytes a build signs into the app, by the key in `home`.
+        let signed_app = |home: &Path, parts: &[record::ModuleDependency<'_>]| {
+            let key = open_publisher_key(home).unwrap();
+            let name = "documents";
+            let payload =
+                record::canonical_payload_for_module(name, key.did(), &bare, parts).unwrap();
+            let (signature, did) =
+                domain_separated_sign(key.signing_key(), record::DOMAIN, &payload);
+            let hash = |bytes: &[u8]| record::encode_lower_hex(&record::content_sha256(bytes));
+            let hashes: Vec<_> = parts.iter().map(|part| hash(part.bytes)).collect();
+            let pins: Vec<_> = parts
+                .iter()
+                .zip(&hashes)
+                .map(|(part, sha256)| record::DependencyPin {
+                    name: part.name,
+                    sha256,
+                })
+                .collect();
+            let bytes = record::canonical_record_bytes(name, &did, &hash(&bare), &pins, &signature)
+                .unwrap();
+            let section = wasm_encoder::CustomSection {
+                name: record::SCHEMA.into(),
+                data: bytes.as_slice().into(),
+            };
+            let mut app = bare.clone();
+            app.push(section.id());
+            section.encode(&mut app);
+            (app, bytes)
+        };
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("app");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("capsule.json"), manifest).unwrap();
+        let (entry, beside) = (folder.join(&parsed.entrypoint), folder.join("record.json"));
+        let out = work.path().join("app.sig.json");
+        let sign = || sign_bundle(data.path(), &folder, Some(&out));
+
+        let part = record::ModuleDependency {
+            name: "part",
+            bytes: b"part",
+        };
+        let (plain, inside) = signed_app(data.path(), &[]);
+        for app in [&plain, &signed_app(data.path(), &[part]).0] {
+            fs::write(&entry, app).unwrap();
+            let signed = sign().unwrap();
+            assert!(signed.record_inside);
+            assert!(!beside.exists());
+            assert_eq!(signed.cid, bundle_cid(&folder).unwrap());
+        }
+
+        // The same bytes beside the app stay. Any other record stops signing.
+        fs::write(&entry, &plain).unwrap();
+        fs::write(&beside, &inside).unwrap();
+        assert!(sign().unwrap().record_inside);
+        fs::write(&beside, b"{}").unwrap();
+        fs::remove_file(&out).unwrap();
+        let refusal = |why: &str| {
+            assert_eq!(sign().unwrap_err().to_string(), why);
+            assert!(!out.exists());
+        };
+        refusal("record.json differs from the signed record inside the app");
+        fs::remove_file(&beside).unwrap();
+        let mut edited = plain.clone();
+        edited.extend([0, 2, 1, b'x']);
+        let doubled = [&plain[..], &plain[bare.len()..]].concat();
+        for (app, why) in [
+            (signed_app(other.path(), &[]).0, "untrusted creator"),
+            (edited, record::ModuleRecordError::ModuleHashMismatch.text()),
+            (
+                doubled,
+                record::ModuleRecordError::DuplicateRecordSection.text(),
+            ),
+        ] {
+            fs::write(&entry, app).unwrap();
+            refusal(&format!(
+                "the signed record inside the app does not verify for this publisher key: {why}"
+            ));
+            assert!(!beside.exists());
+        }
+    }
+
     #[test]
     fn sign_bundle_output_passes_the_existing_check() {
         let data = tempfile::tempdir().unwrap();
@@ -1426,6 +1692,8 @@ mod tests {
         let signed = sign_bundle(data.path(), &folder, Some(&out)).unwrap();
         assert_eq!(signed.signature_file, out);
         assert!(!out.starts_with(&folder));
+        // A web projection is not a component: its files stay as they were.
+        assert!(!folder.join(MODULE_RECORD_FILE).exists());
         assert_eq!(mode_of(&out), 0o644);
         let sign = function_source("sign_bundle");
         assert!(

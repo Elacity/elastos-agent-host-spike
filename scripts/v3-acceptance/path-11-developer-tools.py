@@ -37,8 +37,8 @@ with Case("CC-1", "CC-2", "KIT-1") as case:
         took = time.monotonic() - began
         assert took < 600, f"the journey took {took:.0f} s; the limit is 10 minutes"
         if not app_journey.record_refusal(program, project, home.data):
-            raise NotConnected(f"create, build, sign, preview and use work in {took:.0f} s; an app with a changed "
-                               "built-in record cannot be tried, because this program builds none (KIT-2)")
+            raise NotConnected(f"create, build, sign, preview and use work in {took:.0f} s; an app whose "
+                               "built-in record was changed cannot be tried, because this program builds none (KIT-2)")
         proven(f"with only the installed program, a new app was created, built, signed, previewed, installed and used "
                f"in {took:.0f} s; the preview refused an unsigned app, a changed app, another person's app and an app "
                "with a changed record")

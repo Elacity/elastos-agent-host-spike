@@ -246,8 +246,15 @@ fn pinned_component_cli_refuses_unstaged_folder() {
 #[cfg(unix)]
 fn trusted_home(key: &SigningKey) -> (tempfile::TempDir, std::path::PathBuf) {
     let home = tempfile::tempdir().unwrap();
-    assert_isolated_home(home.path());
-    let configured = command(home.path(), &["config", "set", "dev_mode", "false"]);
+    let data_dir = trust_key(home.path(), &key.verifying_key().to_bytes());
+    (home, data_dir)
+}
+
+/// Make `home` trust `key` and return the data directory its CLI uses.
+#[cfg(unix)]
+fn trust_key(home: &Path, key: &[u8; 32]) -> std::path::PathBuf {
+    assert_isolated_home(home);
+    let configured = command(home, &["config", "set", "dev_mode", "false"]);
     assert!(configured.status.success(), "{}", text(&configured));
     let configured = String::from_utf8(configured.stdout).unwrap();
     let config_path = configured
@@ -255,15 +262,116 @@ fn trusted_home(key: &SigningKey) -> (tempfile::TempDir, std::path::PathBuf) {
         .strip_prefix("Set dev_mode in ")
         .unwrap()
         .to_owned();
-    let key_hex = hex::encode(key.verifying_key().to_bytes());
+    let key_hex = hex::encode(key);
     fs::OpenOptions::new()
         .append(true)
         .open(&config_path)
         .unwrap()
         .write_all(format!("trusted_keys = [\"{key_hex}\"]\n").as_bytes())
         .unwrap();
-    let data_dir = Path::new(&config_path).parent().unwrap().to_path_buf();
-    (home, data_dir)
+    Path::new(&config_path).parent().unwrap().to_path_buf()
+}
+
+/// WIRE-U17: `sign-bundle` gives a component bundle a signed
+/// `elastos.module.v1` `record.json` before it signs the CID. The record
+/// verifies for the publisher key, and a Home that trusts that key stages and
+/// runs the bundle. A second `sign-bundle` keeps the record and the CID.
+#[cfg(unix)]
+#[test]
+fn sign_bundle_writes_a_module_record_the_home_admits() {
+    use ed25519_dalek::{Signature, VerifyingKey};
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let bundle = folder(home, MANIFEST);
+    let sign = |out: &Path| -> serde_json::Value {
+        let (source, out) = (bundle.to_str().unwrap(), out.to_str().unwrap());
+        let signed = command(home, &["sign-bundle", source, "--out", out]);
+        assert!(signed.status.success(), "{}", text(&signed));
+        serde_json::from_slice(&signed.stdout).unwrap()
+    };
+    let signature = home.join("my-app.sig.json");
+    let signed = sign(&signature);
+    let record = bundle.join("record.json");
+    assert!(record.is_file(), "sign-bundle wrote no record.json");
+    let did = signed["signer_did"].as_str().unwrap();
+    let written = fs::read_to_string(&record).unwrap();
+    let fields: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let module = fs::read(bundle.join("my-app.component.wasm")).unwrap();
+    let module_sha256 = hex::encode(Sha256::digest(&module));
+    assert_eq!(fields["schema"], "elastos.module.v1");
+    assert_eq!(fields["name"], "cli-component");
+    assert_eq!(fields["creator_did"], did);
+    assert_eq!(fields["module_sha256"], module_sha256);
+    assert_eq!(fields["dependencies"], serde_json::json!([]));
+    // The signed payload is the record without its last field, `signature`.
+    let (payload, _) = written.rsplit_once(",\"signature\":").unwrap();
+    let mut digest = Sha256::new();
+    digest.update(b"elastos.module.v1\0");
+    digest.update(format!("{payload}}}").as_bytes());
+    let multibase = did.strip_prefix("did:key:z").unwrap();
+    let did_bytes = bs58::decode(multibase).into_vec().unwrap();
+    let key: [u8; 32] = did_bytes[2..].try_into().unwrap();
+    let signature_hex = fields["signature"].as_str().unwrap();
+    let signature_bytes = hex::decode(signature_hex).unwrap();
+    let record_signature = Signature::from_slice(&signature_bytes).unwrap();
+    let verifying = VerifyingKey::from_bytes(&key).unwrap();
+    let checked = verifying.verify_strict(&digest.finalize(), &record_signature);
+    assert!(checked.is_ok(), "the record signature does not verify");
+    trust_key(home, &key);
+    let staged = command(
+        home,
+        &[
+            "stage-bundle",
+            bundle.to_str().unwrap(),
+            "--signature",
+            signature.to_str().unwrap(),
+        ],
+    );
+    assert!(staged.status.success(), "{}", text(&staged));
+    let staged: serde_json::Value = serde_json::from_slice(&staged.stdout).unwrap();
+    let cid = signed["cid"].as_str().unwrap();
+    assert_eq!(staged["cid"].as_str(), Some(cid));
+    assert_ran(home, cid, "cli-component");
+    let again = sign(&home.join("again.sig.json"));
+    assert_eq!(again["cid"].as_str(), Some(cid));
+
+    // The same app with that record inside it: no second record, and the Home
+    // still stages and runs it. Home takes the inside record out before it
+    // hashes the module, so what is left must be the module it was made for.
+    let mut inside = module.clone();
+    let name = b"elastos.module.v1";
+    let uleb = |mut value: usize| {
+        let mut bytes = Vec::new();
+        while value >= 0x80 {
+            bytes.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
+        bytes
+    };
+    let section = [&uleb(name.len())[..], name, written.as_bytes()].concat();
+    inside.push(0);
+    inside.extend(uleb(section.len()));
+    inside.extend(section);
+    let checked = elastos_module_record::verify_signed_wasm(&inside, &[], &[did]);
+    assert!(checked.is_ok(), "{checked:?}");
+    fs::write(bundle.join("my-app.component.wasm"), &inside).unwrap();
+    fs::remove_file(&record).unwrap();
+    let signature = home.join("inside.sig.json");
+    let (source, out) = (bundle.to_str().unwrap(), signature.to_str().unwrap());
+    let signed = command(home, &["sign-bundle", source, "--out", out]);
+    assert!(signed.status.success(), "{}", text(&signed));
+    assert!(!record.exists(), "sign-bundle wrote a second record");
+    assert!(
+        text(&signed).contains("already carries its signed record inside"),
+        "{}",
+        text(&signed)
+    );
+    let staged = command(home, &["stage-bundle", source, "--signature", out]);
+    assert!(staged.status.success(), "{}", text(&staged));
+    let staged: serde_json::Value = serde_json::from_slice(&staged.stdout).unwrap();
+    assert_ran(home, staged["cid"].as_str().unwrap(), "cli-component");
 }
 
 #[cfg(unix)]

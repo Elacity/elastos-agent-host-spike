@@ -23,6 +23,9 @@ pub fn run_sign(folder: PathBuf, out: Option<PathBuf>, json: bool) -> anyhow::Re
     require_built(&folder)?;
     let data_dir = publisher_key::publisher_key_data_dir()?;
     let signed = publisher_key::sign_bundle(&data_dir, &folder, out.as_deref())?;
+    if signed.record_inside {
+        eprintln!("{}", publisher_key::RECORD_INSIDE_LINE);
+    }
     if json {
         println!("{}", publisher_key::sign_bundle_json(&signed)?);
         return Ok(());
