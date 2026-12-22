@@ -413,7 +413,6 @@ fn load_inspect_action_records_skipping_unreadable(
     Ok(records)
 }
 
-#[cfg(unix)]
 pub(super) fn load_agent_plan_records(
     data_dir: &Path,
 ) -> anyhow::Result<Vec<InspectActionRequestRecord>> {
