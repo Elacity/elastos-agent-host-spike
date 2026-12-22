@@ -113,6 +113,9 @@ async fn send(io: &mut (impl AsyncWrite + Unpin), frame: &[u8], end: Instant) ->
     Ok(())
 }
 
+/// A worker that reads, but slower than this, holds Home's memory: it ends.
+const UNREAD: Duration = Duration::from_secs(30);
+
 enum Outgoing {
     Reply(HomeReply),
     Message(Vec<u8>),
@@ -135,7 +138,8 @@ struct Pump {
     bus: WorkerBus,
     jobs: FuturesUnordered<Job>,
     inbox: Assembly,
-    out: VecDeque<Outgoing>,
+    /// Each with the time by which the worker must have read it.
+    out: VecDeque<(Outgoing, Instant)>,
     /// How much of the first message in `out` is framed, and how much of it
     /// the worker has once `frame` is dropped unwritten.
     framed: usize,
@@ -189,16 +193,16 @@ impl Pump {
             event = self.bus.next_event(), if self.out.is_empty() => Outgoing::Message(event),
             else => std::future::pending().await,
         };
-        self.out.push_back(next);
+        self.out.push_back((next, Instant::now() + UNREAD));
         Ok(())
     }
 
     /// The bytes to write now. An empty slice asks for a flush.
     fn writing(&mut self) -> Option<&[u8]> {
         if self.frame.is_empty() {
-            let message = self.out.front()?;
+            let (message, by) = self.out.front()?;
             self.frame = next_frame(message.bytes(), &mut self.framed);
-            self.until = Some(Instant::now() + 5 * SECOND);
+            self.until = Some((Instant::now() + 5 * SECOND).min(*by));
         }
         Some(&self.frame[self.written..])
     }
@@ -208,35 +212,31 @@ impl Pump {
         self.written = 0;
         self.until = None;
         self.sent = self.framed;
-        if self.sent == self.out.front().map_or(0, |m| m.bytes().len()) {
+        if self.sent == self.out.front().map_or(0, |(m, _)| m.bytes().len()) {
             self.out.pop_front();
             self.framed = 0;
             self.sent = 0;
         }
     }
 
-    /// End every call. Returns what must precede Stop on the pipe: the rest of
-    /// a frame the worker has begun to read, then events accepted before the
-    /// stop, the one waiting here first. An answer cut off between frames
-    /// leaves no place for events.
+    /// End every call. Returns what goes out ahead of Stop, in one line: the
+    /// rest of a message the worker has begun to read, then every input Home
+    /// has accepted. An answer the worker has seen nothing of is dropped.
     fn close(&mut self) -> Vec<u8> {
         let mut last = Vec::new();
-        let waiting = match self.out.front() {
-            Some(Outgoing::Message(event)) => Some(event),
-            _ => None,
-        };
-        if self.written > 0 || waiting.is_some() {
+        let begun = self.written > 0 || self.sent > 0;
+        if let Some((first, _)) = self
+            .out
+            .front()
+            .filter(|(first, _)| begun || matches!(first, Outgoing::Message(_)))
+        {
             last.extend_from_slice(&self.frame[self.written..]);
-            self.sent = self.framed;
-        }
-        while let Some(event) = waiting.filter(|event| self.sent < event.len()) {
-            last.extend(next_frame(event, &mut self.sent));
-        }
-        let whole = self.out.front().map_or(0, |m| m.bytes().len());
-        if self.sent == 0 || self.sent == whole {
-            for event in self.bus.queued_events() {
-                append_frames(&mut last, &event);
+            while self.framed < first.bytes().len() {
+                last.extend(next_frame(first.bytes(), &mut self.framed));
             }
+        }
+        for event in self.bus.queued_events() {
+            append_frames(&mut last, &event);
         }
         self.jobs = FuturesUnordered::new();
         self.out.clear();

@@ -238,10 +238,21 @@ async fn a_v1_guest_uses_home_across_the_two_ends() {
     }
 }
 
-fn home(state: ComponentState) -> (WorkerBus, mpsc::UnboundedSender<Event>, watch::Sender<u64>) {
+type Home = (WorkerBus, mpsc::UnboundedSender<Event>, watch::Sender<u64>);
+
+fn home(state: ComponentState) -> Home {
+    home_of(true, state)
+}
+
+fn home_of(v2: bool, state: ComponentState) -> Home {
+    home_with(Arc::default(), v2, state)
+}
+
+fn home_with(share: Arc<Share>, v2: bool, state: ComponentState) -> Home {
     let (sender, receiver) = mpsc::unbounded_channel();
     let revoked = watch::Sender::new(0);
-    let bus = WorkerBus::new(state, receiver, revoked.subscribe());
+    let manifest = manifest(v2);
+    let bus = WorkerBus::new(state, &manifest, share, receiver, revoked.subscribe());
     (bus, sender, revoked)
 }
 
@@ -293,15 +304,31 @@ async fn home_refuses_what_a_hostile_worker_claims() {
     assert_eq!(why(&answer), Refusal::Denied);
     let (answer, _) = asked(&mut bus, 2, read(None), br#"{"max_bytes":16}"#).await;
     assert_eq!(why(&answer), Refusal::Denied);
-    let (answer, _) = asked(&mut bus, 3, Ask::Line {}, b"{}").await;
+    let (mut bus, _events, _revoked) = home_of(false, state());
+    let (answer, _) = asked(&mut bus, 1, Ask::Line {}, b"{}").await;
     assert_eq!(why(&answer), Refusal::Unavailable);
 
-    let mut sealed = state();
-    sealed.sealed = true;
-    let (mut bus, _events, _revoked) = home(sealed);
-    for (id, ask) in [(1, picture()), (2, read(Some("g"))), (3, Ask::Line {})] {
-        let (answer, _) = asked(&mut bus, id, ask, br#"{"max_bytes":16}"#).await;
+    for (v2, ask) in [
+        (true, picture()),
+        (true, read(Some("g"))),
+        (false, Ask::Line {}),
+    ] {
+        let mut sealed = state();
+        sealed.sealed = true;
+        let (mut bus, _events, _revoked) = home_of(v2, sealed);
+        let (answer, _) = asked(&mut bus, 1, ask, br#"{"max_bytes":16}"#).await;
         assert_eq!(why(&answer), Refusal::Denied);
+    }
+
+    // The other bus's calls are a breach. A v1 line would pass by the grants.
+    for (v2, ask) in [
+        (true, Ask::Line {}),
+        (false, picture()),
+        (false, read(Some("g"))),
+    ] {
+        let (mut bus, _events, _revoked) = home_of(v2, state());
+        let message = pack(&FromWorker::Ask { id: 1, ask }, b"{}").unwrap();
+        assert!(bus.receive(message).is_err());
     }
 
     // A protocol breach ends the process: a call id used twice, and a
@@ -325,12 +352,116 @@ async fn home_refuses_what_a_hostile_worker_claims() {
     assert!(bus.receive(message).is_err());
 }
 
+/// The largest read takes the whole budget, and an old-style answer carries it
+/// in base64. Both pass between the two ends as they do in one process.
+#[tokio::test]
+async fn the_largest_read_reaches_the_bridge() {
+    let largest = crate::providers::bus2_stream::HOST_MAX_READ_BYTES;
+    let note = "localhost://Users/self/large.bin";
+    let mut state = state();
+    state.grants.lock().unwrap().hold("g", note, "read");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    state.async_hostcall = Some(Arc::new(move |_, _, _| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Err("seen".to_string()) })
+    }));
+    let mut old = self::state();
+    old.hostcall = Some(Arc::new(move |_, _, _| {
+        Ok("A".repeat(largest.div_ceil(3) * 4))
+    }));
+    let (mut bus, _events, _revoked) = home(state);
+    let read = Ask::Invoke {
+        resource: note.into(),
+        operation: "read".into(),
+        grant: Some("g".into()),
+        streamed: false,
+    };
+    let params = json!({ "max_bytes": largest }).to_string();
+    let (answer, _) = asked(&mut bus, 1, read, params.as_bytes()).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "{answer:?}");
+    let (mut bus, _events, _revoked) = home_of(false, old);
+    let (answer, bytes) = asked(&mut bus, 1, Ask::Line {}, b"{}").await;
+    assert!(matches!(answer, Answer::Line {}), "{answer:?}");
+    assert_eq!(bytes.len(), largest.div_ceil(3) * 4);
+}
+
+/// One person's apps share one room for answers that nobody has read. Another
+/// person's app is not touched, and a read answer gives its room back.
+#[tokio::test]
+async fn unread_answers_are_counted_for_each_person() {
+    const LARGE: usize = 20 * 1024 * 1024;
+    let host = HostState::new();
+    let (person, other) = (host.share(Some("person".into())), host.share(None));
+    assert!(Arc::ptr_eq(&person, &host.share(Some("person".into()))));
+    assert!(!Arc::ptr_eq(&person, &other));
+    let ask = |share: &Arc<Share>| {
+        let mut state = state();
+        state.hostcall = Some(Arc::new(|_, _, _| Ok("A".repeat(LARGE))));
+        let (mut bus, _events, _revoked) = home_with(share.clone(), false, state);
+        let ask = Ask::<Block>::Line {};
+        let message = pack(&FromWorker::Ask { id: 1, ask }, b"{}").unwrap();
+        bus.receive(message).unwrap().expect("a call")
+    };
+    let mut unread = vec![];
+    for _ in 0..3 {
+        unread.push(ask(&person).await);
+        assert!(unread.last().unwrap().message.len() > LARGE);
+    }
+    let refused = ask(&person).await.message;
+    assert!(refused.len() <= SHORT);
+    let (FromHome::Answer { answer, .. }, _) = unpack(refused).unwrap() else {
+        panic!("not an answer");
+    };
+    assert_eq!(why(&answer), Refusal::Unavailable);
+    assert!(ask(&other).await.message.len() > LARGE);
+    unread.pop();
+    assert!(ask(&person).await.message.len() > LARGE);
+}
+
+/// A bridge call that does not return keeps its thread, whatever becomes of the
+/// app. One person can hold only so many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_v1_calls_are_limited_for_each_person_also_after_their_app_ended() {
+    let share = Arc::<Share>::default();
+    let gate = Arc::new(std::sync::RwLock::new(()));
+    let shut = gate.write().unwrap();
+    let ask = || {
+        let mut state = state();
+        let gate = gate.clone();
+        state.hostcall = Some(Arc::new(move |_, _, _| {
+            drop(gate.read());
+            Ok(String::new())
+        }));
+        let (mut bus, _events, _revoked) = home_with(share.clone(), false, state);
+        let ask = Ask::<Block>::Line {};
+        let message = pack(&FromWorker::Ask { id: 1, ask }, b"{}").unwrap();
+        bus.receive(message).unwrap().expect("a call")
+    };
+    for _ in 0..OPEN_LINES {
+        let mut call = ask();
+        let waiting = std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx)));
+        assert!(waiting.await.is_pending());
+        // The app ends here. Its thread waits on.
+    }
+    let (FromHome::Answer { answer, .. }, _) = unpack(ask().await.message).unwrap() else {
+        panic!("not an answer");
+    };
+    assert_eq!(why(&answer), Refusal::Unavailable);
+    drop(shut);
+    within(async {
+        while share.lines.available_permits() < OPEN_LINES {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
 /// A v1 answer may be large and has no read hold, so it is counted: a worker
 /// that never reads one cannot ask for a third.
 #[tokio::test]
 async fn a_v1_worker_cannot_collect_unread_answers() {
-    let state = state();
-    let (mut bus, _events, _revoked) = home(state);
+    let (mut bus, _events, _revoked) = home_of(false, state());
     let mut ask = |id| {
         let ask = Ask::<Block>::Line {};
         bus.receive(pack(&FromWorker::Ask { id, ask }, b"{}").unwrap())

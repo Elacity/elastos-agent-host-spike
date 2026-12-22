@@ -740,9 +740,22 @@ pub struct HostState {
     frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
     /// Moves on every revoke-all, so each worker ends its open streams too.
     revoked_all: watch::Sender<u64>,
+    /// What the workers of each person's apps may hold here, all together.
+    shares: Mutex<HashMap<Option<String>, std::sync::Weak<app_bus::Share>>>,
 }
 
 impl HostState {
+    fn share(&self, person: Option<String>) -> Arc<app_bus::Share> {
+        let mut shares = self.shares.lock().expect("shares");
+        shares.retain(|_, share| share.strong_count() > 0);
+        if let Some(share) = shares.get(&person).and_then(std::sync::Weak::upgrade) {
+            return share;
+        }
+        let share = Arc::default();
+        shares.insert(person, Arc::downgrade(&share));
+        share
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -3610,10 +3623,11 @@ impl ResidentLifecycle for ComponentProvider {
             entry.starting = true;
             let (sender, receiver) = mpsc::unbounded_channel();
             Self::queue_launch(entry, &sender);
+            let share = self.host_state.share(principal_id.clone());
             let state = self.activation_state(entry, &handle.id, principal_id, &sender);
             entry.events = Some(sender);
             let revoked_all = self.host_state.revoked_all.subscribe();
-            let bus = app_bus::WorkerBus::new(state, receiver, revoked_all);
+            let bus = app_bus::WorkerBus::new(state, &entry.manifest, share, receiver, revoked_all);
             drop(entries);
             let _ = send.send((order, reply, bus));
             let ready = started.await.is_ok();

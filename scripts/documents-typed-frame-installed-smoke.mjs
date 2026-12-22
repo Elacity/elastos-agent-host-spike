@@ -26,7 +26,8 @@ const appWorkers = () => execFileSync("ps", ["-axwwo", "pid=,command="], { encod
   .filter(([, , command]) => process.platform === "darwin"
     ? existsSync(command) && sha(command) === workerDigest : command.endsWith(`/bin/${worker}`))
   .map(([, pid]) => Number(pid));
-// What Home's child Runtime, which runs the apps, records about Documents.
+// What Home's child Runtime, which runs the apps, records about Documents: one
+// row for each time it was opened, also for those that have ended.
 const recorded = async () => {
   const { api_url, attach_secret } = JSON.parse(readFileSync(join(data, "home-runtime-coords.json"), "utf8"));
   const attached = await fetch(new URL("/api/auth/attach", api_url), { method: "POST",
@@ -35,8 +36,7 @@ const recorded = async () => {
   const listed = await fetch(new URL("/api/capsules", api_url), {
     headers: { authorization: `Bearer ${(await attached.json()).token}` } });
   assert.equal(listed.status, 200);
-  return (await listed.json()).capsules.filter(app => app.name === "documents")
-    .map(app => `${app.status}: ${app.cause ?? "-"}`).sort();
+  return (await listed.json()).capsules.filter(app => app.name === "documents");
 };
 const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch(productSmokeLaunchOptions());
@@ -317,10 +317,14 @@ try {
     assert.equal(both.length, 2, "each person's Documents has a process");
     const lost = ownersWorker[0];
     assert(both.includes(lost), "the owner's Documents kept its process");
+    const open = (await recorded()).filter(app => app.status === "running").map(app => app.id);
+    assert.equal(open.length, 2, "two Documents are running");
+    const outcomes = async () => (await recorded()).filter(app => open.includes(app.id))
+      .map(app => `${app.status}: ${app.cause ?? "-"}`).sort();
     process.kill(lost, "SIGKILL");
     const ended = ["failed: abnormal worker exit", "running: -"];
-    for (let tries = 0; tries < 100 && String(await recorded()) !== String(ended); tries++) await page.waitForTimeout(100);
-    assert.deepEqual(await recorded(), ended, "Home records why the owner's Documents ended");
+    for (let tries = 0; tries < 100 && String(await outcomes()) !== String(ended); tries++) await page.waitForTimeout(100);
+    assert.deepEqual(await outcomes(), ended, "Home records why the owner's Documents ended");
     assert.deepEqual((await readFrame()).nodes, []);
     const kept = both.filter(pid => pid !== lost);
     assert.deepEqual(appWorkers(), kept);

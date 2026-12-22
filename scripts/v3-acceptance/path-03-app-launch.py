@@ -106,7 +106,10 @@ with Case("CORE-3") as case:
             return reply.json["nodes"] == []
 
         assert home.until(ended, 60), "the app whose worker was killed still shows its screen"
+        assert home.until(lambda: recorded(home, first)[0] != "running", 60), "Home still calls the lost app running"
         assert recorded(home, first) == ("failed", "abnormal worker exit"), "Home does not record how the app ended"
+        refused = home.post("/api/apps/home/frame/press", {"app": first, "action": "increment", "revision": 2})
+        assert (refused.status, refused.text) == (409, "the app is not running"), f"a press on it answered {refused}"
         assert recorded(home, second)[0] == "running", "the other app ended too"
         # The other app is alive: its guest answers one more press.
         press(second, screen, "Presses: 2")
