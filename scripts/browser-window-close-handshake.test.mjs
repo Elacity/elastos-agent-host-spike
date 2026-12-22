@@ -997,6 +997,7 @@ function homeLaunchHarness() {
     document: {
       createElement: () => ({ setAttribute() {}, remove() { notices.delete(this); } }),
       body: { appendChild: node => notices.add(node) },
+      getElementById: id => id === "home-launch-progress" ? { appendChild: node => notices.add(node) } : null,
     },
     window: {
       location: { origin: "http://localhost" },
@@ -1012,7 +1013,7 @@ function homeLaunchHarness() {
     ...["openTarget", "launchActionKey", "normalizedLaunchQuery", "launchBrowserTargetWindow",
       "createBrowserTargetWindow", "launchDidFail", "launchFailureError",
       "renderTargetLaunchError"].map(name => extractFunction(homeShellWindowsSource, name)),
-    'function requireWindowHooks() { return { launchTarget: (target, query) => requestHome("home:launch-target", { target, query }) }; }',
+    'function requireWindowHooks() { return { launchTarget: (target, query, options) => requestHome("home:launch-target", { target, query }, options) }; }',
   ].join("\n"), context);
   const open = () => context.openTarget("documents", { query: { uri: "note.md" } });
   const advance = async ms => {
@@ -1062,7 +1063,83 @@ test("a lost launch reply, Home deadline or missing shell reply leaves the outco
     assert.deepEqual(h.shown, []);
     assert.equal(h.windows.length, 1);
     assert.equal(h.windows[0].headline, "Documents may be open");
-    assert.equal(h.windows[0].copy, "Home did not get a complete reply. Check your open apps before you try again.");
+    assert.equal(h.windows[0].copy, "It may still be opening. If it does not appear, try again.");
+    assert.equal(h.notices.size + h.timers.size + h.context.pendingRequests.size, 0);
+  }
+});
+
+test("a dropped or truncated Home POST reply reaches Documents as unconfirmed without replay", async () => {
+  const core = fs.readFileSync(new URL("../capsules/home/browser/shell-core.js", import.meta.url), "utf8");
+  for (const fault of ["drop", "truncated", "refused", "before fetch"]) {
+    const h = homeLaunchHarness();
+    const requests = [];
+    Object.assign(h.context, {
+      homeAuthorityToken: "fixture", OPAQUE_FRAME_TARGET: "*",
+      fetch: async (url, init) => {
+        requests.push([url, init.method, JSON.parse(init.body).target]);
+        if (fault === "drop") throw new TypeError("connection closed");
+        if (fault === "truncated") return new Response('{"target":"documents"');
+        return Response.json({ error: "Runtime refused this request." }, { status: 400 });
+      },
+    });
+    vm.runInContext([extractFunction(core, "fetchJson"),
+      extractFunction(homeShellHostSource, "replyToShellRequest")].join("\n"), h.context);
+    if (fault === "before fetch") {
+      h.context.targetTitle = () => "Library";
+      h.context.openTarget("library", { query: { mode: "attach" } });
+    } else h.open();
+    const { requestId, target, query } = h.posts[0];
+    const lost = fault === "drop" || fault === "truncated";
+    const event = { source: { postMessage(message) {
+      assert.equal(message.type, "home:shell-response");
+      assert.equal(message.status, fault === "refused" ? 400 : 0);
+      assert.equal(message.launchUnconfirmed === true, lost, fault);
+      assert.equal(h.context.settleRequest(message), true);
+    } } };
+    await assert.rejects(h.context.launchHomeTarget(target, query), error => {
+      if (fault === "before fetch") assert.equal(error.message, "Open a new Library picker from the receiving app.");
+      h.context.replyToShellRequest(event, requestId, null, error);
+      return true;
+    });
+    await tick();
+    assert.deepEqual(requests, fault === "before fetch" ? [] : [["/api/apps/home/launch", "POST", "documents"]]);
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.windows[0].headline, lost ? "Documents may be open" : `Could not open ${h.context.targetTitle()}`);
+    assert.equal(h.windows[0].copy, lost ? "It may still be opening. If it does not appear, try again."
+      : fault === "refused" ? "Runtime refused this request." : "The app did not start. Close this window and try again.");
+    assert.equal(h.timers.size + h.context.pendingRequests.size + h.context.pendingWindowLaunches.size, 0);
+  }
+});
+
+test("the unconfirmed flag applies only to a pending app open", async () => {
+  for (const [payload, flag] of [[{ target: "browser", renewHomeToken: "fixture" }, true],
+    [{ target: "documents" }, "true"]]) {
+    const h = homeLaunchHarness();
+    const result = h.context.requestHome("home:launch-target", payload);
+    h.context.settleRequest({ requestId: "0", error: "Home refused", launchUnconfirmed: flag });
+    await assert.rejects(result, { message: "Home refused", launchUnconfirmed: false });
+    assert.equal(h.timers.size + h.context.pendingRequests.size, 0);
+  }
+});
+
+test("Wallet preload stays silent while a visible Wallet launch shows progress", async () => {
+  const rail = fs.readFileSync(new URL("../capsules/home-gui/browser/shell-wallet-rail.js", import.meta.url), "utf8");
+  for (const preload of [true, false]) {
+    const h = homeLaunchHarness();
+    Object.assign(h.context, {
+      targetTitle: () => "Wallet", launching: false, frameReady: false, queuedChromeCommand: "",
+      errorBlock: null, frame: { classList: { remove() {} } }, playUiSound() {},
+    });
+    vm.runInContext([extractFunction(homeShellWindowsSource, "launchHomeTarget"),
+      extractFunction(rail, "mountWalletFrame")].join("\n"), h.context);
+    const mount = h.context.mountWalletFrame({ preload });
+    await h.advance(5_000);
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.posts[0].target, "wallet");
+    assert.deepEqual([...h.notices].map(node => node.textContent), preload ? [] : ["Wallet is still opening."]);
+    assert.deepEqual([...h.timers.values()], [315_000]);
+    h.context.settleRequest({ requestId: "0", error: "fixture stopped", status: 400 });
+    await mount;
     assert.equal(h.notices.size + h.timers.size + h.context.pendingRequests.size, 0);
   }
 });

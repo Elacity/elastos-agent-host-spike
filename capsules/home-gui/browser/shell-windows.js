@@ -411,8 +411,8 @@ export function iframeAllowForLaunch() {
   return COMMON_IFRAME_ALLOW.join("; ");
 }
 
-export async function launchHomeTarget(targetId, query = {}) {
-  const launched = await requireWindowHooks().launchTarget(targetId, query);
+export async function launchHomeTarget(targetId, query = {}, options) {
+  const launched = await requireWindowHooks().launchTarget(targetId, query, options);
   if (!launched || typeof launched !== "object") {
     throw new Error("Home launch returned no result");
   }
@@ -1490,7 +1490,7 @@ function renderTargetLaunchError(targetId, error) {
     title,
     headline: error?.launchUnconfirmed ? `${title} may be open` : `Could not open ${title}`,
     copy: error?.launchUnconfirmed
-      ? "Home did not get a complete reply. Check your open apps before you try again."
+      ? "It may still be opening. If it does not appear, try again."
       : error?.userMessage || "The app did not start. Close this window and try again.",
     subjectLabel: "App",
     subjectValue: title,

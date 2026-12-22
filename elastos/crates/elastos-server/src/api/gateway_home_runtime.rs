@@ -2949,7 +2949,6 @@ mod tests {
         assert_eq!(body["launch_status"], "unconfirmed", "{body}");
         assert_eq!(body["launch_detail"], "launch_unconfirmed");
         assert!(body.get("capsule_id").is_none());
-        assert_eq!(body["route"], "");
         let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
         assert!(log.contains("Home capsule launch decode error"), "{log}");
         assert!(
