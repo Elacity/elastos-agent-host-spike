@@ -38,6 +38,14 @@ async fn pending_and_once_grant_keep_the_requesting_identity() {
     let live = list_capabilities(State(state.clone()), shell(), query);
     let rows = to_value(live.await.unwrap().0).unwrap();
     assert_eq!(rows["capabilities"][0]["principal_did"], did);
+    // The asking session's own list does not say whose grant it is.
+    let mut asking = Session::new_capsule("guest".into());
+    asking.id = SessionId::from_string("guest");
+    let query = axum::extract::Query(ListCapabilitiesQuery { scope: None });
+    let own = list_capabilities(State(state.clone()), Extension(asking), query);
+    let own = to_value(own.await.unwrap().0).unwrap();
+    assert_eq!(own["capabilities"].as_array().unwrap().len(), 1);
+    assert!(!own.to_string().contains(did), "{own}");
     let mgr = &state.capability_manager;
     let spend = |who| mgr.validate_for_principal(&token, "guest", who, Action::Read, &uri, None);
     for other in [None, Some("did:key:other")] {

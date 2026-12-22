@@ -1513,9 +1513,9 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
-        "handle_request_with_launch",
+        "capability_token_response",
         "encode_bridge_capability_token",
-        3,
+        1,
         mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch content or output grants, single-use document read grants, and shell-approved grants"),
     ),
     row(

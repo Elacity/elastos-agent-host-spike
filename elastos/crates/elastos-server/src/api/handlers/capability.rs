@@ -542,7 +542,8 @@ fn capability_output(
         return None;
     };
     Some(CapabilityOutput {
-        principal_did: r.principal_did.clone(),
+        // Whose grant it is, is for the shell's view only, as the session is.
+        principal_did: r.principal_did.clone().filter(|_| session_id.is_some()),
         request_id: r.id.to_string(),
         session_id,
         resource: r.resource.to_string(),

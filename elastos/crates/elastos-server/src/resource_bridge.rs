@@ -4638,7 +4638,6 @@ async fn handle_request_with_launch(
                                 elastos_runtime::capability::TokenConstraints::default(),
                                 None,
                             );
-                            let token = encode_bridge_capability_token(&token);
                             capability_token_response(&token)
                         }
                         false => resource_error_response("not_found", NO_LAUNCH),
@@ -4689,9 +4688,7 @@ async fn handle_request_with_launch(
                                 );
                                 return Ok(serde_json::json!({
                                     "id": id,
-                                    "response": capability_token_response(
-                                        &encode_bridge_capability_token(&token),
-                                    ),
+                                    "response": capability_token_response(&token),
                                 }));
                             }
                             elastos_compute::providers::LaunchRead::Spent => {
@@ -4813,14 +4810,13 @@ async fn handle_request_with_launch(
                     }
 
                     if let Some(token) = granted_token {
-                        let token_b64 = encode_bridge_capability_token(&token);
                         tracing::info!(
                             "bridge: shell granted {} {} to capsule '{}'",
                             action,
                             resource,
                             ctx.capsule_id,
                         );
-                        capability_token_response(&token_b64)
+                        capability_token_response(&token)
                     } else {
                         tracing::warn!(
                             "bridge: capability request timed out {} {} for capsule '{}'",
@@ -4888,17 +4884,15 @@ fn encode_bridge_capability_token(
 
 /// The guest's grant line. A once grant carries `max_uses`. An expiring
 /// grant carries `expires_at_ms`. A session grant stays the two-field line.
-fn capability_token_response(token_b64: &str) -> serde_json::Value {
+/// `held` is what the caller gets to hold, and `token` the grant behind it.
+fn grant_line(held: &str, token: Option<&CapabilityToken>) -> serde_json::Value {
     let mut response = serde_json::Map::new();
     response.insert(
         "type".into(),
         serde_json::Value::String("capability_token".into()),
     );
-    response.insert(
-        "token".into(),
-        serde_json::Value::String(token_b64.to_string()),
-    );
-    if let Ok(token) = crate::app_grant_id::grant_behind(token_b64) {
+    response.insert("token".into(), serde_json::Value::String(held.to_string()));
+    if let Some(token) = token {
         if let Some(uses) = token.constraints().max_uses() {
             response.insert("max_uses".into(), serde_json::json!(uses));
         }
@@ -4910,6 +4904,18 @@ fn capability_token_response(token_b64: &str) -> serde_json::Value {
         }
     }
     serde_json::Value::Object(response)
+}
+
+/// What an app of this Runtime gets for its grant.
+fn capability_token_response(token: &CapabilityToken) -> serde_json::Value {
+    grant_line(&encode_bridge_capability_token(token), Some(token))
+}
+
+/// What a program gets whose Runtime answers over HTTP. That Runtime gives a
+/// session a bare grant, which names nobody, and takes it back itself.
+fn remote_capability_token_response(token_b64: &str) -> serde_json::Value {
+    let token = CapabilityToken::from_base64(token_b64).ok();
+    grant_line(token_b64, token.as_ref())
 }
 
 pub async fn handle_remote_request(
@@ -5260,7 +5266,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let body: serde_json::Value = resp.json().await?;
 
             if let Some(token) = body.get("token").and_then(|t| t.as_str()) {
-                capability_token_response(token)
+                remote_capability_token_response(token)
             } else {
                 match body.get("status").and_then(|s| s.as_str()) {
                     Some("denied") | Some("auto_denied") | Some("expired") => {
@@ -5313,7 +5319,7 @@ pub async fn handle_remote_request_with_audit_dir(
 
                 let token = token
                     .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?;
-                capability_token_response(&token)
+                remote_capability_token_response(&token)
             }
         }
         "ping" => serde_json::json!({"type": "pong"}),
@@ -8397,9 +8403,33 @@ pub(crate) mod tests {
             "request": {"type": "resource_invoke", "uri": uri, "operation": "read",
                 "body": {"path": uri}, "token": id},
         });
-        let read = handle_request(&read.to_string(), &Some(ctx)).await.unwrap();
+        let read = handle_request(&read.to_string(), &Some(ctx.clone()))
+            .await
+            .unwrap();
         assert_eq!(read["response"]["result"]["status"], "ok", "{read}");
         assert_nobody_is_named(&read);
+        assert_eq!(provider.requests().await.len(), 1);
+        // Only that id is taken, not a grant as it is, also not one that names
+        // nobody and is for an app that runs for nobody.
+        for person in [Some(SOMEBODY.to_string()), None] {
+            let mut ctx = ctx.clone();
+            ctx.principal_did = person.clone();
+            let bare = manager.grant_for_principal_did(
+                &ctx.capsule_id,
+                person,
+                ResourceId::new(uri),
+                Action::Read,
+                TokenConstraints::default(),
+                None,
+            );
+            let read = serde_json::json!({
+                "id": 3,
+                "request": {"type": "resource_invoke", "uri": uri, "operation": "read",
+                    "body": {"path": uri}, "token": bare.to_base64().unwrap()},
+            });
+            let read = handle_request(&read.to_string(), &Some(ctx)).await.unwrap();
+            assert_eq!(read["response"]["code"], "invalid_token", "{read}");
+        }
         assert_eq!(provider.requests().await.len(), 1);
     }
 
@@ -9354,8 +9384,12 @@ pub(crate) mod tests {
             Some(SecureTimestamp::at(10)),
         );
         dated.sign(&signing_key);
-        let encoded = encode_bridge_capability_token(&dated);
-        assert_eq!(capability_token_response(&encoded)["expires_at_ms"], 10_000);
+        assert_eq!(capability_token_response(&dated)["expires_at_ms"], 10_000);
+        // The same line for a program whose Runtime answers over HTTP.
+        let bare = dated.to_base64().unwrap();
+        let line = remote_capability_token_response(&bare);
+        assert_eq!(line["expires_at_ms"], 10_000);
+        assert_eq!(line["token"], bare.as_str());
         let mut open = CapabilityToken::new(
             "test-capsule".to_string(),
             verifying_key.to_bytes(),
@@ -9366,11 +9400,9 @@ pub(crate) mod tests {
             None,
         );
         open.sign(&signing_key);
-        assert!(
-            capability_token_response(&encode_bridge_capability_token(&open))
-                .get("expires_at_ms")
-                .is_none()
-        );
+        assert!(capability_token_response(&open)
+            .get("expires_at_ms")
+            .is_none());
     }
 
     #[tokio::test]
