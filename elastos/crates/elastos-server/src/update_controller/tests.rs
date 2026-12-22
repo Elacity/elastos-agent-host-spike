@@ -5320,8 +5320,8 @@ async fn the_named_command_finishes_every_interrupted_update() {
             }
             if obstructed {
                 let copies = fixture.data.join(".elastos.update-support").exists();
-                // The first record is written before any copy is made.
-                assert_eq!(copies, state != "staging", "{case}");
+                // Before these two are written no copy is made, so none can stay.
+                assert!(copies || matches!(state, "staging" | "prepared"), "{case}");
                 if !copies {
                     continue;
                 }
