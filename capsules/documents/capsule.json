@@ -24,7 +24,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://documents/document",
+          "resource": "localhost://documents/document",
           "operation": "open",
           "input_schema": {
             "schema": "elastos.documents.document-open/v1",

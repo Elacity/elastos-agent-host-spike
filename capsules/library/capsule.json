@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://library/objects",
+          "resource": "localhost://library/objects",
           "operation": "browse"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://library/object",
+          "resource": "localhost://library/object",
           "operation": "open"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "read",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://library/object",
+          "resource": "localhost://library/object",
           "operation": "choose"
         }
       ]

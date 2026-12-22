@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody",
+          "resource": "localhost://custody",
           "operation": "read"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/signing-key",
+          "resource": "localhost://custody/signing-key",
           "operation": "create"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/node-card",
+          "resource": "localhost://custody/node-card",
           "operation": "read"
         },
         {
@@ -52,7 +52,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/node-card",
+          "resource": "localhost://custody/node-card",
           "operation": "fetch"
         },
         {
@@ -61,7 +61,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/local-node",
+          "resource": "localhost://custody/local-node",
           "operation": "include"
         },
         {
@@ -70,7 +70,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/local-node",
+          "resource": "localhost://custody/local-node",
           "operation": "remove"
         },
         {
@@ -79,7 +79,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/pool",
+          "resource": "localhost://custody/pool",
           "operation": "check"
         },
         {
@@ -88,7 +88,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/pool",
+          "resource": "localhost://custody/pool",
           "operation": "install"
         },
         {
@@ -97,7 +97,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/pool",
+          "resource": "localhost://custody/pool",
           "operation": "verify"
         },
         {
@@ -106,7 +106,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/pool",
+          "resource": "localhost://custody/pool",
           "operation": "notify"
         },
         {
@@ -115,7 +115,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/pool",
+          "resource": "localhost://custody/pool",
           "operation": "read"
         },
         {
@@ -124,7 +124,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/pool",
+          "resource": "localhost://custody/pool",
           "operation": "health"
         },
         {
@@ -133,7 +133,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/pool/members",
+          "resource": "localhost://custody/pool/members",
           "operation": "register"
         },
         {
@@ -142,7 +142,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/offer",
+          "resource": "localhost://custody/offer",
           "operation": "read"
         },
         {
@@ -151,7 +151,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/offer",
+          "resource": "localhost://custody/offer",
           "operation": "set"
         },
         {
@@ -160,7 +160,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/messages",
+          "resource": "localhost://custody/messages",
           "operation": "enable"
         },
         {
@@ -169,7 +169,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/nodes",
+          "resource": "localhost://custody/nodes",
           "operation": "find"
         },
         {
@@ -178,7 +178,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/node-requests",
+          "resource": "localhost://custody/node-requests",
           "operation": "send"
         },
         {
@@ -187,7 +187,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/pools/known",
+          "resource": "localhost://custody/pools/known",
           "operation": "read"
         },
         {
@@ -196,7 +196,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/pools/known",
+          "resource": "localhost://custody/pools/known",
           "operation": "add"
         },
         {
@@ -205,7 +205,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://custody/pools/served",
+          "resource": "localhost://custody/pools/served",
           "operation": "read"
         },
         {
@@ -214,7 +214,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/pools/served",
+          "resource": "localhost://custody/pools/served",
           "operation": "remove"
         },
         {
@@ -223,7 +223,7 @@
           "risk": "write",
           "approval": "user",
           "audit": "event",
-          "resource": "elastos://custody/pools/served",
+          "resource": "localhost://custody/pools/served",
           "operation": "confirm_publisher"
         }
       ]

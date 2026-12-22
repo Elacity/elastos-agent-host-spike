@@ -228,7 +228,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://did/*"
+        "provides": "localhost://did/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -296,7 +296,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://net/*"
+        "provides": "localhost://net/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -330,7 +330,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://exit/*"
+        "provides": "localhost://exit/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -364,7 +364,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://browser-engine/*"
+        "provides": "localhost://browser-engine/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -425,7 +425,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://wallet/meta/status"
+        "provides": "localhost://wallet/meta/status"
       },
       "platforms": {
         "linux-amd64": {
@@ -459,7 +459,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://object/*"
+        "provides": "localhost://object/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -493,7 +493,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://block-graph/*"
+        "provides": "localhost://block-graph/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -731,7 +731,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://model/*"
+        "provides": "localhost://model/*"
       },
       "platforms": {
         "linux-amd64": {
@@ -969,7 +969,7 @@
         "substrate": "native",
         "runtime_abi": "elastos.provider-stdio/v1",
         "execution": "native-provider",
-        "provides": "elastos://ipfs/*"
+        "provides": "localhost://ipfs/*"
       },
       "platforms": {
         "linux-amd64": {

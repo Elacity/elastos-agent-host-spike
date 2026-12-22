@@ -8,12 +8,12 @@
   "type": "microvm",
   "entrypoint": "rootfs.ext4",
   "icon": "icons",
-  "provides": "elastos://exit/*",
+  "provides": "localhost://exit/*",
   "authority": {
     "reason": "Defines the internal exit-provider contract behind net-provider without exposing raw sockets, DNS, HTTP clients, or host internet access to app capsules.",
     "capabilities": [
       {
-        "resource": "elastos://exit/*",
+        "resource": "localhost://exit/*",
         "actions": ["read", "write"],
         "operations": ["status", "discover_remote_carrier_exits", "quote", "open_stream", "close_stream", "http_fetch"]
       }
@@ -35,56 +35,56 @@
       "methods": [
         {
           "id": "status",
-          "description": "Request status through the exit-provider Runtime provider boundary for elastos://exit/*.",
+          "description": "Request status through the exit-provider Runtime provider boundary for localhost://exit/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://exit/*",
+          "resource": "localhost://exit/*",
           "operation": "status"
         },
         {
           "id": "discover_remote_carrier_exits",
-          "description": "Request discover remote carrier exits through the exit-provider Runtime provider boundary for elastos://exit/*.",
+          "description": "Find remote exits through localhost://exit/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://exit/*",
+          "resource": "localhost://exit/*",
           "operation": "discover_remote_carrier_exits"
         },
         {
           "id": "quote",
-          "description": "Request quote through the exit-provider Runtime provider boundary for elastos://exit/*.",
+          "description": "Request quote through the exit-provider Runtime provider boundary for localhost://exit/*.",
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://exit/*",
+          "resource": "localhost://exit/*",
           "operation": "quote"
         },
         {
           "id": "open_stream",
-          "description": "Request open stream through the exit-provider Runtime provider boundary for elastos://exit/*.",
+          "description": "Request open stream through the exit-provider Runtime provider boundary for localhost://exit/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://exit/*",
+          "resource": "localhost://exit/*",
           "operation": "open_stream"
         },
         {
           "id": "close_stream",
-          "description": "Request close stream through the exit-provider Runtime provider boundary for elastos://exit/*.",
+          "description": "Request close stream through the exit-provider Runtime provider boundary for localhost://exit/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://exit/*",
+          "resource": "localhost://exit/*",
           "operation": "close_stream"
         },
         {
           "id": "http_fetch",
-          "description": "Request http fetch through the exit-provider Runtime provider boundary for elastos://exit/*.",
+          "description": "Request http fetch through the exit-provider Runtime provider boundary for localhost://exit/*.",
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://exit/*",
+          "resource": "localhost://exit/*",
           "operation": "http_fetch"
         }
       ]

@@ -328,8 +328,11 @@ fn parse_cli_invoke_input(input: &str, method: &serde_json::Value) -> Result<ser
     if raw.starts_with('{') || raw.starts_with('[') {
         return serde_json::from_str(raw).map_err(Into::into);
     }
-    if json_text(method, "resource") == "elastos://capsules/*"
-        && json_text(method, "operation") == "launch"
+    if json_text(method, "operation") == "launch"
+        && matches!(
+            json_text(method, "resource"),
+            "localhost://capsules/*" | "elastos://capsules/*"
+        )
     {
         return Ok(serde_json::json!({ "target": raw }));
     }

@@ -335,7 +335,9 @@ async fn enforce_capability(
         .and_then(|v| v.to_str().ok());
 
     // Existing app tokens cannot turn Runtime-owned networking into app authority.
-    if (resource.starts_with("elastos://exit/") || resource.starts_with("elastos://net/"))
+    let canonical_resource = elastos_common::localhost::canonicalize_resource_uri(resource);
+    if (canonical_resource.starts_with("localhost://exit/")
+        || canonical_resource.starts_with("localhost://net/"))
         && (!session.is_shell() || headers.contains_key("X-Elastos-Capsule-Id"))
     {
         return Err((
@@ -397,11 +399,12 @@ async fn enforce_capability(
 }
 
 fn shell_write_requires_token(resource: &str, required_action: Action) -> bool {
+    let canonical = elastos_common::localhost::canonicalize_resource_uri(resource);
     required_action == Action::Write
-        && (resource.starts_with("elastos://content/")
-            || resource.starts_with("elastos://availability/")
-            || resource.starts_with("elastos://exit/")
-            || resource.starts_with("elastos://net/"))
+        && (canonical.starts_with("elastos://content/")
+            || canonical.starts_with("elastos://availability/")
+            || canonical.starts_with("localhost://exit/")
+            || canonical.starts_with("localhost://net/"))
 }
 
 #[cfg(test)]
@@ -1276,6 +1279,31 @@ mod tests {
             .await;
             assert_eq!(result.expect_err(path).0, StatusCode::FORBIDDEN, "{path}");
             assert!(provider.requests.lock().await.is_empty(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_both_service_names_keep_exit_and_net_owner_only() {
+        let state = ProviderProxyState {
+            data_dir: Default::default(),
+            registry: Arc::new(ProviderRegistry::new()),
+            capability_manager: None,
+        };
+        let shell = Session::new(SessionType::Shell, None);
+        let app = Session::new(SessionType::Capsule, None);
+        let headers = HeaderMap::new();
+        for name in ["exit/open_stream", "net/stream"] {
+            for scheme in ["localhost", "elastos"] {
+                let uri = format!("{scheme}://{name}");
+                for (session, cause) in [
+                    (&app, "Runtime owns Exit and Net access"),
+                    (&shell, "Missing X-Capability-Token header"),
+                ] {
+                    let result =
+                        enforce_capability(&state, session, &headers, &uri, Action::Write).await;
+                    assert_eq!(result, Err((StatusCode::FORBIDDEN, cause.into())));
+                }
+            }
         }
     }
 

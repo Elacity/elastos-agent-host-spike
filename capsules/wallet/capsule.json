@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://wallet/accounts",
+          "resource": "localhost://wallet/accounts",
           "operation": "view"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "payment",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://wallet/approval",
+          "resource": "localhost://wallet/approval",
           "operation": "review"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "payment",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://wallet/sign",
+          "resource": "localhost://wallet/sign",
           "operation": "sign"
         }
       ]

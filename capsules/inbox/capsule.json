@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://inbox/requests",
+          "resource": "localhost://inbox/requests",
           "operation": "list"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://inbox/request",
+          "resource": "localhost://inbox/request",
           "operation": "approve"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://inbox/request",
+          "resource": "localhost://inbox/request",
           "operation": "deny"
         }
       ]
