@@ -2135,6 +2135,7 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         || text.contains("auth session not found")
         || text.contains("belongs to a different principal")
         || text.contains("agent plan is approved by its owner")
+        || text.contains("only the person who opened this app")
     {
         StatusCode::FORBIDDEN
     } else if profile_required.is_some()

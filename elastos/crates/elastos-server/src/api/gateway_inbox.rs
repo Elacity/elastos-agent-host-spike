@@ -182,15 +182,22 @@ pub(super) async fn append_inbox_requests(
         crate::public_metadata_consent::public_metadata_offered(&state.data_dir),
     );
     let (home_asks, agent_asks) = live_pending(&state.data_dir).await;
-    // Runtime capability requests are the admin's to answer.
-    if ensure_admin_context(&state.data_dir, context).is_ok() {
+    let admin = ensure_admin_context(&state.data_dir, context).is_ok();
+    if admin {
         if let Some(card) = gateway_update_notice::notification(&state.data_dir, context).await {
             notifications.unread_count += usize::from(!card.read);
             notifications.entries.push(card);
         }
-        let theirs = |ask: &_| asks_for(ask, context.principal_did());
-        let home_asks = home_asks.into_iter().filter(theirs).collect();
-        append_runtime_capability_notifications(notifications, home_asks);
+    }
+    let viewer = context.principal_did();
+    let (theirs, others): (Vec<_>, Vec<_>) = home_asks
+        .into_iter()
+        .partition(|ask| may_answer(ask, viewer, admin));
+    append_runtime_capability_notifications(notifications, theirs);
+    for ask in others {
+        if viewer.is_some() && ask.principal_did.as_deref() == viewer {
+            append_waiting_for_the_owner(notifications, &ask);
+        }
     }
     // A Guest, including an admin who was just demoted, sees no agent ask.
     if crate::agents::owner_is_admin_now(&state.data_dir, context.principal_id()).ok() == Some(true)
@@ -640,32 +647,71 @@ fn capability_decision(action_id: &str) -> Option<(&str, bool)> {
         .map(|id| (id, false))
 }
 
-/// Whether this person may see and answer the request. One made for a person
-/// with an identity is theirs alone, also among admins of the same Home.
-fn asks_for(ask: &RuntimeCapabilityPendingRequest, viewer: Option<&str>) -> bool {
-    ask.principal_did.is_none() || ask.principal_did.as_deref() == viewer
+/// The rights that are only about the person an app runs for. A new right
+/// belongs to the administrators until somebody puts it here on purpose.
+/// BUS-2 adds its two, to send and to receive a person's messages.
+const ONLY_ABOUT_THE_PERSON: [&str; 1] = [elastos_common::localhost::PERSON_IDENTITY_URI];
+
+/// Who sees and answers an app's request. What is only about the person is
+/// answered by that person alone, guest or administrator. What touches the
+/// Home is answered by an administrator.
+fn may_answer(ask: &RuntimeCapabilityPendingRequest, viewer: Option<&str>, admin: bool) -> bool {
+    // Both spellings of a name are the same right, here and in the list.
+    use elastos_common::localhost::canonicalize_resource_uri as spelled;
+    let right = spelled(&ask.resource);
+    if ONLY_ABOUT_THE_PERSON
+        .iter()
+        .any(|name| spelled(name) == right)
+    {
+        viewer.is_some() && ask.principal_did.as_deref() == viewer
+    } else {
+        admin
+    }
 }
 
-async fn refuse_another_persons_ask(
+/// Refuses this answer to a request that is not this person's to answer.
+async fn ensure_may_answer(
     data_dir: &std::path::Path,
-    viewer: Option<&str>,
+    context: &HomeLaunchTokenContext,
     request_id: &str,
 ) -> anyhow::Result<()> {
-    let Some(coords) = load_live_runtime_coords(data_dir).await else {
-        return Ok(());
+    let admin = ensure_admin_context(data_dir, context);
+    let open = match load_live_runtime_coords(data_dir).await {
+        Some(coords) => read_pending(&coords).await?,
+        None => Vec::new(),
     };
-    let open = read_pending(&coords).await?;
-    let asked = open.iter().find(|ask| ask.request_id == request_id);
-    anyhow::ensure!(
-        asked.is_none_or(|ask| asks_for(ask, viewer)),
-        "Only the person who opened this app can answer its request."
-    );
-    Ok(())
+    match open.iter().find(|ask| ask.request_id == request_id) {
+        Some(ask) if may_answer(ask, context.principal_did(), admin.is_ok()) => Ok(()),
+        Some(_) if admin.is_ok() => {
+            anyhow::bail!("only the person who opened this app can answer its request")
+        }
+        _ => admin,
+    }
+}
+
+/// An app that this person opened asks for something of the Home. They read
+/// who can allow it; there is nothing for them to press.
+fn append_waiting_for_the_owner(
+    notifications: &mut HomeNotificationsSummary,
+    ask: &RuntimeCapabilityPendingRequest,
+) {
+    notifications.unread_count += 1;
+    notifications.entries.push(HomeNotificationEntrySummary {
+        id: format!("capability-request:{}", ask.request_id),
+        source_app: SYSTEM_CAPSULE_ID.to_string(),
+        kind: "capability_request".to_string(),
+        title: "Waiting for the owner".to_string(),
+        body: "An app you opened asks for something that belongs to this Home. The owner of this \
+               Home has to allow it."
+            .to_string(),
+        severity: "info".to_string(),
+        created_at: ask.requested_at,
+        ..Default::default()
+    });
 }
 
 fn capability_request_body(request: &RuntimeCapabilityPendingRequest) -> String {
-    use elastos_common::localhost::{canonicalize_resource_uri, PERSON_IDENTITY_URI};
-    if canonicalize_resource_uri(&request.resource) == PERSON_IDENTITY_URI {
+    if crate::principal_did::is_the_question(&request.resource) {
         return "An app wants to know your public identity. It is the same in every app and on \
                 every Home, so apps that know it can tell that you are the same person."
             .to_string();
@@ -750,12 +796,13 @@ pub(super) async fn inbox_action(
             return inbox_error_response(error);
         }
     }
-    if capability_decision(&action.action_id).is_some_and(|(id, _)| {
+    let homes = capability_decision(&action.action_id).map(|(id, _)| id);
+    if let Some(id) = homes.filter(|id| {
         id.strip_prefix("agent:")
             .filter(|rest| !rest.is_empty())
             .is_none()
     }) {
-        if let Err(error) = ensure_admin_context(&state.data_dir, &context) {
+        if let Err(error) = ensure_may_answer(&state.data_dir, &context, id).await {
             return inbox_error_response(error);
         }
     }
@@ -1061,7 +1108,6 @@ async fn dispatch_inbox_action(
         {
             return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
         }
-        refuse_another_persons_ask(data_dir, context.principal_did(), request_id).await?;
         return match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
             false => deny_runtime_capability_request(data_dir, request_id).await,
@@ -2103,17 +2149,25 @@ mod tests {
         ] {
             let mut wants = ask(name, "read");
             wants.principal_did = Some("did:key:alice".into());
-            assert!(asks_for(&wants, Some("did:key:alice")));
-            assert!(!asks_for(&wants, Some("did:key:bob")));
-            assert!(!asks_for(&wants, None));
+            for admin in [false, true] {
+                assert!(may_answer(&wants, Some("did:key:alice"), admin));
+                assert!(!may_answer(&wants, Some("did:key:bob"), admin));
+                assert!(!may_answer(&wants, None, admin));
+            }
+            wants.principal_did = None;
+            assert!(!may_answer(&wants, None, true));
             let body = capability_request_body(&wants);
             assert!(
                 body.contains("wants to know your public identity"),
                 "{body}"
             );
         }
-        let other = ask("elastos://content", "read");
-        assert!(asks_for(&other, None) && asks_for(&other, Some("did:key:bob")));
+        // Any other request is an administrator's, also one from Alice's app.
+        let mut other = ask("elastos://content", "read");
+        other.principal_did = Some("did:key:alice".into());
+        assert!(!may_answer(&other, Some("did:key:alice"), false));
+        assert!(may_answer(&other, Some("did:key:bob"), true));
+        assert!(may_answer(&other, None, true));
     }
 
     #[test]

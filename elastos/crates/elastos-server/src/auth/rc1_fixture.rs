@@ -6,10 +6,9 @@
 
 use super::*;
 
-// Undo runs the frozen reader with its original grant schema. Decode current
-// sessions through that schema so the fixture tests the actual wire format.
+// The session grant as releases up to 2.0.2 have it. They ignore a field that
+// they do not know, and leave it out when they save the file again.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct AuthSessionGrantV1 {
     schema: String,
     grant_id: String,
@@ -57,7 +56,8 @@ fn load_auth_state_with_identity(
     Ok((AuthState::read(state)?, identity))
 }
 
-// The legacy sign-in transaction appends only an audit event.
+// The legacy sign-in transaction appends only an audit event, and saves the
+// sessions as it read them.
 fn mutate_auth_state<T>(
     data: &Path,
     update: impl FnOnce(&mut AuthState) -> anyhow::Result<T>,
@@ -66,6 +66,7 @@ fn mutate_auth_state<T>(
         let mut legacy = AuthState::read(state.clone())?;
         let result = update(&mut legacy)?;
         *state = legacy.current;
+        state.sessions = serde_json::from_value(serde_json::to_value(&legacy.sessions)?)?;
         Ok(result)
     })
 }

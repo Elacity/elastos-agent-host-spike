@@ -4610,6 +4610,14 @@ async fn handle_request_with_launch(
                         "response": resource_error_response("principal_context_required", &message),
                     }));
                 }
+                if let Some(reason) =
+                    crate::principal_did::nobody_to_ask(resource, ctx.principal_did.as_deref())
+                {
+                    return Ok(serde_json::json!({
+                        "id": id,
+                        "response": resource_error_response("denied", reason),
+                    }));
+                }
                 let resource_id = elastos_runtime::capability::ResourceId::new(resource);
 
                 // A launch name is never put to the shell. The bridge answers

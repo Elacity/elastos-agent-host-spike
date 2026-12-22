@@ -2722,8 +2722,8 @@ async fn full_recovery_bundle_import_inner(
         &restored_proof_binding_id,
     )
     .await;
-    // The new session began before the Profile was back. What was restored
-    // stays: without this, the session has no identity until it is refreshed.
+    // The session began before the Profile was back. What was restored stays:
+    // without this, the session has no identity until it is refreshed.
     if let Some(token) = &recovery_response.home_token {
         let bound = super::gateway::require_carried_home_launch_token(
             &state.data_dir,
@@ -2741,6 +2741,11 @@ async fn full_recovery_bundle_import_inner(
                 recovery_response.system_token = Some(system);
             }
             Err(error) => tracing::warn!("the recovered session has no identity yet: {error:#}"),
+        }
+    } else {
+        let dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+        if let Err(error) = crate::principal_did::bind_active(&dir, context.session_id()) {
+            tracing::warn!("the session has no identity until it is refreshed: {error:#}");
         }
     }
     let wallet_authority = if recovery_response.status == "reassigned" {
@@ -5358,7 +5363,8 @@ pub(in crate::api) async fn evm_verify_for_wallet_link(
             session.session_id.clone(),
             Some(session.proof_binding_id.clone()),
             session.grant_id.clone(),
-        ),
+        )
+        .with_principal_did(session.principal_did.clone()),
     )?;
     Ok(EvmVerifyResponse {
         principal_did: context.principal_did,
@@ -5573,7 +5579,8 @@ pub(in crate::api) async fn btc_verify_for_wallet_link(
             session.session_id.clone(),
             Some(session.proof_binding_id.clone()),
             session.grant_id.clone(),
-        ),
+        )
+        .with_principal_did(session.principal_did.clone()),
     )?;
     Ok(BtcVerifyResponse {
         principal_did: context.principal_did,
@@ -5758,10 +5765,19 @@ fn passkey_response_for_grant(
     if let Some(name) = crate::auth::confirmed_initial_profile_name(&state.data_dir, &grant)? {
         // Sign-in lets the owner approve an unlock. Profile initialization
         // can resume at the next sign-in. Other setup errors still propagate.
-        match initialize_local_profile(state, &principal, &grant.session_id, &name) {
-            #[cfg(unix)]
-            Err(err) if err.is::<crate::home_key_custody::HomeLockedError>() => {}
-            result => result?,
+        // A saved Profile that cannot be read is no setup: it keeps nobody
+        // out, and the session has no identity.
+        let saved = crate::collaboration_profile_authority::load_profile_authority(
+            &state.data_dir,
+            &principal.principal_id,
+            &principal.localhost_root,
+        );
+        if saved.is_ok() {
+            match initialize_local_profile(state, &principal, &grant.session_id, &name) {
+                #[cfg(unix)]
+                Err(err) if err.is::<crate::home_key_custody::HomeLockedError>() => {}
+                result => result?,
+            }
         }
     }
     let (grant, home_token, system_token) = bind_session(state, grant)?;
@@ -11429,6 +11445,8 @@ mod tests {
         crate::HomeKeyVault::lock(dir);
         let grant = local_profile_sign_in(dir, &credential);
         let response = passkey_response_for_grant(&state, grant).unwrap();
+        assert_eq!(response.principal_did, None, "nobody can read it yet");
+        let session = response.session_id.clone();
         let mut headers = home_token_headers(&response.home_token);
         headers.insert("host", HeaderValue::from_static("localhost"));
         headers.insert("origin", HeaderValue::from_static("http://localhost"));
@@ -11487,6 +11505,9 @@ mod tests {
                 );
             }
         }
+        let now = crate::auth::now_ts();
+        let unlocked = crate::auth::load_active_session_grant(dir, &session, now).unwrap();
+        assert!(unlocked.principal_did.is_some());
         crate::HomeKeyVault::lock(dir);
     }
 
@@ -11660,6 +11681,44 @@ mod tests {
             initial.document().profile_did
         );
         assert_eq!(edited.document().display_name, "Edited public name");
+    }
+
+    /// An owner who gave a public name when they enrolled, and whose Profile is
+    /// damaged later, still gets in: without an identity, and never with the
+    /// computer's. Nothing is written over the damaged file.
+    #[cfg(unix)]
+    #[test]
+    fn local_profile_that_is_damaged_does_not_lock_out_the_enrolled_owner() {
+        let root = local_profile_fixture_root();
+        let dir = root.path();
+        let _auth = super::super::gateway::set_test_home_launch_auth_data_dir(dir);
+        let (credential, grant) = local_profile_owner_grant(dir);
+        let state = test_gateway_state(dir);
+        let enrolled = passkey_response_for_grant(&state, grant.clone()).unwrap();
+        assert!(enrolled.principal_did.is_some());
+        let principal =
+            crate::auth::load_principal_for_proof_binding(dir, &grant.proof_binding_id).unwrap();
+        let path = crate::collaboration_profile_authority::profile_authority_path(
+            dir,
+            &principal.localhost_root,
+        )
+        .unwrap();
+        for damage in [b"".as_slice(), b"not a Profile"] {
+            std::fs::write(&path, damage).unwrap();
+            let again = local_profile_sign_in(dir, &credential);
+            let named = crate::auth::confirmed_initial_profile_name(dir, &again).unwrap();
+            assert_eq!(named.as_deref(), Some("Public name"));
+            let signed_in = passkey_response_for_grant(&state, again).unwrap();
+            assert_eq!(signed_in.principal_did, None);
+            assert_eq!(
+                serde_json::to_value(&signed_in.profile_readiness).unwrap()["status"],
+                "unavailable"
+            );
+            let headers = home_token_headers(&signed_in.home_token);
+            let refreshed = refresh_session_inner(&state, &headers).unwrap();
+            assert_eq!(refreshed.principal_did, None);
+            assert_eq!(std::fs::read(&path).unwrap(), damage);
+        }
     }
 
     #[cfg(unix)]
