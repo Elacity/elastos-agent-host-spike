@@ -1444,7 +1444,8 @@ async fn s3_l_provider_sigkill_uses_reaper_hook_without_broker_monitor() {
     );
     // Only the reaper hook can stop this engine: no broker runs here, and without
     // the hook it stays up, so any finite wait proves the hook. Two watchers exit
-    // in turn first; a loaded Mac took 14 to 54 ms, all of it process exit.
+    // in turn first; a loaded Mac took 14 to 54 ms, nearly all of it between a
+    // payload's death and the end of its watcher.
     absent(engine.1, &engine.0, Duration::from_secs(5)).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), provider.process.status_mut())
         .await
