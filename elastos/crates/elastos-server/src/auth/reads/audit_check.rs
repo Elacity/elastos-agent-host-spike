@@ -26,6 +26,10 @@ pub struct HomeAuditRecord {
 
 /// Check the record saved in `data_dir`.
 pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
+    anyhow::ensure!(
+        cfg!(unix),
+        "This computer's system cannot check the audit record."
+    );
     let (mark, state) = read_saved(data_dir)?;
     let Some(state) = state else {
         let Some(mark) = mark else {
@@ -150,11 +154,19 @@ fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
 /// never saved an end mark has no lock file, and there is nothing to wait for.
 fn wait_for_home(data_dir: &Path) -> anyhow::Result<()> {
     let path = audit_chain_activation_lock_path(data_dir)?;
-    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-        return Ok(());
-    }
-    let lock = File::open(path).and_then(|file| FileLock::exclusive_within(file, SAVE_WAIT));
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Neither a link nor a pipe in its place can lead this open away or hold it.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let lock = options.open(path).and_then(|file| {
+        if !file.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        FileLock::exclusive_within(file, SAVE_WAIT)
+    });
     match lock {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Ok(lock) => Ok(lock.release()?),
         Err(error) if error.kind() == ErrorKind::WouldBlock => anyhow::bail!(STILL_SAVING),
         Err(_) => anyhow::bail!("The audit record cannot be read. Check the owner of its files."),

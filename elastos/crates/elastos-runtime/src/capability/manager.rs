@@ -684,9 +684,17 @@ impl CapabilityManager {
         Ok(new_epoch)
     }
 
-    /// Whether a rotation could start now. It changes neither the key nor the epoch.
-    pub fn check_rotation(&self, data_dir: &Path) -> io::Result<()> {
-        self.rotation_start(data_dir).map(|_| ())
+    /// Whether the saved key and the saved store of `data_dir` allow a rotation.
+    /// It reads only: a missing key or folder is not made.
+    pub fn check_rotation(data_dir: &Path) -> io::Result<()> {
+        directory(data_dir)?;
+        let key_path = data_dir.join("signing_key");
+        Self::read_signing_key_file(&key_path)
+            .map_err(|e| key_refusal(&key_path, "could not be read", e))?;
+        next_epoch(CapabilityStore::check_saved(
+            &data_dir.join("capability_store"),
+        )?)
+        .map(|_| ())
     }
 
     /// The two locked or opened folders, and the epochs before and after.

@@ -104,6 +104,13 @@ fn drop_pending(data_dir: &Path, saved: &[TokenId]) -> anyhow::Result<()> {
     write_pending_list(&path, &rest)
 }
 
+/// Whether [`open_capability_store`] could read the pending list. It reads only.
+pub fn check_pending_list(data_dir: &Path) -> anyhow::Result<()> {
+    read_pending_list(&pending_list_path(data_dir))
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("pending revocations unreadable: {error}"))
+}
+
 /// Opens the capability store of the Home at `data_dir` and revokes every
 /// token in its pending list before returning it, in one pass. A token the
 /// saved store already holds costs no store save. Each save writes every

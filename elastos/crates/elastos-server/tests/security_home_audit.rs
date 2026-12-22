@@ -53,6 +53,7 @@ impl Home {
         let app = self.data.join("managed-runtimes/home/home").join(nested);
         fs::create_dir_all(&app).unwrap();
         fs::write(app.join("signing_key"), [7; 32]).unwrap();
+        fs::write(self.data.join("signing_key"), [8; 32]).unwrap();
         app
     }
 
@@ -271,8 +272,10 @@ fn a_home_without_a_record_says_so() {
 fn a_key_rotation_adds_one_signed_record() {
     let home = Home::with_events(1);
     let long = "x".repeat(513);
+    fs::write(home.data.join("signing_key"), [8; 32]).unwrap();
     let output = home.run(&["emergency", "rotate", "--reason", &long]);
-    assert!(!output.status.success() && !home.data.join("signing_key").exists());
+    assert!(!output.status.success());
+    assert_eq!(fs::read(home.data.join("signing_key")).unwrap(), [8; 32]);
     let app = home.with_app_runtime();
     let output = home.run(&["emergency", "rotate", "--reason", "lost laptop: 📄"]);
     let text = String::from_utf8_lossy(&output.stdout);
@@ -334,11 +337,13 @@ fn a_rotation_that_cannot_reach_every_key_changes_none() {
         assert!(keys() == before);
         fs::remove_file(&list).unwrap();
     }
-    // A Home without a key gets none before the rest is in order.
+    // Without a key there is nothing to rotate, and the check makes none.
     let key = home.data.join("signing_key");
     fs::rename(&key, home.data.join("kept")).unwrap();
-    fs::write(app.join("capability_store/epoch"), "damaged").unwrap();
-    assert!(!home.rotate().0 && !key.exists());
+    let before = files(home.dir.path());
+    let (done, out, error) = home.rotate();
+    assert!(!done && out.is_empty() && error.contains("Key rotation failed."));
+    assert!(files(home.dir.path()) == before);
     fs::rename(home.data.join("kept"), &key).unwrap();
     // A key that cannot be looked at is not taken for a missing one.
     let runtimes = home.data.join("managed-runtimes");
@@ -388,6 +393,7 @@ fn an_incomplete_rotation_names_each_key_and_is_recorded() {
 #[test]
 fn a_rotation_reports_a_record_that_is_gone() {
     let home = Home::with_events(1);
+    home.with_app_runtime();
     fs::remove_file(home.state()).unwrap();
     let (done, _, error) = home.rotate();
     assert!(!done);
@@ -415,4 +421,18 @@ fn a_first_end_mark_that_home_is_writing_is_waited_for() {
     let text = home.accepted();
     writer.join().unwrap();
     assert!(text.contains("Records:      1 to 1"), "{text}");
+}
+
+#[test]
+fn a_link_or_pipe_in_place_of_the_lock_is_refused_at_once() {
+    let home = Home::with_events(1);
+    fs::remove_file(home.mark()).unwrap();
+    let lock = home.mark().with_file_name("audit-chain-required.json.lock");
+    fs::remove_file(&lock).unwrap();
+    home.refused("The signed end mark of the audit record is missing.");
+    std::os::unix::fs::symlink(home.state(), &lock).unwrap();
+    home.refused("The audit record cannot be read.");
+    fs::remove_file(&lock).unwrap();
+    nix::unistd::mkfifo(&lock, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    home.refused("The audit record cannot be read.");
 }

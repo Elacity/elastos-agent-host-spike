@@ -621,13 +621,14 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
       # Real non-Unix (`cfg(windows)`, `cfg(unix)` off) compile and refusal
-      # proof for the framing crates under `-D warnings`. `elastos-server`
-      # disables default features because `product-bundle` pulls in the
-      # Unix-only `custody-provider` (`nix`); `passphrase-unlock` stays
-      # checked without Unix dependencies. The server library is compiled, not
-      # tested: many of its test modules use Unix calls. On Windows nothing in
-      # that library can make the carrier service, and `lint` runs its refusal
-      # test with `elastos_unsupported_os_check`.
+      # proof for the framing crates under `-D warnings`. `elastos-server` must
+      # compile too, with warnings allowed: some code of other features has no
+      # caller on Windows. It disables default features because
+      # `product-bundle` pulls in the Unix-only `custody-provider` (`nix`);
+      # `passphrase-unlock` stays checked without Unix dependencies. Its library
+      # is compiled, not tested: many of its test modules use Unix calls. On
+      # Windows nothing in that library can make the carrier service, and `lint`
+      # runs its refusal test with `elastos_unsupported_os_check`.
       - name: check framing crates on Windows
         shell: bash
         working-directory: elastos
@@ -635,8 +636,8 @@ jobs:
           set -euo pipefail
           cargo check --locked -p elastos-common --all-targets
           cargo check --locked -p elastos-runtime --lib --tests
-          cargo check --locked -p elastos-server --no-default-features --lib
-          cargo check --locked -p elastos-server --no-default-features --features passphrase-unlock --lib
+          RUSTFLAGS="" cargo check --locked -p elastos-server --no-default-features --lib
+          RUSTFLAGS="" cargo check --locked -p elastos-server --no-default-features --features passphrase-unlock --lib
           cargo test --locked -p elastos-common --lib bounded_line 2>&1 | tee windows-bounded-line.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' windows-bounded-line.log
           cargo test --locked -p elastos-runtime --lib handler::io_bridge::tests::io_bridge_policy_matches_security_claims -- --exact 2>&1 | tee windows-io-bridge.log

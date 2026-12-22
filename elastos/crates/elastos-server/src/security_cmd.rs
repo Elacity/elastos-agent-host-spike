@@ -593,6 +593,18 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
     Ok(line)
 }
 
+/// Rotate one Runtime's key in the store that its next start opens.
+async fn rotate_key(dir: &Path, reason: &str) -> anyhow::Result<[u8; 32]> {
+    let store = elastos_server::api::handlers::settle::open_capability_store(dir).await?;
+    let mut manager = capability::CapabilityManager::load_or_generate(
+        dir,
+        Arc::new(store),
+        Arc::new(primitives::audit::AuditLog::new()),
+        Arc::new(primitives::metrics::MetricsManager::new()),
+    )?;
+    Ok(manager.rotate_signing_key(dir, reason)?)
+}
+
 pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<()> {
     match cmd {
         EmergencyCommand::Rotate { reason } => {
@@ -607,17 +619,13 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                 reason.len() <= REASON_LIMIT,
                 "Give a shorter reason: at most {REASON_LIMIT} bytes."
             );
-            std::fs::create_dir_all(data_dir).context("Home could not open its data directory.")?;
-
             // A linked data folder is the folder it names.
             let data_dir = &data_dir
                 .canonicalize()
                 .context("Home could not open its data directory.")?;
             const FAILED: &str = "Key rotation failed. Check the Home data directory and capability store before retrying.";
             // The Runtimes that run this Home's apps have keys of their own.
-            // Home comes last: its first key may still have to be made, and only
-            // after everything else is known to be in order.
-            let mut keys = Vec::new();
+            let mut keys = vec![("Home", data_dir.clone())];
             for (name, dir) in elastos_server::runtime_control::managed_runtime_data_dirs(data_dir)
             {
                 match dir.join("signing_key").symlink_metadata() {
@@ -628,25 +636,12 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                     }
                 }
             }
-            keys.push(("Home", data_dir.clone()));
-            // Open every store as the next start does, then check every key, before
-            // the first one changes.
-            let mut stores = Vec::new();
+            // This only reads. Until every key and every store is known to be in
+            // order, nothing on the disk changes.
+            use elastos_server::api::handlers::settle;
             for (_, dir) in &keys {
-                let store = elastos_server::api::handlers::settle::open_capability_store(dir);
-                stores.push(Arc::new(store.await.context(FAILED)?));
-            }
-            let mut ready = Vec::new();
-            for ((name, dir), store) in keys.into_iter().zip(stores) {
-                let mgr = capability::CapabilityManager::load_or_generate(
-                    &dir,
-                    store,
-                    Arc::new(primitives::audit::AuditLog::new()),
-                    Arc::new(primitives::metrics::MetricsManager::new()),
-                )
-                .and_then(|mgr| mgr.check_rotation(&dir).map(|()| mgr))
-                .context(FAILED)?;
-                ready.push((name, dir, mgr));
+                capability::CapabilityManager::check_rotation(dir).context(FAILED)?;
+                settle::check_pending_list(dir).context(FAILED)?;
             }
             // A rotated key ends earlier permissions, so one failure stops no other rotation.
             let mut done = KeyRotation {
@@ -656,8 +651,8 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                 not_rotated: Vec::new(),
             };
             let mut failure = None;
-            for (name, dir, mut mgr) in ready {
-                match mgr.rotate_signing_key(&dir, &reason) {
+            for (name, dir) in keys {
+                match rotate_key(&dir, &reason).await {
                     Ok(public) => {
                         done.rotated.push(name);
                         if name == "Home" {

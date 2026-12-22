@@ -16,6 +16,8 @@ use tokio::sync::RwLock;
 use super::token::TokenId;
 
 const LOCK_WAIT: Duration = Duration::from_secs(1);
+#[cfg(unix)]
+const LIST_WAIT: Duration = Duration::from_secs(30);
 
 #[cfg(all(unix, not(elastos_unsupported_os_check)))]
 pub(super) fn directory(path: &Path) -> io::Result<fs::File> {
@@ -186,14 +188,7 @@ impl CapabilityStore {
 
     pub(super) fn lock_epoch(&self, path: &Path) -> io::Result<(fs::File, u64)> {
         let dir = directory(path)?;
-        // A revocation list save holds this lock for a moment. Wait for it, not for a stuck writer.
-        let end = Instant::now() + LOCK_WAIT;
-        while let Err(busy) = dir.try_lock() {
-            if !matches!(busy, fs::TryLockError::WouldBlock) || Instant::now() >= end {
-                return Err(busy.into());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        lock_folder(&dir, LOCK_WAIT)?;
         Ok((dir, read_epoch(path)?.max(self.current_epoch())))
     }
 
@@ -292,24 +287,18 @@ impl CapabilityStore {
         Ok(())
     }
 
+    /// The epoch saved in the store folder `path`, when the next start can load
+    /// everything there. It reads only; a folder that is not there counts as new.
+    pub fn check_saved(path: &Path) -> io::Result<u64> {
+        read_saved(path).map(|(epoch, _)| epoch)
+    }
+
     /// Load state from disk
     async fn load_state(&self) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
-            let epoch = read_epoch(path).map_err(|e| match e.kind() {
-                io::ErrorKind::InvalidData => io::Error::new(e.kind(),
-                    "Invalid capability epoch. Keep Home stopped and restore the latest verified epoch for this Home."),
-                _ => e,
-            })?;
+            let (epoch, revoked) = read_saved(path)?;
             self.set_epoch(epoch);
-
-            if let Some(body) = read_state_file(&path.join("revoked_tokens"))? {
-                let mut revoked = self.revoked_tokens.write().await;
-                for line in body.lines().map(str::trim) {
-                    let fault = ["malformed token id", "blank line"][line.is_empty() as usize];
-                    let id = TokenId::from_hex(line);
-                    revoked.insert(id.map_err(|_| bad(&path.join("revoked_tokens"), fault))?);
-                }
-            }
+            *self.revoked_tokens.write().await = revoked;
         }
         Ok(())
     }
@@ -320,7 +309,8 @@ impl CapabilityStore {
             let revoked_path = path.join("revoked_tokens");
             let tmp_path = path.join("revoked_tokens.tmp");
             check_state_path(&revoked_path).and_then(|()| check_state_path(&tmp_path))?;
-            let (directory, _lock) = open_store_dir(path)?;
+            #[cfg(unix)]
+            let folder = open_store_dir(path)?;
             let mut options = fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -334,7 +324,9 @@ impl CapabilityStore {
             }
             file.sync_all()?;
             fs::rename(&tmp_path, &revoked_path)?;
-            directory.sync_all()?;
+            #[cfg(not(unix))]
+            let folder = fs::File::open(path)?;
+            folder.sync_all()?;
         }
         Ok(())
     }
@@ -345,35 +337,45 @@ fn bad(path: &Path, why: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
 }
 
-/// The store folder, locked: on Windows the lock is the file `store.lock`.
+fn read_saved(path: &Path) -> io::Result<(u64, HashSet<TokenId>)> {
+    let epoch = read_epoch(path).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidData => io::Error::new(e.kind(),
+            "Invalid capability epoch. Keep Home stopped and restore the latest verified epoch for this Home."),
+        _ => e,
+    })?;
+    let list = path.join("revoked_tokens");
+    let mut revoked = HashSet::new();
+    for line in read_state_file(&list)?.iter().flat_map(|body| body.lines()) {
+        let line = line.trim();
+        let fault = ["malformed token id", "blank line"][line.is_empty() as usize];
+        revoked.insert(TokenId::from_hex(line).map_err(|_| bad(&list, fault))?);
+    }
+    Ok((epoch, revoked))
+}
+
+/// The store folder, locked for one save of the revocation list.
 #[cfg(unix)]
-fn open_store_dir(dir: &Path) -> io::Result<(fs::File, Option<fs::File>)> {
+fn open_store_dir(dir: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = fs::File::options();
     let dir = options
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(dir)?;
-    dir.lock().map(|()| (dir, None))
+    lock_folder(&dir, LIST_WAIT)?;
+    Ok(dir)
 }
 
-#[cfg(windows)]
-fn open_store_dir(dir: &Path) -> io::Result<(fs::File, Option<fs::File>)> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let (path, mut options) = (dir.join("store.lock"), fs::OpenOptions::new());
-    let folder = options
-        .read(true)
-        .write(true)
-        .custom_flags(1 << 25)
-        .open(dir)?;
-    let lock = open_regular(&path, options.create(true).custom_flags(0x0020_0000))?;
-    lock.lock().map(|()| (folder, Some(lock)))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_store_dir(_dir: &Path) -> io::Result<(fs::File, Option<fs::File>)> {
-    let text = "This platform cannot safely save the revocation list.";
-    Err(io::Error::new(io::ErrorKind::Unsupported, text))
+/// Wait for another writer, but not for a stuck one.
+fn lock_folder(dir: &fs::File, wait: Duration) -> io::Result<()> {
+    let end = Instant::now() + wait;
+    while let Err(busy) = dir.try_lock() {
+        if !matches!(busy, fs::TryLockError::WouldBlock) || Instant::now() >= end {
+            return Err(busy.into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 fn open_regular(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
@@ -665,7 +667,7 @@ mod tests {
             0o600
         );
         // A short hold by another writer is waited out.
-        let (held, _) = open_store_dir(path).unwrap();
+        let held = open_store_dir(path).unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             drop(held);

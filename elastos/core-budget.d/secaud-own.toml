@@ -1,2 +1,2 @@
-delta = -36
+delta = -29
 reason = "SEC-AUD joins the staged epoch and key writes with strict loading of the saved state, and drops the permission keys that lived only in memory"
