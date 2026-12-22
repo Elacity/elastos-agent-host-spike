@@ -16,7 +16,7 @@ import zlib
 from pathlib import Path
 
 import v3home
-from v3home import ROOT, Case, NoResult, edit_manifest, one_line
+from v3home import ROOT, Case, NoResult, edit_manifest, one_line, script
 
 v3home.PAGES = tuple(dict.fromkeys((*v3home.PAGES, "library")))  # people keep their files in Library
 APP = "files-demo"
@@ -56,8 +56,39 @@ def ship_app(home):
     shutil.copytree(make_app(home), home.data / "capsules" / APP)
     path = home.data / "components.json"
     manifest = json.loads(path.read_text())
-    manifest["external"][APP] = {"install_path": f"capsules/{APP}", "platforms": {}}
+    manifest["external"][APP] = {"install_path": f"capsules/{APP}", "platforms": {home.platform_key(): {}}}
     path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
+    home.release_key = home.folder / "release.key"
+
+    # The release is signed with a key that is made for this Home and then deleted. Copy it while it is in use.
+    def environment(_home):
+        key = home.data / ".ci-publisher.key"
+        if key.is_file() and not home.release_key.exists():
+            shutil.copy(key, home.release_key)
+            home.release_key.chmod(0o600)
+        return home.env
+
+    def sign_release():
+        helper = script("release-fixture-records").stage_bundle_helper(
+            Path(os.environ["V3_BIN"]) / "bundle-cid", parent=Path(os.environ["V3_SAFE"]))
+        script("holder-canary-fixture").sign_install(home.folder, home.data, home.elastos, environment,
+                                                     freeze_installed=True, bundle_cid_bin=helper)
+
+    home.sign_release = sign_release
+
+
+def accept_app(home):
+    """Home records the exact bytes it downloads. This Home has no place to download from, so it is given the same
+    folder as a bundle that the release's key signed."""
+    folder = home.data / "capsules" / APP
+    cid = subprocess.run([str(Path(os.environ["V3_BIN"]) / "bundle-cid"), str(folder)], check=True,
+                         capture_output=True, text=True).stdout.strip()
+    signed = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key", home.release_key,
+                                 stdin=cid.encode()))
+    signature = home.folder / f"{APP}.sig.json"
+    signature.write_text(json.dumps({"schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signed}))
+    accepted, why = home.stage(folder, signature)
+    assert accepted, f"the app was refused: {why}"
 
 
 class Person:
@@ -67,6 +98,14 @@ class Person:
         self.home = copy.copy(home)
         self.home.jar, self.home.token, self.name = http.cookiejar.CookieJar(), "", name
         self.home.enrol(name)
+
+    def for_browser(self):
+        """This person's passkey, for the browser's own authenticator."""
+        key = subprocess.run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in", str(self.home.passkey.path)],
+                             check=True, capture_output=True).stdout
+        self.home.passkey.count += 1000
+        return {"name": self.name, "id": base64.b64encode(self.home.passkey.id).decode(),
+                "key": base64.b64encode(key).decode(), "count": self.home.passkey.count}
 
     def another_window(self):
         """The same person signs in once more, from another browser."""
@@ -178,7 +217,7 @@ def after_sign_out(person):
     left.choose("Documents/note.txt", "The file says:", left.home.frame(left.app))
 
 
-def browser(home):
+def browser(home, people):
     """The same in Home's own page, drawn and used in a real browser at two sizes."""
     real = Path(os.environ.get("V3_REAL_HOME", os.environ["HOME"]))
     module = os.environ.get("ELASTOS_PLAYWRIGHT_MODULE") or next(
@@ -190,8 +229,10 @@ def browser(home):
     files.mkdir()
     for name, data in dict(FILES, **{"note.txt": b"seen in a browser"}).items():
         (files / name).write_bytes(data)
+    # The passkeys go through standard input: a command line can be read by others.
     done = subprocess.run([node, str(ROOT / "scripts/app-files-browser.mjs"), home.origin, str(files)],
                           env=dict(home.env, HOME=str(real), ELASTOS_PLAYWRIGHT_MODULE=module),
+                          input=json.dumps([person.for_browser() for person in people]),
                           capture_output=True, text=True, timeout=600)
     home.record(home.running, "Home's page in a browser")
     if "BROWSER DID NOT START" in done.stderr:
@@ -202,7 +243,9 @@ def browser(home):
 
 with Case("KIT-1") as case:
     with case.check("KIT-1") as proven:
-        home = case.home().install(ship_app).start()
+        home = case.home().install(ship_app)
+        accept_app(home)
+        home.start()
         owner = Person(home, "Owner")
         owner.home.allow_guests()
         guest = Person(home, "Guest")
@@ -226,10 +269,7 @@ with Case("KIT-1") as case:
                           "the frame belongs to another principal", app=person.app)
         for person, _ in people:
             after_sign_out(person)
-        home.stop()
-
-        page = case.home("page").install(ship_app).start()
-        browser(page)
+        browser(home, (owner, guest))
         proven("as the owner and as a guest, the app got only the one file its person chose, never another file, a "
                "folder or a name; Home showed a picture of up to 12 KiB and refused a larger one; the right ended at "
                "sign-out; and all of it was used in Home's page at desktop and phone size")

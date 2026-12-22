@@ -9,6 +9,7 @@ import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./prod
 const [base, files] = process.argv.slice(2);
 assert(base && files, "usage: app-files-browser.mjs <Home address> <folder with the files to share>");
 const app = "files-demo";
+const people = JSON.parse(readFileSync(0, "utf8")); // from the test, which made their accounts
 const sizes = { desktop: { width: 1440, height: 900 }, phone: { width: 390, height: 844 } };
 const wait = { timeout: 60000 };
 
@@ -22,25 +23,24 @@ try {
 
 const tokenOf = (route) => new URLSearchParams(new URL(route, base).hash.slice(1)).get("home_token");
 
-async function signUp(name, owner) {
+async function signIn({ name, id, key, count }) {
   const context = await browser.newContext({ viewport: sizes.desktop });
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
+  const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
     protocol: "ctap2", transport: "internal", hasResidentKey: true,
     hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
   } });
+  await cdp.send("WebAuthn.addCredential", { authenticatorId, credential: {
+    credentialId: id, isResidentCredential: true, rpId: "localhost", privateKey: key, signCount: count,
+    userHandle: Buffer.from(name).toString("base64"),
+  } });
   assert((await page.goto(`${base}/home/`)).ok());
-  if (!owner) {
-    await page.locator("#home-unlock-create").waitFor({ state: "visible", ...wait });
-    await page.locator("#home-unlock-create").click();
-  }
-  await page.locator("#home-unlock-name").waitFor({ state: "visible", ...wait });
-  await page.locator("#home-unlock-name").fill(name);
-  const registered = page.waitForResponse((r) => r.url().endsWith("/api/auth/passkey/register/complete"));
-  await page.locator("#home-unlock-primary").click();
-  assert((await registered).ok(), `${name} can make an account`);
+  await page.locator("#home-unlock-person").waitFor({ state: "visible", ...wait });
+  const signedIn = page.waitForResponse((r) => r.url().endsWith("/api/auth/passkey/authenticate/complete"));
+  await page.locator("#home-unlock-person").click();
+  assert((await signedIn).ok(), `${name} can sign in`);
   return { name, context, page };
 }
 
@@ -105,7 +105,7 @@ async function shareFiles({ page, name }, size, running) {
     await fits(row, file);
     await row.click();
     await screen.getByText(words).waitFor({ state: "visible", ...wait });
-    assert.equal(await dialog.count(), 0, "the list closes");
+    await dialog.waitFor({ state: "hidden", timeout: 5000 });
   };
   await screen.getByText("Shared file", { exact: true }).waitFor({ state: "visible", ...wait });
   // Escape answers the question and leaves the app open.
@@ -134,23 +134,19 @@ async function shareFiles({ page, name }, size, running) {
 }
 
 try {
-  const owner = await signUp("Owner", true);
-  let open = await desktop(owner);
-  const allowed = await owner.context.request.post(`${base}/api/apps/system/access/guest-registration`, {
-    headers: { "x-elastos-home-token": tokenOf((await open("system")).route), origin: "null" }, data: { enabled: true },
-  });
-  assert.equal(allowed.status(), 200, "the owner lets guests in");
-  const guest = await signUp("Guest", false);
-  for (const person of [owner, guest]) {
+  for (const known of people) {
+    const person = await signIn(known);
     for (const size of Object.values(sizes)) {
       await person.page.setViewportSize(size);
       await person.page.reload();
-      open = await desktop(person);
+      const open = await desktop(person);
       if (size === sizes.desktop) await keepFiles(person, open);
       const opened = await open(app);
-      assert.equal(opened.attach_kind, "component");
+      assert.equal(opened.attach_kind, "component", JSON.stringify(opened));
+      assert.equal(opened.launch_status, "launched", JSON.stringify(opened));
       await shareFiles(person, size, opened.capsule_id);
     }
+    await person.context.close();
   }
 } finally {
   await browser.close();
