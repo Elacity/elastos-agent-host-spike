@@ -1151,15 +1151,13 @@ async fn the_owners_archive_key_is_not_read_as_an_agent_already_closed() {
 #[tokio::test]
 async fn an_agent_wrapped_under_another_key_counts_as_closed() {
     let (home, planted, kit) = home_whose_agent_opens("plant-other-wrap");
-    let path = crate::agents::agent_file_path(home.temp.path()).unwrap();
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let slot =
-        &mut value["agents"][0]["protection"]["protectors"][0]["envelope"]["wrapped_data_key"];
-    let mut text = slot.as_str().unwrap().to_string().into_bytes();
-    text[0] = if text[0] == b'A' { b'B' } else { b'A' };
-    *slot = serde_json::Value::String(String::from_utf8(text).unwrap());
-    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    crate::agents::tests::plant_signed_file(home.temp.path(), |value| {
+        let slot =
+            &mut value["agents"][0]["protection"]["protectors"][0]["envelope"]["wrapped_data_key"];
+        let mut text = slot.as_str().unwrap().to_string().into_bytes();
+        text[0] = if text[0] == b'A' { b'B' } else { b'A' };
+        *slot = serde_json::Value::String(String::from_utf8(text).unwrap());
+    });
     assert_eq!(
         crate::agents::opening_agent_count(home.temp.path(), &home.principal_id).unwrap(),
         0,

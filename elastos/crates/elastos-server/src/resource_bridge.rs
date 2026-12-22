@@ -313,12 +313,17 @@ impl BridgePrincipal {
         self.0 == id
     }
 
-    pub(crate) fn signing_did(&self) -> Option<String> {
+    pub(crate) fn public_did(&self) -> Option<String> {
         self.1.clone()
     }
 
     pub(crate) fn into_bridge_principal_string(self) -> String {
         self.0
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn for_test_with_did(id: &str, did: &str) -> Self {
+        Self(id.into(), Some(did.into()))
     }
 
     #[cfg(test)]
@@ -350,8 +355,8 @@ pub struct BridgeContext {
     pub session_id: String,
     /// Runtime principal used to resolve capsule-facing `Users/self` aliases.
     pub principal_id: Option<String>,
-    /// Verified signing DID bound to this activation's principal, when present
-    /// (always present for admitted agents).
+    /// The public identity of whoever this app runs for. Its requests and
+    /// grants are bound to it.
     pub principal_did: Option<String>,
     /// Manifest-declared resource ceilings for capsule-requestable authority:
     /// each a resource pattern and, for a manifest with asks, its actions.
@@ -1478,10 +1483,12 @@ pub(crate) async fn grant_agent_plan_capability_for_test(
     .unwrap();
     let resource = ResourceId::new(&dispatch.resource);
     let pending = store
-        .create_request(
+        .create_request_with_context(
             elastos_runtime::session::SessionId(capsule_id.clone()),
+            principal_did.clone(),
             resource.clone(),
             dispatch.required_action,
+            String::new(),
         )
         .await;
     let token = manager.grant_for_principal_did(
@@ -1700,10 +1707,12 @@ async fn register_one_use_grant(
 ) -> Result<String, ()> {
     let pending = ctx
         .pending_store
-        .create_request(
+        .create_request_with_context(
             elastos_runtime::session::SessionId(ctx.capsule_id.clone()),
+            ctx.principal_did.clone(),
             ResourceId::new(resource),
             action,
+            String::new(),
         )
         .await;
     let id = pending.id.as_str().to_string();
@@ -2100,18 +2109,16 @@ async fn spend_invoked_capability(
     if plan_grant_spend_is_refused(token.id()) {
         return Err(elastos_runtime::capability::manager::ValidationError::TokenRevoked);
     }
-    match expected_principal_did {
-        Some(did) => {
-            manager
-                .validate_for_principal(token, caller, Some(did), action, resource, None)
-                .await
-        }
-        None => {
-            manager
-                .validate(token, caller, action, resource, None)
-                .await
-        }
-    }
+    manager
+        .validate_for_principal(
+            token,
+            caller,
+            expected_principal_did,
+            action,
+            resource,
+            None,
+        )
+        .await
 }
 
 #[cfg(all(test, unix))]
@@ -3265,18 +3272,6 @@ async fn dispatch_admitted_effect(
         }
     }
 
-    if dispatch.scheme == "peer"
-        && dispatch.operation == "gossip_send"
-        && bridge_ctx
-            .principal_id
-            .as_deref()
-            .is_some_and(|id| crate::auth::validate_agent_id(id).is_ok())
-    {
-        if let Err(refusal) = sign_agent_carrier_gossip_request(bridge_ctx, &mut dispatch.request) {
-            return finish_component_invoke(bridge_ctx, audit_id, &dispatch, "denied", refusal);
-        }
-    }
-
     let result = if dispatch.scheme == "model" && dispatch.operation == "runs_get" {
         await_bus_model_run(&bridge_ctx.provider_registry, &dispatch.request).await
     } else {
@@ -3357,69 +3352,6 @@ fn acting_agent_owner(data_dir: &Path, requester_id: &str) -> anyhow::Result<Str
     Ok(owner_id)
 }
 
-fn sign_for_activation(
-    ctx: &BridgeContext,
-    data_dir: &Path,
-    owner: &str,
-    agent: &str,
-    domain: &str,
-    payload: &[u8],
-) -> anyhow::Result<crate::signature_envelope::EnvelopeV1> {
-    let did = ctx
-        .principal_did
-        .as_deref()
-        .context("the agent session has no verified signing identity")?;
-    let signed =
-        crate::agent_signing_key::sign_agent_envelope(data_dir, owner, agent, domain, payload)?;
-    let envelope: crate::signature_envelope::EnvelopeV1 = serde_json::from_slice(&signed)?;
-    anyhow::ensure!(
-        did == envelope.signer_did,
-        "agent signing identity did not match the admitted activation"
-    );
-    Ok(envelope)
-}
-
-fn sign_agent_carrier_gossip_request(
-    bridge_ctx: &BridgeContext,
-    request: &mut serde_json::Value,
-) -> Result<(), serde_json::Value> {
-    use base64::Engine as _;
-    let fail = |msg: &str| resource_error_response("agent_signing_refused", msg);
-    let Some(data_dir) = bridge_ctx.data_dir.as_deref() else {
-        return Err(fail(
-            "agent peer signing requires the Runtime data directory",
-        ));
-    };
-    let Some(agent_id) = bridge_ctx.principal_id.as_deref() else {
-        return Err(fail(
-            "agent peer signing requires an admitted agent principal",
-        ));
-    };
-    let owner_id = acting_agent_owner(data_dir, agent_id).map_err(|err| fail(&err.to_string()))?;
-    let msg_b64 = request
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| fail("agent peer message requires a base64 message body"))?;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(msg_b64)
-        .map_err(|_| fail("agent peer message body is not valid base64"))?;
-    let envelope = sign_for_activation(
-        bridge_ctx,
-        data_dir,
-        &owner_id,
-        agent_id,
-        crate::agent_signing_key::AGENT_CARRIER_MESSAGE_DOMAIN,
-        &raw,
-    )
-    .map_err(|err| fail(&err.to_string()))?;
-    let signed = serde_json::to_vec(&envelope).map_err(|err| fail(&err.to_string()))?;
-    request["message"] =
-        serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&signed));
-    request["sender_id"] = serde_json::Value::String(envelope.signer_did);
-    Ok(())
-}
-
 /// The Runtime's answer to an agent plan submission: one pending record built
 /// from the caller's Runtime context, returned whole. The record's principal
 /// is the owner on the requesting agent's stored record; the step is not run.
@@ -3460,26 +3392,16 @@ async fn submit_agent_plan_response(
         );
     };
     let now = elapsed.as_secs();
-    let payload = serde_json::json!({
-        "owner_id": owner_id,
-        "requester_id": requester_id,
-        "capsule_id": bridge_ctx.capsule_id,
-        "session_id": bridge_ctx.session_id,
-        "plan": plan,
-        "submitted_at": now,
-    });
-    let envelope = match sign_for_activation(
-        bridge_ctx,
-        data_dir,
-        &owner_id,
-        requester_id,
-        crate::agent_signing_key::AGENT_PLAN_ENVELOPE_DOMAIN,
-        payload.to_string().as_bytes(),
-    ) {
-        Ok(envelope) => envelope,
-        Err(err) => return resource_error_response("submit_agent_plan_refused", &err.to_string()),
-    };
-    match crate::api::gateway::submit_pending_agent_plan_signed(
+    // The agent that Home admitted for this run signs, and no other.
+    let signer = crate::agents::live_agent_did(data_dir, &owner_id, requester_id);
+    let admitted = bridge_ctx.principal_did.as_deref();
+    if admitted.is_none() || !matches!(&signer, Ok(did) if did.as_deref() == admitted) {
+        return resource_error_response(
+            "submit_agent_plan_refused",
+            "the agent's identity is not the one this run was started with",
+        );
+    }
+    match crate::api::gateway::submit_signed_agent_plan(
         data_dir,
         (
             &owner_id,
@@ -3488,7 +3410,6 @@ async fn submit_agent_plan_response(
             &bridge_ctx.session_id,
         ),
         plan,
-        serde_json::json!(envelope),
         now,
     ) {
         Ok(record) => {
@@ -4792,11 +4713,12 @@ async fn handle_request_with_launch(
                 }
 
                 // Create a pending request — the shell decides whether to grant.
-                let pending = crate::api::handlers::capability::create_request_retiring(
+                let caller = elastos_runtime::session::SessionId(ctx.capsule_id.clone());
+                let pending = crate::api::handlers::capability::create_request_retiring_as(
                     &ctx.pending_store,
                     &ctx.capability_manager,
                     ctx.host_state.as_deref(),
-                    elastos_runtime::session::SessionId(ctx.capsule_id.clone()),
+                    (caller, ctx.principal_did.clone()),
                     resource_id.clone(),
                     action,
                     reason,
@@ -7779,7 +7701,8 @@ pub(crate) mod tests {
         // agent check and again in `LaunchInput::Selector` to bind delivery
         // to the admitted person for both new and reused residents.
         // `start_resident_by_bundle_observed` and supervisor each read it once.
-        // The two Runtime conversions below stay at the launch boundaries.
+        // Runtime converts it once, for both launch boundaries, together with
+        // the person's or agent's public identity.
         assert_eq!(
             production_counts("principal_str"),
             expected_counts(&[
@@ -7792,7 +7715,7 @@ pub(crate) mod tests {
         assert_eq!(
             production_counts("into_bridge_principal_string"),
             expected_counts(&[
-                ("elastos-server/src/runtime.rs", 2),
+                ("elastos-server/src/runtime.rs", 1),
                 ("elastos-server/src/supervisor.rs", 1),
             ]),
             "into_bridge_principal_string uses"
@@ -8379,6 +8302,44 @@ pub(crate) mod tests {
             None,
         );
         encode_bridge_capability_token(&token)
+    }
+
+    /// A one-time grant made for Alice's app. The same app cannot use it for
+    /// Bob, an agent, or nobody, and trying does not use it up.
+    #[tokio::test]
+    async fn a_grant_for_one_person_is_refused_for_anyone_else() {
+        let provider = Arc::new(CapturingProvider::default());
+        let mut alice = bridge_context();
+        crate::provider_claims::replace_builtin(&alice.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
+        alice.manifest_capabilities = any_action(vec![uri.to_string()]);
+        alice.principal_did = Some("did:key:alice".into());
+        let token = alice.capability_manager.grant_for_principal_did(
+            &alice.capsule_id,
+            alice.principal_did.clone(),
+            ResourceId::new(uri),
+            Action::Read,
+            TokenConstraints::new(0, false, None, Some(1)),
+            None,
+        );
+        let read = serde_json::json!({
+            "uri": uri, "operation": "read", "body": {"path": uri},
+            "token": encode_bridge_capability_token(&token),
+        });
+        for other in [None, Some("did:key:bob"), Some("did:key:an-agent")] {
+            let mut caller = alice.clone();
+            caller.principal_did = other.map(str::to_string);
+            let refused = authorize_and_dispatch_resource_invoke(&read, &caller).await;
+            assert_eq!(refused["code"], "capability_denied", "{other:?}: {refused}");
+        }
+        assert!(provider.requests().await.is_empty());
+        let answered = authorize_and_dispatch_resource_invoke(&read, &alice).await;
+        assert_eq!(answered["result"]["status"], "ok", "{answered}");
+        let again = authorize_and_dispatch_resource_invoke(&read, &alice).await;
+        assert_eq!(again["code"], "capability_denied", "{again}");
+        assert_eq!(provider.requests().await.len(), 1);
     }
 
     fn once_read_token(ctx: &BridgeContext, resource: &str) -> (CapabilityToken, String) {
@@ -9926,7 +9887,8 @@ pub(crate) mod tests {
         use elastos_runtime::capability::pending::{GrantDuration, Settler};
         use elastos_runtime::capability::pending::{MAX_PENDING_PER_SESSION, MAX_PENDING_REQUESTS};
         use elastos_runtime::capability::TokenConstraints;
-        let ctx = bridge_context();
+        let mut ctx = bridge_context();
+        ctx.principal_did = Some("did:key:person".into());
         let (store, manager) = (ctx.pending_store.clone(), ctx.capability_manager.clone());
         let resource = ResourceId::new("localhost://Local/SharedByLocalUsersAndBots/Home/a.txt");
         for n in 0..MAX_PENDING_REQUESTS {
@@ -9972,6 +9934,8 @@ pub(crate) mod tests {
             tokio::task::yield_now().await;
         };
         let admitted = admitted.expect("the bridge admits a request once dead grants are retired");
+        let row = store.get_request(&admitted).await.unwrap();
+        assert_eq!(row.principal_did.as_deref(), Some("did:key:person"));
         store
             .deny_request_by(&admitted, "test done", Settler::Shell)
             .await
@@ -13537,58 +13501,6 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn wire_u14_peer_envelope_requires_the_admitted_signer() {
-        use crate::signature_envelope::{verify_envelope, SignaturePolicy, MAX_ENVELOPE_BYTES};
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let Some((_home, mut ctx, _, _, _)) = submit_agent_plan_context().await else {
-            return assert_refused_without_agents_built().await;
-        };
-        let raw = "Notes: 🌿".as_bytes();
-        let mut request = serde_json::json!({"message": STANDARD.encode(raw)});
-        sign_agent_carrier_gossip_request(&ctx, &mut request).unwrap();
-        let signed = STANDARD
-            .decode(request["message"].as_str().unwrap())
-            .unwrap();
-        let policy = SignaturePolicy {
-            required: &["ed25519"],
-            optional: &[],
-        };
-        let (payload, signer) =
-            verify_envelope(&signed, "elastos.agent.carrier.message.v1", &policy).unwrap();
-        assert_eq!(payload, raw);
-        assert_eq!(Some(&signer), ctx.principal_did.as_ref());
-        assert_eq!(request["sender_id"], signer);
-        for (body, reason) in [
-            (
-                String::new(),
-                "agent peer message requires a base64 message body",
-            ),
-            (
-                "!".to_string(),
-                "agent peer message body is not valid base64",
-            ),
-            (
-                STANDARD.encode(vec![0; MAX_ENVELOPE_BYTES + 1]),
-                "oversize payload",
-            ),
-        ] {
-            let mut input = serde_json::json!({"message": body});
-            let err = sign_agent_carrier_gossip_request(&ctx, &mut input).unwrap_err();
-            assert_eq!(err["code"], "agent_signing_refused");
-            assert_eq!(err["message"], reason);
-            assert_eq!(input["message"], body);
-        }
-        for did in [None, Some("different".into())] {
-            ctx.principal_did = did;
-            let mut input = serde_json::json!({"message": STANDARD.encode(raw)});
-            let err = sign_agent_carrier_gossip_request(&ctx, &mut input).unwrap_err();
-            assert_eq!(err["code"], "agent_signing_refused");
-            assert!(input.get("sender_id").is_none());
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn wire_u14_missing_or_changed_identity_never_writes_a_plan() {
         let Some((_home, mut ctx, provider, _, _)) = submit_agent_plan_context().await else {
             return assert_refused_without_agents_built().await;
@@ -13597,7 +13509,7 @@ pub(crate) mod tests {
         for did in [None, Some("different".to_string())] {
             ctx.principal_did = did;
             let response = submit_with_write(&ctx, 73, &plan).await;
-            assert_submit_refused(&response, &ctx, &provider, "signing identity").await;
+            assert_submit_refused(&response, &ctx, &provider, "started with").await;
         }
     }
 
@@ -15124,7 +15036,7 @@ fn after() {
             "the checks before the plan admit do not count the one-use grant"
         );
         assert!(
-            !checks.contains(".validate("),
+            !checks.contains(".validate"),
             "validate consumes a one-use grant and stays after admit"
         );
         assert_eq!(authorize.matches("spend_invoked_capability(").count(), 1);
@@ -15136,7 +15048,8 @@ fn after() {
         );
         let spend = function_body(&source, "spend_invoked_capability");
         let refusal_at = spend.find("plan_grant_spend_is_refused(").expect("refusal");
-        let validate_at = spend.find(".validate(").expect("validate");
+        assert_eq!(spend.matches(".validate").count(), 1);
+        let validate_at = spend.find(".validate_for_principal(").expect("validate");
         assert!(
             refusal_at < validate_at,
             "the refusal check runs before validate counts a use"

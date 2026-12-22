@@ -259,6 +259,25 @@ pub(crate) fn set_dispatch_active(data_dir: &Path, owner_id: &str, agent_id: &st
     .unwrap();
 }
 
+/// The agent file as another release of Home would have written and signed it.
+pub(crate) fn plant_signed_file(data_dir: &Path, change: impl FnOnce(&mut Value)) {
+    let path = agent_file_path(data_dir).unwrap();
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    change(&mut value);
+    let mut after: AgentRecordsFile = serde_json::from_value(value).unwrap();
+    after.sequence += 1;
+    let mut row = after.last_audit.clone().unwrap();
+    row.sequence = after.sequence;
+    row.confirmed = false;
+    row.operation = Operation::Heal.event_type().into();
+    row.pending_signature = None;
+    after.last_audit = Some(row.clone());
+    let bytes = serde_json::to_vec_pretty(&after).unwrap();
+    crate::agent_record_audit::repair_recorded_audit(data_dir, &row, &bytes).unwrap();
+    after.last_audit.as_mut().unwrap().confirmed = true;
+    crate::auth::atomic_write(&path, &serde_json::to_vec_pretty(&after).unwrap()).unwrap();
+}
+
 /// Sign the synthetic file floor without appending another spend event.
 pub(crate) fn plant_stored_total(data_dir: &Path, agent_id: &str, spent: u64, active: bool) {
     let opened = open(data_dir, true).unwrap();
@@ -3010,6 +3029,20 @@ fn sign_agent_envelope_refuses_a_retired_agent() {
         refusal_of(sign_unit(&home, &created.agent_id)),
         NO_SUCH_AGENT
     );
+}
+
+#[cfg(feature = "prototype-agents")]
+#[test]
+fn a_live_identity_is_the_owners_agents_until_it_is_retired() {
+    let home = Home::new();
+    turn_on(&home);
+    let created = create_one(&home, "request-live-identity");
+    let of = |owner: &str| live_agent_did(home.path(), owner, &created.agent_id).unwrap();
+    assert!(created.agent_did.is_some());
+    assert_eq!(of(OWNER_ID), created.agent_did);
+    assert_eq!(of("person:local:somebody-else"), None);
+    retire_in_any_build(home.path(), &home.caller(), &created.agent_id, 12).unwrap();
+    assert_eq!(of(OWNER_ID), None);
 }
 
 #[cfg(feature = "prototype-agents")]

@@ -287,6 +287,8 @@ pub async fn request_status(
 
 #[derive(Debug, Serialize)]
 pub struct PendingRequestOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub request_id: String,
     pub session_id: String,
     pub resource: String,
@@ -313,6 +315,7 @@ pub async fn list_pending(
     let requests = pending
         .into_iter()
         .map(|r| PendingRequestOutput {
+            principal_did: r.principal_did,
             request_id: r.id.to_string(),
             session_id: r.session_id.to_string(),
             resource: r.resource.to_string(),
@@ -359,25 +362,7 @@ pub struct GrantRequestOutput {
 /// Grant a pending capability request (shell only).
 pub async fn grant_request(
     State(state): State<CapabilityState>,
-    Extension(session): Extension<Session>, // Shell check done by middleware
-    runtime: Option<Extension<Arc<crate::runtime::Runtime>>>,
-    Json(input): Json<GrantRequestInput>,
-) -> Result<Json<GrantRequestOutput>, (StatusCode, String)> {
-    let principal_did = match (
-        runtime,
-        state.pending_store.get_request(&input.request_id).await,
-    ) {
-        (Some(Extension(rt)), Some(req)) => rt.bridge_principal_did(req.session_id.as_str()),
-        _ => None,
-    };
-    grant_request_for_principal_did(State(state), Extension(session), principal_did, Json(input))
-        .await
-}
-
-pub(crate) async fn grant_request_for_principal_did(
-    State(state): State<CapabilityState>,
     Extension(_session): Extension<Session>, // Shell check done by middleware
-    principal_did: Option<String>,
     Json(input): Json<GrantRequestInput>,
 ) -> Result<Json<GrantRequestOutput>, (StatusCode, String)> {
     // Parse duration
@@ -420,7 +405,7 @@ pub(crate) async fn grant_request_for_principal_did(
     // Use session ID as capsule ID for now
     let token = state.capability_manager.grant_for_principal_did(
         &request.session_id.to_string(),
-        principal_did,
+        request.principal_did.clone(),
         request.resource.clone(),
         request.action,
         constraints,
@@ -498,6 +483,8 @@ pub async fn deny_request(
 
 #[derive(Debug, Serialize)]
 pub struct CapabilityOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub request_id: String,
     /// The grant's session. Only the `all_sessions_live` view names it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -533,6 +520,7 @@ fn capability_output(
         return None;
     };
     Some(CapabilityOutput {
+        principal_did: r.principal_did.clone(),
         request_id: r.id.to_string(),
         session_id,
         resource: r.resource.to_string(),
@@ -578,7 +566,7 @@ async fn is_live(
                 .can_still_validate_for_principal(
                     token,
                     r.session_id.as_str(),
-                    token.principal_did(),
+                    r.principal_did.as_deref(),
                 )
                 .await
                 || guest_still_holds(guests, r.session_id.as_str(), token).await
@@ -604,10 +592,24 @@ pub async fn create_request_retiring(
     action: Action,
     reason: String,
 ) -> PendingCapabilityRequest {
+    let caller = (session_id, None);
+    create_request_retiring_as(store, manager, guests, caller, resource, action, reason).await
+}
+
+pub(crate) async fn create_request_retiring_as(
+    store: &PendingRequestStore,
+    manager: &CapabilityManager,
+    guests: Option<&elastos_compute::providers::HostState>,
+    (session_id, principal_did): (SessionId, Option<String>),
+    resource: ResourceId,
+    action: Action,
+    reason: String,
+) -> PendingCapabilityRequest {
     retire_dead_grants(store, manager, guests).await;
     if plan_submit_reuses_its_card(&resource) {
         if let Some(existing) = store.list_requests().await.into_iter().find(|request| {
             request.is_pending()
+                && request.principal_did == principal_did
                 && request.session_id.as_str() == session_id.as_str()
                 && request.resource.as_str() == resource.as_str()
                 && request.action == action
@@ -615,7 +617,8 @@ pub async fn create_request_retiring(
             return existing;
         }
     }
-    let request = store.create_request_with_reason(session_id, resource, action, reason);
+    let request =
+        store.create_request_with_context(session_id, principal_did, resource, action, reason);
     request.await
 }
 

@@ -411,9 +411,6 @@ pub(crate) fn verify_agent_signing_key(
 /// Domain separator for Runtime-signed pending agent plans.
 pub(crate) const AGENT_PLAN_ENVELOPE_DOMAIN: &str = "elastos.agent.plan.v1";
 
-/// Domain separator for Runtime-signed agent-originated peer messages.
-pub(crate) const AGENT_CARRIER_MESSAGE_DOMAIN: &str = "elastos.agent.carrier.message.v1";
-
 /// Signs one domain-separated envelope with the agent's own signing key.
 ///
 /// Admission verifies the sealed bundle through `verify_agent_signing_key`.

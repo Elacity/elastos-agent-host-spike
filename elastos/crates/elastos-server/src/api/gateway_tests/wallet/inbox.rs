@@ -230,6 +230,7 @@ fn test_capsule_capability_requests_render_as_inbox_notifications() {
             request_id: "cap-1".to_string(),
             agent_id: String::new(),
             session_id: String::new(),
+            principal_did: None,
             resource: "elastos://content/publish".to_string(),
             action: "execute".to_string(),
             requested_at: 42,

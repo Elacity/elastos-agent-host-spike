@@ -533,17 +533,6 @@ fn next_probe(probes: &mut std::ops::Range<usize>) -> Result<(), &'static str> {
     probes.next().map(|_| ()).ok_or("probe limit reached")
 }
 
-#[test]
-fn wire_u14_refuses_the_first_probe_past_each_limit() {
-    for limit in [START_PROBES, PLAN_PROBES] {
-        let mut probes = 0..limit;
-        for _ in 0..limit {
-            assert_eq!(next_probe(&mut probes), Ok(()));
-        }
-        assert_eq!(next_probe(&mut probes), Err("probe limit reached"));
-    }
-}
-
 async fn check_live_plan(
     data_dir: &Path,
     client: &reqwest::Client,

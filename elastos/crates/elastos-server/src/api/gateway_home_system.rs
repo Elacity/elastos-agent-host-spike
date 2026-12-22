@@ -581,9 +581,13 @@ pub(super) async fn people_summary(
         };
         // The local Profile DID, so People can show "Your DID" and copy it.
         // It is deliberately not part of `identity`, which never carries DIDs.
-        let profile_id = contact_authority
-            .as_ref()
-            .map(|authority| authority.profile.document().profile_did.clone());
+        // It is there without a community service, which contacts need.
+        let profile_id = match contact_authority.as_ref() {
+            Some(authority) => Some(authority.profile.document().profile_did.clone()),
+            None => load_profile_authority_for_context(&data_dir, &context)
+                .unwrap_or_default()
+                .map(|profile| profile.document().profile_did.clone()),
+        };
         Ok::<_, anyhow::Error>(serde_json::json!({
             "schema": "elastos.people.summary/v1",
             "identity": identity.without_device_identity(),
@@ -3243,7 +3247,9 @@ pub(super) async fn people_profile_update(
                 &principal,
                 context.session_id(),
                 &req.display_name,
-            )
+            )?;
+            let auth_dir = home_launch_auth_data_dir(&state.data_dir);
+            crate::principal_did::bind_active(&auth_dir, context.session_id()).map(|_| ())
         })();
         if let Err(err) = initialized {
             return home_error_response(err);

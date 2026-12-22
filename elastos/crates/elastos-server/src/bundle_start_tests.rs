@@ -2426,7 +2426,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(start.matches(bounded).count(), 1);
     let detached =
         "self.start_loaded(\n            component,\n            &mut handle,\n            \
-                    Vec::new(),\n            Some(principal.into_bridge_principal_string()),\n            \
+                    Vec::new(),\n            principal,\n            \
                     None,\n            LaunchMode::Detached,\n        )";
     assert_eq!(resident.matches(detached).count(), 1);
     // One capsule is loaded, from the walked bytes and the judged manifest:

@@ -92,8 +92,11 @@ function callOf(path, init = {}) {
   };
 }
 
-function mount(request, confirmStepUp) {
+// `installed` is what the Home answers about its agent apps; the other
+// requests go to the test.
+function mount(request, confirmStepUp, installed = () => Promise.resolve({ apps: ["agent-host"] })) {
   const nodes = {
+    "#agent-apps": Object.assign(element("p"), { hidden: true }),
     "#agents-list": element("div"),
     "#agents-status": element("p"),
     "#agent-form": element("div"),
@@ -111,8 +114,10 @@ function mount(request, confirmStepUp) {
     querySelector: (selector) => nodes[selector] || query({ children: Object.values(nodes) }, selector),
     querySelectorAll: (selector) => (selector === '[data-settings="agents"]' ? [agentsNav] : []),
   };
-  const bound = bindAgents(doc, request, confirmStepUp);
+  const ask = (path, init) => (path === "/api/apps/system/agents/apps" ? installed() : request(path, init));
+  const bound = bindAgents(doc, ask, confirmStepUp);
   return {
+    noApps: nodes["#agent-apps"],
     nav: agentsNav,
     status: nodes["#agents-status"],
     name: nodes["#agent-name"],
@@ -405,6 +410,28 @@ test("agents off offers allow, and allow calls the enable route before create", 
   assert.equal(ui.state(AGENT_ID), OFF);
   assert.equal(ui.name.value, "");
   assert.equal(calls.some((call) => call.path.endsWith("/activate")), false);
+});
+
+test("the page says beside the switch that no agent app is installed", async () => {
+  assert.match(agentsPage(), /id="agent-allow"[^\n]*\n\s*<p id="agent-apps"[^>]*hidden>No agent app is installed yet\.<\/p>/);
+  let on = false;
+  let apps = [];
+  const request = (path) => (on
+    ? Promise.resolve({ agents: [] })
+    : Promise.reject(new Error(`request failed: 409 ${NOT_ON}`)));
+  const ui = mount(request, undefined, () => Promise.resolve({ apps }));
+  await ui.load();
+  assert.deepEqual([ui.allow.hidden, ui.noApps.hidden], [false, false], "off");
+  on = true;
+  await ui.load();
+  assert.deepEqual([ui.form.hidden, ui.noApps.hidden], [true, false], "on, with nothing to make an agent from");
+  apps = ["agent-host"];
+  await ui.load();
+  assert.deepEqual([ui.form.hidden, ui.noApps.hidden], [false, true], "on, with an app");
+  // A Home that does not say is not a Home without apps.
+  const silent = mount(request, undefined, () => Promise.reject(new Error("request failed: 500 no")));
+  await silent.load();
+  assert.deepEqual([silent.form.hidden, silent.noApps.hidden], [false, true]);
 });
 
 test("a failed turn on or off shows the server reason and offers no retry", async () => {

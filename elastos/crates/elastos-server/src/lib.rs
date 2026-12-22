@@ -131,6 +131,7 @@ pub(crate) mod object_store;
 pub mod operator_control;
 pub mod ownership;
 pub(crate) mod page_launch;
+pub(crate) mod principal_did;
 pub mod protected_content_config;
 pub(crate) mod protected_content_elacity_metadata;
 pub(crate) mod protected_content_market;

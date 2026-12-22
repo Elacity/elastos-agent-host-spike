@@ -59,6 +59,9 @@ export function bindAgents(doc, request, confirmStepUp) {
     "#agents-list", "#agents-status", "#agent-form", "#agent-name", "#agent-host", "#agent-create", "#agent-allow", "#agent-retry",
   ].map((id) => doc.querySelector(id));
   if (!listNode || !statusNode || !formNode || !nameInput || !hostInput || !createButton || !allowButton || !retryButton) return { load() {} };
+  const noAppsNode = doc.querySelector("#agent-apps");
+  // Null until the Home says which installed apps an agent can be made from.
+  let apps = null;
   let agents = [], pendingId = "", pendingLabel = "", failure = "", retry = null, busy = false, gate = "wait", stopping = new Set(), running = new Set(), unknownNotes = new Map();
 
   function paint() {
@@ -78,7 +81,9 @@ export function bindAgents(doc, request, confirmStepUp) {
       }
     }
     statusNode.textContent = banner || (gate === "missing" ? "Agents are not built into this Runtime" : gate === "off" ? HOME_OFF : "");
-    formNode.hidden = gate !== "ready";
+    const noApps = Array.isArray(apps) && !apps.length && (gate === "ready" || gate === "off");
+    if (noAppsNode) noAppsNode.hidden = !noApps;
+    formNode.hidden = gate !== "ready" || noApps;
     allowButton.hidden = gate !== "off";
     allowButton.disabled = busy;
     retryButton.hidden = !retry;
@@ -145,6 +150,16 @@ export function bindAgents(doc, request, confirmStepUp) {
     }
   }
 
+  async function loadApps() {
+    try {
+      const body = await request("/api/apps/system/agents/apps");
+      apps = body && Array.isArray(body.apps) ? body.apps : null;
+    } catch (ignored) {
+      text(ignored);
+      apps = null;
+    }
+  }
+
   async function load() {
     let body;
     try {
@@ -154,6 +169,7 @@ export function bindAgents(doc, request, confirmStepUp) {
       if (why === NOT_BUILT || why === NOT_ON) {
         gate = why === NOT_ON ? "off" : "missing";
         agents = [];
+        if (gate === "off") await loadApps();
         return;
       }
       throw error;
@@ -161,6 +177,7 @@ export function bindAgents(doc, request, confirmStepUp) {
     if (!body || !Array.isArray(body.agents)) throw pageRefusal("The Home did not list agents.");
     agents = body.agents;
     gate = "ready";
+    await loadApps();
     // The list is this Home's agent file. It does not read the Runtime's
     // stopping mark, so a reload shows the stored on/off state, and Start is
     // offered again.

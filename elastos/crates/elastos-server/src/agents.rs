@@ -498,6 +498,18 @@ pub(crate) fn floor_checkpoint(
     crate::auth::sign_audit_event(data_dir, checkpoint).map(Some)
 }
 
+/// The rows that one new event adds to the audit record: before it, the
+/// checkpoint of the agent file, when the last mention of that file would
+/// otherwise be dropped.
+pub(crate) fn rows_to_append(
+    data_dir: &Path,
+    rows: &[RuntimeAuditEventV1],
+    event: RuntimeAuditEventV1,
+) -> anyhow::Result<Vec<RuntimeAuditEventV1>> {
+    let checkpoint = floor_checkpoint(data_dir, rows, crate::auth::AUDIT_RETENTION_LIMIT)?;
+    Ok(checkpoint.into_iter().chain([event]).collect())
+}
+
 const PENDING_DOMAIN: &str = "elastos.agent.records.pending.v1";
 
 fn verify_pending(
@@ -2663,8 +2675,24 @@ pub(crate) fn set_active(
     Ok(shown)
 }
 
-/// The recorded DID for one agent id. Unit 4's principal DID resolver uses
-/// this lookup without mutating or inventing keys.
+/// The public identity of this owner's agent, or `None` when it has none, is
+/// retired, or belongs to somebody else. Turning an agent off keeps it.
+pub(crate) fn live_agent_did(
+    data_dir: &Path,
+    owner_id: &str,
+    agent_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let opened = open(data_dir, false)?;
+    let agent = opened.file.agents.iter().find(|agent| {
+        agent.record.principal_id == agent_id
+            && agent.record.owner.as_deref() == Some(owner_id)
+            && agent.record.retired_at.is_none()
+    });
+    Ok(agent.and_then(|agent| agent.agent_did.clone()))
+}
+
+/// The recorded DID for one agent id, also of a retired agent.
+#[cfg(test)]
 pub(crate) fn agent_did_for_principal(
     data_dir: &Path,
     agent_id: &str,
@@ -2677,12 +2705,6 @@ pub(crate) fn agent_did_for_principal(
         .find(|agent| agent.record.principal_id == agent_id)
         .and_then(|agent| agent.agent_did.clone()))
 }
-
-// Unit 4's principal DID resolver calls this lookup. Keeping the signature
-// referenced prevents a dead-code warning in production builds before Unit 4
-// lands, without using an allow attribute.
-type AgentDidForPrincipal = fn(&Path, &str) -> anyhow::Result<Option<String>>;
-const _: AgentDidForPrincipal = agent_did_for_principal;
 
 /// One stored agent of `owner_id`, for a launch. Every gate applies before a
 /// record leaves this module: the build, the Home's stored choice, a stored

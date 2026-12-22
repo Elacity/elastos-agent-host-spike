@@ -1636,6 +1636,34 @@ mod on {
     }
 
     #[tokio::test]
+    async fn the_page_learns_which_agent_apps_are_installed() {
+        const APPS: &str = "/api/apps/system/agents/apps";
+        let get = |app: &Router, token: &str| {
+            let request = test_browser_request("localhost:61180", "null")
+                .uri(APPS)
+                .header("x-elastos-home-token", token)
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+        // Agents are still off, and the owner may ask.
+        let installed = installed_home();
+        let token = &installed.owner.system_token;
+        let found = answer(get(&installed.app, token).await.unwrap()).await;
+        assert_eq!(
+            found,
+            (StatusCode::OK, format!(r#"{{"apps":["{AGENT_HOST}"]}}"#))
+        );
+        let nobody = answer(get(&installed.app, "").await.unwrap()).await;
+        assert_ne!(nobody.0, StatusCode::OK);
+        // An app that is no longer what the release holds does not count.
+        let folder = installed.home.data.join("capsules").join(AGENT_HOST);
+        std::fs::write(folder.join("extra.txt"), b"changed").unwrap();
+        let found = answer(get(&installed.app, token).await.unwrap()).await;
+        assert_eq!(found, (StatusCode::OK, r#"{"apps":[]}"#.to_string()));
+    }
+
+    #[tokio::test]
     async fn wire_u14_signed_floor_guards_list_write_and_principal_lookup() {
         let installed = installed_home();
         let id = create_agent(&installed, "wire-u14").await;

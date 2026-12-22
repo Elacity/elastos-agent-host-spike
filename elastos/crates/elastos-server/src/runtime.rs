@@ -710,7 +710,8 @@ pub struct Runtime {
     host_state: Arc<elastos_compute::providers::HostState>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
     bridge_manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
-    /// Per-launch verified signing DID bound to the activation's principal.
+    /// The public identity of whoever each running app runs for, by its id: a
+    /// person's from their session, an agent's from its admission.
     bridge_principal_dids: Arc<StdRwLock<HashMap<String, String>>>,
     /// Model-token ceiling for an admitted agent, by capsule id. A missing
     /// entry is not an admitted agent. Present, including 0, is the ceiling
@@ -2569,7 +2570,17 @@ struct LaunchIdentity {
     principal_did: Option<String>,
 }
 
-// Starts by bundle ID carry the stored person alone.
+impl From<BridgePrincipal> for LaunchIdentity {
+    fn from(principal: BridgePrincipal) -> Self {
+        Self {
+            principal_did: principal.public_did(),
+            principal_id: Some(principal.into_bridge_principal_string()),
+        }
+    }
+}
+
+/// A bounded program that a content page starts. It cannot ask who the person
+/// is, and its rights end with it.
 impl From<Option<String>> for LaunchIdentity {
     fn from(principal_id: Option<String>) -> Self {
         Self {
@@ -2743,7 +2754,8 @@ impl Runtime {
         (ceiling, budget)
     }
 
-    /// The verified signing DID held for a live activation's principal.
+    /// Whose identity a running app has, by its id.
+    #[cfg(test)]
     pub(crate) fn bridge_principal_did(&self, session_id: &str) -> Option<String> {
         self.bridge_principal_dids
             .read()
@@ -5259,16 +5271,15 @@ impl Runtime {
                     .await?;
             }
         }
-        let principal_did = principal_id.as_ref().and_then(BridgePrincipal::signing_did);
-        let principal_id = principal_id.map(BridgePrincipal::into_bridge_principal_string);
+        let identity = match principal_id {
+            Some(principal) => LaunchIdentity::from(principal),
+            None => LaunchIdentity::from(None),
+        };
         self.start_loaded(
             provider,
             &mut handle,
             args,
-            LaunchIdentity {
-                principal_id,
-                principal_did,
-            },
+            identity,
             admitted_model.map(|ceiling| (ceiling, live_run)),
             mode,
         )
@@ -5860,7 +5871,7 @@ impl Runtime {
             component,
             &mut handle,
             Vec::new(),
-            Some(principal.into_bridge_principal_string()),
+            principal,
             None,
             LaunchMode::Detached,
         );
@@ -6050,7 +6061,9 @@ impl Runtime {
         }
     }
 
-    /// Use the existing device identity; a launch creates no identity state.
+    /// Tells the app this computer's identity.
+    /// A Runtime that Home started has a key of its own; it answers with the
+    /// identity Home gave it. A launch creates no identity.
     async fn bind_component_context(
         &self,
         handle: &CapsuleHandle,
@@ -6063,8 +6076,10 @@ impl Runtime {
             .unwrap_or_else(|err| err.into_inner())
             .as_ref()
             .map(|authority| authority.data_dir.clone());
+        let homes = crate::api::gateway::identity_home_gave();
         #[cfg(unix)]
         let device = match data_dir.or(home.as_deref()) {
+            _ if homes.is_some() => Ok(homes),
             Some(data_dir) => {
                 let data_dir = data_dir.to_path_buf();
                 tokio::task::spawn_blocking(move || {
@@ -6079,7 +6094,7 @@ impl Runtime {
         #[cfg(not(unix))]
         let device = {
             let _ = (data_dir, home);
-            Ok::<Option<String>, ElastosError>(None)
+            Ok::<Option<String>, ElastosError>(homes)
         };
         if let Some(component) = &self.component_provider {
             if let Err(err) = match device {
@@ -12025,11 +12040,35 @@ pub(crate) mod tests {
                 "-".into()
             };
             let mut handles = Vec::new();
+            let did = "did:key:profile";
+            let person = || Some(BridgePrincipal::for_test_with_did("person:local:a", did));
             for (folder, _) in &folders {
                 let (handle, _) = runtime
-                    .run_local_with_signer(folder, Vec::new(), None)
+                    .run_local_with_signer(folder, Vec::new(), person())
                     .await
                     .unwrap();
+                handles.push(handle);
+            }
+            if existing {
+                use crate::bundle_admission::tests::signed;
+                use crate::stage_cmd::{bundle_cid, stage_bundle};
+                let dir = temp.path();
+                let folder = dir.join("resident");
+                std::fs::create_dir(&folder).unwrap();
+                let manifest =
+                    crate::bundle_start_tests::v2_manifest("agent-host", serde_json::Value::Null);
+                std::fs::write(folder.join("capsule.json"), manifest).unwrap();
+                std::fs::write(folder.join("app.component.wasm"), &bytes).unwrap();
+                let inventory = r#"{"external":{},"capsules":{},"profiles":{}}"#;
+                std::fs::write(dir.join("components.json"), inventory).unwrap();
+                let cid = bundle_cid(&folder).unwrap();
+                let sig = dir.join("probe.sig.json");
+                std::fs::write(&sig, signed(&cid, &key)).unwrap();
+                stage_bundle(&runtime, dir, &folder, &sig).await.unwrap();
+                let start = runtime.start_resident_by_bundle(dir, &cid, person());
+                let (handle, _) = start.await.unwrap();
+                assert_eq!(runtime.bridge_principal_did(&handle.id.0), Some(did.into()));
+                folders.push((folder, cid));
                 handles.push(handle);
             }
             assert_ne!(handles[0].id, handles[1].id);

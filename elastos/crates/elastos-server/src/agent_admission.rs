@@ -463,6 +463,26 @@ pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> any
     Ok(())
 }
 
+/// The installed apps that an owner can make an agent from: each declares an
+/// agent and passes every check of [`verify_agent_host`].
+pub(crate) fn installed_agent_apps(data_dir: &Path) -> Vec<String> {
+    let Ok(folders) = std::fs::read_dir(data_dir.join("capsules")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = folders
+        .flatten()
+        .filter_map(|folder| folder.file_name().into_string().ok())
+        .filter(|name| {
+            let folder = data_dir.join("capsules").join(name);
+            crate::api::capsule_inventory::load_capsule_manifest(&folder, name)
+                .is_some_and(|manifest| manifest.agent.is_some())
+                && verify_agent_host(data_dir, name).is_ok()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 /// Checks the Agent Host named by a create request. See the module rules.
 pub(crate) fn verify_agent_host(
     data_dir: &Path,

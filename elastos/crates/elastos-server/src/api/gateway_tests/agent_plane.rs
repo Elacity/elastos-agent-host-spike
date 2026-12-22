@@ -2014,8 +2014,9 @@ async fn plant_pending(home: &Home, session: &str, agent_id: &str) -> String {
         .localhost_root;
     let (store, _, _) = runtime.instance_authority_plane().unwrap();
     let request = store
-        .create_request_with_reason(
+        .create_request_with_context(
             elastos_runtime::session::SessionId::from_string(session),
+            crate::agents::agent_did_for_principal(&home.data, agent_id).unwrap(),
             elastos_runtime::capability::ResourceId::new(format!("{root}/.AppData/journal")),
             elastos_runtime::capability::Action::Write,
             "write the journal".to_string(),

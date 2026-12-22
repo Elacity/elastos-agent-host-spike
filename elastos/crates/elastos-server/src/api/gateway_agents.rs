@@ -1249,6 +1249,16 @@ pub(super) async fn agents_create(
     }))
 }
 
+/// Which installed apps an agent can be made from. It answers also while
+/// agents are off, so the page can say beside the switch that there are none.
+pub(super) async fn agents_apps(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    agents_response(agents_owner(&state, &headers).map(|_| {
+        serde_json::json!({
+            "apps": crate::agent_admission::installed_agent_apps(&state.data_dir),
+        })
+    }))
+}
+
 pub(super) async fn agents_list(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let owner = match agents_owner(&state, &headers) {
         Ok(owner) => owner,

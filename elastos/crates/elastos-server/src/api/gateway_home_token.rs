@@ -223,6 +223,7 @@ pub(in crate::api) struct RequiredHomeLaunchToken {
 pub(crate) struct RuntimeWalletAuthority {
     context: VerifiedWalletInvocationContext,
     root: crate::auth::ResolvedPrincipalRoot,
+    principal_did: Option<String>,
 }
 
 impl RuntimeWalletAuthority {
@@ -241,6 +242,7 @@ impl RuntimeWalletAuthority {
             self.context.proof_binding_id().map(ToString::to_string),
             self.context.grant_id().to_string(),
         )
+        .with_principal_did(self.principal_did.clone())
     }
 
     #[cfg(test)]
@@ -250,7 +252,11 @@ impl RuntimeWalletAuthority {
     ) -> Self {
         let root =
             crate::auth::ResolvedPrincipalRoot::for_test_principal(context.principal_id(), kind);
-        Self { context, root }
+        Self {
+            context,
+            root,
+            principal_did: None,
+        }
     }
 
     /// The authority a persisted transaction effect was created under, rebuilt
@@ -265,7 +271,11 @@ impl RuntimeWalletAuthority {
         context: VerifiedWalletInvocationContext,
     ) -> anyhow::Result<Self> {
         let root = wallet_principal_root(data_dir, context.principal_id())?;
-        Ok(Self { context, root })
+        Ok(Self {
+            context,
+            root,
+            principal_did: None,
+        })
     }
 }
 
@@ -322,13 +332,14 @@ pub(in crate::api) fn legacy_session_cookie_token(
         .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
     let (_, verified) =
         crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(&bytes, &[did])?;
-    let payload: HomeLaunchTokenPayload = serde_json::from_value(
+    let mut payload: HomeLaunchTokenPayload = serde_json::from_value(
         verified
             .get("payload")
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("invalid home launch token payload"))?,
     )
     .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+    payload.principal_did = None;
     let (signing_key, _) = elastos_identity::load_or_create_did(data_dir)?;
     let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
     let (signature, signer_did) = crate::crypto::domain_separated_sign(
@@ -1782,7 +1793,11 @@ pub(in crate::api) fn runtime_wallet_authority(
     )
     .map_err(|err| anyhow::anyhow!("invalid verified Wallet authority: {err}"))?;
     let root = required.context.root().clone();
-    Ok(RuntimeWalletAuthority { context, root })
+    Ok(RuntimeWalletAuthority {
+        context,
+        root,
+        principal_did: required.context.principal_did.clone(),
+    })
 }
 
 pub(in crate::api) fn require_home_launch_token_binding(
@@ -2086,6 +2101,7 @@ fn verify_home_launch_token_value(
     {
         anyhow::bail!("home launch token is missing authority context");
     }
+    let mut principal_did = None;
     let root = match envelope.payload.proof_binding_id.as_deref() {
         Some(proof_binding_id) if proof_binding_id.trim().is_empty() => {
             anyhow::bail!("home launch token is missing authority context")
@@ -2098,7 +2114,6 @@ fn verify_home_launch_token_value(
             )
             .map_err(|_| anyhow::Error::from(HomeLaunchTokenError::SessionInactive))?;
             if grant.principal_id != envelope.payload.principal_id
-                || grant.principal_did != envelope.payload.principal_did
                 || grant.proof_binding_id != proof_binding_id
                 || grant.grant_id != envelope.payload.grant_id
                 || !grant
@@ -2108,6 +2123,16 @@ fn verify_home_launch_token_value(
             {
                 anyhow::bail!("home launch token authority context mismatch");
             }
+            // The stored session says whose identity this is. A token from
+            // before the session had one, and the cookie that older releases
+            // read, name none. A token that names another is refused, and so is
+            // a session that names this computer.
+            let named = &envelope.payload.principal_did;
+            let computers = grant.principal_did.as_ref() == Some(&expected_dids[0]);
+            if computers || (named.is_some() && *named != grant.principal_did) {
+                return Err(GrantLookup::Mismatch.into());
+            }
+            principal_did = grant.principal_did;
             launch_principal_root(data_dir, auth_data_dir, &envelope.payload.principal_id)?
         }
         None => {
@@ -2162,7 +2187,7 @@ fn verify_home_launch_token_value(
     // context. This literal is the only production construction.
     let grant = VerifiedLaunchGrant {
         principal_id: root.principal_id().to_string(),
-        principal_did: envelope.payload.principal_did.clone(),
+        principal_did: principal_did.clone(),
     };
     Ok(RequiredHomeLaunchToken {
         issued_at: envelope.payload.iat,
@@ -2175,7 +2200,7 @@ fn verify_home_launch_token_value(
             envelope.payload.proof_binding_id,
             envelope.payload.grant_id,
         )
-        .with_principal_did(envelope.payload.principal_did),
+        .with_principal_did(principal_did),
         grant,
     })
 }
@@ -4339,13 +4364,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn wire_u14_launch_identity_must_match_the_stored_grant() {
+    fn a_launch_carries_the_identity_that_its_stored_session_has() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (_, did) = elastos_identity::load_or_create_did(data).unwrap();
+        let child = tempfile::tempdir().unwrap();
         let verify = |token: &str| {
             require_home_launch_token_value_from_expected_did(
-                data,
+                child.path(),
                 token,
                 &[HOME_CAPSULE_ID],
                 did.clone(),
@@ -4369,22 +4397,65 @@ mod tests {
         let record = crate::auth::store_test_human_principal(data, "person:local:u14");
         let now = now_ts();
         let mut grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
             grant_id: "grant:u14".into(),
             session_id: "auth:u14".into(),
             principal_id: record.principal_id,
             proof_binding_id: record.proof_binding_id,
-            principal_did: Some(did.clone()),
+            principal_did: None,
             issued_at: now,
             expires_at: now + HOME_LAUNCH_TOKEN_TTL_SECS,
             apps: vec![HOME_CAPSULE_ID.into()],
-            ..Default::default()
         };
         crate::auth::store_session_grant(data, grant.clone()).unwrap();
-        let token = issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &grant).unwrap();
-        let required = verify(&token).unwrap();
-        assert_eq!(required.grant.principal_did(), Some(did.as_str()));
-        assert_eq!(required.context.principal_did(), Some(did.as_str()));
-        check(&token, None, "home launch token authority context mismatch");
+        let issue = |grant: &elastos_runtime::auth::AuthSessionGrantV1| {
+            issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, grant)
+        };
+        let before_the_profile = issue(&grant).unwrap();
+        let none = verify(&before_the_profile).unwrap();
+        assert_eq!(none.grant.principal_did(), None);
+
+        crate::auth::store_test_principal_root_protection(data, &grant.principal_id);
+        let profile = crate::collaboration_profile_authority::test_plant_profile_authority(
+            data,
+            &grant.principal_id,
+            &record.localhost_root,
+            "Alice",
+            None,
+            now,
+        )
+        .unwrap();
+        let person = profile.document().profile_did.clone();
+        assert_ne!(person, did);
+        grant = crate::principal_did::bind_active(data, &grant.session_id).unwrap();
+        assert_eq!(grant.principal_did.as_ref(), Some(&person));
+        let token = issue(&grant).unwrap();
+        let payload = decode_home_launch_token_payload_for_test(&token);
+        assert_eq!(payload["principal_did"].as_str(), Some(person.as_str()));
+        // The stored session answers for a token that names nobody: one from
+        // before the Profile, and the cookie that older releases read.
+        let cookie = legacy_session_cookie_token(data, &token).unwrap();
+        let legacy = decode_home_launch_token_payload_for_test(&cookie);
+        assert!(legacy.get("principal_did").is_none());
+        for token in [&token, &before_the_profile, &cookie] {
+            let required = verify(token).unwrap();
+            assert_eq!(required.grant.principal_did(), Some(person.as_str()));
+            assert_eq!(required.context.principal_did(), Some(person.as_str()));
+            // Inbox reads the session from its wallet authority.
+            let inbox = runtime_wallet_authority(data, &required).unwrap();
+            assert_eq!(inbox.home_launch_context(), required.context);
+        }
+        let mismatch = "home launch token authority context mismatch";
+        check(&token, Some(did.clone()), mismatch);
+        check(&token, Some("did:key:another-person".into()), mismatch);
+        // A stored session that names this computer is not taken either.
+        let mut swapped = grant.clone();
+        swapped.principal_did = Some(did.clone());
+        crate::auth::renew_session_grant(data, swapped.clone()).unwrap();
+        for token in [&cookie, &issue(&swapped).unwrap()] {
+            assert_eq!(verify(token).unwrap_err().to_string(), mismatch);
+        }
+        crate::auth::renew_session_grant(data, grant.clone()).unwrap();
         check(
             &token,
             Some(" ".into()),

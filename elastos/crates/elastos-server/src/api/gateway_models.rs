@@ -583,6 +583,9 @@ struct RuntimeCapabilityPendingRequest {
     agent_id: String,
     #[serde(default)]
     session_id: String,
+    /// Whose app asks. `None` for an app that runs for nobody with an identity.
+    #[serde(default)]
+    principal_did: Option<String>,
     resource: String,
     action: String,
     requested_at: u64,

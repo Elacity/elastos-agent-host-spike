@@ -132,6 +132,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-runtime/src/capability/manager.rs",
+        "grant",
+        "capability_manager.grant",
+        1,
+        mark("runtime-own", "capsule capability", "capsule", "A grant that names no person or agent is the same grant with no identity"),
+    ),
+    row(
+        "elastos-runtime/src/capability/manager.rs",
         "generate_and_persist_key",
         "SigningKey::generate",
         1,
@@ -171,6 +178,13 @@ fn rows() -> Vec<HeldRow> {
         ),
     ),
     row(
+        "elastos-server/src/agents.rs",
+        "write",
+        "load_or_create_did",
+        1,
+        mark("home-own", "device key", "owner", "Home signs the row that records which agent file is the current one"),
+    ),
+    row(
         "elastos-server/src/api/auth_gateway.rs",
         "btc_verify_for_wallet_link",
         "HomeLaunchTokenContext::resolved",
@@ -200,10 +214,10 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
-        "passkey_response_for_grant",
+        "bind_session",
         "issue_home_launch_token_for_auth_grant",
         2,
-        mark("delegated", "Home and System tokens", "person", "Sign-in mints Home and System tokens for the apps the grant names"),
+        mark("delegated", "Home and System tokens", "person", "Sign-in and recovery bind the session to its person and mint Home and System tokens for the apps the grant names"),
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
@@ -232,6 +246,13 @@ fn rows() -> Vec<HeldRow> {
         "require_carried_home_launch_token",
         1,
         mark("delegated", "passkey-add token", "person", "Adding a passkey requires the carried launch token"),
+    ),
+    row(
+        "elastos-server/src/api/auth_gateway.rs",
+        "full_recovery_bundle_import_inner",
+        "require_carried_home_launch_token",
+        1,
+        mark("delegated", "recovered Home token", "person", "Recovery reads which session it just made from that session's own token, to bind it to the restored Profile"),
     ),
     row(
         "elastos-server/src/api/auth_gateway.rs",
@@ -2088,19 +2109,22 @@ fn record_capability_grants(
     bodies: &[FnBody],
     label: &str,
 ) {
-    let needle = [".grant", "("].concat();
-    let mut from = 0;
-    while let Some(rel) = code[from..].find(&needle) {
-        let dot = from + rel;
-        let after = dot + needle.len();
-        from = after;
-        if source::receiver_before(code, dot).is_empty() && !method_call_receiver(code, dot) {
-            continue;
+    // The second mints the same grant, bound to the identity it is for.
+    for name in [".grant", ".grant_for_principal_did"] {
+        let needle = [name, "("].concat();
+        let mut from = 0;
+        while let Some(rel) = code[from..].find(&needle) {
+            let dot = from + rel;
+            let after = dot + needle.len();
+            from = after;
+            if source::receiver_before(code, dot).is_empty() && !method_call_receiver(code, dot) {
+                continue;
+            }
+            if code[after..].trim_start().starts_with(')') {
+                continue;
+            }
+            add_site(found, file, bodies, dot, label);
         }
-        if code[after..].trim_start().starts_with(')') {
-            continue;
-        }
-        add_site(found, file, bodies, dot, label);
     }
 }
 

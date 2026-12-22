@@ -8859,17 +8859,16 @@ pub(crate) mod tests {
         }
         let home = ProbeLaunch::new(&["a"]).await;
         let agent = home.agents.first().expect("one agent").clone();
-        let path = crate::agents::agent_file_path(&home.data_dir).unwrap();
-        let mut file: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for stored in file["agents"].as_array_mut().expect("agents") {
-            stored["record"]["agent_host_package"]
-                .as_object_mut()
-                .expect("the record holds its Agent Host package")
-                .remove("bundle_cid");
-        }
-        let bytes = serde_json::to_vec(&file).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
+        let mut bytes = Vec::new();
+        crate::agents::tests::plant_signed_file(&home.data_dir, |file| {
+            for stored in file["agents"].as_array_mut().expect("agents") {
+                stored["record"]["agent_host_package"]
+                    .as_object_mut()
+                    .expect("the record holds its Agent Host package")
+                    .remove("bundle_cid");
+            }
+            bytes = serde_json::to_vec(file).unwrap();
+        });
 
         // The real strict parser accepts the older shape.
         crate::agents::parse_strict(&bytes)

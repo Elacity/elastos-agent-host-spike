@@ -211,8 +211,9 @@ default = ["product-bundle", "passphrase-unlock", "agents"]
 # Passphrase unlock requires Argon2 to clear its internal digest.
 passphrase-unlock = ["argon2/zeroize"]
 product-bundle = ["dep:custody-provider"]
-# Agents that belong to one person: an owner turns them on for a Home, then
-# creates, lists, renames and retires them.
+# Agents that belong to one person. They are in the program and off in every
+# Home until its owner turns them on there; then the owner creates, lists,
+# renames and retires them.
 agents = ["prototype-agents"]
 prototype-agents = []
 browser-vm-joined-launch = []

@@ -188,6 +188,8 @@ pub(super) async fn append_inbox_requests(
             notifications.unread_count += usize::from(!card.read);
             notifications.entries.push(card);
         }
+        let theirs = |ask: &_| asks_for(ask, context.principal_did());
+        let home_asks = home_asks.into_iter().filter(theirs).collect();
         append_runtime_capability_notifications(notifications, home_asks);
     }
     // A Guest, including an admin who was just demoted, sees no agent ask.
@@ -638,6 +640,42 @@ fn capability_decision(action_id: &str) -> Option<(&str, bool)> {
         .map(|id| (id, false))
 }
 
+/// Whether this person may see and answer the request. One made for a person
+/// with an identity is theirs alone, also among admins of the same Home.
+fn asks_for(ask: &RuntimeCapabilityPendingRequest, viewer: Option<&str>) -> bool {
+    ask.principal_did.is_none() || ask.principal_did.as_deref() == viewer
+}
+
+async fn refuse_another_persons_ask(
+    data_dir: &std::path::Path,
+    viewer: Option<&str>,
+    request_id: &str,
+) -> anyhow::Result<()> {
+    let Some(coords) = load_live_runtime_coords(data_dir).await else {
+        return Ok(());
+    };
+    let open = read_pending(&coords).await?;
+    let asked = open.iter().find(|ask| ask.request_id == request_id);
+    anyhow::ensure!(
+        asked.is_none_or(|ask| asks_for(ask, viewer)),
+        "Only the person who opened this app can answer its request."
+    );
+    Ok(())
+}
+
+fn capability_request_body(request: &RuntimeCapabilityPendingRequest) -> String {
+    use elastos_common::localhost::{canonicalize_resource_uri, PERSON_IDENTITY_URI};
+    if canonicalize_resource_uri(&request.resource) == PERSON_IDENTITY_URI {
+        return "An app wants to know your public identity. It is the same in every app and on \
+                every Home, so apps that know it can tell that you are the same person."
+            .to_string();
+    }
+    format!(
+        "A capsule requests {} access to {}.",
+        request.action, request.resource
+    )
+}
+
 pub(super) fn append_runtime_capability_notifications(
     notifications: &mut HomeNotificationsSummary,
     capability_requests: Vec<RuntimeCapabilityPendingRequest>,
@@ -647,10 +685,7 @@ pub(super) fn append_runtime_capability_notifications(
             notifications,
             format!("capability-request:{}", request.request_id),
             &request.action,
-            format!(
-                "A capsule requests {} access to {}.",
-                request.action, request.resource
-            ),
+            capability_request_body(&request),
             format!("capability-approve-request:{}", request.request_id),
             request.requested_at,
         );
@@ -1026,6 +1061,7 @@ async fn dispatch_inbox_action(
         {
             return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
         }
+        refuse_another_persons_ask(data_dir, context.principal_did(), request_id).await?;
         return match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
             false => deny_runtime_capability_request(data_dir, request_id).await,
@@ -1889,6 +1925,7 @@ mod tests {
             request_id: "req-1".into(),
             agent_id: "agent-1".into(),
             session_id: "session-1".into(),
+            principal_did: None,
             resource: resource.into(),
             action: action.into(),
             requested_at: 1,
@@ -2056,6 +2093,29 @@ mod tests {
         assert!(rows_from(None).is_empty());
     }
 
+    /// The person reads what it means, and nobody else sees or answers it, not
+    /// even another admin of the same Home.
+    #[test]
+    fn a_request_for_a_persons_identity_is_theirs_and_says_what_it_means() {
+        for name in [
+            "localhost://people/self/identity",
+            "elastos://people/self/identity",
+        ] {
+            let mut wants = ask(name, "read");
+            wants.principal_did = Some("did:key:alice".into());
+            assert!(asks_for(&wants, Some("did:key:alice")));
+            assert!(!asks_for(&wants, Some("did:key:bob")));
+            assert!(!asks_for(&wants, None));
+            let body = capability_request_body(&wants);
+            assert!(
+                body.contains("wants to know your public identity"),
+                "{body}"
+            );
+        }
+        let other = ask("elastos://content", "read");
+        assert!(asks_for(&other, None) && asks_for(&other, Some("did:key:bob")));
+    }
+
     #[test]
     fn a_home_card_keeps_its_sentence_and_id() {
         let mut notes = HomeNotificationsSummary::default();
@@ -2065,6 +2125,7 @@ mod tests {
                 request_id: "cap-1".into(),
                 agent_id: String::new(),
                 session_id: String::new(),
+                principal_did: None,
                 resource: "elastos://content".into(),
                 action: "read".into(),
                 requested_at: 1,
