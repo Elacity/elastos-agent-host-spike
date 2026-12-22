@@ -185,6 +185,19 @@ pub enum BundleRefusal {
 }
 
 impl BundleRefusal {
+    /// What the owner can do, in one place for Home's window, for Inbox and for
+    /// the terminal. `None` where only the code is known.
+    pub(crate) fn advice(&self) -> Option<String> {
+        match self {
+            BundleRefusal::Requirement { refusal, .. } => refusal.advice(),
+            BundleRefusal::InstalledFromAnotherPublisher => Some("These files are installed from another publisher. Remove that app first. Its saved data stays.".into()),
+            // Removing the app would not help: the other publisher's app has a
+            // folder of its own, and there the saved data looks lost.
+            BundleRefusal::PublisherChanged(key) => Some(format!("The files of this app now carry another publisher's signature. Get the app again from the publisher with the key {key}. Your saved data is still there.")),
+            _ => None,
+        }
+    }
+
     /// The fixed code of this refusal.
     pub fn code(&self) -> &'static str {
         match self {
@@ -286,14 +299,8 @@ impl fmt::Display for BundleRefusal {
                     "{code}: the bundle staged under the pin is called {found:?}"
                 )
             }
-            BundleRefusal::InstalledFromAnotherPublisher => {
-                write!(
-                    f,
-                    "{code}: These files are installed from another publisher. Remove that app first. Its saved data stays."
-                )
-            }
-            BundleRefusal::PublisherChanged(key) => {
-                write!(f, "{code}: {}", publisher_changed(key))
+            BundleRefusal::InstalledFromAnotherPublisher | BundleRefusal::PublisherChanged(_) => {
+                write!(f, "{code}: {}", self.advice().unwrap_or_default())
             }
             BundleRefusal::AsksForAnotherAppsData(resource) => {
                 write!(f, "{code}: {resource:?} is not this app's own folder")
@@ -466,32 +473,36 @@ pub struct AcceptedSignature {
     pub file: Vec<u8>,
 }
 
-/// What the owner reads when an app's stored files are signed by somebody else.
-/// Removing the app would not help: the other publisher's app has a folder of
-/// its own, and there the saved data looks lost.
-pub(crate) fn publisher_changed(key: &str) -> String {
-    format!("The files of this app now carry another publisher's signature. Get the app again from the publisher with the key {key}. Your saved data is still there.")
-}
-
-/// Whether each stored bundle still carries the signature it was checked with.
-/// The caller holds the lock under which signatures are stored.
-pub(crate) fn check_stored_signers(
+/// Whether each stored bundle still carries the very signature it was admitted
+/// with. The caller holds the lock under which signatures are stored.
+#[cfg(unix)]
+pub(crate) fn check_stored_signatures(
     data_dir: &Path,
-    members: &[(String, String)],
+    admitted: &[(String, AcceptedSignature)],
 ) -> Result<(), BundleRefusal> {
-    for (cid, signer) in members {
+    for (cid, signature) in admitted {
         let id = cid
             .parse()
             .map_err(|_| BundleRefusal::CidFormInvalid(cid.clone()))?;
-        let unread = |error: String| BundleRefusal::SignatureUnparsed(error);
-        let file = std::fs::File::open(bundle_signature_path(data_dir, &id))
-            .map_err(|error| unread(error.to_string()))?;
-        let stored: BundleSignatureFile =
-            serde_json::from_reader(file.take(MAX_SIGNATURE_FILE_BYTES))
-                .map_err(|error| unread(error.to_string()))?;
-        if stored.signer_did != *signer {
-            return Err(BundleRefusal::PublisherChanged(short_key(signer)));
+        let mut stored = Vec::new();
+        std::fs::File::open(bundle_signature_path(data_dir, &id))
+            .and_then(|file| {
+                file.take(MAX_SIGNATURE_FILE_BYTES + 1)
+                    .read_to_end(&mut stored)
+            })
+            .map_err(|error| BundleRefusal::SignatureUnparsed(error.to_string()))?;
+        if stored == signature.file {
+            continue;
         }
+        let now = serde_json::from_slice::<BundleSignatureFile>(&stored);
+        return Err(match now {
+            Ok(now) if now.signer_did != signature.signer_did => {
+                BundleRefusal::PublisherChanged(short_key(&signature.signer_did))
+            }
+            _ => BundleRefusal::SignatureUnparsed(
+                "the stored signature changed while the app was checked".into(),
+            ),
+        });
     }
     Ok(())
 }

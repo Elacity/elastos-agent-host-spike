@@ -427,10 +427,15 @@ async fn install(
 pub(crate) async fn install_admitted(
     data_dir: &Path,
     cid: &str,
-    (members, manifest): (BundleMembers, CapsuleManifest),
+    admitted: crate::runtime::AdmittedApp,
     request: Request,
 ) -> Result<InstalledAppRecord> {
     let dir = shared_home_bundle_and_trust_dir(data_dir);
+    let crate::runtime::AdmittedApp {
+        members,
+        manifest,
+        signatures,
+    } = admitted;
     let (_, publisher_did) = members
         .first()
         .ok_or_else(|| anyhow::anyhow!("The app has no publisher"))?;
@@ -451,8 +456,14 @@ pub(crate) async fn install_admitted(
     // Two locks, always in this order: the one under which bundles and their
     // signatures are stored, and inside `commit` the one of the list. So the
     // list never names a publisher that the stored files do not have.
-    let _stored = hold_stored_bundles(&dir).await?;
-    tokio::task::spawn_blocking(move || commit(&dir, app, &members, request)).await?
+    let stored = hold_stored_bundles(&dir).await?;
+    tokio::task::spawn_blocking(move || {
+        // Held here and not by the caller: a request that is cancelled goes
+        // away, and this work goes on.
+        let _stored = stored;
+        commit(&dir, app, &members, &signatures, request)
+    })
+    .await?
 }
 
 /// Another process may hold the lock for a moment, so wait a little for it.
@@ -480,6 +491,7 @@ fn commit(
     dir: &Path,
     mut app: InstalledAppRecord,
     members: &BundleMembers,
+    signatures: &[(String, crate::bundle_admission::AcceptedSignature)],
     request: Request,
 ) -> Result<InstalledAppRecord> {
     use crate::{auth_state_files as custody, host_lock::FileLock};
@@ -495,10 +507,13 @@ fn commit(
     crate::runtime::check_members(members, &crate::bundle_revocation::load_revocations(dir)?)?;
     app.helpers = helper_services(dir, &app.active_cid)?;
     let mut ledger = read_ledger(dir)?;
-    if used_by_another(&ledger.apps, &app.active_cid, &app.publisher_did).is_some() {
-        return Err(crate::bundle_admission::BundleRefusal::InstalledFromAnotherPublisher.into());
+    // Their files are installed, so the stored signature changed since. Only the
+    // first publisher's own signature brings that app back.
+    if let Some(first) = used_by_another(&ledger.apps, &app.active_cid, &app.publisher_did) {
+        let key = crate::bundle_admission::short_key(&first);
+        return Err(crate::bundle_admission::BundleRefusal::PublisherChanged(key).into());
     }
-    crate::bundle_admission::check_stored_signers(dir, members)?;
+    crate::bundle_admission::check_stored_signatures(dir, signatures)?;
     if let Request::Owner(Some(number)) = request {
         ensure!(ledger.number == number, APPS_CHANGED);
     }
@@ -733,6 +748,7 @@ fn commit(
     _: &Path,
     _: InstalledAppRecord,
     _: &BundleMembers,
+    _: &[(String, crate::bundle_admission::AcceptedSignature)],
     _: Request,
 ) -> Result<InstalledAppRecord> {
     anyhow::bail!("Installed app storage unsupported")

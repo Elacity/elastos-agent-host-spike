@@ -500,12 +500,17 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
 }
 
 async fn remove(data: &Path, did: &str) -> Result<(u16, Value)> {
-    let grant = &auth::load_auth_state(data)?.sessions[0].grant;
     let apps = list_installed_apps(data)?;
     let app = apps.iter().find(|app| app.publisher_did == did);
     let body = json!({"publisher_did":did,"app_name":"notes-app",
         "install_number":app.map_or(0, |app| app.install_number)});
-    let request = Request::post("/api/home/apps/remove")
+    home_apps(data, "remove", body).await
+}
+
+/// What the owner's terminal asks Home to do with an app.
+async fn home_apps(data: &Path, action: &str, body: Value) -> Result<(u16, Value)> {
+    let grant = &auth::load_auth_state(data)?.sessions[0].grant;
+    let request = Request::post(format!("/api/home/apps/{action}"))
         .header("host", "localhost")
         .header("origin", "http://localhost")
         .header("sec-fetch-site", "same-origin")
@@ -688,10 +693,10 @@ async fn a_look_alike_name_is_not_installed_beside_the_first() -> Result<()> {
     let (rt, _key, _, _) = homes(publisher.path(), data).await?;
     let old = publish(publisher.path(), "0.1.0", false)?;
     install(data, &rt, publisher.path(), &old).await?;
-    let (members, mut manifest) = rt.admit_app_install(data, &old.bundle_cid).await?;
-    manifest.name = "Notes-App".into();
+    let mut admitted = rt.admit_app_install(data, &old.bundle_cid).await?;
+    admitted.manifest.name = "Notes-App".into();
     let owner = crate::app_install::Request::Owner(None);
-    let refused = install_admitted(data, &old.bundle_cid, (members, manifest), owner).await;
+    let refused = install_admitted(data, &old.bundle_cid, admitted, owner).await;
     assert_eq!(refused.unwrap_err().to_string(), SAME_NAME);
     assert_eq!(list_installed_apps(data)?.len(), 1);
     Ok(())
@@ -858,13 +863,11 @@ async fn another_publisher_cannot_take_over_an_installed_app() -> Result<()> {
         "{reply}"
     );
     // And the other publisher's copy is not installed beside the first.
-    let beside = install_or_update_staged_app(&rt, data, cid)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        beside.downcast_ref(),
-        Some(&BundleRefusal::InstalledFromAnotherPublisher)
-    );
+    // The terminal gets the same sentence, with the code beside it.
+    let (status, answer) = home_apps(data, "install", json!({"cid": cid})).await?;
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(answer["code"], "bundle_publisher_changed", "{answer}");
+    assert_eq!(answer["error"], detail, "{answer}");
     assert_eq!(list_installed_apps(data)?.len(), 1);
     fs::write(&stored, first)?;
 
@@ -934,9 +937,51 @@ async fn overlapping_store_and_install_leave_an_app_that_opens() -> Result<()> {
         "{refused:#}"
     );
     opens(&old.bundle_cid).await?;
-    // From its own publisher again, the update goes through.
+    // The same publisher's name on another signature is not enough either.
     stage_bundle(&rt, data, &files, &theirs).await?;
-    install_or_update_staged_app(&rt, data, &next).await?;
+    let checked = rt.admit_app_install(data, &next).await?;
+    let stored = crate::bundle_admission::bundle_signature_path(data, &next.parse()?);
+    let good = fs::read_to_string(&stored)?;
+    let mut changed: Value = serde_json::from_str(&good)?;
+    changed["signature"] = "0".repeat(128).into();
+    fs::write(&stored, changed.to_string())?;
+    let request = crate::app_install::Request::Owner(None);
+    let refused = install_admitted(data, &next, checked, request).await;
+    assert!(refused.is_err(), "a changed signature was installed");
+    opens(&old.bundle_cid).await?;
+    fs::write(&stored, good)?;
+
+    // The request is cancelled while the list is written down. The work goes on
+    // and keeps its lock, so nobody stores another signature in between.
+    let (entered, is_in) = std::sync::mpsc::channel();
+    let (go, may_go) = std::sync::mpsc::channel();
+    let hook: crate::auth_state_files::AuthStateWriteHook = Box::new(move |_| {
+        entered.send(())?;
+        may_go.recv()?;
+        Ok(())
+    });
+    let list = data.join("ElastOS/System/Auth/installed-apps.json");
+    let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
+    hooks.lock().unwrap().insert(list, hook);
+    let request = tokio::spawn({
+        let (rt, data, next) = (rt.clone(), data.to_owned(), next.clone());
+        async move { install_or_update_staged_app(&rt, &data, &next).await }
+    });
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, async {
+        while is_in.try_recv().is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    let lock = crate::provider_install::lock_lifecycle(data);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), lock).await;
+    assert!(early.is_err(), "the lock was free during the install");
+    go.send(())?;
+    let refused = stage_bundle(&rt, data, &files, &other).await.unwrap_err();
+    assert_eq!(refused, BundleRefusal::InstalledFromAnotherPublisher);
     opens(&next).await?;
 
     // Both at the same time, again and again.

@@ -310,9 +310,19 @@ struct TrustReload {
     trust_dir: PathBuf,
 }
 
+/// An app that may be installed: who signed each part, what the app is, and the
+/// signatures it was checked with.
+pub(crate) struct AdmittedApp {
+    pub(crate) members: BundleMembers,
+    pub(crate) manifest: CapsuleManifest,
+    pub(crate) signatures: Vec<(String, AcceptedSignature)>,
+}
+
 /// The verified closure a start by CID admitted before anything is loaded.
 struct AdmittedClosure {
     members: BundleMembers,
+    /// The signature each member was admitted with, in the same order.
+    signatures: Vec<(String, AcceptedSignature)>,
     starts: VerifiedBundle,
     accepted: AcceptedSignature,
     launch: Option<Arc<LaunchContent>>,
@@ -5777,7 +5787,7 @@ impl Runtime {
         &self,
         data_dir: &Path,
         cid: &str,
-    ) -> std::result::Result<(BundleMembers, CapsuleManifest), BundleRefusal> {
+    ) -> std::result::Result<AdmittedApp, BundleRefusal> {
         let budget = bundle_admission::BUNDLE_WALK_BUDGET;
         let root = self
             .admit_bundle_closure(data_dir, cid, budget, false, |_| {})
@@ -5800,7 +5810,11 @@ impl Runtime {
         ComponentProvider::check_v2_startable(bytes)
             .await
             .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
-        Ok((root.members, manifest))
+        Ok(AdmittedApp {
+            members: root.members,
+            manifest,
+            signatures: root.signatures,
+        })
     }
 
     /// Walk and admit `cid` and every bundle it pins, under one reading of
@@ -5884,6 +5898,7 @@ impl Runtime {
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
         let root_pin = admitted.cid().to_string();
         let mut members = vec![(root_pin.clone(), accepted.signer_did.clone())];
+        let mut signatures = vec![(root_pin.clone(), accepted.clone())];
         let root_name = admitted.manifest().name.clone();
         let pins = admitted.take_pins();
         let child = (below_root, false);
@@ -5904,7 +5919,8 @@ impl Runtime {
                 .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
             let (mut member, signature) =
                 self.admit_closure_member(data_dir, &pinned, view, &mut left, &mut after_walk)?;
-            members.push((pinned.to_string(), signature.signer_did));
+            members.push((pinned.to_string(), signature.signer_did.clone()));
+            signatures.push((pinned.to_string(), signature));
             if member.manifest().name != name {
                 return Err(BundleRefusal::RequirementMismatch(
                     member.manifest().name.clone(),
@@ -5984,6 +6000,7 @@ impl Runtime {
         };
         Ok(AdmittedClosure {
             members: members.into(),
+            signatures,
             starts,
             accepted,
             launch,
@@ -6016,6 +6033,7 @@ impl Runtime {
             page: kept_page,
             content_name,
             members,
+            ..
         } = self
             .admit_bundle_closure(data_dir, cid, budget, true, after_walk)
             .await?;

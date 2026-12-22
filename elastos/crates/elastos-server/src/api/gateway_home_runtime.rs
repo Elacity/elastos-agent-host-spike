@@ -949,11 +949,11 @@ fn runtime_launch_response(
     text: &str,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     if status == StatusCode::FORBIDDEN {
-        // The owner reads these two causes. Home knows the first one by name.
+        // The owner reads these two causes, so Home's page knows both by name.
         let error = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
         let told = match error["code"].as_str() {
             Some("bundle_revoked") => Some("bundle_revoked"),
-            Some("bundle_publisher_changed") => Some("failed"),
+            Some("bundle_publisher_changed") => Some("publisher_changed"),
             _ => None,
         };
         if let Some(status) = told {

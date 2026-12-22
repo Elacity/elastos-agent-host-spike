@@ -2018,6 +2018,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_refused_update_tells_the_owner_how_to_get_the_app_back() {
+        use crate::bundle_admission::BundleRefusal;
+        let told = async |refusal: BundleRefusal| {
+            let response = inbox_error_response(app_update_approval_error("cid", refusal.into()));
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await;
+            String::from_utf8(body.unwrap().to_vec()).unwrap()
+        };
+        let text = told(BundleRefusal::PublisherChanged("ab12-cd34".into())).await;
+        assert!(
+            text.contains("from the publisher with the key ab12-cd34. Your saved data is still"),
+            "{text}"
+        );
+        // Without advice the code stays, so a report can name it.
+        let text = told(BundleRefusal::NotActiveVersion).await;
+        assert!(text.contains("(bundle_not_active_version)"), "{text}");
+    }
+
     #[test]
     fn a_path_an_app_chose_cannot_pass_for_homes_words() {
         let did = crate::crypto::encode_did_key(
