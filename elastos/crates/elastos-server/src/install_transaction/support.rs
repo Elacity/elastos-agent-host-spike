@@ -388,9 +388,9 @@ pub(super) fn require_installed(
                 } else {
                     entry.candidate.clone()
                 },
-            "installed release support changed at {}. Keep recovery files and run `elastos {}` to finish recovery.",
+            "installed release support changed at {}. Keep recovery files. {}",
             tx.data_dir.join(&entry.path).display(),
-            if tx.restart_record_if_any()?.is_some() { "home --browser" } else { "update" }
+            super::recovery_instruction(&tx.binary).unwrap_or_default()
         );
     }
     Ok(())
@@ -720,6 +720,14 @@ pub(super) fn repair_installed(
     require_installed(tx, entries, previous)
 }
 
+/// A folder in the place where the last clean-up puts the support copies.
+pub(super) fn cleanup_obstacle(data_dir: &Path, journal: &Journal) -> Option<PathBuf> {
+    let scratch = data_dir.join(SCRATCH);
+    let retired = scratch.with_added_extension(&journal.transaction_id);
+    (!journal.support.is_empty() && scratch.exists() && retired.symlink_metadata().is_ok())
+        .then_some(retired)
+}
+
 pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Result<()> {
     validate_scratch(tx, journal)?;
     let scratch = tx.data_dir.join(SCRATCH);
@@ -734,7 +742,7 @@ pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Res
     if scratch.exists() {
         anyhow::ensure!(
             !retired.try_exists()?,
-            "cleanup path occupied: move {} aside, then start Home again",
+            "cleanup path occupied: {}",
             retired.display()
         );
         fs::rename(scratch, &retired)?;

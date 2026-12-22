@@ -368,7 +368,8 @@ fn alternate_binary_refuses_installed_recovery_before_start_or_offline_migration
             let (target, plan, backup) = host_fence_migration_target(&fixture);
             let before = fixture.snapshot();
             let expected = if restarting {
-                "`elastos home --browser`"
+                // The start is claimed, so another command would only refuse.
+                "If the terminal that runs Home is still open, let it finish."
             } else {
                 "Run `elastos update` again"
             };
@@ -3818,6 +3819,8 @@ struct RealRestartOwner {
     end_candidate: EndCandidate,
     /// Once this phase is on disk, put something in the way of the last clean-up.
     obstruct_at: Option<&'static str>,
+    /// Fail before the activation, so the updater goes back at once.
+    abort: bool,
 }
 
 /// When a candidate that proved itself ready ends.
@@ -3877,6 +3880,7 @@ impl crate::update::RestartOwner for RealRestartOwner {
         crate::update::RestartOwner::download_plan(&self.controller, completed, total)
     }
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
+        anyhow::ensure!(!self.abort || phase != "restarting", "fixture went back");
         self.controller.publish(phase, message)
     }
 
@@ -4267,6 +4271,7 @@ async fn versioned_restart_scenario(
         interrupt_at: None,
         end_candidate: EndCandidate::Never,
         obstruct_at: None,
+        abort: false,
     };
     if start_initial {
         if let Err(error) = owner.controller.start_initial().await {
@@ -4859,7 +4864,7 @@ async fn ready_candidate_scenario(
 async fn a_home_not_proven_good_after_its_record_is_rolled_back() {
     use crate::install_transaction::{JournalFault::*, JOURNAL_FAULTS};
     use EndCandidate::*;
-    use RestartPhase::{CandidateReady, CandidateUndecided};
+    let (undecided, ready) = ("candidate_undecided", "candidate_ready");
     const ENDED: &str = "Home ended before it was recorded as ready.";
     const LOST: &str = "fixture lost the journal folder's sync";
     const UNSAVED: &str = "fixture could not save the journal";
@@ -4868,15 +4873,11 @@ async fn a_home_not_proven_good_after_its_record_is_rolled_back() {
         (BeforeTheRecord, vec![], ENDED),
         (AtTheDecision, vec![], ENDED),
         (AfterTheRecord, vec![], ENDED),
-        (Never, vec![(CandidateUndecided, 0, NotSaved)], UNSAVED),
-        (Never, vec![(CandidateUndecided, 0, SyncLost)], LOST),
-        (Never, vec![(CandidateReady, 0, NotSaved)], UNSAVED),
-        (Never, vec![(CandidateReady, 0, SyncLost)], LOST),
-        (
-            AfterTheRecord,
-            vec![(CandidateUndecided, 1, NotSaved)],
-            ENDED,
-        ),
+        (Never, vec![(undecided, 0, NotSaved)], UNSAVED),
+        (Never, vec![(undecided, 0, SyncLost)], LOST),
+        (Never, vec![(ready, 0, NotSaved)], UNSAVED),
+        (Never, vec![(ready, 0, SyncLost)], LOST),
+        (AfterTheRecord, vec![(undecided, 1, NotSaved)], ENDED),
     ] {
         let case = format!("{faults:?} {reason}");
         let mut scenario = ready_candidate_scenario(&heavy, end).await;
@@ -4929,10 +4930,10 @@ async fn a_controller_that_dies_at_either_record_leaves_no_undecided_release() {
     use RestartPhase::{CandidateReady, CandidateRunning, CandidateUndecided};
     let heavy = crate::test_support::enter_heavy_test().await;
     for (phase, fault, recorded) in [
-        (CandidateUndecided, StopBefore, CandidateRunning),
-        (CandidateUndecided, StopAfter, CandidateUndecided),
-        (CandidateReady, StopBefore, CandidateUndecided),
-        (CandidateReady, StopAfter, CandidateReady),
+        ("candidate_undecided", StopBefore, CandidateRunning),
+        ("candidate_undecided", StopAfter, CandidateUndecided),
+        ("candidate_ready", StopBefore, CandidateUndecided),
+        ("candidate_ready", StopAfter, CandidateReady),
     ] {
         let case = format!("{fault:?} {phase:?}");
         let RestartScenario {
@@ -4996,9 +4997,8 @@ async fn a_previous_home_without_its_record_is_stopped_and_started_again() {
     use crate::install_transaction::{JournalFault, JOURNAL_FAULTS};
     let heavy = crate::test_support::enter_heavy_test().await;
     let unsaved = || {
-        JOURNAL_FAULTS.with(|slot| {
-            *slot.borrow_mut() = vec![(RestartPhase::PreviousReady, 0, JournalFault::SyncLost)]
-        })
+        JOURNAL_FAULTS
+            .with(|slot| *slot.borrow_mut() = vec![("previous_ready", 0, JournalFault::SyncLost)])
     };
     for in_recovery in [false, true] {
         let RestartScenario {
@@ -5013,8 +5013,7 @@ async fn a_previous_home_without_its_record_is_stopped_and_started_again() {
             let data = fixture.data.clone();
             let stopped = tokio::spawn(async move {
                 JOURNAL_FAULTS.with(|slot| {
-                    *slot.borrow_mut() =
-                        vec![(RestartPhase::CandidateUndecided, 0, JournalFault::StopAfter)]
+                    *slot.borrow_mut() = vec![("candidate_undecided", 0, JournalFault::StopAfter)]
                 });
                 let _ = crate::update::run_restarting_update(
                     &data,
@@ -5033,8 +5032,8 @@ async fn a_previous_home_without_its_record_is_stopped_and_started_again() {
             // second one, after the Home is stopped, is.
             JOURNAL_FAULTS.with(|slot| {
                 *slot.borrow_mut() = vec![
-                    (RestartPhase::PreviousReady, 0, JournalFault::SyncLost),
-                    (RestartPhase::PreviousRunning, 1, JournalFault::NotSaved),
+                    ("previous_ready", 0, JournalFault::SyncLost),
+                    ("previous_running", 1, JournalFault::NotSaved),
                 ]
             });
             let result = crate::update::run_restarting_update(
@@ -5114,11 +5113,16 @@ async fn a_failed_last_cleanup_ends_the_controller_and_the_next_start_finishes()
         assert!(cause.contains("cleanup path occupied"), "{phase}: {cause}");
         assert!(owner.controller.host_ready, "{phase}: Home was not good");
         // What the serving loop does with the outcome; an error ends the controller.
-        assert!(owner.controller.settle_apply(result).await.is_err());
+        let outcome = owner.controller.settle_apply(result).await;
         assert!(!owner.controller.host_ready && owner.controller.child.is_none());
+        let sentence = recovery_instruction(&fixture.binary).unwrap();
         let state = status(&fixture.data).unwrap().unwrap();
         assert_eq!(state.phase, "failed", "{phase}");
-        assert!(state.message.contains("Run `elastos home --browser`"));
+        assert_eq!(state.message, format!("Home could not restart. {sentence}"));
+        // Home is gone, so the terminal says it, and says it first.
+        let ended = owner.controller.end(outcome.map(|_| ())).await;
+        let terminal = format!("{:?}", ended.unwrap_err());
+        assert!(terminal.starts_with(&sentence), "{phase}: {terminal}");
         let obstacle = cleanup_obstacle(&owner.controller.receipt);
         drop(owner);
         drop(lease);
@@ -5126,9 +5130,10 @@ async fn a_failed_last_cleanup_ends_the_controller_and_the_next_start_finishes()
         // The person runs that command while the folder is still in the way: it
         // names the folder. After it is moved, the same command works.
         let mut next = retained_controller(&fixture);
-        let error = next.reconcile_pending().await.unwrap_err().to_string();
+        let result = next.reconcile_pending().await;
+        let error = next.end(result).await.unwrap_err().to_string();
         assert!(
-            error.contains(&obstacle.display().to_string()),
+            error.starts_with(&format!("First move \"{}\"", obstacle.display())),
             "{phase}: {error}"
         );
         drop(next);
@@ -5146,6 +5151,213 @@ async fn a_failed_last_cleanup_ends_the_controller_and_the_next_start_finishes()
     }
 }
 
+use crate::install_transaction::recovery_instruction;
+
+/// Do what the sentence says, as the person would.
+async fn follow_instruction(
+    fixture: &PrivateFixture,
+    fetch: &crate::update::FetchFn,
+    head: &str,
+    sentence: &str,
+) -> Result<()> {
+    if sentence.contains("Run `elastos update` again.") {
+        crate::update::recover_pending_installation(&fixture.data)?;
+        return crate::update::run_update_for_data_dir(
+            &fixture.data,
+            fetch,
+            None,
+            false,
+            Some(head.into()),
+            "0.7.0",
+            true,
+            false,
+            false,
+        )
+        .await;
+    }
+    assert!(
+        sentence.contains("un `elastos home --browser`"),
+        "{sentence}"
+    );
+    let mut next = retained_controller(fixture);
+    let result = async {
+        next.reconcile_pending().await?;
+        next.complete_reconciliation().await?;
+        assert!(next.host_ready && next.child.is_some());
+        Ok(())
+    }
+    .await;
+    next.end(result).await
+}
+
+/// Every state that an interrupted update can leave, made by stopping the real
+/// updater right after it wrote that state. The one sentence for it names a
+/// command, and that command finishes the update; also when a folder is in the
+/// way of the last clean-up and the owner moves it as told. Only a Home start
+/// that was never recorded has no command, and says so.
+#[tokio::test]
+async fn the_named_command_finishes_every_interrupted_update() {
+    use crate::install_transaction::{JournalFault::StopAfter, JOURNAL_FAULTS};
+    const HOME: &str = "Run `elastos home --browser` to finish it.";
+    const CLI: &str = "Run `elastos update` again.";
+    const HAND: &str = "no command can finish this update";
+    let heavy = crate::test_support::enter_heavy_test().await;
+    for (state, by_home, named) in [
+        ("staging", true, HOME),
+        ("prepared", true, HOME),
+        // Home's updater went back before it activated anything.
+        ("recovering", true, HOME),
+        ("candidate_pending", true, HOME),
+        ("candidate_start_claimed", true, HAND),
+        ("candidate_running", true, HOME),
+        ("candidate_undecided", true, HOME),
+        ("candidate_ready", true, HOME),
+        ("restoring", true, HOME),
+        ("restored", true, HOME),
+        ("previous_start_claimed", true, HAND),
+        ("previous_running", true, HOME),
+        ("previous_ready", true, HOME),
+        ("staging", false, CLI),
+        ("prepared", false, CLI),
+        ("committing", false, CLI),
+        ("committed", false, CLI),
+        ("recovering", false, CLI),
+    ] {
+        for obstructed in [false, true] {
+            let case = format!("{state}, by_home={by_home}, obstructed={obstructed}");
+            let goes_back = state.starts_with("restor") || state.starts_with("previous");
+            let end = if goes_back {
+                EndCandidate::AtTheDecision
+            } else {
+                EndCandidate::Never
+            };
+            let RestartScenario {
+                fixture,
+                mut owner,
+                request,
+                fetch,
+                ..
+            } = ready_candidate_scenario(&heavy, end).await;
+            let head = request.head_cid.clone();
+            owner.abort = by_home && state == "recovering";
+            if !by_home {
+                owner.controller.stop_child().await.unwrap();
+                fs::remove_file(fixture.directory.join(ACTIVE_REQUEST)).unwrap();
+            }
+            let (data, stop_head) = (fixture.data.clone(), head.clone());
+            let first = if state == "recovering" && !by_home {
+                "committing"
+            } else {
+                state
+            };
+            let (stopped, fetch) = {
+                let task = tokio::spawn(async move {
+                    JOURNAL_FAULTS.with(|slot| *slot.borrow_mut() = vec![(first, 0, StopAfter)]);
+                    let run = async {
+                        if by_home {
+                            crate::update::run_restarting_update(
+                                &data, &fetch, stop_head, &mut owner,
+                            )
+                            .await
+                        } else {
+                            crate::update::run_update_for_data_dir(
+                                &data,
+                                &fetch,
+                                None,
+                                false,
+                                Some(stop_head),
+                                "0.7.0",
+                                true,
+                                false,
+                                false,
+                            )
+                            .await
+                        }
+                    };
+                    let caught =
+                        futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run))
+                            .await;
+                    drop(owner);
+                    (caught.is_err(), fetch)
+                });
+                task.await.unwrap()
+            };
+            assert!(stopped, "{case}: the updater never wrote this state");
+            if state != first {
+                // The command itself is stopped while it goes back.
+                let data = fixture.data.clone();
+                let stopped = tokio::spawn(async move {
+                    JOURNAL_FAULTS.with(|slot| *slot.borrow_mut() = vec![(state, 0, StopAfter)]);
+                    crate::update::recover_pending_installation(&data)
+                })
+                .await;
+                assert!(stopped.is_err_and(|error| error.is_panic()), "{case}");
+            }
+
+            let plain = recovery_instruction(&fixture.binary).unwrap();
+            assert!(plain.contains(named), "{case}: {plain}");
+            // A new start of Home says the same.
+            let refused = crate::install_transaction::refuse_pending_home_start(
+                &fixture.data,
+                &fixture.binary,
+            );
+            assert_eq!(refused.unwrap_err().to_string(), plain, "{case}");
+            if named == HAND {
+                let journal = fixture
+                    .binary
+                    .with_file_name(".elastos.update-journal.json");
+                let before = fs::read(&journal).unwrap();
+                let mut next = retained_controller(&fixture);
+                let result = next.reconcile_pending().await;
+                let error = next.end(result).await.unwrap_err();
+                assert!(
+                    format!("{error:?}").starts_with(&plain),
+                    "{case}: {error:?}"
+                );
+                assert!(crate::update::recover_pending_installation(&fixture.data).is_err());
+                assert_eq!(fs::read(&journal).unwrap(), before, "{case}");
+                continue;
+            }
+            if obstructed {
+                let copies = fixture.data.join(".elastos.update-support").exists();
+                // The first record is written before any copy is made.
+                assert_eq!(copies, state != "staging", "{case}");
+                if !copies {
+                    continue;
+                }
+                let receipt = read_private_json(&fixture.directory.join(RECEIPT)).unwrap();
+                let obstacle = cleanup_obstacle(&receipt);
+                fs::create_dir(&obstacle).unwrap();
+                let sentence = recovery_instruction(&fixture.binary).unwrap();
+                assert_eq!(
+                    sentence,
+                    format!(
+                        "First move \"{}\" to another place. {plain}",
+                        obstacle.display()
+                    ),
+                    "{case}"
+                );
+                let error = follow_instruction(&fixture, &fetch, &head, &plain)
+                    .await
+                    .expect_err(&case);
+                let terminal = format!("{error:?}");
+                assert!(terminal.starts_with("First move \""), "{case}: {terminal}");
+                assert!(terminal.contains(&obstacle.display().to_string()), "{case}");
+                fs::rename(&obstacle, fixture.data.join("moved-aside")).unwrap();
+            }
+            let sentence = recovery_instruction(&fixture.binary).unwrap();
+            assert!(sentence.contains(named), "{case}: {sentence}");
+            follow_instruction(&fixture, &fetch, &head, &sentence)
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(recovery_instruction(&fixture.binary), None, "{case}");
+            assert_no_recovery_files(&fixture);
+            crate::install_transaction::refuse_pending_home_start(&fixture.data, &fixture.binary)
+                .unwrap();
+        }
+    }
+}
+
 /// The new Home ended after its release was decided, and no write is saved any
 /// more. The update reports failure and keeps its record and rollback copy.
 #[tokio::test]
@@ -5153,7 +5365,7 @@ async fn a_withdrawal_that_cannot_be_saved_keeps_the_recovery_files() {
     use crate::install_transaction::{JournalFault::NotSaved, JOURNAL_FAULTS};
     let heavy = crate::test_support::enter_heavy_test().await;
     let mut scenario = ready_candidate_scenario(&heavy, EndCandidate::AfterTheRecord).await;
-    let undecided = RestartPhase::CandidateUndecided;
+    let undecided = "candidate_undecided";
     JOURNAL_FAULTS
         .with(|slot| *slot.borrow_mut() = vec![(undecided, 1, NotSaved), (undecided, 2, NotSaved)]);
     let fixture = &scenario.fixture;
@@ -5992,7 +6204,9 @@ async fn repeated_previous_start_failure_requires_the_owner_to_reset_attempts() 
         assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
     }
 
-    let path = recovery_reset_path(&error);
+    let sentence = recovery_instruction(&fixture.binary).unwrap();
+    assert!(error.contains(&sentence), "{error}");
+    let path = recovery_reset_path(&sentence);
     assert_eq!(path, fixture.directory.join(RECOVERY_ATTEMPTS));
     fs::remove_file(path).unwrap();
     let controller = retained_controller(&fixture);
@@ -8982,6 +9196,7 @@ async fn linked_start_controller_fixture() {
                 interrupt_at: Some(RestartPhase::CandidateReady),
                 end_candidate: EndCandidate::Never,
                 obstruct_at: None,
+                abort: false,
             };
             let stopped = tokio::spawn(async move {
                 crate::update::on_heap(|| {

@@ -194,6 +194,28 @@ pub fn resume_restart_recovery() -> Result<()> {
     ))
 }
 
+/// A request that a controller took and did not finish. An unreadable folder
+/// counts: only the controller may then say what happened to it.
+pub(crate) fn has_active_request(data: &Path) -> bool {
+    path_present(&data.join(DIRECTORY).join(ACTIVE_REQUEST)).unwrap_or(true)
+}
+
+/// What to do once the restored Home used up its starts for this update.
+pub(crate) fn previous_start_limit(data: &Path, request_id: &str) -> Option<String> {
+    let directory = data.join(DIRECTORY);
+    let attempts: RecoveryAttempts = read_private_json(&directory.join(RECOVERY_ATTEMPTS)).ok()?;
+    (attempts.request_id == request_id && attempts.count >= PREVIOUS_START_ATTEMPTS)
+        .then(|| previous_start_limit_message(&directory))
+}
+
+fn previous_start_limit_message(directory: &Path) -> String {
+    format!(
+        "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
+        directory.join(RUNTIME_LOG).display(),
+        directory.join(RECOVERY_ATTEMPTS).display()
+    )
+}
+
 struct RecoveryHandoff {
     controller: PathBuf,
     receipt: PathBuf,
@@ -203,7 +225,7 @@ struct RecoveryHandoff {
 fn restart_recovery_handoff(data: &Path, binary: &Path) -> Result<Option<RecoveryHandoff>> {
     let directory = data.join(DIRECTORY);
     if !crate::install_transaction::pending_restart_recovery(data, binary, || {
-        path_present(&directory.join(ACTIVE_REQUEST))
+        Ok(has_active_request(data))
     })? {
         return Ok(None);
     }
@@ -1128,9 +1150,7 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
         controller.serve().await
     }
     .await;
-    let closed = controller.close_carrier().await;
-    let stopped = controller.stop_child().await;
-    result.and(closed).and(stopped)
+    controller.end(result).await
 }
 
 pub fn status(data_dir: &Path) -> Result<Option<UpdateStatus>> {
@@ -1219,7 +1239,8 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
     anyhow::ensure!(
         !path_present(&data_dir.join(DIRECTORY).join(ACTIVE_REQUEST))?
             && !InstallTransaction::has_pending_recovery(Path::new(&source.install_path)),
-        "An earlier update requires recovery. Run `elastos home --browser` to finish it."
+        "An earlier update requires recovery. {}",
+        next_step(Path::new(&source.install_path))
     );
     let path = data_dir.join(DIRECTORY).join(REQUEST);
     let bytes = serde_json::to_vec(&request)?;
@@ -1227,6 +1248,13 @@ pub fn queue_update(data_dir: &Path, request: UpdateRequest) -> Result<()> {
         .context("Another update is queued. Wait for it to finish.")?;
     File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
+}
+
+/// How to go on after an update that did not settle. Without a journal only its
+/// request is left, and a new start retires that.
+fn next_step(binary: &Path) -> String {
+    crate::install_transaction::recovery_instruction(binary)
+        .unwrap_or_else(|| "Run `elastos home --browser` to recover.".into())
 }
 
 fn initial_ready_result(
@@ -1546,7 +1574,7 @@ impl Controller {
             child.stop().await?;
         }
         let owner = owner_result?.flatten();
-        crate::runtime_control::gateway_children::shutdown(owner).await?;
+        crate::runtime_control::gateway_children::shutdown_ended(owner).await?;
         crate::runtime_control::gateway_children::refuse_unreconciled_groups(
             &self.receipt.data_dir,
         )?;
@@ -1634,10 +1662,8 @@ impl Controller {
         {
             self.publish("restored", "The update could not start. Your previous release is ready. Check the update again.")
         } else {
-            self.publish(
-                "failed",
-                "Home could not restart. Run `elastos home --browser` to recover.",
-            )
+            let next = next_step(&self.receipt.binary);
+            self.publish("failed", &format!("Home could not restart. {next}"))
         }
     }
 
@@ -1666,7 +1692,8 @@ impl Controller {
             let request: UpdateRequest = read_private_json(&path)?;
             anyhow::ensure!(
                 !path_present(&self.directory.join(ACTIVE_REQUEST))?,
-                "An earlier update requires recovery."
+                "An earlier update requires recovery. {}",
+                next_step(&self.receipt.binary)
             );
             // The walk holds this lock across a file replace and the marker write.
             let Some(move_guard) = try_claim_file_move(&self.receipt.data_dir)? else {
@@ -1681,6 +1708,16 @@ impl Controller {
             return self.settle_apply(result).await;
         }
         Ok(true)
+    }
+
+    /// The controller's last act. Home is gone then and no page can say how to go
+    /// on, so the terminal that ran Home says it, first.
+    async fn end(&mut self, result: Result<()>) -> Result<()> {
+        let closed = self.close_carrier().await;
+        let stopped = self.stop_child().await;
+        result.and(closed).and(stopped).map_err(|error| {
+            crate::install_transaction::explain_recovery(&self.receipt.binary, error)
+        })
     }
 
     /// What follows one update attempt; false ends the controller's serving loop.
@@ -1849,7 +1886,7 @@ impl Controller {
                 pid,
                 &record.generation,
             )?;
-            crate::runtime_control::gateway_children::shutdown(owner).await?;
+            crate::runtime_control::gateway_children::shutdown_ended(owner).await?;
         }
         crate::runtime_control::gateway_children::refuse_unreconciled_groups(
             &self.receipt.data_dir,
@@ -1903,7 +1940,7 @@ impl Controller {
         anyhow::ensure!(
             count < PREVIOUS_START_ATTEMPTS,
             "{}",
-            self.previous_start_limit_message()
+            previous_start_limit_message(&self.directory)
         );
         // Persist before spawn so an interrupted controller still spends its
         // attempt. Older releases only read the install journal.
@@ -1916,14 +1953,6 @@ impl Controller {
         )
     }
 
-    fn previous_start_limit_message(&self) -> String {
-        format!(
-            "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
-            self.directory.join(RUNTIME_LOG).display(),
-            self.directory.join(RECOVERY_ATTEMPTS).display()
-        )
-    }
-
     /// Each retry follows a stop that proved the failed generation gone.
     /// The failed new release is never started again.
     async fn start_restored_previous(&mut self, transaction: &InstallTransaction) -> Result<()> {
@@ -1933,7 +1962,7 @@ impl Controller {
             anyhow::ensure!(
                 count < PREVIOUS_START_ATTEMPTS,
                 "{}",
-                self.previous_start_limit_message()
+                previous_start_limit_message(&self.directory)
             );
             let record = transaction.claim_start(true)?;
             let Err(error) = crate::update::start_and_record(self, transaction, record).await
@@ -1948,7 +1977,7 @@ impl Controller {
                 return Err(error);
             }
             if updated >= PREVIOUS_START_ATTEMPTS {
-                return Err(error.context(self.previous_start_limit_message()));
+                return Err(error.context(previous_start_limit_message(&self.directory)));
             }
             eprintln!("The previous Home did not start ({error:#}). Trying again.");
         }

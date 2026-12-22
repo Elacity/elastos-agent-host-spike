@@ -230,6 +230,25 @@ pub fn watch_gateway_owner() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Clean up after a gateway whose process is proven gone, its own record last.
+/// One that was killed cannot remove that record, and the next gateway would be
+/// taken for a stranger until it writes its own.
+pub(crate) async fn shutdown_ended(owner: Option<Owner>) -> anyhow::Result<()> {
+    shutdown(owner.clone()).await?;
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    let path = gateway_runtime_coord_path(&owner.data_dir);
+    let left = read_private_runtime_coords(&path).is_some_and(|coords| {
+        serde_json::to_vec(&coords).is_ok_and(|bytes| sha256_bytes(&bytes) == owner.generation)
+    });
+    if left {
+        std::fs::remove_file(&path)?;
+        std::fs::File::open(&owner.data_dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn shutdown(owner: Option<Owner>) -> anyhow::Result<()> {
     shutdown_with_limits(owner, Duration::from_secs(3), Duration::from_secs(10)).await
 }

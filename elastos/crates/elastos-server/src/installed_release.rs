@@ -336,8 +336,11 @@ fn require_source_match(
 }
 
 fn require_no_pending(binary: &Path) -> Result<()> {
-    anyhow::ensure!(!InstallTransaction::has_pending_recovery(binary),
-        "An interrupted update requires its original recovery owner before installed-input migration.");
+    anyhow::ensure!(
+        !InstallTransaction::has_pending_recovery(binary),
+        "An interrupted update must be finished before installed-input migration. {}",
+        crate::install_transaction::recovery_instruction(binary).unwrap_or_default()
+    );
     Ok(())
 }
 

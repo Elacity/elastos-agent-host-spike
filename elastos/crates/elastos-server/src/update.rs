@@ -575,7 +575,9 @@ pub fn recover_pending_installation(data_dir: &Path) -> anyhow::Result<()> {
             "update-recovery",
             "offline",
         )?;
-        transaction.recover()?;
+        transaction
+            .recover()
+            .map_err(|error| crate::install_transaction::explain_recovery(&binary, error))?;
     }
     Ok(())
 }
@@ -998,6 +1000,17 @@ async fn run_update_for_data_dir_with_mode(
         )
     })
     .await
+    .map_err(|error| match pending_binary(data_dir) {
+        Some(binary) => crate::install_transaction::explain_recovery(&binary, error),
+        None => error,
+    })
+}
+
+/// Where a pending update of this Home keeps its journal.
+fn pending_binary(data_dir: &Path) -> Option<PathBuf> {
+    crate::update_controller::installed_writer_binary(data_dir)
+        .ok()
+        .flatten()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7652,6 +7665,10 @@ mod tests {
 
             // The installer stops after activating; recovery leaves the old Home working.
             interrupt(&data, &binary, &new_key, true);
+            assert_eq!(
+                crate::install_transaction::recovery_instruction(&binary).unwrap(),
+                "An interrupted installation requires recovery. Run install.sh again before starting Home."
+            );
             recover_pending_installation(&data).unwrap();
             assert_eq!(files(fixture.path(), true), old_install);
             let recovered = candidates.path().join("recovered/elastos");
