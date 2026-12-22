@@ -1910,6 +1910,10 @@ function launchFailureError(launched) {
   ) {
     error.userMessage = "Open a file from Library.";
   }
+  // Home wrote this sentence for the owner. Other details stay in the console.
+  if (launched.launch_status === "publisher_changed") {
+    error.userMessage = detail;
+  }
   return error;
 }
 

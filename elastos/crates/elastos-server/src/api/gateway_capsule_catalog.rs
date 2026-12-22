@@ -910,7 +910,10 @@ async fn dispatch_capsule_launch_affordance(
 }
 
 fn runtime_launch_failure(launch: Option<&GatewayRuntimeLaunchOutcome>) -> Option<String> {
-    let failed = launch.filter(|launch| launch.status == "failed")?;
+    let failed = |launch: &&GatewayRuntimeLaunchOutcome| {
+        matches!(launch.status.as_str(), "failed" | "publisher_changed")
+    };
+    let failed = launch.filter(failed)?;
     Some(
         failed
             .detail

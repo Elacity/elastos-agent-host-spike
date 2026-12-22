@@ -16302,6 +16302,36 @@ mod release_by_cid {
         );
     }
 
+    /// An install reads every stored signature again. A release dependency has
+    /// none, and that must not refuse the app that needs it.
+    #[tokio::test]
+    async fn an_app_that_needs_a_release_child_can_be_installed() {
+        let publisher = key(71);
+        let wasm = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let v2 = |name: &str| {
+            let mut manifest = program(name);
+            manifest["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
+            manifest["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+            manifest
+        };
+        let fixture = release(&[(needs(v2("root"), "dep"), &wasm), (v2("dep"), &wasm)]);
+        let data = &fixture.data;
+        let runtime = runtime_refusing_unsigned(data, &[&publisher]).await;
+        let root = rows::sign_slot(data, &data.join("capsules/root"), &publisher);
+        let dep = bundle_cid(&data.join("capsules/dep")).unwrap();
+        let app = runtime.admit_app_install(data, &root).await.unwrap();
+        let stored: Vec<_> = app.signatures.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(stored, [&root]);
+        assert!(app.members.iter().any(|(cid, _)| *cid == dep));
+        let installed = crate::app_install::install_or_update_staged_app(&runtime, data, &root)
+            .await
+            .unwrap();
+        assert_eq!(installed.active_cid, root);
+    }
+
     #[tokio::test]
     async fn foreign_program_is_refused_even_with_a_trusted_signature() {
         let publisher = key(71);

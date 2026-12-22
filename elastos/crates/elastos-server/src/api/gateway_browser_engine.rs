@@ -30,7 +30,13 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
         display_mode,
         guarantee_level,
         || async {
-            crate::setup::ensure_browser_vm_image_for_local_engine(data_dir).await?;
+            // Named by what it returns, or this future's own type grows past
+            // what the compiler follows on Linux.
+            let image: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> =
+                Box::pin(crate::setup::ensure_browser_vm_image_for_local_engine(
+                    data_dir,
+                ));
+            image.await?;
             crate::setup::admit_browser_host_use(data_dir).await
         },
     )
