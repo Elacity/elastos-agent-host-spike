@@ -680,8 +680,8 @@ async fn withdrawal_during_an_install_keeps_the_working_version() -> Result<()> 
     Ok(())
 }
 
-/// Two names that differ only in capital letters are two apps, with one folder
-/// for their saved data on some systems. The second one is not installed.
+/// A person could not tell two names apart that differ only in capital letters.
+/// The second app is not installed.
 #[tokio::test]
 async fn a_look_alike_name_is_not_installed_beside_the_first() -> Result<()> {
     let publisher = tempfile::tempdir()?;
@@ -755,29 +755,43 @@ async fn a_removal_takes_away_only_what_it_was_approved_for() -> Result<()> {
         waiting.as_array_mut().unwrap().push(open);
         fs::write(&list, text.to_string())?;
     }
-    let fail_next_write = || {
-        let hook: crate::auth_state_files::AuthStateWriteHook =
-            Box::new(|_| anyhow::bail!("the disk was busy"));
+    let fail_next_write = |undo: Option<Vec<u8>>| {
+        let hook: crate::auth_state_files::AuthStateWriteHook = Box::new(move |path| {
+            if let Some(before) = undo {
+                fs::write(path, before)?;
+            }
+            anyhow::bail!("the disk was busy")
+        });
         let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
         hooks.lock().unwrap().insert(list.clone(), hook);
     };
-    fail_next_write();
+    let still_open = || -> Result<Vec<String>> {
+        let open = open_removals(data)?.into_iter();
+        Ok(open.map(|removal| removal.app_name).collect())
+    };
+    // The first write fails and leaves the list as it was.
+    fail_next_write(Some(fs::read(&list)?));
     let left = crate::api::gateway::end_open_removals(data)
         .await
-        .unwrap_err();
-    let left = left.to_string();
+        .unwrap_err()
+        .to_string();
     assert!(
         left.contains("notes-app: ") && !left.contains("tasks-app"),
         "{left}"
     );
+    assert_eq!(
+        still_open()?,
+        ["notes-app"],
+        "the second removal did not go on"
+    );
     crate::api::gateway::end_open_removals(data).await?;
-    assert!(open_removals(data)?.is_empty());
+    assert!(still_open()?.is_empty());
 
     // Saving the list reported an error after the list was in place. The app
     // is off the list, so this counts as removed.
     install_or_update_staged_app(&rt, data, cid).await?;
     let third = current()?;
-    fail_next_write();
+    fail_next_write(None);
     begin_removal(data, &third)?;
     assert!(list_installed_apps(data)?.is_empty());
     assert_eq!(open_removals(data)?, std::slice::from_ref(&third));
@@ -842,18 +856,29 @@ async fn a_start_from_the_staged_folder_is_held_like_any_other() -> Result<()> {
     let signer = crate::bundle_admission::tests::key(143);
     let keys = [key.signing_key(), &signer].map(|k| hex::encode(k.verifying_key().to_bytes()));
     rt.configure_capsule_admission(dir, &keys, false).await?;
-    let stage = async |version: &str, inside: bool| -> Result<String> {
+    let stage = async |version: &str, inside: bool, by_other: bool| -> Result<String> {
         publish(dir, version, false)?;
         let folder = dir.join(version);
         if inside {
             let path = folder.join("capsule.json");
-            let mut app = serde_json::from_slice(&fs::read(&path)?)?;
+            let mut app: elastos_common::CapsuleManifest =
+                serde_json::from_slice(&fs::read(&path)?)?;
             let wasm = fs::read(folder.join("app.component.wasm"))?;
+            app.window_policy = Some(elastos_common::CapsuleWindowPolicy::Single);
             sign_capsule(&signer, &mut app, &hash_content(&wasm))?;
             fs::write(path, serde_json::to_vec(&app)?)?;
         }
-        let sig = crate::publisher_key::sign_bundle(dir, &folder, None)?;
-        let staged = stage_bundle(&rt, dir, &folder, &sig.signature_file).await?;
+        let sig = dir.join("slot.sig.json");
+        match by_other {
+            true => {
+                let cid = bundle_cid(&folder)?;
+                fs::write(&sig, crate::bundle_admission::tests::signed(&cid, &signer))?;
+            }
+            false => {
+                crate::publisher_key::sign_bundle(dir, &folder, Some(&sig))?;
+            }
+        }
+        let staged = stage_bundle(&rt, dir, &folder, &sig).await?;
         Ok(staged.cid)
     };
     let start = async |cid: &str| {
@@ -862,14 +887,28 @@ async fn a_start_from_the_staged_folder_is_held_like_any_other() -> Result<()> {
         rt.start_local_with_signer(&slot, vec![], who, None, None)
             .await
     };
-    let first = stage("0.1.0", true).await?;
+    let first = stage("0.1.0", true, false).await?;
     let (handle, _) = start(&first).await?;
     let asking = rt.asking_app(handle.id.as_str(), "elastos://x/y").await;
     assert_eq!(asking.publisher_did, key.did());
     assert_eq!(asking.app, "notes-app");
-    rt.stop_capsule_by_id(handle.id.as_str()).await?;
+    wait_capsule_running(&rt, handle.id.as_str()).await;
 
-    let second = stage("0.2.0", false).await?;
+    // This app has one window, so a second start joins the running copy. An
+    // app of another publisher, or other files, with the same name does not.
+    assert_eq!(start(&first).await?.0.id, handle.id);
+    let theirs = stage("0.1.5", true, true).await?;
+    let (stranger, _) = start(&theirs).await?;
+    assert_ne!(stranger.id, handle.id);
+    let asking = rt.asking_app(stranger.id.as_str(), "elastos://x/y").await;
+    assert_ne!(asking.publisher_did, key.did());
+    let newer = stage("0.1.6", true, false).await?;
+    let (other_files, _) = start(&newer).await?;
+    assert_ne!(other_files.id, handle.id);
+    assert_eq!(start(&theirs).await?.0.id, stranger.id);
+
+    // The list decides first, also while the old version still runs.
+    let second = stage("0.2.0", false, false).await?;
     install_or_update_staged_app(&rt, dir, &second).await?;
     let refused = start(&first).await.unwrap_err().to_string();
     assert!(refused.contains("bundle_not_active_version"), "{refused}");

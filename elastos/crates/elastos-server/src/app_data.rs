@@ -82,6 +82,18 @@ impl AppData {
             return Ok(line.into());
         };
         let request = &mut envelope["request"];
+        // What an app saves is its own business, also a text that looks like an
+        // address. It is put back after the walk.
+        let mut saved = Vec::new();
+        if request["operation"] == "write" {
+            if let Some(Value::Object(body)) = request.get_mut("body") {
+                for field in SAVED_BYTES {
+                    if let Some(Value::String(bytes)) = body.get_mut(field) {
+                        saved.push((field, std::mem::take(bytes)));
+                    }
+                }
+            }
+        }
         let looks = request["operation"].as_str().is_none_or(|operation| {
             matches!(
                 operation,
@@ -90,16 +102,18 @@ impl AppData {
         });
         let before = request.clone();
         self.own_values("", request, looks)?;
-        Ok(match *request != before {
-            true => envelope.to_string(),
-            false => line.into(),
-        })
+        if *request == before {
+            return Ok(line.into());
+        }
+        for (field, bytes) in saved {
+            request["body"][field] = Value::String(bytes);
+        }
+        Ok(envelope.to_string())
     }
 
-    /// Every text at any depth. Only what an app saves is its own business.
+    /// Every text at any depth.
     fn own_values(&self, key: &str, value: &mut Value, looks: bool) -> Result<(), &'static str> {
         match value {
-            Value::String(_) if SAVED_BYTES.contains(&key) => {}
             Value::String(text) => {
                 // The person's whole folder holds the folders of all apps. An
                 // app may look at it, and put a file or folder into it. It may
@@ -146,7 +160,7 @@ pub(crate) fn refusal(line: &str, message: &str) -> String {
 /// The fields that name what a call acts on as a whole.
 const WHOLE_THINGS: [&str; 4] = ["uri", "uris", "path", "destination_uri"];
 
-/// The fields that hold the bytes of a file, in `localhost` and in Library.
+/// The bytes of a file in a `write`, in `localhost` and in Library.
 const SAVED_BYTES: [&str; 2] = ["content", "data"];
 
 /// The parts of an address in a person's folder. Library ignores spaces around
@@ -183,22 +197,29 @@ fn under_app_data(address: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Whether an address leads into the folder of an app from a signed bundle,
-/// whoever asks and however it is spelled.
-pub(crate) fn in_an_apps_folder(address: &str) -> bool {
+/// whoever asks and however it is spelled. `path` is where it leads. Only a
+/// name that `AppData::new` can make counts, and an owner's own file with such
+/// a name stays the owner's.
+pub(crate) fn in_an_apps_folder(address: &str, path: &std::path::Path) -> bool {
     let Some(parts) = person_parts(address) else {
         return false;
     };
-    let [_, _, data, folder, ..] = parts.as_slice() else {
+    let [_, _, data, folder, inside @ ..] = parts.as_slice() else {
         return false;
     };
-    folds_to_segment(data.trim(), ".appdata")
-        && folder.trim().rsplit_once('.').is_some_and(|(name, key)| {
-            !name.is_empty() && key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
-        })
+    // The disk may take several spellings for one name.
+    let folder = folder.trim().to_uppercase().to_lowercase();
+    let made_here = folder.rsplit_once('.').is_some_and(|(name, key)| {
+        crate::bundle_admission::plain_app_name(name)
+            && key.len() == 32
+            && key.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    let a_file = || path.symlink_metadata().is_ok_and(|it| it.is_file());
+    folds_to_segment(data.trim(), ".appdata") && made_here && !(inside.is_empty() && a_file())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -212,20 +233,33 @@ mod tests {
             assert!(!notes.folder.eq_ignore_ascii_case(&other.folder));
         }
         assert_eq!(capital.folder, capital.folder.to_lowercase());
+        let nowhere = std::path::Path::new("/no/such/place");
+        let holds = |place: &str| in_an_apps_folder(place, nowhere);
         for folder in [&notes.folder, &capital.folder.to_uppercase()] {
             for data in [".AppData", ".appdata"] {
                 let place = format!("Users/0123456789abcdef/{data}/{folder}/note.txt");
-                assert!(in_an_apps_folder(&place), "{place}");
+                assert!(holds(&place), "{place}");
             }
         }
+        // The Kelvin sign and the long s are K and S to some disks.
+        let task = AppData::new("did:key:zA", "tasks").folder;
+        let odd = task
+            .replacen('k', "\u{212a}", 1)
+            .replacen('s', "\u{17f}", 1);
+        assert!(holds(&format!("Users/self/.AppData/{odd}/a")), "{odd}");
+        let key = "0123456789abcdef0123456789abcdef";
         for place in [
             "ElastOS/Profile/x.json",
             "notes/note.txt",
             "notes.0123/x",
             "",
+            &format!("My backup.{key}"),
+            &format!("My backup.{key}/x"),
+            &format!(".{key}/x"),
+            &format!("notes.{key}0/x"),
         ] {
             let place = format!("localhost://Users/self/.AppData/{place}");
-            assert!(!in_an_apps_folder(&place), "{place}");
+            assert!(!holds(&place), "{place}");
         }
 
         let own = notes
@@ -296,7 +330,7 @@ mod tests {
         let notes = AppData::new("did:key:zA", "notes");
         let own = "localhost://Users/self/.AppData/notes/a.txt";
         let line = serde_json::json!({"id":7,"request":{"type":"resource_invoke","uri":own,
-            "resource":own,"operation":"read","body":{"path":own,"content":own}}});
+            "resource":own,"operation":"write","body":{"path":own,"content":own}}});
         let sent: Value =
             serde_json::from_str(&notes.own_request(&line.to_string()).unwrap()).unwrap();
         let led = notes.own_address(own).unwrap();
@@ -319,60 +353,80 @@ mod tests {
         assert_eq!(notes.own_request("not json").unwrap(), "not json");
     }
 
-    /// Every field of every Library request, read from its definition, and
-    /// every input of a file operation. A new field is walked here by itself.
-    /// If it holds file bytes under a new name, this test fails until somebody
-    /// has decided that.
-    #[test]
-    fn no_field_of_a_call_carries_the_address_of_another_app() {
+    /// The walk over one call of an app. Each text in `body` that is `ADDRESS`
+    /// is tried by itself, in several spellings, and has to be refused. The
+    /// fields in `saved` hold the bytes of a file and stay as they are.
+    pub(crate) fn no_field_leads_to_another_app(uri: &str, op: &str, body: &Value, saved: &[&str]) {
+        fn leaves(value: &Value, at: &str, found: &mut Vec<String>) {
+            match value {
+                Value::String(text) if text == ADDRESS => found.push(at.into()),
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        leaves(item, &format!("{at}/{index}"), found);
+                    }
+                }
+                Value::Object(fields) => {
+                    for (key, field) in fields {
+                        leaves(field, &format!("{at}/{key}"), found);
+                    }
+                }
+                _ => {}
+            }
+        }
         let notes = AppData::new("did:key:zA", "notes");
         let theirs = AppData::new("did:key:zB", "notes").folder;
-        let source = include_str!("library.rs").replace("\r\n", "\n");
-        let start = source.find("enum ObjectProviderRequest {").unwrap();
-        let request = &source[start..start + source[start..].find("\n}\n").unwrap()];
-        let mut fields: Vec<String> = request
-            .lines()
-            .filter_map(|line| line.trim().strip_suffix(',')?.split_once(": "))
-            .filter(|(name, _)| !name.contains(' ') && !name.starts_with("//"))
-            .map(|(name, _)| name.to_owned())
-            .collect();
-        for known in [
-            "uri",
-            "uris",
-            "parent_uri",
-            "target_parent_uri",
-            "target_uri",
-            "destination_uri",
-        ] {
-            assert!(fields.iter().any(|field| field == known), "{known}");
+        let mut found = Vec::new();
+        leaves(body, "", &mut found);
+        for field in saved {
+            assert!(found.iter().any(|at| at == field), "{op} has no {field}");
         }
-        fields.extend(crate::provider_resource::localhost_operation_inputs().map(str::to_owned));
-        fields.push("a_field_that_comes_later".into());
-        fields.sort();
-        fields.dedup();
-        for field in fields {
+        for at in &found {
             for address in [
+                ADDRESS.to_owned(),
                 format!("localhost://Users/self/.AppData/{theirs}/note.txt"),
                 format!(" localhost://Users/0123456789abcdef//.APPDATA/./{theirs}"),
                 "Users/self/.AppData/tasks/note.txt".into(),
                 "localhost://Users/self/.AppData".into(),
             ] {
-                for value in [
-                    serde_json::json!(address),
-                    serde_json::json!([address]),
-                    serde_json::json!({"inside": {field.clone(): [address]}}),
-                ] {
-                    let call = serde_json::json!({"id": 1, "request": {"type": "resource_invoke",
-                        "uri": "elastos://object/read", "operation": "read",
-                        "body": {field.clone(): value}}});
-                    let answer = notes.own_request(&call.to_string());
-                    match SAVED_BYTES.contains(&field.as_str()) {
-                        true => assert_eq!(answer.unwrap(), call.to_string(), "{call}"),
-                        false => assert_eq!(answer, Err(NOT_ITS_FOLDER), "{call}"),
-                    }
+                let mut one = body.clone();
+                for other in &found {
+                    *one.pointer_mut(other).unwrap() = "x".into();
                 }
+                *one.pointer_mut(at).unwrap() = address.into();
+                let call = serde_json::json!({"id": 1, "request": {"type": "resource_invoke",
+                    "uri": uri, "operation": op, "body": one}})
+                .to_string();
+                let expected = match saved.contains(&at.as_str()) {
+                    true => Ok(call.clone()),
+                    false => Err(NOT_ITS_FOLDER),
+                };
+                assert_eq!(notes.own_request(&call), expected, "{op} {at}");
             }
         }
+    }
+
+    pub(crate) const ADDRESS: &str = "localhost://Users/self/.AppData/tasks/note.txt";
+
+    /// File operations. Library's requests are walked in `library.rs`, where
+    /// they are defined.
+    #[test]
+    fn no_file_operation_carries_the_address_of_another_app() {
+        for (op, inputs) in crate::provider_resource::localhost_operation_inputs() {
+            let body: serde_json::Map<_, _> = inputs
+                .iter()
+                .map(|it| ((*it).to_owned(), ADDRESS.into()))
+                .collect();
+            let saved: &[&str] = match op {
+                "write" => &["/content"],
+                _ => &[],
+            };
+            no_field_leads_to_another_app("localhost://Users/self/x", op, &body.into(), saved);
+        }
+        // Only the bytes themselves are left out, and only in a write.
+        let deep = serde_json::json!({"inside": {"content": ADDRESS, "data": [ADDRESS]}});
+        no_field_leads_to_another_app("elastos://object/write", "write", &deep, &[]);
+        let later = serde_json::json!({"content": ADDRESS, "data": ADDRESS});
+        no_field_leads_to_another_app("elastos://x/later", "later", &later, &[]);
     }
 
     #[test]

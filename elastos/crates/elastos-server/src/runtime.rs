@@ -5367,6 +5367,21 @@ impl Runtime {
             }
         })?;
 
+        // The files came from a staged bundle: this is its publisher's app, held
+        // to its own folder and to the installed list like any other start. The
+        // list decides before a running copy is looked for.
+        let (mut listed, mut bundle_app) = (None, None);
+        if let (Some(publisher), Some(cid), None) = (&slot_signer, &bundle_cid, &admitted_model) {
+            if let Some(dir) = &folder_data_dir {
+                let shared = shared_home_bundle_and_trust_dir(dir);
+                let number = listed_installation(&shared, publisher, &manifest.name, cid)
+                    .map_err(|refusal| ElastosError::InvalidManifest(refusal.to_string()))?;
+                listed = Some(number);
+            }
+            let app = crate::app_data::AppData::new(publisher, &manifest.name);
+            bundle_app = Some((app, cid.clone()));
+        }
+
         // Only the checked manifest can select reuse. Hold the turn through
         // registration so simultaneous first opens cannot both start a guest.
         let _single_turn;
@@ -5377,7 +5392,10 @@ impl Runtime {
         }) {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
             _single_turn = turn.lock_owned().await;
-            if let Some(info) = self.reuse_single_resident(&manifest.name, launcher).await? {
+            let reused = self
+                .reuse_single_resident(&manifest.name, bundle_app.as_ref(), launcher)
+                .await?;
+            if let Some(info) = reused {
                 if let Some(handle) = info.handle.clone() {
                     let open_fresh = if let Some((principal, message)) = selector.as_ref() {
                         let component = self.component_guests().ok_or_else(|| {
@@ -5437,20 +5455,7 @@ impl Runtime {
                 members.insert(0, (cid.clone(), did.clone()));
             }
         }
-        // The files came from a staged bundle: this is its publisher's app, held
-        // to its own folder and to the installed list like any other start.
-        let (mut listed, mut app_publisher) = (None, None);
         if let (Some(slot_signer), Some(cid)) = (slot_signer, bundle_cid.as_ref()) {
-            if admitted_model.is_none() {
-                if let Some(dir) = &folder_data_dir {
-                    let shared = shared_home_bundle_and_trust_dir(dir);
-                    let name = &handle.manifest.name;
-                    let number = listed_installation(&shared, &slot_signer, name, cid)
-                        .map_err(|refusal| ElastosError::InvalidManifest(refusal.to_string()))?;
-                    listed = Some(number);
-                }
-                app_publisher = Some(slot_signer.clone());
-            }
             let member = (cid.clone(), slot_signer);
             members.retain(|other| *other != member);
             members.insert(0, member);
@@ -5475,8 +5480,8 @@ impl Runtime {
         } else {
             LaunchMode::Bounded(members.into(), folder_data_dir)
         };
-        if let Some(publisher) = &app_publisher {
-            self.hold_bundle_app(&handle, publisher);
+        if let Some((app, _)) = &bundle_app {
+            self.hold_bundle_app(&handle, &app.publisher_did);
         }
         self.start_loaded(
             provider,
@@ -6736,15 +6741,30 @@ impl Runtime {
     ) -> Result<Option<RunningCapsuleInfo>> {
         let turn = self.resident_turn_for_principal(principal.turn_key());
         let _guard = turn.lock().await;
-        self.reuse_single_resident("documents", principal).await
+        self.reuse_single_resident("documents", None, principal)
+            .await
     }
 
     /// Under the caller's launch turn, keep the live resident with a visible frame.
+    /// A name alone does not say which app runs: `app` is the publisher's app and
+    /// the files a start from a signed bundle asks for, and only a copy of those
+    /// counts. Without it only a program that did not come as a bundle counts.
     async fn reuse_single_resident(
         &self,
         name: &str,
+        app: Option<&(crate::app_data::AppData, String)>,
         principal: &BridgePrincipal,
     ) -> Result<Option<RunningCapsuleInfo>> {
+        let is_the_same = |info: &RunningCapsuleInfo| {
+            let apps = self.bundle_apps.read();
+            let apps = apps.unwrap_or_else(|err| err.into_inner());
+            match (apps.get(&info.id), app) {
+                (Some(runs), Some((app, cid))) => {
+                    runs == app && info.bundle_cid.as_ref() == Some(cid)
+                }
+                (runs, app) => runs.is_none() && app.is_none(),
+            }
+        };
         let live = self
             .live_residents_matching(name, |id| principal.same_id(id))
             .await;
@@ -6758,6 +6778,7 @@ impl Runtime {
                         .is_some_and(|h| single_v2_app(&h.manifest))
             })
             .filter(|info| !self.activation_is_stopping(&info.id))
+            .filter(is_the_same)
             .collect();
         if running.is_empty() {
             return Ok(None);

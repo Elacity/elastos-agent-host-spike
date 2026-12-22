@@ -575,11 +575,11 @@ pub(crate) fn folds_to_segment(segment: &str, target: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn localhost_operation_inputs() -> impl Iterator<Item = &'static str> {
+pub(crate) fn localhost_operation_inputs(
+) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     LOCALHOST_OPERATIONS
         .iter()
-        .flat_map(|row| row.inputs)
-        .copied()
+        .map(|row| (row.name, row.inputs))
 }
 
 /// Agent Host journals live under `.AppData/Agents/` in a person's root. The

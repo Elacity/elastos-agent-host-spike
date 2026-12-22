@@ -1976,7 +1976,7 @@ pub fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Er
 const APP_NAME_RULE: &str = "an app's name may hold only letters, digits, dots, dashes and \
      underscores, starts with a letter or digit, and is at most 64 characters long";
 
-fn plain_app_name(name: &str) -> bool {
+pub(crate) fn plain_app_name(name: &str) -> bool {
     name.len() <= 64
         && name.starts_with(|first: char| first.is_ascii_alphanumeric())
         && name
@@ -2441,6 +2441,60 @@ pub(crate) mod tests {
         std::fs::write(folder.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
         std::fs::write(folder.path().join("demo.wasm"), b"demo").unwrap();
         folder
+    }
+
+    /// Home puts an app's name into its own sentences, so a name is one plain
+    /// word. Every app of the release keeps to it.
+    #[test]
+    fn an_apps_name_is_one_plain_word() {
+        let admit = |name: &str| {
+            let folder = ns1_folder(None, "elastos://demo/read");
+            let path = folder.path().join(MANIFEST_FILE);
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["name"] = name.into();
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            admit_bundle_manifest(
+                &walk_folder(folder.path(), BUNDLE_WALK_BUDGET)
+                    .unwrap()
+                    .bundle,
+            )
+        };
+        let longest = "a".repeat(64);
+        for name in ["a", "7up", "notes-app", "Notes.2_x", &longest] {
+            assert_eq!(admit(name).unwrap().manifest.name, name);
+        }
+        let too_long = "a".repeat(65);
+        for name in [
+            "-notes",
+            ".notes",
+            "_notes",
+            " notes",
+            "notes ",
+            "my notes",
+            "notes\n",
+            "notes/app",
+            "n\u{f6}tes",
+            "notes\" (publisher key 1111)",
+            &too_long,
+        ] {
+            let refused = admit(name).unwrap_err().to_string();
+            assert!(refused.contains(APP_NAME_RULE), "{name:?}: {refused}");
+        }
+        let capsules = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules");
+        let mut apps = 0;
+        for entry in std::fs::read_dir(capsules).unwrap() {
+            let Ok(bytes) = std::fs::read(entry.unwrap().path().join(MANIFEST_FILE)) else {
+                continue;
+            };
+            let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if manifest["role"] == "app" {
+                let name = manifest["name"].as_str().unwrap();
+                assert!(plain_app_name(name), "{name}");
+                apps += 1;
+            }
+        }
+        assert!(apps > 10, "only {apps} apps were read");
     }
 
     fn ns1_admit(provides: Option<&str>, ask: &str) -> Result<AdmittedBundle, BundleRefusal> {
