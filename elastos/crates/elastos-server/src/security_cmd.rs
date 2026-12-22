@@ -175,17 +175,10 @@ fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The review in plain words, as the person who signs it reads it.
-fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) -> String {
+/// Who read and who judged each area, who declined, and what no area contains.
+fn who_reviewed(record: &elastos_server::audit_record::SecurityAuditRecordV1) -> String {
     use std::fmt::Write as _;
-    let mut text = format!(
-        "You are about to sign the internal security review of ElastOS.\n\n\
-         Reviewed commit: {}\n\nReports, each with the verdict PASS:\n",
-        record.commit
-    );
-    for r in &record.reviewers {
-        let _ = writeln!(text, "  {} ({}): {}", r.family, r.model, r.report_path);
-    }
+    let mut text = String::new();
     if !record.declined.is_empty() {
         let declined = record.declined.join(", ");
         let _ = writeln!(text, "Asked, but declined to review: {declined}");
@@ -209,6 +202,21 @@ fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) 
         "Not covered: {}.",
         elastos_server::audit_record::NOT_COVERED
     );
+    text
+}
+
+/// The review in plain words, as the person who signs it reads it.
+fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) -> String {
+    use std::fmt::Write as _;
+    let mut text = format!(
+        "You are about to sign the internal security review of ElastOS.\n\n\
+         Reviewed commit: {}\n\nReports, each with the verdict PASS:\n",
+        record.commit
+    );
+    for r in &record.reviewers {
+        let _ = writeln!(text, "  {} ({}): {}", r.family, r.model, r.report_path);
+    }
+    text.push_str(&who_reviewed(record));
     let (open, fixed): (Vec<_>, Vec<_>) = record
         .findings
         .iter()
@@ -300,27 +308,17 @@ fn run_verify_audit(file: &Path, repo: &Path, custodians: &[String]) -> anyhow::
     let bytes = read_envelope_file(file)?;
     let pins: Vec<&str> = custodians.iter().map(String::as_str).collect();
     let record = elastos_server::audit_record::verify_signed_audit_record(&bytes, &pins, repo)?;
-    let surfaces = record
-        .surfaces
-        .each_ref()
-        .map(|s| s.name.as_str())
-        .join(", ");
-    let reviewers: Vec<_> = record.reviewers.iter().map(|r| r.family.as_str()).collect();
-    let reviewers = reviewers.join(", ");
-    println!(
+    print!(
         "Verified: Custodian-signed internal AI security review\n\
          \x20 Schema:    {}\n\
+         \x20 Commit:    {}\n\
          \x20 Custodian: {}\n\
-         \x20 Surfaces:  {} ({surfaces})\n\
-         \x20 Not covered: {}\n\
-         \x20 Reviewers: {} ({reviewers})\n\
-         \x20 Findings:  {} recorded (all closed or accepted follow-ups)",
+         \x20 Findings:  {} recorded (all closed or accepted follow-ups)\n{}",
         record.schema,
+        record.commit,
         record.human_signoff.custodian_did,
-        record.surfaces.len(),
-        elastos_server::audit_record::NOT_COVERED,
-        record.reviewers.len(),
         record.findings.len(),
+        who_reviewed(&record),
     );
     Ok(())
 }

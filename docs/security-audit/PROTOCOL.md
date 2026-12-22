@@ -2,7 +2,7 @@
 
 Claude (`claude`), Codex (`codex`), DeepSeek (`deepseek`), Gemini (`gemini`), GLM (`glm`) and Grok (`grok`) may review. Those that take part each start from the same commit, tree and [scope](SCOPE.json). Each family records its own evidence before it sees another verdict. Use [the principles](../../PRINCIPLES.md) to identify the owner of each decision.
 
-In wave 1, check the code present on the selected tree. In wave 2, review each file list change and its effects across surfaces before updating the scope digest in `scope_tests`. The digest covers the compact JSON array of sorted path lists in the surface order below. Repeat affected checks after each fix. A missing path, untested required build or unresolved blocking finding means HOLD.
+In wave 1, check the code present on the selected tree. In wave 2, review each file list change and its effects across surfaces before updating `REVIEWED`, the scope digest in `audit_record.rs`. The digest covers the compact JSON array of sorted path lists in the surface order below. Repeat affected checks after each fix. A missing path, untested required build or unresolved blocking finding means HOLD.
 
 | Surface | Decision to verify |
 | --- | --- |
@@ -13,7 +13,7 @@ In wave 1, check the code present on the selected tree. In wave 2, review each f
 | paid-proof | Trace a grant and a refusal from the access request through the proof check to release of the protected content. |
 | sign-in-and-updates | Trace each way to sign in, each session and permission token, and each update from the request to the effect. Check that an ended session, a revoked permission and an unsigned release have none. |
 
-No surface contains messages between Homes. A review does not speak for them.
+The program carries the digest of these file lists and refuses a record with other lists. No surface contains messages between Homes. A review does not speak for them.
 
 ## Checklist for every family and surface
 
@@ -41,7 +41,7 @@ Two entries of `SECURITY.md` may stay open: a Low finding, and the Medium entry 
 
 Rate broad loss of control or key exposure Critical, a material unauthorized effect High, a constrained impact Medium and a minor issue Low. Fix every Critical and High finding. Fix every Medium finding that affects security or changed code. Only Low findings and non-security Medium findings in unchanged code qualify for `AcceptedFollowUp`. Each follow-up needs a human decision and a tracking issue. Record a passing regression test for each fix.
 
-Each family submits its own report. A family judges a surface only when it wrote at most 10% of its product code and no fix for a finding of this review there. At least two such families must give each surface a PASS on the final tree. A family that wrote more may read the surface too; its PASS does not count. The record names every family that read a surface, with its share.
+Each family submits its own report. Its first line is `# SEC-AUD / <family>`, with the name that the record uses, and the report counts for that family only. A family judges a surface only when it wrote at most 10% of its product code and no fix for a finding of this review there. At least two such families must give each surface a PASS on the final tree. A family that wrote more may read the surface too; its PASS does not count. The record names every family that read a surface, with its share.
 
 ## The signed record
 

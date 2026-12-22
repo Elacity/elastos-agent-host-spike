@@ -12,6 +12,7 @@ from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, Reply, said
 
 REVIEW = ROOT / "docs/security-audit/SEC-AUD-record.sig.json"
 REVIEWER = ""  # the public key of the person who signs the review; set it together with the signed file
+AREAS = ("admission", "confinement", "embedded-loader", "enclave-wipe", "paid-proof", "sign-in-and-updates")
 WORDS = ("Internet", "network", "Carrier", "DID")
 CONTENT = {"resource": "elastos://content/status", "action": "read", "reason": "acceptance test"}
 
@@ -204,6 +205,24 @@ def unsaved_key(home):
     key.chmod(0o600)
 
 
+def reviewed(home):
+    """The signed review: one person's key, every area judged by two families, and what it does not cover."""
+    code, out, err = home.command("security", "verify-audit", REVIEW, "--repo", ROOT, "--custodian", REVIEWER)
+    assert code == 0, f"the signed review does not verify: {said(err or out)}"
+    text = out if isinstance(out, str) else out.decode()
+    judges, area = {}, None
+    for line in text.splitlines():
+        if line.startswith("    ") and area:
+            judges[area] += " judged it " in line
+        elif line.startswith("  ") and line.endswith(" files"):
+            area = line.split(":")[0].strip()
+            judges[area] = 0
+    assert set(judges) == set(AREAS), f"the review names other areas: {sorted(judges)}"
+    few = [area for area in AREAS if judges[area] < 2]
+    assert not few, f"fewer than two families judged {few}"
+    assert "Not covered: messages between Homes." in text, "the review does not say what it leaves out"
+
+
 with Case("SEC-AUD") as case:
     with case.check("SEC-AUD") as proven:
         home = case.home().install()
@@ -239,6 +258,6 @@ with Case("SEC-AUD") as case:
         if not REVIEW.is_file():
             raise NotConnected("everything about the Home's own record works. The signed security review does not "
                                "exist yet: the review reports and one person's signature are missing")
-        code, out, err = home.command("security", "verify-audit", REVIEW, "--repo", ROOT, "--custodian", REVIEWER)
-        assert code == 0, f"the signed review does not verify: {said(err or out)}"
+        assert REVIEWER, "the signed review is there, but this test does not say whose key signed it: set REVIEWER"
+        reviewed(home)
         proven("a real Home's signed audit record and the signed review verify; every change is refused")

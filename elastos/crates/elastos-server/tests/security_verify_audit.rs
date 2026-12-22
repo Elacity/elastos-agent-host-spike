@@ -20,13 +20,8 @@ const SURFACES: [&str; 6] = [
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const FAMILIES: [&str; 4] = ["gemini", "codex", "grok", "deepseek"];
 const REPORTS: &str = "docs/security-audit/reports/";
-const SOURCE_FILE: &str = "source 📄.rs";
+const SOURCE_FILE: &str = "elastos/crates/elastos-module-record/src/lib.rs";
 const SOURCE: &[u8] = b"mod tests {\n    #[test]\n    fn case() {}\n}\n";
-const FILES: [&str; 3] = [
-    SOURCE_FILE,
-    "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
-    "elastos/crates/elastos-server/src/api/gateway.rs",
-];
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -46,25 +41,41 @@ impl Fixture {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(repo.join(REPORTS)).unwrap();
         fs::write(repo.join("SECURITY.md"), "## Open Findings\n").unwrap();
-        for path in FILES {
-            fs::create_dir_all(repo.join(path).parent().unwrap()).unwrap();
-            fs::write(repo.join(path), SOURCE).unwrap();
+        // The program accepts only its own scope, so the copy has the same paths.
+        fs::create_dir_all(repo.join("elastos")).unwrap();
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap();
+        for list in [
+            "docs/security-audit/SCOPE.json",
+            "elastos/trusted-code.json",
+        ] {
+            fs::write(repo.join(list), fs::read(tree.join(list)).unwrap()).unwrap();
         }
-        let scope = SURFACES.map(|name| (name.to_string(), json!(FILES)));
-        let scope = Value::from_iter(scope).to_string();
-        fs::write(repo.join("docs/security-audit/SCOPE.json"), scope).unwrap();
-        let trusted = json!({"schema": "elastos.trusted-code/v1", "files": [SOURCE_FILE]});
-        fs::write(repo.join("elastos/trusted-code.json"), trusted.to_string()).unwrap();
+        let scope = fs::read(repo.join("docs/security-audit/SCOPE.json")).unwrap();
+        let scope: Value = serde_json::from_slice(&scope).unwrap();
+        for path in SURFACES
+            .iter()
+            .flat_map(|name| scope[name].as_array().unwrap())
+        {
+            let path = repo.join(path.as_str().unwrap());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, SOURCE).unwrap();
+        }
         let key = SigningKey::from_bytes(&[61; 32]);
         let custodian_did = encode_signing_key_did(&key);
         let hash = hex::encode(Sha256::digest(SOURCE));
-        let files = FILES.map(|path| json!({"path": path, "sha256": hash}));
-        let surfaces = SURFACES.map(|name| json!({"name": name, "files": files}));
+        let surfaces = SURFACES.map(|name| {
+            let files = scope[name].as_array().unwrap().iter();
+            let files = files.map(|path| json!({"path": path, "sha256": hash}));
+            json!({"name": name, "files": files.collect::<Vec<_>>()})
+        });
         let read =
             SURFACES.map(|name| json!({"surface": name, "written_percent": 0, "repaired": false}));
         let reviewers = FAMILIES.map(|family| {
             let report = format!("{REPORTS}{family}.md");
-            let text = format!("{family} {COMMIT}");
+            let text = format!("# SEC-AUD / {family}\n{COMMIT}\n");
             fs::write(repo.join(&report), &text).unwrap();
             json!({
                 "family": family, "model": "Review: v1 📋", "verdict": "PASS",
@@ -144,9 +155,10 @@ fn verify_audit_accepts_valid_fixture_and_boundary_inputs() {
         "Custodian-signed internal AI security review",
         fx.custodian_did.as_str(),
         SCHEMA,
-        "Surfaces:  6",
+        "  sign-in-and-updates: 67 files",
+        "    codex judged it (wrote 0 %)",
+        COMMIT,
         "Not covered: messages between Homes",
-        "Reviewers: 4",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?}: {stdout}");
     }
@@ -198,7 +210,7 @@ fn verify_audit_rejects_changed_byte_missing_files_and_oversized_inputs() {
     fs::write(fx.repo.join(SOURCE_FILE), SOURCE).unwrap();
     fs::write(fx.repo.join(format!("{REPORTS}codex.md")), b"Codex").unwrap();
     fail(&fx.verify(), "Report digest mismatch");
-    let report = format!("codex {COMMIT}");
+    let report = format!("# SEC-AUD / codex\n{COMMIT}\n");
     fs::write(fx.repo.join(format!("{REPORTS}codex.md")), report).unwrap();
     // Missing audited file.
     fs::remove_file(fx.repo.join(SOURCE_FILE)).unwrap();
@@ -477,6 +489,7 @@ fn a_person_signs_a_review_only_after_reading_it() {
 
     let (ended, screen) = sign_in_terminal(&fx, &draft, &key, "SIGN");
     assert!(ended, "{screen}");
+    let (screen, _) = screen.split_once("Type SIGN").expect("a question");
     for shown in [
         COMMIT,
         "deepseek (Review: v1 📋): docs/security-audit/reports/deepseek.md",

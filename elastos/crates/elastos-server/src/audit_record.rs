@@ -24,6 +24,9 @@ const JUDGE_WROTE_AT_MOST: u8 = 10;
 const REPORTS: &str = "docs/security-audit/reports/";
 const SCOPE: &str = "docs/security-audit/SCOPE.json";
 const TRUSTED: &str = "elastos/trusted-code.json";
+/// The digest of the file lists in SCOPE.json, sorted, in the order of [`SURFACES`].
+/// Only a deliberate change here can take a file out of the review.
+const REVIEWED: &str = "1beb1b1054648f02262308851fdd4133f83aa3561ad9baaaa7f2c858c7d5c2df";
 /// Decision files that trusted-code.json cannot list, because they use `include!`.
 const DECISIONS: [&str; 2] = [
     "elastos/crates/elastos-server/src/api/capsule_inventory/preparation.rs",
@@ -160,7 +163,7 @@ impl SecurityAuditRecordV1 {
 
 /// Marks that reorder the text around them on a screen.
 fn is_direction_mark(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\u{061c}' | '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 pub fn sign_audit_record(
@@ -647,6 +650,8 @@ fn coverage(
          server/src/auth server/src/home_audit server/src/crypto server/src/signature_envelope
          server/src/update server/src/api/auth_ server/src/api/middleware
          server/src/api/gateway_passkey_ server/src/api/gateway_wallet_signin
+         server/src/api/gateway_walletconnect server/src/api/routes.rs
+         server/src/capsule_record server/src/setup.rs
          server/src/api/home_lock_gateway server/src/api/gateway_home_token
          server/src/api/gateway_home_cli_mint server/src/api/gateway_frontdoor
          server/src/api/gateway_home_update server/src/api/handlers/capability
@@ -683,10 +688,24 @@ fn coverage(
     Ok(groups)
 }
 
+fn scope_digest(scope: &[Vec<String>; 6]) -> String {
+    let lists = serde_json::to_vec(scope).unwrap_or_default();
+    hex::encode(Sha256::digest(lists))
+}
+
 pub fn verify_signed_audit_record(
     envelope_bytes: &[u8],
     pins: &[&str],
     root: &Path,
+) -> Result<SecurityAuditRecordV1, AuditRecordError> {
+    verify_record(envelope_bytes, pins, root, REVIEWED)
+}
+
+fn verify_record(
+    envelope_bytes: &[u8],
+    pins: &[&str],
+    root: &Path,
+    scope_pin: &str,
 ) -> Result<SecurityAuditRecordV1, AuditRecordError> {
     let policy = SignaturePolicy {
         required: &["ed25519"],
@@ -698,7 +717,7 @@ pub fn verify_signed_audit_record(
     let canonical = pins.iter().all(|d| decode_did_key_public(d).is_ok());
     require(!pins.is_empty() && canonical, "Invalid custodian list")?;
     require(pins.contains(&signer.as_str()), "Untrusted custodian")?;
-    check_audit_record(&payload, &signer, root)
+    check_record(&payload, &signer, root, scope_pin)
 }
 
 /// Everything but the signature: the record that `signer` signs, or is about to
@@ -707,6 +726,15 @@ pub fn check_audit_record(
     payload: &[u8],
     signer: &str,
     root: &Path,
+) -> Result<SecurityAuditRecordV1, AuditRecordError> {
+    check_record(payload, signer, root, REVIEWED)
+}
+
+fn check_record(
+    payload: &[u8],
+    signer: &str,
+    root: &Path,
+    scope_pin: &str,
 ) -> Result<SecurityAuditRecordV1, AuditRecordError> {
     let record: SecurityAuditRecordV1 =
         serde_json::from_slice(payload).map_err(|_| AuditRecordError("Invalid audit fields"))?;
@@ -744,7 +772,11 @@ pub fn check_audit_record(
             "Reviewers share a report file",
         )?;
         require(report.digest() == r.report_sha256, "Report digest mismatch")?;
-        let named = String::from_utf8_lossy(&report.bytes).contains(&record.commit);
+        let text = String::from_utf8_lossy(&report.bytes);
+        let title = format!("# SEC-AUD / {}", r.family);
+        let own = text.lines().next() == Some(title.as_str());
+        require(own, "A report belongs to another family")?;
+        let named = text.contains(&record.commit);
         require(named, "A report does not name the reviewed commit")?;
         let known = r.read.iter().enumerate().all(|(index, row)| {
             SURFACES.contains(&row.surface.as_str())
@@ -766,6 +798,10 @@ pub fn check_audit_record(
     let complete = SURFACES.iter().all(|s| names.contains(s));
     require(complete, "Incomplete audit scope")?;
     let scope = coverage(root, &read(root, SCOPE)?.bytes, &read(root, TRUSTED)?.bytes)?;
+    require(
+        scope_digest(&scope) == scope_pin,
+        "Audit scope membership changed",
+    )?;
     let mut missing: HashSet<_> = record
         .findings
         .iter()
@@ -828,7 +864,13 @@ pub(crate) mod tests {
     use std::fs;
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     fn said(family: &str) -> String {
-        format!("{family} {COMMIT}")
+        format!("# SEC-AUD / {family}\n{COMMIT}")
+    }
+    /// The digest that a program with this scope would carry.
+    fn pin(root: &Path) -> String {
+        let bytes = |name| read(root, name).map(|file| file.bytes);
+        let scope = bytes(SCOPE).and_then(|scope| coverage(root, &scope, &bytes(TRUSTED)?));
+        scope.map_or_else(|_| REVIEWED.to_string(), |scope| scope_digest(&scope))
     }
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[61; 32])
@@ -889,7 +931,7 @@ mod tests {
     pub(crate) fn check(root: &Path, v: &Value) -> Result<SecurityAuditRecordV1, AuditRecordError> {
         let payload = serde_json::to_vec(v).unwrap();
         let signed = sign_envelope(&key(), &payload, "elastos.security-audit.v1").unwrap();
-        verify_signed_audit_record(&signed, &[&did(&key())], root)
+        verify_record(&signed, &[&did(&key())], root, &pin(root))
     }
 
     #[test]
@@ -1136,7 +1178,8 @@ mod tests {
         let (dir, v) = setup();
         let mut record: SecurityAuditRecordV1 = serde_json::from_value(v).unwrap();
         let b = sign_audit_record(&key(), &record).unwrap();
-        let verify = |b: &[u8], pins: &[&str]| verify_signed_audit_record(b, pins, dir.path());
+        let scope = pin(dir.path());
+        let verify = |b: &[u8], pins: &[&str]| verify_record(b, pins, dir.path(), &scope);
         let other = did(&SigningKey::from_bytes(&[7; 32]));
         let accepted = verify(&b, &[&other, &did(&key())]).unwrap();
         assert_eq!(accepted.reviewers[0].model, "Review: v1 📋");
@@ -1185,7 +1228,7 @@ mod tests {
         reject!("/human_signoff/custodian_did", "other" => "Signoff mismatch");
         reject!("/surfaces/0/name", "paid-proof" => "Incomplete audit scope");
         reject!("/surfaces/0/files", [] => "Missing audited files");
-        reject!("/reviewers/0/family", "grok" => "Invalid reviewer family");
+        reject!("/reviewers/0/family", "grok" => "A report belongs to another family");
         reject!("/reviewers/0/verdict", "HOLD" => "Review did not pass");
         reject!("/reviewers/0/model", " " => "Missing review model");
         reject!("/reviewers/0/report_sha256", "" => "Report digest mismatch");
@@ -1265,9 +1308,8 @@ mod tests {
         let path = format!("{REPORTS}grök.md");
         fs::write(root.join(&path), said("grok")).unwrap();
         v["reviewers"][2]["report_path"] = json!(path);
-        v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
-        fs::write(root.join(REPORTS).join("deepseek.md"), said("grok")).unwrap();
         check(root, &v).unwrap();
+        v["reviewers"][3]["report_sha256"] = v["reviewers"][2]["report_sha256"].clone();
         for name in ["another.md", "gro\u{308}k.md"] {
             let alias = format!("{REPORTS}{name}");
             // APFS resolves the decomposed spelling directly. Use the same
@@ -1430,7 +1472,11 @@ mod tests {
             let reviewers = row["reviewers"].as_array_mut().unwrap();
             reviewers.truncate(names.len());
             for (reviewer, name) in reviewers.iter_mut().zip(names) {
+                let text = said(name);
+                let path = reviewer["report_path"].as_str().unwrap();
+                fs::write(dir.path().join(path), &text).unwrap();
                 reviewer["family"] = json!(name);
+                reviewer["report_sha256"] = json!(hex::encode(Sha256::digest(text)));
             }
             check(dir.path(), &row).err().map(|e| e.0)
         };
@@ -1444,6 +1490,36 @@ mod tests {
         ] {
             assert_eq!(with(names), Some("Invalid reviewer family"));
         }
+    }
+
+    #[test]
+    fn a_report_counts_only_for_the_family_in_its_title() {
+        let (dir, v) = setup();
+        let other = Some("A report belongs to another family");
+        let mut renamed = v.clone();
+        renamed["reviewers"][0]["family"] = json!("claude");
+        assert_eq!(check(dir.path(), &renamed).err().map(|e| e.0), other);
+        let path = dir.path().join(format!("{REPORTS}gemini.md"));
+        for text in [
+            format!("# SEC-AUD / codex\n{COMMIT}"),
+            format!("# SEC-AUD / gemini and codex\n{COMMIT}"),
+            format!("\n# SEC-AUD / gemini\n{COMMIT}"),
+            COMMIT.to_string(),
+        ] {
+            fs::write(&path, &text).unwrap();
+            let mut row = v.clone();
+            row["reviewers"][0]["report_sha256"] = json!(hex::encode(Sha256::digest(&text)));
+            assert_eq!(check(dir.path(), &row).err().map(|e| e.0), other, "{text}");
+        }
+    }
+
+    #[test]
+    fn this_program_accepts_only_the_scope_it_knows() {
+        let (dir, v) = setup();
+        check(dir.path(), &v).unwrap();
+        let payload = serde_json::to_vec(&v).unwrap();
+        let refused = check_audit_record(&payload, &did(&key()), dir.path()).unwrap_err();
+        assert_eq!(refused.0, "Audit scope membership changed");
     }
 
     #[test]
@@ -1510,12 +1586,8 @@ mod scope_tests {
 
     fn coverage(root: &Path, manifest: &[u8], inventory: &[u8]) -> Result<(), AuditRecordError> {
         let groups = super::coverage(root, manifest, inventory)?;
-        // Pin the sorted path lists in surface order, including files outside trusted-code.json.
-        const REVIEWED: &str = "e93166981518392d05c8b45d43c5cbb8743c3ec860dcee4567411a72c88d9c87";
-        let mut hash = Sha256::new();
-        serde_json::to_writer(&mut hash, &groups).unwrap();
-        let actual = hex::encode(hash.finalize());
-        require(actual == REVIEWED, "Audit scope membership changed")
+        let unchanged = scope_digest(&groups) == REVIEWED;
+        require(unchanged, "Audit scope membership changed")
     }
 
     #[test]
