@@ -188,7 +188,7 @@ def home_round(journey, home, data, scratch):
             used = home_memory(child.pid, names)
             return {"idle": max(idle, key=lambda row: row["total"]), "not_running": sorted(missing),
                     "open_ms": opened["visible_ms"], "launch_answer_ms": opened["launch_answer_ms"],
-                    "idle_after_first_app": used,
+                    "idle_after_first_app": used, "app_runtime_starts": runtime_starts(scratch / "home.private.log"),
                     "load": {"idle": idle_load, "open": open_load, "after_first_app": load()}}
         finally:
             if browser and browser.poll() is None:
@@ -196,6 +196,12 @@ def home_round(journey, home, data, scratch):
             cleanup = journey["cleanup_runtime"](child, copied)
             if cleanup["status"] == "passed":
                 shutil.rmtree(fixture)
+
+
+def runtime_starts(log):
+    """How often Home started its app Runtime in this round. More than once
+    means that it was lost in between."""
+    return sum(line.startswith("Runtime started (pid ") for line in log.read_text(errors="replace").splitlines())
 
 
 def helper_alone(helper, component):
@@ -260,7 +266,7 @@ def main():
         helpers = [helper_alone(args.helper.resolve(), data / "capsules/documents/documents.component.wasm")
                    for _ in range(args.rounds)]
     helper_loads = [row["load"]["after_first_app"] for row in rounds] if "started by Home" in basis else [load()]
-    broken = [f"round {number}: {', '.join(row['not_running'])}"
+    broken = [f"round {number}: {', '.join(row['not_running'])} (app Runtime started {row['app_runtime_starts']} times)"
               for number, row in enumerate(rounds, 1) if row["not_running"]]
     rows = judge({"package": list(sizes.values()), "open": [row["open_ms"] for row in rounds],
                   "helper": helpers,

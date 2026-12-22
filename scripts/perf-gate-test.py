@@ -58,6 +58,12 @@ class Gate(unittest.TestCase):
         rows = GATE["judge"](at, LIMITS, ["round 4: localhost-provider"])
         self.assertEqual([name for name, row in rows.items() if not row["holds"]], ["idle"])
 
+    def test_each_start_of_the_app_runtime_is_counted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "home.log"
+            log.write_text("Runtime started (pid 7). Log: x\nReusing it\nRuntime started (pid 9). Log: x\n")
+            self.assertEqual(GATE["runtime_starts"](log), 2)
+
     def test_the_processor_has_a_name(self):
         self.assertGreater(len(GATE["processor"]()), 4)
 
