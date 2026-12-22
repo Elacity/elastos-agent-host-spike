@@ -573,6 +573,8 @@ pub(crate) struct VerifiedArchiveComponent {
     pub(crate) manifest: elastos_common::CapsuleManifest,
     pub(crate) manifest_bytes: Vec<u8>,
     pub(crate) entrypoint: Vec<u8>,
+    /// Files of the parts folder, by bundle path.
+    pub(crate) parts: Vec<(String, Vec<u8>)>,
     pub(crate) remaining_closure_budget: Budget,
     pub(crate) cid: String,
 }
@@ -770,29 +772,58 @@ pub(crate) fn verify_installed_archive_component(
     );
 
     // Tar entry order is arbitrary. Seek in decoded coordinates on the same
-    // fd, then authenticate this bounded buffer against the verified scan.
-    let (len, hash) = expected
-        .get(&manifest.entrypoint)
-        .context("archive_launch_entrypoint_missing")?;
-    let offset = offsets
-        .get(&manifest.entrypoint)
-        .context("archive_launch_entrypoint_missing")?;
+    // fd, then authenticate each bounded buffer against the verified scan.
+    let limit = elastos_compute::providers::COMPONENT_MAX_BYTES as u64;
     ensure!(
-        *len <= elastos_compute::providers::COMPONENT_MAX_BYTES as u64,
+        expected
+            .get(&manifest.entrypoint)
+            .context("archive_launch_entrypoint_missing")?
+            .0
+            <= limit,
         "archive_launch_entrypoint_over_budget"
     );
+    // The app's parts load with it. Their pins are checked at admission.
+    let mut wanted = Vec::new();
+    let mut parts_left = elastos_module_record::MAX_DEPENDENCIES_BYTES as u64;
+    for (name, (len, hash)) in &expected {
+        let part = name.starts_with(bundle_admission::PARTS_FOLDER);
+        if part {
+            parts_left = parts_left
+                .checked_sub(*len)
+                .context("archive_launch_parts_over_budget")?;
+        }
+        if part || *name == manifest.entrypoint {
+            let offset = offsets
+                .get(name)
+                .context("archive_launch_entrypoint_missing")?;
+            wanted.push((*offset, *len, hash, name));
+        }
+    }
+    wanted.sort();
     file.rewind()?;
-    let mut decoded = flate2::read::GzDecoder::new((&mut file).take(size)).take(*offset + *len);
-    ensure!(
-        std::io::copy(&mut (&mut decoded).take(*offset), &mut std::io::sink())? == *offset,
-        "archive_launch_entrypoint_mismatch"
-    );
-    let mut entrypoint = Vec::with_capacity(*len as usize);
-    decoded.read_to_end(&mut entrypoint)?;
-    ensure!(
-        entrypoint.len() as u64 == *len && <[u8; 32]>::from(Sha256::digest(&entrypoint)) == *hash,
-        "archive_launch_entrypoint_mismatch"
-    );
+    let mut decoded = flate2::read::GzDecoder::new((&mut file).take(size));
+    let (mut at, mut entrypoint, mut parts) = (0, Vec::new(), Vec::new());
+    for (offset, len, hash, name) in wanted {
+        let skip = offset
+            .checked_sub(at)
+            .context("archive_launch_entrypoint_mismatch")?;
+        ensure!(
+            std::io::copy(&mut (&mut decoded).take(skip), &mut std::io::sink())? == skip,
+            "archive_launch_entrypoint_mismatch"
+        );
+        let mut bytes = Vec::with_capacity(len as usize);
+        (&mut decoded).take(len).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == len && <[u8; 32]>::from(Sha256::digest(&bytes)) == *hash,
+            "archive_launch_entrypoint_mismatch"
+        );
+        at = offset + len;
+        match *name == manifest.entrypoint {
+            true => entrypoint = bytes,
+            false => parts.push((name.clone(), bytes)),
+        }
+    }
+    drop(decoded);
     let after = file.metadata()?;
     ensure!(
         (
@@ -816,6 +847,7 @@ pub(crate) fn verify_installed_archive_component(
         manifest,
         manifest_bytes,
         entrypoint,
+        parts,
         remaining_closure_budget: bundle_admission::budget_after(budget, &report),
         cid: record.cid.clone(),
     })

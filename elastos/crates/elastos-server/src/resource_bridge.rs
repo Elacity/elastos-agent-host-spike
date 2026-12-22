@@ -840,20 +840,29 @@ fn instance_has_ended(ctx: &BridgeContext) -> bool {
         .is_some_and(|flag| flag.requested.load(Ordering::Acquire))
 }
 
+/// The call in `dispatch`. The bridge adds its own `op` to a request. Any
+/// other field that is not part of a message refuses it, a sender among them.
+fn app_message_call(
+    dispatch: &ResourceInvokeDispatch,
+) -> Option<crate::collaboration_direct_messages::app_inbox::AppCall> {
+    use crate::collaboration_direct_messages::app_inbox::AppCall;
+    let mut request = dispatch.request.clone();
+    request.as_object_mut()?.remove("op");
+    match dispatch.operation.as_str() {
+        "send" => serde_json::from_value(request).ok().map(AppCall::Send),
+        "next_event" => Some(AppCall::NextEvent {}),
+        _ => None,
+    }
+}
+
 /// An app's `send` or `next_event`. In an installed Home the process that
 /// runs apps has no contacts, so the call goes on to the one that does.
 async fn answer_message_call(
     ctx: &BridgeContext,
     dispatch: &ResourceInvokeDispatch,
 ) -> serde_json::Value {
-    use crate::collaboration_direct_messages::app_inbox::{self, AppCall};
-    let call = match dispatch.operation.as_str() {
-        "send" => serde_json::from_value(dispatch.request.clone())
-            .ok()
-            .map(AppCall::Send),
-        "next_event" => Some(AppCall::NextEvent {}),
-        _ => None,
-    };
+    use crate::collaboration_direct_messages::app_inbox;
+    let call = app_message_call(dispatch);
     let Some(call) = call else {
         return serde_json::json!({
             "status": "error", "code": "rejected", "message": "the message is not complete",
@@ -8817,6 +8826,31 @@ pub(crate) mod tests {
         assert!(is_runtime_control_request("provider_call"));
         assert!(!is_runtime_control_request("resource_invoke"));
         assert!(!is_runtime_control_request("request_capability"));
+    }
+
+    /// The bridge adds `op` to the body, and a message still arrives whole.
+    /// Any other field refuses it, a sender that the app names among them.
+    #[test]
+    fn an_apps_message_survives_the_bridges_own_fields() {
+        let request = |body: serde_json::Value| {
+            serde_json::json!({
+                "uri": "elastos://messaging/inbox/send", "operation": "send", "body": body,
+            })
+        };
+        let call = |body| {
+            let dispatch = resource_invoke_dispatch(&request(body), Some("person:a"), None);
+            super::app_message_call(&dispatch.unwrap())
+                .map(|call| serde_json::to_value(call).unwrap())
+        };
+        let message = serde_json::json!({"to": "p", "body": "hi", "attachments": []});
+        for extra in ["from", "principal_id", "anything"] {
+            let mut named = message.clone();
+            named[extra] = "person:b".into();
+            assert_eq!(call(named), None, "{extra}");
+        }
+        let expected = Some(serde_json::json!({"send": message}));
+        assert_eq!(call(message), expected);
+        assert_eq!(call(serde_json::json!({"to": "p", "body": "hi"})), None);
     }
 
     #[test]

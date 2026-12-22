@@ -582,7 +582,7 @@ fn modular_stage_checks_each_record_before_writing() {
     embed(&"x".repeat(8193));
     refused("bundle_record_unparsed: oversize record in elastos.module.v1");
     embed(&sign(dependent));
-    refused("bundle_record_unparsed: dependency list mismatch in elastos.module.v1");
+    refused(r#"bundle_part_missing: the app's part "other" is missing"#);
     embed(&good);
     let sidecar = folder.join("record.json");
     fs::write(&sidecar, bad).unwrap();
