@@ -1371,7 +1371,7 @@ mod tests {
                 true => std::env::set_var(env, "did:key:home"),
                 false => std::env::remove_var(env),
             }
-            for op in ["get_did", "sign_chat_message"] {
+            for op in crate::provider_resource::DID_OPERATIONS {
                 for granted in ["localhost://did/*", "elastos://did/*"] {
                     for (kind, passed_on) in
                         [(SessionType::Capsule, false), (SessionType::Shell, true)]
@@ -1384,7 +1384,7 @@ mod tests {
                             assert_eq!(reached, 1, "{what}");
                             continue;
                         }
-                        for scheme in ["did", "DID", "Did"] {
+                        for scheme in ["did", "diD", "dId", "dID", "Did", "DiD", "DId", "DID"] {
                             let (reached, answer) =
                                 ask(kind, passed_on, Some(granted), scheme, op).await;
                             assert_eq!(
@@ -1407,6 +1407,112 @@ mod tests {
             !format!("{answer:?}").contains("on the app bridge"),
             "{answer:?}"
         );
+    }
+
+    /// The same refusal on the route as the program serves it, sign-in check
+    /// included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ns1_the_served_route_keeps_an_app_from_the_key_of_a_process_home_started() {
+        if !crate::binaries::run_isolated(
+            "api::handlers::provider::tests::ns1_the_served_route_keeps_an_app_from_the_key_of_a_process_home_started",
+        ) {
+            return;
+        }
+        use axum::http::header::AUTHORIZATION;
+        let home = tempfile::tempdir().unwrap();
+        let storage =
+            elastos_storage::providers::LocalFSProvider::new(home.path().join("storage")).await;
+        let runtime = crate::runtime::Runtime::with_providers_and_component(
+            Arc::new(storage.unwrap()),
+            Vec::new(),
+            None,
+        );
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(elastos_runtime::session::SessionRegistry::new(
+            audit.clone(),
+        ));
+        let app_session = sessions.create_session(SessionType::Capsule, None).await;
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let store = Arc::new(CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let registry = Arc::new(ProviderRegistry::new());
+        let provider = Arc::new(CapturingSchemeProvider::new("did"));
+        registry
+            .register_sub_provider("did", provider.clone())
+            .await
+            .unwrap();
+        let router = crate::api::server::build_router(crate::api::server::ServerConfig {
+            runtime: Arc::new(runtime),
+            session_registry: sessions,
+            capability_manager: manager.clone(),
+            capability_store: store,
+            pending_store: Arc::new(
+                elastos_runtime::capability::pending::PendingRequestStore::new(audit),
+            ),
+            namespace_store: None,
+            provider_registry: Some(registry),
+            audit_log: None,
+            identity_state: None,
+            docs_dir: None,
+            addr: "127.0.0.1:0".into(),
+            capsule_dir: None,
+            local_apps_dir: None,
+            data_dir: None,
+            tls_config: None,
+            supervisor: None,
+            ready_tx: None,
+            attach_secret: None,
+            host_helpers: Vec::new(),
+            agents_only: false,
+            listener: None,
+        })
+        .unwrap();
+        let env = crate::api::gateway::HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV;
+        std::env::remove_var(env);
+        for (given, status, reached) in
+            [(false, StatusCode::OK, 2), (true, StatusCode::FORBIDDEN, 2)]
+        {
+            if given {
+                std::env::set_var(env, "did:key:home");
+            }
+            for (session, passed_on) in [(&app_session, false), (&shell, true)] {
+                let token = manager.grant(
+                    session.id.as_str(),
+                    ResourceId::new("localhost://did/*"),
+                    Action::Execute,
+                    TokenConstraints::default(),
+                    None,
+                );
+                let mut request = Request::builder()
+                    .method("POST")
+                    .uri("/api/provider/did/sign_chat_message")
+                    .header(AUTHORIZATION, format!("Bearer {}", session.token))
+                    .header("X-Capability-Token", token.to_base64().unwrap());
+                if passed_on {
+                    request = request.header("X-Elastos-Capsule-Id", "an-app");
+                }
+                let answer = router
+                    .clone()
+                    .oneshot(request.body(Body::from("{}")).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(answer.status(), status, "{given} {passed_on}");
+                let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&body).contains("on the app bridge"),
+                    given,
+                    "{passed_on}"
+                );
+            }
+            assert_eq!(provider.requests.lock().await.len(), reached, "{given}");
+        }
     }
 
     #[tokio::test]

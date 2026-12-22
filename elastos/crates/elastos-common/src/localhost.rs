@@ -166,10 +166,13 @@ pub fn service_name(uri: &str) -> Option<&str> {
 /// The one spelling of a name that comes from an app or a manifest. Every such
 /// name passes here once, before anything compares it: an old `elastos://` name
 /// of a local service becomes its `localhost://` name. A name that only reads
-/// like a service, or hides one behind a dot or an empty part, is refused.
+/// like a service, or hides one behind a dot or an empty part, is refused. So
+/// is a blockchain name under `localhost://`, and the refusal says what to write.
 /// Whether the name exists, and who may use it, is decided later.
 pub fn canonical_resource_name(uri: &str) -> Result<Cow<'_, str>, &'static str> {
     const ODD: &str = "a resource name must be spelled exactly, like localhost://did/get_did";
+    const NOT_LOCAL: &str = "a name for a blockchain, published content or other people uses \
+                             elastos://, not localhost://";
     let Some(rest) = uri
         .strip_prefix("localhost://")
         .or_else(|| uri.strip_prefix("elastos://"))
@@ -195,6 +198,9 @@ pub fn canonical_resource_name(uri: &str) -> Result<Cow<'_, str>, &'static str> 
             .any(reads_like)
     {
         return Err(ODD);
+    }
+    if uri.starts_with("localhost://") && is_elastos_network_name(name) {
+        return Err(NOT_LOCAL);
     }
     Ok(canonicalize_resource_uri(uri))
 }

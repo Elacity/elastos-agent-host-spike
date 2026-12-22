@@ -9780,6 +9780,34 @@ pub(crate) mod tests {
         assert_eq!(response["response"]["code"], "invalid_resource_invoke");
     }
 
+    /// Whoever asks for a blockchain name or a name of other people under
+    /// `localhost://` is told what to write, for a request and for a call.
+    #[tokio::test]
+    async fn ns1_a_blockchain_name_under_localhost_is_told_to_use_elastos() {
+        let mut ctx = launched(&bridge_context(), "guest", &[]);
+        for name in [
+            "localhost://chain/esc/balance",
+            "localhost://peer/list",
+            "localhost://content/fetch",
+            "localhost://messaging/inbox/send",
+        ] {
+            ctx.manifest_capabilities = any_action(vec![name.to_string()]);
+            for line in [
+                launch_request(name, "read"),
+                launch_read(name, "none", serde_json::json!({})),
+            ] {
+                let local = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+                assert_eq!(
+                    local["response"]["message"],
+                    "a name for a blockchain, published content or other people uses \
+                     elastos://, not localhost://",
+                    "{line}: {local}"
+                );
+                assert!(ctx.pending_store.list_requests().await.is_empty());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ns1_bridges_refuse_reserved_aliases_before_pending_or_http() {
         let mut ctx = launched(&bridge_context(), "guest", &[]);

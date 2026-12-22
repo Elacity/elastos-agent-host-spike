@@ -751,21 +751,20 @@ fn localhost_resource(op: &str, request: &Value) -> Result<String, String> {
     }
 }
 
+/// Every operation of the identity service.
+pub(crate) const DID_OPERATIONS: [&str; 8] = [
+    "get_did",
+    "resolve",
+    "sign_chat_message",
+    "verify",
+    "verify_did_recovery",
+    "get_nickname",
+    "set_nickname",
+    "get_persona_did",
+];
+
 fn did_resource(op: &str) -> Result<String, String> {
-    simple_elastos_resource(
-        "did",
-        op,
-        &[
-            "get_did",
-            "resolve",
-            "sign_chat_message",
-            "verify",
-            "verify_did_recovery",
-            "get_nickname",
-            "set_nickname",
-            "get_persona_did",
-        ],
-    )
+    simple_elastos_resource("did", op, &DID_OPERATIONS)
 }
 
 fn ipfs_resource(op: &str) -> Result<String, String> {
