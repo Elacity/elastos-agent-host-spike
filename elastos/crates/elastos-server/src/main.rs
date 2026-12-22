@@ -160,7 +160,7 @@ enum Commands {
     /// Power-user path: run an arbitrary capsule from a local directory or IPFS
     /// CID, or host a native provider (e.g. `custody-provider`) standalone
     Run {
-        /// Capsule directory, or a native provider name or binary path
+        /// Capsule directory, or a signed native provider's name or installed bin path
         #[arg(required_unless_present_any = ["cid", "bundle"])]
         path: Option<PathBuf>,
 
@@ -181,7 +181,7 @@ enum Commands {
         )]
         bundle: Option<String>,
 
-        /// Additional native provider to host, by name or binary path (repeatable)
+        /// Additional signed native provider, by name or installed bin path (repeatable)
         #[arg(long = "with", value_name = "NAME_OR_PATH")]
         with: Vec<String>,
 
@@ -2152,8 +2152,8 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
         )
     })?;
     verify_component_binary("tunnel-provider", &binary)?;
-    // tunnel-provider finds the installed cloudflared beside its own path.
-    let checked = checked_native_provider(&binary).with_sibling("cloudflared");
+    // The checked start pins cloudflared and places it beside the provider.
+    let checked = checked_native_provider(&binary);
     let bridge = provider::ProviderBridge::spawn(&checked, Default::default())
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn tunnel-provider: {}", e))?;

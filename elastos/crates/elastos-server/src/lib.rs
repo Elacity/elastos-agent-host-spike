@@ -126,6 +126,8 @@ use elacity_access_gate::provider_access_gate;
 pub mod init;
 pub mod inspect_provider;
 mod install_transaction;
+#[cfg(all(debug_assertions, unix))]
+pub use install_transaction::HeldInstallationLock;
 pub(crate) mod installed_release;
 pub mod ipfs;
 #[cfg(test)]
@@ -208,11 +210,3 @@ pub mod provider_claims_tests;
 mod wire_u15_messaging_tests;
 
 pub mod config_file;
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn watch_reexec_fixture() {
-    if std::env::var_os("ELASTOS_CHILD_WATCH").is_some() {
-        assert!(elastos_runtime::provider::child::watch_reexec().unwrap());
-    }
-}

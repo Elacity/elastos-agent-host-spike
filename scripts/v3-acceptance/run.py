@@ -12,13 +12,15 @@ A PASS also needs a trace that the installed program itself was used for that ch
 was installed must be the one that was built. A result names a commit only when git itself says so, the same
 before the build, before the tests and after them.
 
-One run speaks for one system only. A check is closed when it passes on Mac ARM64, Linux ARM64 and Linux x86-64,
-for the same commit: scripts/v3-acceptance/combine.py puts the three results together.
+One run speaks for one system only, and for one way to start Home (V3_START, see v3home.py). A check is closed when
+it passes on Mac ARM64, Linux ARM64 and Linux x86-64 for the same commit, with Home started as a person starts it:
+scripts/v3-acceptance/combine.py puts the results together.
 
 This repository is public, so the table says PASS, FAIL, NOT CONNECTED or NO RESULT with a neutral reason. What a
 test saw goes only to the file named by --private, which CI may not use.
 """
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -32,7 +34,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-SCHEMA = "elastos.v3-acceptance/v2"
+SCHEMA = "elastos.v3-acceptance/v3"
+STARTS = {"home": "`elastos home --browser`, as a person does", "gateway": "`elastos gateway`, the quick way"}
 STATES = ("PASS", "FAIL", "NOT CONNECTED", "NO RESULT")
 NEUTRAL = {"PASS": "the acceptance test passes in the installed program",
            "FAIL": "the acceptance test does not pass; its owner has the details",
@@ -57,6 +60,10 @@ PATHS = {
     14: ("The local AI engine in its own box", ["SEC-CON-1"]),
     15: ("The app kit: files and images", ["KIT-1"]),
 }
+# Checks that need two Homes at the same time. The person's start has one port on a machine, so the second Home uses
+# `elastos gateway`. What is lost: whether the second person's Home also works when a person started it.
+TWO_HOMES = {"CC-4": "the publisher's Home", "ID-1": "the other computer of the same person",
+             "BUS-2": "the other person's Home", "CC-3": "the publisher's Home"}
 # Not a path: scripts/perf-gate.py measures it on three systems, and combine.py --perf reads what it wrote.
 MEASURED = {"PERF-1": "Speed and size, by its own gate"}
 WITHOUT_ROW = ("v3 checks without a row: APP-1 to APP-4 and E2E-1 (planned for v3.1), E2E-2 to E2E-5 (the last proof, "
@@ -76,6 +83,31 @@ def harness():
     """Which version of the shared part of these tests this is. combine.py accepts no other version's results."""
     parts = (HERE / "run.py", HERE / "v3home.py", HERE.parent / "v3-installed-binary-acceptance.sh")
     return hashlib.sha256("".join(digest(part) for part in parts).encode()).hexdigest()
+
+
+def start_of(work, check):
+    """How the Homes of this check were started, those of the whole path included: "home" only when every one was
+    started as a person does."""
+    told = work / "starts"
+    rows = [line.split("\t") for line in told.read_text().splitlines()] if told.is_file() else []
+    ways = {row[1] for row in rows if row[0] in ("-", check)}
+    if not ways:
+        return "none"  # no Home was used
+    return "home" if ways == {"home"} else "home+second" if ways == {"home", "second"} else "gateway"
+
+
+def alone(folder, start):
+    """The person's start has one port, so one path at a time does it on a machine. This waits for its turn; the wait
+    does not count against the path's time. The lock ends with the file, also when this program is killed."""
+    if start != "home":
+        return None
+    turn = (folder / "port-8090.lock").open("a")
+    try:
+        fcntl.flock(turn, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("waiting: another run on this machine has a Home on port 8090", file=sys.stderr, flush=True)
+        fcntl.flock(turn, fcntl.LOCK_EX)
+    return turn
 
 
 def processes(work):
@@ -256,6 +288,9 @@ def main():
     options = parser.parse_args()
     if options.private and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
         raise SystemExit("--private is refused in CI: its logs and uploads are public")
+    start = os.environ.setdefault("V3_START", "gateway")
+    if start not in STARTS:
+        raise SystemExit(f"V3_START is {start!r}; it can be {' or '.join(STARTS)}")
     tree = Path(os.environ.get("V3_TREE") or ROOT)
     options.out.mkdir(parents=True, exist_ok=True)
     program = Path(os.environ["V3_BIN"]) / "elastos"
@@ -270,15 +305,21 @@ def main():
     for number, (title, checks) in PATHS.items():
         if number not in chosen:
             rows += [dict(check=check, path=number, title=title, state="NOT CONNECTED", ran=False, test="none",
-                          reason="not run this time (--path)") for check in checks]
+                          start="none", reason="not run this time (--path)") for check in checks]
             continue
-        began = time.monotonic()
         work = Path(tempfile.mkdtemp(prefix=f"p{number}-", dir=base))
         files, whose = test_files(number, options.tests, tree)
         one = len(files) == 1
         asked = {"test_file": f"scripts/v3-acceptance/{files[0].name}" if one else None,
                  "test_sha256": digest(files[0]) if one else None}
+        turn = alone(safe, start) if one else None
+        began = time.monotonic()
         found = run_path(number, files, work, expected)
+        ways = {check: start_of(work, check) for check in checks}
+        if turn:
+            turn.close()
+        if options.private and (work / "starts").is_file():
+            private.append(f"--- path {number} Homes: check, way, name, why\n{(work / 'starts').read_text()}")
         if options.private and (work / "test.log").is_file():
             private.append(f"--- path {number} log, last lines\n" + "\n".join(
                 (work / "test.log").read_text(errors="replace").splitlines()[-40:]))
@@ -287,10 +328,10 @@ def main():
             state, reason = found[check]
             private.insert(sum(row["path"] in chosen for row in rows), f"{check:<10} {state:<14} {reason}")
             rows.append(dict(check=check, path=number, title=title, state=state, ran=bool(files), test=whose,
-                             reason=NEUTRAL.get(state, reason), **asked))
+                             start=ways[check], reason=NEUTRAL.get(state, reason), **asked))
         print(f"path {number:2d} {time.monotonic() - began:5.0f} s  " +
               ", ".join(f"{check} {found[check][0]}" for check in checks), file=sys.stderr, flush=True)
-    rows += [dict(check=check, path=0, title=title, state="NO RESULT", ran=False, test="none",
+    rows += [dict(check=check, path=0, title=title, state="NO RESULT", ran=False, test="none", start="none",
                   reason="measured on three systems; combine.py --perf reads it") for check, title in MEASURED.items()]
     if os.environ.get("V3_BUILT") == "1" and not commit == source(tree) == os.environ.get("V3_COMMIT"):
         private.insert(0, f"the source was {os.environ.get('V3_COMMIT')} before the build, {commit} before the tests "
@@ -304,7 +345,7 @@ def main():
     drop(program.parent)
     ran = [row for row in rows if row["ran"]]
     count = {state: sum(row["state"] == state for row in ran) for state in STATES}
-    result = {"schema": SCHEMA, "harness": harness(), "commit": commit,
+    result = {"schema": SCHEMA, "harness": harness(), "commit": commit, "start": start,
               "program_sha256": expected, "platform": f"{os.uname().sysname}-{os.uname().machine}",
               "count": count, "passed": sorted(
                   row["check"] for row in rows if row["state"] == "PASS"
@@ -319,6 +360,10 @@ def main():
     lines.append(f"{count['PASS']} of the {len(ran)} checks tried work in the installed program on {system}; {count['FAIL']} fail, "
                  f"{count['NOT CONNECTED']} not connected, {count['NO RESULT']} no result. {len(rows) - len(ran)} not tried. Commit "
                  + (commit if commit.startswith("unknown") else commit[:12] + commit[40:]) + ".")
+    lines.append(f"Home was started with {STARTS[start]}." + ("" if start == "home" else " That closes no check."))
+    other = [row["check"] for row in ran if start == "home" and row["start"] not in ("home", "none")]
+    if other:
+        lines.append(f"Not every Home of these checks was started so: {', '.join(other)}.")
     lines.append(WITHOUT_ROW)
     (options.out / "v3-acceptance.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))

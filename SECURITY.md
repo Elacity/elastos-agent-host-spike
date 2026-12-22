@@ -68,6 +68,18 @@ also runs as a native host process. The web Terminal is disabled by default;
 host developer mode and closed guest registration are required to enable it.
 An enabled Terminal runs commands with the host user's rights.
 
+Home checks every program it starts on an installed release: apps, providers,
+and the programs that providers start. The fingerprint and the publisher come
+from the signed release, or from an app publisher the owner approved. The ffmpeg
+and ffprobe that setup imported are held to a private record setup made of them,
+because the release signs only their archive.
+Two things about Browser are not compared. Its programs are checked at their
+installed path before the adapter starts, before each readiness question and
+before each launch, and then start from that path, so a process that already
+runs as the owner's own user could replace one in between. For node, python3,
+turnserver, debugfs and crosvm the program itself is compared, and the library
+files unpacked beside it are not.
+
 Stored data has a separate boundary. [Stored keys and recovery](#stored-keys-and-recovery)
 explains host access while Home is locked and what the Recovery Kit contains.
 

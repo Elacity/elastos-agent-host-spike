@@ -804,8 +804,12 @@ pub async fn launch_capsule(
             let walked = crate::agent_admission::walk_launch(path)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-            let members = crate::agent_admission::close_walked_launch(data_dir, &walked)
-                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+            let (walked, members) = {
+                let trust = runtime.signature_verifier().await;
+                crate::agent_admission::close_walked_launch(data_dir, walked, &trust)
+                    .await
+                    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?
+            };
             #[cfg(any(not(unix), elastos_unsupported_os_check))]
             if !walked.manifest.requires.is_empty()
                 || !crate::bundle_admission::store_revocations(data_dir)
@@ -2555,7 +2559,7 @@ pub(crate) mod tests {
         store: &std::path::Path,
         folder: &std::path::Path,
         key: &ed25519_dalek::SigningKey,
-    ) {
+    ) -> elastos_bundle_identity::LabCid {
         use crate::bundle_admission::{self, BUNDLE_WALK_BUDGET};
         let cid = bundle_admission::walk_folder(folder, BUNDLE_WALK_BUDGET)
             .unwrap()
@@ -2568,6 +2572,7 @@ pub(crate) mod tests {
             bundle_admission::tests::signed(&cid.to_string(), key),
         )
         .unwrap();
+        cid
     }
 
     /// A launch grant authorizes the caller. The signed folder still needs
@@ -2689,6 +2694,14 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(capsule_dir.join(&entrypoint), &wasm).unwrap();
+        // Staging rejects unpinned requirements itself. Give the folder a
+        // signed by-CID slot so this test reaches the launch-time check.
+        #[cfg(unix)]
+        {
+            let cid = sign_folder_fixture(temp.path(), &capsule_dir, &key);
+            let slot = crate::bundle_admission::bundle_slot(temp.path(), &cid);
+            crate::setup::copy_dir_recursive(&capsule_dir, &slot).unwrap();
+        }
         let audit_log = std::sync::Arc::new(AuditLog::new());
         let response = launch_capsule(
             Extension(std::sync::Arc::new(runtime)),
@@ -3568,6 +3581,69 @@ pub(crate) mod tests {
             .unwrap();
             let cid = crate::stage_cmd::bundle_cid(&dir).expect("the model host is walkable");
             (dir, cid)
+        }
+
+        /// Places this probe's host where a signed release names an Agent
+        /// Host: this Home's capsules folder. Later launches read that folder.
+        #[cfg(unix)]
+        pub(in crate::api) fn place_host_in_home_capsules(&mut self) {
+            let dest = self.data_dir.join("capsules").join(PROBE_HOST);
+            if dest == self.capsule_dir {
+                return;
+            }
+            std::fs::create_dir_all(&dest).unwrap();
+            for file in [
+                "capsule.json",
+                "a5-launch-probe.component.wasm",
+                ".elastos-cid",
+            ] {
+                std::fs::copy(self.capsule_dir.join(file), dest.join(file)).unwrap();
+            }
+            crate::setup::record_install_cid(&self.data_dir, &dest, &dest);
+            self.capsule_dir = dest;
+        }
+
+        /// Records stored agents for this probe after the host folder is the
+        /// one the signed release names. The stored CID is the walk of those
+        /// installed bytes, including the release receipts.
+        pub(in crate::api) fn store_named_agents(&mut self, names: &[&str]) {
+            use crate::agents;
+            let proof_binding_id = self
+                .context
+                .proof_binding_id()
+                .expect("the probe owner has a proof binding");
+            let caller = agents::Caller {
+                principal_id: &self.owner,
+                proof_binding_id,
+                session_id: self.context.session_id(),
+            };
+            let probe_cid = crate::stage_cmd::bundle_cid(&self.capsule_dir)
+                .expect("the probe host bundle is walkable");
+            for name in names {
+                let agent_id = agents::create(
+                    &self.data_dir,
+                    &caller,
+                    &agents::CreateRequest {
+                        display_name: name.to_string(),
+                        agent_host: PROBE_HOST.to_string(),
+                        request_id: format!("request-{name}"),
+                    },
+                    |host| {
+                        Ok(
+                            crate::agent_admission::VerifiedAgentHost::unchecked_for_test(
+                                host,
+                                PROBE_REGISTRY_CID,
+                                &probe_cid,
+                            ),
+                        )
+                    },
+                    1,
+                )
+                .unwrap()
+                .agent_id;
+                agents::set_active(&self.data_dir, &caller, &agent_id, true, 1).unwrap();
+                self.agents.push(agent_id);
+            }
         }
 
         /// Creates one more agent of this Home's owner, bound to `host_dir`
@@ -11081,6 +11157,165 @@ pub(crate) mod tests {
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    mod installed_agent_launch {
+        use super::*;
+        use crate::setup::release_closure_tests::{install_row, signed_closure_with_seed};
+        use crate::setup::tests::pack_manifest;
+        use std::{fs, path::Path};
+
+        fn dependency() -> (String, Vec<u8>) {
+            let manifest = serde_json::json!({
+                "schema":"elastos.capsule/v1","name":"dep","version":"0.1.0",
+                "role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin"
+            });
+            (
+                "dep".into(),
+                pack_manifest(&manifest, &[("payload.bin", b"dep")]),
+            )
+        }
+
+        async fn probe(data: &Path, names: &[&str]) -> ProbeLaunch {
+            crate::agents::require_build().unwrap();
+            let context =
+                gateway::bind_device_session_grant(data, &[gateway::HOME_CAPSULE_ID, PROBE_HOST])
+                    .unwrap();
+            let owner = context.principal_id().to_string();
+            crate::auth::store_test_principal_root_protection(data, &owner);
+            make_admin(data, &owner);
+            let record = crate::auth::stored_principal_record(data, &owner)
+                .unwrap()
+                .unwrap();
+            ProbeLaunch::over_home(
+                data.to_owned(),
+                &owner,
+                &record.proof_binding_id,
+                "session:a5-launch",
+                &context,
+                names,
+            )
+            .await
+        }
+
+        async fn refused(home: &ProbeLaunch, path: &Path, agent: &str) -> String {
+            let before = home.runtime.list_capsules().await.len();
+            let pause = home.runtime.arm_live_run_await("before-epoch");
+            let mut launch = std::pin::pin!(home.launch_from(path, agent));
+            let result = tokio::time::timeout(PROBE_HANG_BOUND, async {
+                tokio::select! {
+                    answer = &mut launch => answer,
+                    _ = pause.entered.notified() => panic!("agent reached before-epoch"),
+                }
+            })
+            .await
+            .expect("agent route timed out");
+            assert_eq!(home.runtime.list_capsules().await.len(), before);
+            match result {
+                Err((StatusCode::BAD_REQUEST, message)) => message,
+                Err(other) => panic!("unexpected refusal: {other:?}"),
+                Ok(_) => panic!("agent started"),
+            }
+        }
+
+        #[tokio::test]
+        async fn empty_requirements_still_need_a_release_destination() {
+            if !crate::agents::build_allows() {
+                return;
+            }
+            let (fixture, admission, _) =
+                signed_closure_with_seed(&[dependency()], &[], &[], Some([0x44; 32]));
+            let home = probe(&fixture.data, &["a"]).await;
+            let walked = crate::agent_admission::walk_launch(&home.capsule_dir).unwrap();
+            assert!(walked.manifest.requires.is_empty());
+            assert!(!admission
+                .pins
+                .unwrap()
+                .member(&fixture.data, &home.capsule_dir));
+            let error = refused(&home, &home.capsule_dir, &home.agents[0]).await;
+            assert!(error.contains("bundle_not_release_row"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn member_checks_its_dependency_and_runs_the_walked_bytes() {
+            use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
+            if !crate::agents::build_allows() {
+                return;
+            }
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/components/a5-launch-probe");
+            let mut manifest: elastos_common::CapsuleManifest =
+                serde_json::from_slice(&fs::read(dir.join("capsule.json")).unwrap()).unwrap();
+            let wasm = fs::read(dir.join(&manifest.entrypoint)).unwrap();
+            manifest.requires.push(elastos_common::CapsuleRequirement {
+                name: "dep".into(),
+                kind: elastos_common::RequirementKind::Capsule,
+                cid: None,
+            });
+            let seed = [0x44; 32];
+            sign_capsule(
+                &SigningKey::from_bytes(&seed),
+                &mut manifest,
+                &hash_content(&wasm),
+            )
+            .unwrap();
+            let archive = pack_manifest(
+                &serde_json::to_value(&manifest).unwrap(),
+                &[(&manifest.entrypoint, &wasm)],
+            );
+            let rows = [dependency(), (PROBE_HOST.into(), archive)];
+            let (fixture, admission, _) = signed_closure_with_seed(&rows, &[], &[], Some(seed));
+            for (name, bytes) in &rows {
+                install_row(&fixture, &admission, name, bytes, true).await;
+            }
+            let home = probe(&fixture.data, &[]).await;
+            let path = fixture.data.join("capsules").join(PROBE_HOST);
+            let cid = crate::agent_admission::walk_launch(&path)
+                .unwrap()
+                .bundle_cid;
+            let agent = home.create_agent_for_host("member", &cid);
+            let entry = path.join(&manifest.entrypoint);
+            let dep = fixture.data.join("capsules/dep/payload.bin");
+            for replace in [false, true] {
+                let grants = grant_probe_requests(
+                    home.pending_store.clone(),
+                    home.capability_manager.clone(),
+                );
+                let pause = home.runtime.arm_live_run_await("before-epoch");
+                let mut launch = std::pin::pin!(home.launch_from(&path, &agent));
+                let answer = tokio::time::timeout(PROBE_HANG_BOUND, async {
+                    tokio::select! {
+                        result = &mut launch => panic!("missed admission pause: {:?}", result.err()),
+                        _ = pause.entered.notified() => {}
+                    }
+                    if replace {
+                        fs::write(&entry, b"changed").unwrap();
+                    }
+                    pause.release.notify_one();
+                    launch.await.unwrap().0
+                }).await.unwrap();
+                let end = home.wait_ended(&answer.id).await;
+                grants.abort();
+                assert_eq!(end.status, "stopped");
+                assert_eq!(end.cause.as_deref(), Some("completed"));
+                assert!(home
+                    .invoked(&agent)
+                    .iter()
+                    .any(|(session, result, reason)| {
+                        session.as_ref() == Some(&answer.id)
+                            && result == "ok"
+                            && reason.contains("/memory/notes.md")
+                    }));
+            }
+            fs::write(entry, wasm).unwrap();
+            fs::write(dep, b"changed").unwrap();
+            let error = refused(&home, &path, &agent).await;
+            assert!(
+                error.contains("bundle_release_bytes") && error.contains("dep"),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn gateway_sweeps_a_starting_plane_as_soon_as_coordinates_exist() {
         if crate::agents::require_build().is_err() {
@@ -11263,7 +11498,13 @@ pub(crate) mod tests {
         let folder = home.data.join("capsules/agent-host");
         let walked = crate::agent_admission::walk_launch(&folder).unwrap();
         assert!(walked.manifest.requires.is_empty());
-        crate::agent_admission::close_walked_launch(&home.data, &walked).unwrap();
+        let (walked, _) = crate::agent_admission::close_walked_launch(
+            &home.data,
+            walked,
+            &elastos_runtime::signature::SignatureVerifier::new(),
+        )
+        .await
+        .unwrap();
         let (_, token, context) = route_owner(&home.data);
         let agent = active_release_agent(&home.data, &context);
         let grant = gateway::issue_home_agent_launch_token_with_context(
@@ -12046,10 +12287,9 @@ pub(crate) mod tests {
         if crate::agents::require_build().is_err() {
             return;
         }
-        let home = ProbeLaunch::new(&["other"]).await;
+        let home = ProbeLaunch::new(&["other", "writer"]).await;
         let other = home.agents[0].clone();
-        let (spin_dir, spin_cid) = home.spin_host();
-        let agent = home.create_agent_for_host("spinning", &spin_cid);
+        let agent = home.agents[1].clone();
         let journal = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/t1/journal";
         let notes = "localhost://UsersAI/self/memory/notes.md";
         let journal_suffix = "/.AppData/Agents/agent-host/tasks/t1/journal";
@@ -12057,7 +12297,10 @@ pub(crate) mod tests {
 
         let beside = home.launch(&other).await.unwrap().0;
         home.wait_pending(&beside.id).await;
-        let first = home.launch_from(&spin_dir, &agent).await.unwrap().0;
+        // Hold the guest in its first bridge call so it cannot exhaust its
+        // fuel while the second launch checks the signed host.
+        let first = home.launch(&agent).await.unwrap().0;
+        let pending = home.wait_pending(&first.id).await;
         home.wait_running(&first.id).await;
         assert_eq!(live_of(&home, &agent).await, 1);
         assert_eq!(live_of(&home, &other).await, 1);
@@ -12081,7 +12324,7 @@ pub(crate) mod tests {
             &home.context,
         )
         .unwrap();
-        assert_already_running(launch_grant(&home, &spin_dir, &agent, &grant).await);
+        assert_already_running(launch_grant(&home, &home.capsule_dir, &agent, &grant).await);
         assert_eq!(live_of(&home, &agent).await, 1);
         let next = write_ok_revision(
             &write_in_session(
@@ -12121,13 +12364,20 @@ pub(crate) mod tests {
         assert_eq!(object_bytes(&home, &agent, notes_suffix), b"onetwo");
         assert_eq!(live_of(&home, &other).await, 1);
         assert_eq!(object_bytes(&home, &agent, journal_suffix), b"journal v2");
+        assert!(home
+            .pending_store
+            .list_pending()
+            .await
+            .iter()
+            .any(|request| request.id == pending.id));
 
         let (status, _) = stop_route(&home, &first.id, Some("user")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(live_of(&home, &agent).await, 0);
-        let again = launch_grant(&home, &spin_dir, &agent, &grant)
+        let again = launch_grant(&home, &home.capsule_dir, &agent, &grant)
             .await
             .expect("stop frees the agent, and the refused grant was not used");
+        home.wait_pending(&again.0.id).await;
         home.wait_running(&again.0.id).await;
         assert_eq!(live_of(&home, &agent).await, 1);
         assert_ne!(again.0.id, first.id);

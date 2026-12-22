@@ -21,6 +21,13 @@ const BROWSER_VERSIONED_ASSET_CACHE_CONTROL: &str = "private, max-age=60, must-r
 const BROWSER_CAPSULE_COOP: &str = "same-origin";
 const BROWSER_CAPSULE_COEP: &str = "require-corp";
 const BROWSER_CAPSULE_DOCUMENT_CORP: &str = "cross-origin";
+/// sha256 of the inline retry in `capsules/system/browser/index.html`.
+/// Script-src has no unsafe-inline. The second hash is the same script with
+/// the leading newline removed, which some browsers hash instead.
+const SYSTEM_CUTOVER_RETRY_SCRIPT_HASH: &str = concat!(
+    "'sha256-0iF8EiMyg0cGzNwiw8k+UaRY5bkyZP7ImoEfv2k+Zog=' ",
+    "'sha256-LGdfxi2Or7QNc6aKITBe5Sdol+nDC8pwcDsMpEpdvJ8='"
+);
 const BROWSER_CAPSULE_ASSET_CORP: &str = "cross-origin";
 const BROWSER_CAPSULE_OPAQUE_ORIGIN: &str = "null";
 
@@ -511,8 +518,11 @@ fn shell_content_security_policy(
     };
     let script_source = if is_home_host {
         "'self'".to_string()
-    } else {
+    } else if app == "system" && entrypoint {
         // WebKit does not match 'self' after the sandbox makes the origin opaque.
+        // The hash is System's cutover retry. Other inline scripts stay refused.
+        format!("'self' 'wasm-unsafe-eval' {home_source} {SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}")
+    } else {
         format!("'self' 'wasm-unsafe-eval' {home_source}")
     };
     Some(format!(
@@ -833,6 +843,7 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
 
     #[tokio::test]
     async fn component_capsule_web_path_is_named_404() {
@@ -858,6 +869,46 @@ mod tests {
         let manifest = load_capsule_manifest(&source, "documents").unwrap();
         assert!(manifest.is_component_capsule());
         assert!(load_browser_capsule(&source, "documents").is_none());
+    }
+
+    #[test]
+    fn system_document_csp_allows_only_its_cutover_retry_script() {
+        let page = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../capsules/system/browser/index.html");
+        let html = fs::read_to_string(page).unwrap();
+        let marker = "<script type=\"module\" data-system-cutover-retry>";
+        let start = html.find(marker).expect("cutover retry script");
+        let rest = &html[start + marker.len()..];
+        let script = &rest[..rest.find("</script>").expect("script end")];
+        let digest = sha2::Sha256::digest(script.as_bytes());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(digest);
+        let exact = format!("'sha256-{encoded}'");
+        let stripped = script
+            .strip_prefix('\n')
+            .expect("cutover retry script starts with a newline");
+        assert_ne!(stripped.len(), script.len());
+        let stripped_digest = sha2::Sha256::digest(stripped.as_bytes());
+        let stripped_encoded = base64::engine::general_purpose::STANDARD.encode(stripped_digest);
+        let stripped_exact = format!("'sha256-{stripped_encoded}'");
+        assert!(
+            SYSTEM_CUTOVER_RETRY_SCRIPT_HASH.contains(&exact),
+            "{SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}"
+        );
+        assert!(
+            SYSTEM_CUTOVER_RETRY_SCRIPT_HASH.contains(&stripped_exact),
+            "{SYSTEM_CUTOVER_RETRY_SCRIPT_HASH}"
+        );
+        let policy =
+            shell_content_security_policy(&test_request_headers(), "system", true, false).unwrap();
+        assert!(policy.contains(&exact));
+        assert!(policy.contains(&stripped_exact));
+        assert!(policy.contains(SYSTEM_CUTOVER_RETRY_SCRIPT_HASH));
+        let asset =
+            shell_content_security_policy(&test_request_headers(), "system", false, false).unwrap();
+        assert!(!asset.contains("sha256-"));
+        let home =
+            shell_content_security_policy(&test_request_headers(), "home", true, false).unwrap();
+        assert!(!home.contains("sha256-"));
     }
 
     use crate::api::gateway::WALLET_WALLETCONNECT_CAPSULE_ID;

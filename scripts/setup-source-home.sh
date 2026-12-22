@@ -842,6 +842,14 @@ sign_browser_vz_supervisor() {
 install_browser_runtime_helpers() {
     echo "[setup-source-home] install Browser runtime helper scripts"
     mkdir -p "${DATA_DIR}/bin" "${DATA_DIR}/scripts"
+    # Preflight runs this Home's Node. Source-home names that Node with NODE_BIN.
+    if [[ ! -x "${DATA_DIR}/bin/node" ]]; then
+        if [[ -e "${DATA_DIR}/bin/node" || -L "${DATA_DIR}/bin/node" ]]; then
+            echo "Browser needs its managed Node component. Use Runtime Repair to restore it." >&2
+            exit 1
+        fi
+        ln -s "${NODE_BIN}" "${DATA_DIR}/bin/node"
+    fi
     install -m 644 "${ROOT}/scripts/browser-selkies-control-service.mjs" \
         "${DATA_DIR}/scripts/browser-selkies-control-service.mjs"
     install -m 755 "${ROOT}/scripts/browser-source-home-config.mjs" \

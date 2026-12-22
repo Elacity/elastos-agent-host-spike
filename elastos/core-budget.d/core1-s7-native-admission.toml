@@ -1,0 +1,2 @@
+delta = -1
+reason = "CORE-1 S7 shares the macOS provider watcher check for the server and CLI test executables"

@@ -12,6 +12,15 @@ async fn runtime_media_preparation_reuses_exact_settled_output_and_rejects_sourc
         response: TestMediaPreparationResponse::prepared_video(),
     });
     let registry = Arc::new(ProviderRegistry::new());
+    // Without the provider a person reads the command that installs it.
+    let missing = prepare_runtime_custody_library_source(&data_dir, registry.as_ref(), &input)
+        .await
+        .expect_err("nothing can prepare the file yet")
+        .to_string();
+    assert!(
+        missing.contains("`elastos setup --with media-provider`"),
+        "{missing}"
+    );
     registry
         .register_runtime_provider_target(MEDIA_PROVIDER_ID, provider.clone())
         .await

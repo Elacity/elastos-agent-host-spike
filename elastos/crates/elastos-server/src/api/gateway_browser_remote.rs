@@ -597,6 +597,10 @@ pub(crate) async fn invoke(
                 operation == "status" || !page.closing.load(Ordering::Acquire),
                 "Engine page is retiring"
             );
+            if operation == "readiness" {
+                // This question makes the Engine's host programs run.
+                crate::setup::admit_browser_host_use(&page.gateway.data_dir).await?;
+            }
             let mut local = request.clone();
             let object = local.as_object_mut().context("Engine request required")?;
             for key in ["grant_id", "lifecycle_generation", "_runtime_invocation"] {
@@ -924,6 +928,8 @@ async fn launch(page: &ServedPage) -> Result<Value> {
         !page.closing.load(Ordering::Acquire),
         "Engine launch was canceled"
     );
+    // The other Home may launch long after it prepared.
+    crate::setup::admit_browser_host_use(&page.gateway.data_dir).await?;
     spawn_browser_vz_fixed_media_listener(&prepared.authority).await?;
     mark_browser_vz_transport_dispatched(
         &page.gateway.data_dir,

@@ -32,7 +32,7 @@ pub(in crate::api::gateway) fn capsule_catalog_summary_for(
     capsule_catalog_summary_for_with_host_check(
         data_dir,
         platform,
-        crate::setup::linux_host_setup_message,
+        crate::setup::host_setup_message,
     )
 }
 

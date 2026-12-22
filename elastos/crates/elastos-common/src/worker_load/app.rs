@@ -32,9 +32,8 @@ pub struct Context {
     pub device: Option<String>,
     pub cid: Option<String>,
     pub sealed: bool,
-    /// The signed manifest names a paid item, so the app may ask for a proof.
-    pub paid: bool,
-    /// Whom a paid app accepts a proof for.
+    /// Only for an app whose signed manifest names a paid item, which may ask
+    /// for a proof: its person, or an empty name that no proof fits.
     pub holder: Option<String>,
     /// The interface packages this app pins, one by one. None is an app of a
     /// whole bus contract. Home has checked the app's imports against them.

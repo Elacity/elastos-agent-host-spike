@@ -52,6 +52,8 @@ jobs:
       # Only the link time differs from a release: no features, no test hooks.
       CARGO_PROFILE_RELEASE_LTO: 'false'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      # Home as a person starts it: no other start closes a check.
+      V3_START: home
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

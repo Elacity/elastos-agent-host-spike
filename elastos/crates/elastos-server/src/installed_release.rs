@@ -335,9 +335,25 @@ fn require_source_match(
     Ok(())
 }
 
+/// `has_pending_recovery` is true. Callers that may wait match this type.
+#[derive(Debug)]
+pub(crate) struct PendingRecoveryOwner;
+
+const PENDING_RECOVERY_OWNER: &str =
+    "An interrupted update requires its original recovery owner before installed-input migration.";
+
+impl std::fmt::Display for PendingRecoveryOwner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(PENDING_RECOVERY_OWNER)
+    }
+}
+
+impl std::error::Error for PendingRecoveryOwner {}
+
 fn require_no_pending(binary: &Path) -> Result<()> {
-    anyhow::ensure!(!InstallTransaction::has_pending_recovery(binary),
-        "An interrupted update requires its original recovery owner before installed-input migration.");
+    if InstallTransaction::has_pending_recovery(binary) {
+        return Err(PendingRecoveryOwner.into());
+    }
     Ok(())
 }
 

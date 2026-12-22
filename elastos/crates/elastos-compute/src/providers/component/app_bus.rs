@@ -230,7 +230,7 @@ impl AppPort {
     pub(super) fn attach(self: &Arc<Self>, state: &mut ComponentState) {
         let context = self.context.clone();
         state.sealed = context.sealed;
-        state.paid = context.paid;
+        state.paid = context.holder.is_some();
         state.capsule_id = context.capsule;
         state.principal_id = context.principal;
         state.launch = LaunchContext {
@@ -649,8 +649,7 @@ impl WorkerBus {
             device: state.launch.device.clone(),
             cid: state.launch.cid.clone(),
             sealed: state.sealed,
-            paid: state.paid,
-            holder: state.launch.holder.clone(),
+            holder: (state.paid).then(|| state.launch.holder.clone().unwrap_or_default()),
             pins: self.pins.clone(),
             creators: state
                 .modules

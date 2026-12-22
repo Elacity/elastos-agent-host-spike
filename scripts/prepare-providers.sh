@@ -55,3 +55,12 @@ CARGO_TARGET_DIR="$helpers" \
     --manifest-path capsules/chain-provider/Cargo.toml \
     --bin chain-provider \
     --target-dir "$helpers"
+# The installed admission tests (tests/shared_admission_routes.rs) start these.
+for name in did-provider wallet-provider ipfs-provider media-provider browser-engine-adapter; do
+  CARGO_TARGET_DIR="$helpers" \
+    CARGO_BUILD_BUILD_DIR="$helpers/build" \
+    cargo build --locked \
+      --manifest-path "capsules/$name/Cargo.toml" \
+      --bin "$name" \
+      --target-dir "$helpers"
+done

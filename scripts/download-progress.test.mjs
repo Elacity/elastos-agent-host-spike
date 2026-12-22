@@ -119,7 +119,7 @@ test("changed capsule entry points retain download progress and current cache ve
     ["system", "system.js", "wallet-signin-2", "transfer-progress.js?v=download-progress-20261112"],
     ["library", "src/app.js", "download-progress-20261112", "model.js?v=download-progress-20261112"],
     ["archive-manager", "archive-manager.js", "download-progress-20261112", "byte-format.js?v=download-progress-20261112"],
-    ["browser", "browser.js", "download-progress-20261112", "browser-status.js?v=browser-20261216a"],
+    ["browser", "browser.js", "download-progress-20261112", "browser-status.js?v=browser-20261222a"],
   ]) {
     const html = await readFile(new URL(`../capsules/${name}/browser/index.html`, import.meta.url), "utf8");
     assert.ok(html.includes(`${entry}?v=${version}\"`), `${name} loads its current entry point`);

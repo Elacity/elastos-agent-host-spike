@@ -4,7 +4,7 @@
 //! is the file's device and inode, or absent when the path is missing. A
 //! symlink is followed, which is what macOS's `/etc/resolv.conf` is. When the
 //! identity changed, the running helper is killed and `spawn_path_allow` starts
-//! another with the same component key, authority, binary, and data directory.
+//! another only if the current release admits the original authority and pin.
 //! The new helper starts from the first Init the live helper accepted and
 //! replays the later ones it kept (`InitLog`). The new helper is kept
 //! beside the bridge the caller already holds. The fence is that same start.
@@ -356,6 +356,11 @@ impl ChainHelper {
     }
 }
 
+enum RestartFailure {
+    Admission(String),
+    Executable(String),
+}
+
 pub(super) struct ChainResolver {
     inputs: Inputs,
     held: std::sync::Mutex<ResolverIdentity>,
@@ -394,7 +399,11 @@ impl ChainResolver {
             inputs: Inputs {
                 component_key: "chain-provider".into(),
                 authority: manifest.authority.unwrap(),
-                binary: CheckedExecutable::refused(binary, "test refusal".into()),
+                binary: CheckedExecutable::for_test(binary)
+                    .with_home_data_dir(data)
+                    .with_chain_restart_check(|data, path, _| {
+                        Ok(CheckedExecutable::for_test(path).with_home_data_dir(data))
+                    }),
                 data_dir: data.to_path_buf(),
                 resolv,
                 config: std::sync::Mutex::new(InitLog {
@@ -547,7 +556,22 @@ impl ChainResolver {
         }
         // Dispatch keeps its restart lock available while file verification runs.
         drop(lock);
-        let prepare = super::os_entry::prepare_executable(&self.inputs.binary);
+        let binary = self.inputs.binary.duplicate();
+        let data = self.inputs.data_dir.clone();
+        let authority = self.inputs.authority.clone();
+        let prepare = async {
+            let admission = tokio::task::spawn_blocking(move || {
+                binary.recheck_chain_restart(&data, &authority)
+            })
+            .await
+            .unwrap_or_else(|_| Err("chain restart admission worker failed".into()));
+            match admission {
+                Ok(()) => super::os_entry::prepare_executable(&self.inputs.binary)
+                    .await
+                    .map_err(RestartFailure::Executable),
+                Err(reason) => Err(RestartFailure::Admission(reason)),
+            }
+        };
         let prepared = tokio::time::timeout(limit, prepare)
             .await
             .map_err(|_| BridgeError::Timeout)?;
@@ -598,7 +622,7 @@ impl ChainResolver {
     async fn restart_once(
         &self,
         host: &ProviderBridge,
-        prepared: Result<super::checked_executable::PreparedExecutable, String>,
+        prepared: Result<super::checked_executable::PreparedExecutable, RestartFailure>,
     ) -> Result<(), BridgeError> {
         // Bump before the await so a call already on the old helper sees the
         // change without a second flag.
@@ -620,6 +644,7 @@ impl ChainResolver {
         // A replacement does not attach another resolver. The host bridge is
         // the one the caller holds, and this start is the same fence.
         let attach_resolver = false;
+        let mut refusal = None;
         let spawned = match (&replay, prepared) {
             (Some(_), Ok(prepared)) => {
                 ProviderBridge::spawn_path_allow_with(
@@ -633,7 +658,11 @@ impl ChainResolver {
                 )
                 .await
             }
-            (Some(_), Err(reason)) => Err(BridgeError::Refused(reason)),
+            (_, Err(RestartFailure::Admission(reason))) => {
+                refusal = Some(reason);
+                Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()))
+            }
+            (Some(_), Err(RestartFailure::Executable(reason))) => Err(BridgeError::Refused(reason)),
             (None, _) => Err(BridgeError::Refused(CHAIN_IS_OFF.to_string())),
         };
         // The follow-ups go to the new helper in the order the live helper
@@ -672,7 +701,9 @@ impl ChainResolver {
         self.generation.fetch_add(1, Ordering::Release);
         if off {
             self.off.store(true, Ordering::Release);
-            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
+            return Err(BridgeError::Refused(
+                refusal.unwrap_or_else(|| CHAIN_IS_OFF.to_string()),
+            ));
         }
         Ok(())
     }
@@ -1162,11 +1193,24 @@ mod tests {
         }
 
         fn pinned(path: &Path, data: &Path) -> CheckedExecutable {
+            pin_from(path, data, path)
+        }
+
+        fn pin_from(path: &Path, data: &Path, source: &Path) -> CheckedExecutable {
             use sha2::{Digest, Sha256};
-            let digest = hex::encode(Sha256::digest(std::fs::read(path).unwrap()));
+            let digest = hex::encode(Sha256::digest(std::fs::read(source).unwrap()));
             CheckedExecutable::pinned(path, &format!("sha256:{digest}"))
                 .unwrap()
                 .with_home_data_dir(data)
+        }
+
+        fn admit_fixture(pin: CheckedExecutable) -> CheckedExecutable {
+            pin.with_chain_restart_check(|data, path, original| {
+                assert_eq!(original, &authority());
+                // The fixture release always names the original bytes, even
+                // if the private copy changed before spawn verification.
+                Ok(pin_from(path, data, &chain_binary()))
+            })
         }
 
         struct Started {
@@ -1189,7 +1233,7 @@ mod tests {
             let bridge = ProviderBridge::spawn_path_allow(
                 "chain-provider",
                 &authority(),
-                &pinned(&chain_binary(), &data),
+                &admit_fixture(pinned(&chain_binary(), &data)),
                 &data,
                 ProviderConfig {
                     base_path: data.display().to_string(),
@@ -1362,11 +1406,9 @@ mod tests {
             assert_eq!(started.bridge.chain_resolver_restarts(), 0);
         }
 
-        /// A start that fails after the identity changed does not try again.
-        /// Later dispatches name chain as off.
-        #[tokio::test]
-        async fn chain_resolver_failed_restart_leaves_chain_off() {
-            let _lock = tests_lock().lock().await;
+        async fn start_copy(
+            bind: impl FnOnce(CheckedExecutable) -> CheckedExecutable,
+        ) -> (Started, PathBuf) {
             let home = tempfile::tempdir().unwrap();
             let data = home.path().join("data");
             std::fs::create_dir(&data).unwrap();
@@ -1381,7 +1423,7 @@ mod tests {
             let started = ProviderBridge::spawn_path_allow(
                 "chain-provider",
                 &authority(),
-                &pinned(&copy, &data),
+                &bind(pinned(&copy, &data)),
                 &data,
                 ProviderConfig {
                     base_path: data.display().to_string(),
@@ -1393,6 +1435,165 @@ mod tests {
             let bridge = Arc::clone(started.bridge());
             let warm = networks(&bridge).await.unwrap();
             assert_eq!(warm["status"], "ok", "{warm}");
+            (
+                Started {
+                    bridge,
+                    resolv,
+                    _home: home,
+                    _guard,
+                },
+                copy,
+            )
+        }
+
+        async fn assert_restart_refusal(started: Started, expected: &str) {
+            let bridge = &started.bridge;
+            replace_by_rename(&started.resolv, b"nameserver 127.0.0.9\n");
+            let first = networks(bridge).await;
+            let attempts = bridge.chain_resolver_restarts();
+            let next = networks(bridge).await;
+            let final_attempts = bridge.chain_resolver_restarts();
+            bridge.shutdown().await.unwrap();
+            assert!(
+                matches!(&first, Err(BridgeError::Refused(reason)) if reason == expected),
+                "{first:?}"
+            );
+            assert_eq!(attempts, 1);
+            assert!(matches!(next, Err(BridgeError::Refused(reason)) if reason == CHAIN_IS_OFF));
+            assert_eq!(final_attempts, 1);
+        }
+
+        #[tokio::test]
+        async fn chain_restart_requires_release_admission() {
+            let _lock = tests_lock().lock().await;
+            let (started, _) = start_copy(std::convert::identity).await;
+            assert_restart_refusal(started, "chain restart requires release admission").await;
+        }
+
+        #[tokio::test]
+        async fn chain_restart_reports_the_admission_refusal_once() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+            refusal_before_preparation(
+                |pin| {
+                    pin.with_chain_restart_check(|_, _, _| {
+                        CALLS.fetch_add(1, Ordering::SeqCst);
+                        Err("fixture chain member withdrawn".into())
+                    })
+                },
+                "fixture chain member withdrawn",
+            )
+            .await;
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn chain_restart_dispatch_reports_the_callback_refusal() {
+            let _lock = tests_lock().lock().await;
+            let (started, _) = start_copy(|pin| {
+                pin.with_chain_restart_check(|_, _, _| Err("chain release withdrawn".into()))
+            })
+            .await;
+            assert_restart_refusal(started, "chain release withdrawn").await;
+        }
+
+        #[test]
+        fn chain_restart_accepts_the_resolved_home_of_a_symlinked_pin() {
+            let home = tempfile::tempdir().unwrap();
+            let data = home.path().join("data");
+            let alias = home.path().join("alias");
+            std::fs::create_dir(&data).unwrap();
+            std::os::unix::fs::symlink(&data, &alias).unwrap();
+            let path = alias.join("chain-provider");
+            std::fs::write(&path, b"original").unwrap();
+            let pin = pinned(&path, &alias)
+                .with_chain_restart_check(|data, path, _| Ok(pinned(path, data)));
+            let resolved = alias.canonicalize().unwrap();
+            pin.duplicate()
+                .recheck_chain_restart(&resolved, &authority())
+                .unwrap();
+            assert_eq!(
+                pin.recheck_chain_restart(home.path(), &authority())
+                    .unwrap_err(),
+                "chain restart Home differs from the original Home"
+            );
+        }
+
+        #[test]
+        fn chain_restart_binds_path_home_and_digest() {
+            let home = tempfile::tempdir().unwrap();
+            let data = home.path();
+            let path = data.join("chain-provider");
+            std::fs::write(&path, b"original").unwrap();
+            let pin = pinned(&path, data);
+            let check = |callback| {
+                pin.duplicate()
+                    .with_chain_restart_check(callback)
+                    .duplicate()
+                    .recheck_chain_restart(data, &authority())
+            };
+            check(|data, path, _| Ok(pinned(path, data))).unwrap();
+            assert!(check(|data, path, _| Ok(pin_from(&data.join("other"), data, path))).is_err());
+            assert!(check(|data, path, _| Ok(pinned(path, &data.join("other")))).is_err());
+            std::fs::write(&path, b"replacement").unwrap();
+            assert!(check(|data, path, _| Ok(pinned(path, data))).is_err());
+        }
+
+        // Even when preparation would fail, admission owns the first refusal.
+        async fn refusal_before_preparation(
+            bind: impl FnOnce(CheckedExecutable) -> CheckedExecutable,
+            expected: &str,
+        ) {
+            let _lock = tests_lock().lock().await;
+            let home = tempfile::tempdir().unwrap();
+            let data = home.path();
+            let resolv = data.join("resolv.conf");
+            let _guard = ClearOverride;
+            set_resolv_override(Some(resolv.clone()));
+            let resolver = super::super::ChainResolver::prepare(
+                "chain-provider",
+                &authority(),
+                &bind(CheckedExecutable::for_test(&data.join("absent"))),
+                data,
+                &ProviderConfig::default(),
+                None,
+            );
+            let host = ProviderBridge::from_io(
+                tokio::io::BufReader::new(tokio::io::empty()),
+                tokio::io::sink(),
+            );
+            replace_by_rename(&resolv, b"nameserver 127.0.0.9\n");
+            for reason in [expected, CHAIN_IS_OFF] {
+                let Some(BridgeError::Refused(actual)) = resolver.before(&host).await.err() else {
+                    panic!("expected a restart refusal");
+                };
+                assert_eq!(actual, reason);
+                assert!(resolver.live().is_none());
+                assert_eq!(resolver.restarts(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn chain_restart_checks_admission_before_preparation() {
+            refusal_before_preparation(
+                std::convert::identity,
+                "chain restart requires release admission",
+            )
+            .await;
+        }
+
+        /// A start that fails after the identity changed does not try again.
+        /// Later dispatches name chain as off.
+        #[tokio::test]
+        async fn chain_resolver_failed_restart_leaves_chain_off() {
+            let _lock = tests_lock().lock().await;
+            let (started, copy) = start_copy(admit_fixture).await;
+            let Started {
+                bridge,
+                resolv,
+                _home: home,
+                _guard,
+            } = started;
             let aside = home.path().join("chain-aside");
             std::fs::rename(&copy, &aside).unwrap();
             std::fs::write(&copy, b"not-the-helper").unwrap();
@@ -2185,7 +2386,7 @@ mod tests {
             let started = ProviderBridge::spawn_path_allow(
                 "chain-provider",
                 &authority(),
-                &pinned(&chain_binary(), &data),
+                &admit_fixture(pinned(&chain_binary(), &data)),
                 &data,
                 ProviderConfig {
                     base_path: data.display().to_string(),

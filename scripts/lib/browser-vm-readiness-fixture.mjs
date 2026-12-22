@@ -23,6 +23,7 @@ function fixture(t) {
   fs.mkdirSync(path.join(root, "bin"));
   fs.mkdirSync(path.join(root, "scripts"));
   fs.mkdirSync(path.join(root, "browser-vm"));
+  fs.writeFileSync(path.join(root, "bin/node"), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
   const launcher = path.join(root, "bin/browser-vz-engine-supervisor");
   fs.writeFileSync(launcher, `#!/bin/sh
 [ "$#" = 1 ] && [ "$1" = --host-capabilities ] || exit 99

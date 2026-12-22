@@ -307,6 +307,8 @@ pub(super) async fn invoke(
             json!({"op":operation,"principal_id":grant.provider_principal_id});
         if operation == "readiness" {
             provider_request["adapter_id"] = data["request"]["adapter_id"].clone();
+            // This question makes the Engine's host programs run.
+            crate::setup::admit_browser_host_use(data_dir).await?;
         }
         let response = registry
             .send_raw("browser-engine", &provider_request)

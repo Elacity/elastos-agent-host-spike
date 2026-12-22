@@ -153,17 +153,21 @@ async fn two_person_home() -> TwoPersonHome {
     // probe launches it through `launch_capsule` over this Home's data dir.
     let agent = if crate::agents::require_build().is_ok() {
         let person = &people[0];
+        // The host folder is installed now. The stored agent is recorded at
+        // launch, after a signed route has named that folder in the release.
         let probe = ProbeLaunch::over_home(
             dir.path().to_path_buf(),
             &person.grant.principal_id,
             &person.grant.proof_binding_id,
             &person.grant.session_id,
             &person.context,
-            &["s5-route-agent"],
+            &[],
         )
         .await;
-        let id = probe.agents.first().expect("one stored agent").clone();
-        Some(AgentHome { probe, id })
+        Some(AgentHome {
+            probe,
+            id: String::new(),
+        })
     } else {
         None
     };
@@ -233,6 +237,43 @@ fn make_web_projection(dir: &std::path::Path, target: &str) {
     manifest["execution"] = json!("web-projection");
     manifest["projections"] = json!(["web"]);
     std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+/// A signed Home launch admits an Agent Host only when that host is a
+/// release row the publisher signed, installed in this Home's capsules
+/// folder. The stored agent is recorded after those receipts exist.
+#[cfg(unix)]
+fn name_probe_in_signed_release(home: &mut TwoPersonHome, apps: &[&str]) {
+    let mut names = apps.to_vec();
+    if let Some(agent_home) = home.agent.as_mut() {
+        agent_home.probe.place_host_in_home_capsules();
+        activate_test_capsule(home.dir.path(), "a5-launch-probe");
+        sign_probe_as_release_publisher(home.dir.path());
+        names.push("a5-launch-probe");
+    }
+    crate::setup::release_closure_tests::sign_installed_route_capsules(home.dir.path(), &names);
+}
+
+/// A signed release admits an Agent Host only when the publisher signed it.
+#[cfg(unix)]
+fn sign_probe_as_release_publisher(data: &std::path::Path) {
+    use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
+    let dir = data.join("capsules").join("a5-launch-probe");
+    let wasm = std::fs::read(dir.join("a5-launch-probe.component.wasm")).unwrap();
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_slice(&std::fs::read(dir.join("capsule.json")).unwrap()).unwrap();
+    manifest.signature = None;
+    sign_capsule(
+        &SigningKey::from_bytes(&[0x71; 32]),
+        &mut manifest,
+        &hash_content(&wasm),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
 }
 
 fn app_token(home: &TwoPersonHome, person: usize, app: &str) -> String {
@@ -307,8 +348,17 @@ fn agent_request(method: &str, uri: &str, body: Option<Value>) -> Request<Body> 
 /// granted as a shell grants them and its activation waited out. It shows the
 /// launch's answer carries no token and no session grant is stored for the
 /// agent, then returns the agent's own route location under this Home.
-async fn launch_stored_agent(home: &TwoPersonHome, relative: &str) -> std::path::PathBuf {
-    let agent_home = home.agent.as_ref().expect("the agent case is built");
+async fn launch_stored_agent(home: &mut TwoPersonHome, relative: &str) -> std::path::PathBuf {
+    let agent_home = home.agent.as_mut().expect("the agent case is built");
+    if agent_home.probe.agents.is_empty() {
+        agent_home.probe.store_named_agents(&["s5-route-agent"]);
+        agent_home.id = agent_home
+            .probe
+            .agents
+            .first()
+            .expect("one stored agent")
+            .clone();
+    }
     let launched = agent_home
         .probe
         .launch_with_grants(&agent_home.id)
@@ -404,7 +454,7 @@ async fn assert_agent_launch_refused(
 #[cfg(unix)]
 #[tokio::test]
 async fn route_13_home_agent_workspace_refuses_an_agent_launch_and_two_people_get_two_locations() {
-    let home = two_person_home().await;
+    let mut home = two_person_home().await;
     let app = gateway_router(test_state(home.dir.path()));
     let token_p = app_token(&home, 0, "home-agent");
     let token_q = app_token(&home, 1, "home-agent");
@@ -507,7 +557,7 @@ async fn route_13_home_agent_workspace_refuses_an_agent_launch_and_two_people_ge
     // `launch_capsule` and gets no token, so its guest presents none. The
     // gateway refuses that tokenless request; the route writes nothing.
     if home.agent.is_some() {
-        let agent_path = launch_stored_agent(&home, relative).await;
+        let agent_path = launch_stored_agent(&mut home, relative).await;
         assert_agent_launch_refused(
             app,
             "/api/apps/home-agent/workspace",
@@ -536,14 +586,10 @@ async fn route_13_home_agent_workspace_refuses_an_agent_launch_and_two_people_ge
 #[cfg(unix)]
 #[tokio::test]
 async fn route_14_assistant_workspace_refuses_an_agent_launch_and_two_people_get_two_locations() {
-    let home = two_person_home().await;
+    let mut home = two_person_home().await;
     let state = test_state(home.dir.path());
     make_web_projection(home.dir.path(), "assistant");
-    #[cfg(unix)]
-    crate::setup::release_closure_tests::sign_installed_route_capsules(
-        home.dir.path(),
-        &["assistant"],
-    );
+    name_probe_in_signed_release(&mut home, &["assistant"]);
     let app = gateway_router(state.clone());
     let token_p = launched_token(&home, &state, 0, "assistant").await;
     let token_q = launched_token(&home, &state, 1, "assistant").await;
@@ -627,7 +673,7 @@ async fn route_14_assistant_workspace_refuses_an_agent_launch_and_two_people_get
     // `launch_capsule` and gets no token, so its guest presents none. The
     // gateway refuses that tokenless request; the route writes nothing.
     if home.agent.is_some() {
-        let agent_path = launch_stored_agent(&home, relative).await;
+        let agent_path = launch_stored_agent(&mut home, relative).await;
         assert_agent_launch_refused(
             app,
             "/api/apps/assistant/workspace",
@@ -658,14 +704,10 @@ async fn route_14_assistant_workspace_refuses_an_agent_launch_and_two_people_get
 #[tokio::test]
 async fn route_15_assistant_workspace_v2_refuses_an_agent_launch_and_two_people_get_two_locations()
 {
-    let home = two_person_home().await;
+    let mut home = two_person_home().await;
     let state = test_state(home.dir.path());
     make_web_projection(home.dir.path(), "assistant");
-    #[cfg(unix)]
-    crate::setup::release_closure_tests::sign_installed_route_capsules(
-        home.dir.path(),
-        &["assistant"],
-    );
+    name_probe_in_signed_release(&mut home, &["assistant"]);
     let app = gateway_router(state.clone());
     let token_p = launched_token(&home, &state, 0, "assistant").await;
     let token_q = launched_token(&home, &state, 1, "assistant").await;
@@ -753,7 +795,7 @@ async fn route_15_assistant_workspace_v2_refuses_an_agent_launch_and_two_people_
     // `launch_capsule` and gets no token, so its guest presents none. The
     // gateway refuses that tokenless request; the route writes nothing.
     if home.agent.is_some() {
-        let agent_path = launch_stored_agent(&home, relative).await;
+        let agent_path = launch_stored_agent(&mut home, relative).await;
         assert_agent_launch_refused(
             app,
             "/api/apps/assistant/workspace-v2",
@@ -784,14 +826,10 @@ async fn route_15_assistant_workspace_v2_refuses_an_agent_launch_and_two_people_
 #[cfg(unix)]
 #[tokio::test]
 async fn route_16_home_state_refuses_an_agent_launch_and_two_people_get_two_locations() {
-    let home = two_person_home().await;
+    let mut home = two_person_home().await;
     let state = test_state(home.dir.path());
     make_web_projection(home.dir.path(), "home-gui");
-    #[cfg(unix)]
-    crate::setup::release_closure_tests::sign_installed_route_capsules(
-        home.dir.path(),
-        &["home-gui"],
-    );
+    name_probe_in_signed_release(&mut home, &["home-gui"]);
     let app = gateway_router(state.clone());
     let token_p = launched_token(&home, &state, 0, "home-gui").await;
     let token_q = launched_token(&home, &state, 1, "home-gui").await;
@@ -875,7 +913,7 @@ async fn route_16_home_state_refuses_an_agent_launch_and_two_people_get_two_loca
     // `launch_capsule` and gets no token, so its guest presents none. The
     // gateway refuses that tokenless request; the route writes nothing.
     if home.agent.is_some() {
-        let agent_path = launch_stored_agent(&home, relative).await;
+        let agent_path = launch_stored_agent(&mut home, relative).await;
         assert_agent_launch_refused(
             app,
             "/api/apps/home/state",
@@ -1434,9 +1472,9 @@ async fn route_20_download_sites_read_seeded_objects_without_the_upload_route() 
 #[cfg(feature = "prototype-agents")]
 #[tokio::test]
 async fn route_10_refuses_a_tokenless_agent_launch_at_the_front_door() {
-    let home = two_person_home().await;
+    let mut home = two_person_home().await;
     let app = gateway_router(library_route_state(home.dir.path()).await);
-    let agent_path = launch_stored_agent(&home, "Documents/route10-agent.txt").await;
+    let agent_path = launch_stored_agent(&mut home, "Documents/route10-agent.txt").await;
     assert_agent_launch_refused(
         app.clone(),
         "/api/provider/object/stat",
@@ -1479,9 +1517,9 @@ async fn route_10_refuses_a_tokenless_agent_launch_at_the_front_door() {
 #[cfg(feature = "prototype-agents")]
 #[tokio::test]
 async fn route_11_refuses_a_tokenless_agent_launch_at_the_front_door() {
-    let home = two_person_home().await;
+    let mut home = two_person_home().await;
     let app = gateway_router(test_state(home.dir.path()));
-    let agent_path = launch_stored_agent(&home, "Documents/route11-agent.md").await;
+    let agent_path = launch_stored_agent(&mut home, "Documents/route11-agent.md").await;
     assert_agent_launch_refused(
         app,
         "/api/viewers/archive-manager/storage/documents/save/agent.md",
@@ -1497,9 +1535,9 @@ async fn route_11_refuses_a_tokenless_agent_launch_at_the_front_door() {
 #[cfg(feature = "prototype-agents")]
 #[tokio::test]
 async fn route_12_refuses_a_tokenless_agent_launch_at_the_front_door() {
-    let home = two_person_home().await;
+    let mut home = two_person_home().await;
     let app = gateway_router(library_route_state(home.dir.path()).await);
-    let agent_path = launch_stored_agent(&home, "Documents/route12-agent.txt").await;
+    let agent_path = launch_stored_agent(&mut home, "Documents/route12-agent.txt").await;
     assert_agent_launch_refused(
         app,
         "/api/viewers/archive-manager/library-object?uri=localhost%3A%2F%2FUsersAI%2Froute12-agent.txt",
@@ -1515,9 +1553,9 @@ async fn route_12_refuses_a_tokenless_agent_launch_at_the_front_door() {
 #[cfg(feature = "prototype-agents")]
 #[tokio::test]
 async fn route_20_refuses_a_tokenless_agent_launch_at_the_front_door() {
-    let home = two_person_home().await;
+    let mut home = two_person_home().await;
     let app = gateway_router(library_route_state(home.dir.path()).await);
-    let agent_path = launch_stored_agent(&home, "Documents/route20-agent.txt").await;
+    let agent_path = launch_stored_agent(&mut home, "Documents/route20-agent.txt").await;
     assert_agent_launch_refused(
         app,
         "/api/provider/object/upload?uri=localhost%3A%2F%2FUsersAI%2Froute20-agent.txt",

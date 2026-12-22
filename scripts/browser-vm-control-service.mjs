@@ -146,9 +146,8 @@ function readinessInputStamps(dataDir, launcher) {
     return [file, info.dev, info.ino, info.mode, info.uid, info.gid, info.rdev].map(String);
   };
   try {
-    // The shell prefers the bundled Node when executable, then searches PATH.
-    let node = path.join(dataDir, "bin/node");
-    try { fs.accessSync(node, fs.constants.X_OK); } catch { node = "node"; }
+    // The shell runs this Home's Node. A Node that cannot run is refused.
+    const node = path.join(dataDir, "bin/node");
     return JSON.stringify({
       host: [process.platform, process.arch, os.release()],
       env: READINESS_INPUT_ENV.map((key) => [key, process.env[key] ?? null]),

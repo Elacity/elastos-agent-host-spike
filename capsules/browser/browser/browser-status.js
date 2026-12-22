@@ -97,7 +97,7 @@ export function friendlyOpenError(error) {
     }
     switch (error?.payload?.reason) {
       case "artifact_invalid":
-        return "Browser Engine files need repair. Prepare this Engine or choose another approved Engine.";
+        return "Browser Engine files need repair. Prepare them again on the computer that runs this Engine: close Home, run: elastos setup, then start Home. Or choose another approved Engine.";
       case "host_unsupported":
         return "Browser virtualization is unavailable on the selected host. Use a host with Apple Virtualization or KVM, or choose another approved Engine.";
       case "readiness_unsupported":
