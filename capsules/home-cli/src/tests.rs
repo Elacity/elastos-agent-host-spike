@@ -672,6 +672,53 @@ fn home_cli_line_mode_builds_low_risk_invoke_intent() {
 }
 
 #[test]
+fn ns1_home_cli_plain_target_uses_the_shipped_launch_method_and_v2_alias() {
+    let mut snapshot = sample_snapshot();
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../capsule.json")).unwrap();
+    let command = "invoke home-cli capsule.open My app: 🦀";
+    let check = |snapshot: &HomeSnapshot, scheme: &str| {
+        let intent = cli_invoke_intent(command, snapshot).unwrap().unwrap();
+        assert_eq!(intent.resource, format!("{scheme}://capsules/*"));
+        assert_eq!(intent.input, serde_json::json!({"target":"My app: 🦀"}));
+    };
+    check(&snapshot, "elastos");
+    let registry = snapshot.capsule_interfaces.as_mut().unwrap();
+    let entries = registry["interfaces"].as_array_mut().unwrap();
+    let entry = entries
+        .iter_mut()
+        .find(|e| e["capsule"] == "home-cli")
+        .unwrap();
+    entry["interface"] = manifest["interfaces"][0].clone();
+    check(&snapshot, "localhost");
+}
+
+#[test]
+fn ns1_home_cli_plain_target_requires_exact_launch_binding() {
+    let reject = |method| {
+        let error = parse_cli_invoke_input("browser", &method).unwrap_err();
+        assert_eq!(error.to_string(), "enter this action's input as JSON");
+    };
+    reject(serde_json::json!({"resource":"localhost://capsules/*", "operation":"list"}));
+    reject(serde_json::json!({"resource":{"localhost://capsules/*":true}, "operation":"launch"}));
+    for uri in [
+        "",
+        "localhost://CAPSULES/*",
+        "elastos://Capsules/*",
+        "localhost://capsulesApp/*",
+        "localhost://capsuless/*",
+        "localhost://capsules/*?",
+        "elastos://capsules/*#",
+        "localhost://capsules//*",
+        "localhost://./capsules/*",
+        "elastos://capsules/../*",
+        "localhost://[::1]/*",
+    ] {
+        reject(serde_json::json!({"resource":uri, "operation":"launch"}));
+    }
+}
+
+#[test]
 fn home_cli_line_mode_rejects_declared_but_non_executable_method() {
     let snapshot = sample_snapshot();
     let error = resolve_cli_invoke_intent("browser open", &snapshot)

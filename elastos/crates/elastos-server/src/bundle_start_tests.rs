@@ -421,7 +421,7 @@ impl RealBridge {
         })
         .await
         .expect("a request inside the asks reaches the shell");
-        assert_eq!(pending.resource.as_str(), PROBE);
+        assert_eq!(pending.resource.as_str(), "localhost://test/bus/probe");
         assert_eq!(pending.action, Action::Read);
         assert!(
             self.provider.requests.lock().await.is_empty(),
@@ -4117,9 +4117,35 @@ async fn an_ask_that_covers_a_whole_scheme_is_refused_at_a_start_by_cid() {
             format!("bundle_ask_too_wide: the ask for {wide:?} covers a whole scheme")
         );
     }
+    // A name that only looks like a service is refused too.
+    for odd in [
+        "elastos://Did/*",
+        "elastos://PEER/*",
+        "elastos://d\u{131}d/*",
+        "elastos://localhost/*",
+        "elastos://localhost://did/*",
+        "localhost://elastos/*",
+        "elastos://./did/*",
+        "elastos://did/./*",
+        "elastos://did//*",
+        "elastos://did/../*",
+        "elastos://did/*?x",
+        "localhost://localhost:did/*",
+        "localhost://DID/*",
+        "localhost://System/*",
+        "localhost://users/*",
+    ] {
+        let cid = home
+            .staged("odd", &asking(odd), &quiet_component(), &publisher)
+            .await;
+        let refusal = home.run(&cid, None).await.unwrap_err();
+        assert_eq!(refusal.code(), "bundle_manifest_invalid", "{odd}");
+    }
     for named in [
         "elastos://did/*",
+        "localhost://did/*",
         "elastos://a",
+        "elastos://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/*",
         "elastos://launch/content/*",
         "localhost://Users/self/Documents/*",
     ] {
@@ -6093,7 +6119,7 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
         "a signature grants nothing: the audit log has a capability_grant {grants:?}"
     );
     assert_eq!(pending.len(), 1, "the core files one request: {pending:?}");
-    assert_eq!(pending[0]["resource"], PROBE);
+    assert_eq!(pending[0]["resource"], "localhost://test/bus/probe");
     assert_eq!(pending[0]["action"], "read");
     assert_ne!(
         pending[0]["session_id"].as_str(),
@@ -6184,7 +6210,7 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
         "the live view lists the shell's one grant: {view:?}"
     );
     assert_eq!(view[0]["session_id"], session);
-    assert_eq!(view[0]["resource"], PROBE);
+    assert_eq!(view[0]["resource"], "localhost://test/bus/probe");
     assert_eq!(view[0]["action"], "read");
     let seen = home.bridge.provider.requests.lock().await.clone();
     assert_eq!(seen.len(), 1, "the provider sees one read: {seen:?}");
@@ -9565,13 +9591,12 @@ int main(void) {
     }
 
     async fn probe_on(registry: &ProviderRegistry, scheme: &str) -> libc::pid_t {
+        probe_name(registry, &format!("elastos://{scheme}/probe")).await
+    }
+
+    async fn probe_name(registry: &ProviderRegistry, name: &str) -> libc::pid_t {
         let response = registry
-            .route(
-                &format!("elastos://{scheme}/probe"),
-                "fixture",
-                ResourceAction::Read,
-                None,
-            )
+            .route(name, "fixture", ResourceAction::Read, None)
             .await
             .unwrap();
         let ResourceResponse::Data(data) = response else {
@@ -10387,6 +10412,43 @@ int main(void) {
             Ok(((), true))
         })
         .unwrap();
+    }
+
+    /// A signed provider is staged, approved and started from its bundle. The
+    /// name in its own manifest, old or new, is where it is registered, and
+    /// one running program answers under both spellings.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn ns1_an_installed_provider_answers_under_both_spellings_of_its_name() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        for claim in ["elastos://example/*", "localhost://example/*"] {
+            let (home, cid) = fixture_manifest(true, |manifest| {
+                manifest["provides"] = claim.into();
+                manifest["authority"]["capabilities"][0]["resource"] = claim.into();
+            })
+            .await;
+            approve(&home, &cid).await;
+            let registry = Arc::new(ProviderRegistry::new());
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &cid,
+            ))
+            .await
+            .unwrap();
+            let old = probe_name(&registry, "elastos://example/probe").await;
+            let new = probe_name(&registry, "localhost://example/probe").await;
+            assert_eq!(old, new, "{claim}: one program has both names");
+            for odd in ["localhost://Example/probe", "elastos://EXAMPLE/probe"] {
+                let found = registry
+                    .route(odd, "fixture", ResourceAction::Read, None)
+                    .await;
+                assert!(found.is_err(), "{claim}: {odd} reached it: {found:?}");
+            }
+            stop(&home.runtime, &registry, &cid).await.unwrap();
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -12415,7 +12477,10 @@ async fn asks_empty_v2_resident_presents_frame_while_resource_hostcall_is_denied
     })
     .await
     .expect("asking v2 resident must file its pending capability request");
-    assert_eq!(pending.resource.as_str(), ask_resource);
+    assert_eq!(
+        pending.resource.as_str(),
+        "localhost://conformance/bus-v2-fixture"
+    );
     assert_eq!(pending.action, Action::Read);
     assert_eq!(
         bridge.runtime.ceiling_of(asking.id.as_str()),

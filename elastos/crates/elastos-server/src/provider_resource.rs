@@ -8,14 +8,16 @@
 //! and the action map both read that table. Webspace reads the same actions.
 
 use crate::resource_bridge::{LAUNCH_CONTENT, LAUNCH_CONTENT_PATTERN, LAUNCH_OUTPUT};
-use elastos_common::localhost::rooted_localhost_uri;
-use elastos_runtime::capability::Action;
+use elastos_common::localhost::{
+    canonical_provider_resource_prefix, canonicalize_resource_uri, rooted_localhost_uri,
+};
+use elastos_runtime::capability::{Action, ResourceId};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 // The local Bus binds this name. The generic session proxy has no launch principal.
-pub(crate) const ASSISTANT_WORKSPACE: &str = "elastos://assistant/workspace-v2";
-pub const WALLET_STATUS_RESOURCE: &str = "elastos://wallet/meta/status";
+pub(crate) const ASSISTANT_WORKSPACE: &str = "localhost://assistant/workspace-v2";
+pub const WALLET_STATUS_RESOURCE: &str = "localhost://wallet/meta/status";
 
 /// Build the capability resource string for a provider request.
 ///
@@ -532,17 +534,18 @@ fn validate_chain_network(network: &str) -> Result<(), String> {
 /// No other text is a launch name.
 fn launch_resource(op: &str, request: &Value) -> Result<String, String> {
     ensure_supported_operation("launch", op, &["read", "write", "digest"])?;
-    let name = request
+    let raw = request
         .get("path")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
+    let name = canonicalize_resource_uri(raw);
     if let Some(path) = name.strip_prefix(LAUNCH_OUTPUT) {
         return match path {
             "" => Err(format!(
                 "a launch's output is named by a name under {LAUNCH_OUTPUT}"
             )),
             _ if op == "digest" => Err("a digest names content, not the output".to_string()),
-            _ => Ok(name.to_string()),
+            _ => Ok(name.into_owned()),
         };
     }
     match name.strip_prefix(LAUNCH_CONTENT) {
@@ -556,7 +559,7 @@ fn launch_resource(op: &str, request: &Value) -> Result<String, String> {
             "a digest names one file of a launch's content, under {LAUNCH_CONTENT}, not its listing"
         )),
         Some("") => Ok(LAUNCH_CONTENT_PATTERN.to_string()),
-        Some(_) => Ok(name.to_string()),
+        Some(_) => Ok(name.into_owned()),
     }
 }
 
@@ -569,7 +572,8 @@ fn ensure_supported_operation(provider: &str, op: &str, supported: &[&str]) -> R
 
 fn simple_elastos_resource(provider: &str, op: &str, supported: &[&str]) -> Result<String, String> {
     ensure_supported_operation(provider, op, supported)?;
-    Ok(format!("elastos://{provider}/{op}"))
+    let prefix = canonical_provider_resource_prefix(provider);
+    Ok(format!("{prefix}://{provider}/{op}"))
 }
 
 pub(crate) fn folds_to_segment(segment: &str, target: &str) -> bool {
@@ -851,37 +855,40 @@ fn content_resource(op: &str) -> Result<String, String> {
 }
 
 fn inspect_resource(op: &str) -> Result<String, String> {
+    let prefix = canonical_provider_resource_prefix("inspect");
     match inspect_op_required_action(op) {
-        Some(_) => Ok(format!("elastos://inspect/{op}")),
+        Some(_) => Ok(format!("{prefix}://inspect/{op}")),
         None => Err(format!("Unsupported inspect provider operation: {op}")),
     }
 }
 
 fn exit_resource(op: &str) -> Result<String, String> {
+    let prefix = canonical_provider_resource_prefix("exit");
     match op {
-        "status" => Ok("elastos://exit/meta/status".to_string()),
+        "status" => Ok(format!("{prefix}://exit/meta/status")),
         "discover_remote_carrier_exits" => {
-            Ok("elastos://exit/discover_remote_carrier_exits".to_string())
+            Ok(format!("{prefix}://exit/discover_remote_carrier_exits"))
         }
-        "quote" => Ok("elastos://exit/quote".to_string()),
-        "open_stream" => Ok("elastos://exit/open_stream".to_string()),
-        "close_stream" => Ok("elastos://exit/close_stream".to_string()),
-        "http_fetch" => Ok("elastos://exit/http_fetch".to_string()),
+        "quote" => Ok(format!("{prefix}://exit/quote")),
+        "open_stream" => Ok(format!("{prefix}://exit/open_stream")),
+        "close_stream" => Ok(format!("{prefix}://exit/close_stream")),
+        "http_fetch" => Ok(format!("{prefix}://exit/http_fetch")),
         _ => Err(format!("Unsupported exit provider operation: {op}")),
     }
 }
 
 fn browser_engine_resource(op: &str) -> Result<String, String> {
+    let prefix = canonical_provider_resource_prefix("browser-engine");
     match op {
-        "status" => Ok("elastos://browser-engine/meta/status".to_string()),
-        "launch" => Ok("elastos://browser-engine/launch".to_string()),
-        "attach_stream" => Ok("elastos://browser-engine/attach_stream".to_string()),
-        "close_page" => Ok("elastos://browser-engine/close_page".to_string()),
-        "page_status" => Ok("elastos://browser-engine/page/status".to_string()),
-        "diagnostics" => Ok("elastos://browser-engine/page/diagnostics".to_string()),
-        "inspect" => Ok("elastos://browser-engine/page/inspect".to_string()),
-        "input" => Ok("elastos://browser-engine/page/input".to_string()),
-        "webrtc_signal" => Ok("elastos://browser-engine/page/webrtc_signal".to_string()),
+        "status" => Ok(format!("{prefix}://browser-engine/meta/status")),
+        "launch" => Ok(format!("{prefix}://browser-engine/launch")),
+        "attach_stream" => Ok(format!("{prefix}://browser-engine/attach_stream")),
+        "close_page" => Ok(format!("{prefix}://browser-engine/close_page")),
+        "page_status" => Ok(format!("{prefix}://browser-engine/page/status")),
+        "diagnostics" => Ok(format!("{prefix}://browser-engine/page/diagnostics")),
+        "inspect" => Ok(format!("{prefix}://browser-engine/page/inspect")),
+        "input" => Ok(format!("{prefix}://browser-engine/page/input")),
+        "webrtc_signal" => Ok(format!("{prefix}://browser-engine/page/webrtc_signal")),
         _ => Err(format!(
             "Unsupported browser-engine provider operation: {op}"
         )),
@@ -889,12 +896,13 @@ fn browser_engine_resource(op: &str) -> Result<String, String> {
 }
 
 fn net_resource(op: &str) -> Result<String, String> {
+    let prefix = canonical_provider_resource_prefix("net");
     match op {
-        "status" => Ok("elastos://net/meta/status".to_string()),
-        "resolve" => Ok("elastos://net/resolve".to_string()),
-        "connect" => Ok("elastos://net/connect".to_string()),
-        "stream" => Ok("elastos://net/stream".to_string()),
-        "http" => Ok("elastos://net/http".to_string()),
+        "status" => Ok(format!("{prefix}://net/meta/status")),
+        "resolve" => Ok(format!("{prefix}://net/resolve")),
+        "connect" => Ok(format!("{prefix}://net/connect")),
+        "stream" => Ok(format!("{prefix}://net/stream")),
+        "http" => Ok(format!("{prefix}://net/http")),
         _ => Err(format!("Unsupported net provider operation: {op}")),
     }
 }
@@ -906,21 +914,57 @@ fn wallet_resource(op: &str) -> Result<String, String> {
     }
 }
 
+pub(crate) const BROWSER_INTERNET_DENIAL: &str =
+    "An admin of this Home can allow Browser to use the internet from its request in Inbox.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestTarget {
+    Launch,
+    BrowserInternet,
+    Wallet,
+    Other,
+}
+
+/// Classify both spellings before asking for approval. Only the original
+/// name can qualify for a launch grant or the Wallet status exception.
+pub(crate) fn request_target(resource: &str) -> RequestTarget {
+    let Some(rest) = resource
+        .strip_prefix("localhost://")
+        .or_else(|| resource.strip_prefix("elastos://"))
+    else {
+        return RequestTarget::Other;
+    };
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let mut segments = ResourceId::path_segments(path);
+    let name = segments.next().unwrap_or_default();
+    if name.eq_ignore_ascii_case("launch") {
+        RequestTarget::Launch
+    } else if name.eq_ignore_ascii_case("wallet") {
+        RequestTarget::Wallet
+    } else if name.eq_ignore_ascii_case("browser")
+        && segments
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("internet"))
+        && segments.next().is_none()
+    {
+        RequestTarget::BrowserInternet
+    } else {
+        RequestTarget::Other
+    }
+}
+
 pub fn is_wallet_resource(resource: &str) -> bool {
-    resource
-        .strip_prefix("elastos://")
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
-        == Some("wallet")
+    request_target(resource) == RequestTarget::Wallet
 }
 
 pub fn ensure_generic_wallet_capability(resource: &str, action: Action) -> Result<(), String> {
     if !is_wallet_resource(resource)
-        || (resource == WALLET_STATUS_RESOURCE && action == Action::Read)
+        || (canonicalize_resource_uri(resource) == WALLET_STATUS_RESOURCE && action == Action::Read)
     {
         return Ok(());
     }
     Err(
-        "generic Wallet access is limited to read-only elastos://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
+        "generic Wallet access is limited to read-only localhost://wallet/meta/status; use the private Runtime Wallet Bus for authority-bound operations"
             .to_string(),
     )
 }
@@ -937,8 +981,9 @@ fn model_resource(op: &str, request: &Value) -> Result<String, String> {
             "runs_cancel",
         ],
     )?;
+    let prefix = canonical_provider_resource_prefix("model");
     match op {
-        "offers_list" => Ok("elastos://model/offers".to_string()),
+        "offers_list" => Ok(format!("{prefix}://model/offers")),
         "runs_create" => {
             let offer_hash = model_offer_id_hash(
                 request
@@ -946,7 +991,7 @@ fn model_resource(op: &str, request: &Value) -> Result<String, String> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "model provider request missing offer_id".to_string())?,
             )?;
-            Ok(format!("elastos://model/offers/sha256/{offer_hash}/runs"))
+            Ok(format!("{prefix}://model/offers/sha256/{offer_hash}/runs"))
         }
         "runs_get" => {
             let run_digest = validated_model_run_digest(
@@ -955,7 +1000,7 @@ fn model_resource(op: &str, request: &Value) -> Result<String, String> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "model provider request missing run_id".to_string())?,
             )?;
-            Ok(format!("elastos://model/runs/sha256/{run_digest}"))
+            Ok(format!("{prefix}://model/runs/sha256/{run_digest}"))
         }
         "runs_events" => {
             let run_digest = validated_model_run_digest(
@@ -964,7 +1009,7 @@ fn model_resource(op: &str, request: &Value) -> Result<String, String> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "model provider request missing run_id".to_string())?,
             )?;
-            Ok(format!("elastos://model/runs/sha256/{run_digest}/events"))
+            Ok(format!("{prefix}://model/runs/sha256/{run_digest}/events"))
         }
         "runs_cancel" => {
             let run_digest = validated_model_run_digest(
@@ -973,7 +1018,7 @@ fn model_resource(op: &str, request: &Value) -> Result<String, String> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "model provider request missing run_id".to_string())?,
             )?;
-            Ok(format!("elastos://model/runs/sha256/{run_digest}/cancel"))
+            Ok(format!("{prefix}://model/runs/sha256/{run_digest}/cancel"))
         }
         _ => Err(format!("Unsupported model provider operation: {op}")),
     }
@@ -1103,7 +1148,7 @@ mod tests {
         );
         assert_eq!(
             build_capability_resource("browser-engine", "inspect", &serde_json::json!({})).unwrap(),
-            "elastos://browser-engine/page/inspect"
+            "localhost://browser-engine/page/inspect"
         );
     }
 
@@ -1575,7 +1620,7 @@ mod tests {
         let request = serde_json::json!({});
         assert_eq!(
             build_capability_resource("did", "get_did", &request).unwrap(),
-            "elastos://did/get_did"
+            "localhost://did/get_did"
         );
         assert_eq!(
             build_capability_resource("peer", "list_peers", &request).unwrap(),
@@ -1691,22 +1736,22 @@ mod tests {
             (
                 "block-graph",
                 "export_graph",
-                "elastos://block-graph/export_graph",
+                "localhost://block-graph/export_graph",
             ),
-            ("ipfs", "cat", "elastos://ipfs/cat"),
-            ("object", "read", "elastos://object/read"),
+            ("ipfs", "cat", "localhost://ipfs/cat"),
+            ("object", "read", "localhost://object/read"),
             (
                 "operator-drive-adapter",
                 "metadata_index",
-                "elastos://operator-drive-adapter/metadata_index",
+                "localhost://operator-drive-adapter/metadata_index",
             ),
-            ("tunnel", "start", "elastos://tunnel/start"),
+            ("tunnel", "start", "localhost://tunnel/start"),
             (
                 "exit",
                 "discover_remote_carrier_exits",
-                "elastos://exit/discover_remote_carrier_exits",
+                "localhost://exit/discover_remote_carrier_exits",
             ),
-            ("wallet", "status", "elastos://wallet/meta/status"),
+            ("wallet", "status", "localhost://wallet/meta/status"),
         ] {
             assert_eq!(
                 build_capability_resource(scheme, op, &request).unwrap(),
@@ -1838,11 +1883,11 @@ mod tests {
         let request = serde_json::json!({});
         assert_eq!(
             build_capability_resource("inspect", "capsules", &request).unwrap(),
-            "elastos://inspect/capsules"
+            "localhost://inspect/capsules"
         );
         assert_eq!(
             build_capability_resource("inspect", "plan", &request).unwrap(),
-            "elastos://inspect/plan"
+            "localhost://inspect/plan"
         );
         assert_eq!(
             provider_operation_action("inspect", "capsules"),
@@ -1858,7 +1903,7 @@ mod tests {
         );
         assert_eq!(
             build_capability_resource("inspect", "submit_agent_plan", &request).unwrap(),
-            "elastos://inspect/submit_agent_plan"
+            "localhost://inspect/submit_agent_plan"
         );
         assert_eq!(
             provider_operation_action("inspect", "submit_agent_plan"),
@@ -1895,7 +1940,7 @@ mod tests {
         let run_id = "run:sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         assert_eq!(
             build_capability_resource("model", "offers_list", &list).unwrap(),
-            "elastos://model/offers"
+            "localhost://model/offers"
         );
         assert_eq!(
             build_capability_resource(
@@ -1904,7 +1949,7 @@ mod tests {
                 &serde_json::json!({"offer_id": offer_a})
             )
             .unwrap(),
-            "elastos://model/offers/sha256/6a01612dd8b7e218fcc8d3f037c8672498658b6738262c1fae375cd1514ad77d/runs"
+            "localhost://model/offers/sha256/6a01612dd8b7e218fcc8d3f037c8672498658b6738262c1fae375cd1514ad77d/runs"
         );
         assert_eq!(
             build_capability_resource(
@@ -1913,7 +1958,7 @@ mod tests {
                 &serde_json::json!({"offer_id": offer_b})
             )
             .unwrap(),
-            "elastos://model/offers/sha256/7e635da8f42e2df0918f065be21057fecd516b45639357674d414b4cb8cd2fe7/runs"
+            "localhost://model/offers/sha256/7e635da8f42e2df0918f065be21057fecd516b45639357674d414b4cb8cd2fe7/runs"
         );
         assert_eq!(
             build_capability_resource(
@@ -1922,7 +1967,7 @@ mod tests {
                 &serde_json::json!({"run_id": run_id})
             )
             .unwrap(),
-            "elastos://model/runs/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            "localhost://model/runs/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
         assert_eq!(
             build_capability_resource(
@@ -1931,7 +1976,7 @@ mod tests {
                 &serde_json::json!({"run_id": run_id})
             )
             .unwrap(),
-            "elastos://model/runs/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/events"
+            "localhost://model/runs/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/events"
         );
         assert_eq!(
             build_capability_resource(
@@ -1940,7 +1985,7 @@ mod tests {
                 &serde_json::json!({"run_id": run_id})
             )
             .unwrap(),
-            "elastos://model/runs/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/cancel"
+            "localhost://model/runs/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/cancel"
         );
         assert_eq!(
             provider_operation_action("model", "offers_list"),
@@ -2275,23 +2320,23 @@ mod tests {
     fn net_resource_uses_browser_net_scopes() {
         assert_eq!(
             build_capability_resource("net", "status", &serde_json::json!({})).unwrap(),
-            "elastos://net/meta/status"
+            "localhost://net/meta/status"
         );
         assert_eq!(
             build_capability_resource("net", "resolve", &serde_json::json!({})).unwrap(),
-            "elastos://net/resolve"
+            "localhost://net/resolve"
         );
         assert_eq!(
             build_capability_resource("net", "connect", &serde_json::json!({})).unwrap(),
-            "elastos://net/connect"
+            "localhost://net/connect"
         );
         assert_eq!(
             build_capability_resource("net", "stream", &serde_json::json!({})).unwrap(),
-            "elastos://net/stream"
+            "localhost://net/stream"
         );
         assert_eq!(
             build_capability_resource("net", "http", &serde_json::json!({})).unwrap(),
-            "elastos://net/http"
+            "localhost://net/http"
         );
         assert!(build_capability_resource("net", "raw_socket", &serde_json::json!({})).is_err());
     }
@@ -2300,23 +2345,23 @@ mod tests {
     fn exit_resource_uses_internal_exit_scopes() {
         assert_eq!(
             build_capability_resource("exit", "status", &serde_json::json!({})).unwrap(),
-            "elastos://exit/meta/status"
+            "localhost://exit/meta/status"
         );
         assert_eq!(
             build_capability_resource("exit", "quote", &serde_json::json!({})).unwrap(),
-            "elastos://exit/quote"
+            "localhost://exit/quote"
         );
         assert_eq!(
             build_capability_resource("exit", "open_stream", &serde_json::json!({})).unwrap(),
-            "elastos://exit/open_stream"
+            "localhost://exit/open_stream"
         );
         assert_eq!(
             build_capability_resource("exit", "close_stream", &serde_json::json!({})).unwrap(),
-            "elastos://exit/close_stream"
+            "localhost://exit/close_stream"
         );
         assert_eq!(
             build_capability_resource("exit", "http_fetch", &serde_json::json!({})).unwrap(),
-            "elastos://exit/http_fetch"
+            "localhost://exit/http_fetch"
         );
         assert!(build_capability_resource("exit", "raw_socket", &serde_json::json!({})).is_err());
     }
@@ -2325,40 +2370,40 @@ mod tests {
     fn browser_engine_resource_uses_internal_engine_scopes() {
         assert_eq!(
             build_capability_resource("browser-engine", "status", &serde_json::json!({})).unwrap(),
-            "elastos://browser-engine/meta/status"
+            "localhost://browser-engine/meta/status"
         );
         assert_eq!(
             build_capability_resource("browser-engine", "launch", &serde_json::json!({})).unwrap(),
-            "elastos://browser-engine/launch"
+            "localhost://browser-engine/launch"
         );
         assert_eq!(
             build_capability_resource("browser-engine", "attach_stream", &serde_json::json!({}))
                 .unwrap(),
-            "elastos://browser-engine/attach_stream"
+            "localhost://browser-engine/attach_stream"
         );
         assert_eq!(
             build_capability_resource("browser-engine", "close_page", &serde_json::json!({}))
                 .unwrap(),
-            "elastos://browser-engine/close_page"
+            "localhost://browser-engine/close_page"
         );
         assert_eq!(
             build_capability_resource("browser-engine", "page_status", &serde_json::json!({}))
                 .unwrap(),
-            "elastos://browser-engine/page/status"
+            "localhost://browser-engine/page/status"
         );
         assert_eq!(
             build_capability_resource("browser-engine", "diagnostics", &serde_json::json!({}))
                 .unwrap(),
-            "elastos://browser-engine/page/diagnostics"
+            "localhost://browser-engine/page/diagnostics"
         );
         assert_eq!(
             build_capability_resource("browser-engine", "input", &serde_json::json!({})).unwrap(),
-            "elastos://browser-engine/page/input"
+            "localhost://browser-engine/page/input"
         );
         assert_eq!(
             build_capability_resource("browser-engine", "webrtc_signal", &serde_json::json!({}))
                 .unwrap(),
-            "elastos://browser-engine/page/webrtc_signal"
+            "localhost://browser-engine/page/webrtc_signal"
         );
         assert!(
             build_capability_resource("browser-engine", "raw_socket", &serde_json::json!({}))
@@ -2373,7 +2418,7 @@ mod tests {
     fn wallet_resource_exposes_only_read_only_status() {
         assert_eq!(
             build_capability_resource("wallet", "status", &serde_json::json!({})).unwrap(),
-            "elastos://wallet/meta/status"
+            "localhost://wallet/meta/status"
         );
         assert_eq!(
             provider_operation_action("wallet", "status"),
@@ -2541,7 +2586,7 @@ mod tests {
         ] {
             assert_eq!(
                 build_capability_resource("object", op, &empty).unwrap(),
-                format!("elastos://object/{op}"),
+                format!("localhost://object/{op}"),
                 "{op}"
             );
             assert_eq!(
@@ -2560,5 +2605,69 @@ mod tests {
         );
         assert!(provider_operation_action("object", "extract_archive").is_none());
         assert!(provider_operation_action("object", "compress_archive").is_none());
+    }
+
+    #[test]
+    fn ns1_build_capability_resource_uses_canonical_localhost_prefix_for_local_services() {
+        let empty = serde_json::json!({});
+        let run =
+            serde_json::json!({"run_id": format!("run:sha256:{}", "0123456789abcdef".repeat(4))});
+        let net = serde_json::json!({"network": "esc-mainnet"});
+        for (scheme, op, req, expected) in [
+            ("did", "get_did", &empty, "localhost://did/get_did"),
+            ("wallet", "status", &empty, "localhost://wallet/meta/status"),
+            ("model", "offers_list", &empty, "localhost://model/offers"),
+            ("model", "runs_get", &run, "localhost://model/runs/sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ("object", "read", &empty, "localhost://object/read"),
+            ("inspect", "capsules", &empty, "localhost://inspect/capsules"),
+            ("block-graph", "status", &empty, "localhost://block-graph/status"),
+            ("tunnel", "status", &empty, "localhost://tunnel/status"),
+            ("ipfs", "cat", &empty, "localhost://ipfs/cat"),
+            ("net", "status", &empty, "localhost://net/meta/status"),
+            ("exit", "open_stream", &empty, "localhost://exit/open_stream"),
+            ("browser-engine", "status", &empty, "localhost://browser-engine/meta/status"),
+            ("operator-drive-adapter", "status", &empty, "localhost://operator-drive-adapter/status"),
+            ("availability", "ensure", &empty, "elastos://availability/ensure"),
+            ("chain", "status", &net, "elastos://chain/esc-mainnet/status"),
+            ("content", "fetch", &empty, "elastos://content/fetch"),
+            ("peer", "list_peers", &empty, "elastos://peer/list_peers"),
+        ] {
+            assert_eq!(build_capability_resource(scheme, op, req).unwrap(), expected, "{scheme}/{op}");
+        }
+        for path in [
+            "localhost://launch/content/01.png",
+            "elastos://launch/content/01.png",
+        ] {
+            assert_eq!(
+                build_capability_resource("launch", "read", &serde_json::json!({"path": path}))
+                    .unwrap(),
+                "localhost://launch/content/01.png"
+            );
+        }
+        assert!(
+            ensure_generic_wallet_capability("localhost://wallet/meta/status", Action::Read)
+                .is_ok()
+        );
+        assert!(
+            ensure_generic_wallet_capability("elastos://wallet/meta/status", Action::Read).is_ok()
+        );
+        for denied in [
+            "localhost://wallet/account/list",
+            "localhost://wallet/*",
+            "localhost:///wallet/account/list",
+            "localhost://././WaLLet/account/list",
+            "elastos:///./wallet?x",
+            "elastos://.//wallet#x",
+            "localhost:///wallet/meta/status",
+            "localhost://wallet/meta/status?principal=other",
+            "localhost://wallet/meta/status#frag",
+            "localhost://WALLET/meta/status",
+            "elastos://WALLET/meta/status",
+        ] {
+            assert!(
+                ensure_generic_wallet_capability(denied, Action::Read).is_err(),
+                "{denied}"
+            );
+        }
     }
 }

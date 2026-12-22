@@ -432,7 +432,21 @@ impl RuntimeClient {
         }
     }
 
+    /// The service in `localhost://<service>/...`. A service name begins with a
+    /// lowercase letter, and the name of every Home folder with a capital.
+    fn local_service(uri: &str) -> Option<&str> {
+        let name = uri
+            .strip_prefix("localhost://")?
+            .split(['/', '?', '#'])
+            .next()?;
+        name.starts_with(|first: char| first.is_ascii_lowercase())
+            .then_some(name)
+    }
+
     fn provider_scheme_for_uri(uri: &str) -> io::Result<String> {
+        if let Some(service) = Self::local_service(uri) {
+            return Ok(service.to_string());
+        }
         if uri.starts_with("localhost://") {
             return Ok("localhost".to_string());
         }
@@ -454,7 +468,8 @@ impl RuntimeClient {
 
     fn resource_body_for_http(uri: &str, body: &serde_json::Value) -> serde_json::Value {
         let mut body = body.clone();
-        if uri.starts_with("localhost://") && body.get("path").is_none() {
+        let is_file = uri.starts_with("localhost://") && Self::local_service(uri).is_none();
+        if is_file && body.get("path").is_none() {
             body["path"] = serde_json::Value::String(uri.to_string());
         }
         if body.get("network").is_none() {
@@ -1017,6 +1032,15 @@ mod tests {
             RuntimeClient::provider_scheme_for_uri("localhost://Users/self/Documents/a.md")
                 .unwrap(),
             "localhost"
+        );
+        assert_eq!(
+            RuntimeClient::provider_scheme_for_uri("localhost://did/get_did").unwrap(),
+            "did"
+        );
+        let body = serde_json::json!({"a": 1});
+        assert_eq!(
+            RuntimeClient::resource_body_for_http("localhost://did/get_did", &body),
+            body
         );
         assert_eq!(
             RuntimeClient::provider_scheme_for_uri("elastos://did/*").unwrap(),

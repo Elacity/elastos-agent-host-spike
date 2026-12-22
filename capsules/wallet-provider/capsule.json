@@ -8,12 +8,12 @@
   "type": "microvm",
   "entrypoint": "rootfs.ext4",
   "icon": "icons",
-  "provides": "elastos://wallet/meta/status",
+  "provides": "localhost://wallet/meta/status",
   "authority": {
     "reason": "Owns Wallet proof challenges, connector-bound account metadata, typed approval flows, and managed Recovery Kit operations behind an authenticated Runtime-local Wallet Bus.",
     "capabilities": [
       {
-        "resource": "elastos://wallet/meta/status",
+        "resource": "localhost://wallet/meta/status",
         "actions": ["read"],
         "operations": ["status"]
       }
@@ -65,7 +65,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://wallet/meta/status",
+          "resource": "localhost://wallet/meta/status",
           "operation": "status"
         }
       ]

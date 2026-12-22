@@ -223,6 +223,8 @@ pub fn wall_ms() -> u64 {
 
 /// Picks a held grant only. The Runtime checks the grant it backs again.
 fn grant_covers(pattern: &str, resource: &str) -> bool {
+    use elastos_common::localhost::canonicalize_resource_uri as one_name;
+    let (pattern, resource) = (one_name(pattern), one_name(resource));
     pattern == resource
         || (pattern.ends_with("/*") && resource.starts_with(&pattern[..pattern.len() - 1]))
 }

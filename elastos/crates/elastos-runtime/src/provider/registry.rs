@@ -15,7 +15,9 @@ use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 
 use base64::Engine as _;
-use elastos_common::localhost::{parse_localhost_path, parse_localhost_uri};
+use elastos_common::localhost::{
+    parse_local_service_uri, parse_localhost_path, parse_localhost_uri,
+};
 
 pub const STAGED_CONTENT_PUBLISH_OP: &str = "runtime_publish_staged_content";
 pub(super) const CHAIN_ROUTES_REFUSED: &str = "www_chain_routes_refused";
@@ -1463,18 +1465,40 @@ impl ProviderRegistry {
     ) -> Result<ResourceResponse, ProviderError> {
         let (scheme, path) = Self::parse_uri(uri)?;
 
-        if scheme == "localhost" && Self::is_webspaces_localhost_path(&path) {
-            if let Some(provider) = self.get("webspace").await {
+        if scheme == "localhost" && matches!(parse_localhost_path(&path), Some(("WebSpaces", _))) {
+            let provider = self.webspace_provider().await?;
+            let request = ResourceRequest {
+                uri: uri.to_string(),
+                _scheme: "webspace".to_string(),
+                path,
+                _capsule_id: capsule_id.to_string(),
+                action,
+                content,
+                recursive,
+            };
+            return provider.handle(request).await;
+        }
+
+        if scheme == "localhost" {
+            if let Some((service, rest)) = parse_local_service_uri(&format!("localhost://{path}")) {
+                let provider = self
+                    .namespace_provider(service)
+                    .await
+                    .ok_or_else(|| ProviderError::NoProvider(service.to_string()))?;
                 let request = ResourceRequest {
                     uri: uri.to_string(),
-                    _scheme: "webspace".to_string(),
-                    path,
+                    _scheme: service.to_string(),
+                    path: rest.to_string(),
                     _capsule_id: capsule_id.to_string(),
                     action,
                     content,
                     recursive,
                 };
                 return provider.handle(request).await;
+            }
+            let root_listing = path.is_empty() && action == ResourceAction::List;
+            if !root_listing && parse_localhost_path(&path).is_none() {
+                return Err(ProviderError::InvalidUri(uri.to_string()));
             }
         }
 
@@ -1518,10 +1542,14 @@ impl ProviderRegistry {
         provider.handle(request).await
     }
 
+    /// A URI names a service in lowercase. Another spelling is not that service.
     async fn namespace_provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
+        if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return None;
+        }
         match self.get_sub_provider(name).await {
             Some(provider) => Some(provider),
-            None if bundle_namespace(&name.to_ascii_lowercase()) => self.get(name).await,
+            None if bundle_namespace(name) => self.get(name).await,
             None => None,
         }
     }
@@ -1646,13 +1674,27 @@ impl ProviderRegistry {
     /// used for provider requests.
     pub async fn registration_for_uri(&self, uri: &str) -> Option<ProviderRegistration> {
         let (scheme, path) = Self::parse_uri(uri).ok()?;
-        if scheme == "localhost" && Self::is_webspaces_localhost_path(&path) {
-            let provider = self.get("webspace").await?;
+        if scheme == "localhost" && matches!(parse_localhost_path(&path), Some(("WebSpaces", _))) {
+            let provider = self.webspace_provider().await.ok()?;
             return Some(ProviderRegistration {
                 route_kind: "localhost-webspace".to_string(),
                 route: "webspace".to_string(),
                 provider: provider.name().to_string(),
             });
+        }
+        if scheme == "localhost" {
+            if let Some((service, _)) = parse_local_service_uri(&format!("localhost://{path}")) {
+                let provider = self.namespace_provider(service).await?;
+                return Some(ProviderRegistration {
+                    route_kind: "elastos-sub-provider".to_string(),
+                    route: service.to_string(),
+                    provider: provider.name().to_string(),
+                });
+            }
+            // The provider declares this namespace. It is never a file operation.
+            if path != "*" {
+                parse_localhost_path(&path)?;
+            }
         }
         if scheme == "elastos" {
             let (route, _) = Self::split_sub_path(&path)?;
@@ -2303,21 +2345,20 @@ impl ProviderRegistry {
         {
             return Err(private_ipfs_unavailable());
         }
-        if scheme == "localhost"
-            && request
-                .get("path")
-                .and_then(|value| value.as_str())
-                .is_some_and(Self::is_webspaces_localhost_path)
-        {
-            let providers = self.providers.read().await;
-            if let Some(provider) = providers
-                .get("webspace")
-                .map(|(_, provider)| provider.clone())
-            {
-                drop(providers);
-                return provider
-                    .send_raw_fenced(request, super::dispatch::current())
-                    .await;
+        if scheme == "localhost" {
+            // Raw file operations may use either a URI or a rooted path.
+            if let Some(path) = request.get("path") {
+                let path = path.as_str().unwrap_or_default();
+                let (root, _) = parse_localhost_uri(path)
+                    .or_else(|| parse_localhost_path(path))
+                    .ok_or_else(|| ProviderError::InvalidUri(path.to_string()))?;
+                if root == "WebSpaces" {
+                    return self
+                        .webspace_provider()
+                        .await?
+                        .send_raw_fenced(request, super::dispatch::current())
+                        .await;
+                }
             }
         }
 
@@ -2512,11 +2553,10 @@ impl ProviderRegistry {
         })
     }
 
-    fn is_webspaces_localhost_path(path: &str) -> bool {
-        parse_localhost_uri(path)
-            .or_else(|| parse_localhost_path(path))
-            .map(|(root, _)| root == "WebSpaces")
-            .unwrap_or(false)
+    async fn webspace_provider(&self) -> Result<Arc<dyn Provider>, ProviderError> {
+        self.get("webspace")
+            .await
+            .ok_or_else(|| ProviderError::NoProvider("webspace".into()))
     }
 }
 
@@ -3496,6 +3536,57 @@ mod tests {
 
         fn name(&self) -> &'static str {
             "mock-localhost"
+        }
+    }
+
+    #[tokio::test]
+    async fn ns1_file_namespace_is_registration_only() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register("builtin:localhost", Arc::new(MockProvider::new()), false)
+            .await
+            .unwrap();
+        for uri in ["localhost://*", "LoCaLhOsT://*"] {
+            let entry = registry
+                .registration_for_uri(uri)
+                .await
+                .expect("file namespace");
+            assert_eq!(entry.route_kind, "scheme");
+            assert_eq!(entry.route, "localhost");
+            assert_eq!(entry.provider, "mock-localhost");
+        }
+        for uri in [
+            "localhost://*",
+            "localhost://*/file",
+            "localhost://*?x",
+            "localhost://*#x",
+            "localhost:///*",
+            "localhost://./*",
+            "localhost://../*",
+            "localhost://[::1]",
+        ] {
+            if uri != "localhost://*" {
+                assert!(registry.registration_for_uri(uri).await.is_none(), "{uri}");
+            }
+            assert!(
+                matches!(registry.route(uri, "guest", ResourceAction::List, None).await,
+                Err(ProviderError::InvalidUri(bad)) if bad == uri),
+                "{uri}"
+            );
+        }
+        for action in [
+            ResourceAction::Read,
+            ResourceAction::Write,
+            ResourceAction::Delete,
+            ResourceAction::Stat,
+            ResourceAction::Exists,
+            ResourceAction::Mkdir,
+        ] {
+            assert!(
+                matches!(registry.route("localhost://", "guest", action, None).await,
+                Err(ProviderError::InvalidUri(bad)) if bad == "localhost://"),
+                "{action:?}"
+            );
         }
     }
 
@@ -7704,5 +7795,209 @@ mod claim_guard_tests {
             .await
             .unwrap();
         assert!(registry.schemes().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ns1_localhost_service_uris_route_to_sub_providers_and_fail_closed() {
+        struct Echo(&'static str, &'static str, Arc<tokio::sync::Mutex<usize>>);
+        #[async_trait::async_trait]
+        impl Provider for Echo {
+            async fn handle(&self, r: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+                *self.2.lock().await += 1;
+                Ok(ResourceResponse::Data(
+                    format!("{}:{}", self.0, r.path).into_bytes(),
+                ))
+            }
+            async fn send_raw(
+                &self,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, ProviderError> {
+                *self.2.lock().await += 1;
+                Ok(serde_json::json!({"provider":self.0}))
+            }
+            fn schemes(&self) -> Vec<&'static str> {
+                vec![self.1]
+            }
+            fn name(&self) -> &'static str {
+                self.0
+            }
+        }
+        let reg = ProviderRegistry::new();
+        let (fs_n, did_n, chain_n, b_n, c_n) = (
+            Arc::new(tokio::sync::Mutex::new(0)),
+            Arc::new(tokio::sync::Mutex::new(0)),
+            Arc::new(tokio::sync::Mutex::new(0)),
+            Arc::new(tokio::sync::Mutex::new(0)),
+            Arc::new(tokio::sync::Mutex::new(0)),
+        );
+        reg.register(
+            "builtin:localhost",
+            Arc::new(Echo("localhost-fs", "localhost", fs_n.clone())),
+            false,
+        )
+        .await
+        .unwrap();
+        reg.register_sub_provider("did", Arc::new(Echo("did-provider", "did", did_n.clone())))
+            .await
+            .unwrap();
+        reg.register_sub_provider(
+            "chain",
+            Arc::new(Echo("chain-provider", "chain", chain_n.clone())),
+        )
+        .await
+        .unwrap();
+        reg.register(
+            "capsule:demo",
+            Arc::new(Echo("demo-bundle", "demo-service", b_n)),
+            false,
+        )
+        .await
+        .unwrap();
+        reg.register_runtime_provider_target(
+            "custody",
+            Arc::new(Echo("custody", "custody", c_n.clone())),
+        )
+        .await
+        .unwrap();
+
+        for uri in ["localhost://did/get_did", "LOCALHOST://did/get_did"] {
+            let ResourceResponse::Data(d) = reg
+                .route(uri, "c", ResourceAction::Read, None)
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(d, b"did-provider:get_did", "{uri}");
+            assert_eq!(
+                reg.registration_for_uri(uri).await.unwrap().route,
+                "did",
+                "{uri}"
+            );
+        }
+        let ResourceResponse::Data(d) = reg
+            .route(
+                "localhost://demo-service/ping",
+                "c",
+                ResourceAction::Read,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(d, b"demo-bundle:ping");
+        assert_eq!(
+            reg.registration_for_uri("localhost://demo-service/ping")
+                .await
+                .unwrap()
+                .route,
+            "demo-service"
+        );
+        for (uri, scheme) in [
+            ("localhost://model/offers", "model"),
+            ("localhost://dids/get_did", "dids"),
+            ("localhost://custody/status", "custody"),
+        ] {
+            assert!(
+                matches!(reg.route(uri, "c", ResourceAction::Read, None).await, Err(ProviderError::NoProvider(s)) if s == scheme),
+                "{uri}"
+            );
+            assert!(reg.registration_for_uri(uri).await.is_none(), "{uri}");
+        }
+        assert_eq!(*fs_n.lock().await, 0);
+        assert_eq!(*c_n.lock().await, 0);
+        let dynamic = "localhost://WebSpaces/site";
+        assert!(
+            matches!(reg.route(dynamic, "c", ResourceAction::List, None).await,
+            Err(ProviderError::NoProvider(name)) if name == "webspace")
+        );
+        assert!(reg.registration_for_uri(dynamic).await.is_none());
+        assert!(
+            matches!(reg.send_raw("localhost", &serde_json::json!({"op":"list","path":dynamic})).await,
+            Err(ProviderError::NoProvider(name)) if name == "webspace")
+        );
+        // The old name works too. A service has no other spelling.
+        let mut served = 2;
+        for (uri, provider) in [
+            ("elastos://did/get_did", Some("did-provider")),
+            ("elastos://chain/head", Some("chain-provider")),
+            ("elastos://demo-service/ping", Some("demo-bundle")),
+            ("elastos://Did/get_did", None),
+            ("elastos://DID/get_did", None),
+            ("elastos://Chain/head", None),
+            ("elastos://Demo-service/ping", None),
+        ] {
+            let found = reg.registration_for_uri(uri).await.map(|row| row.provider);
+            assert_eq!(found.as_deref(), provider, "{uri}");
+            let routed = reg.route(uri, "c", ResourceAction::Read, None).await;
+            assert_eq!(routed.is_ok(), provider.is_some(), "{uri}: {routed:?}");
+            served += usize::from(provider == Some("did-provider"));
+            assert_eq!(*did_n.lock().await, served, "{uri}");
+        }
+        *chain_n.lock().await = 0;
+        for bad in [
+            "localhost://chain/esc/balance",
+            "localhost://Did/get_did",
+            "localhost://DID/get_did",
+            "localhost://myApp/get_did",
+            "localhost://did?x",
+            "localhost://did#x",
+            "localhost://",
+            "localhost:///did/get_did",
+            "localhost://./did/get_did",
+            "localhost://../did/get_did",
+            "localhost://[::1]/get_did",
+            "localhost://users/file",
+            "localhost://sha256:0123456789",
+            "localhost://bafkreiexeojjebb246sivqmgnpofipuzhepe3t5c656s34piqcdkr5doxa",
+        ] {
+            let result = reg.route(bad, "c", ResourceAction::Read, None).await;
+            assert!(
+                matches!(&result, Err(ProviderError::InvalidUri(uri)) if uri == bad),
+                "{bad}: {result:?}"
+            );
+            assert!(reg.registration_for_uri(bad).await.is_none(), "{bad}");
+            for path in [bad, bad.strip_prefix("localhost://").unwrap()] {
+                let raw = reg
+                    .send_raw("LOCALHOST", &serde_json::json!({"op":"read", "path":path}))
+                    .await;
+                assert!(
+                    matches!(&raw, Err(ProviderError::InvalidUri(uri)) if uri == path),
+                    "{path}: {raw:?}"
+                );
+            }
+            assert_eq!(*did_n.lock().await, served, "{bad}");
+            assert_eq!(*chain_n.lock().await, 0, "{bad}");
+            assert_eq!(*fs_n.lock().await, 0, "{bad}");
+        }
+        assert_eq!(
+            reg.registration_for_uri("localhost://Public/A B:🦀")
+                .await
+                .unwrap()
+                .provider,
+            "localhost-fs"
+        );
+        let ResourceResponse::Data(d) = reg
+            .route(
+                "localhost://Public/hello.txt",
+                "c",
+                ResourceAction::Read,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(d, b"localhost-fs:Public/hello.txt");
+        for path in ["Public/A B:🦀", "localhost://Public/A B:🦀"] {
+            let reply = reg
+                .send_raw("localhost", &serde_json::json!({"op":"read","path":path}))
+                .await
+                .unwrap();
+            assert_eq!(reply["provider"], "localhost-fs");
+        }
     }
 }

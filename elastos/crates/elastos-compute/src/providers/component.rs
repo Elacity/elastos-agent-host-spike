@@ -228,11 +228,11 @@ const V2_PLAN_HOST_DEADLINE: Duration = Duration::from_secs(V2_PLAN_PARK_SECS + 
 const V2_INVOKE_BODY_MAX: usize = 1_048_576;
 const V2_BRIDGE_FRAME_MAX: usize = V2_INVOKE_BODY_MAX;
 // The local bridge measures the workspace body separately from its envelope.
-const WORKSPACE_URI: &str = "elastos://assistant/workspace-v2";
+const WORKSPACE_URI: &str = "localhost://assistant/workspace-v2";
 const WORKSPACE_PUT_MAX: usize = 8 * 1024 * 1024;
 
 fn workspace_put(request: &v2::elastos::bus::types::InvokeRequest) -> bool {
-    request.resource == WORKSPACE_URI && request.operation == "put"
+    one_name(&request.resource) == WORKSPACE_URI && request.operation == "put"
 }
 
 fn invoke_body_limit(request: &v2::elastos::bus::types::InvokeRequest) -> usize {
@@ -4678,12 +4678,7 @@ impl ComponentState {
         if elastos_common::localhost::has_own_interface(&request.resource) {
             return Err(V2BusError::Denied(OWN_INTERFACE.into()));
         }
-        if request
-            .resource
-            .strip_prefix("elastos://")
-            .and_then(|rest| rest.split(['/', '?', '#']).next())
-            == Some("peer")
-        {
+        if elastos_common::localhost::service_name(&request.resource) == Some("peer") {
             return Err(V2BusError::Unavailable(
                 "Carrier-by-DID is not yet available".into(),
             ));
@@ -4990,7 +4985,7 @@ impl ComponentState {
         if elastos_common::localhost::has_own_interface(&request.resource) {
             return Err(V2BusError::Denied(OWN_INTERFACE.into()));
         }
-        if elastos_backend(&request.resource) == Some("peer") {
+        if elastos_common::localhost::service_name(&request.resource) == Some("peer") {
             return Err(V2BusError::Unavailable(
                 "peer calls are not available".into(),
             ));
@@ -5064,7 +5059,7 @@ impl ComponentState {
             .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?
         };
         Ok(PendingInvoke {
-            workspace: request.resource == WORKSPACE_URI
+            workspace: one_name(&request.resource) == WORKSPACE_URI
                 && matches!(request.operation.as_str(), "get" | "put"),
             bridge: self.open_bridge(line),
             grant,
@@ -5253,6 +5248,7 @@ impl ComponentState {
             ));
         }
         let resource = request.resource;
+        refuse_odd_name(&resource).map_err(|why| bus_error("invalid", why))?;
         let action = request.actions[0].clone();
         let response = self.call_bridge(
             guest_bus::capability_request(guest_bus::CapabilityRequest {
@@ -5314,6 +5310,7 @@ impl ComponentState {
         }
         let epoch = self.grants.lock().expect("grant book").epoch();
         let resource = request.resource;
+        refuse_odd_name(&resource).map_err(|why| bus_error("invalid", why))?;
         let action = request.actions[0].clone();
         let line = guest_bus::bridge_envelope_json(
             1,
@@ -5397,6 +5394,7 @@ impl elastos::bus::providers::Host for ComponentState {
                 "resource invoke requires a capability grant".into(),
             ));
         };
+        refuse_odd_name(&request.resource).map_err(|why| bus_error("invalid", why))?;
         let body = json_body(&request.body)?;
         let response = self.call_bridge(guest_bus::invoke_request(guest_bus::InvokeRequest {
             resource: request.resource,
@@ -5671,26 +5669,33 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
     }
 }
 
-fn elastos_backend(resource: &str) -> Option<&str> {
-    let rest = resource.strip_prefix("elastos://")?;
-    let name = rest.split(['/', '?', '#']).next().unwrap_or("");
-    (!name.is_empty()).then_some(name)
+/// An app's names enter here. One that only looks like a name is refused. The
+/// others go on as the app wrote them, because the answers carry that text.
+/// Everything the host decides by a name, it decides by [`one_name`].
+fn refuse_odd_name(resource: &str) -> std::result::Result<(), &'static str> {
+    elastos_common::localhost::canonical_resource_name(resource).map(|_| ())
+}
+
+/// The one spelling to compare a name in.
+fn one_name(resource: &str) -> std::borrow::Cow<'_, str> {
+    elastos_common::localhost::canonicalize_resource_uri(resource)
 }
 
 fn uses_provider_invoke(request: &v2::elastos::bus::types::InvokeRequest) -> bool {
     request.operation != "read"
         || matches!(
-            elastos_backend(&request.resource),
+            elastos_common::localhost::service_name(&request.resource),
             Some("object" | "model" | "inspect")
         )
 }
 
 fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
-    if operation == "submit_agent_plan" && resource == "elastos://inspect/submit_agent_plan" {
+    let resource = one_name(resource);
+    if operation == "submit_agent_plan" && resource == "localhost://inspect/submit_agent_plan" {
         return V2_PLAN_HOST_DEADLINE;
     }
     if operation == "runs_get" {
-        if let Some(rest) = resource.strip_prefix("elastos://model/runs/sha256/") {
+        if let Some(rest) = resource.strip_prefix("localhost://model/runs/sha256/") {
             if !rest.is_empty() && !rest.contains(['/', '?', '#']) {
                 return V2_APPROVAL_DEADLINE;
             }
@@ -6015,6 +6020,12 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
         request: v2::elastos::bus::types::InvokeRequest,
         body: Option<StreamReader<u8>>,
     ) -> std::result::Result<ProviderInvokeOut, V2BusError> {
+        if let Err(why) = refuse_odd_name(&request.resource) {
+            if let Some(mut body) = body {
+                let _ = accessor.with(|mut access| body.close(&mut access));
+            }
+            return Err(V2BusError::Invalid(why.into()));
+        }
         if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
             return port.invoke(accessor, request, body).await;
         }
@@ -11017,6 +11028,8 @@ mod tests {
         let mut request = invoke_request(WORKSPACE, "put");
         request.params = object_of_len(V2_INVOKE_BODY_MAX + 1);
         refuse_unbounded_invoke_request(&request).expect("exact workspace put");
+        request.resource = "localhost://assistant/workspace-v2".into();
+        refuse_unbounded_invoke_request(&request).expect("the same by its new name");
         for (uri, op) in [
             (WORKSPACE, "get"),
             (WORKSPACE, "PUT"),
@@ -11273,6 +11286,20 @@ mod tests {
         );
         let runs = provider_host_deadline("elastos://model/runs/sha256/ab", "runs_get");
         assert_eq!(runs, V2_APPROVAL_DEADLINE);
+        for (name, operation, deadline) in [
+            (
+                "localhost://inspect/submit_agent_plan",
+                "submit_agent_plan",
+                V2_PLAN_HOST_DEADLINE,
+            ),
+            (
+                "localhost://model/runs/sha256/ab",
+                "runs_get",
+                V2_APPROVAL_DEADLINE,
+            ),
+        ] {
+            assert_eq!(provider_host_deadline(name, operation), deadline);
+        }
         assert_eq!(
             provider_host_deadline("elastos://model/other", "runs_get"),
             V2_HOST_DEADLINE
@@ -11890,18 +11917,19 @@ mod tests {
 
     #[test]
     fn a_read_of_object_model_or_inspect_uses_provider_invoke() {
-        assert!(uses_provider_invoke(&invoke_request(
-            "elastos://object/read",
-            "read"
-        )));
-        assert!(uses_provider_invoke(&invoke_request(
-            "elastos://model/runs/sha256/ab",
-            "read"
-        )));
-        assert!(uses_provider_invoke(&invoke_request(
-            "elastos://inspect/submit_agent_plan",
-            "read"
-        )));
+        for scheme in ["elastos", "localhost"] {
+            for path in [
+                "object/read",
+                "model/runs/sha256/ab",
+                "inspect/submit_agent_plan",
+            ] {
+                let name = format!("{scheme}://{path}");
+                assert!(
+                    uses_provider_invoke(&invoke_request(&name, "read")),
+                    "{name}"
+                );
+            }
+        }
         assert!(!uses_provider_invoke(&invoke_request(
             "localhost://Users/self/Documents/note.bin",
             "read"

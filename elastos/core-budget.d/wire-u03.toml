@@ -1,0 +1,2 @@
+delta = 31
+reason = "WIRE-U03 NS-1 canonicalizes local services in ResourceId::normalize and dispatches localhost://<service> in ProviderRegistry::route_with_options and registration_for_uri."

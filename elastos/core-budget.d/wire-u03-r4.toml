@@ -1,0 +1,2 @@
+delta = 4
+reason = "WIRE-U03 shares token path segments with request policy and restores Home root listing, namespace lookup and file grant delegation."

@@ -13046,7 +13046,7 @@ pub(crate) mod tests {
         })
         .await
         .expect("a request inside the asks reaches the shell");
-        assert_eq!(pending.resource.as_str(), probe);
+        assert_eq!(pending.resource.as_str(), "localhost://test/bus/probe");
         assert_eq!(pending.action, elastos_runtime::capability::Action::Read);
         assert!(provider.requests.lock().await.is_empty(), "no grant yet");
         let capsule_id = pending.session_id.as_str().to_string();
@@ -13513,7 +13513,7 @@ pub(crate) mod tests {
         })
         .await
         .expect("a request inside the asks reaches the shell");
-        assert_eq!(pending.resource.as_str(), probe);
+        assert_eq!(pending.resource.as_str(), "localhost://test/bus/probe");
         assert_eq!(pending.action, elastos_runtime::capability::Action::Read);
         let token = capability_manager.grant(
             pending.session_id.as_str(),
@@ -13625,7 +13625,7 @@ pub(crate) mod tests {
         .await
         .expect("component must create a pending capability request");
 
-        assert_eq!(pending.resource.as_str(), "elastos://test/bus/probe");
+        assert_eq!(pending.resource.as_str(), "localhost://test/bus/probe");
         assert_eq!(pending.action, elastos_runtime::capability::Action::Read);
         assert_eq!(pending.reason, "verify the Component-to-Bus authority path");
         assert!(pending.session_id.as_str().starts_with("component-"));
@@ -13659,7 +13659,7 @@ pub(crate) mod tests {
         assert!(events.iter().any(|event| matches!(
             event,
             AuditEvent::CapabilityRequested { resource, .. }
-                if resource == "elastos://test/bus/probe"
+                if resource == "localhost://test/bus/probe"
         )));
         assert!(events.iter().any(|event| matches!(
             event,

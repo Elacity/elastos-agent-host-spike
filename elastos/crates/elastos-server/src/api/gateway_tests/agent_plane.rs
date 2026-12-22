@@ -2140,6 +2140,63 @@ async fn a_plane_refusal_signs_that_the_grant_was_not_given() {
 }
 
 #[tokio::test]
+async fn ns1_agent_owner_approves_service_requests_in_inbox() {
+    use elastos_runtime::capability::{Action, ResourceId};
+    let home = Home::open();
+    let dir = home._temp.path().join("probe");
+    let agent = home.create_agent("Notes", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let session = home.launch(&agent, &dir).await;
+    let token = inbox_token(&home.data, &home.owner, &home.proof);
+    let (store, _, _) = crate::api::agent_plane::plane_runtime(&home.data)
+        .unwrap()
+        .instance_authority_plane()
+        .unwrap();
+    for (resource, action) in [
+        ("localhost://model/offers", Action::Read),
+        ("localhost://did/get_did", Action::Execute),
+    ] {
+        let req = store
+            .create_request_with_reason(
+                elastos_runtime::session::SessionId::from_string(&session),
+                ResourceId::new(resource),
+                action,
+                "check service".into(),
+            )
+            .await;
+        let cards = super::super::gateway_inbox::inbox_request_entries_for_test(
+            &home.data,
+            &home.owner,
+            Some(&home.proof),
+            crate::auth::PrincipalKind::Human,
+        )
+        .await;
+        assert!(cards.iter().any(|(id, _, body)| id
+            == &format!("capability-request:agent:{}", req.id)
+            && body.contains(resource)));
+        let (status, body) = http_approve(&gateway.addr, &token, req.id.as_str()).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(usable_grant(&home.data, req.id.as_str()).await);
+    }
+    let refused = store
+        .create_request_with_reason(
+            elastos_runtime::session::SessionId::from_string(&session),
+            ResourceId::new("localhost://wallet/accounts"),
+            Action::Read,
+            "check refusal".into(),
+        )
+        .await;
+    let (status, body) = http_approve(&gateway.addr, &token, refused.id.as_str()).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("Only read access to Wallet status can be granted here."),
+        "{body}"
+    );
+    assert!(!usable_grant(&home.data, refused.id.as_str()).await);
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
 async fn two_inbox_approvals_mint_one_grant() {
     let home = Home::open();
     let dir = home._temp.path().join("probe");

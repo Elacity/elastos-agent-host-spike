@@ -74,8 +74,10 @@ fn strings_with_scheme(value: &Value, schemes: &[String]) -> bool {
 fn manifest_inventory() -> (usize, BTreeSet<String>) {
     let mut paths = Vec::new();
     walk(&repo(), "capsule.json", &mut paths);
-    let schemes =
-        [parts(&["n", "et"]), parts(&["ex", "it"])].map(|name| format!("elastos://{name}/"));
+    // A local service has two spellings. Both name it.
+    let schemes = [parts(&["n", "et"]), parts(&["ex", "it"])]
+        .map(|name| ["elastos", "localhost"].map(|scheme| format!("{scheme}://{name}/")))
+        .concat();
     let mut naming = BTreeSet::new();
     let mut providers = BTreeSet::new();
     for path in &paths {

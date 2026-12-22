@@ -8,12 +8,12 @@
   "type": "microvm",
   "entrypoint": "rootfs.ext4",
   "icon": "icons",
-  "provides": "elastos://model/*",
+  "provides": "localhost://model/*",
   "authority": {
     "reason": "Runtime mediates authorization while the provider owns backend selection, credentials, offer configuration, and durable run lifecycle/state.",
     "capabilities": [
       {
-        "resource": "elastos://model/*",
+        "resource": "localhost://model/*",
         "actions": ["read", "execute"],
         "operations": ["offers_list", "runs_create", "runs_get", "runs_events", "runs_cancel"]
       }
@@ -72,7 +72,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://model/*",
+          "resource": "localhost://model/*",
           "operation": "offers_list"
         },
         {
@@ -81,7 +81,7 @@
           "risk": "privileged",
           "approval": "runtime_policy",
           "audit": "full",
-          "resource": "elastos://model/*",
+          "resource": "localhost://model/*",
           "operation": "runs_create"
         },
         {
@@ -90,7 +90,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://model/*",
+          "resource": "localhost://model/*",
           "operation": "runs_get"
         },
         {
@@ -99,7 +99,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://model/*",
+          "resource": "localhost://model/*",
           "operation": "runs_events"
         },
         {
@@ -108,7 +108,7 @@
           "risk": "privileged",
           "approval": "runtime_policy",
           "audit": "full",
-          "resource": "elastos://model/*",
+          "resource": "localhost://model/*",
           "operation": "runs_cancel"
         }
       ]

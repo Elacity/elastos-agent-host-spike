@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "open_viewer"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "read_viewer"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://object/*",
+          "resource": "localhost://object/*",
           "operation": "close_viewer"
         }
       ]

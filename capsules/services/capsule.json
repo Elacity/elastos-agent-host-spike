@@ -25,7 +25,7 @@
           "risk": "read",
           "approval": "runtime_policy",
           "audit": "summary",
-          "resource": "elastos://services/offers",
+          "resource": "localhost://services/offers",
           "operation": "list"
         },
         {
@@ -34,7 +34,7 @@
           "risk": "write",
           "approval": "runtime_policy",
           "audit": "event",
-          "resource": "elastos://browser/exit",
+          "resource": "localhost://browser/exit",
           "operation": "select"
         },
         {
@@ -43,7 +43,7 @@
           "risk": "privileged",
           "approval": "user",
           "audit": "full",
-          "resource": "elastos://services/offers",
+          "resource": "localhost://services/offers",
           "operation": "request"
         }
       ]

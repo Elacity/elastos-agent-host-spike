@@ -10137,7 +10137,7 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|event| event.event_type == "component.invoke.completed")
             .filter(|event| event.principal_id.as_deref() == Some(agent.as_str()))
-            .filter(|event| event.reason.contains("elastos://model/offers/sha256/"))
+            .filter(|event| event.reason.contains("localhost://model/offers/sha256/"))
             .collect();
         assert_eq!(run_events.len(), 2, "both creates reached the bridge");
         assert_eq!(

@@ -3387,7 +3387,8 @@ fn sanitize_artifact_output(
                     "object output missing uri",
                 )
             })?;
-            validate_artifact_uri(uri, "elastos://object/")?;
+            let uri = elastos_common::localhost::canonicalize_resource_uri(uri);
+            validate_artifact_uri(&uri, "localhost://object/")?;
         }
         RUN_OUTPUT_CONTENT_SCHEMA => {
             let uri = object.get("uri").and_then(Value::as_str).ok_or_else(|| {

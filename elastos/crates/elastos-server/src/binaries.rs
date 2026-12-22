@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use elastos_common::{CapsuleManifest, ProviderAuthority};
+use elastos_common::{localhost::canonicalize_resource_uri, CapsuleManifest, ProviderAuthority};
 use elastos_runtime::provider::CheckedExecutable;
 
 use crate::{setup, sources::default_data_dir};
@@ -441,7 +441,9 @@ impl AdmittedProvider {
         let runtime = row.component.provider_runtime.as_ref().ok_or_else(|| {
             anyhow::anyhow!("component '{}' is missing provider runtime metadata", key)
         })?;
-        if manifest.provides.as_deref() != Some(runtime.provides.as_str()) {
+        if manifest.provides.as_deref().map(canonicalize_resource_uri)
+            != Some(canonicalize_resource_uri(&runtime.provides))
+        {
             anyhow::bail!(
                 "cannot admit '{}': manifest provides {:?}, the row provides '{}'",
                 key,
@@ -1150,6 +1152,22 @@ ns['main']()
         let value = body();
         let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
         (value, text)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ns1_native_admission_accepts_only_the_same_service_across_upgrade() {
+        let (_temp, data) = helper_home("object-provider", "elastos://object/*");
+        let admitted =
+            AdmittedProvider::admit_with_bin_dir(&data, "object-provider", None, &BTreeMap::new());
+        assert!(admitted.unwrap().is_some());
+        let key = "did-provider";
+        let (_temp, data) = helper_home(key, "localhost://did/*");
+        write_manifest(&data, key, key, "elastos://did/*");
+        assert!(admit(&data, &BTreeMap::new()).unwrap().is_some());
+        write_manifest(&data, key, key, "elastos://did/other");
+        let error = admit(&data, &BTreeMap::new()).err().expect("refused");
+        assert_eq!(error.to_string(), "cannot admit 'did-provider': manifest provides Some(\"elastos://did/other\"), the row provides 'localhost://did/*'");
     }
 
     #[cfg(unix)]

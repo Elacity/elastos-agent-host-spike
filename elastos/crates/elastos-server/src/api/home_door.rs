@@ -1101,6 +1101,33 @@ mod tests {
         answer["code"].as_str().unwrap_or("none")
     }
 
+    /// A request's name is brought to its one spelling before it is stored,
+    /// and this file compares the exact text. So every name written here must
+    /// come through unchanged. The names are read from this file, so a new
+    /// one is judged too: a missing entry in `ELASTOS_NETWORK_NAMES` turns it
+    /// into a `localhost://` name and fails here.
+    #[test]
+    fn every_name_of_the_door_keeps_its_spelling() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/home_door.rs");
+        let source = std::fs::read_to_string(file).unwrap();
+        let (product, _) = source.split_once("\nmod tests {").unwrap();
+        let mut names: Vec<&str> = (product.split("\"elastos://").skip(1))
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert!(names.len() >= 3, "{names:?}");
+        let calls = [message(&[]), next_event()];
+        for (resource, _) in calls.iter().map(HomeCall::right) {
+            let name = resource.strip_prefix("elastos://").unwrap();
+            assert!(names.contains(&name), "{resource} is not written here");
+        }
+        names.sort_unstable();
+        for name in names {
+            let uri = format!("elastos://{name}");
+            let kept = elastos_common::localhost::canonicalize_resource_uri(&uri);
+            assert_eq!(kept, uri, "add this name to ELASTOS_NETWORK_NAMES");
+        }
+    }
+
     /// Nothing is allowed until the person approves it, and then only what
     /// the card named, for that launch. The person comes from the record.
     #[tokio::test]

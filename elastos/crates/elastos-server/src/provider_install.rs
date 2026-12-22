@@ -3,6 +3,7 @@
 use crate::auth_state_files as custody;
 use crate::bundle_admission::BundleAuthoritySurface;
 use anyhow::Context;
+use elastos_common::localhost::canonicalize_resource_uri;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -276,9 +277,12 @@ fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
         .iter()
         .filter_map(|ask| {
             let (resource, actions) = ask.strip_suffix(')')?.rsplit_once(" (")?;
+            // The approved text keeps the spelling it was signed with. A new
+            // spelling of the same name asks for nothing new.
+            let name = canonicalize_resource_uri(resource);
             let prior = old.asks.iter().find_map(|ask| {
                 let (r, a) = ask.strip_suffix(')')?.rsplit_once(" (")?;
-                (r == resource).then_some(a)
+                (canonicalize_resource_uri(r) == name).then_some(a)
             });
             let added: Vec<_> = actions
                 .split(", ")
@@ -790,6 +794,14 @@ mod tests {
         assert!(added_asks(&new, &old).asks.is_empty());
         new.asks = vec!["elastos://photos/* (delete, read)".into()];
         assert_eq!(added_asks(&new, &old).asks, ["elastos://photos/* (delete)"]);
+        // Another spelling of an approved name is not a new ask.
+        new.asks = vec!["localhost://photos/* (read, write)".into()];
+        assert!(added_asks(&new, &old).asks.is_empty());
+        new.asks = vec!["localhost://photos/* (delete)".into()];
+        assert_eq!(
+            added_asks(&new, &old).asks,
+            ["localhost://photos/* (delete)"]
+        );
         let mut old = surface();
         old.authority.as_mut().unwrap().rights =
             serde_json::from_value(serde_json::json!([{"id":"storage", "rules":["read"]}]))

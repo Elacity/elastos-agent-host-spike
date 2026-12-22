@@ -826,6 +826,12 @@ async fn answer(
     bytes: Vec<u8>,
     input: ReadHold,
 ) -> Finished {
+    // The worker refuses such a name before it asks. Home does not count on it.
+    if let Ask::MayInvoke { resource, .. } | Ask::Invoke { resource, .. } = &ask {
+        if let Err(why) = refuse_odd_name(resource) {
+            return (refused(V2BusError::Invalid(why.into())), Vec::new(), None);
+        }
+    }
     let result = match ask {
         Ask::Line {} => line(state, share, bytes).await,
         Ask::Request {

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use elastos_common::localhost::canonicalize_resource_uri as one_name;
 use elastos_common::CapsuleManifest;
 use elastos_compute::providers::ComponentProvider;
 use elastos_compute::ComputeProvider;
@@ -111,18 +112,29 @@ impl Bridge {
         let action = request["action"].as_str().unwrap_or_default().to_string();
         // The Runtime answers a launch name itself, at once. Unless the bridge
         // plays a content launch, the answer is the one it gives with none.
-        if resource.starts_with("elastos://launch/") && !self.launch {
+        if one_name(&resource).starts_with("localhost://launch/") && !self.launch {
             return error(
                 "not_found",
                 "no content launch binds this name for this capsule",
             );
         }
-        if !self.allowed.contains(&(resource.clone(), action.clone())) {
+        // As the Runtime does: either spelling of a name is the same name.
+        let named = |(name, act): &(String, String)| {
+            one_name(name) == one_name(&resource) && *act == action
+        };
+        if !self.allowed.iter().any(named) {
             return error("denied", &format!("no {action} grant for {resource}"));
         }
         let token = format!("token-{}", self.issued.len() + 1);
         self.issued.insert(token.clone(), (resource, action));
         json!({ "type": "capability_token", "token": token })
+    }
+
+    fn object(&self, uri: &str) -> Option<&Vec<u8>> {
+        let mut objects = self.objects.iter();
+        objects
+            .find(|(name, _)| one_name(name) == one_name(uri))
+            .map(|(_, bytes)| bytes)
     }
 
     pub fn invoke(&mut self, request: &Value) -> Value {
@@ -156,7 +168,7 @@ impl Bridge {
             if !only_path {
                 json!({ "status": "error", "code": "invalid_request", "message": "digest takes only path" })
             } else {
-                match self.objects.get(&uri) {
+                match self.object(&uri) {
                     None => {
                         json!({ "status": "error", "code": "read_failed", "message": "not found" })
                     }
@@ -176,7 +188,7 @@ impl Bridge {
         } else if let Some(message) = self.provider_errors.get(&uri) {
             json!({ "status": "error", "code": "read_failed", "message": message })
         } else if action == "read" {
-            match self.objects.get(&uri) {
+            match self.object(&uri) {
                 None => json!({ "status": "error", "code": "read_failed", "message": "not found" }),
                 Some(bytes) => {
                     // resource_bridge.rs:594-604
@@ -206,8 +218,9 @@ impl Bridge {
 /// A grant covers its own name and, on a content launch, a launch pattern
 /// ending in `*` covers the names under it.
 fn covers(granted: &str, uri: &str) -> bool {
+    let (granted, uri) = (one_name(granted), one_name(uri));
     granted == uri
-        || granted.starts_with("elastos://launch/")
+        || granted.starts_with("localhost://launch/")
             && granted
                 .strip_suffix('*')
                 .is_some_and(|prefix| uri.starts_with(prefix))

@@ -102,10 +102,8 @@ impl CatalogInspectSource {
     fn provided_scheme(manifest: &CapsuleManifest) -> Option<String> {
         manifest
             .provides
-            .as_ref()?
-            .strip_prefix("elastos://")
-            .and_then(|rest| rest.split('/').next())
-            .filter(|value| !value.is_empty())
+            .as_deref()
+            .and_then(elastos_common::localhost::service_name)
             .map(str::to_string)
     }
 
@@ -158,11 +156,10 @@ impl CatalogInspectSource {
             .unwrap_or(false);
         let fallback = if is_running { "running" } else { "installed" };
         let status = if manifest.name == "localhost-provider"
-            || manifest
-                .provides
-                .as_deref()
-                .is_some_and(|provides| provides.starts_with("localhost://"))
-        {
+            || manifest.provides.as_deref().is_some_and(|provides| {
+                provides.starts_with("localhost://")
+                    && elastos_common::localhost::service_name(provides).is_none()
+            }) {
             match self.registry.upgrade() {
                 Some(_) => localhost_provider_status(&self.data_dir, "localhost", fallback),
                 None => fallback.to_string(),
