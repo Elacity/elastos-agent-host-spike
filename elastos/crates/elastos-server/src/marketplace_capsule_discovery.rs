@@ -63,15 +63,35 @@ pub(crate) fn sign_capsule_announcement(
     verify_capsule_announcement(&signed)?;
     Ok(signed)
 }
+/// A notice counts for a day. Two Homes' clocks may differ by a few minutes.
+fn is_current(published_at: u64) -> bool {
+    let now = now_ts();
+    published_at <= now.saturating_add(300) && now < published_at.saturating_add(86400)
+}
 pub fn verify_capsule_announcement(n: &CapsuleAnnouncementV1) -> Result<()> {
+    verify_notice(n)?;
+    ensure!(is_current(n.payload.published_at), "invalid_announcement");
+    Ok(())
+}
+/// Sign one of this Home's own notices again with today's date.
+pub(crate) fn renew_notice(
+    key: &publisher_key::PublisherKey,
+    n: CapsuleAnnouncementV1,
+) -> Result<CapsuleAnnouncementV1> {
+    verify_notice(&n)?;
+    ensure!(n.payload.publisher_did == key.did(), "invalid_announcement");
+    let mut payload = n.payload;
+    payload.published_at = now_ts();
+    sign_capsule_announcement(key, payload)
+}
+/// Everything about a notice except its age.
+fn verify_notice(n: &CapsuleAnnouncementV1) -> Result<()> {
     let p = &n.payload;
     let key = crypto::decode_did_key(&p.publisher_did)
         .map_err(|_| anyhow::anyhow!("invalid_announcement"))?;
-    let now = now_ts();
     ensure!(
         p.schema == SCHEMA
             && p.published_at > 0
-            && (p.published_at..p.published_at.saturating_add(86400)).contains(&now)
             && !p.name.is_empty()
             && p.name.len() <= 128
             && p.version.len() <= 64
@@ -95,11 +115,7 @@ pub fn verify_capsule_announcement(n: &CapsuleAnnouncementV1) -> Result<()> {
 pub(crate) struct MarketplaceCapsuleDiscovery(Vec<CapsuleAnnouncementV1>);
 impl MarketplaceCapsuleDiscovery {
     pub fn entries(&mut self) -> &[CapsuleAnnouncementV1] {
-        let now = now_ts();
-        self.0.retain(|n| {
-            now.checked_sub(n.payload.published_at)
-                .is_some_and(|age| age < 86400)
-        });
+        self.0.retain(|n| is_current(n.payload.published_at));
         &self.0
     }
     pub fn receive(&mut self, text: &str) -> Result<()> {
@@ -151,6 +167,27 @@ fn marketplace_limits_signed_discovery() -> Result<()> {
         cache.receive(&signed(i)?)?;
     }
     let ninth = signed(8)?;
+    // A publisher's clock may run ahead. A day-old notice is renewed, not lost.
+    let mut early = cache.0[0].clone().payload;
+    early.published_at = now_ts() + 60;
+    let early = serde_json::to_string(&sign_capsule_announcement(&key, early)?)?;
+    MarketplaceCapsuleDiscovery::default().receive(&early)?;
+    let mut old = cache.0[0].clone().payload;
+    old.published_at = now_ts() - 86400;
+    let bytes = serde_json::to_vec(&json!(old))?;
+    let (signature, _) = crypto::domain_separated_sign(key.signing_key(), DOMAIN, &bytes);
+    let old = CapsuleAnnouncementV1 {
+        payload: old,
+        signature,
+    };
+    assert_eq!(
+        code(verify_capsule_announcement(&old)),
+        "invalid_announcement"
+    );
+    verify_capsule_announcement(&renew_notice(&key, old.clone())?)?;
+    let other = tempfile::tempdir()?;
+    let other = publisher_key::open_publisher_key(other.path())?;
+    assert!(renew_notice(&other, old).is_err());
     assert_eq!(code(cache.receive(&ninth)), "discovery_full");
     let mut other = cache.0[0].clone();
     other.payload.publisher_did = "other".into();

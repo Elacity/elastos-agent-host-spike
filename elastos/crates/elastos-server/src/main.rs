@@ -1663,7 +1663,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             bundle,
         } => {
             if let (true, Some(key)) = (bundle, key) {
-                return capsule_publish_cmd::signed(path, key, provider).await;
+                return capsule_publish_cmd::signed(path, key, provider);
             }
             return capsule_publish_cmd::run_publish(path).await;
         }

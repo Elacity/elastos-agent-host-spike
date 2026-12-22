@@ -55,9 +55,11 @@ pub(crate) fn preview(
     }
     Ok(listing)
 }
-pub async fn publish_signed_third_party_bundle(
+/// Sign and store an app this Home offers. A running Home announces what is
+/// stored here, so this is also the whole of the command-line publish.
+pub fn publish_signed_third_party_bundle(
     home: &Path,
-    endpoint: &iroh::Endpoint,
+    holder: String,
     folder: &Path,
     provider: Option<&Path>,
 ) -> Result<CapsuleAnnouncementV1> {
@@ -68,7 +70,6 @@ pub async fn publish_signed_third_party_bundle(
     let sk = key.signing_key();
     let signature =
         crate::crypto::domain_separated_sign(sk, BUNDLE_SIGNATURE_DOMAIN, cid.as_bytes()).0;
-    let holder = carrier::public_key_to_did(&endpoint.id())?;
     let now = crate::auth::now_ts();
     let listing = preview(&app, service.as_ref(), key.did(), holder, now, signature)?;
     let notice = sign_capsule_announcement(&key, listing)?;
@@ -100,6 +101,5 @@ pub async fn publish_signed_third_party_bundle(
     }
     let path = root.join(format!("{cid}.notice"));
     crate::auth_state_files::write_secret_bytes_atomic(&path, &serde_json::to_vec(&notice)?)?;
-    carrier::announce_capsule(endpoint, &notice).await?;
     Ok(notice)
 }

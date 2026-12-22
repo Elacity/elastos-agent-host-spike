@@ -2683,7 +2683,7 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     let refusal = call(&buyer, "/install", published.clone(), 409).await?;
     assert_eq!(refusal["code"], "publisher_trust_required");
     let auth = b.join("ElastOS/System/Auth");
-    let ledger = auth.join("installed-capsules.json");
+    let ledger = auth.join("installed-apps.json");
     assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
     let key = crate::publisher_key::open_publisher_key(a)?;
     let (did, fp) = (key.did(), key.fingerprint());
@@ -2719,19 +2719,43 @@ async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result
     }
     assert!(!b.join("capsules/by-cid").exists());
     assert!(!ledger.exists() && !auth.join("provider-install-grants.json").exists());
-    let full: BTreeMap<_, _> = (0..128).map(|i| (i.to_string(), json!({}))).collect();
-    fs::write(&ledger, serde_json::to_vec(&full)?)?;
+    let listed = |name: String| {
+        serde_json::from_value::<crate::app_install::InstalledAppRecord>(json!({
+            "publisher_did":did, "app_name":name, "active_cid":cid, "active_version":"0.0.1",
+            "approved_asks":[], "previous_cid":null, "pending_update":null, "updated_at":1}))
+    };
+    for i in 0..128 {
+        crate::app_install::restore_installed_app(b, listed(format!("app-{i}"))?)?;
+    }
     let over = call(&buyer, "/install", published.clone(), 400).await?;
     assert_eq!(over["code"], "install_store_full");
     assert!(!b.join("capsules/by-cid").exists());
-    fs::write(&ledger, b"{}")?;
-    call(&buyer, "/install", published, 200).await?;
+    fs::remove_file(&ledger)?;
+    let row = call(&buyer, "/install", published, 200).await?;
+    assert_eq!(row["active_cid"], cid);
     for id in [&pin, &cid] {
         assert!(b.join("capsules/by-cid").join(id).is_dir());
     }
     assert_eq!(crate::provider_install::pending(b)?[0].bundle_cid, pin);
-    assert!(fs::read_to_string(ledger)?.contains(&cid));
-    assert_eq!(fs::read(b.join("components.json"))?, components);
+    // One list holds the app, the one Home launches, updates and removes from.
+    assert!(!auth.join("installed-capsules.json").exists());
+    let apps = crate::app_install::list_installed_apps(b)?;
+    assert_eq!((apps.len(), &apps[0].active_cid), (1, &cid));
+    // The helper goes with the only app that uses it, and not before.
+    assert_eq!(
+        crate::app_install::unshared_services(b, &apps[0])?,
+        [pin.clone()]
+    );
+    let mut twin = apps[0].clone();
+    twin.app_name = "twin".into();
+    crate::app_install::restore_installed_app(b, twin)?;
+    assert!(crate::app_install::unshared_services(b, &apps[0])?.is_empty());
+    crate::app_install::take_installed_app(b, did, "twin")?;
+    let owner = "person:local:owner";
+    gateway_home_runtime::remove_home_app(b, owner, did, &apps[0].app_name, false).await?;
+    assert!(crate::provider_install::pending(b)?.is_empty());
+    assert!(!b.join("capsules/by-cid").join(&pin).exists());
+    assert!(crate::app_install::list_installed_apps(b)?.is_empty());
     let final_rows = call(&buyer, "", Value::Null, 200).await?;
     assert_eq!(final_rows["capsules"].as_array().unwrap().len(), 1);
     assert_eq!(final_rows["capsules"][0]["trust_state"], "trusted");

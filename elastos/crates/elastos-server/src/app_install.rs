@@ -175,6 +175,54 @@ pub(crate) fn active_version(
         .map(|app| app.active_cid))
 }
 
+/// Whether the list has a place for this app, or already holds it.
+pub(crate) fn room_for(data_dir: &Path, publisher_did: &str, app_name: &str) -> Result<()> {
+    let apps = list_installed_apps(data_dir)?;
+    let listed = apps
+        .iter()
+        .any(|app| app.publisher_did == publisher_did && app.app_name == app_name);
+    ensure!(
+        listed || apps.len() < MAX_INSTALLED_APPS,
+        "install_store_full"
+    );
+    Ok(())
+}
+
+/// The helper services one app's bundles pin. A pin can also be another app,
+/// and that one is never counted: it may be installed in its own right.
+fn helper_services(dir: &Path, app: &InstalledAppRecord) -> Result<BTreeSet<String>> {
+    use crate::bundle_admission::{admit_staged_provider, bundle_slot, pinned_provider_cids};
+    let mut services = BTreeSet::new();
+    for cid in std::iter::once(&app.active_cid).chain(&app.previous_cid) {
+        let slot = bundle_slot(dir, &cid.parse()?);
+        if !slot.try_exists()? {
+            continue;
+        }
+        for pin in pinned_provider_cids(&crate::stage_cmd::staged_bundle(&slot)?)? {
+            let slot = bundle_slot(dir, &pin.parse()?);
+            if slot.try_exists()?
+                && admit_staged_provider(&crate::stage_cmd::staged_bundle(&slot)?)?.is_some()
+            {
+                services.insert(pin);
+            }
+        }
+    }
+    Ok(services)
+}
+
+/// The helper services only this app uses. They go when the app is removed.
+pub(crate) fn unshared_services(dir: &Path, app: &InstalledAppRecord) -> Result<Vec<String>> {
+    let mut services = helper_services(dir, app)?;
+    for other in list_installed_apps(dir)? {
+        if other.publisher_did != app.publisher_did || other.app_name != app.app_name {
+            for shared in helper_services(dir, &other)? {
+                services.remove(&shared);
+            }
+        }
+    }
+    Ok(services.into_iter().collect())
+}
+
 /// Who moves an app to a bundle, which decides what the ledger may do with it.
 #[derive(Clone, Copy, PartialEq)]
 enum Request {

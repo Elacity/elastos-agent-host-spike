@@ -548,10 +548,17 @@ async fn idle_io<T>(future: impl std::future::Future<Output = std::io::Result<T>
         .map_err(Into::into)
 }
 
-// Replay only signed notices whose app is still in the bounded publication index.
+// Announce again only this Home's own signed notices whose app is still in the
+// bounded publication index, dated today so they are not dropped as old.
 pub(super) fn restore(home: &Path) -> Vec<super::CapsuleAnnouncementV1> {
     use crate::marketplace_capsule_discovery::*;
     let Ok(store) = PublishedCapsuleStore::load(home) else {
+        return vec![];
+    };
+    if store.cids.is_empty() {
+        return vec![];
+    }
+    let Ok(key) = crate::publisher_key::open_publisher_key(home) else {
         return vec![];
     };
     let read = |id: String| {
@@ -559,7 +566,7 @@ pub(super) fn restore(home: &Path) -> Vec<super::CapsuleAnnouncementV1> {
         let file = open_local(&path, LocalOpen::Pinned).ok()?;
         let bytes = read_limited(file, 65536, "announcement").ok()?;
         let n: CapsuleAnnouncementV1 = serde_json::from_slice(&bytes).ok()?;
-        (n.payload.bundle_cid == id && verify_capsule_announcement(&n).is_ok()).then_some(n)
+        (n.payload.bundle_cid == id).then(|| renew_notice(&key, n).ok())?
     };
     store.cids.into_iter().filter_map(read).collect()
 }

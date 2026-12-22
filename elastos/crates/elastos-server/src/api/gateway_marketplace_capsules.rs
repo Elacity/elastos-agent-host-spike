@@ -32,7 +32,11 @@ pub(super) async fn capsules(
             let root = home.join("marketplace-drafts");
             anyhow::ensure!(root.symlink_metadata()?.is_dir(), "invalid_draft");
             let provider = (draft["provider"] == true).then(|| root.join("provider"));
-            let n = publish_signed_third_party_bundle(home, ep, &root.join("app"), provider.as_deref()).await?;
+            let n = publish_signed_third_party_bundle(home, carrier::public_key_to_did(&ep.id())?, &root.join("app"), provider.as_deref())?;
+            // Stored either way. The next regular announcement carries it too.
+            if let Err(error) = carrier::announce_capsule(ep, &n).await {
+                tracing::warn!(%error, "The published app will be announced later");
+            }
             return Ok((StatusCode::OK, json!(n)));
         }
         let storage = elastos_storage::providers::LocalFSProvider::new(home).await?;
@@ -42,7 +46,8 @@ pub(super) async fn capsules(
             let notice = serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("invalid_announcement"))?;
             return Ok(match install_discovered_capsule(&runtime, ep, home, &notice).await? {
                 InstallOutcome::PublisherTrustRequired { publisher_did, fingerprint, human_summary } => (StatusCode::CONFLICT, json!({"code":"publisher_trust_required","publisher_did":publisher_did,"fingerprint":fingerprint,"human_summary":human_summary})),
-                InstallOutcome::Installed(v) => (StatusCode::OK, v),
+                InstallOutcome::PermissionsWaiting => (StatusCode::CONFLICT, json!({"code":"app_update_pending"})),
+                InstallOutcome::Installed(app) => (StatusCode::OK, json!(app)),
             });
         }
         let rows = carrier::market(ep).await?.0.lock().await.entries().to_vec();
@@ -54,7 +59,7 @@ pub(super) async fn capsules(
         Ok((status, v)) => (status, Json(v)).into_response(),
         Err(e) => {
             let code = e.to_string();
-            let codes = "announcement_manifest_mismatch resident_name_reserved install_store_full provider_pin_mismatch invalid_announcement app_requires_bus_v2 invalid_draft published_slot_mismatch publisher_mismatch";
+            let codes = "announcement_manifest_mismatch resident_name_reserved install_store_full app_cannot_open provider_pin_mismatch invalid_announcement app_requires_bus_v2 invalid_draft published_slot_mismatch publisher_mismatch";
             let safe = codes
                 .split_whitespace()
                 .find(|&c| c == code)

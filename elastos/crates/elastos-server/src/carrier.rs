@@ -1621,12 +1621,26 @@ async fn join_gossip_topic_direct(
     let receiver_task = tokio::spawn(async move {
         if let Some((service, home)) = market {
             let mut rx = iroh_receiver;
-            while let Some(event) = rx.next().await {
-                if let Ok(iroh_gossip::api::Event::Received(msg)) = &event {
+            // Announce again now and then: a notice ends after a day, and one
+            // published from the command line has not been sent yet.
+            let mut again = tokio::time::interval(Duration::from_secs(900));
+            again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let event = tokio::select! {
+                    event = rx.next() => match event {
+                        Some(event) => Some(event),
+                        None => break,
+                    },
+                    _ = again.tick() => None,
+                };
+                if let Some(Ok(iroh_gossip::api::Event::Received(msg))) = &event {
                     if let Ok(frame) = serde_json::from_slice::<GossipMessage>(&msg.content) {
                         let _ = service.0.lock().await.receive(&frame.content);
                     }
-                } else if matches!(event, Ok(iroh_gossip::api::Event::NeighborUp(_))) {
+                } else if matches!(
+                    event,
+                    None | Some(Ok(iroh_gossip::api::Event::NeighborUp(_)))
+                ) {
                     for n in bundle_transfer::restore(&home) {
                         if let Ok(data) = notice_frame(&n) {
                             let _ = service.1.broadcast(data).await;
@@ -2509,7 +2523,18 @@ async fn start_carrier_node_with_network(
         state.community_hub = community_hub;
         state.relay_lookups = Some(policy);
         state.publication_root = data_dir.clone();
-        join_gossip_topic(&mut state, TOPIC).await?;
+        // Homes that never added each other meet through the Community peers.
+        let mut peers = state.bootstrap_peers.clone();
+        for id in community_bootstrap_node_ids {
+            if let Ok(id) = id.parse::<iroh::EndpointId>() {
+                if id != endpoint.id() && !peers.contains(&id) {
+                    peers.push(id);
+                }
+            }
+        }
+        if let Err(error) = join_gossip_topic_direct(&mut state, TOPIC, peers).await {
+            warn!("carrier: published apps cannot be announced or found: {error:#}");
+        }
         state.gossip_handler.clone()
     };
 

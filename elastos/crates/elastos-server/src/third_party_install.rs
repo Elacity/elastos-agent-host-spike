@@ -1,45 +1,23 @@
 use crate::{
-    auth_state_files as custody, carrier, host_lock::FileLock, marketplace_capsule_discovery::*,
-    runtime::Runtime, stage_cmd,
+    app_install::{self, InstalledAppRecord},
+    carrier,
+    marketplace_capsule_discovery::*,
+    runtime::Runtime,
+    stage_cmd,
 };
 use anyhow::{ensure, Context, Result};
+use elastos_compute::providers::ComponentProvider;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-struct InstalledCapsulesStore(PathBuf, BTreeMap<String, Value>, FileLock);
-impl InstalledCapsulesStore {
-    fn open(home: &Path) -> Result<Self> {
-        let dir = home.join("ElastOS/System/Auth");
-        custody::ensure_regular_auth_parent(home, &dir)?;
-        let file = dir.join("installed-capsules.json");
-        // Nonblocking ledger lock first, then staging's provider lifecycle lock. Fetch before both.
-        let path = file.with_extension("json.lock");
-        let lock =
-            FileLock::try_exclusive(custody::open_regular_lock_file(&path, "installed apps")?)?;
-        let rows: BTreeMap<String, Value> = if file.try_exists()? {
-            let meta = file.symlink_metadata()?;
-            let regular = meta.is_file() && meta.len() <= 10_000_000;
-            ensure!(regular, "invalid_install_store");
-            serde_json::from_reader(std::fs::File::open(&file)?.take(10_000_001))?
-        } else {
-            BTreeMap::new()
-        };
-        ensure!(rows.len() <= 128, "install_store_full");
-        Ok(Self(file, rows, lock))
-    }
-    fn save(self) -> Result<()> {
-        custody::write_secret_bytes_atomic(&self.0, &serde_json::to_vec(&self.1)?)?;
-        Ok(self.2.release()?)
-    }
-}
+use std::path::Path;
 pub enum InstallOutcome {
     PublisherTrustRequired {
         publisher_did: String,
         fingerprint: String,
         human_summary: Value,
     },
-    Installed(Value),
+    /// This version asks for more. The owner decides in Inbox.
+    PermissionsWaiting,
+    Installed(InstalledAppRecord),
 }
 pub async fn install_discovered_capsule(
     runtime: &Runtime,
@@ -52,10 +30,7 @@ pub async fn install_discovered_capsule(
     let installed = crate::api::capsule_inventory::installed_external_component_names(home)
         .context("inventory_unavailable")?;
     let name = p.name.to_ascii_lowercase();
-    let reserved = "system inbox shell people library documents browser marketplace services chat-room assistant archive-manager gba-emulator";
-    let taken = name.starts_with("home")
-        || name.starts_with("wallet")
-        || reserved.split_ascii_whitespace().any(|n| n == name)
+    let taken = crate::runtime::reserved_resident_name(&name)
         || installed.iter().any(|n| n.eq_ignore_ascii_case(&name));
     ensure!(!taken, "resident_name_reserved");
     if !p.trusted(runtime.signature_verifier().await.approved_publishers()) {
@@ -94,37 +69,24 @@ pub async fn install_discovered_capsule(
         p.detached_signature.clone(),
     )?;
     ensure!(json!(actual) == json!(p), mismatch);
-    let mut store = InstalledCapsulesStore::open(home)?;
-    let existing = store.1.contains_key(&p.bundle_cid);
-    ensure!(store.1.len() < 128 || existing, "install_store_full");
-    let row = json!({"bundle_cid":p.bundle_cid,"name":p.name,"version":p.version,"description":p.description,"asks":p.asks,
-        "publisher_did":p.publisher_did,"publisher_fingerprint":p.publisher_fingerprint,"bus_contract":p.bus_contract,
-        "provider_cid":p.provider.as_ref().map(|s|&s.bundle_cid),"provider_scheme":p.provider.as_ref().map(|s|&s.scheme),"installed_at":crate::auth::now_ts()});
+    // Refuse before anything is staged: a full list, and an app that cannot open.
+    app_install::room_for(home, &p.publisher_did, &p.name)?;
+    let manifest = crate::bundle_admission::admit_bundle_manifest(&fetched[0].0)?.manifest;
+    let component = fetched[0].0.entry(&manifest.entrypoint);
+    let component = component.context("app_cannot_open")?.to_vec();
+    ComponentProvider::check_v2_startable(component)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, app = %p.name, "The published app cannot open");
+            anyhow::anyhow!("app_cannot_open")
+        })?;
     for (_, folder, sig, _temp) in fetched.into_iter().rev() {
         stage_cmd::stage_bundle(runtime, home, &folder, &sig).await?;
     }
-    store.1.insert(p.bundle_cid.clone(), row.clone());
-    store.save()?;
-    Ok(InstallOutcome::Installed(row))
-}
-pub async fn uninstall_third_party_capsule(
-    runtime: &Runtime,
-    registry: &BTreeMap<String, String>,
-    home: &Path,
-    cid: &str,
-) -> Result<()> {
-    let mut store = InstalledCapsulesStore::open(home)?;
-    let row = store.1.remove(cid).context("app_not_installed")?;
-    for (session, bundle) in registry {
-        if bundle == cid {
-            runtime.stop_capsule_by_id(session).await?;
-        }
-    }
-    if let Some(pin) = row["provider_cid"]
-        .as_str()
-        .filter(|id| !store.1.values().any(|r| r["provider_cid"] == *id))
-    {
-        crate::provider_install::uninstall_provider_bundle(home, pin).await?;
-    }
-    store.save()
+    // The one list of installed apps. Home launches, updates and removes from it.
+    let app = app_install::install_or_update_staged_app(runtime, home, &p.bundle_cid).await?;
+    Ok(match app.active_cid == p.bundle_cid {
+        true => InstallOutcome::Installed(app),
+        false => InstallOutcome::PermissionsWaiting,
+    })
 }

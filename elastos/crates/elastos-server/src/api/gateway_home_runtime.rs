@@ -2829,6 +2829,9 @@ pub(super) async fn remove_home_app(
     stop_on_every_runtime(data_dir, what).await?;
     let app = take_installed_app(&dir, publisher_did, app_name)?;
     let finish = async {
+        for service in unshared_services(&dir, &app)? {
+            crate::provider_install::uninstall_provider_bundle(&dir, &service).await?;
+        }
         // An open that registered before the line above ends here. A later one
         // reads the list again and ends itself.
         stop_on_every_runtime(data_dir, what).await?;
