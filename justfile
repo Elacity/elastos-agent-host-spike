@@ -227,6 +227,7 @@ product-ui-browser:
     node scripts/archive-product-layout-smoke.mjs
     node scripts/marketplace-product-layout-smoke.mjs
     node scripts/marketplace-card-states-dom-smoke.mjs
+    node scripts/marketplace-third-party-install-smoke.mjs
     node scripts/isolation-ui-truth-browser-smoke.mjs
     node scripts/library-product-layout-smoke.mjs
     node scripts/library-menu-smoke.mjs

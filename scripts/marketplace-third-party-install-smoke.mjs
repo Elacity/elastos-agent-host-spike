@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+// A person finds an app another person published, reads what it asks for,
+// approves its publisher in Home, installs it, opens it and removes it. The
+// page runs in a sealed frame as in Home. Home's answers are a fixture here;
+// scripts/v3-acceptance/path-13 proves the same journey on two real Homes.
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { extname, join, normalize } from "node:path";
+import { fileURLToPath } from "node:url";
+import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const pages = join(root, "capsules/marketplace/browser");
+const shots = process.env.SMOKE_SCREENSHOTS || "";
+const types = { ".css": "text/css", ".html": "text/html", ".js": "text/javascript", ".png": "image/png", ".woff2": "font/woff2" };
+const publisher = "did:key:z6MkPublisher";
+const home = { trusted: false, installed: false, calls: [] };
+
+const offer = () => ({
+  bundle_cid: "bafynotes", name: "notes-demo", version: "0.1.0", description: "Keeps <b>one</b> note.",
+  publisher_did: publisher, publisher_fingerprint: "ab12-cd34-ef56-7890",
+  trust_state: home.trusted ? "trusted" : "untrusted", install_state: home.installed ? "installed" : "available",
+  human_asks: "Read and change files in its own folder.\nRead all of the acme-notes service.",
+  provider: { human_summary: "Its helper stores notes on this Home." },
+  announcement: { payload: { name: "notes-demo" }, signature: "s" },
+});
+const installedApp = {
+  name: "notes-demo", title: "Notes demo", version: "0.1.0", role: "app", installed: true, launchable: true,
+  launch_target: "notes-demo", active_cid: "bafynotes", cid: "bafynotes", publisher_did: publisher, requires: [],
+};
+
+function answer(path, body) {
+  home.calls.push({ path, body });
+  if (path === "/api/capsules/catalog") return [200, { capsules: home.installed ? [installedApp] : [] }];
+  if (path === "/api/capsules/interfaces") return [200, { interfaces: [] }];
+  if (path === "/api/apps/marketplace/capsules") return [200, { capsules: [offer()] }];
+  if (path === "/api/apps/marketplace/capsules/install") {
+    if (!home.trusted) return [409, { code: "publisher_trust_required" }];
+    home.installed = true;
+    return [200, { active_cid: "bafynotes" }];
+  }
+  if (path === "/api/apps/marketplace/capsules/remove") {
+    home.installed = false;
+    return [200, { removed: true, saved_state: "kept" }];
+  }
+  return [404, {}];
+}
+
+const server = createServer(async (request, response) => {
+  const url = new URL(request.url, `http://${request.headers.host}`);
+  const send = (status, type, body) => {
+    response.writeHead(status, { "content-type": type, "access-control-allow-origin": "null",
+      "access-control-allow-headers": "content-type,x-elastos-home-token" });
+    response.end(body);
+  };
+  if (request.method === "OPTIONS") return send(204, "text/plain", "");
+  if (url.pathname === "/") {
+    const app = `/apps/marketplace/?home_origin=${encodeURIComponent(url.origin)}#home_token=t`;
+    return send(200, "text/html", `<!doctype html><body style="margin:0"><iframe id="app" sandbox="allow-scripts allow-forms"
+      style="border:0;width:100%;height:100vh" src="${app}"></iframe>
+      <script>window.asked = []; addEventListener("message", (event) => window.asked.push(event.data));</script>`);
+  }
+  if (url.pathname.startsWith("/api/")) {
+    let body = "";
+    for await (const part of request) body += part;
+    const [status, value] = answer(url.pathname, body);
+    return send(status, "application/json", JSON.stringify(value));
+  }
+  const file = url.pathname === "/apps/home/home-navigation-client.js"
+    ? join(root, "capsules/home/browser/home-navigation-client.js")
+    : join(pages, normalize(url.pathname.replace("/apps/marketplace/", "/")).replace(/\/$/, "/index.html"));
+  try {
+    return send(200, types[extname(file)] || "application/octet-stream", await readFile(file));
+  } catch {
+    return send(404, "text/plain", "");
+  }
+});
+await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+
+const { chromium } = requireProductSmokePlaywright();
+const browser = await chromium.launch({ ...productSmokeLaunchOptions(), headless: true });
+try {
+  for (const [name, viewport] of [["desktop", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
+    Object.assign(home, { trusted: false, installed: false, calls: [] });
+    const page = await browser.newPage({ viewport });
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(String(error)));
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    const app = page.frameLocator("#app");
+    const shot = async (step) => shots && page.screenshot({ path: join(shots, `marketplace-${name}-${step}.png`) });
+
+    // Find it, and read who published it and what it asks for.
+    const row = app.locator("#found-apps .store-row");
+    await row.waitFor();
+    assert.equal(await row.locator(".store-pill").innerText(), "Install");
+    await shot("1-found");
+    await row.locator(".store-row-title").click();
+    const detail = app.locator("#detail-content");
+    const text = await detail.innerText();
+    for (const words of ["ab12-cd34-ef56-7890", "New publisher", "Read and change files in its own folder.",
+      "Read all of the acme-notes service.", "Its helper stores notes on this Home.", "Keeps <b>one</b> note.",
+      "Home asks you to approve this publisher"]) {
+      assert.ok(text.includes(words), `${name}: the details do not show "${words}": ${text}`);
+    }
+    assert.doesNotMatch(text, /did:key|Internet|network|Carrier/);
+    const box = await detail.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= viewport.width, `${name}: the details do not fit`);
+    await shot("2-details");
+
+    // Install waits for the owner's answer in Home, then goes on by itself.
+    await detail.getByRole("button", { name: "Install" }).click();
+    await app.getByText("Home asks if you trust this publisher.").waitFor();
+    assert.equal(await row.locator(".store-pill").innerText(), "Installing…");
+    assert.equal(await row.locator(".store-pill").isDisabled(), true);
+    await shot("3-waiting");
+    home.trusted = true;
+    await app.getByText("notes-demo is installed. Approve its helper in Inbox").waitFor();
+    const sent = home.calls.filter((call) => call.path.endsWith("/install"));
+    assert.equal(sent.length, 2);
+    assert.deepEqual(JSON.parse(sent[1].body), offer().announcement);
+    await app.locator("#found-apps").waitFor({ state: "detached" });
+    await shot("4-installed");
+
+    // Open it from here, through Home.
+    const mine = app.locator('.store-row[data-app="notes-demo"]').first();
+    await mine.getByRole("button", { name: "Open" }).click();
+    await page.waitForFunction(() => window.asked.some((m) => m?.type === "home:open-target" && m.target === "notes-demo"));
+
+    // Remove asks once more first.
+    await mine.locator(".store-row-title").click();
+    await detail.getByRole("button", { name: "Remove" }).click();
+    assert.equal(home.installed, true, `${name}: one press already removed the app`);
+    await detail.getByRole("button", { name: "Remove this app?" }).click();
+    await app.getByText("The app is removed. Its saved data stays on this Home.").waitFor();
+    await row.waitFor();
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  console.log("marketplace-third-party-install-smoke: OK (desktop and phone)");
+} finally {
+  await browser.close();
+  server.close();
+}
