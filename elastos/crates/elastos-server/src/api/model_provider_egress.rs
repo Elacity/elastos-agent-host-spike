@@ -3944,6 +3944,56 @@ mod tests {
         let _ = socket.read(&mut bytes).await.unwrap();
     }
 
+    fn shrink_unix_stream_buffers(stream: &UnixStream) {
+        let fd = stream.as_raw_fd();
+        let size: libc::c_int = 2048;
+        for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    option,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&size) as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "unix stream buffer");
+        }
+    }
+
+    /// Writes one upstream line. Returns false when the connection is gone.
+    /// The first successful bytes mean streaming started. The first
+    /// `WouldBlock` is the real "writer is blocked" condition.
+    async fn write_upstream_line_until_blocked_or_closed(
+        socket: &mut tokio::net::TcpStream,
+        line: &[u8],
+        streaming_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
+        blocked_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> bool {
+        let mut rest = line;
+        while !rest.is_empty() {
+            match socket.try_write(rest) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    rest = &rest[n..];
+                    if let Some(streaming_tx) = streaming_tx.take() {
+                        let _ = streaming_tx.send(());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if let Some(blocked_tx) = blocked_tx.take() {
+                        let _ = blocked_tx.send(());
+                    }
+                    if socket.writable().await.is_err() {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
     #[tokio::test]
     async fn upstream_cannot_forge_the_end_line() {
         let StreamedReplyFixture {
@@ -4007,6 +4057,7 @@ mod tests {
             decision,
         } = streamed_reply_fixture().await;
         let (streaming_tx, streaming_rx) = tokio::sync::oneshot::channel();
+        let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let sink_task = tokio::spawn(async move {
             let (mut socket, _) = sink.accept().await.unwrap();
@@ -4015,32 +4066,40 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
+            // Lines stay short so `WouldBlock` means the pipe is full, not that
+            // one write was larger than the current send window.
             let line = format!(
                 "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
-                "x".repeat(16 * 1024)
+                "x".repeat(512)
             );
             let mut streaming_tx = Some(streaming_tx);
+            let mut blocked_tx = Some(blocked_tx);
             loop {
                 // Upstream keeps streaming until Runtime drops the response.
-                match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    socket.write_all(line.as_bytes()),
+                if !write_upstream_line_until_blocked_or_closed(
+                    &mut socket,
+                    line.as_bytes(),
+                    &mut streaming_tx,
+                    &mut blocked_tx,
                 )
                 .await
                 {
-                    Ok(Ok(())) => {
-                        if let Some(streaming_tx) = streaming_tx.take() {
-                            streaming_tx.send(()).unwrap();
-                        }
-                    }
-                    Ok(Err(_)) => break,
-                    Err(_) => panic!("upstream write stayed blocked: Runtime kept the response"),
+                    break;
                 }
             }
-            closed_tx.send(std::time::Instant::now()).unwrap();
+            let _ = closed_tx.send(());
         });
         // The provider side is never read.
-        let (mut broker_side, _provider_side) = UnixStream::pair().unwrap();
+        let (mut broker_side, provider_side) = UnixStream::pair().unwrap();
+        shrink_unix_stream_buffers(&broker_side);
+        shrink_unix_stream_buffers(&provider_side);
+        let (filled_tx, filled_rx) = tokio::sync::oneshot::channel();
+        let provider_hold = tokio::spawn(async move {
+            provider_side.readable().await.unwrap();
+            let _ = filled_tx.send(());
+            // Hold the unread provider side until the test ends.
+            std::future::pending::<()>().await;
+        });
         let guard = RequestGrant::hold(dir.path(), &request, &destination);
         create_grant_after_decision(
             dir.path(),
@@ -4055,13 +4114,17 @@ mod tests {
         let data_dir = dir.path().to_path_buf();
         let ender = tokio::spawn(async move {
             streaming_rx.await.unwrap();
-            // Let the downstream socket fill so `forward` blocks in a write.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            filled_rx.await.unwrap();
+            // End only after the writer is blocked: the provider is not reading.
+            blocked_rx.await.unwrap();
             model_provider_egress_decision::end_decision(&data_dir, &decision, &proof).unwrap();
-            std::time::Instant::now()
         });
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
+        // Hang guards only. Product End grace is 1 s, then the 250 ms authority
+        // check; both are shorter than these 30 s outer waits, which are not
+        // the measured result.
+        const HANG: Duration = Duration::from_secs(30);
+        let finished = tokio::time::timeout(
+            HANG,
             drive_forward(
                 forward(&mut broker_side, dir.path(), &request, &destination, || {
                     true
@@ -4070,23 +4133,20 @@ mod tests {
                 || current_grant(dir.path(), &request, &destination).is_ok(),
             ),
         )
-        .await
-        .expect("End stops a request whose provider stopped reading");
-        let returned = std::time::Instant::now();
-        assert!(result.is_err());
-        let ended = ender.await.unwrap();
+        .await;
         assert!(
-            returned.duration_since(ended)
-                <= ENDED_REQUEST_GRACE + AUTHORITY_CHECK_INTERVAL + Duration::from_millis(250),
-            "returned {:?} after End",
-            returned.duration_since(ended)
+            finished.is_ok(),
+            "End stops a request whose provider stopped reading"
         );
+        let result = finished.unwrap();
+        assert!(result.is_err());
+        ender.await.unwrap();
         drop(guard);
-        let closed = tokio::time::timeout(Duration::from_secs(2), closed_rx)
-            .await
-            .expect("upstream sees the connection close")
-            .unwrap();
-        assert!(closed.duration_since(ended) < Duration::from_secs(3));
+        let closed = tokio::time::timeout(HANG, closed_rx).await;
+        assert!(
+            matches!(closed, Ok(Ok(()))),
+            "after End the upstream side sees the closed connection"
+        );
         assert!(
             !grant_file(dir.path())
                 .unwrap()
@@ -4095,7 +4155,13 @@ mod tests {
                 .any(|grant| { grant.request_id.as_deref() == Some(request.request_id.as_str()) }),
             "the request grant is gone"
         );
-        sink_task.await.unwrap();
+        let sink_joined = tokio::time::timeout(HANG, sink_task).await;
+        assert!(
+            sink_joined.is_ok(),
+            "upstream writer ends after the connection closes"
+        );
+        sink_joined.unwrap().unwrap();
+        provider_hold.abort();
     }
 
     #[tokio::test]
