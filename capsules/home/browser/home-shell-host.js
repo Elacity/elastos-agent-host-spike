@@ -108,6 +108,9 @@ const WALLET_CONNECTOR_TARGET_TITLES = Object.freeze({
 const WALLET_CONNECTOR_TARGETS = new Set(
   Object.keys(WALLET_CONNECTOR_TARGET_TITLES),
 );
+// Home leaves these out of its list of apps (`is_home_visible_target`). Each
+// opens a window of its own.
+const UNLISTED_WINDOW_TARGETS = new Set([...WALLET_CONNECTOR_TARGETS, "archive-manager", "home-agent"]);
 const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
   assistant: new Set(["marketplace", "system", "inbox"]),
   "home-agent": new Set(["marketplace", "system", "inbox"]),
@@ -743,6 +746,7 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
   // Only what is known to open elsewhere is no opening in the panel: a window,
   // the renewal of one, and Home's own shells.
   const panel = !renewHomeToken && ![HOME_GUI_SHELL_ID, HOME_CLI_SHELL_ID].includes(target) &&
+    !UNLISTED_WINDOW_TARGETS.has(target) &&
     targetById(shellState.currentSummary, target)?.attach_kind !== "iframe";
   // Each has a number of its own. One that is surely for the panel is the newest
   // from here on; another becomes it when its answer turns out to be.
