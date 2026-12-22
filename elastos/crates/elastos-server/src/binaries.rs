@@ -1573,12 +1573,15 @@ ns['main']()
     #[cfg(unix)]
     #[test]
     fn a_kept_good_hash_never_lets_changed_bytes_start() {
-        use crate::program_digest::tests::{full_reads, plant, rely_on_this_file_system};
-        rely_on_this_file_system();
+        use crate::program_digest::tests::{
+            full_reads, needs_fine_times, plant, rely_on_this_file_system,
+        };
+        let _relied = rely_on_this_file_system();
         let folder = tempfile::tempdir().unwrap();
         let install = folder.path().join("runtime");
         std::fs::write(&install, b"signed program").unwrap();
         std::fs::set_permissions(&install, std::fs::Permissions::from_mode(0o755)).unwrap();
+        needs_fine_times(&install);
         let install = std::fs::canonicalize(install).unwrap();
         let fixture = crate::installed_release::tests::Fixture::bound_to(&install);
         let good = hex::encode(sha2::Sha256::digest(b"signed program"));

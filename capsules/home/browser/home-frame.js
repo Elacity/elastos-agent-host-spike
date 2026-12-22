@@ -1043,9 +1043,15 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   let failures = 0;
   let busy = false;
   let again = false;
-  // The read in flight, so opening another app does not wait behind it.
+  // What the panel shows now: the app, and which opening of it. A frame is
+  // painted only while this is what it was when the frame was asked for.
+  const showing = () => {
+    const { app, opening } = root.dataset || {};
+    return app ? JSON.stringify([String(app), String(opening || "")]) : "";
+  };
+  let last = showing();
+  // The read in flight, so a new opening does not wait behind it.
   let reading = null;
-  let lastApp = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const hidden = () => {
     if (typeof options.hidden === "function") return options.hidden();
     return typeof document !== "undefined" && document.hidden;
@@ -1056,30 +1062,24 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const el = statusNode(root, root && root.ownerDocument, options.status);
     if (el) el.textContent = message;
   };
-  // The last frame shown, and the revision the next read must differ from.
-  let shown = { app: "", revision: 0, authorized: undefined };
-  let after = 0;
-  // `opened`: a person just opened or closed an app, or handed it something to
-  // show. What was painted before goes at once, and no answer asked for before
-  // counts. `redraws`: the app will paint again, so the frame it still holds
-  // for what it showed before is not the answer.
-  const repoll = ({ opened = false, redraws = false } = {}) => {
-    const now = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-    const last = painted.get(root);
-    if (opened) {
-      const same = shown.app === now &&
-        (typeof shown.authorized !== "function" || shown.authorized());
-      after = redraws && same ? shown.revision : 0;
-    }
-    if (last && (opened || (now && last.app !== now))) {
-      const authorized =
-        typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
-      paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized, options.submit, options.change);
-    }
+  // Another opening, or a close: what was painted before goes at once and the
+  // read asked for it ends, also while the tab is in the background.
+  const settle = () => {
+    const now = showing();
+    if (now === last) return;
+    last = now;
+    setStatus("");
+    if (reading) reading.drop();
+    if (!painted.has(root)) return;
+    const authorized =
+      typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
+    paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized, options.submit, options.change);
+  };
+  const repoll = () => {
+    settle();
     if (hidden()) return;
     if (busy) {
       again = true;
-      if (reading && (opened || reading.app !== now)) reading.drop();
       return;
     }
     tick();
@@ -1144,22 +1144,19 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     // The frame answers the app this tick asked about. A switch to another
     // app while the read is in flight drops the late answer, so its blocks
     // and its picture reads stay under the app that started them.
-    const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-    if (app !== lastApp) {
-      lastApp = app;
-      setStatus("");
-    }
+    settle();
+    const asked = last;
     const authorized =
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
     let dropped = false;
     try {
       const frame = await Promise.race([
-        Promise.resolve(readFrame(controller ? controller.signal : undefined, after)),
+        Promise.resolve(readFrame(controller ? controller.signal : undefined)),
         new Promise((_, reject) => {
-          reading = { app, drop() {
+          reading = { drop() {
             dropped = true;
             if (controller) controller.abort();
-            reject(new Error("another app opened"));
+            reject(new Error("something else was opened"));
           } };
           timer = scheduleDeadline(() => {
             if (controller) controller.abort();
@@ -1168,11 +1165,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
         }),
       ]);
       failures = 0;
-      after = 0;
-      const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-      if (current !== app || (typeof authorized === "function" && !authorized())) return;
+      if (dropped || showing() !== asked || (typeof authorized === "function" && !authorized())) return;
       paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change);
-      if (frame && frame.revision > 0) shown = { app, revision: frame.revision, authorized };
       if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
       // Home did not fail: this page stopped asking about the app it left.
