@@ -15,7 +15,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 BOX = runpy.run_path(str(ROOT / "scripts/installed-engine-box.py"))
-ENGINE, PROVIDER, BoxError = BOX["ENGINE"], BOX["PROVIDER"], BOX["BoxError"]
+ENGINE, PROVIDER, BoxError, Unsure = BOX["ENGINE"], BOX["PROVIDER"], BOX["BoxError"], BOX["Unsure"]
+BOX["look"].__globals__["PATIENCE"] = .3
 STATUS = "Name:\tllama-server\nCapEff:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n"
 LIMITS = "Limit                     Soft Limit           Hard Limit           Units     \n" \
          "Max core file size        {}                    {}                    bytes     \n"
@@ -65,7 +66,23 @@ class LinuxFacts(unittest.TestCase):
             self.facts(role)
 
     def test_closed_box_passes_and_names_no_path(self):
-        self.assertNotIn(str(self.data), json.dumps(self.facts()))
+        facts, count = self.facts()
+        self.assertNotIn(str(self.data), json.dumps(facts))
+        self.assertEqual((set(facts), count), (BOX["LINUX_FACTS"] | {"own net namespace", "own user namespace"}, 4))
+
+    def test_what_cannot_be_read_is_not_an_answer(self):
+        engine = self.proc / "20"
+        for name, text in (("status", "Name:\tx\n"), ("limits", "x\n"), ("stat", "20 (x) S\n")):
+            with self.subTest(name=name):
+                kept = (engine / name).read_bytes()
+                (engine / name).write_text(text)
+                with self.assertRaises(BOX["NOT_SEEN"]):
+                    self.facts()
+                (engine / name).write_bytes(kept)
+        for descriptor in (engine / "fd").iterdir():
+            descriptor.unlink()
+        with self.assertRaisesRegex(Unsure, "descriptors are not readable"):
+            self.facts()
 
     def test_each_opened_box_is_refused(self):
         engine = self.proc / "20"
@@ -153,14 +170,45 @@ class MacFacts(unittest.TestCase):
         with self.assertRaisesRegex(BoxError, "not readable"):
             self.descriptors("p9\n")
 
+    @unittest.skipUnless(sys.platform == "darwin", "lsof is the macOS reader")
+    def test_a_short_list_of_open_files_is_not_an_answer(self):
+        run, listed = subprocess.run, "p9\nfcwd\ntDIR\nn/\n"
+        with mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout=listed)), \
+                self.assertRaisesRegex(Unsure, "list of open files is incomplete"):
+            BOX["macos_open_files"](os.getpid())
+        failed = lambda *a, **k: run(["/bin/sh", "-c", f"printf '{listed}'; exit 1"], **k)
+        with mock.patch.object(subprocess, "run", side_effect=failed), self.assertRaises(subprocess.CalledProcessError):
+            BOX["macos_open_files"](os.getpid())
+        self.assertIn("cwd", [row["fd"] for row in BOX["macos_open_files"](os.getpid())])
+
     def test_lineage(self):
-        rows = {1: {"parent": 0}, 2: {"parent": 1}, 3: {"parent": 2, "command": "llama"}, 4: {"parent": 3}}
-        for runtime, images, message in ((9, {}, "not started by the Runtime's watcher"),
-                                         (1, {1: "runtime", 2: "other"}, "not the Runtime"),
-                                         (1, {1: "runtime", 2: "runtime"}, "owns a child process")):
-            with mock.patch.dict(BOX["macos_facts"].__globals__, {"image_digest": images.get}), \
-                    self.assertRaisesRegex(BoxError, message):
-                BOX["macos_facts"](3, runtime, ENGINE, self.DATA, self.WEIGHT, self.BOUND, rows)
+        parents = {2: 1, 3: 2}
+        for runtime, images, children, message in ((9, {}, [], "not started by the Runtime's watcher"),
+                                                   (1, {1: "runtime", 2: "other"}, [], "not the Runtime"),
+                                                   (1, {1: "runtime", 2: "runtime"}, [4], "owns a child process")):
+            with mock.patch.dict(BOX["macos_facts"].__globals__, {
+                    "image_digest": images.get, "macos_stat": lambda pid: {"parent": parents[pid]},
+                    "macos_children": lambda _: children}), self.assertRaisesRegex(BoxError, message):
+                BOX["macos_facts"](3, runtime, ENGINE, self.DATA, self.WEIGHT, self.BOUND)
+
+    @unittest.skipUnless(sys.platform == "darwin", "the macOS kernel is asked")
+    def test_the_kernel_names_children_and_births(self):
+        child = subprocess.Popen(["/bin/sleep", "60"])
+        try:
+            stat = BOX["macos_stat"](child.pid)
+            self.assertEqual((stat["parent"], stat["ended"]), (os.getpid(), False))
+            self.assertLess(abs(stat["start"][0] - time.time()), 30)
+            self.assertIn(child.pid, BOX["macos_children"](os.getpid()))
+            self.assertEqual(BOX["macos_children"](child.pid), [])
+            child.kill()
+            time.sleep(.2)
+            with self.assertRaises(ProcessLookupError):  # it has ended, though nobody has collected it yet
+                BOX["identity"](child.pid)
+        finally:
+            child.kill()
+            child.wait()
+        with self.assertRaises(ProcessLookupError):
+            BOX["macos_stat"](child.pid)
 
     def test_environment_is_what_follows_the_command(self):
         self.assertEqual(BOX["macos_environment"]("llama --x", "llama --x"), [])
@@ -188,6 +236,125 @@ class RefusedPaths(unittest.TestCase):
                 with self.assertRaisesRegex(BoxError, "cannot open " + name):
                     BOX["refused_paths"](data, weight, PROVIDER, False)
                 (data / path).write_text("x")
+
+    def test_a_file_that_cannot_be_read_is_not_absent(self):
+        for error in (PermissionError(13, "no"), OSError(5, "I/O"), NotADirectoryError(20, "no")):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.object(os, "open", side_effect=error), self.assertRaisesRegex(Unsure, "cannot open"):
+                BOX["refused_paths"](Path(folder), Path(folder) / "w", ENGINE, False)
+
+
+class OneRule(unittest.TestCase):
+    """Right, wrong, not seen: only the first counts, and only the last is tried again."""
+    def globals(self, **names):
+        patch = mock.patch.dict(BOX["check_box"].__globals__, names)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_look(self):
+        read = mock.Mock(side_effect=[Unsure("x"), PermissionError(), KeyError(1), "answer"])
+        self.assertEqual(BOX["look"](read), "answer")
+        with self.assertRaisesRegex(Unsure, "the system did not answer: PermissionError"):
+            BOX["look"](mock.Mock(side_effect=PermissionError("/private/path")))
+        wrong = mock.Mock(side_effect=BoxError("open box"))
+        with self.assertRaisesRegex(BoxError, "open box"):
+            BOX["look"](wrong)
+        self.assertEqual(wrong.call_count, 1)
+
+    def test_every_fact_on_the_list_must_be_seen(self):
+        self.assertEqual(BOX["tally"]({"a": "right"}, {"a"})["facts_seen"], 1)
+        for facts, needed in (({}, {"a"}), ({"a": 1}, {"a", "b"}), ({"a": 1, "b": 1}, {"a"})):
+            with self.assertRaises(Unsure):
+                BOX["tally"](facts, needed)
+
+    def box(self, linux, identities, facts=None, wrong=None):
+        """check_box with every reader replaced, so that only its own judgement is left."""
+        names = {role: {name: "right" for name in needed} for role, needed in self.needed(linux).items()}
+        if facts:
+            facts(names)
+        read = mock.Mock(side_effect=wrong or (lambda pid, runtime, role, *_: (names[role], 3)))
+        answers = iter(identities)
+        self.globals(LINUX=linux, find_boxed=lambda *_: ({ENGINE: 7, PROVIDER: 8}, Path("/w"), Path("/s")),
+                     identity=lambda pid: next(answers), refused_paths=lambda *_: ({}, []),
+                     linux_facts=read, macos_facts=read, linux_probe=lambda *_: {}, macos_probe=lambda *_: {})
+        return BOX["check_box"](1, "/x", "a", "b")
+
+    def needed(self, linux):
+        with mock.patch.dict(BOX["check_box"].__globals__, {"LINUX": linux}):
+            return {role: BOX["needed_facts"](role, True) for role in (ENGINE, PROVIDER)}
+
+    def test_the_numbers_are_the_whole_list(self):
+        for linux in (True, False):
+            receipt = self.box(linux, [1] * 4)
+            self.assertEqual(receipt["facts_seen"], sum(map(len, self.needed(linux).values())))
+            self.assertEqual(receipt["facts_seen"], receipt["facts_required"])
+
+    def test_one_missing_fact_is_no_answer(self):
+        for linux in (True, False):
+            for role, needed in self.needed(linux).items():
+                for name in needed:
+                    with self.subTest(linux=linux, role=role, name=name), self.assertRaisesRegex(Unsure, "not seen: "):
+                        self.box(linux, [1] * 4, facts=lambda names: names[role].pop(name))
+
+    def test_a_process_that_changed_gives_no_answer_good_or_bad(self):
+        for wrong in (None, BoxError("engine owns a child process")):
+            with self.assertRaisesRegex(Unsure, "changed while it was read"):
+                self.box(True, [1, 2], wrong=wrong)
+        with self.assertRaisesRegex(BoxError, "owns a child process") as raised:
+            self.box(True, [1, 1], wrong=BoxError("engine owns a child process"))
+        self.assertNotIsInstance(raised.exception, Unsure)
+
+    def test_an_unknown_process_is_not_skipped(self):
+        for linux, broken in ((True, "sha256"), (False, "image_digest")):
+            self.globals(LINUX=linux, linux_children=lambda _: [7], macos_children=lambda pid: [pid + 1],
+                         **{broken: mock.Mock(side_effect=PermissionError())})
+            with self.assertRaises(PermissionError):
+                BOX["find_boxed"](1, "a", "b")
+
+    def test_gone_is_what_the_system_says_not_a_failed_look(self):
+        self.globals(identity=mock.Mock(side_effect=ProcessLookupError()))
+        self.assertFalse(BOX["alive"](7, 1))
+        self.globals(identity=mock.Mock(side_effect=PermissionError()))
+        with self.assertRaises(PermissionError):
+            BOX["alive"](7, 1)
+        with self.assertRaises(Unsure):  # and waiting for it to go does not take that for gone, or for wrong
+            BOX["wait_until"](lambda: not BOX["alive"](7, 1), "it stayed")
+        with self.assertRaisesRegex(BoxError, "it stayed") as raised:
+            BOX["wait_until"](lambda: False, "it stayed")
+        self.assertNotIsInstance(raised.exception, Unsure)
+
+    def test_a_stop_without_a_loaded_engine_proves_nothing(self):
+        server = mock.Mock(data=Path("/nonexistent"))
+        self.globals(loaded=mock.Mock(side_effect=Unsure("engine and provider were not seen running together")))
+        with self.assertRaisesRegex(Unsure, "not seen running"):
+            BOX["stop_clean"](server, "a", "b")
+        server.child.terminate.assert_not_called()
+
+    def refuse(self, processes, wait=.05, terminal=None):
+        server = mock.Mock(data=Path("/x"))
+        server.call.return_value = (200, None)
+        def finish(_):
+            time.sleep(wait)
+            return terminal or {"status": "failed", "error": "AppArmor refuses user namespaces"}
+        server.finish.side_effect = finish
+        self.globals(engine_processes=processes)
+        return BOX["refuse_without_namespaces"](server)
+
+    def test_a_refusal_counts_only_when_the_process_list_was_read(self):
+        def slow(_):
+            time.sleep(.002)
+            return []
+        receipt = self.refuse(slow)
+        self.assertEqual((receipt["facts_seen"], receipt["names_apparmor"]), (len(BOX["REFUSAL_FACTS"]), True))
+        with self.assertRaisesRegex(Unsure, "PermissionError|was not read"):
+            self.refuse(mock.Mock(side_effect=PermissionError()))
+        def slower(_):
+            time.sleep(.03)
+            return []
+        with self.assertRaisesRegex(Unsure, "not seen: no engine while Home answered"):
+            self.refuse(slower, wait=0)
+        with self.assertRaisesRegex(BoxError, "an engine ran without"):
+            self.refuse(mock.Mock(side_effect=[[], [], ["llama"]] + [[]] * 9999))
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Seatbelt rules are the macOS question")
@@ -260,37 +427,72 @@ class LiveAnswers(unittest.TestCase):
 
 
 class Answer(unittest.TestCase):
-    """The box counts only when it was read during a prompt with a real reply."""
+    """The box counts only when it was read while an answer grew, with a real reply in the end."""
     DONE = {"status": "completed", "output": {"schema": "elastos.model.output.text/v1", "text": "OK"}}
 
-    def answer(self, states, terminal=None):
-        states = iter(states)
+    def during(self, *journal):
+        """`journal` is what each look at it finds; None stands for the reading of the box."""
+        states, reads = iter(journal), []
+        def found(_):
+            state = next(states)
+            self.assertIsNotNone(state, "the box was not read yet")
+            return state
+        def read():
+            reads.append(1)
+            self.assertIsNone(next(states), "the box was read too early")
+            return "receipt"
+        with mock.patch.dict(BOX["during_an_answer"].__globals__, {"answers": found}):
+            return BOX["during_an_answer"](Path("/x"), read)
+
+    def test_the_answer_must_have_begun_and_go_on(self):
+        loading, one, two = {"r": (True, 0)}, {"r": (True, 1)}, {"r": (True, 2)}
+        ended, more = {"r": (False, 1)}, {"r": (False, 2)}
+        # Codex's case: a warm engine and a prompt that only counts as running. Its box is not read yet.
+        self.assertEqual(self.during(loading, loading, one, one, None, one, one, two), "receipt")
+        self.assertEqual(self.during(one, one, None, one, more), "receipt")  # the last words came after the reading
+        for journal, message in (((ended,), "no answer was growing"),
+                                 ((loading, {"r": (False, 0)}), "no answer was growing"),
+                                 ((one, one, None, more), "ended before the box was read"),
+                                 ((one, one, None, one, ended), "did not grow"),
+                                 ((one, one, None, {"r": (False, 1), "s": (True, 3)}), "ended before the box was read")):
+            with self.subTest(message=message), self.assertRaisesRegex(Unsure, message):
+                self.during(*journal)
+
+    def answer(self, readings, terminal=None):
+        readings, states = iter(readings), []
         server = mock.Mock(child=mock.Mock(pid=1), data=Path("/x"))
-        server.state.side_effect = lambda _: next(states)
+        server.send.side_effect = lambda _: states.append(iter([None, self.DONE, self.DONE]))
+        server.state.side_effect = lambda _: next(states[-1])
         server.finish.return_value = terminal or self.DONE
-        check = mock.Mock(side_effect=lambda *_, **__: {"engine": {}})
-        with mock.patch.dict(BOX["answer"].__globals__, {"check_box": check}):
+        def during(data, read):
+            reading = next(readings)
+            if isinstance(reading, Exception):
+                raise reading
+            return read()
+        check = mock.Mock(side_effect=lambda *_, **__: {"facts_seen": 3, "facts_required": 3})
+        with mock.patch.dict(BOX["answer"].__globals__, {"check_box": check, "during_an_answer": during}):
             try:
                 return BOX["answer"](server, "a", "b")
             finally:
                 # This Home is staged here, so no question may be left out.
                 self.assertTrue(all(call.kwargs == {"complete": True} for call in check.call_args_list))
 
-    def test_a_check_during_the_prompt_counts(self):
-        self.assertEqual(self.answer([None])["prompts"], 1)
-        self.assertEqual(self.answer([self.DONE, None])["prompts"], 2)
-
-    def test_a_check_after_the_prompt_never_counts(self):
-        with self.assertRaisesRegex(BoxError, "while a prompt was going on"):
-            self.answer([self.DONE] * BOX["PROMPTS"])
+    def test_a_prompt_without_a_reading_is_followed_by_another(self):
+        seen = self.answer(["read"])
+        self.assertEqual((seen["prompts"], seen["facts_seen"], seen["facts_required"]), (1, 6, 6))
+        self.assertEqual(self.answer([Unsure("early"), "read"])["prompts"], 2)
+        with self.assertRaisesRegex(Unsure, "while an answer grew: PermissionError|did not answer: PermissionError"):
+            self.answer([PermissionError()] * BOX["PROMPTS"])
+        with self.assertRaisesRegex(BoxError, "open box"):
+            self.answer([BoxError("open box")])
 
     def test_the_reply_must_have_words(self):
         for output in ({}, {"schema": "elastos.model.output.text/v1", "text": " " * 200},
                        {"schema": "other/v1", "text": "words"}, None):
             with self.subTest(output=output), self.assertRaisesRegex(BoxError, "the reply is empty"):
-                self.answer([None], {"status": "completed", "output": output})
+                self.answer(["read"], {"status": "completed", "output": output})
         with self.assertRaisesRegex(BoxError, "did not complete"):
-            self.answer([None], {"status": "failed"})
+            self.answer(["read"], {"status": "failed"})
 
 
 @unittest.skipUnless(BOX["LINUX"], "ptrace is the Linux question")
@@ -339,18 +541,23 @@ class BlockedCalls(unittest.TestCase):
 
 
 class Observer(unittest.TestCase):
-    """The journey's observer counts one prompt that outlasts the check."""
-    def watch(self, journal, folders=("engine-bind-abc123", "em-abc123")):
-        journal, base = iter(journal), self.temporary()
-        held = {base / name for name in folders}
+    """The journey's observer keeps looking until there is an answer, good or bad."""
+    def watch(self, readings):
+        base = self.temporary()
+        held = {base / "engine-bind-abc123", base / "em-abc123"}
         for folder in held:
             folder.mkdir()
         observer = BOX["BoxObserver"](mock.Mock(pid=1), base, "a", "b", done=base / "done")
         observer.stop = mock.Mock()
-        observer.stop.wait.side_effect = [False] * 3 + [True]
+        observer.stop.wait.side_effect = [False] * len(readings) + [True]
+        readings = iter(readings)
+        def during(_data, read, given_up):
+            reading = next(readings)
+            if isinstance(reading, Exception):
+                raise reading
+            return read()
         with mock.patch.dict(BOX["BoxObserver"].watch.__globals__, {
-                "unfinished": lambda _: next(journal), "check_box": lambda *_: {"engine": {}},
-                "socket_folders": lambda _: held}):
+                "during_an_answer": during, "check_box": lambda *_: {"engine": {}}, "socket_folders": lambda _: held}):
             observer.watch()
         return observer, held
 
@@ -359,23 +566,24 @@ class Observer(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         return Path(folder.name)
 
-    def test_the_same_prompt_must_outlast_the_check(self):
-        self.assertEqual(self.watch([{"run-1"}, {"run-1"}])[0].result()["status"], "passed")
-        for journal in ([{"run-1"}, set()] * 3, [{"run-1"}, {"run-2"}] * 3):
-            result = self.watch(journal)[0].result()
-            self.assertEqual((result["status"], result["reason"]),
-                             ("failed", "the prompt ended before the box was read"))
-        self.assertEqual(self.watch([set()] * 3)[0].result()["status"], "failed")
-
-    def test_the_done_file_says_there_is_an_answer(self):
-        for journal, folders, done in (([{"run-1"}] * 2, ("engine-bind-abc123", "em-abc123"), True),
-                                       ([{"run-1"}] * 2, ("em-abc123",), True),  # a failed check is an answer
-                                       ([{"run-1"}, set()] * 3, ("engine-bind-abc123", "em-abc123"), False)):
-            with self.subTest(folders=folders, done=done):
-                self.assertEqual(self.watch(journal, folders)[0].done.exists(), done)
+    def test_only_a_reading_passes_and_only_an_answer_ends_the_looking(self):
+        early, gone = Unsure("the answer ended before the box was read"), ProcessLookupError("gone")
+        idle = Unsure("no answer was growing")
+        for readings, status, why, done in (
+                (["read"], "passed", None, True),
+                ([early, gone, KeyError(7), StopIteration(), "read"], "passed", None, True),
+                ([Unsure("engine changed while it was read"), "read"], "passed", None, True),  # Codex's case
+                ([BoxError("open box"), "read"], "failed", "open box", True),
+                ([early, idle], "failed", str(early), False),
+                ([gone], "failed", "the system did not answer: ProcessLookupError", False),
+                ([], "failed", str(idle), False)):
+            with self.subTest(readings=readings):
+                observer = self.watch(readings)[0]
+                result = observer.result()
+                self.assertEqual((result["status"], result.get("reason"), observer.done.exists()), (status, why, done))
 
     def test_a_folder_left_after_stop_is_not_clean(self):
-        observer, held = self.watch([{"run-1"}, {"run-1"}])
+        observer, held = self.watch(["read"])
         engine, broker = sorted(held, key=lambda folder: folder.name, reverse=True)
         self.assertFalse(observer.cleared())
         engine.rmdir()
@@ -383,30 +591,30 @@ class Observer(unittest.TestCase):
         broker.rmdir()
         self.assertTrue(observer.cleared())
 
-    def test_a_process_that_ends_mid_read_is_looked_at_again(self):
-        for error in (ProcessLookupError("gone"), KeyError(7), StopIteration()):
-            with self.subTest(error=type(error).__name__):
-                base = self.temporary()
-                observer = BOX["BoxObserver"](mock.Mock(pid=1), base, "a", "b")
-                observer.stop = mock.Mock()
-                observer.stop.wait.side_effect = [False, False, True]
-                folders = {base / "engine-bind-abc123", base / "em-abc123"}
-                with mock.patch.dict(BOX["BoxObserver"].watch.__globals__, {
-                        "unfinished": lambda _: {"run-1"}, "socket_folders": lambda _: folders,
-                        "check_box": mock.Mock(side_effect=[error, {"engine": {}}])}):
-                    observer.watch()
-                self.assertEqual(observer.result()["status"], "passed")
+    def test_without_folders_nothing_is_known_to_be_gone(self):
+        self.assertFalse(self.watch([])[0].cleared())
+        names = [f"/private/tmp/{name}-abc123/.copy-live.lock" for name in ("engine-bind", "em")]
+        for held, good in ((names, True), (names[:1], False), ([], False)):
+            with mock.patch.dict(BOX["socket_folders"].__globals__, {"LINUX": False, "macos_open_files": lambda _: [
+                    {"name": name} for name in held]}):
+                if good:
+                    self.assertEqual(len(BOX["socket_folders"](1)), 2)
+                else:
+                    with self.assertRaisesRegex(Unsure, "not readable"):
+                        BOX["socket_folders"](1)
 
-    def test_unreadable_folders_fail(self):
-        self.assertEqual(self.watch([{"run-1"}] * 2, folders=("engine-bind-abc123",))[0].result()["status"], "failed")
-
-    def test_the_journal_names_running_prompts(self):
+    def test_the_journal_says_how_far_each_answer_is(self):
         data = self.temporary()
         runs = data / "providers/model-provider/journal/runs"
         runs.mkdir(parents=True)
-        for name, status in (("sha256-1.json", "running"), ("sha256-2.json", "completed"), (".tmp", "running")):
-            (runs / name).write_text(json.dumps({"status": status}))
-        self.assertEqual(BOX["unfinished"](data), {"sha256-1.json"})
+        words = [{"kind": "dispatched"}, {"kind": "text_delta"}, {"kind": "text_delta"}]
+        for name, status, events in (("sha256-1.json", "running", words), ("sha256-2.json", "completed", words[:1]),
+                                     (".tmp", "running", words)):
+            (runs / name).write_text(json.dumps({"status": status, "events": events}))
+        self.assertEqual(BOX["answers"](data), {"sha256-1.json": (True, 2), "sha256-2.json": (False, 0)})
+        (runs / "sha256-3.json").write_text("{")
+        with self.assertRaises(ValueError):
+            BOX["answers"](data)
 
     def test_another_homes_folder_has_the_shape_recovery_looks_for(self):
         # checked_executable.rs `recover_directories`: six ASCII letters or digits, 0700, a 0600 lock.

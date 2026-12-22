@@ -104,13 +104,14 @@ supported Local AI operation, run one active Home per device.
 ### What the engine's box holds
 
 `scripts/installed-engine-box.py` reads the running engine and model provider
-of an installed Home from outside, while the engine answers a prompt. It then
+of an installed Home from outside, while an answer grows. It then
 asks the operating system what those two processes may do. On Linux it makes
 the system calls in the live process; on macOS it asks Seatbelt about the live
 process. The same question must be answered "allowed" for the file the engine
 needs, and for the harness itself. macOS gives no exact answer about another
 process's connections and signals, so there the harness takes on the live
-process's own rules and tries those calls itself.
+process's own rules and tries those calls itself. Something it could not read
+never counts: it looks again, and in the end the check fails with that reason.
 
 | | Linux x86_64 and aarch64 | macOS on Apple silicon |
 | --- | --- | --- |

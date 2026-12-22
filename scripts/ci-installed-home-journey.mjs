@@ -659,7 +659,8 @@ try {
             desktop = true;
           }
           await assistant.locator('#agent-composer-send[data-mode="send"]').waitFor({ state: "visible", timeout: 10000 });
-          return await (await startResourceTurn(assistant, offer, "Tell me a long story about a lighthouse.", 1024)).terminal;
+          return await (await startResourceTurn(assistant, offer,
+            "Write a very long and detailed novel about a lighthouse keeper. Begin with chapter one and keep writing.", 1024)).terminal;
         },
       });
     }
