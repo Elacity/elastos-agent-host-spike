@@ -1115,7 +1115,9 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           const handled = { handled: true };
           const retry = { handled: true, retry: true };
           if (!payload || !payload.app || currentApp() !== payload.app) return retry;
-          const current = () => currentApp() === payload.app && (!isCurrent || isCurrent());
+          // The answer belongs to the opening it was pressed in.
+          const pressed = showing();
+          const current = () => showing() === pressed && (!isCurrent || isCurrent());
           try {
             const answer = await Promise.resolve(options.press(payload));
             if (!current()) return handled;
