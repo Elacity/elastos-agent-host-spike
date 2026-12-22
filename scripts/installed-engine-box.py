@@ -20,16 +20,20 @@ refusal without namespaces, and recovery after a killed Runtime.
 """
 import argparse
 import base64
+import contextlib
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
 import platform
 import re
 import runpy
+import secrets
 import shutil
 import signal
 import socket
+import string
 import struct
 import subprocess
 import sys
@@ -329,6 +333,20 @@ def macos_executable(pid):
     return os.fsdecode(buffer.raw[:length]) if length > 0 else None
 
 
+IMAGES = {}
+
+
+def image_digest(pid):
+    """The digest of the file the kernel runs. One unchanged file is read once."""
+    path = macos_executable(pid)
+    require(path is not None, "the live process has no readable program file")
+    info = os.stat(path)
+    key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if key not in IMAGES:
+        IMAGES[key] = sha256(path)
+    return IMAGES[key]
+
+
 def macos_environment(text, command):
     """`ps -E` prints the environment after the command."""
     require(text.startswith(command), "the live process changed while it was read")
@@ -393,6 +411,7 @@ def macos_ps_environment(pid, command):
 def macos_facts(pid, runtime, role, data, weight, engine_socket, rows):
     row, watcher = rows[pid], rows[pid]["parent"]
     require(rows[watcher]["parent"] == runtime, f"{role} is not started by the Runtime's watcher")
+    require(image_digest(watcher) == image_digest(runtime), f"{role} is started by a program that is not the Runtime")
     require(not any(other["parent"] == pid for other in rows.values()), f"{role} owns a child process")
     # The Runtime's own environment is readable the same way, so an empty answer means empty.
     require(any(entry.startswith("HOME=") for entry in macos_ps_environment(runtime, rows[runtime]["command"])),
@@ -432,13 +451,23 @@ def macos_probe(pid, role, allowed, refused, folder):
 
 # --- One check for both systems ---------------------------------------------
 
-def refused_paths(data, weight, role):
-    """Existing files a boxed process must not open. The harness opens each."""
+# A Home that keeps no stored key, or no settings of its own, lacks these.
+OPTIONAL = {"the model provider's settings", "the stored keys folder", "a stored key", "a file beside the model"}
+
+
+def refused_paths(data, weight, role, complete):
+    """Files a boxed process must not open, and the names of those not there.
+
+    The harness opens each one first. Only the `OPTIONAL` ones may be absent, and
+    none may when `complete`; the receipt names every one that was not asked.
+    """
+    secrets_folder = data / "providers/model-provider/secrets"
     candidates = {
         "the Home's device key": data / "identity/device.key",
         "the sign-in record": data / "ElastOS/System/Auth/auth-state.json",
         "the model provider's settings": data / "providers/model-provider/config.json",
-        "the stored keys folder": data / "providers/model-provider/secrets",
+        "the stored keys folder": secrets_folder,
+        "a stored key": next(iter(sorted(secrets_folder.glob("*"))), secrets_folder / "none"),
         "the installed components": data / "components.json",
         "the Home folder": data,
         "the owner's home folder": Path.home(),
@@ -448,16 +477,15 @@ def refused_paths(data, weight, role):
     }
     if role == PROVIDER:
         candidates["the model file"] = weight
-    refused = {}
+    refused, absent = {}, []
     for name, path in candidates.items():
         try:
             os.close(os.open(path, os.O_RDONLY))
+            refused[name] = path
         except OSError:
-            continue
-        refused[name] = path
-    for name in ("the Home folder", "the owner's home folder", "the installed components"):
-        require(name in refused, "the harness cannot open the files it asks about")
-    return refused
+            require(name in OPTIONAL and not complete, f"the harness itself cannot open {name}")
+            absent.append(name)
+    return refused, absent
 
 
 def find_boxed(runtime, engine_sha, provider_sha):
@@ -473,7 +501,7 @@ def find_boxed(runtime, engine_sha, provider_sha):
         candidates = [pid for pid, row in rows.items() if rows.get(row["parent"], {}).get("parent") == runtime]
     for pid in candidates:
         try:
-            role = wanted.get(sha256(f"/proc/{pid}/exe" if LINUX else macos_executable(pid) or "/dev/null"))
+            role = wanted.get(sha256(f"/proc/{pid}/exe") if LINUX else image_digest(pid))
             if role == ENGINE:
                 command = (Path(f"/proc/{pid}/cmdline").read_bytes().decode().replace("\0", " ") if LINUX
                            else rows[pid]["command"])
@@ -488,7 +516,7 @@ def find_boxed(runtime, engine_sha, provider_sha):
     return found, Path(match[1]), Path(match[2])
 
 
-def check_box(runtime, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER)):
+def check_box(runtime, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER), complete=False):
     """Check the live engine and provider. `None` while they are not both up.
 
     Both are read; the processes in `roles` are also asked what they may open.
@@ -507,35 +535,72 @@ def check_box(runtime, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER))
         if role in roles:
             allowed = {"its model file": weight} if role == ENGINE else {
                 "its journal": data / "providers/model-provider/journal"}
-            answers = (linux_probe if LINUX else macos_probe)(
-                pid, role, allowed, refused_paths(data, weight, role), data)
-            facts["answers"] = answers
+            refused, absent = refused_paths(data, weight, role, complete)
+            facts["answers"] = (linux_probe if LINUX else macos_probe)(pid, role, allowed, refused, data)
+            facts["not_present"] = absent
         receipt[role] = facts
     return receipt
 
 
+def unfinished(data):
+    """The prompts the model provider's own journal says are still running."""
+    running = set()
+    for path in (Path(data) / "providers/model-provider/journal/runs").glob("sha256-*.json"):
+        try:
+            if json.loads(path.read_text()).get("status") == "running":
+                running.add(path.name)
+        except (OSError, ValueError):
+            continue  # replaced while it was read
+    return running
+
+
+def socket_folders(runtime):
+    """The private socket folders this Runtime holds, by the lock file open in each."""
+    if LINUX:
+        names = []
+        for entry in Path(f"/proc/{runtime}/fd").iterdir():
+            try:
+                names.append(os.readlink(entry))
+            except FileNotFoundError:
+                continue
+    else:
+        listed = subprocess.run(["lsof", "-nP", "-w", "-p", str(runtime), "-Fn"], text=True, timeout=20,
+                                stdout=subprocess.PIPE, env={"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C"}).stdout
+        names = [line[1:] for line in listed.splitlines() if line.startswith("n")]
+    return {Path(name).parent for name in names if re.search(r"/(engine-bind|em)-[^/]+/\.copy-live\.lock$", name)}
+
+
 class BoxObserver:
-    """Watch one Home and check the box the first time engine and provider run."""
+    """Watch one Home and check the box while one of its prompts is running."""
     def __init__(self, child, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER)):
-        self.child, self.arguments = child, (data, engine_sha, provider_sha, roles)
-        self.folder = self.unread = None
+        self.child, self.data, self.arguments = child, Path(data), (data, engine_sha, provider_sha, roles)
+        self.folders = set()
         self.receipt, self.error, self.stop = None, None, threading.Event()
+        self.unread = "engine and provider were never seen running together"
         self.thread = threading.Thread(target=self.watch, daemon=True)
 
     def watch(self):
-        while not self.stop.wait(.2):
+        while not self.stop.wait(.05):
             try:
-                boxed = find_boxed(self.child.pid, *self.arguments[1:3])
-                self.receipt = boxed and check_box(self.child.pid, *self.arguments)
-                self.folder = boxed[2].parent.parent if boxed else None
+                before = unfinished(self.data)
+                receipt = check_box(self.child.pid, *self.arguments) if before else None
+                if receipt is None:
+                    continue
+                folders = socket_folders(self.child.pid)
+                # The same prompt must still be running once the box was read.
+                if not before & unfinished(self.data):
+                    self.unread = "the prompt ended before the box was read"
+                    continue
+                require({folder.name.rsplit("-", 1)[0] for folder in folders} == {"engine-bind", "em"},
+                        "the Runtime's private socket folders are not readable")
+                self.receipt, self.folders = receipt, folders
+                return
             except BoxError as error:
                 self.error = str(error)
+                return
             except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as error:
                 # A process that ended while it was read is no answer; look again.
                 self.unread = f"the live process could not be read: {type(error).__name__}"
-                continue
-            if self.receipt or self.error:
-                return
 
     def __enter__(self):
         self.thread.start()
@@ -546,15 +611,15 @@ class BoxObserver:
         self.thread.join(60)
 
     def cleared(self):
-        """After Home stopped: its engine folder and private copies are gone."""
-        copies = Path(self.arguments[0]) / "provider-copies"
-        return (self.folder is None or not self.folder.exists()) and not (
+        """After Home stopped: its engine and broker folders and private copies are gone."""
+        copies = self.data / "provider-copies"
+        return not any(folder.exists() for folder in self.folders) and not (
             copies.exists() and any(path.is_dir() for path in copies.iterdir()))
 
     def result(self):
         if self.receipt:
-            return {"status": "passed", **self.receipt}
-        return {"status": "failed", "reason": self.error or self.unread or "engine and provider were never seen running together"}
+            return {"status": "passed", "during_a_prompt": True, **self.receipt}
+        return {"status": "failed", "reason": self.error or self.unread}
 
 
 # --- A disposable signed Home from built binaries ---------------------------
@@ -634,6 +699,8 @@ def stage(arguments, home, data):
     root.mkdir(parents=True, mode=0o700)
     (data / "providers").chmod(0o700)
     helper["write_bytes"](root / "config.json", helper["canonical"]({"offers": [offer]}), 0o600)
+    (root / "secrets").mkdir(mode=0o700)
+    helper["write_bytes"](root / "secrets/box-canary", b"secret-canary", 0o600)
 
     def component(name, provides=None):
         binary = data / "bin" / name
@@ -857,7 +924,7 @@ def answer(server, engine_sha, provider_sha):
         run = server.send("Tell me a long story about a lighthouse.")
         receipt, active = None, True
         while active and receipt is None:
-            receipt = check_box(server.child.pid, server.data, engine_sha, provider_sha)
+            receipt = check_box(server.child.pid, server.data, engine_sha, provider_sha, complete=True)
             active = server.state(run) is None
         text = reply_text(server.finish(run))
         if receipt and active:
@@ -865,34 +932,54 @@ def answer(server, engine_sha, provider_sha):
     else:
         raise BoxError("the engine was never read while a prompt was going on")
     receipt["prompts"] = attempt
-    receipt["idle"] = check_box(server.child.pid, server.data, engine_sha, provider_sha)
+    receipt["idle"] = check_box(server.child.pid, server.data, engine_sha, provider_sha, complete=True)
     require(receipt["idle"], "the engine did not stay for the next prompt")
     receipt["reply_characters"] = len(text)
     return receipt
 
 
-def kill_and_recover(server, scratch, engine_sha, provider_sha):
-    """SIGKILL the Runtime: its children end, and the next start clears up."""
-    found, _, bound = find_boxed(server.child.pid, engine_sha, provider_sha)
-    births = {pid: birth(pid) for pid in found.values()}
-    engine_folder, brokers = bound.parent.parent, list(scratch.glob("em-*"))
-    require(engine_folder.is_dir() and brokers, "the live socket folders are missing")
-    import fcntl
-    with tempfile.TemporaryDirectory(prefix="engine-bind-", dir="/tmp") as sibling:
-        # Another Home's live folder: same shape, lock held here.
-        with open(Path(sibling) / ".copy-live.lock", "xb") as lock:
+@contextlib.contextmanager
+def other_home_folder(live):
+    """A socket folder as another Home leaves it: the Runtime's own name, modes and lock."""
+    alphabet = string.ascii_letters + string.digits
+    folder = Path("/tmp").resolve() / ("engine-bind-" + "".join(secrets.choice(alphabet) for _ in range(6)))
+    folder.mkdir(mode=0o700)
+    lock_path = folder / ".copy-live.lock"
+    try:
+        with open(lock_path, "xb") as lock:
             os.fchmod(lock.fileno(), 0o600)
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            server.child.kill()
-            server.child.wait(20)
-            wait_until(lambda: not any(alive(pid, start) for pid, start in births.items()),
-                       "the engine or provider outlived a killed Runtime")
-            require(engine_folder.is_dir(), "the killed Runtime left no folder, so recovery proves nothing")
-            server.start()
-            wait_until(lambda: not engine_folder.exists() and not any(path.exists() for path in brokers),
-                       "the next start left a dead Runtime's socket folder")
-            require(Path(sibling).is_dir(), "the next start removed a live Home's socket folder")
-    return {"children_ended": True, "socket_folders_cleared": True, "live_sibling_kept": True}
+            if live:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield folder
+    finally:
+        lock_path.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            folder.rmdir()
+
+
+def kill_and_recover(server, engine_sha, provider_sha):
+    """SIGKILL the Runtime: its children end, and the next start clears up."""
+    found, _, _ = find_boxed(server.child.pid, engine_sha, provider_sha)
+    births = {pid: birth(pid) for pid in found.values()}
+    folders = socket_folders(server.child.pid)
+    require({folder.name.rsplit("-", 1)[0] for folder in folders} == {"engine-bind", "em"},
+            "the live socket folders are missing")
+    # The dead twin differs only by its lock. Its removal shows that the live one
+    # was considered and kept, not skipped for its name or mode.
+    with other_home_folder(live=True) as live, other_home_folder(live=False) as dead:
+        server.child.kill()
+        server.child.wait(20)
+        wait_until(lambda: not any(alive(pid, start) for pid, start in births.items()),
+                   "the engine or provider outlived a killed Runtime")
+        require(all(folder.is_dir() for folder in folders),
+                "the killed Runtime left no folder, so recovery proves nothing")
+        server.start()
+        wait_until(lambda: not any(folder.exists() for folder in folders),
+                   "the next start left a dead Runtime's socket folder")
+        wait_until(lambda: not dead.exists(), "the next start left another dead Home's socket folder")
+        require((live / ".copy-live.lock").is_file(), "the next start removed a live Home's socket folder")
+    return {"children_ended": True, "socket_folders_cleared": len(folders), "dead_sibling_cleared": True,
+            "live_sibling_kept": True}
 
 
 def stop_clean(server, scratch):
@@ -984,7 +1071,7 @@ def main():
             server.start()
             server.enroll()
             record["box"] = answer(server, engine_sha, provider_sha)
-            record["killed_runtime"] = kill_and_recover(server, scratch, engine_sha, provider_sha)
+            record["killed_runtime"] = kill_and_recover(server, engine_sha, provider_sha)
             record["box_after_restart"] = answer(server, engine_sha, provider_sha)
         record["stopped"] = stop_clean(server, scratch)
         record["status"] = "passed"

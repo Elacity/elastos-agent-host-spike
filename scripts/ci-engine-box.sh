@@ -21,6 +21,9 @@ prove() {
 }
 setting=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
 if [[ "$(uname -s)" == Linux && -e "$setting" && "${CI:-}" == true ]]; then
+    # Whatever happens, the machine leaves with the setting it came with.
+    previous="$(cat "$setting")"
+    trap 'sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns="$previous"' EXIT
     sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
     prove refusal --no-namespaces machine "$@"
     sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0

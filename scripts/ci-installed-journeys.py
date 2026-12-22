@@ -1707,6 +1707,7 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
     finite = None
     repair_runtime = None
     log = None
+    box = None
     try:
         if repair:
             repair_runtime = RepairRuntime(home, data, f"127.0.0.1:{number}", environment,
@@ -1827,7 +1828,7 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
                                        if sys.platform == "darwin" else
                                        {"status": "unavailable_with_confined_provider_stderr"})
                 record["results"]["model_timing_observer"] = "passed" if timing.get("observer_complete") is True else "failed"
-        if model and not finite and not repair and not box.cleared():
+        if box and not finite and not repair and not box.cleared():
             record["results"]["engine_box"] = "failed"
             record["engine_box"].update(status="failed", reason="Home left an engine folder or private copy after it stopped")
         if holder:

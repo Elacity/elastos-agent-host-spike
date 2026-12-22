@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The box checks refuse each opened box, on every host, without an engine."""
+import fcntl
 import json
 import os
 import runpy
@@ -153,10 +154,12 @@ class MacFacts(unittest.TestCase):
             self.descriptors("p9\n")
 
     def test_lineage(self):
-        rows = {1: {"parent": 0}, 2: {"parent": 1}, 3: {"parent": 2, "command": "llama"}}
-        for runtime, message in ((9, "not started by the Runtime's watcher"), (1, "owns a child process")):
-            rows[4] = {"parent": 3}
-            with self.assertRaisesRegex(BoxError, message):
+        rows = {1: {"parent": 0}, 2: {"parent": 1}, 3: {"parent": 2, "command": "llama"}, 4: {"parent": 3}}
+        for runtime, images, message in ((9, {}, "not started by the Runtime's watcher"),
+                                         (1, {1: "runtime", 2: "other"}, "not the Runtime"),
+                                         (1, {1: "runtime", 2: "runtime"}, "owns a child process")):
+            with mock.patch.dict(BOX["macos_facts"].__globals__, {"image_digest": images.get}), \
+                    self.assertRaisesRegex(BoxError, message):
                 BOX["macos_facts"](3, runtime, ENGINE, self.DATA, self.WEIGHT, self.BOUND, rows)
 
     def test_environment_is_what_follows_the_command(self):
@@ -164,6 +167,27 @@ class MacFacts(unittest.TestCase):
         entries = BOX["macos_environment"]("llama --x HOME=/Users/x", "llama --x")
         with self.assertRaisesRegex(BoxError, "not given"):
             BOX["check_environment"](entries, ENGINE, self.DATA)
+
+
+class RefusedPaths(unittest.TestCase):
+    """A file that is not there is named, never counted as refused."""
+    def test_absent_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            for name in ("identity/device.key", "ElastOS/System/Auth/auth-state.json", "components.json", "m/weights.gguf"):
+                (data / name).parent.mkdir(parents=True, exist_ok=True)
+                (data / name).write_text("x")
+            weight = data / "m/weights.gguf"
+            refused, absent = BOX["refused_paths"](data, weight, PROVIDER, False)
+            self.assertEqual(set(absent), BOX["OPTIONAL"])
+            self.assertFalse(set(absent) & set(refused))
+            with self.assertRaisesRegex(BoxError, "cannot open the model provider's settings"):
+                BOX["refused_paths"](data, weight, PROVIDER, True)
+            for name, path in (("the Home's device key", "identity/device.key"), ("the model file", "m/weights.gguf")):
+                (data / path).unlink()
+                with self.assertRaisesRegex(BoxError, "cannot open " + name):
+                    BOX["refused_paths"](data, weight, PROVIDER, False)
+                (data / path).write_text("x")
 
 
 class LiveAnswers(unittest.TestCase):
@@ -220,8 +244,13 @@ class Answer(unittest.TestCase):
         server = mock.Mock(child=mock.Mock(pid=1), data=Path("/x"))
         server.state.side_effect = lambda _: next(states)
         server.finish.return_value = terminal or self.DONE
-        with mock.patch.dict(BOX["answer"].__globals__, {"check_box": lambda *_: {"engine": {}}}):
-            return BOX["answer"](server, "a", "b")
+        check = mock.Mock(side_effect=lambda *_, **__: {"engine": {}})
+        with mock.patch.dict(BOX["answer"].__globals__, {"check_box": check}):
+            try:
+                return BOX["answer"](server, "a", "b")
+            finally:
+                # This Home is staged here, so no question may be left out.
+                self.assertTrue(all(call.kwargs == {"complete": True} for call in check.call_args_list))
 
     def test_a_check_during_the_prompt_counts(self):
         self.assertEqual(self.answer([None])["prompts"], 1)
@@ -240,6 +269,118 @@ class Answer(unittest.TestCase):
             self.answer([None], {"status": "failed"})
 
 
+@unittest.skipUnless(BOX["LINUX"], "ptrace is the Linux question")
+class BlockedCalls(unittest.TestCase):
+    """A process waiting in the kernel goes on with the same wait after it was asked."""
+    WAITS = {
+        "read": "data = os.read(0, 9)",
+        "accept": "c, _ = s.accept(); data = c.recv(9)",
+        "poll": "p = select.poll(); p.register(0, select.POLLIN); assert p.poll() == [(0, select.POLLIN)]; data = os.read(0, 9)",
+        "epoll": "e = select.epoll(); e.register(0, select.EPOLLIN); assert e.poll() == [(0, select.EPOLLIN)]; data = os.read(0, 9)",
+    }
+
+    def test_each_wait_ends_with_its_own_answer(self):
+        for name, wait in self.WAITS.items():
+            with self.subTest(wait=name), tempfile.TemporaryDirectory() as folder:
+                path = folder + "/s"
+                program = ("import os, select, socket, sys\ns = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)\n"
+                           f"print('ready', flush=True)\n{wait}\nprint('got', data.decode(), flush=True)\n")
+                child = subprocess.Popen([sys.executable, "-c", program, path], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual(child.stdout.readline(), "ready\n")
+                    time.sleep(.2)
+                    for _ in range(3):
+                        with BOX["LiveCalls"](child.pid) as live:
+                            # The last call leaves -1 and 0x4206 as the kernel's most recent first arguments.
+                            self.assertEqual(live.call("ptrace", 0x4206, 2 ** 30, 0, 0), -3)
+                            self.assertEqual(live.call("connect", -1, 0, 0), -9)
+                        time.sleep(.05)
+                    self.assertIsNone(child.poll())
+                    if name == "accept":
+                        with socket.socket(socket.AF_UNIX) as client:
+                            client.connect(path)
+                            client.sendall(b"hello")
+                            self.assertEqual(child.stdout.readline(), "got hello\n")
+                    else:
+                        child.stdin.write("hello")
+                        child.stdin.flush()
+                        self.assertEqual(child.stdout.readline(), "got hello\n")
+                    self.assertEqual(child.wait(10), 0)
+                finally:
+                    child.kill()
+                    child.wait()
+                    child.stdin.close()
+                    child.stdout.close()
+
+
+class Observer(unittest.TestCase):
+    """The journey's observer counts one prompt that outlasts the check."""
+    def watch(self, journal, folders=("engine-bind-abc123", "em-abc123")):
+        journal, base = iter(journal), self.temporary()
+        held = {base / name for name in folders}
+        for folder in held:
+            folder.mkdir()
+        observer = BOX["BoxObserver"](mock.Mock(pid=1), base, "a", "b")
+        observer.stop = mock.Mock()
+        observer.stop.wait.side_effect = [False] * 3 + [True]
+        with mock.patch.dict(BOX["BoxObserver"].watch.__globals__, {
+                "unfinished": lambda _: next(journal), "check_box": lambda *_: {"engine": {}},
+                "socket_folders": lambda _: held}):
+            observer.watch()
+        return observer, held
+
+    def temporary(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return Path(folder.name)
+
+    def test_the_same_prompt_must_outlast_the_check(self):
+        self.assertEqual(self.watch([{"run-1"}, {"run-1"}])[0].result()["status"], "passed")
+        for journal in ([{"run-1"}, set()] * 3, [{"run-1"}, {"run-2"}] * 3):
+            result = self.watch(journal)[0].result()
+            self.assertEqual((result["status"], result["reason"]),
+                             ("failed", "the prompt ended before the box was read"))
+        self.assertEqual(self.watch([set()] * 3)[0].result()["status"], "failed")
+
+    def test_a_folder_left_after_stop_is_not_clean(self):
+        observer, held = self.watch([{"run-1"}, {"run-1"}])
+        engine, broker = sorted(held, key=lambda folder: folder.name, reverse=True)
+        self.assertFalse(observer.cleared())
+        engine.rmdir()
+        self.assertFalse(observer.cleared(), "a broker folder alone still counts")
+        broker.rmdir()
+        self.assertTrue(observer.cleared())
+
+    def test_unreadable_folders_fail(self):
+        self.assertEqual(self.watch([{"run-1"}] * 2, folders=("engine-bind-abc123",))[0].result()["status"], "failed")
+
+    def test_the_journal_names_running_prompts(self):
+        data = self.temporary()
+        runs = data / "providers/model-provider/journal/runs"
+        runs.mkdir(parents=True)
+        for name, status in (("sha256-1.json", "running"), ("sha256-2.json", "completed"), (".tmp", "running")):
+            (runs / name).write_text(json.dumps({"status": status}))
+        self.assertEqual(BOX["unfinished"](data), {"sha256-1.json"})
+
+    def test_another_homes_folder_has_the_shape_recovery_looks_for(self):
+        # checked_executable.rs `recover_directories`: six ASCII letters or digits, 0700, a 0600 lock.
+        source = (ROOT / "elastos/crates/elastos-runtime/src/provider/checked_executable.rs").read_text()
+        self.assertIn("suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric())", source)
+        for live in (True, False):
+            with BOX["other_home_folder"](live) as folder:
+                self.assertRegex(folder.name, r"\Aengine-bind-[A-Za-z0-9]{6}\Z")
+                self.assertEqual(folder.stat().st_mode & 0o7777, 0o700)
+                self.assertEqual((folder / ".copy-live.lock").stat().st_mode & 0o7777, 0o600)
+                with open(folder / ".copy-live.lock", "rb") as lock:
+                    if live:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    else:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(folder.exists())
+
+
 class Wiring(unittest.TestCase):
     def test_installed_journeys_require_the_box(self):
         journey = (ROOT / "scripts/ci-installed-journeys.py").read_text()
@@ -247,6 +388,10 @@ class Wiring(unittest.TestCase):
         self.assertIn('raise RuntimeError("installed engine box proof is incomplete', journey)
         shell = (ROOT / "scripts/ci-installed-journeys.sh").read_text()
         self.assertEqual(shell.count('"engine_box"'), 2)
+
+    def test_the_macos_core_limit_row_runs(self):
+        darwin = (ROOT / "scripts/helper-fence-rows.sh").read_text().split("  Darwin)\n", 1)[1].split("  Linux)\n", 1)[0]
+        self.assertIn("provider::engine_owner::tests::confined_engine_runs_with_root_cwd_and_zero_core_limit\n", darwin)
 
     def test_documents_state_the_box(self):
         for name in ("CAPSULE_MODEL", "CAPSULE_AUTHORING", "INSTALL"):

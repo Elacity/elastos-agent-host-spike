@@ -4512,10 +4512,11 @@ class InstalledJourneyTests(unittest.TestCase):
             (blocks / key[-3:-1] / f"{key}.data").write_bytes(b"package root")
 
     def execute(self, home, data, evidence, available=20 * 1024 ** 3, carrier=False, consumer_holds_root=False, memory_gib=0,
-                finite=None, box="passed", cleared=True):
+                finite=None, box="passed", cleared=True, exited=None):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
         child = mock.Mock(pid=12345)
-        child.poll.return_value = None
+        child.failure = None
+        child.poll.return_value = exited
         response = mock.MagicMock()
         response.__enter__.return_value.status = 200
         self.holder = mock.Mock(return_value=(mock.Mock(pid=23456), {"holder_did": "did:key:holder"}))
@@ -4664,6 +4665,13 @@ class InstalledJourneyTests(unittest.TestCase):
                     self.execute(home, data, evidence, box=box, cleared=cleared)
                 record = json.loads((evidence / "installed-journeys.json").read_text())
                 self.assertEqual(record["results"]["engine_box"], "failed")
+
+    def test_a_runtime_that_never_starts_keeps_its_own_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home, data, evidence, _ = self.fixture(Path(temp), "linux")
+            with self.assertRaisesRegex(AssertionError, "did not become healthy"):
+                self.execute(home, data, evidence, exited=1)
+            self.box.assert_not_called()
 
     def test_carrier_get_places_the_package_only_on_a_separate_holder_home(self):
         with tempfile.TemporaryDirectory() as temp:
