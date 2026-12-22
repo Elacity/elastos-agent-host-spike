@@ -3985,44 +3985,11 @@ mod tests {
     }
 
     /// Bytes a shrunk Unix pair holds when the reader never reads. Fill uses
-    /// `try_write`, which can occupy the last bytes; `write_all` of a large
-    /// chunk stops earlier. Fill stops at `WouldBlock` with no poll-out
-    /// ready, and stays inside a 1 MiB bound.
+    /// the same `write_all` pieces as `forward`, because Linux charges each
+    /// small Unix write as its own buffer slot. A 512-byte fill can report
+    /// thousands of unread bytes while those small writes already block.
     async fn unix_pair_unread_capacity() -> usize {
-        const FILL_BOUND: usize = 1024 * 1024;
-        let (writer, reader) = UnixStream::pair().unwrap();
-        shrink_unix_stream_buffers(&writer);
-        shrink_unix_stream_buffers(&reader);
-        let chunk = [0u8; 512];
-        let mut written = 0usize;
-        let mut spins = 0usize;
-        writer.writable().await.unwrap();
-        loop {
-            match writer.try_write(&chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    written = written.saturating_add(n);
-                    assert!(
-                        written <= FILL_BOUND,
-                        "unix pair fill stayed bounded: {written}"
-                    );
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if unix_fd_ready(&writer, libc::POLLOUT) {
-                        spins = spins.saturating_add(1);
-                        assert!(
-                            spins <= FILL_BOUND,
-                            "unix pair fill retries stayed bounded: {spins}"
-                        );
-                        writer.writable().await.unwrap();
-                        continue;
-                    }
-                    break;
-                }
-                Err(error) => panic!("unix pair fill: {error}"),
-            }
-        }
-        let capacity = unix_unread_bytes(&reader);
+        let capacity = unix_pair_forward_write_unread().await;
         assert!(
             capacity > STALLED_REPLY_HEAD.len(),
             "shrunk unix pair holds the response head: {capacity}"
@@ -4032,6 +3999,69 @@ mod tests {
             "shrunk unix pair holds the End chunk: {capacity}"
         );
         capacity
+    }
+
+    /// Fill a shrunk pair with the same `write_all` pieces `forward` uses:
+    /// the response head, then `9\r\n`, `data: x\n\n`, `\r\n` for each line.
+    /// Linux charges each small Unix write as its own `sk_buff`, so this
+    /// payload can sit far below a 512-byte fill of the same pair.
+    async fn unix_pair_forward_write_unread() -> usize {
+        const FILL_BOUND: usize = 1024 * 1024;
+        let (writer, reader) = UnixStream::pair().unwrap();
+        shrink_unix_stream_buffers(&writer);
+        shrink_unix_stream_buffers(&reader);
+        writer.writable().await.unwrap();
+        let line = b"data: x\n\n";
+        let header = format!("{:X}\r\n", line.len());
+        let mut pieces: Vec<&[u8]> = vec![STALLED_REPLY_HEAD];
+        let mut written = 0usize;
+        let mut spins = 0usize;
+        let mut piece = 0usize;
+        loop {
+            if piece >= pieces.len() {
+                pieces.push(header.as_bytes());
+                pieces.push(line);
+                pieces.push(b"\r\n");
+            }
+            let chunk = pieces[piece];
+            let mut rest = chunk;
+            let mut blocked = false;
+            while !rest.is_empty() {
+                match writer.try_write(rest) {
+                    Ok(0) => {
+                        blocked = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        written = written.saturating_add(n);
+                        assert!(
+                            written <= FILL_BOUND,
+                            "unix forward fill stayed bounded: {written}"
+                        );
+                        rest = &rest[n..];
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if unix_fd_ready(&writer, libc::POLLOUT) {
+                            spins = spins.saturating_add(1);
+                            assert!(
+                                spins <= FILL_BOUND,
+                                "unix forward fill retries stayed bounded: {spins}"
+                            );
+                            writer.writable().await.unwrap();
+                            continue;
+                        }
+                        blocked = true;
+                        break;
+                    }
+                    Err(error) => panic!("unix forward fill: {error}"),
+                }
+            }
+            if blocked {
+                break;
+            }
+            piece = piece.saturating_add(1);
+        }
+        unix_unread_bytes(&reader)
     }
 
     /// The chunked 200 head `write_response_head` writes for this fixture.
@@ -4148,6 +4178,22 @@ Connection: close\r\n\
     }
 
     #[tokio::test]
+    async fn unix_pair_capacity_matches_forward_chunk_writes() {
+        let capacity = unix_pair_unread_capacity().await;
+        let filled = unix_pair_forward_write_unread().await;
+        assert!(
+            filled > STALLED_REPLY_HEAD.len(),
+            "forward writes put body bytes on the unread pair: {filled}"
+        );
+        // End needs 37 free bytes. A capacity taken from 512-byte writes
+        // can sit thousands of bytes above this fill on Linux.
+        assert!(
+            capacity.saturating_sub(filled) < STALLED_END_CHUNK.len(),
+            "unix capacity {capacity} left room for the End line after forward writes filled {filled}"
+        );
+    }
+
+    #[tokio::test]
     async fn end_drops_a_reply_whose_provider_stopped_reading() {
         let StreamedReplyFixture {
             dir,
@@ -4188,6 +4234,11 @@ Connection: close\r\n\
             let mut streaming_tx = Some(streaming_tx);
             let mut blocked_tx = Some(blocked_tx);
             loop {
+                // Sample unread before the write. The write yields, and
+                // `provider_hold` can store this line's bytes during that
+                // yield. A sample after the write would already include
+                // them, and the wait would never see unread grow.
+                let before = sink_unread.load(Ordering::SeqCst);
                 // Upstream keeps streaming until Runtime drops the response.
                 if !write_upstream_line_until_blocked_or_closed(
                     &mut socket,
@@ -4207,10 +4258,7 @@ Connection: close\r\n\
                 // Wait until that line reaches the Unix pair, but only while
                 // the pair still has room. After it is full, keep writing so
                 // the TCP send buffer can fill and report `WouldBlock`.
-                if pipe_capacity.saturating_sub(sink_unread.load(Ordering::SeqCst))
-                    >= STALLED_END_CHUNK.len()
-                {
-                    let before = sink_unread.load(Ordering::SeqCst);
+                if pipe_capacity.saturating_sub(before) >= STALLED_END_CHUNK.len() {
                     // 30_000 waits of 1 ms match the 30 s hang guard.
                     let mut waits = 0usize;
                     loop {
