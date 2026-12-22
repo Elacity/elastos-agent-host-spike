@@ -605,6 +605,11 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/managed_tests/key_free_home.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/protected_content_config.rs",
       "name": "custody-provider",
       "slice": 3
