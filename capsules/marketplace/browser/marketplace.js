@@ -70,6 +70,7 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   const state = {
     // What Marketplace still needs from the owner's web access list, or null.
     webAccess: null,
+    webAccessSaves: 0,
     apps: [],
     mediaListings: [],
     destination: "discover",
@@ -788,13 +789,17 @@ import { createWebAccess, notAllowedText } from "./web-access.js";
   // A refused address and an outage look the same to a read that failed. Home
   // says which it is; when it cannot, the last answer stands.
   async function readWebAccess() {
-    state.webAccess = await webAccess.load().catch(() => state.webAccess);
+    const saves = state.webAccessSaves;
+    const answer = await webAccess.load().catch(() => state.webAccess);
+    // An answer from before the last saved yes still names what was allowed.
+    if (saves === state.webAccessSaves) state.webAccess = answer;
   }
 
   async function allowWebAccess() {
     await webAccess.allow(state.webAccess.hosts);
     // Home saved it: the old refusal is over, even if the next reads fail.
     state.webAccess = null;
+    state.webAccessSaves += 1;
     await Promise.all(!state.protectedContent
       ? [readWebAccess()]
       : state.mediaTab === "shops"

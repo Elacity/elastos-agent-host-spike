@@ -34,8 +34,17 @@ async function drawn(state, saved = false) {
     return source.slice(start, source.indexOf("\n  }\n", start) + 5);
   };
   return new Function("state", "saved", `return (async () => {
-    // Home saves the yes, and after that nothing answers.
-    const webAccess = { allow: async () => {}, load: async () => { throw new Error("unavailable"); } };
+    // A read starts, Home saves the yes, the old answer arrives, and after that nothing answers.
+    const old = state.webAccess, late = Promise.withResolvers();
+    let reads = 0;
+    const webAccess = { allow: async () => {}, load: async () => {
+      reads += 1;
+      if (reads === 1) return late.promise;
+      late.resolve(old);
+      await reading;
+      throw new Error("unavailable");
+    } };
+    const reading = saved ? readWebAccess() : null;
     const loadShopsData = () => readWebAccess(), loadMediaData = loadShopsData, loadCatalogItems = loadShopsData, loadPayTokens = loadShopsData;
     const els = { storeSections: {} }, icons = {};
     const emptyState = (title) => title, escapeHtml = (text) => text;
@@ -53,7 +62,7 @@ test("a failed read can be tried again unless it is the one that waits for permi
   const items = { host: "index.example", purpose: "items" };
   const purchases = { host: "a.example", purpose: "purchases" };
   const state = (needs, more = {}) => ({
-    catalogFailed: true, shopsUnavailable: true, webAccess: market({ needs, can_allow: true }), ...more,
+    catalogFailed: true, shopsUnavailable: true, webAccessSaves: 0, webAccess: market({ needs, can_allow: true }), ...more,
   });
   const page = (...needs) => drawn(state(needs));
   for (const [answer, retry, allow] of [
@@ -196,18 +205,27 @@ test("Wallet's old request is gone once Home saved the yes, even if nothing answ
   const parts = { p: {}, button: { addEventListener: (_, listener) => { parts.press = listener; } } };
   const section = { querySelector: (name) => parts[name] };
   const said = [];
+  const answer = { needs: [{ host: "prices.example", purpose: "prices" }], can_allow: true };
   let answers = true;
+  let late = null;
   const access = bindWebAccess({
     section, shellHeaders: () => ({}), showStatus: (text) => said.push(text),
     requestPasskeyStepUp: async () => "token",
     fetchJson: async () => {
       if (!answers) throw new Error("unavailable");
-      return { needs: [{ host: "prices.example", purpose: "prices" }], can_allow: true };
+      return late ? late.promise : answer;
     },
-    refresh: () => access.update([], { stale: true, unavailable: false }),
+    refresh: async () => {
+      // The answer to a read from before the save arrives now, and the next read fails.
+      late.resolve(answer);
+      await reading;
+      await access.update([], { stale: true, unavailable: false });
+    },
   });
   await access.update([], { stale: true, unavailable: false });
   assert.equal(section.hidden, false);
+  late = Promise.withResolvers();
+  const reading = access.update([], { stale: true, unavailable: false });
   answers = false;
   const before = globalThis.fetch;
   globalThis.fetch = async () => ({ ok: true, status: 200 });
