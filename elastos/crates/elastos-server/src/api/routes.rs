@@ -166,7 +166,45 @@ pub(crate) async fn resident_frame(
         Err(response) => return response,
     };
     let _query_names = query.principal.as_str();
+    if wait_for_first_frame(&runtime, &query.app, &principal).await {
+        // A sign-out during the wait ends this read before any frame is read.
+        match frame_shell_principal(&sessions, &shells, &headers).await {
+            Ok(current) if current == principal => {}
+            Ok(_) => return (StatusCode::UNAUTHORIZED, "no session").into_response(),
+            Err(response) => return response,
+        }
+    }
     resident_frame_body(&runtime, &query.app, &principal).await
+}
+
+/// The page asks for a frame the moment an app opens, before the app painted.
+/// An empty answer then cost it a whole turn of its 2 second timer. This read
+/// answers as soon as the first frame exists. The limit is shorter than the
+/// page's own (1.5 s) and the gateway client's (2 s), so a silent app still
+/// answers empty and the page asks again.
+const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+const FIRST_FRAME_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Waits only for a live app of this caller that has painted nothing yet.
+/// Returns whether any time passed.
+async fn wait_for_first_frame(runtime: &Runtime, app: &str, principal: &str) -> bool {
+    let limit = tokio::time::Instant::now() + FIRST_FRAME_WAIT;
+    let mut waited = false;
+    while tokio::time::Instant::now() < limit {
+        let Some(id) = resident_app_id(runtime, app, principal).await else {
+            break;
+        };
+        if runtime
+            .host_state()
+            .read_v2_frame(Some(principal), &id)
+            .is_some()
+        {
+            break;
+        }
+        waited = true;
+        tokio::time::sleep(FIRST_FRAME_STEP).await;
+    }
+    waited
 }
 
 #[derive(Deserialize, Serialize)]

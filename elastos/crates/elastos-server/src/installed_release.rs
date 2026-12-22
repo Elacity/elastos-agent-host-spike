@@ -29,6 +29,15 @@ const HEAD: &str = "release-head.json";
 const RELEASE: &str = "release.json";
 pub(crate) const REPAIR: &str = "Installed release inputs require repair. Preserve the installation files and ask the operator to restore the verified signed pair.";
 
+/// How one check reads the installed pair and the program it names.
+#[derive(Clone, Copy)]
+struct Reading {
+    repair_version: bool,
+    /// A launch check may use the hash kept for an unchanged program file.
+    /// Setup, update, Undo and repair read the whole file.
+    launch: bool,
+}
+
 pub(crate) struct InstalledRelease {
     pub(crate) head: Vec<u8>,
     pub(crate) release: Vec<u8>,
@@ -241,7 +250,10 @@ fn read_signed_release_after_gate(
         &head,
         &release,
         private,
-        repair_version,
+        Reading {
+            repair_version,
+            launch: for_host_start,
+        },
     )
     .context("Installed release envelope verification failed")?;
     let components = read_regular(&data.join("components.json"), MAX_COMPONENTS, false)
@@ -292,7 +304,10 @@ pub(crate) fn read_for_setup(
         &installation_release_head_path(data),
         &installation_release_manifest_path(data),
         true,
-        false,
+        Reading {
+            repair_version: false,
+            launch: false,
+        },
     )
     .map(|(installed, _)| installed)
 }
@@ -350,8 +365,12 @@ fn read_pair(
     private: bool,
     repair_version: bool,
 ) -> Result<InstalledRelease> {
+    let reading = Reading {
+        repair_version,
+        launch: false,
+    };
     let (installed, release) =
-        read_pair_and_binary(data, binary, source, head, release, private, repair_version)?;
+        read_pair_and_binary(data, binary, source, head, release, private, reading)?;
     admit_complete_support(data, binary, &release).context(REPAIR)?;
     Ok(installed)
 }
@@ -377,7 +396,7 @@ fn read_pair_and_binary(
     head: &Path,
     release: &Path,
     private: bool,
-    repair_version: bool,
+    reading: Reading,
 ) -> Result<(InstalledRelease, serde_json::Value)> {
     #[cfg(unix)]
     let (head_bytes, release_bytes) =
@@ -391,8 +410,7 @@ fn read_pair_and_binary(
             read_regular(release, MAX_METADATA, private)?,
         )
     };
-    admit_pair_and_binary(binary, source, &head_bytes, &release_bytes, repair_version)
-        .context(REPAIR)
+    admit_pair_and_binary(binary, source, &head_bytes, &release_bytes, reading).context(REPAIR)
 }
 
 fn admit_pair_and_binary(
@@ -400,16 +418,16 @@ fn admit_pair_and_binary(
     source: &TrustedSource,
     head_bytes: &[u8],
     release_bytes: &[u8],
-    repair_version: bool,
+    reading: Reading,
 ) -> Result<(InstalledRelease, serde_json::Value)> {
-    let release = admit_pair(source, head_bytes, release_bytes, repair_version)?;
+    let release = admit_pair(source, head_bytes, release_bytes, reading.repair_version)?;
     anyhow::ensure!(
         fs::symlink_metadata(&source.install_path)?.is_file()
             && fs::canonicalize(&source.install_path)? == binary,
         "Installed source binary path differs from its writer"
     );
     let platform = &release["payload"]["platforms"][crate::update::detect_release_platform()];
-    let (binary_sha256, binary_size) = file_digest(binary)?;
+    let (binary_sha256, binary_size) = program_digest(binary, reading.launch)?;
     admit_descriptor(&platform["binary"], &binary_sha256, binary_size)?;
     Ok((
         InstalledRelease {
@@ -419,6 +437,16 @@ fn admit_pair_and_binary(
         },
         release,
     ))
+}
+
+/// The file is opened under the same owner, mode and no-symlink rules either way.
+fn program_digest(binary: &Path, launch: bool) -> Result<(String, u64)> {
+    #[cfg(unix)]
+    if launch {
+        return crate::program_digest::launch_digest(&mut open_regular(binary, false)?);
+    }
+    let _ = launch;
+    file_digest(binary)
 }
 
 /// The installer admits its candidate set before the shared writer stages it.

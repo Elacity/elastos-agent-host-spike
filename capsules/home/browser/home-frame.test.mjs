@@ -605,6 +605,37 @@ test("a frame that answers after an app switch is dropped", async () => {
   }
 });
 
+test("opening another app does not wait behind the first app's unanswered read", async () => {
+  const panel = root();
+  panel.dataset.app = "AppA";
+  const asked = [];
+  let refresh;
+  const timer = startHomeFrame(
+    panel,
+    () => {
+      asked.push(panel.dataset.app);
+      if (panel.dataset.app === "AppA") return new Promise(() => {});
+      return Promise.resolve({
+        nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "second app" }] }],
+      });
+    },
+    60000,
+    { deadlineMs: 60000, onRefresh: (repoll) => { refresh = repoll; } },
+  );
+  try {
+    refresh();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(asked, ["AppA"], "the same app is not asked twice at once");
+    panel.dataset.app = "AppB";
+    refresh();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(asked, ["AppA", "AppB"]);
+    assert.ok(texts(panel).includes("second app"));
+  } finally {
+    clearInterval(timer);
+  }
+});
+
 test("button blocks render as native buttons with action, spans and disabled state", () => {
   const panel = root();
   panel.dataset.app = "docs-v2";
