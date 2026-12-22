@@ -11224,9 +11224,8 @@ pub(crate) mod tests {
         .expect("the launch task does not panic")
         .expect_err("the request for the read is refused");
         assert_eq!(refused.code(), "bundle_start_failed");
-        let sentence =
-            "capsule manifest does not declare authority to read localhost://test/bus/probe";
-        assert!(refused.to_string().contains(sentence), "{refused}");
+        let sentence = format!("capsule manifest does not declare authority to read {probe}");
+        assert!(refused.to_string().contains(&sentence), "{refused}");
         assert!(
             pending_store.list_pending().await.is_empty(),
             "no prompt was made"
@@ -11684,9 +11683,8 @@ pub(crate) mod tests {
         .expect("the launch task does not panic")
         .expect_err("the request for the probe is refused");
         assert_eq!(refused.code(), "bundle_start_failed");
-        let sentence =
-            "capsule manifest does not declare authority to read localhost://test/bus/probe";
-        assert!(refused.to_string().contains(sentence), "{refused}");
+        let sentence = format!("capsule manifest does not declare authority to read {probe}");
+        assert!(refused.to_string().contains(&sentence), "{refused}");
         assert!(
             pending_store.list_pending().await.is_empty(),
             "no prompt was made"

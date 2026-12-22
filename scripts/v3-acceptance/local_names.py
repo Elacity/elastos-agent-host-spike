@@ -10,7 +10,7 @@ import shutil
 import sys
 import time
 
-from v3home import ROOT, NoResult, edit_manifest
+from v3home import ROOT, NoResult, NotConnected, edit_manifest
 
 NEW, OLD = "localhost://did/get_did", "elastos://did/get_did"
 # Names that look like the service: other capitals, one letter from another alphabet, and one more part.
@@ -179,8 +179,11 @@ def served(home, told, mine, name):
             f"{name} reached a service it must not")
     # The process that runs the apps has a key of its own. Nothing may answer with it.
     for step in OTHERS:
-        assert "an app can only read this Home's identity" in told[step], \
-            f"{name}, {STEPS[step]}: another operation than reading the identity was answered: {told[step]}"
+        kind, _, answer = told[step].partition(" {")
+        refusal = json.loads("{" + answer) if kind == "answered error" else {}
+        assert (refusal.get("code"), refusal.get("message")) == \
+            ("unavailable", "an app can only read this Home's identity"), \
+            f"{name}, {STEPS[step]}: another operation than reading the identity is not refused: {told[step]}"
 
 
 def turned_away(home, folder, code, what, at_launch=False):
@@ -225,20 +228,24 @@ def prove(case, home, proven):
         # The same app as a person opens it, once the installed program can add it to Home.
         if home.has_command("capsule", "install"):
             home.add_app(bundle, cid)
-            told, _ = answers(home, home.open_from_launcher(name, cid))
-            served(home, told, mine, f"{name}, opened from Home's launcher")
+            try:
+                opened = home.open_from_launcher(name, cid)
+            except NotConnected as why:
+                raise AssertionError(f"{name} was added to Home, but its owner cannot open it there: {why}") from None
+            served(home, answers(home, opened)[0], mine, f"{name}, opened from Home's launcher")
 
-    # A Home that was set up while its own records had the old names, with its owner and their app, is updated.
+    # Old names in new state: this program made this Home, with an owner and their app, while its records had the old
+    # names. Then the records get the new names. A Home that release 2.0.2 made is the update test's to prove.
     older = case.home("older").install(old_records).start()
     older.enrol()
     before, cid = home_identity(older), install(older, variant(older, built, "old-name", asks=ask("elastos://did/*")))
-    served(older, answers(older, start(older, cid))[0], before, "old-name in a Home with old records")
+    served(older, answers(older, start(older, cid))[0], before, "old names in new state")
     older.stop()
     new_records(older)
     older.start()
     assert older.get("/api/apps/home/summary").status == 200, "the owner is not signed in after the update"
     assert home_identity(older) == before, "the update changed the identity of the Home"
-    served(older, answers(older, start(older, cid))[0], before, "old-name after the update")
+    served(older, answers(older, start(older, cid))[0], before, "old names in new state, after its records changed")
     older.stop()
 
     # No request in the manifest, or an owner who says no: every step is refused.
@@ -259,6 +266,7 @@ def prove(case, home, proven):
                 "localhost://DID/*", "elastos://Did/*", "localhost://d\u0456d/*", "elastos://d\u0456d/*",
                 "localhost://System/*", "localhost://users/*", "localhost://elastos/*", "elastos://localhost/*",
                 "elastos://localhost://did/*", "LOCALHOST://*", "elastos://./did/*", "elastos://./Did/*",
+                "elastos://did/./*", "elastos://did//*", "elastos://did/../*",
                 "localhost://chain/*", "localhost://peer/*",
                 "localhost://net/*", "elastos://net/*")]):
         folder = variant(home, built, f"bad-ask-{number}", asks=ask(name))

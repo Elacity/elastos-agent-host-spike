@@ -84,7 +84,7 @@ pub async fn provider_proxy(
     // and this route could only answer with that one.
     #[cfg(unix)]
     if scheme.eq_ignore_ascii_case("did")
-        && !session.is_shell()
+        && !owner_shell
         && crate::api::home_door::home_is_elsewhere()
     {
         return Err((

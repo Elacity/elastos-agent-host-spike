@@ -25,7 +25,7 @@ use anyhow::{Context, Result};
 use elastos_common::localhost::{
     canonical_resource_name, canonicalize_resource_uri, is_supported_resource_scheme,
     is_system_only_backend_resource, parse_local_service_uri, rooted_localhost_fs_path,
-    rooted_localhost_uri,
+    rooted_localhost_uri, spelled_as,
 };
 use elastos_common::AuthorityBound;
 use elastos_model_contract::{
@@ -2765,7 +2765,8 @@ fn resource_invoke_dispatch(
         reject_localhost_parent_segments(&scoped)?;
         Ok(scoped)
     };
-    let uri = canonical_resource_name(&scope_path(uri)?)?.into_owned();
+    let asked = scope_path(uri)?;
+    let uri = canonical_resource_name(&asked)?.into_owned();
 
     let scheme = provider_scheme_for_resource_uri(&uri)?;
     let mut body = request
@@ -2807,7 +2808,8 @@ fn resource_invoke_dispatch(
         }
     }
     if scheme == "launch" {
-        body["path"] = serde_json::Value::String(uri.to_string());
+        // The answer names the file as the app did.
+        body["path"] = serde_json::Value::String(asked);
     }
     if scheme == "localhost" {
         if let Some(object) = body.as_object_mut() {
@@ -3011,7 +3013,7 @@ async fn checks_before_plan_admit(
             "denied",
             manifest_denied_response(
                 &bridge_ctx.manifest_capabilities,
-                &dispatch.resource,
+                &spelled_as(request["uri"].as_str().unwrap_or(""), &dispatch.resource),
                 &dispatch.required_action.to_string(),
             ),
         ));
@@ -4643,7 +4645,8 @@ async fn handle_request_with_launch(
                         },
                     }));
                 }
-                let resource = match canonical_resource_name(resource) {
+                let asked = resource;
+                let resource = match canonical_resource_name(asked) {
                     Ok(resource) => resource,
                     Err(_) if target == RequestTarget::Launch => {
                         return Ok(bridge_error_envelope(id, "not_found", NO_LAUNCH));
@@ -4662,7 +4665,7 @@ async fn handle_request_with_launch(
                         "id": id,
                         "response": manifest_denied_response(
                             &ctx.manifest_capabilities,
-                            resource,
+                            asked,
                             &action.to_string(),
                         ),
                     }));
@@ -5107,7 +5110,7 @@ pub async fn handle_remote_request_with_audit_dir(
             ) {
                 Some(manifest_denied_response(
                     manifest_capabilities,
-                    &dispatch.resource,
+                    &spelled_as(request["uri"].as_str().unwrap_or(""), &dispatch.resource),
                     &dispatch.required_action.to_string(),
                 ))
             } else if let Err(message) = reject_localhost_user_area_root(&dispatch.resource)
@@ -6462,7 +6465,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap(),
             serde_json::json!({
-                "path": "localhost://launch/content/notes/abc.txt",
+                "path": name,
                 "size": 3,
                 "algorithm": "sha256",
                 "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

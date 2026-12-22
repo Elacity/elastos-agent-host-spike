@@ -2223,11 +2223,11 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         }
         BundleKind::Page
     } else if component_of_the_contract {
+        // Judged by the one spelling, so both names of a service meet the same rule.
         if let Some(ask) = manifest.asks.iter().find(|ask| {
-            localhost::canonical_resource_name(&ask.resource).is_err()
-                || ask.resource.starts_with("localhost://")
-                    && (!ask_is_canonical(&ask.resource)
-                        || ask_matches_runtime_resource(&ask.resource))
+            localhost::canonical_resource_name(&ask.resource).map_or(true, |name| {
+                !ask_is_canonical(&name) || ask_matches_runtime_resource(&name)
+            })
         }) {
             return Err(invalid(ask_refusal(&ask.resource)));
         }

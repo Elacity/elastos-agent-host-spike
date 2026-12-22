@@ -199,6 +199,16 @@ pub fn canonical_resource_name(uri: &str) -> Result<Cow<'_, str>, &'static str> 
     Ok(canonicalize_resource_uri(uri))
 }
 
+/// `name` as the app that asked with `asked` writes it. Home decides, records
+/// and compares by the one spelling; an answer to an app keeps the app's own.
+pub fn spelled_as(asked: &str, name: &str) -> String {
+    name.strip_prefix("localhost://")
+        .filter(|_| asked.starts_with("elastos://"))
+        .map(|rest| format!("elastos://{rest}"))
+        .filter(|old| canonicalize_resource_uri(old) == name)
+        .unwrap_or_else(|| name.to_string())
+}
+
 /// `elastos` for a blockchain or Carrier name, `localhost` for a local service.
 pub fn canonical_provider_resource_prefix(scheme: &str) -> &'static str {
     if is_elastos_network_name(scheme) {
@@ -785,6 +795,26 @@ mod tests {
                 "{given}"
             );
             assert_eq!(canonical_resource_name(name).as_deref(), Ok(name), "{name}");
+        }
+        for (asked, name, answer) in [
+            (
+                "elastos://launch/content/a",
+                "localhost://launch/content/a",
+                "elastos://launch/content/a",
+            ),
+            (
+                "localhost://did/*",
+                "localhost://did/get_did",
+                "localhost://did/get_did",
+            ),
+            (
+                "elastos://did/*",
+                "localhost://Users/a",
+                "localhost://Users/a",
+            ),
+            ("elastos://did/*", "elastos://chain/x", "elastos://chain/x"),
+        ] {
+            assert_eq!(spelled_as(asked, name), answer);
         }
         for odd in [
             "elastos://Did/get_did",

@@ -1288,11 +1288,13 @@ fn project_model_output_resource(
     let uri = output
         .get("uri")
         .and_then(serde_json::Value::as_str)
-        .map(canonicalize_resource_uri)
         .ok_or_else(|| anyhow::anyhow!("model resource output is missing uri"))?;
+    // The limit holds for the text the model gave, in either spelling.
+    let within = uri.len() <= MODEL_OUTPUT_URI_MAX_BYTES;
+    let uri = canonicalize_resource_uri(uri);
     if uri.trim() != uri
         || uri.len() <= prefix.len()
-        || uri.len() > MODEL_OUTPUT_URI_MAX_BYTES
+        || !within
         || !uri.starts_with(prefix)
         || uri.bytes().any(|byte| byte.is_ascii_control())
     {
