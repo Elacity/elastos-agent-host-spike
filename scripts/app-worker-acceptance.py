@@ -331,6 +331,25 @@ class InstalledHome(unittest.TestCase):
             self.assertTrue([name for name in names if "Thread_" in name], "sample listed no thread")
         self.assertFalse([name for name in names if "component-v2" in name or "component-deadline" in name])
 
+    def one_loss_ends_one_app(self, first, pid):
+        """Only the first app ran when `pid` was found, so it is that app's
+        process. Its loss ends that app; the other app and Home go on."""
+        self.assertEqual(set(self.workers()), {pid})
+        status, second = self.launch()
+        self.assertEqual(status, 200, second)
+        self.running(second["id"])
+        self.assertNotEqual(first, second["id"])
+        other, = set(self.workers()) - {pid}
+        os.kill(pid, signal.SIGKILL)
+        until("the lost app", lambda: self.app(first)["status"] == "failed")
+        self.assertEqual(self.app(first)["cause"], "abnormal worker exit")
+        self.assertEqual(self.app(second["id"])["status"], "running")
+        self.assertEqual(set(self.workers()), {other})
+        self.assertEqual(self.http("DELETE", f"/api/capsules/{second['id']}")[0] // 100, 2)
+        until("the stopped app", lambda: other not in self.workers())
+        self.assertEqual(self.app(second["id"])["status"], "stopped")
+        self.assertEqual(self.workers(), {})
+
     def test_an_app_runs_in_its_own_key_free_process(self):
         self.serve()
         self.assertTrue((self.data / "identity/device.key").is_file(), "this Home has a key to protect")
@@ -350,20 +369,7 @@ class InstalledHome(unittest.TestCase):
             return "bus-v2-fixture" in json.dumps(found)
         until("the app's question", asked)
 
-        status, second = self.launch()
-        self.assertEqual(status, 200, second)
-        self.running(second["id"])
-        other, = set(self.workers()) - {pid}
-
-        # One lost process ends one app. This Home and the other app go on.
-        os.kill(pid, signal.SIGKILL)
-        until("the lost app", lambda: self.app(first["id"])["status"] == "failed")
-        self.assertEqual(self.app(first["id"])["cause"], "abnormal worker exit")
-        self.assertEqual(self.app(second["id"])["status"], "running")
-        self.assertEqual(self.http("DELETE", f"/api/capsules/{second['id']}")[0] // 100, 2)
-        until("the stopped app", lambda: other not in self.workers())
-        self.assertEqual(self.app(second["id"])["status"], "stopped")
-        self.assertEqual(self.workers(), {})
+        self.one_loss_ends_one_app(first["id"], pid)
 
         # Home's end takes its apps with it.
         status, third = self.launch()
@@ -385,6 +391,7 @@ class InstalledHome(unittest.TestCase):
         pid, = self.workers()
         self.assert_key_free(pid, self.workers()[pid])
         self.assert_no_guest_here()
+        self.one_loss_ends_one_app(opened["id"], pid)
         # The child starts its own copy. Without it, no other one is used.
         worker.unlink()
         status, reply = self.launch()
