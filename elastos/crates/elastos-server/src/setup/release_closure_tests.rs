@@ -4163,6 +4163,32 @@ async fn browser_admission_refuses_an_app_revoked_while_it_is_checked() {
     }
 }
 
+/// An input that changes inside the first check refuses that page only, and one
+/// line says why. A name from the address cannot add a line of its own.
+#[tokio::test]
+async fn browser_admission_names_the_app_whose_inputs_changed_during_the_check() {
+    let (home, _) =
+        install_browser_admission_fixture("browser", browser_archive(serde_json::json!([])));
+    let config = home.data.join("config.toml");
+    crate::setup::during_next_browser_check(&home.data, move || {
+        fs::write(config, b"# changed\n").unwrap();
+    });
+    let (log, guard) = captured_warnings();
+    let refused = admit_browser_capsule_folder(&home.data, "browser").await;
+    drop(guard);
+    let error = refused.err().expect("changed inputs were admitted");
+    assert!(error.is::<InputsChanged>(), "{error:#}");
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("the inputs of browser changed"), "{log}");
+    assert!(!log.contains(home.data.to_str().unwrap()), "{log}");
+    assert!(admit_browser_capsule_folder(&home.data, "browser")
+        .await
+        .is_ok());
+    let forged = InputsChanged("a\nb".into()).to_string();
+    assert_eq!(forged.lines().count(), 1, "{forged}");
+}
+
 /// Replacing one of those folders, or opening it to others, still counts.
 #[tokio::test]
 async fn browser_admission_rechecks_a_replaced_or_opened_state_folder() {
