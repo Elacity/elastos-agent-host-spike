@@ -92,6 +92,7 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/system/agents/create",
     "POST /api/apps/system/agents/disable",
     "POST /api/apps/system/agents/document",
+    "POST /api/apps/marketplace/web-access",
     "POST /api/apps/system/agents/enable",
     "POST /api/apps/system/agents/launch",
     "POST /api/apps/system/agents/rename",
@@ -117,6 +118,7 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/apps/system/wallet/default",
     "POST /api/apps/system/wallet/managed",
     "POST /api/apps/system/www-policy",
+    "POST /api/apps/wallet/web-access",
     "POST /api/apps/wallet-walletconnect/internet",
     "POST /api/apps/wallet-walletconnect/relay-admission",
     "DELETE /api/apps/wallet-walletconnect/storage",
@@ -149,6 +151,10 @@ const REFUSED_TO_GUESTS: &[&str] = &[
     "POST /api/browser/session/request",
     "POST /api/capsules/interfaces/invoke",
     "POST /api/esp/initialize",
+    "POST /api/home/apps/install",
+    "POST /api/home/apps/remove",
+    "POST /api/home/catalog/refresh",
+    "POST /api/home/system/carrier-www",
     "POST /api/home/cli-mint/approve",
     "POST /api/home/cli-mint/begin",
     "POST /api/home/cli-mint/cancel",
@@ -199,6 +205,9 @@ fn changing_routes() -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     // A platform condition also says `any(`. It is no method.
     let source = source[start..end].replace("(any(", "(");
+    // Two routes share this handler, which is a `post`.
+    assert!(source.contains("let save_www = post("));
+    let source = source.replace("save_www", "post(save_www)");
     for route in source.split(".route(").skip(1) {
         let path = route.split_once(',').unwrap().0;
         let path = path.trim().trim_matches('"');

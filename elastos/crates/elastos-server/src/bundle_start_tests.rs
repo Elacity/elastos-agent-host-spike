@@ -13458,10 +13458,7 @@ async fn revocation_sweep_retries_an_evicted_stop_until_its_token_is_saved() -> 
     let error = home.runtime.stop_revoked_bundles(dir).await.unwrap_err();
     assert_eq!(
         error.to_string(),
-        format!(
-            "revocation not saved: pending revocations not saved: {}",
-            fs::read_to_string(&pending).unwrap_err()
-        )
+        "revocation not saved: pending revocations not saved: not a regular file"
     );
     assert_eq!(
         home.runtime.context_left_for_test(&id).await,

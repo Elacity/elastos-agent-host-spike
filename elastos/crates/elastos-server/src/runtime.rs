@@ -9861,7 +9861,9 @@ pub(crate) mod tests {
         let runtime = Arc::new(runtime);
         crate::enclave::bridge::tests::with_guest(|home| {
             let now = crate::auth::now_ts();
-            let visit = crate::auth::load_active_session_grant(home, "auth:visitor", now)?;
+            let mut visit = crate::auth::load_active_session_grant(home, "auth:visitor", now)?;
+            visit.apps.push("bundle:some-app".into());
+            crate::auth::store_session_grant(home, visit.clone())?;
             let open = || {
                 let grant = crate::api::gateway::issue_home_launch_token_for_auth_grant(
                     home,
