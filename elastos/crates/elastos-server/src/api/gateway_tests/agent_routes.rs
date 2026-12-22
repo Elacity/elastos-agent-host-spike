@@ -35,6 +35,22 @@ async fn call(app: &Router, path: &str, token: &str, body: Option<Value>) -> (St
     answer(app.clone().oneshot(request).await.unwrap()).await
 }
 
+/// The owner turns agents on, with the passkey.
+pub(super) async fn turn_on(
+    app: &Router,
+    data_dir: &std::path::Path,
+    token: &str,
+) -> (StatusCode, String) {
+    let proof = step_up_token_for_app_context(
+        data_dir,
+        SYSTEM_CAPSULE_ID,
+        token,
+        "agents.enable",
+        &json!({ "enabled": true }),
+    );
+    call(app, ENABLE, token, Some(json!({ "step_up_token": proof }))).await
+}
+
 /// The status and body text of a response.
 async fn answer(response: Response) -> (StatusCode, String) {
     let status = response.status();
@@ -1150,7 +1166,7 @@ mod on {
         let app = &installed.app;
         let owner = &installed.owner;
         assert_eq!(
-            call(app, ENABLE, &owner.system_token, None).await.0,
+            turn_on(app, data, &owner.system_token).await.0,
             StatusCode::OK
         );
         let before = std::fs::read(agent_file(data)).unwrap();
@@ -1343,9 +1359,34 @@ mod on {
         assert_eq!(no_token.0, StatusCode::FORBIDDEN, "{no_token:?}");
         assert!(!agent_file(dir.path()).exists(), "no refusal wrote a file");
 
-        let enabled = call(&app, ENABLE, &owner.system_token, None).await;
+        // Signed in is not enough. Turning agents on asks for the passkey.
+        let token = &owner.system_token;
+        let wrong = step_up_token_for_app_context(
+            dir.path(),
+            SYSTEM_CAPSULE_ID,
+            token,
+            "agent.start",
+            &json!({ "agent_id": "agent:v2:0123456789abcdef0123456789abcdef" }),
+        );
+        for body in [
+            None,
+            Some(json!({})),
+            Some(json!({ "step_up_token": "" })),
+            Some(json!({ "step_up_token": wrong })),
+        ] {
+            let refused = call(&app, ENABLE, token, body).await;
+            assert!(refused.0.is_client_error(), "{refused:?}");
+            assert!(!agent_file(dir.path()).exists(), "{refused:?}");
+        }
+        let enabled = turn_on(&app, dir.path(), token).await;
         assert_eq!(enabled, (StatusCode::OK, r#"{"enabled":true}"#.to_string()));
         assert!(agent_file(dir.path()).exists());
+        // Turning them off never asks.
+        let disabled = call(&app, DISABLE, token, None).await;
+        assert_eq!(
+            disabled,
+            (StatusCode::OK, r#"{"enabled":false}"#.to_string())
+        );
     }
 
     #[cfg(unix)]
@@ -1355,7 +1396,7 @@ mod on {
         let app = gateway_router(test_state(dir.path()));
         let owner = protected_owner(dir.path());
         let token = &owner.system_token;
-        assert_eq!(call(&app, ENABLE, token, None).await.0, StatusCode::OK);
+        assert_eq!(turn_on(&app, dir.path(), token).await.0, StatusCode::OK);
         let routes = [
             (ENABLE, None),
             (DISABLE, None),
@@ -1425,7 +1466,7 @@ mod on {
         let installed = installed_home();
         let (home, app) = (&installed.home, installed.app.clone());
         let token = &installed.owner.system_token;
-        assert_eq!(call(&app, ENABLE, token, None).await.0, StatusCode::OK);
+        assert_eq!(turn_on(&app, &home.data, token).await.0, StatusCode::OK);
 
         let (status, body) = call(&app, CREATE, token, Some(create_body("request-1"))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1520,7 +1561,7 @@ mod on {
         let (home, app) = (&installed.home, installed.app.clone());
         let token = &installed.owner.system_token;
         // The Home itself: its sign-in store is its own data folder.
-        assert_eq!(call(&app, ENABLE, token, None).await.0, StatusCode::OK);
+        assert_eq!(turn_on(&app, &home.data, token).await.0, StatusCode::OK);
         let (status, body) = call(&app, CREATE, token, Some(create_body("request-1"))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let written = std::fs::read(agent_file(&home.data)).unwrap();
@@ -1574,7 +1615,7 @@ mod on {
         let app = gateway_router(test_state(dir.path()));
         let owner = protected_owner(dir.path());
         let token = &owner.system_token;
-        assert_eq!(call(&app, ENABLE, token, None).await.0, StatusCode::OK);
+        assert_eq!(turn_on(&app, dir.path(), token).await.0, StatusCode::OK);
 
         // The file gains a field this Runtime does not write.
         let path = agent_file(dir.path());
@@ -1623,7 +1664,7 @@ mod on {
     async fn create_agent(installed: &InstalledHome, request_id: &str) -> String {
         let token = &installed.owner.system_token;
         assert_eq!(
-            call(&installed.app, ENABLE, token, None).await.0,
+            turn_on(&installed.app, &installed.home.data, token).await.0,
             StatusCode::OK
         );
         let (status, body) =

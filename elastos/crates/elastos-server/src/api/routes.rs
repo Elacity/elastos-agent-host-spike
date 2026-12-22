@@ -4421,7 +4421,16 @@ pub(crate) mod tests {
             cache_dir: data_dir.clone(),
             data_dir: data_dir.clone(),
         });
-        let enabled = post_system(&app, "/api/apps/system/agents/enable", &token, None).await;
+        let proof = gateway::issue_passkey_step_up_token_for_test(
+            &data_dir,
+            &token,
+            gateway::SYSTEM_CAPSULE_ID,
+            "agents.enable",
+            &serde_json::json!({ "enabled": true }),
+        )
+        .unwrap();
+        let allow = Some(serde_json::json!({ "step_up_token": proof }));
+        let enabled = post_system(&app, "/api/apps/system/agents/enable", &token, allow).await;
         assert_eq!(enabled.0, StatusCode::OK, "{}", enabled.1);
 
         let mut created = Vec::new();

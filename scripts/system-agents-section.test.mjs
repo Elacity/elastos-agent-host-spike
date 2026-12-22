@@ -103,6 +103,7 @@ function mount(request, confirmStepUp, installed = () => Promise.resolve({ apps:
     "#agent-name": element("input"),
     "#agent-host": Object.assign(element("input"), { value: "agent-host" }),
     "#agent-create": element("button"),
+    "#agent-allow-note": Object.assign(element("p"), { hidden: true }),
     "#agent-allow": Object.assign(element("button"), { hidden: true }),
     "#agent-retry": Object.assign(element("button"), { hidden: true }),
   };
@@ -124,6 +125,7 @@ function mount(request, confirmStepUp, installed = () => Promise.resolve({ apps:
     host: nodes["#agent-host"],
     create: nodes["#agent-create"],
     allow: nodes["#agent-allow"],
+    allowNote: nodes["#agent-allow-note"],
     retry: nodes["#agent-retry"],
     form: nodes["#agent-form"],
     list: nodes["#agents-list"],
@@ -333,6 +335,7 @@ test("a missing agents gate returns System to Accounts", async () => {
     "#agent-name": element("input"),
     "#agent-host": element("input"),
     "#agent-create": element("button"),
+    "#agent-allow-note": Object.assign(element("p"), { hidden: true }),
     "#agent-allow": Object.assign(element("button"), { hidden: true }),
     "#agent-retry": Object.assign(element("button"), { hidden: true }),
   };
@@ -369,6 +372,7 @@ test("agents off offers allow, and allow calls the enable route before create", 
 
   const calls = [];
   let listed = 0;
+  const passkeys = [];
   const enableGate = deferred();
   const ui = mount((path, init = {}) => {
     const call = callOf(path, init);
@@ -381,11 +385,15 @@ test("agents off offers allow, and allow calls the enable route before create", 
     if (listed === 1) return Promise.reject(new Error(`request failed: 409 ${NOT_ON}`));
     if (listed === 2) return Promise.resolve({ agents: [] });
     return Promise.resolve({ agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: false }] });
+  }, (...asked) => {
+    passkeys.push(asked);
+    return Promise.resolve("allow-token");
   });
   await ui.load();
   assert.equal(ui.status.textContent, "Agents are off for this Home");
   assert.equal(ui.nav.hidden, false, "a Home that can allow agents keeps the entry");
   assert.equal(ui.allow.hidden, false);
+  assert.equal(ui.allowNote.hidden, false, "what the switch does is said before the passkey");
   assert.equal(ui.form.hidden, true);
   assert.equal(ui.retry.hidden, true);
   assert.equal(ui.list.children.length, 0);
@@ -395,13 +403,15 @@ test("agents off offers allow, and allow calls the enable route before create", 
   const enables = calls.filter((call) => call.path === "/api/apps/system/agents/enable");
   assert.equal(enables.length, 1, ALLOW_NAMED);
   assert.equal(enables[0].method, "POST", ALLOW_NAMED);
-  assert.equal(enables[0].body, null, ALLOW_NAMED);
+  assert.deepEqual(passkeys, [["agents.enable", { enabled: true }]]);
+  assert.deepEqual(enables[0].body, { step_up_token: "allow-token" }, ALLOW_NAMED);
   assert.equal(ui.status.textContent, "Allowing");
   enableGate.resolve({ enabled: true });
   await flush();
   await flush();
   assert.equal(ui.form.hidden, false);
   assert.equal(ui.allow.hidden, true);
+  assert.equal(ui.allowNote.hidden, true);
   assert.equal(ui.status.textContent, "");
   ui.name.value = "Helper";
   ui.create.click();
@@ -410,6 +420,23 @@ test("agents off offers allow, and allow calls the enable route before create", 
   assert.equal(ui.state(AGENT_ID), OFF);
   assert.equal(ui.name.value, "");
   assert.equal(calls.some((call) => call.path.endsWith("/activate")), false);
+});
+
+test("the page says what the switch does, and nothing changes without the passkey", async () => {
+  assert.match(agentsPage(),
+    /id="agent-allow-note"[^>]*hidden>Agents can then run on this Home and ask you to approve what they plan\.<\/p>\s*<button id="agent-allow"/);
+  const calls = [];
+  const ui = mount((path, init = {}) => {
+    calls.push(callOf(path, init));
+    return Promise.reject(new Error(`request failed: 409 ${NOT_ON}`));
+  }, () => Promise.reject(new Error("Passkey approval was cancelled.")));
+  await ui.load();
+  ui.allow.click();
+  await flush();
+  await flush();
+  assert.equal(calls.some((call) => call.path.endsWith("/enable")), false);
+  assert.equal(ui.allow.hidden, false);
+  assert.equal(ui.allow.disabled, false);
 });
 
 test("the page says beside the switch that no agent app is installed", async () => {

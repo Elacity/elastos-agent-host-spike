@@ -60,6 +60,7 @@ export function bindAgents(doc, request, confirmStepUp) {
   ].map((id) => doc.querySelector(id));
   if (!listNode || !statusNode || !formNode || !nameInput || !hostInput || !createButton || !allowButton || !retryButton) return { load() {} };
   const noAppsNode = doc.querySelector("#agent-apps");
+  const allowNote = doc.querySelector("#agent-allow-note");
   // Null until the Home says which installed apps an agent can be made from.
   let apps = null;
   let agents = [], pendingId = "", pendingLabel = "", failure = "", retry = null, busy = false, gate = "wait", stopping = new Set(), running = new Set(), unknownNotes = new Map();
@@ -85,6 +86,7 @@ export function bindAgents(doc, request, confirmStepUp) {
     if (noAppsNode) noAppsNode.hidden = !noApps;
     formNode.hidden = gate !== "ready" || noApps;
     allowButton.hidden = gate !== "off";
+    if (allowNote) allowNote.hidden = gate !== "off";
     allowButton.disabled = busy;
     retryButton.hidden = !retry;
     createButton.disabled = busy || gate !== "ready";
@@ -216,8 +218,22 @@ export function bindAgents(doc, request, confirmStepUp) {
     }, (updated) => updated && updated.agent_id === agent.agent_id && updated.active === active);
   }
 
+  function askPasskey(operation, body) {
+    if (typeof confirmStepUp !== "function") {
+      throw pageRefusal("Open System from Home to verify your passkey.");
+    }
+    return confirmStepUp(operation, body);
+  }
+
+  // Signed in is not a decision: turning agents on asks for the passkey.
   function allowJob() {
-    return post("allow", "Allowing", "/api/apps/system/agents/enable", null, (reply) => reply && reply.enabled === true);
+    return async () => {
+      pendingId = "allow";
+      pendingLabel = "Allowing";
+      paint();
+      const stepUpToken = await askPasskey("agents.enable", { enabled: true });
+      await post("allow", "Allowing", "/api/apps/system/agents/enable", { step_up_token: stepUpToken }, (reply) => reply && reply.enabled === true)();
+    };
   }
 
   function startJob(agent) {
@@ -226,10 +242,7 @@ export function bindAgents(doc, request, confirmStepUp) {
       pendingId = id;
       pendingLabel = `Start ${id}`;
       paint();
-      if (typeof confirmStepUp !== "function") {
-        throw pageRefusal("Open System from Home to verify your passkey.");
-      }
-      const stepUpToken = await confirmStepUp(agent);
+      const stepUpToken = await askPasskey("agent.start", { agent_id: id });
       let reply;
       try {
         reply = await request("/api/apps/system/agents/launch", {

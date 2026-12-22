@@ -650,7 +650,15 @@ async fn world() -> World {
         ..test_state(scratch.path())
     };
     let app = gateway_router(state);
-    let (status, body) = call(&app, ENABLE, &admin.system_token, "null", None).await;
+    let proof = step_up_token_for_app_context(
+        &home.data,
+        SYSTEM_CAPSULE_ID,
+        &admin.system_token,
+        "agents.enable",
+        &json!({ "enabled": true }),
+    );
+    let allow = Some(json!({ "step_up_token": proof }));
+    let (status, body) = call(&app, ENABLE, &admin.system_token, "null", allow).await;
     assert_eq!(status, StatusCode::OK, "enable: {body}");
     let created = |name: &str, request_id: &str| {
         json!({
