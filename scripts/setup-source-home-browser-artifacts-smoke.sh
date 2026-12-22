@@ -59,11 +59,19 @@ def make_set(source, target="linux-arm64"):
 
 with tempfile.TemporaryDirectory(prefix="browser-image-ownership-") as temp:
     root = Path(temp)
+    # Image packaging runs preflight with DATA_DIR set to the image parent.
+    (root / "bin").mkdir()
+    (root / "bin/node").symlink_to(shutil.which("node"))
     env = {k:v for k,v in os.environ.items() if not k.startswith("ELASTOS_BROWSER_VM_")}
     env["ELASTOS_DEBUGFS_BIN"] = str(root / "absent-debugfs")
     script = repo / "scripts/setup-source-home-browser-artifacts.sh"
 
     def run(name, data, source=None, platform="darwin-arm64", ok=True):
+        if ok:
+            (data / "bin").mkdir(parents=True, exist_ok=True)
+            home_node = data / "bin/node"
+            if not home_node.exists():
+                home_node.symlink_to(shutil.which("node"))
         command = [str(script), "--data-dir", str(data), "--platform", platform]
         if source is not None:
             command += ["--artifact-data-dir", str(source)]
@@ -114,6 +122,9 @@ with tempfile.TemporaryDirectory(prefix="browser-image-ownership-") as temp:
             if corrupt_plan:
                 planned.write_bytes(b"X" + original[1:])
             destination = root / ("conflict-destination-" + platform + str(corrupt_plan))
+            if not corrupt_plan:
+                (destination / "bin").mkdir(parents=True)
+                (destination / "bin/node").symlink_to(shutil.which("node"))
             process = subprocess.run([str(script), "--data-dir", str(destination), "--platform", platform,
                 "--artifact-data-dir", str(source)],
                 env={**env, "ELASTOS_BROWSER_VM_INITRAMFS": str(ambient),
@@ -291,6 +302,8 @@ install_browser_runtime_helpers
     for platform in ["linux-arm64", "linux-amd64", "darwin-arm64"]:
         installed = root / platform / "managed-runtimes" / ("helpers-" + platform) / "data"
         installed.mkdir(parents=True)
+        (installed / "bin").mkdir()
+        (installed / "bin/node").symlink_to(shutil.which("node"))
         manifest = json.loads((repo / "components.json").read_text())
         manifest["profiles"]["source-home"] = {"components": []}
         (installed / "components.json").write_text(json.dumps(manifest))

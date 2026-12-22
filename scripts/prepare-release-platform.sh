@@ -188,6 +188,16 @@ if [[ -z "$REUSE_SUPPORT" && -z "$BROWSER_VM_IMAGE_CID" ]]; then
     if [[ -n "$BROWSER_VM_IMAGE_SET" ]]; then
         [[ -z "$BROWSER_VM_IMAGE" && -z "$BROWSER_VM_IMAGE_SHA256" ]] || die "Select an image set or a pinned image package"
         BROWSER_VM_IMAGE="$WORK_DIR/browser-image.tar.gz"
+        image_parent="$(dirname "$BROWSER_VM_IMAGE_SET")"
+        if [[ ! -x "${image_parent}/bin/node" ]]; then
+            node_bin="${ELASTOS_NODE_BIN:-}"
+            if [[ -z "$node_bin" ]]; then
+                node_bin="$(command -v node || true)"
+            fi
+            [[ -n "$node_bin" && "$node_bin" == /* && -x "$node_bin" ]] || die "Browser image packaging needs an executable Node"
+            mkdir -p "${image_parent}/bin"
+            ln -s "$node_bin" "${image_parent}/bin/node"
+        fi
         python3 "$SOURCE_ROOT/scripts/package-browser-vm-image.py" \
             --image-dir "$BROWSER_VM_IMAGE_SET" --platform "$SETUP_PLATFORM" \
             --archive "$BROWSER_VM_IMAGE" --manifest-output "$WORK_DIR/packaged-browser-image.json" \

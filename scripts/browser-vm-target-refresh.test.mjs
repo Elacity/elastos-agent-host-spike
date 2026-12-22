@@ -15,6 +15,7 @@ function fixture(t, { system = "Darwin", arch = "arm64" } = {}) {
   const commands = path.join(root, "commands");
   fs.mkdirSync(path.join(data, "bin"), { recursive: true });
   fs.mkdirSync(commands);
+  fs.writeFileSync(path.join(data, "bin/node"), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
   // Refresh does not launch a VM. Exercise the supported Mac branch on either test host.
   fs.writeFileSync(path.join(commands, "uname"), `#!/bin/sh\ncase "$1" in -s) echo ${system};; -m) echo ${arch};; *) exit 1;; esac\n`, { mode: 0o755 });
   const native = path.join(data, "bin/browser-vz-engine-supervisor");

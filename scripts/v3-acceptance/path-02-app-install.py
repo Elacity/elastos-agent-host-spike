@@ -435,7 +435,7 @@ def programs_of_the_browser(home, service):
     if can_ask:
         is_asked("with the files of the release")
     kept = selection.read_bytes()
-    for what, content in (("an emptied selection", b'{"adapters": []}\n'), ("no selection", None)):
+    for what, content in (("an emptied selection", b'{"adapters": []}'), ("no selection", None)):
         selection.unlink()
         if content is not None:
             selection.write_bytes(content)

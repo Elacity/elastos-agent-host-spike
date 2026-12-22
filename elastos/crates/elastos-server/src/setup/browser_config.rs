@@ -427,6 +427,21 @@ fn check_host_programs<'a>(
             "{} is reached through a link, which this Home's release does not have",
             row.name
         );
+        // A helper the Engine starts must still be able to run. Matching bytes
+        // are not enough once the file has lost its right to run.
+        let names_program = row.info.binary_path.is_some()
+            || relative
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext == "sh")
+            || (row.info.extract_path.is_none()
+                && relative.starts_with("bin")
+                && relative.extension().and_then(|ext| ext.to_str()) != Some("mjs"));
+        anyhow::ensure!(
+            !names_program || executable(&path),
+            "{} cannot run",
+            row.name
+        );
         let link = data.join("bin").join(row.name);
         anyhow::ensure!(
             row.info.binary_path.is_none()
@@ -1634,6 +1649,7 @@ mod tests {
 
     #[test]
     fn an_engine_launch_needs_every_signed_host_program_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path();
         let digest = |bytes: &[u8]| format!("sha256:{:x}", sha2::Sha256::digest(bytes));
@@ -1670,6 +1686,8 @@ mod tests {
             fs::write(&supervisor, b"supervisor").unwrap();
             fs::write(&module, b"module").unwrap();
             fs::write(&node, b"node").unwrap();
+            fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
         };
         install();
         let link = data.join("bin/node");
@@ -1770,6 +1788,108 @@ mod tests {
         }
         let bare = serde_json::json!({"adapters": [{"kind": "chromium_microvm"}]});
         assert!(require_checked_selection(data, "p", &bare, &checked).is_err());
+    }
+
+    /// A helper that lost its right to run is refused even when its bytes still
+    /// match the signed digest.
+    #[test]
+    fn a_host_program_that_cannot_run_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let digest = |bytes: &[u8]| format!("sha256:{:x}", sha2::Sha256::digest(bytes));
+        let release: super::super::ComponentsManifest = serde_json::from_value(serde_json::json!({
+            "schema": "elastos.components/v1", "capsules": {},
+            "profiles": {"browser-host": {"components":
+                ["browser-vm-engine-supervisor", "module", "node"]}},
+            "external": {
+                "browser-vm-engine-supervisor": {"platforms": {"p": {
+                    "release_path": "supervisor", "checksum": digest(b"supervisor"),
+                    "install_path": "bin/browser-vm-engine-supervisor", "size": 10}}},
+                "module": {"platforms": {"p": {
+                    "release_path": "module", "install_path": "bin/module.mjs",
+                    "checksum": digest(b"module"), "size": 6}}},
+                "node": {"platforms": {"p": {
+                    "release_path": "node.tar.gz", "install_path": "libexec/node",
+                    "extract_path": "node", "binary_path": "bin/node",
+                    "checksum": digest(b"archive"), "size": 7,
+                    "executable_checksum": digest(b"node")}}}
+            }
+        }))
+        .unwrap();
+        let supervisor = data.join("bin/browser-vm-engine-supervisor");
+        let module = data.join("bin/module.mjs");
+        let node = data.join("libexec/node/bin/node");
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        fs::create_dir_all(node.parent().unwrap()).unwrap();
+        fs::write(&supervisor, b"supervisor").unwrap();
+        fs::write(&module, b"module").unwrap();
+        fs::write(&node, b"node").unwrap();
+        fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&node, data.join("bin/node")).unwrap();
+        check_host_programs(data, &release, "p").unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o644)).unwrap();
+        let lost = check_host_programs(data, &release, "p").unwrap_err();
+        assert_eq!(lost.to_string(), "node cannot run");
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o644)).unwrap();
+        let lost = check_host_programs(data, &release, "p").unwrap_err();
+        assert_eq!(lost.to_string(), "browser-vm-engine-supervisor cannot run");
+    }
+
+    /// The Engine's preflight runs this Home's Node. A Node that cannot run is
+    /// refused; a Node on the PATH is not a substitute.
+    #[test]
+    fn artifact_preflight_refuses_when_home_node_cannot_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        fs::create_dir_all(data.join("bin")).unwrap();
+        let home_node = data.join("bin/node");
+        fs::write(&home_node, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&home_node, fs::Permissions::from_mode(0o644)).unwrap();
+        let path_dir = data.join("path-node");
+        fs::create_dir_all(&path_dir).unwrap();
+        let marker = data.join("path-node-ran");
+        let path_node = path_dir.join("node");
+        fs::write(
+            &path_node,
+            format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&path_node, fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let path = format!(
+            "{}:{}",
+            path_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        for script in [
+            "scripts/browser-vm-artifact-preflight.sh",
+            "scripts/browser-vm-engine-preflight.sh",
+        ] {
+            let output = std::process::Command::new("/bin/bash")
+                .arg(repo.join(script))
+                .env("PATH", &path)
+                .env("ELASTOS_BROWSER_VM_DATA_DIR", data)
+                .env("ELASTOS_BROWSER_VM_PLATFORM", "darwin-arm64")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "{script} ran with a Node that cannot run: {stderr}"
+            );
+            assert!(
+                stderr.contains("Browser needs its managed Node component"),
+                "{script}: {stderr}"
+            );
+            assert!(
+                !marker.exists(),
+                "{script} ran the Node on the PATH instead of refusing"
+            );
+        }
     }
 
     #[test]

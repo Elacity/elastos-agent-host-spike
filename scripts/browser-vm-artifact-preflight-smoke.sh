@@ -12,6 +12,8 @@ mkdir -p \
   "$target/usr/bin" \
   "$tmp_dir/data/bin" \
   "$tmp_dir/data/browser-vm"
+# The preflight runs this Home's Node, never a Node found on the PATH.
+ln -s "$(command -v node)" "$tmp_dir/data/bin/node"
 
 cat > "$target/etc/elastos/browser-vm-target.json" <<'JSON'
 {

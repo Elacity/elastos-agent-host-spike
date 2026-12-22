@@ -1648,6 +1648,16 @@ JSON
                 .expect("initrd alias")
                 .0,
         );
+        let node = data.join("bin/node");
+        if !node.exists() {
+            fs::create_dir_all(node.parent().unwrap()).unwrap();
+            fs::write(&node, b"#!/bin/sh\nexec node \"$@\"\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         let output = std::process::Command::new(
             repo_root().join("scripts/browser-vm-artifact-preflight.sh"),
         )
