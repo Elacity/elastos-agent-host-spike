@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 from runpy import run_path
 import shutil
 import statistics
@@ -178,17 +179,20 @@ def home_round(journey, home, data, scratch):
                 time.sleep(1)
             idle_load = load()
             missing = installed_providers(copied) - {row["program"] for row in idle[-1]["programs"]}
+            logs = [path for path in (scratch / "home.private.log", copied / "logs/runtime.log") if path.exists()]
+            since = [path.stat().st_size for path in logs]
             browser.stdin.write("\n")
             browser.stdin.flush()
             opened = step("opened")
             open_load = load()
+            told = stages(logs, since)
             if browser.wait(30):
                 raise RuntimeError("the browser failed")
             time.sleep(SETTLE_SECONDS)
             used = home_memory(child.pid, names)
             return {"idle": max(idle, key=lambda row: row["total"]), "not_running": sorted(missing),
                     "open_ms": opened["visible_ms"], "launch_answer_ms": opened["launch_answer_ms"],
-                    "idle_after_first_app": used, "app_runtime_starts": runtime_starts(scratch / "home.private.log"),
+                    "idle_after_first_app": used, "stages": told, "app_runtime_starts": runtime_starts(scratch / "home.private.log"),
                     "load": {"idle": idle_load, "open": open_load, "after_first_app": load()}}
         finally:
             if browser and browser.poll() is None:
@@ -196,6 +200,19 @@ def home_round(journey, home, data, scratch):
             cleanup = journey["cleanup_runtime"](child, copied)
             if cleanup["status"] == "passed":
                 shutil.rmtree(fixture)
+
+
+def stages(logs, since):
+    """Times that a measuring build says about itself since the click, as lines
+    `PERFSTAGE <name> <milliseconds>`. Nothing else of a log leaves the machine."""
+    found = []
+    for log, start in zip(logs, since):
+        with log.open("rb") as file:
+            file.seek(start)
+            for line in file.read().decode(errors="replace").splitlines():
+                if match := re.fullmatch(r"PERFSTAGE ([a-z0-9-]{1,40}) ([0-9]{1,6}(?:\.[0-9]{1,3})?)", line.strip()):
+                    found.append([match[1], float(match[2])])
+    return found
 
 
 def runtime_starts(log):
@@ -254,6 +271,8 @@ def main():
         scratch.mkdir(mode=0o700)
         row = home_round(journey, home, data, scratch)
         rounds.append(row)
+        if row["stages"]:
+            print(f"stages {number + 1}: " + ", ".join(f"{name} {took:g} ms" for name, took in row["stages"]), flush=True)
         print(f"round {number + 1}: idle {row['idle']['total'] / MIB:.0f} MiB at load {row['load']['idle']}, "
               f"first open {row['open_ms']:.0f} ms at load {row['load']['open']}", flush=True)
     helpers = [program["bytes"] for row in rounds for program in row["idle_after_first_app"]["programs"]

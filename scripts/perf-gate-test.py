@@ -64,6 +64,14 @@ class Gate(unittest.TestCase):
             log.write_text("Runtime started (pid 7). Log: x\nReusing it\nRuntime started (pid 9). Log: x\n")
             self.assertEqual(GATE["runtime_starts"](log), 2)
 
+    def test_only_named_times_since_the_click_are_taken_from_a_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "home.log"
+            log.write_text("PERFSTAGE start 9\n")
+            start = log.stat().st_size
+            log.write_text(log.read_text() + "secret: abc\nPERFSTAGE worker-check 12.5\nPERFSTAGE Bad name 3\nx PERFSTAGE y 1\n")
+            self.assertEqual(GATE["stages"]([log], [start]), [["worker-check", 12.5]])
+
     def test_the_processor_has_a_name(self):
         self.assertGreater(len(GATE["processor"]()), 4)
 
