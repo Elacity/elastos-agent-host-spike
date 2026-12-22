@@ -186,10 +186,25 @@ fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) 
     for r in &record.reviewers {
         let _ = writeln!(text, "  {} ({}): {}", r.family, r.model, r.report_path);
     }
-    text.push_str("\nAreas of the source:\n");
+    text.push_str("\nAreas of the source, and who read them:\n");
     for s in &record.surfaces {
         let _ = writeln!(text, "  {}: {} files", s.name, s.files.len());
+        for (family, row) in record.readers(&s.name) {
+            let role = if row.is_judge() {
+                "judged it"
+            } else {
+                "read it, but may not judge its own work"
+            };
+            let repaired = if row.repaired { ", with repairs" } else { "" };
+            let share = row.written_percent;
+            let _ = writeln!(text, "    {family} {role} (wrote {share} %{repaired})");
+        }
     }
+    let _ = writeln!(
+        text,
+        "Not covered: {}.",
+        elastos_server::audit_record::NOT_COVERED
+    );
     let (open, fixed): (Vec<_>, Vec<_>) = record
         .findings
         .iter()
@@ -206,9 +221,10 @@ fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) 
     }
     let _ = write!(
         text,
-        "\nYour signature says: I read the four reports, and I accept every finding that stays open.\n\
-         This is an internal review by four AI families. It is not an outside audit.\n\
+        "\nYour signature says: I read the reports, and I accept every finding that stays open.\n\
+         This is an internal review by {} AI families. It is not an outside audit.\n\
          Signing key: {}\n",
+        record.reviewers.len(),
         record.human_signoff.custodian_did
     );
     text
@@ -285,21 +301,20 @@ fn run_verify_audit(file: &Path, repo: &Path, custodians: &[String]) -> anyhow::
         .each_ref()
         .map(|s| s.name.as_str())
         .join(", ");
-    let reviewers = record
-        .reviewers
-        .each_ref()
-        .map(|r| r.family.as_str())
-        .join(", ");
+    let reviewers: Vec<_> = record.reviewers.iter().map(|r| r.family.as_str()).collect();
+    let reviewers = reviewers.join(", ");
     println!(
-        "Verified: Custodian-signed internal four-family AI security review\n\
+        "Verified: Custodian-signed internal AI security review\n\
          \x20 Schema:    {}\n\
          \x20 Custodian: {}\n\
          \x20 Surfaces:  {} ({surfaces})\n\
+         \x20 Not covered: {}\n\
          \x20 Reviewers: {} ({reviewers})\n\
          \x20 Findings:  {} recorded (all closed or accepted follow-ups)",
         record.schema,
         record.human_signoff.custodian_did,
         record.surfaces.len(),
+        elastos_server::audit_record::NOT_COVERED,
         record.reviewers.len(),
         record.findings.len(),
     );

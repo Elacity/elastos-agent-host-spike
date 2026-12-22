@@ -238,7 +238,7 @@ with Case("SEC-AUD") as case:
         assert "Invalid signed envelope" in said(err), f"the unsigned review is refused for another reason: {said(err)}"
         if not REVIEW.is_file():
             raise NotConnected("everything about the Home's own record works. The signed security review does not "
-                               "exist yet: four review reports and one person's signature are missing")
+                               "exist yet: the review reports and one person's signature are missing")
         code, out, err = home.command("security", "verify-audit", REVIEW, "--repo", ROOT, "--custodian", REVIEWER)
         assert code == 0, f"the signed review does not verify: {said(err or out)}"
         proven("a real Home's signed audit record and the signed review verify; every change is refused")

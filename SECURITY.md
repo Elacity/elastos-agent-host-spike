@@ -238,7 +238,10 @@ separate signed file, checked by the same command. No such signed review exists
 yet. [Its scope](docs/security-audit/SCOPE.json) and
 [its rules](docs/security-audit/PROTOCOL.md) are in this repository. A review
 verifies only when no Critical or High finding is listed below, and when the
-person who signed it accepted every listed finding by name.
+person who signed it accepted every listed finding by name. It covers six areas:
+admission, confinement, the embedded loader, the secure storage area, paid
+content, and sign-in with sessions, permissions and updates. It does not cover
+messages between Homes.
 
 ## Open Findings
 

@@ -9,15 +9,16 @@ use std::process::{Command, Output};
 
 const DOMAIN: &str = "elastos.security-audit.v1";
 const SCHEMA: &str = "elastos.security-audit.record/v1";
-const SURFACES: [&str; 5] = [
+const SURFACES: [&str; 6] = [
     "admission",
     "confinement",
     "embedded-loader",
     "enclave-wipe",
     "paid-proof",
+    "sign-in-and-updates",
 ];
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-const FAMILIES: [&str; 4] = ["gemini-carbon", "codex", "grok", "deepseek"];
+const FAMILIES: [&str; 4] = ["gemini", "codex", "grok", "deepseek"];
 const REPORTS: &str = "docs/security-audit/reports/";
 const SOURCE_FILE: &str = "source 📄.rs";
 const SOURCE: &[u8] = b"mod tests {\n    #[test]\n    fn case() {}\n}\n";
@@ -59,13 +60,15 @@ impl Fixture {
         let hash = hex::encode(Sha256::digest(SOURCE));
         let files = FILES.map(|path| json!({"path": path, "sha256": hash}));
         let surfaces = SURFACES.map(|name| json!({"name": name, "files": files}));
+        let read =
+            SURFACES.map(|name| json!({"surface": name, "written_percent": 0, "repaired": false}));
         let reviewers = FAMILIES.map(|family| {
             let report = format!("{REPORTS}{family}.md");
             let text = format!("{family} {COMMIT}");
             fs::write(repo.join(&report), &text).unwrap();
             json!({
                 "family": family, "model": "Review: v1 📋", "verdict": "PASS",
-                "surfaces": SURFACES, "authored_exclusion_confirmed": true,
+                "read": read,
                 "report_path": report, "report_sha256": hex::encode(Sha256::digest(text)),
             })
         });
@@ -138,10 +141,11 @@ fn verify_audit_accepts_valid_fixture_and_boundary_inputs() {
     let fx = Fixture::new();
     let stdout = ok(&fx.verify(), "valid fixture");
     for needle in [
-        "Custodian-signed internal four-family AI security review",
+        "Custodian-signed internal AI security review",
         fx.custodian_did.as_str(),
         SCHEMA,
-        "Surfaces:  5",
+        "Surfaces:  6",
+        "Not covered: messages between Homes",
         "Reviewers: 4",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?}: {stdout}");
@@ -289,14 +293,14 @@ fn verify_audit_rejects_wrong_signer_and_invalid_custodians() {
 #[test]
 fn verify_audit_rejects_missing_surface_and_open_findings() {
     let fx = Fixture::new();
-    // Missing surface (duplicate surface omits "admission") and fewer than 5 surfaces.
+    // Missing surface (duplicate surface omits "admission") and fewer than 6 surfaces.
     let mut missing_surface = fx.record.clone();
     missing_surface["surfaces"][0]["name"] = json!("paid-proof");
     fx.write_signed(&fx.key, &missing_surface, DOMAIN);
     fail(&fx.verify(), "Incomplete audit scope");
-    let mut four_surfaces = fx.record.clone();
-    four_surfaces["surfaces"].as_array_mut().unwrap().pop();
-    fx.write_signed(&fx.key, &four_surfaces, DOMAIN);
+    let mut five_surfaces = fx.record.clone();
+    five_surfaces["surfaces"].as_array_mut().unwrap().pop();
+    fx.write_signed(&fx.key, &five_surfaces, DOMAIN);
     fail(&fx.verify(), "Invalid audit fields");
     // A file of the scope that the signed record leaves out.
     let mut left_out = fx.record.clone();
@@ -432,6 +436,7 @@ fn a_person_signs_a_review_only_after_reading_it() {
     let open = json!({"id": "Slow requests", "severity": "Low", "status": "AcceptedFollowUp",
         "regression_test": null, "tracking_issue": "#86", "security": true, "changed_code": false});
     fx.record["findings"].as_array_mut().unwrap().push(open);
+    fx.record["reviewers"][1]["read"][3]["written_percent"] = json!(62);
     let draft = fx.home.join("draft.json");
     let signed = fx.home.join("signed.json");
     let (key, other) = (fx.home.join("mine.key"), fx.home.join("other.key"));
@@ -474,6 +479,10 @@ fn a_person_signs_a_review_only_after_reading_it() {
     for shown in [
         COMMIT,
         "deepseek (Review: v1 📋): docs/security-audit/reports/deepseek.md",
+        "    codex read it, but may not judge its own work (wrote 62 %)",
+        "    gemini judged it (wrote 0 %)",
+        "Not covered: messages between Homes.",
+        "review by 4 AI families",
         "Findings that stay open (1):",
         "Low: Slow requests (followed up in #86)",
         "High: A: 1 (test tests::case)",
