@@ -88,6 +88,7 @@ fn load_capsule_modules(paths: &[String; 5]) -> anyhow::Result<Vec<(String, Vec<
         paths,
     )?;
     let snapshot = modules::collect(dir, |path| open_module(dir, path))?;
+    modules::check_sizes(&snapshot)?;
     modules::check_paths(&snapshot, &forbidden)?;
     Ok(snapshot.into_iter().collect())
 }

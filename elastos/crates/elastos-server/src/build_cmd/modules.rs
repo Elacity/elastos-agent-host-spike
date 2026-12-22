@@ -71,6 +71,22 @@ pub(super) fn collect(
     Ok(modules)
 }
 
+/// The Runtime's limits, told to the author at build time.
+pub(super) fn check_sizes(modules: &Modules) -> anyhow::Result<()> {
+    use elastos_module_record::{MAX_DEPENDENCIES_BYTES, MAX_DEPENDENCY_BYTES};
+    for (name, bytes) in modules {
+        anyhow::ensure!(
+            (1..=MAX_DEPENDENCY_BYTES).contains(&bytes.len()),
+            "modules/{name}.wasm must have 1 to {MAX_DEPENDENCY_BYTES} bytes"
+        );
+    }
+    anyhow::ensure!(
+        modules.values().map(Vec::len).sum::<usize>() <= MAX_DEPENDENCIES_BYTES,
+        "the files in modules pass {MAX_DEPENDENCIES_BYTES} bytes together"
+    );
+    Ok(())
+}
+
 pub(super) fn check_paths(modules: &Modules, forbidden_paths: &[String]) -> anyhow::Result<()> {
     for (name, bytes) in modules {
         scan_forbidden_host_paths(bytes, forbidden_paths)

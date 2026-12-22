@@ -59,6 +59,13 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
     let modules = collect_modules(&dir)?;
+    modules::check_sizes(&modules)?;
+    if !modules.is_empty() && options.sign_key_file.is_none() {
+        eprintln!(
+            "This app has parts, and no Home installs them unsigned. \
+             Build again with --sign-key-file <publisher key>; `elastos keys publisher` prints its path."
+        );
+    }
     let key = options.sign_key_file.as_deref();
     let seed = key.map(sign::read_seed_file).transpose()?;
     let mut component = build_component(&dir, &modules)?;

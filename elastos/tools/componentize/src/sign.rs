@@ -1,6 +1,6 @@
 //! Build-time signer for `elastos.module.v1`.
 //!
-//! The private key is 32 bytes in a file. The signature covers the canonical
+//! The private key is 32 bytes in a file, raw or as one line of hex. The signature covers the canonical
 //! payload from `elastos-module-record`, and the record is appended as a WASM
 //! custom section after that hash is taken.
 
@@ -80,13 +80,16 @@ fn open_seed_file(_: &Path) -> anyhow::Result<File> {
 
 pub(crate) fn read_seed_file(path: &Path) -> anyhow::Result<SecretSeed> {
     let mut file = open_seed_file(path)?;
-    let mut buf = [0u8; 33];
+    let mut buf = [0u8; 67];
     let result = read_exact_seed(&mut file, &mut buf);
     buf.zeroize();
     result
 }
 
-fn read_exact_seed(file: &mut File, buf: &mut [u8; 33]) -> anyhow::Result<SecretSeed> {
+/// The 32 key bytes, or the same bytes as 64 hex letters on one line, which
+/// is how `elastos keys` stores a key. One key then signs the app's parts and
+/// its bundle.
+fn read_exact_seed(file: &mut File, buf: &mut [u8; 67]) -> anyhow::Result<SecretSeed> {
     let mut filled = 0usize;
     while filled < buf.len() {
         let read = file.read(&mut buf[filled..])?;
@@ -95,12 +98,19 @@ fn read_exact_seed(file: &mut File, buf: &mut [u8; 33]) -> anyhow::Result<Secret
         }
         filled += read;
     }
-    if filled != 32 {
-        anyhow::bail!("signing key file must be 32 bytes");
+    let mut seed = SecretSeed::new([0u8; 32]);
+    if filled == 32 {
+        seed.bytes.copy_from_slice(&buf[..32]);
+        return Ok(seed);
     }
-    let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&buf[..32]);
-    Ok(SecretSeed::new(bytes))
+    let line = buf[..filled].trim_ascii_end();
+    let wrong = || anyhow::anyhow!("signing key file must be 32 bytes");
+    anyhow::ensure!(line.len() == 64 && filled < buf.len(), wrong());
+    let digit = |letter: u8| char::from(letter).to_digit(16).ok_or_else(wrong);
+    for (byte, pair) in seed.bytes.iter_mut().zip(line.chunks_exact(2)) {
+        *byte = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+    }
+    Ok(seed)
 }
 
 #[derive(Debug)]
@@ -837,6 +847,20 @@ mod tests {
         assert!(read_seed_file(&path).is_err());
         std::fs::write(&path, [7u8; 33]).unwrap();
         assert!(read_seed_file(&path).is_err());
+        // `elastos keys` stores the same key as one line of hex.
+        for (text, accepted) in [
+            ("07".repeat(32), true),
+            ("07".repeat(32) + "\n", true),
+            ("07".repeat(31), false),
+            ("07".repeat(33), false),
+            ("0g".repeat(32), false),
+            ("07".repeat(32) + "\n\n07", false),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let seed = read_seed_file(&path);
+            assert_eq!(seed.is_ok(), accepted, "{text:?}");
+            assert!(seed.is_err() || seed.unwrap().bytes() == &[7u8; 32]);
+        }
     }
 
     #[test]

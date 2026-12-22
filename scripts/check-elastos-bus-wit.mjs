@@ -216,6 +216,18 @@ export function checkBusWit() {
     v2WitSha256,
     "v2 fixture must bind the checked-in runtime WIT",
   );
+  // `elastos capsule build` refuses an app whose copy of the contract differs.
+  const partsRoot = resolve(repoRoot, "examples/app-parts");
+  assert.equal(
+    JSON.parse(readFileSync(resolve(partsRoot, "capsule.json"), "utf8")).wit_world_sha256,
+    v2WitSha256,
+    "the app-parts example must bind the checked-in runtime WIT",
+  );
+  assert.equal(
+    createHash("sha256").update(readFileSync(resolve(partsRoot, "wit/elastos-bus-v2.wit"))).digest("hex"),
+    v2WitSha256,
+    "the app-parts example must carry the runtime WIT",
+  );
   assert.ok(!productCatalog.includes("bus-v2-conformance"), "test fixture must not enter components.json");
 
   const v2ArtifactText = v2FixtureArtifact.toString("latin1");
