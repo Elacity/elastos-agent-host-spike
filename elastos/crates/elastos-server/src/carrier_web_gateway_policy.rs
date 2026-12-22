@@ -210,10 +210,13 @@ pub(crate) fn with_trusted_gateways(
             continue;
         }
         if section.allowlist.len() >= MAX_ALLOWLIST_ENTRIES {
-            // Make room by dropping a gateway whose host is no longer allowed.
-            let unused = section.allowlist.iter().position(|old| {
-                plain(old) && validate_entry(old, true).is_ok_and(|old| !allows(&old.host))
-            });
+            // Make room by dropping a gateway that no source names any more,
+            // or whose host is no longer allowed.
+            let named = |old: &RawEntry| trusted.iter().any(|(_, new)| new.is_origin(&old.origin));
+            let refused =
+                |old: &RawEntry| validate_entry(old, true).is_ok_and(|old| !allows(&old.host));
+            let unused = |old: &RawEntry| plain(old) && (!named(old) || refused(old));
+            let unused = section.allowlist.iter().position(unused);
             let unused = unused.ok_or(TooManyGateways)?;
             section.allowlist.remove(unused);
         }
@@ -629,9 +632,12 @@ pub(super) mod tests {
             assert!(hosts()?.contains(&name(n)), "{n}");
         }
         assert_eq!(hosts()?.len(), MAX_ALLOWLIST_ENTRIES);
-        // While all of them stay allowed there is no room for one more. Home
-        // says so before it asks for the passkey, and saves nothing.
+        // While all of them stay named and allowed there is no room for one
+        // more. Home says so before it asks for the passkey, and saves nothing.
         let mut all = hosts()?;
+        let urls = |hosts: &[String]| -> Vec<String> {
+            hosts.iter().map(|host| format!("https://{host}")).collect()
+        };
         set_policy(home, true, Some(all.clone()))?;
         let saved = || -> Result<_> {
             let policy = home.join("carrier/www-policy.json");
@@ -639,7 +645,10 @@ pub(super) mod tests {
         };
         let before = saved()?;
         let extra = name(MAX_ALLOWLIST_ENTRIES + 9);
-        sources(vec![format!("https://{extra}")], &publisher)?;
+        sources(
+            urls(&[all.clone(), vec![extra.clone()]].concat()),
+            &publisher,
+        )?;
         let refused = crate::carrier_www::allow_hosts_if(home, vec![extra.clone()], || {
             panic!("the passkey is not asked for")
         });
@@ -648,6 +657,18 @@ pub(super) mod tests {
         all[0] = extra;
         set_policy(home, true, Some(all.clone()))?;
         assert!(hosts()?.contains(&all[0]), "removing one makes room");
+        // A publisher changes only the port. The new address takes the place
+        // of the old one, though the host stays allowed and the list is full.
+        let mut moved = urls(&all);
+        let old = std::mem::replace(&mut moved[1], format!("https://{}:8443", all[1]));
+        sources(moved.clone(), &publisher)?;
+        set_policy(home, true, Some(all.clone()))?;
+        let list = load_from_data_dir(home)?;
+        assert_eq!(list.len(), MAX_ALLOWLIST_ENTRIES);
+        assert!(!list.iter().any(|entry| entry.is_origin(&old)));
+        for url in &moved {
+            assert!(list.iter().any(|entry| entry.is_origin(url)), "{url}");
+        }
         // A source with a new publisher keeps a working gateway.
         let last = name(MAX_ALLOWLIST_ENTRIES + 2);
         let next = iroh::SecretKey::from_bytes(&[47; 32]).public();

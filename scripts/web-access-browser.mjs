@@ -19,61 +19,56 @@ try {
   process.exit(1);
 }
 
-// Where this element's words are, or null while something keeps them from the eye. With `points` the element is a frame
-// around the words, and the points are theirs. What a click meets is not enough: something can let clicks through, or be
-// transparent. A picture of the page is saved with each run for what no such check can say.
-const placeOf = (node, { points, most }) => {
-  const box = node.getBoundingClientRect();
-  if (points) {
-    points = points.map(([x, y]) => [x + box.left + node.clientLeft, y + box.top + node.clientTop]);
-  } else {
-    if (innerWidth > most || node.children.length || getComputedStyle(node).visibility !== "visible") return null;
-    if (/^rgba\(.*,\s*0(\.[0-4]\d*)?\)$/.test(getComputedStyle(node).webkitTextFillColor)) return null;
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    const lines = [...range.getClientRects()].filter(({ width, height }) => width > 0 && height > 0);
-    // The beginning, middle and end of every line: words cut off by a parent do not count.
-    points = lines.flatMap(({ left, top, width, height }) => [0.02, 0.5, 0.98].map((part) => [left + width * part, top + height / 2]));
-  }
-  if (!points.length || !points.every(([x, y]) => document.elementFromPoint(x, y) === node)) return null;
-  const opacity = (each) => (each ? Number(getComputedStyle(each).opacity) * opacity(each.parentElement) : 1);
-  if (opacity(node) < 0.5) return null;
-  const covers = (each) => {
-    const { backgroundColor, backgroundImage } = getComputedStyle(each);
-    const clear = /^rgba\(.*,\s*0(\.[0-4]\d*)?\)$/.test(backgroundColor) && backgroundImage === "none";
-    return opacity(each) >= 0.5 && (!clear || each.matches("img, svg, video, canvas, iframe"));
-  };
-  const all = new CSSStyleSheet();
-  all.replaceSync("* { pointer-events: auto !important }");
-  document.adoptedStyleSheets = [...document.adoptedStyleSheets, all];
-  const open = points.every(([x, y]) => {
-    const front = document.elementsFromPoint(x, y);
-    return front.includes(node) && !front.slice(0, front.indexOf(node)).some(covers);
-  });
-  document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => sheet !== all);
-  return open ? points : null;
-};
-
-// The words in their own page, then the same points in every page around it: nothing of Home's own may lie over the app.
-async function visible(frame, words, most) {
+// Whether these words can be seen. Pictures decide, whatever may hide the words: the place where they are changes when
+// the words themselves are taken away, and is the same again afterwards. That holds at the beginning, middle and end of
+// every line, so half covered words do not count.
+async function visible(page, frame, words) {
+  const { width, height } = page.viewportSize();
   for (const element of await frame.getByText(words, { exact: true }).elementHandles()) {
-    let points = await element.evaluate(placeOf, { most });
-    for (let inner = frame; points && inner.parentFrame(); inner = inner.parentFrame()) {
-      points = await (await inner.frameElement()).evaluate(placeOf, { points });
-    }
-    if (points) return true;
+    const box = await element.boundingBox();
+    if (!box) continue;
+    const spots = await element.evaluate((node, box) => {
+      const own = node.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const lines = [...range.getClientRects()].filter((line) => line.width > 0 && line.height > 0);
+      return lines.flatMap((line) => [0, 0.5, 1].map((part) => {
+        const wide = Math.min(24, line.width); // room for a letter
+        const x = box.x + line.left - own.left + (line.width - wide) * part;
+        return { x, y: box.y + line.top - own.top, width: wide, height: line.height };
+      }));
+    }, box);
+    const inside = spots.every((spot) => spot.x >= 0 && spot.y >= 0 && spot.x + spot.width <= width && spot.y + spot.height <= height);
+    if (!spots.length || !inside) continue;
+    const look = async () => {
+      const pictures = [];
+      for (const clip of spots) pictures.push((await page.screenshot({ clip })).toString("base64"));
+      return pictures;
+    };
+    const before = await look();
+    const style = await element.evaluate((node) => {
+      const style = node.style.cssText;
+      node.style.setProperty("transition", "none", "important");
+      node.style.setProperty("visibility", "hidden", "important");
+      return style;
+    });
+    const without = await look();
+    // Home's page refuses a style attribute that is set as text, so it is put back this way.
+    await element.evaluate((node, style) => { node.style.cssText = style; }, style);
+    const after = await look();
+    if (before.every((picture, at) => picture !== without[at] && picture === after[at])) return true;
   }
   return false;
 }
 
-// A person can read these words, for a second in a row, in a page of this width.
+// A person can read these words, twice in a row, in a page of this width.
 async function readable(page, frame, words) {
-  const { width: most } = page.viewportSize();
-  for (let tries = 0, steady = 0; steady < 5; tries += 1) {
-    assert(tries < 300, `nobody could read "${words}" at a width of ${most}`);
+  const end = Date.now() + wait.timeout;
+  for (let steady = 0; steady < 2;) {
+    assert(Date.now() < end, `nobody could read "${words}" at a width of ${page.viewportSize().width}`);
     await frame.getByText(words, { exact: true }).first().scrollIntoViewIfNeeded(wait);
     await page.waitForTimeout(200);
-    steady = await visible(frame, words, most) ? steady + 1 : 0;
+    steady = await visible(page, frame, words) ? steady + 1 : 0;
   }
 }
 

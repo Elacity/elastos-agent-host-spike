@@ -1250,7 +1250,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn ending_chain_requests_replaces_the_helper_once() {
             let _lock = tests_lock().lock().await;
-            let source = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", source.local_addr().unwrap());
             let started = start(Some(b"nameserver 127.0.0.1\n")).await;
             let row = |id: &str, url: &str| {
@@ -1272,11 +1272,9 @@ mod tests {
                 tokio::spawn(async move { helper.note(bridge.send_raw(&request)).await })
             };
             let (open, second) = (ask(&first), ask(&late));
-            let (mut held, _) = tokio::task::spawn_blocking(move || source.accept())
+            let (mut held, _) = tokio::time::timeout(super::REQUEST_LIMIT, source.accept())
                 .await
                 .unwrap()
-                .unwrap();
-            held.set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .unwrap();
             let both_noted = async {
                 while first.generation().is_none() || late.generation().is_none() {
@@ -1296,10 +1294,12 @@ mod tests {
             assert!(open.await.unwrap().is_err());
             assert!(second.await.unwrap().is_err());
             // The kernel closed the helper's connection: the read reaches its end.
-            let ended = tokio::task::spawn_blocking(move || {
-                std::io::Read::read_to_end(&mut held, &mut Vec::new())
-            });
-            ended.await.unwrap().unwrap();
+            let mut sent = Vec::new();
+            let ended = tokio::io::AsyncReadExt::read_to_end(&mut held, &mut sent);
+            tokio::time::timeout(super::REQUEST_LIMIT, ended)
+                .await
+                .unwrap()
+                .unwrap();
             // Nothing runs now. The next request starts one helper for all.
             assert_eq!(started.bridge.chain_resolver_restarts(), 0);
             let (after, same) = tokio::join!(networks(&started.bridge), networks(&started.bridge));
