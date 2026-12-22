@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -225,6 +226,8 @@ def paid_path(home, chain):
         add_app(home, built["program"])
 
     home.install(with_app)
+    # The release and its signed archive stay. Home itself installs the app when its icon is first opened.
+    shutil.rmtree(home.data / "capsules" / INSTALLED)
     program = built["program"]
     chain_arguments = [part for url in chain.urls for part in ("--evidence-rpc-url", url)]
     home.run("protected-content-config", "generate-chain-config", "--data-dir", home.data,
@@ -265,6 +268,7 @@ def paid_path(home, chain):
         status, why, app = open_installed(home)
         assert status == "failed" and "403" in why and denied in why and not app, \
             f"the installed app for a person without the item: {status} {why} {app}"
+        assert (home.data / "capsules" / INSTALLED / WASM).is_file(), "Home did not install the app from its release"
         chain.holders = {(holder.wallet, 7), (holder.wallet, 8)}
         chain.down = True
         refused(home, cid, 503, "the rights check is unavailable", "a chain that does not answer")
