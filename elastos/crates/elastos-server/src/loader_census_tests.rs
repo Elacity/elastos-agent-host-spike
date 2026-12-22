@@ -1271,6 +1271,7 @@ fn rows() -> Vec<Row> {
         ),
         ("elastos-server/src/setup.rs", "checked_native_snapshot"),
         ("elastos-server/src/setup.rs", "checked_host_tool"),
+        ("elastos-server/src/setup.rs", "installed_component_digest"),
         ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
     ] {
         listed.push(row(
@@ -2273,8 +2274,9 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
     // Slice 7 leaves 50. G1a adds its two stored-bundle `admit_capsule` binds,
     // G2a the shared admission call of `run_signer` and G2b that of
-    // `close_walked_launch`. `checked_host_tool` adds one.
-    assert_eq!(closure, 55, "a closure row was added or dropped");
+    // `close_walked_launch`. `checked_host_tool` and
+    // `installed_component_digest`, the pin of the app worker, add one each.
+    assert_eq!(closure, 56, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2282,7 +2284,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        55,
+        56,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(

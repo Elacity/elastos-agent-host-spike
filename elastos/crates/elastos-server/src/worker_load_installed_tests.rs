@@ -1484,3 +1484,30 @@ async fn only_an_admitted_app_is_compiled_ahead() {
     crate::setup::record_install_cid(&data, &folder, &folder);
     refused(prepare(&data, &folder, Some(&key)).await, "extra");
 }
+
+/// The digest in the release is not enough. The worker needs the signed record
+/// that every other installed program needs, at a compile and at a start.
+#[tokio::test]
+async fn a_worker_without_its_signed_record_is_not_started() {
+    let (_, home, _) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    let ask = async || {
+        let workers = Arc::new(worker_load_home::Workers::new(&data));
+        let ahead = workers.clone().provider();
+        let app = parked_guest();
+        let manifest = app_manifest("recordless");
+        let made = ahead.compile_ahead(Path::new("a"), &app, &[], manifest.clone());
+        let made = made.await.err().unwrap_or_default();
+        let loaded = ahead.load_admitted(app, manifest).await;
+        assert!(made.is_empty() || workers.kept.lock().unwrap().is_empty());
+        [
+            made,
+            loaded.err().map(|e| e.to_string()).unwrap_or_default(),
+        ]
+    };
+    assert_eq!(ask().await, ["", ""]);
+    crate::installed_release::tests::sign_recorded_test_install(&data, None);
+    for refusal in ask().await {
+        assert!(refusal.contains("update required"), "{refusal}");
+    }
+}

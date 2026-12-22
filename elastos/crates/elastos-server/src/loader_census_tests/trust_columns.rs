@@ -1535,6 +1535,7 @@ fn columns() -> Vec<TrustColumn> {
         ),
         ("elastos-server/src/setup.rs", "checked_native_snapshot"),
         ("elastos-server/src/setup.rs", "checked_host_tool"),
+        ("elastos-server/src/setup.rs", "installed_component_digest"),
         ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
     ] {
         listed.push(TrustColumn {
@@ -2570,11 +2571,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     // as viewer content, before the bytes are read or written.
     // CORE-3 adds the app worker. worker_load_home.rs::admit checks it
     // against the signed release before the app load is accepted.
-    // CORE-1 adds checked_host_tool, the pin of a program a provider starts.
+    // CORE-1 adds checked_host_tool, the pin of a program a provider starts,
+    // and installed_component_digest, the pin of the app worker.
     // Hermetic builds add two unchecked PATH commands in build_cmd/hermetic.rs.
     // inspect checks the image and run_hermetic_cargo runs Docker or Podman.
     // Both add to other, none, never, and to_gate on each platform.
-    assert_eq!(columns.len(), 149);
+    assert_eq!(columns.len(), 150);
     assert_eq!(
         roots.get("release-signature or explicit source Home dev mode"),
         Some(&4)
@@ -2582,7 +2584,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("at-every-read"), Some(&3));
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&76));
+    assert_eq!(classes.get("n/a"), Some(&77));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2597,7 +2599,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&25));
-        assert_eq!(roots.get("release-signature"), Some(&68));
+        assert_eq!(roots.get("release-signature"), Some(&69));
     }
     #[cfg(windows)]
     {
@@ -2617,13 +2619,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&95));
+    assert_eq!(times.get("at-every-start"), Some(&96));
     #[cfg(windows)]
     {
         assert_eq!(times.get("at-every-start"), Some(&80));
         assert_eq!(
             times.get("signed capsule launch verification is unavailable"),
-            Some(&4)
+            Some(&5)
         );
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));

@@ -1384,9 +1384,16 @@ pub(crate) fn installed_component_digest(
         return Ok(None);
     };
     let runtime = fs::canonicalize(&source.install_path)?;
-    let (_, manifest) =
+    let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
     let (_, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
+    // The check of every other installed program that Home starts.
+    admit_installed_native_component(
+        data_dir,
+        name,
+        path,
+        Some((&release, &manifest, &source.publisher_dids)),
+    )?;
     Ok(Some(checksum))
 }
 
