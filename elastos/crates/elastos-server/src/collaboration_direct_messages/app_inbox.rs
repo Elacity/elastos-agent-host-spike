@@ -13,9 +13,20 @@
 //! it. A `read` notice is sent once, so one that cannot reach the sender's
 //! Home is lost.
 //!
-//! A send that gets no answer in time is no failure: the message may have
-//! arrived. The app hears `timeout` with the message ID, and the notices that
-//! follow name it.
+//! The app's Runtime names a message before it sends it. What the app hears:
+//!
+//! | what happened | `send` answers |
+//! |---|---|
+//! | the recipient's Home took the message | the message ID |
+//! | it is full | `busy` |
+//! | it refused, or is too old to know the call | `rejected` |
+//! | nothing was sent: no route, no connection, Home not ready | `unreachable` |
+//! | it was sent, and no answer came or the way broke off | `timeout` with the message ID |
+//! | a notice came before any of these | the message ID |
+//!
+//! After `timeout` a later answer or notice names that ID. Only
+//! [`outcome_of_delivery`] reads what a delivery brought. The door, the bridge
+//! and the app's Runtime answer `timeout` with the ID when they stop waiting.
 //!
 //! An event handed to an app is lent to that launch of it. The app is finished
 //! with it when it asks for the next one. Until then no other launch gets the
@@ -24,6 +35,7 @@
 //! of an ended app can be missed, and none can be old.
 
 use super::*;
+use crate::carrier::PEER_ROUTE_IN_TRANSIT;
 use crate::did_route_resolver::{
     DidRouteBinding, DidRouteResolver, RuntimeDidRouteResolver, CONTACT_STORE_UNAVAILABLE,
 };
@@ -31,7 +43,7 @@ use elastos_common::localhost::is_webspace_object;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-pub(super) const APP_DELIVER_OP: &str = "app_deliver";
+pub(crate) const APP_DELIVER_OP: &str = "app_deliver";
 pub(super) const APP_READ_OP: &str = "app_read";
 pub(super) const APP_SEND_OP: &str = "app_send";
 pub(super) const APP_NEXT_EVENT_OP: &str = "app_next_event";
@@ -46,28 +58,30 @@ const MAX_QUEUED: usize = 64;
 /// person. The oldest gives way: a notice never stops a message.
 const MAX_NOTICES: usize = 256;
 /// For a whole `send`, however many addresses it tries. It lies inside the
-/// 9 s that Home's child waits and the worker's 10 s. The delivery itself may
-/// go on, and its result is then a notice.
+/// 9 s that Home's child waits and the worker's 10 s, and counts from the
+/// moment Home gets the call. The delivery itself may go on, and its result is
+/// then a notice.
 const SEND_WAIT: Duration = Duration::from_millis(7_500);
 const CONNECT_TIMEOUT_MS: u64 = 2_000;
-const REPLY_WAIT_MS: u64 = 5_000;
+/// Longer than the app waits: a late answer still becomes a notice.
+const REPLY_WAIT_MS: u64 = 30_000;
 /// Inside the worker's 30 s `next-event` deadline.
 #[cfg(unix)]
 const NEXT_EVENT_WAIT: Duration = Duration::from_secs(25);
 #[cfg(unix)]
 const NEXT_EVENT_POLL: Duration = Duration::from_millis(250);
 
-type Refusal = (&'static str, &'static str);
+pub(crate) type Refusal = (&'static str, &'static str);
 const NOT_VERIFIED: Refusal = (
     "rejected",
     "this person is not one of your verified contacts",
 );
-const NOT_ACCEPTED: Refusal = ("rejected", "the recipient did not accept this message");
+pub(crate) const NOT_ACCEPTED: Refusal = ("rejected", "the recipient did not accept this message");
 const INBOX_FULL: Refusal = ("busy", "the recipient's inbox is full");
 const UNREACHABLE: Refusal = ("unreachable", "the recipient's Home could not be reached");
 /// Nobody knows whether the message arrived. The app gets its ID instead of
 /// these words.
-const NO_ANSWER: Refusal = ("timeout", "the recipient's Home gave no answer in time");
+pub(crate) const NO_ANSWER: Refusal = ("timeout", "the recipient's Home gave no answer in time");
 const UNAVAILABLE: Refusal = ("unavailable", "messages are not available on this Home");
 const TOO_LARGE: Refusal = ("payload_too_large", "the message is over a size limit");
 const BAD_ATTACHMENT: Refusal = ("rejected", "an attachment is not a WebSpace reference");
@@ -75,6 +89,8 @@ const BAD_ATTACHMENT: Refusal = ("rejected", "an attachment is not a WebSpace re
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppMessage {
+    /// Made by the app's Runtime. An app cannot choose it.
+    pub(crate) message_id: String,
     to: String,
     body: String,
     pub(crate) attachments: Vec<String>,
@@ -218,6 +234,11 @@ impl AppInbox {
         }
     }
 
+    fn has_arrived(&self, message_id: &str) -> bool {
+        let mut sent = self.sent.iter();
+        sent.any(|sent| sent.message_id == message_id && sent.delivered)
+    }
+
     /// Frees what a launch holds that may not read now. The oldest is next.
     fn free_all_but(&mut self, readers: &[String]) {
         let mut free = Vec::new();
@@ -307,6 +328,36 @@ fn refused((code, message): Refusal) -> Value {
     json!({"status": "error", "code": code, "message": message})
 }
 
+/// What became of a delivery: the third column of the table above.
+/// `Unavailable` and local errors come before anything is sent. After that,
+/// the route says whether the other Home answered or the way broke off.
+pub(crate) fn outcome_of_delivery(result: &Result<Value, ProviderError>) -> Result<(), Refusal> {
+    match result {
+        Ok(answer) if answer["status"] == "ok" => Ok(()),
+        Ok(answer) if answer["code"] == INBOX_FULL.0 => Err(INBOX_FULL),
+        Ok(_) => Err(NOT_ACCEPTED),
+        Err(ProviderError::Io(_)) => Err(NO_ANSWER),
+        Err(ProviderError::Provider(why)) => {
+            let sent = ["invocation failed: ", "route failed: "]
+                .iter()
+                .find_map(|end| why.split_once(end));
+            match sent {
+                None => Err(UNREACHABLE),
+                Some((_, cause)) if cause.contains(PEER_ROUTE_IN_TRANSIT) => Err(NO_ANSWER),
+                Some((_, cause)) if cause.contains("timed out") => Err(NO_ANSWER),
+                Some(_) => Err(NOT_ACCEPTED),
+            }
+        }
+        Err(_) => Err(UNREACHABLE),
+    }
+}
+
+/// What `send` answers for a message nobody knows about. No other words come
+/// with this code, because an app keeps them as the message's ID.
+pub(crate) fn may_have_arrived(message_id: &str) -> Value {
+    json!({"status": "error", "code": NO_ANSWER.0, "message": message_id})
+}
+
 fn check_content(body: &str, attachments: &[String]) -> Result<(), Refusal> {
     if body.len() > MAX_BODY_BYTES
         || attachments.len() > MAX_ATTACHMENTS
@@ -345,6 +396,8 @@ pub(crate) struct Asker<'a> {
     /// Stays the same when the app is opened again.
     pub app: &'a str,
     pub launch: &'a str,
+    /// When this process got the call.
+    pub since: std::time::Instant,
 }
 
 /// Launches of this process that have asked for an event and not ended.
@@ -424,7 +477,7 @@ pub(crate) async fn ask(
     };
     let request = json!({
         "op": op, "principal_id": asker.person, "app": asker.app, "launch": asker.launch,
-        "body": body,
+        "body": body, "wait_ms": SEND_WAIT.saturating_sub(asker.since.elapsed()).as_millis() as u64,
     });
     let deadline = tokio::time::Instant::now() + NEXT_EVENT_WAIT;
     loop {
@@ -489,10 +542,14 @@ impl CollaborationDirectMessageService {
         let Ok(message) = serde_json::from_value::<AppMessage>(body) else {
             return Ok(refused(("rejected", "the message is not complete")));
         };
-        Ok(match self.send_app_message(&context, app, message).await {
-            Ok(message_id) => json!({"status": "ok", "data": {"message_id": message_id}}),
-            Err(refusal) => refusal,
-        })
+        let wait = Duration::from_millis(request["wait_ms"].as_u64().unwrap_or_default());
+        let wait = wait.min(SEND_WAIT);
+        Ok(
+            match self.send_app_message(&context, app, message, wait).await {
+                Ok(message_id) => json!({"status": "ok", "data": {"message_id": message_id}}),
+                Err(refusal) => refusal,
+            },
+        )
     }
 
     fn app_inboxes(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, AppInbox>> {
@@ -520,10 +577,13 @@ impl CollaborationDirectMessageService {
         context: &DirectContext,
         app: &str,
         message: AppMessage,
+        wait: Duration,
     ) -> Result<String, Value> {
         check_content(&message.body, &message.attachments).map_err(refused)?;
         let device_did = verified_device(context, &message.to).map_err(refused)?;
-        let message_id = random_hex().map_err(|_| refused(UNAVAILABLE))?;
+        let message_id = message.message_id;
+        validate_id(&message_id, "app message id")
+            .map_err(|_| refused(("rejected", "the message is not complete")))?;
         let sender = context.profile.document().profile_did.clone();
         // Noted before the call: the read notice can overtake the answer.
         let sent = SentMessage {
@@ -534,10 +594,14 @@ impl CollaborationDirectMessageService {
             delivered: false,
             read: false,
         };
-        push_bounded(
-            &mut self.app_inboxes().entry(sender.clone()).or_default().sent,
-            sent,
-        );
+        {
+            let mut inboxes = self.app_inboxes();
+            let noted = &mut inboxes.entry(sender.clone()).or_default().sent;
+            if noted.iter().any(|other| other.message_id == message_id) {
+                return Err(refused(("rejected", "this message was sent before")));
+            }
+            push_bounded(noted, sent);
+        }
         let delivery = AppDelivery {
             op: APP_DELIVER_OP.to_string(),
             to: message.to,
@@ -552,8 +616,7 @@ impl CollaborationDirectMessageService {
                 .call_home(device_did, APP_DELIVER_OP, &delivery)
                 .await
         };
-        self.outcome_of_send(sender, message_id, call, SEND_WAIT)
-            .await
+        self.outcome_of_send(sender, message_id, call, wait).await
     }
 
     /// Waits at most `wait` for what became of a message. The call goes on
@@ -562,29 +625,26 @@ impl CollaborationDirectMessageService {
         &self,
         sender: String,
         message_id: String,
-        call: impl std::future::Future<Output = Result<Value, Refusal>> + Send + 'static,
+        call: impl std::future::Future<Output = Result<Value, ProviderError>> + Send + 'static,
         wait: Duration,
     ) -> Result<String, Value> {
-        let (service, id) = (self.clone(), message_id.clone());
+        let (service, person, id) = (self.clone(), sender.clone(), message_id.clone());
         let sending = tokio::spawn(async move {
-            let outcome = match call.await {
-                Ok(answer) if answer["status"] == "ok" => Ok(()),
-                Ok(answer) if answer["code"] == "busy" => Err(INBOX_FULL),
-                Ok(_) => Err(NOT_ACCEPTED),
-                Err(refusal) => Err(refusal),
-            };
+            let outcome = outcome_of_delivery(&call.await);
             let mut inboxes = service.app_inboxes();
-            inboxes.entry(sender).or_default().answered(&id, outcome)
+            inboxes.entry(person).or_default().answered(&id, outcome)
         });
         let outcome = match tokio::time::timeout(wait, sending).await {
             Ok(Ok(outcome)) => outcome,
-            _ => Err(NO_ANSWER),
+            // The limit ends the wait, and the record says what is known.
+            _ => match self.app_inboxes().get(&sender) {
+                Some(inbox) if inbox.has_arrived(&message_id) => Ok(()),
+                _ => Err(NO_ANSWER),
+            },
         };
         match outcome {
             Ok(()) => Ok(message_id),
-            Err(NO_ANSWER) => Err(json!({
-                "status": "error", "code": NO_ANSWER.0, "message": message_id,
-            })),
+            Err(NO_ANSWER) => Err(may_have_arrived(&message_id)),
             Err(refusal) => Err(refused(refusal)),
         }
     }
@@ -595,8 +655,9 @@ impl CollaborationDirectMessageService {
         device_did: String,
         op: &str,
         request: &impl Serialize,
-    ) -> Result<Value, Refusal> {
-        let request = serde_json::to_value(request).map_err(|_| UNAVAILABLE)?;
+    ) -> Result<Value, ProviderError> {
+        let request = serde_json::to_value(request)
+            .map_err(|error| ProviderError::InvalidUri(error.to_string()))?;
         self.inner
             .registry
             .invoke_provider(ProviderInvocation {
@@ -614,15 +675,7 @@ impl CollaborationDirectMessageService {
                 }),
             })
             .await
-            .map_err(|error| {
-                tracing::debug!(%error, op, "a call for an app message failed");
-                match error {
-                    // The call broke off on its way or at the other Home.
-                    ProviderError::Io(_) | ProviderError::Provider(_) => NO_ANSWER,
-                    // `Unavailable` comes before anything was sent.
-                    _ => UNREACHABLE,
-                }
-            })
+            .inspect_err(|error| tracing::debug!(%error, op, "a call for an app message failed"))
     }
 
     /// Tells the sender's Home that an app is finished with this message. That
@@ -783,6 +836,7 @@ mod tests {
                 person,
                 app,
                 launch,
+                since: std::time::Instant::now(),
             };
             invoke_for_app(registry, &asker, call, || stop).await
         };
@@ -835,6 +889,7 @@ mod tests {
             .unwrap();
         assert_eq!(direct.receive_app_message(good, device), refusal);
         let to_removed = AppCall::Send(AppMessage {
+            message_id: "to-removed".to_string(),
             to: alice.to_string(),
             body: "hi".to_string(),
             attachments: vec![],
@@ -963,7 +1018,7 @@ mod tests {
                 .sent
                 .push_back(sent);
         };
-        let outcome = async |id: &str, after: u64, answer: Result<Value, Refusal>| {
+        let outcome = async |id: &str, after: u64, answer: Result<Value, ProviderError>| {
             sent(id);
             let call = async move {
                 tokio::time::sleep(Duration::from_millis(after)).await;
@@ -974,11 +1029,12 @@ mod tests {
                 .await
         };
         let ok = || Ok(json!({"status": "ok"}));
-        let unknown = |id: &str| Err(json!({"status": "error", "code": "timeout", "message": id}));
+        let away = || Err(ProviderError::Unavailable("no route".into()));
+        let cut_off = || Err(ProviderError::Io(std::io::ErrorKind::TimedOut.into()));
         assert_eq!(outcome("quick", 0, ok()).await, Ok("quick".into()));
-        let refusal = outcome("away", 0, Err(UNREACHABLE)).await;
-        assert_eq!(refusal, Err(refused(UNREACHABLE)));
-        assert_eq!(outcome("cut", 0, Err(NO_ANSWER)).await, unknown("cut"));
+        assert_eq!(outcome("away", 0, away()).await, Err(refused(UNREACHABLE)));
+        let unknown = |id: &str| Err(may_have_arrived(id));
+        assert_eq!(outcome("cut", 0, cut_off()).await, unknown("cut"));
         assert_eq!(outcome("slow", 400, ok()).await, unknown("slow"));
         let heard = || -> Vec<String> {
             let inboxes = direct.app_inboxes();
@@ -1006,6 +1062,70 @@ mod tests {
             "delivered slow",
         ];
         assert_eq!(heard(), all);
+        // The notice came while the answer was still out: the message arrived.
+        let read_first = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut inboxes = direct.app_inboxes();
+            inboxes.get_mut("alice").unwrap().read("bob", "early")
+        };
+        let (early, read) = tokio::join!(outcome("early", 400, cut_off()), read_first);
+        assert_eq!((early, read), (Ok("early".into()), true));
+    }
+
+    /// The rows of the table that do not need a route. The route's own rows
+    /// are in `carrier_peer_route`.
+    #[test]
+    fn what_a_delivery_brought_is_read_in_one_place() {
+        let provider = |why: &str| Err(ProviderError::Provider(why.to_string()));
+        for (result, expected) in [
+            (Ok(json!({"status": "ok"})), Ok(())),
+            (Ok(refused(INBOX_FULL)), Err(INBOX_FULL)),
+            (Ok(refused(NOT_ACCEPTED)), Err(NOT_ACCEPTED)),
+            (Ok(json!("anything else")), Err(NOT_ACCEPTED)),
+            (
+                Err(ProviderError::Unavailable("no verified Carrier route".into())),
+                Err(UNREACHABLE),
+            ),
+            (Err(ProviderError::NoProvider("x".into())), Err(UNREACHABLE)),
+            // These stop on this Home.
+            (
+                provider("Carrier provider invocation requires registered Carrier invoker: x"),
+                Err(UNREACHABLE),
+            ),
+            (provider("the dispatch fence is closed"), Err(UNREACHABLE)),
+            (
+                provider("Carrier provider invocation peer_did is invalid"),
+                Err(UNREACHABLE),
+            ),
+            // The other Home answered.
+            (
+                provider("Carrier provider invocation peer_did route failed: denied"),
+                Err(NOT_ACCEPTED),
+            ),
+            (
+                provider("Carrier provider invocation failed: ticket[0] connect failed | ticket[1] invoke failed"),
+                Err(NOT_ACCEPTED),
+            ),
+            // It did not, and the message was on its way.
+            (
+                provider("Carrier provider invocation peer_did route failed: in_transit"),
+                Err(NO_ANSWER),
+            ),
+            (
+                provider("Carrier provider invocation failed: ticket[0] connect failed | ticket[1] in_transit"),
+                Err(NO_ANSWER),
+            ),
+            (
+                provider("Carrier provider invocation failed: ticket[0] invoke response timed out after 2s"),
+                Err(NO_ANSWER),
+            ),
+            (
+                Err(ProviderError::Io(std::io::ErrorKind::TimedOut.into())),
+                Err(NO_ANSWER),
+            ),
+        ] {
+            assert_eq!(outcome_of_delivery(&result), expected, "{result:?}");
+        }
     }
 
     /// However many came after it, a message that is still here is known.

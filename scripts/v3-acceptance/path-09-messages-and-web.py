@@ -7,6 +7,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -540,6 +541,16 @@ class Messenger:
         assert self.home.until(ended), "the app still runs after its fault"
 
 
+@contextlib.contextmanager
+def asleep(home):
+    """The Home's own process stands still for a while. Its connections stay open."""
+    home.process.send_signal(signal.SIGSTOP)
+    try:
+        yield
+    finally:
+        home.process.send_signal(signal.SIGCONT)
+
+
 def reopened(messenger, cid):
     """The person opens the app again after it failed. It has to ask again for what it may do."""
     new = Messenger(messenger.home, cid)
@@ -788,6 +799,24 @@ def messages_to_people(case):
     assert nothing.startswith("refused|timeout|"), f"Bob's app got a message that nobody sent: {nothing}"
     second.crash()
 
+    # Bob's Home stands still, as on a computer that sleeps. It gets Alice's message and answers too late for her app,
+    # which hears that nobody knows, with the message's ID. When Bob's Home wakes up, that ID settles it. Bob has the
+    # message once.
+    late = "while your Home was asleep " + os.urandom(8).hex()
+    with asleep(bob):
+        reply = sender.type(f"send|{bob_did}|{late}")
+    unknown = re.fullmatch(r"refused\|timeout\|([0-9a-f]{32})", reply)
+    assert unknown, f"a message without an answer is not called unconfirmed, with its ID: {reply}"
+    reply = sender.type("next")
+    assert reply == f"delivered|{unknown[1]}", f"Alice's app was not told that the message arrived after all: {reply}"
+    got = receiver.type("next")
+    assert got == f"received|{unknown[1]}|{alice_did}|{late}", f"Bob's app got something else after his Home woke up: {got}"
+    receiver.start("next")
+    reply = sender.type("next")
+    assert reply == f"read|{unknown[1]}", f"Alice's app was not told that Bob's app is finished: {reply}"
+    nothing = receiver.finish()
+    assert nothing.startswith("refused|timeout|"), f"Bob's app got a message twice: {nothing}"
+
     # An attachment that the app may read arrives as a reference.
     assert sender.type(f"ask to read|{PHOTO}") == "granted", "the owner allowed the object, but the app did not get it"
     reply = sender.type(f"attach|{bob_did}|{PHOTO}")
@@ -833,7 +862,7 @@ def messages_to_people(case):
     assert reply.startswith("refused|rejected|"), f"a removed person could still send: {reply}"
     got = receiver.type("next")
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
-    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; of two apps that wait one gets it; an attachment the app may read arrives; every name that "
+    return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered, and that it was read only once that app is finished with it; a message waits for a closed app and comes back after an app failed with it; of two apps that wait one gets it; a message whose answer comes too late is called unconfirmed, and its ID settles it; an attachment the app may read arrives; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
             "did not declare or did not pin messaging is refused, and so are the generic call for messages, one that opens its own connection, a message that is too "
             "large, and an attachment the app may not read")

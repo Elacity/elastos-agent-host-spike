@@ -889,6 +889,7 @@ async fn answer_message_call(
             person: ctx.principal_id.as_deref(),
             app: &ctx.session_id,
             launch: &ctx.session_id,
+            since: std::time::Instant::now(),
         },
         &call,
         stopped,
@@ -8670,7 +8671,9 @@ pub(crate) mod tests {
             super::app_message_call(&dispatch.unwrap())
                 .map(|call| serde_json::to_value(call).unwrap())
         };
-        let message = serde_json::json!({"to": "p", "body": "hi", "attachments": []});
+        let message = serde_json::json!({
+            "message_id": "m-1", "to": "p", "body": "hi", "attachments": [],
+        });
         for extra in ["from", "principal_id", "anything"] {
             let mut named = message.clone();
             named[extra] = "person:b".into();
