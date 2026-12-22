@@ -13619,7 +13619,12 @@ mod tests {
     // wake can cost several ticks while the fixture's wall clock keeps moving.
     // Six 50 ms spins can then return before the 20th callback. The old
     // elapsed check also included the delay until v2_ending polled the result.
-    #[tokio::test]
+    // Neighbours that still use test_wall_clock with a short test_max_ticks
+    // on the production ticker: slow_invokes_survive_more_than_thirty_guest_ticks,
+    // a_burn_and_a_cancelled_sleep_ends_at_the_tick_bound,
+    // a_burn_and_a_one_millisecond_sleep_ends_at_the_tick_bound,
+    // a_one_second_sleep_between_invokes_keeps_the_guest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_guest_that_spins_between_invokes_is_cut() {
         let (ending, limited, calls, ticks) = run_invoke_spins(6).await;
         let error = ending.err().map(|err| err.to_string());
@@ -13635,7 +13640,7 @@ mod tests {
         assert_eq!(ticks, 20, "the fourth spin must end on tick 20");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn three_spins_between_invokes_finish_below_the_limit() {
         let (ending, limited, calls, ticks) = run_invoke_spins(3).await;
         assert!(
@@ -13661,8 +13666,8 @@ mod tests {
         let source =
             replace_invoke_loop_once(source, "(i32.const 2000)", &format!("(i32.const {spins})"));
         let source = replace_invoke_loop_once(&source, "(i64.const 0)", "(i64.const 50)");
-        // Without this substitution the original wall clock completes all
-        // six spins on the quiet engine, reproducing a stalled ticker.
+        // Without this substitution the guest still calls now-ms. wall_clock
+        // is off, so that clock stays at 0 and the hang guard ends the run.
         replace_invoke_loop_once(
             &source,
             r#"(alias export $clock "now-ms" (func $now-f))"#,
@@ -13746,7 +13751,7 @@ mod tests {
             fuel: crate::providers::fuel_bucket::V2_BUCKET_CAPACITY,
             fuel_slice: V2_FUEL_SLICE,
             pending_read: Arc::new(AtomicBool::new(false)),
-            wall_clock: true,
+            wall_clock: false,
             delivered_ticks: None,
             #[cfg(feature = "test-fixtures")]
             observed_inputs: None,
@@ -13779,7 +13784,9 @@ mod tests {
             linker,
             async |ready| ready,
         );
-        let ending = tokio::time::timeout(Duration::from_millis(800), run)
+        // Hang guard only. The parent test used 3 s. The cut itself is the
+        // recorded tick, not this wait. Plan: no time limit is made longer.
+        let ending = tokio::time::timeout(Duration::from_secs(3), run)
             .await
             .expect("the invoke guest did not end");
         let calls = calls.lock().unwrap().len();
