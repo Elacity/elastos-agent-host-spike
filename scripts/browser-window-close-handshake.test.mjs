@@ -941,6 +941,107 @@ test("GUI launch timeout precedes host and Browser renewal timeouts", () => {
   assert.ok(hostTimeout < browserTimeout);
 });
 
+function homeLaunchHarness() {
+  const timers = new Map(), posts = [], notices = new Set(), windows = [];
+  const shown = [];
+  const context = vm.createContext({
+    createHomeAuthorityCheck: () => () => true, showV2App: id => shown.push(id),
+    HOME_GUI_SHELL_ID: "home-gui", SYSTEM_APP_ID: "system",
+    HOME_GUI_REQUEST_TIMEOUT_MS: numericConstant(homeGuiShellSource, "HOME_GUI_REQUEST_TIMEOUT_MS"),
+    pendingRequests: new Map(), pendingWindowLaunches: new Map(), windowHooks: {},
+    HOME_AGENT_TARGET_ID: "assistant", shellState: { currentSummary: {} }, currentSummary: {},
+    targetTitle: () => "Documents", canonicalTargetTitle: () => "Documents",
+    isSingleWindowTarget: () => false, targetById: () => null,
+    ensureDesktopForNewLaunch() {}, ignoreRepeatedAction: () => false,
+    requestId: () => String(posts.length), postToHome: message => posts.push(message),
+    renderSystemErrorWindow: spec => windows.push(spec), refusalText: () => "", console: { error() {} },
+    document: {
+      createElement: () => ({ setAttribute() {}, remove() { notices.delete(this); } }),
+      body: { appendChild: node => notices.add(node) },
+    },
+    window: {
+      location: { origin: "http://localhost" },
+      setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+      clearTimeout(fn) { timers.delete(fn); },
+    },
+  });
+  vm.runInContext([
+    extractFunction(homeShellHostSource, "launchHomeTarget"),
+    ...["requestHome", "settleRequest"].map(name => extractFunction(homeGuiShellSource, name)),
+    ...["openTarget", "launchActionKey", "normalizedLaunchQuery", "launchBrowserTargetWindow",
+      "createBrowserTargetWindow", "launchDidFail", "launchFailureError",
+      "renderTargetLaunchError"].map(name => extractFunction(homeShellWindowsSource, name)),
+    'function requireWindowHooks() { return { launchTarget: (target, query) => requestHome("home:launch-target", { target, query }) }; }',
+  ].join("\n"), context);
+  const open = () => context.openTarget("documents", { query: { uri: "note.md" } });
+  const advance = async ms => {
+    for (const [fn, delay] of [...timers]) if (delay <= ms && timers.delete(fn)) fn();
+    await tick();
+  };
+  const reply = async (launch_status, launch_detail) => {
+    const { target, query, requestId } = posts[0];
+    context.fetchJson = async () => ({ target, attach_kind: "component", launch_status, launch_detail,
+      capsule_id: launch_status === "launched" ? target : undefined });
+    const result = await context.launchHomeTarget(target, query);
+    assert.equal(context.settleRequest({ requestId, result }), true);
+    await tick();
+  };
+  return { open, advance, reply, timers, posts, notices, windows, shown, context };
+}
+
+test("slow Documents open keeps one request past 30 seconds and accepts its reply", async () => {
+  const h = homeLaunchHarness();
+  h.open();
+  assert.equal(h.posts.length, 1);
+  await h.advance(5_000);
+  const progress = [...h.notices].map(node => node.textContent);
+  await h.advance(30_001);
+  assert.deepEqual(h.windows, []);
+  assert.deepEqual(progress, ["Documents is still opening."]);
+  assert.equal(h.notices.size, 1);
+  h.open();
+  assert.equal(h.posts.length, 1);
+  await h.reply("launched");
+  assert.deepEqual(h.shown, ["documents"]);
+  assert.deepEqual(h.windows, []);
+  assert.equal(h.notices.size + h.timers.size + h.context.pendingWindowLaunches.size, 0);
+});
+
+test("a lost launch reply, Home deadline or missing shell reply leaves the outcome open", async () => {
+  for (const missing of ["runtime", "home", "shell"]) {
+    const h = homeLaunchHarness();
+    h.open();
+    await h.advance(300_001);
+    assert.equal(h.notices.size, 1);
+    assert.deepEqual([...h.timers.values()], [315_000]);
+    if (missing === "runtime") await h.reply("unconfirmed", "launch_unconfirmed");
+    if (missing === "home") h.context.settleRequest({ requestId: "0", error: "timeout", status: 504 });
+    await h.advance(315_001);
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.shown, []);
+    assert.equal(h.windows.length, 1);
+    assert.equal(h.windows[0].headline, "Documents may be open");
+    assert.equal(h.windows[0].copy, "Home did not get a complete reply. Check your open apps before you try again.");
+    assert.equal(h.notices.size + h.timers.size + h.context.pendingRequests.size, 0);
+  }
+});
+
+test("an immediate launch refusal explains the cause and cancels the opening notice", async () => {
+  for (const [detail, copy] of [
+    ["runtime_unavailable", "Home could not reach Runtime. Open Home again."],
+    ["runtime_attach_failed", "Home could not connect to the running Runtime. Open Home again."],
+    ["managed local runtime could not start", "Home could not start Runtime. Open Home again."],
+    ["runtime launch failed (400 Bad Request): Invalid manifest", "Runtime refused to open this app."],
+  ]) {
+    const h = homeLaunchHarness();
+    h.open();
+    await h.reply("failed", detail);
+    assert.equal(h.windows[0].headline, "Could not open Documents");
+    assert.equal(h.windows[0].copy, copy);
+    assert.equal(h.notices.size + h.timers.size, 0);
+  }
+});
+
 test("late Home launch response cannot resume a timed-out GUI renewal", async () => {
   const timers = new Map();
   const posts = [];
