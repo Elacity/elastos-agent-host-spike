@@ -1462,12 +1462,13 @@ async fn checking_binds_the_profile_and_validates_only_the_selected_helper() {
         .unwrap()
         .is_none());
     let (startup, _peer) = request(HOME, false);
-    assert!(startup
+    let check = startup
         .start_check("fixture", profile(false))
         .await
-        .unwrap()
-        .helper
-        .is_none());
+        .unwrap();
+    // Without its file helper Home gets no Library helper either.
+    assert!(check.helper.is_none() && !check.library);
+    drop(check);
 
     let binary = root.join("bin/localhost-provider");
     fs::remove_file(&binary).unwrap();
@@ -1491,6 +1492,7 @@ async fn checking_binds_the_profile_and_validates_only_the_selected_helper() {
     fs::write(&binary, FIXTURE_PROVIDER).unwrap();
     let (startup, peer) = request(HOME, true);
     let check = startup.start_check("fixture", profile(true)).await.unwrap();
+    assert!(check.library);
     assert_eq!(check.helper.unwrap().path(), binary);
     let reply: elastos_server::managed::LocalhostChecking = serde_json::from_reader(peer).unwrap();
     assert_eq!(reply.helper_cid, Some(provider_digest(FIXTURE_PROVIDER)));

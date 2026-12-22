@@ -5,9 +5,9 @@ use anyhow::{ensure, Result};
 #[cfg(test)]
 use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
 use elastos_server::host_lock::{acquire_host_process_lock, FileLock};
-use elastos_server::managed::{AdmittedIdentity, Peer, Role};
 #[cfg(test)]
-use elastos_server::managed::{StartupRequest, StartupResult};
+use elastos_server::managed::{AdmittedIdentity, StartupRequest, StartupResult};
+use elastos_server::managed::{Peer, Role};
 #[cfg(test)]
 pub(super) use events::CarrierSession;
 pub(super) use localhost::LocalRoots;
