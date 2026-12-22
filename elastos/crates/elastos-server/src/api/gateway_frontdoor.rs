@@ -613,6 +613,43 @@ pub(in crate::api) fn home_resident_owner_context(
     Ok(context)
 }
 
+/// Live updates simply end with the lock. A download breaks off, so nobody
+/// takes the part that arrived for the whole file.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_lock_ends_live_updates_and_breaks_off_a_download() {
+    use futures_lite::{stream, StreamExt as _};
+    for (kind, live) in [
+        ("text/event-stream; charset=utf-8", true),
+        ("application/octet-stream", false),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        crate::auth::archive_custody::unlock_fixture(home.path());
+        let first = stream::once(Ok::<_, std::io::Error>("first part"));
+        let answer = Response::builder()
+            .header(axum::http::header::CONTENT_TYPE, kind)
+            .body(axum::body::Body::from_stream(
+                first.chain(stream::pending()),
+            ))
+            .unwrap();
+        let mut parts = end_with_the_home(home.path(), true, answer)
+            .await
+            .into_body()
+            .into_data_stream();
+        assert_eq!(parts.next().await.unwrap().unwrap(), "first part", "{kind}");
+        crate::HomeKeyVault::lock(home.path());
+        let end = tokio::time::timeout(std::time::Duration::from_secs(10), parts.next())
+            .await
+            .unwrap_or_else(|_| panic!("{kind} stayed open after the lock"));
+        if live {
+            assert!(end.is_none(), "{kind} did not end cleanly: {end:?}");
+        } else {
+            let error = end.expect("a download must not look complete").unwrap_err();
+            assert_eq!(error.to_string(), "Home locked", "{kind}");
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn a_locked_home_answers_only_sign_in_and_unlock() {
