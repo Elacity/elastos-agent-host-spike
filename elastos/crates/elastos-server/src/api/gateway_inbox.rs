@@ -126,6 +126,11 @@ pub(super) async fn append_inbox_requests(
     {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if require_admin_principal(&home_launch_auth_data_dir(&state.data_dir), context).is_ok() {
+            if let Some(card) = super::gateway_web_access::notice(&state.data_dir) {
+                notifications.unread_count += 1;
+                notifications.attention_count += 1;
+                notifications.entries.push(card);
+            }
             for (host, reason, created_at) in crate::carrier_www::recent_refusals(&state.data_dir) {
                 use crate::carrier_www::WwwRefusal::*;
                 let why = match reason {
@@ -822,6 +827,10 @@ async fn dispatch_inbox_action(
             action.step_up_token.as_deref(),
         )
         .await;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if action_id.strip_prefix("notification-dismiss:") == Some(gateway_web_access::NOTICE_ID) {
+        return gateway_web_access::put_notice_away(&state.data_dir, context);
     }
     if action_id.starts_with("notification-read:home-update:")
         || action_id.starts_with("notification-dismiss:home-update:")

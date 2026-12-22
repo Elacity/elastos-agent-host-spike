@@ -131,7 +131,7 @@ const SHELL_MESSAGE_DELIVER_TARGET_SOURCES = Object.freeze({
   "chat-room": new Set(["documents"]),
   library: new Set(["archive-manager", "browser", "chat-room"]),
 });
-const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", SYSTEM_APP_ID, "wallet"]);
+const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", "marketplace", SYSTEM_APP_ID, "wallet"]);
 const launchedAppContexts = new Map();
 // Archive is launchable but not in the Home summary, so the GUI may launch it
 // only for the exact open its owner app (Library) just asked for.

@@ -21286,7 +21286,9 @@ async fn web1_https_owner_journey() -> anyhow::Result<()> {
         Some(&source.connect_ticket)
     );
     // With no list at all, the owner's save alone makes the source reachable.
+    // The fixture's unsigned section would refuse a new list, as it should.
     std::fs::remove_file(&path)?;
+    std::fs::remove_file(home.join("config.toml"))?;
     assert_eq!(fetch(home, &source).await, None);
     let mut trusted = crate::sources::TrustedSourcesConfig::empty();
     trusted.sources.push(source.clone());
@@ -21350,6 +21352,162 @@ async fn save_web1_hosts(home: &std::path::Path) -> anyhow::Result<()> {
         check_allowed(home, &url::Url::parse("https://sub.localhost")?),
         Err(HostNotAllowed)
     );
+    Ok(())
+}
+
+/// The Allow button in Wallet and Marketplace: Home names the hosts, and only an
+/// owner's passkey adds exactly those.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()> {
+    use crate::carrier_www::{allows_host, get_policy, set_policy};
+    const WALLET: &str = "/api/apps/wallet/web-access";
+    const MARKET: &str = "/api/apps/marketplace/web-access";
+    const PRICES: &str = "api.coingecko.com";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let owner = passkey_authority(home);
+    let role = crate::auth::RuntimePrincipalRole::Guest;
+    let guest = passkey_authority_with_name_role(home, Some("Guest"), role);
+    let token = |who: &TestPasskeyAuthority, app: &str| {
+        projection_launch_token_for_authority_context(home, app, who)
+    };
+    let owner_wallet = token(&owner, WALLET_CAPSULE_ID);
+    let owner_marketplace = token(&owner, MARKETPLACE_CAPSULE_ID);
+    let guest_wallet = token(&guest, WALLET_CAPSULE_ID);
+    let read = async |path, token: &str| home_test_get_json(&app, path, token, "null").await;
+    let (_, none) = read(WALLET, &owner_wallet).await;
+    assert_eq!(none, json!({"needs":[],"can_allow":true}));
+    store_wallet_price_http_policy(home, "owner", 1)?;
+    MARKET_DIRECTORY.store_policy(home, "owner", 1)?;
+    let prices = json!([{"host":PRICES,"purpose":"prices"}]);
+    let (_, seen) = read(WALLET, &owner_wallet).await;
+    assert_eq!(seen, json!({"needs":prices,"can_allow":true}));
+    let (_, seen) = read(WALLET, &guest_wallet).await;
+    assert_eq!(seen, json!({"needs":prices,"can_allow":false}));
+    let (_, market) = read(MARKET, &owner_marketplace).await;
+    assert_eq!(market["needs"][0]["purpose"], "items");
+    assert_ne!(market["needs"][0]["host"], PRICES);
+
+    let allow = async |path, actor: &str, token: &str, host: &str| {
+        let mut body = json!({"hosts":[host]});
+        body["step_up_token"] = json!(step_up_token_for_app_context(
+            home,
+            actor,
+            token,
+            "web-access.allow",
+            &body
+        ));
+        let sent = ai_provider_raw(&app, "POST", path, token, Some(body.clone())).await;
+        let again = ai_provider_raw(&app, "POST", path, token, Some(body)).await;
+        (sent.0, again.0)
+    };
+    for (path, actor, token, host, refused) in [
+        // A guest, another app's page, and an address Home did not name.
+        (
+            WALLET,
+            "wallet",
+            &guest_wallet,
+            PRICES,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            WALLET,
+            "marketplace",
+            &owner_marketplace,
+            PRICES,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            WALLET,
+            "wallet",
+            &owner_wallet,
+            "evil.example",
+            StatusCode::CONFLICT,
+        ),
+        (
+            MARKET,
+            "marketplace",
+            &owner_marketplace,
+            PRICES,
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        assert_eq!(
+            allow(path, actor, token, host).await.0,
+            refused,
+            "{actor} {host}"
+        );
+    }
+    let bare = json!({"hosts":[PRICES],"step_up_token":""});
+    let (status, _) = ai_provider_raw(&app, "POST", WALLET, &owner_wallet, Some(bare)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!home.join("carrier/www-policy.json").exists());
+
+    // Access is off with an older list. Allowing one host brings none of it back.
+    set_policy(home, false, Some(vec!["older.example".into()]))?;
+    let (sent, again) = allow(WALLET, "wallet", &owner_wallet, PRICES).await;
+    assert_eq!(
+        (sent, again),
+        (StatusCode::NO_CONTENT, StatusCode::CONFLICT)
+    );
+    let policy = get_policy(home)?;
+    assert!(policy.enabled && allows_host(home, PRICES));
+    assert_eq!(policy.allowed_hosts, Some(vec![PRICES.into()]));
+    let (_, seen) = read(WALLET, &owner_wallet).await;
+    assert_eq!(seen, none);
+    Ok(())
+}
+
+/// A Home that was updated tells its owner once. A new Home says nothing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_access_an_updated_home_says_so_once() -> anyhow::Result<()> {
+    use super::gateway_web_access::{note_first_start, NOTICE_ID};
+    let new = tempfile::tempdir()?;
+    note_first_start(new.path());
+    passkey_authority(new.path());
+    note_first_start(new.path());
+    assert!(super::gateway_web_access::notice(new.path()).is_none());
+
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let owner = passkey_authority(home);
+    let role = crate::auth::RuntimePrincipalRole::Guest;
+    let guest = passkey_authority_with_name_role(home, Some("Guest"), role);
+    let token = |who: &TestPasskeyAuthority, app: &str| {
+        projection_launch_token_for_authority_context(home, app, who)
+    };
+    let owner_inbox = token(&owner, INBOX_CAPSULE_ID);
+    let guest_inbox = token(&guest, INBOX_CAPSULE_ID);
+    note_first_start(home);
+    let cards = async |token: &str| {
+        let (_, inbox) = home_test_get_json(&app, "/api/apps/inbox/summary", token, "null").await;
+        let entries = inbox["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let mine = entries.iter().filter(|e| e["id"] == NOTICE_ID).count();
+        (
+            mine,
+            inbox["notifications"]["unread_count"].as_u64().unwrap(),
+        )
+    };
+    let (shown, unread) = cards(&owner_inbox).await;
+    assert_eq!(shown, 1);
+    assert!(unread >= 1, "the notice counts in the badge");
+    assert_eq!(cards(&guest_inbox).await.0, 0);
+    let act = async |token: &str| {
+        let body = json!({"action_id": format!("notification-dismiss:{NOTICE_ID}")});
+        ai_provider_raw(&app, "POST", "/api/apps/inbox/actions", token, Some(body)).await
+    };
+    assert_ne!(act(&guest_inbox).await.0, StatusCode::OK);
+    assert_eq!(cards(&owner_inbox).await.0, 1);
+    assert_eq!(act(&owner_inbox).await.0, StatusCode::OK);
+    note_first_start(home);
+    assert_eq!(cards(&owner_inbox).await.0, 0, "it does not come back");
     Ok(())
 }
 

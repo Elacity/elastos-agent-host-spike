@@ -105,6 +105,9 @@ mod gateway_home_update;
 mod gateway_home_wallet_connector;
 #[path = "gateway_inbox.rs"]
 mod gateway_inbox;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "gateway_web_access.rs"]
+mod gateway_web_access;
 pub(in crate::api) use gateway_inbox::grant_answer_gate;
 #[cfg(unix)]
 #[cfg(test)]
@@ -1258,6 +1261,21 @@ fn gateway_routes(
             "/api/apps/system/community/presence",
             get(system_community_presence_get).post(system_community_presence_update),
         )
+        .route("/api/apps/wallet/web-access", {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let route = get(gateway_web_access::wallet_read).post(gateway_web_access::wallet_allow);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let route = get(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
+        .route("/api/apps/marketplace/web-access", {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let route = get(gateway_web_access::marketplace_read)
+                .post(gateway_web_access::marketplace_allow);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let route = get(|| async { StatusCode::NOT_IMPLEMENTED });
+            route
+        })
         .route("/api/home/system/carrier-www", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let route = post(gateway_home_system_www::save)

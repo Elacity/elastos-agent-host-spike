@@ -527,12 +527,16 @@ impl ChainResolver {
     /// Ends every open chain request at once by replacing the helper that
     /// holds it. Callers that meet here share one restart.
     pub(super) async fn replace_now(&self, host: &ProviderBridge) -> Result<(), BridgeError> {
+        // Choose and kill under the lock: a helper that another caller has just
+        // started must not be killed by one who then skips the restart.
+        let lock = self.restart.lock().await;
         let seen = self.generation();
         let live = self.live();
         live.as_deref()
             .unwrap_or(host)
             .abandon_child_for_restart()
             .await;
+        drop(lock);
         let prepared = super::os_entry::prepare_executable(&self.inputs.binary).await;
         let _lock = self.restart.lock().await;
         if self.off.load(Ordering::Acquire) || self.generation() != seen {
@@ -1171,8 +1175,9 @@ mod tests {
             let init = serde_json::json!({"op":"init", "config":{"networks":[row("slow", &url)]}});
             let ready = started.bridge.send_raw(&init).await.unwrap();
             assert_eq!(ready["status"], "ok", "{ready}");
-            assert_eq!(started.bridge.chain_addresses(Some("slow")), [url.clone()]);
-            assert_eq!(started.bridge.chain_addresses(None), [url]);
+            let named = started.bridge.chain_addresses(Some("slow"));
+            assert_eq!(named, started.bridge.chain_addresses(None));
+            assert_eq!(named, [url]);
             assert!(started.bridge.chain_addresses(Some("other")).is_empty());
 
             let bridge = Arc::clone(&started.bridge);
@@ -1202,6 +1207,18 @@ mod tests {
             assert_eq!(started.bridge.chain_resolver_restarts(), 1);
             let after = networks(&started.bridge).await.unwrap();
             assert_eq!(after["data"]["networks"][0]["id"], "slow", "{after}");
+            // Withdrawals that overlap at any point leave a helper that answers.
+            for wait in 0..12 {
+                let late = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(wait * 15)).await;
+                    started.bridge.end_chain_requests().await
+                };
+                let (first, second) = tokio::join!(started.bridge.end_chain_requests(), late);
+                first.unwrap();
+                second.unwrap();
+                let after = networks(&started.bridge).await.unwrap();
+                assert_eq!(after["status"], "ok", "{wait}: {after}");
+            }
             assert_eq!(started.bridge.chain_addresses(None).len(), 1);
             started.bridge.shutdown().await.unwrap();
         }

@@ -53,9 +53,14 @@ pub struct OwnerAllowedChain {
     chain: Arc<CapsuleProvider>,
     bridge: Arc<ProviderBridge>,
     home: PathBuf,
-    /// Extra addresses that some requests compare their answers with.
+    /// The network whose answers some requests compare, and the extra
+    /// addresses they ask for that.
+    compared_network: Option<String>,
     evidence: Vec<String>,
 }
+
+/// Home's own question, never an app's: which hosts would these requests need?
+pub(crate) const ADDRESSES_OP: &str = "web_access_addresses";
 
 impl OwnerAllowedChain {
     /// `protected_network` is the network record Runtime sent the helper.
@@ -64,22 +69,41 @@ impl OwnerAllowedChain {
         home: &Path,
         protected_network: Option<&Value>,
     ) -> Self {
+        let network = protected_network.unwrap_or(&Value::Null);
         let mut evidence = Vec::new();
-        collect_evidence(protected_network.unwrap_or(&Value::Null), &mut evidence);
+        collect_evidence(network, &mut evidence);
         evidence.sort_unstable();
         evidence.dedup();
         Self {
             chain: Arc::new(CapsuleProvider::with_scheme(bridge.clone(), "chain")),
             bridge,
             home: home.into(),
+            compared_network: network["id"].as_str().map(str::to_owned),
             evidence,
         }
     }
 
+    /// With a network, the hosts of its plain requests. Without one, the hosts
+    /// of requests that compare answers.
+    fn needed_hosts(&self, network: Option<&str>) -> Vec<String> {
+        let urls = match network {
+            Some(network) => self.addresses("balance", Some(network)),
+            None if self.compared_network.is_some() => self.addresses("", None),
+            None => None,
+        };
+        let hosts = urls.unwrap_or_default();
+        let hosts = hosts.iter().filter_map(|url| url.host_str());
+        let hosts: std::collections::BTreeSet<_> = hosts.map(str::to_owned).collect();
+        hosts.into_iter().collect()
+    }
+
     /// Every address this request can reach. An unreadable one refuses it.
     fn addresses(&self, op: &str, network: Option<&str>) -> Option<Vec<Url>> {
+        let compares = !NETWORK_OPS.contains(&op);
+        // A comparing request that names no network is about the compared one.
+        let network = network.or(self.compared_network.as_deref().filter(|_| compares));
         let mut urls = self.bridge.chain_addresses(network);
-        if network.is_none() || !NETWORK_OPS.contains(&op) {
+        if compares || network.is_none() {
             urls.extend_from_slice(&self.evidence);
         }
         let urls: Option<Vec<Url>> = urls.iter().map(|url| Url::parse(url).ok()).collect();
@@ -173,6 +197,9 @@ impl Provider for OwnerAllowedChain {
     ) -> Result<Value, ProviderError> {
         let op = request["op"].as_str().unwrap_or_default();
         let network = request["network"].as_str();
+        if op == ADDRESSES_OP {
+            return Ok(json!({"status":"ok", "data":{"hosts":self.needed_hosts(network)}}));
+        }
         // The task does not inherit the caller's own permission check.
         let fence = fence.or_else(DispatchFence::current);
         let (chain, sent) = (self.chain.clone(), request.clone());
@@ -223,6 +250,8 @@ mod tests {
         assert_eq!(hosts("resolve_item", Some("base-mainnet")), evidence);
         assert_eq!(hosts("rights_evidence", None), evidence);
         assert!(hosts("balance", Some("base-mainnet")).is_empty());
+        assert_eq!(chain.needed_hosts(None), evidence);
+        assert!(chain.needed_hosts(Some("base-mainnet")).is_empty());
     }
 
     #[test]

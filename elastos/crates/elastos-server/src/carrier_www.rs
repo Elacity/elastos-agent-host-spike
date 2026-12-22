@@ -172,6 +172,20 @@ pub(crate) fn check_allowed(home: &Path, url: &Url) -> Result<(), CarrierWwwUnav
     Err(reason)
 }
 
+/// Whether the owner allows this host now. Asking is not a refusal to report.
+pub(crate) fn allows_host(home: &Path, host: &str) -> bool {
+    let listed = |hosts: &Vec<String>| hosts.iter().any(|allowed| allowed == host);
+    read_policy(&home.join("carrier"))
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.enabled && p.allowed_hosts.as_ref().is_none_or(listed))
+}
+
+/// Whether this Home ever saved the owner's choice, readable or not.
+pub(crate) fn was_saved(home: &Path) -> bool {
+    fs::symlink_metadata(home.join("carrier").join(FILE)).is_ok()
+}
+
 type Signal = watch::Sender<u64>;
 fn signal(home: &Path) -> Arc<Signal> {
     static HOMES: LazyLock<Mutex<HashMap<PathBuf, Weak<Signal>>>> = LazyLock::new(Mutex::default);
@@ -201,10 +215,44 @@ pub(crate) fn set_policy_if(
     allowed_hosts: Option<Vec<String>>,
     approve: impl FnOnce() -> anyhow::Result<bool>,
 ) -> anyhow::Result<Option<Policy>> {
+    change_policy(home, |_| (enabled, allowed_hosts), approve)
+}
+
+/// Adds these hosts to what the owner allows. When access was off, only these
+/// are allowed afterwards: turning it on must not bring older hosts back.
+pub(crate) fn allow_hosts_if(
+    home: &Path,
+    hosts: Vec<String>,
+    approve: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<Policy>> {
+    let add = |current: Option<Policy>| match current.filter(|policy| policy.enabled) {
+        Some(Policy {
+            allowed_hosts: None,
+            ..
+        }) => (true, None),
+        Some(Policy {
+            allowed_hosts: Some(mut list),
+            ..
+        }) => {
+            list.extend(hosts);
+            (true, Some(list))
+        }
+        None => (true, Some(hosts)),
+    };
+    change_policy(home, add, approve)
+}
+
+fn change_policy(
+    home: &Path,
+    change: impl FnOnce(Option<Policy>) -> (bool, Option<Vec<String>>),
+    approve: impl FnOnce() -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<Policy>> {
     static LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
     let _guard = crate::auth_state_files::home_mutex(&LOCKS, home)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let current = read_policy(&home.join("carrier")).ok().flatten();
+    let (enabled, allowed_hosts) = change(current);
     let mut policy = Policy {
         schema: SCHEMA.into(),
         enabled,
@@ -284,10 +332,18 @@ pub(crate) async fn cancelled(
 
 /// Waits until the owner withdraws one of these addresses, and names it.
 pub(crate) async fn withdrawn(home: &Path, urls: &[Url]) -> Url {
+    let url = until_withdrawn(home, urls).await;
+    let _ = check_allowed(home, &url); // reported in Inbox like any refusal
+    url
+}
+
+/// `withdrawn` for a caller that reports the refusal itself.
+pub(crate) async fn until_withdrawn(home: &Path, urls: &[Url]) -> Url {
     let signal = signal(home);
     let mut changed = signal.subscribe();
+    let refused = |url: &&Url| !url.host_str().is_some_and(|host| allows_host(home, host));
     loop {
-        if let Some(url) = urls.iter().find(|url| check_allowed(home, url).is_err()) {
+        if let Some(url) = urls.iter().find(refused) {
             return url.clone();
         }
         tokio::select! {
@@ -423,6 +479,30 @@ mod tests {
         set_policy(home, false, None)?;
         let ended = tokio::time::timeout(Duration::from_millis(10), open).await?;
         assert_eq!(ended.unwrap_err().to_string(), text);
+        Ok(())
+    }
+
+    #[test]
+    fn allowing_a_host_adds_it_and_brings_no_older_host_back() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        let allow = |host: &str| allow_hosts_if(home, vec![host.into()], || Ok(true));
+        let list = || get_policy(home).map(|policy| policy.allowed_hosts);
+        assert!(!was_saved(home));
+        assert!(allow_hosts_if(home, vec!["a.example".into()], || Ok(false))?.is_none());
+        assert!(!was_saved(home) && !allows_host(home, "a.example"));
+        allow("a.example")?;
+        allow("b.example")?;
+        assert_eq!(list()?, Some(vec!["a.example".into(), "b.example".into()]));
+        assert!(was_saved(home) && allows_host(home, "b.example"));
+        set_policy(home, false, Some(vec!["a.example".into()]))?;
+        assert!(!allows_host(home, "a.example"));
+        allow("c.example")?;
+        assert_eq!(list()?, Some(vec!["c.example".into()]));
+        set_policy(home, true, None)?;
+        allow("d.example")?;
+        assert_eq!(list()?, None, "every host stays allowed");
+        assert!(recent_refusals(home).is_empty(), "asking reports nothing");
         Ok(())
     }
 

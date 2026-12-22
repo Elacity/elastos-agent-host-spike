@@ -797,6 +797,66 @@ fn approved_market_directory() -> tempfile::TempDir {
     dir
 }
 
+/// Prices and the directory follow no redirect, and a request in progress ends
+/// when the owner removes its address.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn test_page_reads_follow_no_redirect_and_end_with_the_permission() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = approved_market_directory();
+    store_wallet_price_http_policy(dir.path(), "owner", 1).unwrap();
+    let allow = |hosts: Vec<String>| {
+        crate::carrier_www::set_policy(dir.path(), true, Some(hosts)).unwrap();
+    };
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let moved = format!(
+        "HTTP/1.1 307 Moved\r\nLocation: http://{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        elsewhere.local_addr().unwrap()
+    );
+    for prices in [true, false] {
+        for redirect in [true, false] {
+            allow(vec!["127.0.0.1".into()]);
+            let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", source.local_addr().unwrap());
+            let ask = async {
+                if prices {
+                    let answer = fetch_wallet_prices_at(dir.path(), 1, &url).await;
+                    answer.map(|_| ()).unwrap_err().to_string()
+                } else {
+                    let limits = OnchainDirectoryTimeouts::DEFAULT;
+                    let answer = fetch_market_catalog_at(dir.path(), &[], &url, limits).await;
+                    answer.map(|_| ()).unwrap_err().to_string()
+                }
+            };
+            let serve = async {
+                let (mut open, _) = source.accept().await.unwrap();
+                let _ = open.read(&mut [0; 4096]).await.unwrap();
+                if redirect {
+                    open.write_all(moved.as_bytes()).await.unwrap();
+                } else {
+                    allow(vec![]);
+                    while open.read(&mut [0; 4096]).await.is_ok_and(|n| n > 0) {}
+                }
+            };
+            let both = async { tokio::join!(ask, serve) };
+            let limit = std::time::Duration::from_secs(3);
+            let (error, ()) = tokio::time::timeout(limit, both)
+                .await
+                .expect("ends at once");
+            let expected = if redirect {
+                "307"
+            } else {
+                "does not allow web access"
+            };
+            assert!(error.contains(expected), "{prices} {redirect}: {error}");
+        }
+    }
+    let nobody = std::time::Duration::from_millis(100);
+    assert!(tokio::time::timeout(nobody, elsewhere.accept())
+        .await
+        .is_err());
+}
+
 /// An approved source is still asked only at an address on the owner's web
 /// access list.
 #[cfg(any(target_os = "macos", target_os = "linux"))]

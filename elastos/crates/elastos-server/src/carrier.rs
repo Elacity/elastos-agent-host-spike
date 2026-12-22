@@ -1310,6 +1310,25 @@ pub fn verified_source_bootstrap_ticket(
     Some(document.ticket.trim().to_string())
 }
 
+/// `None` when the owner withdraws the address first, which ends the work.
+async fn while_owner_allows<T>(
+    data_dir: &Path,
+    url: &url::Url,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return tokio::select! {
+        biased;
+        _ = crate::carrier_www::until_withdrawn(data_dir, std::slice::from_ref(url)) => None,
+        done = work => Some(done),
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (data_dir, url);
+        Some(work.await)
+    }
+}
+
 /// Fetch current endpoint coordinates from the trusted-source gateway.
 pub async fn live_source_bootstrap_ticket(
     data_dir: &Path,
@@ -1332,8 +1351,11 @@ pub async fn live_source_bootstrap_ticket(
         if crate::carrier_www::check_allowed(data_dir, &entry.origin).is_err() {
             continue;
         }
-        let Ok(client) = build_pinned_gateway_client(entry, pem.as_deref()).await else {
-            continue;
+        let lookup = build_pinned_gateway_client(entry, pem.as_deref());
+        let client = match while_owner_allows(data_dir, &entry.origin, lookup).await {
+            Some(Err(_)) => continue,
+            // Withdrawn during the lookup: the checks below say so.
+            client => client.and_then(Result::ok),
         };
         // An invalid signature ends the refresh. A valid rotation can keep
         // other gateways, but the client belongs to the exact entry we resolved.
@@ -1348,18 +1370,15 @@ pub async fn live_source_bootstrap_ticket(
         if crate::carrier_www::check_allowed(data_dir, &url).is_err() {
             continue;
         }
-        let Ok(response) = client
-            .get(url)
-            .timeout(SOURCE_BOOTSTRAP_TIMEOUT)
-            .send()
-            .await
-        else {
+        let Some(client) = client else {
             continue;
         };
-        if !response.status().is_success() {
-            continue;
-        }
-        let Ok(document) = response.json::<SourceCarrierBootstrapDocument>().await else {
+        let read = async {
+            let request = client.get(url.clone()).timeout(SOURCE_BOOTSTRAP_TIMEOUT);
+            let response = request.send().await?.error_for_status()?;
+            response.json::<SourceCarrierBootstrapDocument>().await
+        };
+        let Some(Ok(document)) = while_owner_allows(data_dir, &url, read).await else {
             continue;
         };
         if let Some(ticket) = verified_source_bootstrap_ticket(source, &document) {

@@ -35,7 +35,8 @@ import { createWalletCreateAccountFlow } from "./wallet-create-account-flow.js?v
 import { createWalletReceiveFlow } from "./wallet-receive-flow.js?v=wallet-20260523a";
 import { createWalletRequests } from "./wallet-requests.js?v=wallet-20261115b";
 import { createWalletSendFlow } from "./wallet-send-flow.js?v=wallet-20260711b";
-import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20260819f";
+import { createWalletStateLoader } from "./wallet-state.js?v=wallet-20261222a";
+import { bindWebAccess } from "./wallet-web-access.js?v=wallet-20261222a";
 import { createWalletPreferences } from "./wallet-preferences.js?v=wallet-restore-2";
 import {
   accountCard,
@@ -111,6 +112,14 @@ const { fetchJson, notifyHomeSummaryChanged, requestPasskeyStepUp, shellHeaders 
   getHomeToken: () => activeHomeToken,
 });
 const { showStatus } = createWalletRender({ statusNode });
+const webAccess = bindWebAccess({
+  section: document.querySelector("#wallet-web-access"),
+  fetchJson,
+  shellHeaders,
+  requestPasskeyStepUp,
+  showStatus,
+  refresh: () => refreshWalletMarketState(),
+});
 const {
   closeModal,
   flowRow,
@@ -646,6 +655,7 @@ async function refreshWalletMarketState() {
         pricesUnavailable = Boolean(prices.unavailable);
         currentBalanceRows = balances;
         renderAll();
+        await webAccess.update(balances, pricesUnavailable);
       } while (walletMarketRefreshQueued);
     } finally {
       refreshWalletMarketInFlight = null;
@@ -719,7 +729,9 @@ function viewAccountForGroup(group) {
   const usd = assets.reduce((sum, asset) => sum + asset.usd, 0);
   const amount = assets.reduce((sum, asset) => sum + asset.amount, 0);
   const symbol = assets[0]?.symbol || BALANCE_NETWORKS[primary.chain_namespace]?.symbol || "";
-  const balanceAvailable = assets.some((asset) => asset.available);
+  // A balance that could not be checked is unknown, never zero.
+  const balanceIncomplete = assets.some((asset) => !asset.available);
+  const balanceAvailable = assets.some((asset) => asset.available) && (amount > 0 || !balanceIncomplete);
   const priceAvailable = assets.some((asset) => asset.priceAvailable);
   return {
     ...primary,
@@ -732,6 +744,7 @@ function viewAccountForGroup(group) {
     method: group.method,
     monogram: METHOD_MONOGRAMS[group.method] || "?",
     balanceAvailable,
+    balanceIncomplete,
     priceAvailable,
     symbol,
     amount,
@@ -813,6 +826,9 @@ function renderHero(accounts) {
   } else if (pricedAssets.length === 0 && Object.keys(currentPrices).length === 0) {
     totalBalanceNode.textContent = "$—,———";
     totalBalanceNode.classList.add("is-loading");
+  } else if (totalUsd === 0 && !accounts.some((account) => account.balanceAvailable)) {
+    totalBalanceNode.textContent = "$—,———";
+    totalBalanceNode.classList.toggle("is-loading", currentBalanceRows.length === 0);
   } else if (totalUsd === 0) {
     const funded = accounts.filter((account) => account.balanceAvailable && account.amount > 0);
     const elaAmount = funded
@@ -839,7 +855,12 @@ function renderHero(accounts) {
     deltaValueNode.textContent = `${delta >= 0 ? "+" : ""}${delta.toFixed(2)}% · 24h`;
   }
   const missingPrices = accounts.filter((account) => account.balanceAvailable && account.amount > 0 && !account.priceAvailable).length;
-  if (missingPrices > 0) {
+  const unchecked = currentBalanceRows.length > 0 && accounts.some((account) => account.balanceIncomplete);
+  if (unchecked) {
+    balanceStateNode.textContent = pricedAssets.length || totalUsd > 0
+      ? "Some balances could not be checked. The total is incomplete."
+      : "Balances could not be checked.";
+  } else if (missingPrices > 0) {
     balanceStateNode.textContent = `${missingPrices} asset${missingPrices === 1 ? "" : "s"} without price; total may be incomplete.`;
   } else if (pricesUnavailable && Object.keys(currentPrices).length === 0) {
     balanceStateNode.textContent = "No approved price source configured.";

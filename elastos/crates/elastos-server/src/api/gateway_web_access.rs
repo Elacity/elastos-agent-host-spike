@@ -1,0 +1,202 @@
+//! What an app still needs from the owner's web access list, the button that
+//! allows it, and the one notice for a Home that was updated.
+use super::*;
+use crate::carrier_www::{allow_hosts_if, allows_host, was_saved, InvalidPolicy};
+use crate::chain_web_access::ADDRESSES_OP;
+
+const OPERATION: &str = "web-access.allow";
+const NOTICE_FILE: &str = "web-access-notice.json";
+pub(super) const NOTICE_ID: &str = "web-access-notice";
+/// The networks Wallet shows balances for (`BALANCE_NETWORKS` in Wallet).
+const BALANCE_NETWORKS: [&str; 3] = ["base-mainnet", "btc-mainnet", "esc-mainnet"];
+
+#[derive(Serialize)]
+struct Need {
+    host: String,
+    purpose: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Allow {
+    hosts: Vec<String>,
+    step_up_token: String,
+}
+
+async fn chain_hosts(state: &GatewayState, network: Option<&str>) -> Vec<String> {
+    let Some(registry) = state.provider_registry.as_ref() else {
+        return Vec::new();
+    };
+    let request = serde_json::json!({"op": ADDRESSES_OP, "network": network});
+    let answer = registry.send_raw("chain", &request).await.ok();
+    answer
+        .and_then(|answer| serde_json::from_value(answer["data"]["hosts"].clone()).ok())
+        .unwrap_or_default()
+}
+
+/// The hosts this app's own requests need and Home refuses now. Home works
+/// them out, so a page cannot ask the owner for an address of its choice.
+async fn needs(state: &GatewayState, app: &str) -> Vec<Need> {
+    let home = &state.data_dir;
+    let mut needs = Vec::new();
+    let mut add = |host: Option<String>, purpose, network| {
+        needs.extend(
+            host.filter(|host| !allows_host(home, host))
+                .map(|host| Need {
+                    host,
+                    purpose,
+                    network,
+                }),
+        )
+    };
+    let host = |url: &str| url::Url::parse(url).ok()?.host_str().map(str::to_owned);
+    if app == WALLET_CAPSULE_ID {
+        for network in BALANCE_NETWORKS {
+            for host in chain_hosts(state, Some(network)).await {
+                add(Some(host), "balances", Some(network));
+            }
+        }
+        if validate_wallet_price_source(home).is_ok() {
+            add(host(WALLET_PRICE_API_URL), "prices", None);
+        }
+    } else {
+        if MARKET_DIRECTORY.validate_source(home).is_ok() {
+            add(host(&MARKET_DIRECTORY.endpoint()), "items", None);
+        }
+        for host in chain_hosts(state, None).await {
+            add(Some(host), "purchases", None);
+        }
+    }
+    needs
+}
+
+fn is_owner(home: &FsPath, context: &HomeLaunchTokenContext) -> bool {
+    context.root().kind() == Some(crate::auth::PrincipalKind::Human)
+        && ensure_admin_context(home, context).is_ok()
+}
+
+async fn read(state: GatewayState, headers: HeaderMap, app: &str) -> Response {
+    match require_home_launch_token_binding(&state.data_dir, &headers, &[app]) {
+        Ok(launch) => Json(serde_json::json!({
+            "needs": needs(&state, app).await,
+            "can_allow": is_owner(&state.data_dir, &launch.context),
+        }))
+        .into_response(),
+        Err(error) => system_error_response(error),
+    }
+}
+
+async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow) -> StatusCode {
+    let home = &state.data_dir;
+    let launch = || {
+        require_home_launch_token_binding(home, &headers, &[app])
+            .ok()
+            .filter(|launch| is_owner(home, &launch.context))
+    };
+    if launch().is_none() {
+        return StatusCode::FORBIDDEN;
+    }
+    let needs = needs(&state, app).await;
+    let needed = |host: &String| needs.iter().any(|need| need.host == *host);
+    if allow.hosts.is_empty() || !allow.hosts.iter().all(needed) {
+        return StatusCode::CONFLICT;
+    }
+    let intent = serde_json::json!({"hosts": allow.hosts});
+    let saved = allow_hosts_if(home, allow.hosts, || {
+        let Some(launch) = launch() else {
+            return Ok(false);
+        };
+        let proof = &allow.step_up_token;
+        match consume_passkey_step_up_token(home, proof, &launch, 180, OPERATION, &intent) {
+            Ok(()) => Ok(true),
+            Err(error) if error.root_cause().is::<std::io::Error>() => Err(error),
+            Err(_) => Ok(false),
+        }
+    });
+    match saved {
+        Ok(Some(_)) => StatusCode::NO_CONTENT,
+        Ok(None) => StatusCode::FORBIDDEN,
+        Err(error) if error.is::<InvalidPolicy>() => StatusCode::BAD_REQUEST,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+pub(super) async fn wallet_read(state: State<GatewayState>, headers: HeaderMap) -> Response {
+    read(state.0, headers, WALLET_CAPSULE_ID).await
+}
+
+pub(super) async fn wallet_allow(
+    state: State<GatewayState>,
+    headers: HeaderMap,
+    Json(change): Json<Allow>,
+) -> StatusCode {
+    allow(state.0, headers, WALLET_CAPSULE_ID, change).await
+}
+
+pub(super) async fn marketplace_read(state: State<GatewayState>, headers: HeaderMap) -> Response {
+    read(state.0, headers, MARKETPLACE_CAPSULE_ID).await
+}
+
+pub(super) async fn marketplace_allow(
+    state: State<GatewayState>,
+    headers: HeaderMap,
+    Json(change): Json<Allow>,
+) -> StatusCode {
+    allow(state.0, headers, MARKETPLACE_CAPSULE_ID, change).await
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Notice {
+    /// When a Home that already had an owner first ran this version. `None`
+    /// for a new Home, and once the owner put the notice away.
+    waiting_since: Option<u64>,
+}
+
+fn save_notice(home: &FsPath, waiting_since: Option<u64>) -> anyhow::Result<()> {
+    let notice = serde_json::to_vec(&Notice { waiting_since })?;
+    crate::auth::atomic_write(&home.join(NOTICE_FILE), &notice)
+}
+
+/// Runs once in the life of a Home, at the first start of a version that asks.
+pub(super) fn note_first_start(home: &FsPath) {
+    if home.join(NOTICE_FILE).symlink_metadata().is_ok() {
+        return;
+    }
+    let noted = crate::api::auth_gateway::owner_setup_completed(home).and_then(|has_owner| {
+        let waiting = has_owner && !was_saved(home);
+        save_notice(home, waiting.then(now_ts))
+    });
+    if let Err(error) = noted {
+        tracing::warn!(%error, "the web access notice was not prepared");
+    }
+}
+
+/// For owners only; the caller checks that. It goes once any choice is saved.
+pub(super) fn notice(home: &FsPath) -> Option<HomeNotificationEntrySummary> {
+    let notice: Notice =
+        serde_json::from_slice(&std::fs::read(home.join(NOTICE_FILE)).ok()?).ok()?;
+    let created_at = notice.waiting_since.filter(|_| !was_saved(home))?;
+    Some(HomeNotificationEntrySummary {
+        id: NOTICE_ID.into(),
+        source_app: "system".into(),
+        kind: "web_access_notice".into(),
+        title: "Some apps wait for your permission".into(),
+        body: "Since the last update, Wallet and Marketplace ask you before they check balances, prices or items outside this computer. Open them to allow it.".into(),
+        severity: "attention".into(),
+        read: false,
+        created_at,
+        ..Default::default()
+    })
+}
+
+pub(super) fn put_notice_away(
+    home: &FsPath,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<String> {
+    ensure_admin_context(home, context)?;
+    save_notice(home, None)?;
+    Ok("Dismissed.".into())
+}

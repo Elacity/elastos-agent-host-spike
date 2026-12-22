@@ -131,24 +131,44 @@ impl ElacityAccessGate {
         chain_id: u64,
         token: &str,
         address: &str,
-    ) -> Option<(bool, u64, u64)> {
+    ) -> Result<(bool, u64, u64), AccessDenial> {
+        let unconfirmed = || Unavailable("the chain could not confirm ownership".into());
         let id = format!("item:{:032x}", rand::random::<u128>());
         let request = json!({"op":"resolve_protected_content_item_access","block":"latest",
             "request_id":id,"network":p.chain,"wallet":address,
             "ledger":p.contract,"token_id":token});
-        let r = self.chain(&request).await?;
-        let at = r["observed_at"].as_u64()?;
-        let block = r["finalized_block_number"].as_u64()?;
-        (r["schema"] == "elastos.chain.protected-content-item-access/v1"
-            && r["request_id"] == id
-            && r["network"] == p.chain
-            && r["chain_id"] == chain_id
-            && r["wallet"].as_str()?.eq_ignore_ascii_case(address)
-            && r["ledger"].as_str()?.eq_ignore_ascii_case(&p.contract)
-            && r["token_id"] == token
-            && at > 0)
-            .then_some((r["has_access"].as_bool()?, block, at))
+        let reply = self.registry.send_raw("chain", &request).await;
+        let reply = reply.map_err(|_| unconfirmed())?;
+        if reply["code"] == "carrier_www_unavailable" {
+            // The owner must allow an address first; the refusal names it.
+            let text = reply["message"].as_str().map(str::to_owned);
+            return Err(text.map_or_else(unconfirmed, Unavailable));
+        }
+        let answer = success(reply).and_then(|r| owned(&r, &id, p, chain_id, token, address));
+        answer.ok_or_else(unconfirmed)
     }
+}
+
+/// The answer, when it is about exactly the item and address that were asked.
+fn owned(
+    r: &Value,
+    id: &str,
+    p: &AccessPolicy,
+    chain_id: u64,
+    token: &str,
+    address: &str,
+) -> Option<(bool, u64, u64)> {
+    let at = r["observed_at"].as_u64()?;
+    let block = r["finalized_block_number"].as_u64()?;
+    (r["schema"] == "elastos.chain.protected-content-item-access/v1"
+        && r["request_id"] == id
+        && r["network"] == p.chain
+        && r["chain_id"] == chain_id
+        && r["wallet"].as_str()?.eq_ignore_ascii_case(address)
+        && r["ledger"].as_str()?.eq_ignore_ascii_case(&p.contract)
+        && r["token_id"] == token
+        && at > 0)
+        .then_some((r["has_access"].as_bool()?, block, at))
 }
 
 #[async_trait]
@@ -204,9 +224,9 @@ impl AccessGate for ElacityAccessGate {
         };
         for address in wallets {
             match self.ownership(p, chain_id, &token, address).await {
-                Some((true, block, checked_at)) => return Ok(grant(block, checked_at)),
-                Some((false, ..)) => {}
-                None => denial = Unavailable("the chain could not confirm ownership".into()),
+                Ok((true, block, checked_at)) => return Ok(grant(block, checked_at)),
+                Ok((false, ..)) => {}
+                Err(unavailable) => denial = unavailable,
             }
         }
         Err(denial)
@@ -487,6 +507,10 @@ mod tests {
                     assert_eq!(q["ledger"], LEDGER);
                     assert_eq!(q["token_id"], "0x2a");
                     assert_eq!(q["block"], "latest");
+                    if self.answers[i] == "refused" {
+                        return Ok(json!({"status":"error","code":"carrier_www_unavailable",
+                            "message":"allow chain.example"}));
+                    }
                     if self.answers[i].is_null() {
                         return Err(ProviderError::Provider("timeout".into()));
                     }
@@ -539,7 +563,9 @@ mod tests {
             policy.item_id = "42?".into();
             let bad = rt.check_capsule_access(PERSON, &policy, None).await;
             assert_eq!(bad, Err(Unavailable("the item number is invalid".into())));
-        } else if !matches!(result, Err(OwnershipDenied)) && result != Err(outage()) {
+        } else if !matches!(result, Err(OwnershipDenied))
+            && ![Err(outage()), Err(not_allowed())].contains(&result)
+        {
             assert_eq!(p.calls.load(Ordering::SeqCst), 0);
         }
         if result == Err(OwnershipDenied) {
@@ -912,6 +938,8 @@ mod tests {
             (json!([false, false]), Err(OwnershipDenied)),
             (json!([null, false]), Err(outage())),
             (json!([false, null]), Err(outage())),
+            // A refusal by the owner's web access list names the address.
+            (json!([false, "refused"]), Err(not_allowed())),
         ] {
             let mut p = pair();
             p.answers = answers;
@@ -919,6 +947,11 @@ mod tests {
             p.accounts[1]["address"] = json!(LEDGER);
             assert_eq!(check(p, BOTH).await.map(|g| g.block), expected);
         }
+    }
+
+    /// What the owner's web access list answers for an address not on it.
+    fn not_allowed() -> AccessDenial {
+        Unavailable("allow chain.example".into())
     }
 
     fn outage() -> AccessDenial {

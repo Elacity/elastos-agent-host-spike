@@ -152,6 +152,15 @@ pub(in crate::api::gateway) async fn fetch_wallet_prices(
     data_dir: &FsPath,
     now: u64,
 ) -> anyhow::Result<BTreeMap<String, WalletPriceQuote>> {
+    fetch_wallet_prices_at(data_dir, now, WALLET_PRICE_API_URL).await
+}
+
+/// `fetch_wallet_prices` from `endpoint`.
+pub(in crate::api::gateway) async fn fetch_wallet_prices_at(
+    data_dir: &FsPath,
+    now: u64,
+    endpoint: &str,
+) -> anyhow::Result<BTreeMap<String, WalletPriceQuote>> {
     validate_wallet_price_source(data_dir)?;
     let ids = WALLET_PRICE_IDS
         .iter()
@@ -160,10 +169,11 @@ pub(in crate::api::gateway) async fn fetch_wallet_prices(
         .join(",");
     let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(4))
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("ElastOS-Wallet/0.2")
         .build()?;
-    let mut request = client.get(WALLET_PRICE_API_URL).query(&[
+    let mut request = client.get(endpoint).query(&[
         ("ids", ids.as_str()),
         ("vs_currencies", "usd"),
         ("include_24hr_change", "true"),
@@ -183,7 +193,7 @@ pub(in crate::api::gateway) async fn fetch_wallet_prices(
         }
         Ok(response.json::<serde_json::Value>().await?)
     };
-    let payload = owner_web_access(data_dir, WALLET_PRICE_API_URL, answer).await?;
+    let payload = owner_web_access(data_dir, endpoint, answer).await?;
     wallet_prices_from_coingecko_payload(&payload, now)
 }
 

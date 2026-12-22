@@ -16,6 +16,7 @@ import v3home
 from v3home import ROOT, Case, NoResult, NotConnected, edit_manifest, sha
 
 WEB_LIST = "/api/apps/system/www-policy"
+WALLET_NEEDS = "/api/apps/wallet/web-access"
 GATEWAY = "https://gateway.invalid"  # a name that never resolves: nothing can be sent there
 ADDRESS = {"base-mainnet": "0x" + "ab" * 20, "btc-mainnet": "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"}
 
@@ -190,12 +191,12 @@ def read_list(home):
     return reply.json
 
 
-def save_list(home, enabled, hosts):
+def save_list(home, enabled, hosts, route=WEB_LIST):
     """What System's Save button does."""
     change = {"enabled": enabled, "allowed_hosts": hosts}
     assert home.app(WEB_LIST, change, token=home.system).status == 403, "the list can be changed without a fresh passkey"
     proof = home.step_up("system.www.set", change, home.system)
-    saved = home.app(WEB_LIST, dict(change, step_up_token=proof), token=home.system)
+    saved = home.app(route, dict(change, step_up_token=proof), token=home.system)
     assert saved.status == 200, f"the owner cannot save the web access list in System: {saved}"
     assert (home.data / "carrier/www-policy.json").is_file(), "the owner's list was not saved where the web gate reads it"
     now = read_list(home)
@@ -218,6 +219,31 @@ def another_app_cannot_save(home):
     assert read_list(home) == before, "the list changed"
 
 
+def allow_from_wallet(home, allowed, other):
+    """What Wallet's Allow button does: it adds the one address Home named, and nothing a page made up."""
+    seen = home.app(WALLET_NEEDS, token=home.wallet)
+    assert seen.status == 200 and seen.json["can_allow"], f"Wallet cannot tell its owner what it needs: {seen}"
+    need = {"host": "127.0.0.1", "purpose": "balances", "network": "base-mainnet"}
+    assert need in seen.json["needs"], f"Wallet is not told which address it needs: {seen}"
+
+    def press(hosts, proof=None):
+        change = {"hosts": hosts}
+        proof = home.step_up("web-access.allow", change, home.wallet) if proof is None else proof
+        return home.app(WALLET_NEEDS, dict(change, step_up_token=proof), token=home.wallet)
+
+    assert press(["127.0.0.1"], "").status == 403, "Allow works without a passkey"
+    assert press(["made-up.example"]).status == 409, "a page can ask for an address Home did not name"
+    assert refused(balance(home, "base-mainnet")) and not allowed.asked, "an Allow that was refused still opened access"
+    assert press(["127.0.0.1"]).status == 204, "the owner's Allow is not accepted"
+    reply = balance(home, "base-mainnet")
+    assert reply.status == 200 and "0x2a" in reply.text, f"the balance is still refused after Allow: {reply}"
+    assert refused(balance(home, "btc-mainnet")) and not other.asked, "Allow opened more than the address it named"
+    assert read_list(home)["allowed_hosts"] == ["127.0.0.1"], "Allow saved more than the address it named"
+    assert need not in home.app(WALLET_NEEDS, token=home.wallet).json["needs"], "Wallet keeps asking for an allowed address"
+    save_list(home, False, [])
+    allowed.asked.clear()
+
+
 def web_access(case):
     allowed, other = WebServer("127.0.0.1"), WebServer("localhost")
     home = web_home(case, allowed, other)
@@ -226,12 +252,14 @@ def web_access(case):
     for network in ADDRESS:
         reply = balance(home, network)
         assert refused(reply), f"a new Home asked an outside address for a {network} balance: {reply}"
+        assert reply.json["code"] == "carrier_www_unavailable", f"a new Home refused for another reason: {reply}"
     assert not first["enabled"], "a Home where nobody set a list answers that web access is on"
     assert not allowed.asked + other.asked, f"a new Home sent {allowed.asked + other.asked}"
 
     another_app_cannot_save(home)
+    allow_from_wallet(home, allowed, other)
 
-    save_list(home, True, ["127.0.0.1"])
+    save_list(home, True, ["127.0.0.1"], route="/api/home/system/carrier-www")
     another_app_cannot_save(home)
     home.stop()
     home.start(env=home.addresses)
@@ -265,11 +293,11 @@ def web_access(case):
     reply = balance(home, "base-mainnet")
     assert reply.status == 200 and "0x2a" in reply.text, f"allowing the address again does not work: {reply}"
 
-    hosted = ""
+    hosted = " over plain http; the encrypted model connection is set up on macOS only and was not tried here"
     if sys.platform == "darwin":  # System sets up an online model on macOS only
         hosted_model(home, home.models, other)
-        hosted = " and an online model connection"
-    return ("a new Home refuses every outside request; the owner saves the list in System, it survives a restart and "
+        hosted = " and an encrypted online model connection"
+    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; the owner saves the list in System, it survives a restart and "
             "another app cannot change it; an address works once the owner allows it with a passkey, another "
             f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance{hosted}")
 
@@ -389,8 +417,11 @@ def hosted_model(home, allowed, other):
     reply = connect("venice")
     assert reply.status >= 400 and "This host is not allowed" in reply.text and not other.asked, f"another service: {reply}"
     allowed.redirect = other.url + "/elsewhere"
+    count = len(allowed.asked)
     reply = connect("openrouter")
-    assert reply.status >= 400 and not other.asked, f"model setup followed a redirect: {reply} {other.asked}"
+    assert len(allowed.asked) == count + 1, f"the redirect test did not reach the model service: {reply}"
+    assert "Runtime blocked this hosted route" in reply.text, f"the redirect was not what stopped model setup: {reply}"
+    assert not other.asked, f"model setup followed a redirect: {other.asked}"
     allowed.redirect = None
     ends_at_once(home, allowed, lambda: connect("openrouter"))
 
