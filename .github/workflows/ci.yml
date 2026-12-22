@@ -572,7 +572,10 @@ jobs:
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal model_provider_confinement_refuses_unsupported_os 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
-          grep -Eq '^test .*model_provider_confinement_refuses_unsupported_os \.\.\. ok$' unsupported-os-refusal.log
+          for row in signed_folder_admission_has_an_os_refusal did_os_refusal_keeps_child_and_route_absent \
+              wallet_os_refusal_leaves_marker_storage_and_route_absent model_provider_confinement_refuses_unsupported_os; do
+            grep -Eq "^test (.*::)?$row \.\.\. ok\$" unsupported-os-refusal.log || { echo "$row did not pass"; exit 1; }
+          done
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported enclave::key::imp::unsupported_platform_refuses_key_creation -- --exact 2>&1 | tee unsupported-os-enclave-key.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-enclave-key.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --test os_launch_refusal --features prototype-agents --target-dir target-unsupported an_agent_launch_with_requirements_is_an_os_refusal -- --exact 2>&1 | tee unsupported-os-agent-launch.log

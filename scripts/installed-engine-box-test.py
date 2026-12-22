@@ -142,6 +142,9 @@ class LinuxFacts(unittest.TestCase):
     def test_provider_may_hold_its_journal_and_timing_flag_only(self):
         engine = self.proc / "20"
         (engine / "environ").write_text("ELASTOS_MODEL_TIMING_DIAGNOSTICS=1\0")
+        self.refuses("variable it was not given", PROVIDER)  # its Runtime was not asked for timings
+        (self.proc / "10/environ").write_text("HOME=/home/x\0ELASTOS_MODEL_TIMING_DIAGNOSTICS=1\0")
+        self.refuses("variable it was not given", ENGINE)
         self.refuses("open file outside its box", PROVIDER)  # it holds the model file
         (engine / "fd/1").unlink()
         (engine / "fd/1").symlink_to(self.data / "providers/model-provider/journal")
@@ -166,16 +169,6 @@ class MacFacts(unittest.TestCase):
                 ("f7\ntVMNET\nnx\n", "unexpected descriptor")):
             with self.subTest(message=message), self.assertRaisesRegex(BoxError, message):
                 self.descriptors(closed + extra)
-        log = "f2\ntREG\nn/private/tmp/h/home.log\n"
-        provider = closed.replace(f"f6\ntREG\nn{self.WEIGHT}\n", "")
-        def held(text, role, timing_log):
-            return BOX["macos_descriptors"](BOX["macos_lsof"](text), role, self.DATA, self.WEIGHT, self.BOUND, timing_log)
-        self.assertEqual(held(provider + log, PROVIDER, "/private/tmp/h/home.log"), 4)
-        for text, role, timing_log in ((provider + log, PROVIDER, None), (provider + log, PROVIDER, "/private/tmp/h/other.log"),
-                                       (provider + log.replace("f2", "f7"), PROVIDER, "/private/tmp/h/home.log"),
-                                       (closed + log, ENGINE, "/private/tmp/h/home.log")):
-            with self.subTest(role=role, log=timing_log), self.assertRaisesRegex(BoxError, "outside its box"):
-                held(text, role, timing_log)
         with self.assertRaisesRegex(BoxError, "root folder"):
             self.descriptors(closed.replace("nDIR\nn/\n", "").replace("tDIR\nn/\n", "tDIR\nn/Users/x\n"))
         with self.assertRaisesRegex(BoxError, "not readable"):
@@ -233,11 +226,41 @@ class MacFacts(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             BOX["macos_stat"](child.pid)
 
+    def rows(self, *rows):
+        """As lsof prints them. The working folder comes first in every list."""
+        return BOX["macos_lsof"]("".join(f"f{fd}\nt{kind}\nD{device}\ni{inode}\nn{name}\n" for fd, kind, device, inode, name in
+                                         (("cwd", "DIR", "0x1", "2", "/"), *rows)))
+
+    def test_only_the_runtimes_own_setting_opens_its_log_to_the_provider(self):
+        flag, log = "ELASTOS_MODEL_TIMING_DIAGNOSTICS=1", "/private/tmp/h/home.log"
+        def facts(runtime_env, given, runtime_type="REG", role=PROVIDER, held=("REG", "0x1", "77", log), number="2"):
+            with mock.patch.dict(BOX["macos_facts"].__globals__, {
+                    "image_digest": {1: "r", 2: "r", 3: "x"}.get, "macos_stat": lambda pid: {"parent": pid - 1},
+                    "macos_children": lambda _: [], "macos_ps_environment": {1: ["HOME=/h", *runtime_env], 3: given}.get,
+                    "macos_listed": lambda _: self.rows(("2", runtime_type, "0x1", "77", log)),
+                    "macos_open_files": lambda _: self.rows((number, *held))}):
+                return BOX["macos_facts"](3, 1, role, self.DATA, self.WEIGHT, self.BOUND, "x")
+        self.assertEqual(facts([flag], [flag])[1], 2)
+        # Gemini's case: a product that always hands both over, though nobody asked.
+        with self.assertRaisesRegex(BoxError, "variable it was not given"):
+            facts([], [flag])
+        for arguments in (dict(runtime_env=[], given=[]), dict(runtime_env=[flag], given=[], role=ENGINE),
+                          dict(runtime_env=[flag], given=[flag], runtime_type="CHR"),
+                          dict(runtime_env=[flag], given=[flag], number="7"),
+                          dict(runtime_env=[flag], given=[flag], held=("REG", "0x1", "77", "/private/tmp/h/other")),
+                          dict(runtime_env=[flag], given=[flag], held=("REG", "0x1", "78", log)),  # the same name, another file
+                          dict(runtime_env=[flag], given=[flag], held=("REG", "0x2", "77", log)),
+                          dict(runtime_env=[flag], given=[flag], held=("REG", "", "", log))):
+            with self.subTest(**arguments), self.assertRaisesRegex(BoxError, "outside its box"):
+                facts(**arguments)
+        with self.assertRaisesRegex(BoxError, "not a Unix socket"):
+            facts([flag], [flag], held=("IPv4", "0x1", "77", log))
+
     def test_environment_is_what_follows_the_command(self):
         self.assertEqual(BOX["macos_environment"]("llama --x", "llama --x"), [])
         entries = BOX["macos_environment"]("llama --x HOME=/Users/x", "llama --x")
         with self.assertRaisesRegex(BoxError, "not given"):
-            BOX["check_environment"](entries, ENGINE, self.DATA)
+            BOX["check_environment"](entries, ENGINE, self.DATA, entries)
 
 
 class RefusedPaths(unittest.TestCase):

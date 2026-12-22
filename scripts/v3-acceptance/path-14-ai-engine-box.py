@@ -81,7 +81,8 @@ class Owner(box.Home):
 
 
 def add_engine(home, installed):
-    archive = given("V3_ENGINE_ARCHIVE", "llama-server.tar.gz", pinned_engine(), LAB_ENGINE)
+    lab = [LAB_ENGINE] if Home.platform_key() == "linux-arm64" else []
+    archive = given("V3_ENGINE_ARCHIVE", "llama-server.tar.gz", pinned_engine(), *lab)
     model = given("V3_ENGINE_MODEL", "model.gguf", MODEL)
     entry, facts = box.add_engine(home.data, archive, model, unpinned=True)
     installed.update(facts)

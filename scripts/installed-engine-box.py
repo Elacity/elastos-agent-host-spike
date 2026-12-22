@@ -146,11 +146,13 @@ def inside(path, parent):
 
 # --- What the box must hold -------------------------------------------------
 
-def check_environment(entries, role, data):
-    """`entries` is the live process environment as NAME=value strings."""
+def check_environment(entries, role, data, runtime):
+    """`entries` is the live process environment as NAME=value strings, `runtime` that of its Runtime.
+
+    Only the Runtime's own setting says that its owner asked for timings, never what the process holds."""
     for entry in filter(None, entries):
         name, _, value = entry.partition("=")
-        if role == PROVIDER and entry == TIMING + "=1":
+        if role == PROVIDER and entry == TIMING + "=1" and entry in runtime:
             continue
         require(role == ENGINE and name == "LD_LIBRARY_PATH"
                 and all(inside(part, data / "provider-copies") for part in value.split(":")),
@@ -221,9 +223,10 @@ def linux_facts(pid, runtime, role, data, weight, executable_sha, proc=Path("/pr
     limit = next(line for line in (directory / "limits").read_text().splitlines()
                  if line.startswith("Max core file size")).split()
     fact("no core dump", limit[4:6] == ["0", "0"], "may write a core dump")
-    require(b"HOME=" in (proc / str(runtime) / "environ").read_bytes(), "a live process environment is not readable here",
-            Unsure)
-    check_environment((directory / "environ").read_bytes().decode(errors="replace").split("\0"), role, data)
+    own, given = ((proc / str(number) / "environ").read_bytes().decode(errors="replace").split("\0")
+                  for number in (runtime, pid))
+    require(any(entry.startswith("HOME=") for entry in own), "a live process environment is not readable here", Unsure)
+    check_environment(given, role, data, own)
     facts["environment"] = RIGHT
     # A Unix socket is in the table of the network namespace that made it. The
     # listener's is the engine's own; a connection the Runtime opened to it is in
@@ -448,14 +451,15 @@ def macos_environment(text, command):
 
 
 def macos_lsof(text):
-    """Field output: one `f` line starts a descriptor, then `t` type and `n` name."""
+    """Field output: one `f` line starts a descriptor, then `t` type, `D` device, `i` inode and `n` name."""
+    names = {"t": "type", "D": "device", "i": "inode", "n": "name"}
     rows, current = [], {}
     for line in text.splitlines():
         if line[:1] == "f":
-            current = {"fd": line[1:], "type": "", "name": ""}
+            current = {"fd": line[1:], "type": "", "device": "", "inode": "", "name": ""}
             rows.append(current)
-        elif line[:1] in "tn" and current:
-            current["type" if line[0] == "t" else "name"] = line[1:]
+        elif line[:1] in names and current:
+            current[names[line[0]]] = line[1:]
     require(any(row["fd"] == "cwd" for row in rows) and all(row["type"] for row in rows),
             "the live process descriptors are not readable", Unsure)
     return rows
@@ -469,7 +473,7 @@ def macos_descriptor_numbers(pid):
 
 
 def macos_listed(pid):
-    listed = subprocess.run(["lsof", "-nP", "-w", "-p", str(pid), "-Fftn"], text=True, timeout=20, check=True,
+    listed = subprocess.run(["lsof", "-nP", "-w", "-p", str(pid), "-FftDin"], text=True, timeout=20, check=True,
                             stdout=subprocess.PIPE, env={"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C"}).stdout
     return macos_lsof(listed)
 
@@ -482,6 +486,11 @@ def macos_open_files(pid):
     return rows
 
 
+def regular_file(row):
+    """Which file this is, not only what it is called. None unless it is a regular file."""
+    return (row["device"], row["inode"], row["name"]) if row["type"] == "REG" and row["device"] and row["inode"] else None
+
+
 def macos_descriptors(rows, role, data, weight, engine_socket, timing_log=None):
     """`timing_log` is the Runtime's own log, which the model provider writes to when its owner asks for timings."""
     names = []
@@ -490,7 +499,7 @@ def macos_descriptors(rows, role, data, weight, engine_socket, timing_log=None):
             require(row["name"] == "/", f"{role} runs outside the root folder")
         elif row["fd"] in ("txt", "rtd"):
             continue  # mapped code: the executable check and the profile cover it
-        elif role == PROVIDER and row["fd"] == "2" and timing_log and row["name"] == timing_log:
+        elif role == PROVIDER and row["fd"] == "2" and timing_log and regular_file(row) == timing_log:
             continue
         elif row["type"] in ("IPv4", "IPv6"):
             raise BoxError(f"{role} holds a socket that is not a Unix socket")
@@ -545,13 +554,12 @@ def macos_facts(pid, runtime, role, data, weight, engine_socket, executable_sha)
     fact("no child process", not macos_children(pid), "owns a child process")
     fact("the installed program", image_digest(pid) == executable_sha, "is not the installed binary")
     # The Runtime's own environment is readable the same way, so an empty answer means empty.
-    require(any(entry.startswith("HOME=") for entry in macos_ps_environment(runtime)),
-            "macOS does not show a live process environment here", Unsure)
-    environment, timing_log = macos_ps_environment(pid), None
-    check_environment(environment, role, data)
+    own, timing_log = macos_ps_environment(runtime), None
+    require(any(entry.startswith("HOME=") for entry in own), "macOS does not show a live process environment here", Unsure)
+    check_environment(macos_ps_environment(pid), role, data, own)
     facts["environment"] = RIGHT
-    if TIMING + "=1" in environment:
-        timing_log = next(row["name"] for row in macos_listed(runtime) if row["fd"] == "2")
+    if TIMING + "=1" in own:
+        timing_log = next(regular_file(row) for row in macos_listed(runtime) if row["fd"] == "2")
     count = macos_descriptors(macos_open_files(pid), role, data, weight, engine_socket, timing_log)
     facts["root folder"] = facts["open files"] = RIGHT
     return facts, count
