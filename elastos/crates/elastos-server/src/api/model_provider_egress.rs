@@ -1993,6 +1993,7 @@ mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn retired_operator_setting_requires_inbox_for_saved_routes() {
@@ -3961,9 +3962,26 @@ mod tests {
         }
     }
 
+    /// Bytes already written to the Unix pair and not yet read by the provider.
+    fn unix_unread_bytes(stream: &UnixStream) -> usize {
+        let mut queued: libc::c_int = 0;
+        let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::FIONREAD, &mut queued) };
+        assert_eq!(rc, 0, "unix unread");
+        assert!(queued >= 0, "unix unread");
+        queued as usize
+    }
+
+    /// The chunked 200 head `write_response_head` writes for this fixture.
+    const STALLED_REPLY_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\n\
+Content-Type: text/event-stream\r\n\
+Transfer-Encoding: chunked\r\n\
+Connection: close\r\n\
+\r\n";
+
     /// Writes one upstream line. Returns false when the connection is gone.
-    /// The first successful bytes mean streaming started. The first
-    /// `WouldBlock` is the real "writer is blocked" condition.
+    /// The first successful bytes mean streaming started. After a yield, a
+    /// send buffer that is still full is the real "writer is blocked"
+    /// condition: `forward` has had a chance to drain TCP into the Unix pair.
     async fn write_upstream_line_until_blocked_or_closed(
         socket: &mut tokio::net::TcpStream,
         line: &[u8],
@@ -3979,10 +3997,25 @@ mod tests {
                     if let Some(streaming_tx) = streaming_tx.take() {
                         let _ = streaming_tx.send(());
                     }
+                    tokio::task::yield_now().await;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if let Some(blocked_tx) = blocked_tx.take() {
-                        let _ = blocked_tx.send(());
+                    tokio::task::yield_now().await;
+                    match socket.try_write(rest) {
+                        Ok(0) => return false,
+                        Ok(n) => {
+                            rest = &rest[n..];
+                            if let Some(streaming_tx) = streaming_tx.take() {
+                                let _ = streaming_tx.send(());
+                            }
+                            continue;
+                        }
+                        Err(retry) if retry.kind() == io::ErrorKind::WouldBlock => {
+                            if let Some(blocked_tx) = blocked_tx.take() {
+                                let _ = blocked_tx.send(());
+                            }
+                        }
+                        Err(_) => return false,
                     }
                     if socket.writable().await.is_err() {
                         return false;
@@ -4059,6 +4092,9 @@ mod tests {
         let (streaming_tx, streaming_rx) = tokio::sync::oneshot::channel();
         let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let (filled_sink_tx, filled_sink_rx) = tokio::sync::oneshot::channel();
+        let upstream_closed = Arc::new(AtomicBool::new(false));
+        let sink_closed = Arc::clone(&upstream_closed);
         let sink_task = tokio::spawn(async move {
             let (mut socket, _) = sink.accept().await.unwrap();
             read_upstream_request(&mut socket).await;
@@ -4066,6 +4102,10 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
+            // Body starts only after `forward` has written the response head
+            // onto the Unix pair. Otherwise this task can fill TCP and report
+            // `WouldBlock` before `forward` has written a byte.
+            filled_sink_rx.await.unwrap();
             // Lines stay short so `WouldBlock` means the pipe is full, not that
             // one write was larger than the current send window.
             let line = format!(
@@ -4087,6 +4127,7 @@ mod tests {
                     break;
                 }
             }
+            sink_closed.store(true, Ordering::SeqCst);
             let _ = closed_tx.send(());
         });
         // The provider side is never read.
@@ -4094,11 +4135,22 @@ mod tests {
         shrink_unix_stream_buffers(&broker_side);
         shrink_unix_stream_buffers(&provider_side);
         let (filled_tx, filled_rx) = tokio::sync::oneshot::channel();
+        let (body_tx, body_rx) = tokio::sync::oneshot::channel();
         let provider_hold = tokio::spawn(async move {
             provider_side.readable().await.unwrap();
             let _ = filled_tx.send(());
-            // Hold the unread provider side until the test ends.
-            std::future::pending::<()>().await;
+            let _ = filled_sink_tx.send(());
+            // The head stays unread, so `readable` remains ready. Yield until
+            // `forward` writes body bytes; a second `readable` wait would spin.
+            loop {
+                if unix_unread_bytes(&provider_side) > STALLED_REPLY_HEAD.len() {
+                    let _ = body_tx.send(());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            // Hold the unread provider side until the test takes it back.
+            provider_side
         });
         let guard = RequestGrant::hold(dir.path(), &request, &destination);
         create_grant_after_decision(
@@ -4112,17 +4164,26 @@ mod tests {
         )
         .unwrap();
         let data_dir = dir.path().to_path_buf();
-        let ender = tokio::spawn(async move {
-            streaming_rx.await.unwrap();
-            filled_rx.await.unwrap();
-            // End only after the writer is blocked: the provider is not reading.
-            blocked_rx.await.unwrap();
-            model_provider_egress_decision::end_decision(&data_dir, &decision, &proof).unwrap();
-        });
         // Hang guards only. Product End grace is 1 s, then the 250 ms authority
         // check; both are shorter than these 30 s outer waits, which are not
         // the measured result.
         const HANG: Duration = Duration::from_secs(30);
+        let ender = tokio::spawn(async move {
+            tokio::time::timeout(HANG, async {
+                streaming_rx.await.unwrap();
+                filled_rx.await.unwrap();
+                body_rx.await.unwrap();
+                // End only after the writer is blocked: the provider is not reading.
+                blocked_rx.await.unwrap();
+            })
+            .await
+            .expect("the unread provider pipe fills and the upstream writer blocks");
+            assert!(
+                !upstream_closed.load(Ordering::SeqCst),
+                "upstream stayed open until End"
+            );
+            model_provider_egress_decision::end_decision(&data_dir, &decision, &proof).unwrap();
+        });
         let finished = tokio::time::timeout(
             HANG,
             drive_forward(
@@ -4139,9 +4200,34 @@ mod tests {
             "End stops a request whose provider stopped reading"
         );
         let result = finished.unwrap();
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "End refuses the stalled reply"
+        );
         ender.await.unwrap();
         drop(guard);
+        let mut provider_side = provider_hold.await.unwrap();
+        drop(broker_side);
+        let mut unread = Vec::new();
+        tokio::time::timeout(HANG, provider_side.read_to_end(&mut unread))
+            .await
+            .expect("provider unread bytes finish")
+            .unwrap();
+        assert!(
+            unread.starts_with(STALLED_REPLY_HEAD),
+            "the unread provider side still starts with the response head"
+        );
+        assert!(
+            unread.len() > STALLED_REPLY_HEAD.len(),
+            "the unread provider side still holds more than the response head: {}",
+            unread.len()
+        );
+        let unread_text = String::from_utf8_lossy(&unread);
+        assert!(
+            !unread_text.contains(": elastos-hosted-access ended"),
+            "End dropped the stalled reply before Runtime wrote the End line: {unread_text:?}"
+        );
         let closed = tokio::time::timeout(HANG, closed_rx).await;
         assert!(
             matches!(closed, Ok(Ok(()))),
@@ -4161,7 +4247,6 @@ mod tests {
             "upstream writer ends after the connection closes"
         );
         sink_joined.unwrap().unwrap();
-        provider_hold.abort();
     }
 
     #[tokio::test]
