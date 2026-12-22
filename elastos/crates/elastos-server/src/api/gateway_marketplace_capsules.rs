@@ -43,7 +43,6 @@ pub(super) async fn capsules(
             let app: Value = serde_json::from_slice(&body)?;
             let field = |name: &str| app[name].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("invalid_app"));
             let (did, name, home) = (field("publisher_did")?, field("app_name")?, home.clone());
-            let owner = context.principal_id().to_owned();
             // The page shows one installation. It removes that one, as it is now.
             let app = crate::app_install::list_installed_apps(&home)?
                 .into_iter()
@@ -53,13 +52,14 @@ pub(super) async fn capsules(
                 publisher_did: did,
                 app_name: name,
                 install_number: app.install_number,
+                ..Default::default()
             };
             // The task finishes the removal even when the page closes.
             tokio::spawn(async move {
-                gateway_home_runtime::remove_home_app(&home, &owner, removal, false).await
+                gateway_home_runtime::remove_home_app(&home, removal).await
             })
             .await??;
-            return Ok((StatusCode::OK, json!({"removed": true, "saved_state": "kept"})));
+            return Ok((StatusCode::OK, json!({"removed": true, "saved_data": "kept"})));
         }
         let storage = elastos_storage::providers::LocalFSProvider::new(home).await?;
         let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);

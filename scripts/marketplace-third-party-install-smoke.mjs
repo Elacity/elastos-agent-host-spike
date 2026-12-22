@@ -42,7 +42,7 @@ function answer(path, body) {
   }
   if (path === "/api/apps/marketplace/capsules/remove") {
     home.installed = false;
-    return [200, { removed: true, saved_state: "kept" }];
+    return [200, { removed: true, saved_data: "kept" }];
   }
   return [404, {}];
 }

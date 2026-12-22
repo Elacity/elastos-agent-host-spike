@@ -3574,7 +3574,7 @@ pub(crate) mod tests {
             use elastos_runtime::session::Session;
             let state = self.capability_state();
             let shell = Extension(Session::new_shell("shell-vm".to_string()));
-            let body = list_pending(State(state), shell).await;
+            let body = list_pending(State(state), shell, None).await;
             serde_json::to_value(body.0).unwrap()["requests"]
                 .as_array()
                 .expect("the pending view is an array")

@@ -134,7 +134,6 @@ pub enum AppChange {
         app_name: String,
         /// The one installation this is approved for.
         install_number: u64,
-        delete_saved_state: bool,
     },
 }
 
@@ -154,7 +153,6 @@ impl AppChange {
             Self::Remove {
                 publisher_did,
                 app_name,
-                delete_saved_state,
                 ..
             } => {
                 let mut name = app_name.escape_debug().to_string();
@@ -164,11 +162,7 @@ impl AppChange {
                     let key = crate::publisher_key::fingerprint(&key);
                     name.push_str(&format!(" from the publisher with the key {key}"));
                 }
-                let data = match delete_saved_state {
-                    true => "delete your saved data in it",
-                    false => "keep its saved data",
-                };
-                format!("Remove {name} and {data}.")
+                format!("Remove {name} and keep its saved data.")
             }
         })
     }
@@ -1576,7 +1570,7 @@ pub async fn request_app_change_grant(api_url: &str, change: &AppChange) -> anyh
     );
     answer.await.map_err(|error| match error.kind {
         WaitKind::Cancelled | WaitKind::Refused => {
-            anyhow::anyhow!("The owner declined this in Home. Nothing changed.")
+            anyhow::anyhow!("This was not approved in Home. Nothing changed.")
         }
         _ => error.into(),
     })

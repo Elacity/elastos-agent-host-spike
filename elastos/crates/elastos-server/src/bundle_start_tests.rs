@@ -13788,8 +13788,9 @@ async fn a_slow_start_gives_way_to_an_update_and_a_removal() -> anyhow::Result<(
                 publisher_did: app.publisher_did,
                 app_name: app.app_name,
                 install_number: app.install_number,
+                ..Default::default()
             };
-            begin_removal(&data, &removal, None)?;
+            begin_removal(&data, &removal)?;
         } else {
             install_or_update_staged_app(&home.runtime, &data, &new).await?;
         }

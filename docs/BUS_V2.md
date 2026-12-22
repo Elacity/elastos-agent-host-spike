@@ -47,6 +47,19 @@ This closes the two former OPEN items on short numbers and on typed DID invoke.
 The WIT details (`type did = string`, `identity-context.principal-did`, and the
 refusing stubs for P2-8 and P2-12) are decided in the later slices P3-d and P3-f.
 
+## An app's own folder
+
+Each publisher's app has its own folder for a person's saved data. An app writes
+`localhost://Users/self/.AppData/<its name>/…` in its manifest and in its calls,
+and Home leads that to the folder of this publisher and this exact name. The
+folder stays when the app is removed, and installing the app again finds it.
+Another place under `.AppData` is refused, at install and at every call.
+
+This applies to apps from a signed bundle. Programs of the release keep the
+folder they have. An app that a developer installed before this rule starts with
+an empty folder: its old data stays on disk under the old name and is not found
+again.
+
 ## Closed inventory
 
 `elastos/crates/elastos-server/tests/bus_closed_list.rs` reads this table and

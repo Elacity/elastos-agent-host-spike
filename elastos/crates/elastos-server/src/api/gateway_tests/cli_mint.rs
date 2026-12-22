@@ -2140,7 +2140,7 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
     let dir = tempfile::tempdir().unwrap();
     let token = software_owner(dir.path()).home_token;
     let app = app(dir.path());
-    let change = json!({"publisher_did":"did:key:zNotes", "app_name":"notes", "install_number":0, "delete_saved_state":false});
+    let change = json!({"publisher_did":"did:key:zNotes", "app_name":"notes", "install_number":0});
     let request = async |change: Option<&Value>| {
         let mut body = json!({"schema": REQUEST_SCHEMA, "requester_secret": SECRET});
         if let Some(change) = change {
@@ -2201,7 +2201,6 @@ async fn an_app_change_grant_covers_exactly_one_approved_change() {
         ("publisher_did", json!("did:key:zOther")),
         ("app_name", json!("tasks")),
         ("install_number", json!(1)),
-        ("delete_saved_state", json!(true)),
     ] {
         let mut other = change.clone();
         other[field] = value;

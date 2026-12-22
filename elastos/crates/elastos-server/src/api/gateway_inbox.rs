@@ -673,6 +673,34 @@ fn append_agent_asks(
     }
 }
 
+/// Who asks, for what, and who published it. An app chooses its own name, so
+/// the publisher's key stands beside it.
+fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
+    let asking = &ask.asking;
+    if asking.app.is_empty() {
+        return format!(
+            "A capsule requests {} access to {}.",
+            ask.action, ask.resource
+        );
+    }
+    let word = match ask.action.as_str() {
+        "read" => "read",
+        "write" => "write",
+        _ => "use",
+    };
+    let app = asking.app.escape_debug();
+    let place = match asking.place.as_str() {
+        "" => &ask.resource,
+        place => place,
+    };
+    let mut text = format!("{app} asks to {word} {place}.");
+    if let Ok(key) = crate::crypto::decode_did_key(&asking.publisher_did) {
+        let key = crate::publisher_key::fingerprint(&key);
+        text.push_str(&format!(" Publisher key: {key}."));
+    }
+    text
+}
+
 fn not_owner(caller: &str, name: &str) -> String {
     format!("{caller} belongs to a different principal and does not own {name}")
 }
@@ -695,10 +723,7 @@ pub(super) fn append_runtime_capability_notifications(
             notifications,
             format!("capability-request:{}", request.request_id),
             &request.action,
-            format!(
-                "A capsule requests {} access to {}.",
-                request.action, request.resource
-            ),
+            app_ask_sentence(&request),
             format!("capability-approve-request:{}", request.request_id),
             request.requested_at,
         );
@@ -1987,6 +2012,7 @@ mod tests {
             resource: resource.into(),
             action: action.into(),
             requested_at: 1,
+            asking: Default::default(),
         }
     }
 
@@ -2163,6 +2189,7 @@ mod tests {
                 resource: "elastos://content".into(),
                 action: "read".into(),
                 requested_at: 1,
+                asking: Default::default(),
             }],
         );
         let entry = &notes.entries[0];

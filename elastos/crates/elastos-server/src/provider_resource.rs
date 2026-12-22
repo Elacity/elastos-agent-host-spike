@@ -570,7 +570,7 @@ fn simple_elastos_resource(provider: &str, op: &str, supported: &[&str]) -> Resu
     Ok(format!("elastos://{provider}/{op}"))
 }
 
-fn folds_to_segment(segment: &str, target: &str) -> bool {
+pub(crate) fn folds_to_segment(segment: &str, target: &str) -> bool {
     segment.to_uppercase().to_lowercase() == target
 }
 
