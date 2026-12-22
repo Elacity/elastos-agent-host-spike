@@ -101,6 +101,9 @@ jobs:
         with:
           ref: ${{ inputs.source_commit }}
           persist-credentials: false
+      # A pull request only warns when the Mac half of CC-2 is older than the build code.
+      - name: require a macOS build receipt made with this source's build code
+        run: scripts/cc2-cross-os-cid-check.sh require-current-receipt
       - name: admit the common immutable image selector
         run: |
           set -euo pipefail

@@ -64,7 +64,7 @@ FULL_PROOF_JOBS = {
     "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
     "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
-    "musl-check-linux", "musl-check-linux-arm64",
+    "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux", "cc2-repro-macos",
 }
 # Jobs that build and drive the whole installed app. A pull request that changes only
 # notes and lab files skips them: installed-app-paths decides, and answers run otherwise.
@@ -81,7 +81,8 @@ REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", 
                   "engine-llama-arm64",
                   "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
-                  "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64")
+                  "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux",
+                  "cc2-macos-paths", "cc2-repro-macos")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -162,6 +163,8 @@ def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
         # archive-viewer-paths answers run on a merge queue, a manual run, and a
         # pull request whose decision step did not say run=false.
         "needs.archive-viewer-paths.outputs.run": "true",
+        # cc2-macos-paths answers run unless its rule said run=false, or after a merge.
+        "needs.cc2-macos-paths.outputs.run": "true",
     }
     context.update(extra)
     return context
@@ -1903,7 +1906,7 @@ class ReleasePolicyTests(unittest.TestCase):
         only_spark = "${{ " + SPARK_SKIP + " }}"
         for job in POST_MERGE_JOBS:
             self.assertEqual(job_level_if(job), POST_MERGE_GUARD, job)
-        for job in FULL_PROOF_JOBS - {"custody-harness-smoke", "release-upstream-assets"} - POST_MERGE_JOBS - INSTALLED_APP_JOBS:
+        for job in FULL_PROOF_JOBS - {"custody-harness-smoke", "release-upstream-assets", "cc2-repro-macos"} - POST_MERGE_JOBS - INSTALLED_APP_JOBS:
             self.assertEqual(job_level_if(job), only_spark, job)
         for job in INSTALLED_APP_JOBS:
             self.assertEqual(job_level_if(job), "(needs.installed-app-paths.outputs.run != 'false') && " + SPARK_SKIP, job)
@@ -1916,6 +1919,9 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(
             job_level_if("release-upstream-assets"),
             "(needs.release-upstream-paths.outputs.run == 'true') && " + SPARK_SKIP)
+        self.assertEqual(
+            job_level_if("cc2-repro-macos"),
+            "(needs.cc2-macos-paths.outputs.run == 'true') && " + SPARK_SKIP)
         for job in ("source-gate", "test-behaviour", "cargo-audit", "lint"):
             self.assertEqual(job_level_if(job), "", job)
         self.assertNotIn(SPARK_SKIP, job_level_if("cancel-on-failure"))
@@ -3289,6 +3295,9 @@ class ReleasePolicyTests(unittest.TestCase):
             "installed-app-paths": ("installed-app-paths", "ubuntu-24.04"),
             "archive-viewer-paths": ("archive-viewer-paths", "ubuntu-24.04"),
             "archive-viewer-parser": ("archive-viewer-parser", "ubuntu-24.04"),
+            "cc2-repro-linux": ("cc2-repro-linux", "ubuntu-24.04"),
+            "cc2-macos-paths": ("cc2-macos-paths", "ubuntu-24.04"),
+            "cc2-repro-macos": ("cc2-repro-macos", "macos-15-intel"),
             "source-home-linux": ("source-home-linux (${{ matrix.os }}, ${{ matrix.shard }})", "${{ matrix.os }}"),
             "source-home-linux-arm64": ("source-home-linux (${{ matrix.check_name || matrix.os }})", "${{ matrix.os }}"),
             "source-home-macos": ("source-home-macos", "macos-15"),
@@ -3359,7 +3368,8 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-gate": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None, "test-behaviour": "source-gate",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate",
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-capsules": "fork-gate",
-            "custody-harness-smoke": "fork-gate",
+            "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
+            "cc2-macos-paths": None, "cc2-repro-macos": "[cc2-macos-paths, cc2-repro-linux]",
             "release-upstream-paths": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
             "installed-app-paths": None, "archive-viewer-paths": None,
             "archive-viewer-parser": "[archive-viewer-paths, fork-gate]",
@@ -3372,7 +3382,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
-                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64]",
+                        "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
@@ -3422,10 +3432,11 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual(self.run_fork_gate([None, conclusion, "success"]), (1, 2),
                              f"a source-gate {conclusion} must stop a fork pull request's compile jobs")
 
-    def run_required(self, context, results, upstream="false", installed="true", archive=None):
+    def run_required(self, context, results, upstream="false", installed="true", archive=None, cc2=None):
         """Run the required job's check as Actions would for this context; return its exit status.
         installed is the installed-app-paths output; None leaves the output out.
-        archive is the archive-viewer-paths output; None leaves that output out."""
+        archive is the archive-viewer-paths output; None leaves that output out.
+        cc2 is the cc2-macos-paths output; None leaves that output out."""
         step, = steps("required")
         env = {name: str(evaluate(field(step, name), context)).lower()
                for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "PULL_REQUEST", "CUSTODY_EVENT")}
@@ -3435,12 +3446,131 @@ class ReleasePolicyTests(unittest.TestCase):
             needs["installed-app-paths"]["outputs"]["run"] = installed
         if archive is not None:
             needs["archive-viewer-paths"]["outputs"]["run"] = archive
+        if cc2 is not None:
+            needs["cc2-macos-paths"]["outputs"]["run"] = cc2
         for job, result in results.items():
             needs[job]["result"] = result
         # The run block is its 10-space lines; the next job's leading comment follows it.
         script = textwrap.dedent(re.match(r"(?:(?: {10}[^\n]*)?\n)*", step.split("        run: |\n", 1)[1])[0])
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
                               env={**os.environ, **env, "NEEDS": json.dumps(needs)}).returncode
+
+    def test_cc2_pulls_only_the_pinned_builder_and_compares_with_the_macos_receipt(self):
+        job = steps("cc2-repro-linux")
+        pull, = [step for step in job if " pull " in step]
+        build, = [step for step in job if "scripts/cc2-cross-os-cid-check.sh build" in step]
+        self.assertLess(job.index(pull), job.index(build))
+        self.assertIn("--against tools/capsule-builder/macos-receipt.json", build)
+        self.assertIn("not a live macOS build", build)
+        for step in job:
+            self.assertFalse(step_guard(step))
+            self.assertNotIn("continue-on-error:", step)
+        # elastos init refuses a name the pinned Bus v2 lockfile already holds.
+        guest, = re.findall(r'"\$cli" init (\S+) --type bus2', build)
+        locked = (REPO / "elastos/tests/fixtures/components/bus-v2/Cargo.lock").read_text(encoding="utf-8")
+        self.assertNotIn(f'name = "{guest}"', locked)
+        script = textwrap.dedent(pull.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pin = root / "tools/capsule-builder/builder-pin.json"
+            pin.parent.mkdir(parents=True)
+            # Only jq and recording shims are on PATH, even on a host with Docker.
+            (root / "jq").symlink_to(shutil.which("jq"))
+            for engine in ("podman", "docker"):
+                shim = root / engine
+                shim.write_text('#!/bin/bash\nprintf "%s\\n" "${0##*/}" "$@" >> calls\n')
+                shim.chmod(0o700)
+                ref = f"registry.example.org/elastos/{engine}-builder"
+                for image in (ref + "@sha256:" + "ab" * 32, ref + ":latest"):
+                    with self.subTest(engine=engine, image=image):
+                        pin.write_text(json.dumps({"builder_image": image}))
+                        calls = root / "calls"
+                        calls.write_text("")
+                        result = subprocess.run(["/bin/bash", "-e", "-c", script], cwd=root,
+                                                env={"PATH": directory}, capture_output=True, text=True)
+                        if image.endswith(":latest"):
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertEqual(calls.read_text(), "")
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(calls.read_text().splitlines(),
+                                             [engine, "pull", "--platform=linux/amd64", image])
+
+    def test_cc2_macos_half_waits_for_linux_and_compares_with_that_live_receipt(self):
+        job = JOBS["cc2-repro-macos"]
+        # Without a status function in its if, a job starts only when every job it needs passed,
+        # so a broken change never takes the scarce runner.
+        self.assertEqual(field(job, "needs"), "[cc2-macos-paths, cc2-repro-linux]")
+        self.assertNotRegex(field(job, "if"), r"(?:always|failure|cancelled|success)\(")
+        linux, macos = steps("cc2-repro-linux"), steps("cc2-repro-macos")
+        upload, = [step for step in linux if "actions/upload-artifact@" in step]
+        self.assertEqual(field(upload, "name"), "cc2-linux-receipt")
+        self.assertEqual(field(upload, "path"), "${{ runner.temp }}/linux-receipt.json")
+        self.assertEqual(field(upload, "if-no-files-found"), "error")
+        download, = [step for step in macos if "actions/download-artifact@" in step]
+        self.assertEqual(field(download, "name"), "cc2-linux-receipt")
+        # No run-id or token: only this run's artifact can be read.
+        self.assertNotRegex(download, r"run-id|github-token|repository|pattern")
+        build, = [step for step in macos if "scripts/cc2-cross-os-cid-check.sh build" in step]
+        self.assertIn('--against "$RUNNER_TEMP/linux/linux-receipt.json"', build)
+        self.assertNotIn("tools/capsule-builder/macos-receipt.json", build)
+        self.assertLess(macos.index(download), macos.index(build))
+        for step in macos:
+            self.assertFalse(step_guard(step))
+            self.assertNotIn("continue-on-error:", step)
+        # Every downloaded file is checked before the first one is unpacked or run.
+        fetch, = [step for step in macos if "shasum" in step]
+        names = re.findall(r"(?m)^ +get (\S+) https://", fetch)
+        self.assertEqual(len(names), 4)
+        for name in names:
+            self.assertRegex(fetch, rf"(?m)^ +[0-9a-f]{{64}}  {re.escape(name)}$")
+        self.assertRegex(fetch, r"(?m)^ +[0-9a-f]{128}  disk\.raw\.gz$")
+        last_check = fetch.rindex("SUMS\n")
+        self.assertLess(fetch.rindex(" get "), fetch.index("shasum"))
+        for use in ("install -m", "tar -xzf", "GITHUB_PATH"):
+            self.assertLess(last_check, fetch.index(use))
+
+    def test_cc2_macos_half_is_required_unless_its_rule_said_false(self):
+        pr = event_context("pull_request", "refs/pull/9/merge")
+        spark = event_context("pull_request", "refs/pull/9/merge", head_ref="spark/lane")
+        merge = event_context("merge_group", "refs/heads/gh-readonly-queue/develop/pr-1")
+        push = event_context("push", "refs/heads/spike/agent-host")
+        nightly = event_context("schedule", "refs/heads/spike/agent-host")
+        base = {"source-home-macos": "skipped", "release-upstream-assets": "skipped"}
+        after = {"release-upstream-assets": "skipped", "pr-substance": "skipped"}
+        for context, results in ((pr, base), (merge, {**base, "pr-substance": "skipped"}), (nightly, after)):
+            with self.subTest(event=context["github.event_name"]):
+                self.assertEqual(self.run_required(context, results, cc2="true"), 0)
+                missing = {**results, "cc2-repro-macos": "skipped"}
+                self.assertEqual(self.run_required(context, missing, cc2="false"), 0)
+                for answer in ("true", "", "False", None):
+                    self.assertEqual(self.run_required(context, missing, cc2=answer), 1, answer)
+                for result in ("failure", "cancelled"):
+                    self.assertEqual(self.run_required(context, {**results, "cc2-repro-macos": result}, cc2="false"), 1)
+        # A paths job that failed gives no answer, so the skip it causes does not count.
+        self.assertEqual(self.run_required(pr, {**base, "cc2-repro-macos": "skipped", "cc2-macos-paths": "failure"}), 1)
+        answer = field(JOBS["cc2-macos-paths"], "run")
+        for context, decided, expected in (
+                (pr, "false", False), (pr, "true", True), (pr, "", True), (spark, "", True),
+                (merge, "false", False), (merge, "true", True), (merge, "", True),
+                (nightly, "", True), (event_context("workflow_dispatch", "refs/heads/main"), "", True), (push, "", False)):
+            with self.subTest(event=context["github.event_name"], decided=decided):
+                self.assertEqual(evaluate(answer, {**context, "steps.decide.outputs.run": decided}), expected)
+
+    def test_cc2_stale_mac_half_stops_a_release_and_only_warns_elsewhere(self):
+        command = "scripts/cc2-cross-os-cid-check.sh require-current-receipt"
+        self.assertNotIn(command, SOURCE)
+        release_jobs = jobs((WORKFLOW.parent / "release-package.yml").read_text())
+        admit = steps("admit", release_jobs)
+        checkout, = [i for i, step in enumerate(admit) if "actions/checkout@" in step]
+        check, = [i for i, step in enumerate(admit) if command in step]
+        self.assertLess(checkout, check)
+        self.assertEqual(field(admit[checkout], "ref"), "${{ inputs.source_commit }}")
+        self.assertFalse(step_guard(admit[check]))
+        self.assertNotIn("continue-on-error:", admit[check])
+        # Every other release job waits for admit, so none of them starts without the check.
+        for job in set(release_jobs) - {"admit"}:
+            self.assertIn("admit", re.findall(r"[\w-]+", field(release_jobs[job], "needs")), job)
 
     def test_every_job_is_in_required(self):
         # A job added to ci.yml must join required's needs; only the run controller stays out.
