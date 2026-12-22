@@ -3363,6 +3363,7 @@ pub(crate) mod tests {
 
         /// Places this probe's host where a signed release names an Agent
         /// Host: this Home's capsules folder. Later launches read that folder.
+        #[cfg(unix)]
         pub(in crate::api) fn place_host_in_home_capsules(&mut self) {
             let dest = self.data_dir.join("capsules").join(PROBE_HOST);
             if dest == self.capsule_dir {
