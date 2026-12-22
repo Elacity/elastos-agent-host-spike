@@ -386,6 +386,44 @@ fn rebuild_verifier(
     verifier
 }
 
+/// The name of the staged bundle `cid`, when this Home would accept it now:
+/// its publisher is still trusted or approved, and it is not withdrawn.
+#[cfg(unix)]
+pub(crate) fn accepted_bundle_name(
+    data_dir: &Path,
+    cid: &LabCid,
+) -> std::result::Result<String, BundleRefusal> {
+    let invalid = |error: String| BundleRefusal::ManifestInvalid(error);
+    let (config, _) = elastos_runtime::bootstrap::RuntimeConfig::load(data_dir);
+    let installed = crate::setup::installed_release_source(data_dir)
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut base_keys = Vec::new();
+    for key in &config.trusted_keys {
+        let bytes = hex::decode(key.trim())
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .ok_or_else(|| invalid("a trusted key is not valid".into()))?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .map_err(|error| invalid(error.to_string()))?;
+        base_keys.push(key);
+    }
+    for did in installed.iter().flat_map(|source| &source.publisher_dids) {
+        let key = crate::crypto::decode_did_key(did).map_err(|error| invalid(error.to_string()))?;
+        base_keys.push(key);
+    }
+    let verifier = rebuild_verifier(&base_keys, read_trusted_publishers_bounded(data_dir));
+    let file = bundle_admission::bundle_signature_path(data_dir, cid);
+    let accepted = bundle_admission::check_bundle_signature(&file, cid, &verifier)?;
+    let withdrawn = bundle_admission::store_revocations(data_dir)?;
+    bundle_admission::check_bundle_not_revoked(&withdrawn, cid, &accepted.signer_did)?;
+    let manifest = bundle_admission::bundle_slot(data_dir, cid).join("capsule.json");
+    let bytes = elastos_common::capsule_manifest_file::read(&manifest)
+        .map_err(|error| invalid(error.to_string()))?;
+    let manifest: CapsuleManifest =
+        serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
+    Ok(manifest.name)
+}
+
 /// A folder start of a component refuses a requirement: that closure is the
 /// by-CID start's and the install's. An admitted launch, including a WASM
 /// folder the CLI already admitted, already walked its closure, so the loader
@@ -2205,6 +2243,8 @@ impl ActivationContextHeld {
         // The end of this session is decided here, under the plan lock, before
         // the entry records `ended_at`. `begin_agent_stop` does not decide it.
         plan_book(&self.plan_book).mark_stopping(&self.id.0);
+        #[cfg(unix)]
+        crate::api::home_door::launch_ended(&self.id.0);
         // `release` drops a step's admission. A dispatch after that drop
         // cannot see this mark, so a row reads the refusal in between.
         #[cfg(all(test, unix))]

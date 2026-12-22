@@ -857,6 +857,13 @@ async fn answer_message_call(
         });
     };
     let stopped = || instance_has_ended(ctx);
+    #[cfg(unix)]
+    {
+        use crate::api::home_door::{ask_home, home_is_elsewhere, HomeCall};
+        if home_is_elsewhere() {
+            return ask_home(&ctx.session_id, HomeCall::Message(call), stopped).await;
+        }
+    }
     #[cfg(not(unix))]
     {
         let _ = (call, stopped);

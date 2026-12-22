@@ -24,6 +24,7 @@ pub(super) const APP_DELIVER_OP: &str = "app_deliver";
 pub(super) const APP_READ_OP: &str = "app_read";
 pub(super) const APP_SEND_OP: &str = "app_send";
 pub(super) const APP_NEXT_EVENT_OP: &str = "app_next_event";
+pub(super) const APP_EVENT_DONE_OP: &str = "app_event_done";
 const APP_SOURCE: &str = "messaging-inbox";
 const LOCAL_TRANSPORT: &str = "runtime-local-provider-plane";
 
@@ -152,6 +153,15 @@ impl AppInbox {
         self.sent.retain(|sent| sent.message_id != message_id);
     }
 
+    /// An event no app got: it is the next one again.
+    fn give_back(&mut self, app: &str, event: Value) {
+        if event["kind"] == "received" {
+            self.messages.push_front(event);
+        } else {
+            self.notices.push_front((app.to_string(), event));
+        }
+    }
+
     /// The next event for `app`: its own notices first, then a message.
     fn next(&mut self, app: &str) -> Option<Value> {
         match self.notices.iter().position(|(owner, _)| owner == app) {
@@ -196,9 +206,65 @@ fn is_local_app_call(runtime: &Value) -> bool {
         && runtime["carrier"].is_null()
 }
 
-/// One app call, made as the person the app was launched for. `next_event`
-/// waits for a message until its deadline or until the app is stopped.
+/// One app call from an app in this process.
 pub(crate) async fn invoke_for_app(
+    registry: &ProviderRegistry,
+    principal_id: Option<&str>,
+    app: &str,
+    call: &AppCall,
+    stopped: impl Fn() -> bool,
+) -> Value {
+    let answer = ask(registry, principal_id, app, call, stopped).await;
+    if matches!(call, AppCall::NextEvent {}) {
+        settle_event(registry, principal_id, app, answer.clone(), true).await;
+    }
+    answer
+}
+
+/// Says whether the event in `answer` was handed to the app. Then its sender
+/// hears `read`. Otherwise it goes back to the front of the queue.
+pub(crate) async fn settle_event(
+    registry: &ProviderRegistry,
+    principal_id: Option<&str>,
+    app: &str,
+    answer: Value,
+    handed_over: bool,
+) {
+    if answer["status"] != "ok" {
+        return;
+    }
+    let request = json!({
+        "op": APP_EVENT_DONE_OP, "principal_id": principal_id, "app": app,
+        "event": answer["data"], "handed_over": handed_over,
+    });
+    if let Err(error) = local_call(registry, APP_EVENT_DONE_OP, request).await {
+        tracing::debug!(%error, "an app's event was not settled");
+    }
+}
+
+async fn local_call(
+    registry: &ProviderRegistry,
+    op: &str,
+    request: Value,
+) -> Result<Value, ProviderError> {
+    registry
+        .invoke_provider(ProviderInvocation {
+            source: APP_SOURCE.into(),
+            target: DIRECT_MESSAGE_PROVIDER_SCHEME.into(),
+            op: op.into(),
+            request,
+            transfer: ProviderTransfer::Json,
+            range: None,
+            progress: None,
+            transport: ProviderInvocationTransport::Local,
+        })
+        .await
+}
+
+/// One app call, made as the person the app was launched for. `next_event`
+/// waits for an event until its deadline or until the app is stopped. The
+/// caller then settles the event.
+pub(crate) async fn ask(
     registry: &ProviderRegistry,
     principal_id: Option<&str>,
     app: &str,
@@ -215,19 +281,7 @@ pub(crate) async fn invoke_for_app(
         if stopped() {
             return refused(("stopped", "this app is stopping"));
         }
-        let answer = registry
-            .invoke_provider(ProviderInvocation {
-                source: APP_SOURCE.into(),
-                target: DIRECT_MESSAGE_PROVIDER_SCHEME.into(),
-                op: op.into(),
-                request: request.clone(),
-                transfer: ProviderTransfer::Json,
-                range: None,
-                progress: None,
-                transport: ProviderInvocationTransport::Local,
-            })
-            .await;
-        match answer {
+        match local_call(registry, op, request.clone()).await {
             Ok(answer) if answer["status"] != "empty" => return answer,
             Ok(_) if tokio::time::Instant::now() >= deadline => {
                 return refused(("timeout", "no message arrived in time"));
@@ -260,12 +314,20 @@ impl CollaborationDirectMessageService {
                 .get_mut(&context.profile.document().profile_did)
                 .and_then(|inbox| inbox.next(app));
             return Ok(match event {
-                Some(event) => {
-                    self.say_read(&context, &event);
-                    json!({"status": "ok", "data": event})
-                }
+                Some(event) => json!({"status": "ok", "data": event}),
                 None => json!({"status": "empty"}),
             });
+        }
+        if request["op"] == APP_EVENT_DONE_OP {
+            let event = request["event"].clone();
+            if request["handed_over"] == true {
+                self.say_read(&context, &event);
+            } else {
+                let mut inboxes = self.app_inboxes();
+                let person = context.profile.document().profile_did.clone();
+                inboxes.entry(person).or_default().give_back(app, event);
+            }
+            return Ok(json!({"status": "ok"}));
         }
         let Ok(message) = serde_json::from_value::<AppMessage>(request["message"].clone()) else {
             return Ok(refused(("rejected", "the message is not complete")));
@@ -588,6 +650,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_event_given_back_is_the_next_one() {
+        let mut inbox = AppInbox::default();
+        for id in ["m-1", "m-2"] {
+            let message = json!({"kind": "received", "message_id": id});
+            inbox.messages.push_back(message);
+        }
+        inbox.notice("writer", "read", "m-0");
+        for app in ["writer", "reader"] {
+            let event = inbox.next(app).unwrap();
+            inbox.give_back(app, event.clone());
+            assert_eq!(inbox.next(app), Some(event));
+        }
+        assert_eq!(inbox.next("reader").unwrap()["message_id"], "m-2");
+    }
+
     /// The oldest notice gives way, and notices take no room from messages.
     #[test]
     fn notices_are_bounded() {
@@ -610,7 +688,7 @@ mod tests {
             "carrier": {"source_endpoint_did": b.store.local_device_did()},
         });
         for stamp in [Value::Null, peer] {
-            for op in [APP_SEND_OP, APP_NEXT_EVENT_OP] {
+            for op in [APP_SEND_OP, APP_NEXT_EVENT_OP, APP_EVENT_DONE_OP] {
                 let call = json!({
                     "op": op, "principal_id": b.store.principal_id(),
                     "_runtime_invocation": stamp,

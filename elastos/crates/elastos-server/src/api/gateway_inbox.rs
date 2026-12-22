@@ -188,7 +188,12 @@ pub(super) async fn append_inbox_requests(
             notifications.unread_count += usize::from(!card.read);
             notifications.entries.push(card);
         }
-        append_runtime_capability_notifications(notifications, home_asks);
+        append_runtime_capability_notifications(
+            notifications,
+            &state.data_dir,
+            context.principal_id(),
+            home_asks,
+        );
     }
     // A Guest, including an admin who was just demoted, sees no agent ask.
     if crate::agents::owner_is_admin_now(&state.data_dir, context.principal_id()).ok() == Some(true)
@@ -640,21 +645,99 @@ fn capability_decision(action_id: &str) -> Option<(&str, bool)> {
 
 pub(super) fn append_runtime_capability_notifications(
     notifications: &mut HomeNotificationsSummary,
+    data_dir: &std::path::Path,
+    principal_id: &str,
     capability_requests: Vec<RuntimeCapabilityPendingRequest>,
 ) {
+    #[cfg(unix)]
+    {
+        let open: Vec<_> = capability_requests
+            .iter()
+            .map(|r| r.request_id.as_str())
+            .collect();
+        super::super::home_door::keep_cards(data_dir, &open);
+    }
     for request in capability_requests {
+        let Some(body) = capability_request_body(data_dir, principal_id, &request) else {
+            continue;
+        };
         push_capability_card(
             notifications,
             format!("capability-request:{}", request.request_id),
             &request.action,
-            format!(
-                "A capsule requests {} access to {}.",
-                request.action, request.resource
-            ),
+            body,
             format!("capability-approve-request:{}", request.request_id),
             request.requested_at,
         );
     }
+}
+
+#[cfg(unix)]
+fn card_request(request: &RuntimeCapabilityPendingRequest) -> super::super::home_door::Request<'_> {
+    super::super::home_door::Request {
+        id: &request.request_id,
+        launch: &request.session_id,
+        resource: &request.resource,
+        action: &request.action,
+    }
+}
+
+/// Refuses an answer to a request that this person may not answer, as the
+/// child lists that request now.
+#[cfg(unix)]
+async fn ensure_may_answer(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    request_id: &str,
+) -> anyhow::Result<()> {
+    use super::super::home_door::{show_card, Shown};
+    let Some(coords) = load_live_runtime_coords(data_dir).await else {
+        return Ok(());
+    };
+    let open = read_pending(&coords).await?;
+    let request = open.iter().find(|request| request.request_id == request_id);
+    let shown = request.map(|request| show_card(data_dir, principal_id, &card_request(request)));
+    anyhow::ensure!(
+        !matches!(shown, Some(Shown::Hidden)),
+        "Only the person who opened this app can answer its request, as Inbox shows it."
+    );
+    Ok(())
+}
+
+/// What the card says. An app that this person opened by its bundle is named
+/// from Home's own record. An app that someone else opened has no card here.
+fn capability_request_body(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    request: &RuntimeCapabilityPendingRequest,
+) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use super::super::home_door::{show_card, Shown};
+        match show_card(data_dir, principal_id, &card_request(request)) {
+            Shown::Theirs(app) => {
+                return Some(match request.resource.as_str() {
+                    "elastos://messaging/inbox/send" => {
+                        format!("{app} wants to send messages to your contacts as you.")
+                    }
+                    "elastos://messaging/inbox/next_event" => {
+                        format!(
+                            "{app} wants to read messages that your contacts send to your apps."
+                        )
+                    }
+                    resource => format!("{app} requests {} access to {resource}.", request.action),
+                });
+            }
+            Shown::Hidden => return None,
+            Shown::Unknown => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (data_dir, principal_id);
+    Some(format!(
+        "A capsule requests {} access to {}.",
+        request.action, request.resource
+    ))
 }
 
 fn capability_request_title(action: &str) -> String {
@@ -1026,10 +1109,15 @@ async fn dispatch_inbox_action(
         {
             return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
         }
-        return match approve {
+        #[cfg(unix)]
+        ensure_may_answer(data_dir, context.principal_id(), request_id).await?;
+        let answered = match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
             false => deny_runtime_capability_request(data_dir, request_id).await,
-        };
+        }?;
+        #[cfg(unix)]
+        super::super::home_door::settle_card(data_dir, request_id, approve);
+        return Ok(answered);
     }
     if let Some(request_id) = action_id.strip_prefix("service-approve-request:") {
         let discovery_service = state.collaboration_discovery_service.clone();
@@ -1675,6 +1763,10 @@ fn sign_agent_grant(
     )
 }
 
+/// Withdraws a grant in the Runtime behind `coords`. Only agents use it. Home
+/// also remembers what a person allowed an app it opened, in `home_door`. A
+/// route that withdraws such an app's grant must end it there too, or the app
+/// keeps using messages: `home_door` has to learn that call first.
 async fn revoke_capability(coords: &crate::runtime_control::RuntimeCoords, request_id: &str) {
     let Ok(client) = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
@@ -2061,6 +2153,8 @@ mod tests {
         let mut notes = HomeNotificationsSummary::default();
         append_runtime_capability_notifications(
             &mut notes,
+            std::path::Path::new("/no-such-home"),
+            "person:a",
             vec![RuntimeCapabilityPendingRequest {
                 request_id: "cap-1".into(),
                 agent_id: String::new(),

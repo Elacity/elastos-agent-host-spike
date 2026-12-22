@@ -226,6 +226,8 @@ fn test_capsule_capability_requests_render_as_inbox_notifications() {
     let mut notifications = HomeNotificationsSummary::default();
     append_runtime_capability_notifications(
         &mut notifications,
+        std::path::Path::new("/no-such-home"),
+        "person:a",
         vec![RuntimeCapabilityPendingRequest {
             request_id: "cap-1".to_string(),
             agent_id: String::new(),

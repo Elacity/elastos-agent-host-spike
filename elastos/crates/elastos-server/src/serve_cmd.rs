@@ -38,6 +38,10 @@ pub async fn run_serve(
         .ok()
         .as_deref()
         == Some("1");
+    if subordinate_host {
+        #[cfg(unix)]
+        elastos_server::api::home_door::enter_from_home()?;
+    }
     // The managed runtime does not take this lock and does not heal.
     let _host_guard = if subordinate_host {
         None
