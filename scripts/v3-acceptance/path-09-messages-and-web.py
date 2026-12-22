@@ -1,5 +1,6 @@
 """Path 9: messages to people and web access (BUS-2, WEB-1, CARRIER-1)."""
 import contextlib
+import http.client
 import json
 import os
 import socket
@@ -215,6 +216,8 @@ def web_access(case):
     count = len(allowed.asked)
     assert refused(balance(home, "base-mainnet")) and len(allowed.asked) == count, "access continued after it was removed"
     save_list(home, True, ["127.0.0.1"])
+    closed_page_ends_too(home, allowed)
+    save_list(home, True, ["127.0.0.1"])
     reply = balance(home, "base-mainnet")
     assert reply.status == 200 and "0x2a" in reply.text, f"allowing the address again does not work: {reply}"
 
@@ -240,6 +243,23 @@ def ends_at_once(home, server, ask):
     assert answers, "a request stayed open after the owner removed the permission"
     assert refused(answers[0]) or "web access" in answers[0].text.lower(), f"the open request answered {answers[0]}"
     assert server.closed.wait(max(0.0, began + 3 - time.monotonic())), "the connection stayed open after permission ended"
+    server.hold = False
+
+
+def closed_page_ends_too(home, server):
+    """The page is closed while its request is open. Removing the permission must still end that request."""
+    server.hold = True
+    server.held.clear()
+    server.closed.clear()
+    page = http.client.HTTPConnection("127.0.0.1", home.port, timeout=30)
+    page.request("POST", "/api/provider/chain/balance", json.dumps({"network": "base-mainnet", "address": ADDRESS["base-mainnet"]}), {
+        "Host": f"localhost:{home.port}", "Origin": "null", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json",
+        "Cookie": "; ".join(f"{cookie.name}={cookie.value}" for cookie in home.jar), "x-elastos-home-token": home.wallet})
+    assert server.held.wait(30), "the request of the page to close never reached the web server"
+    page.close()
+    assert not server.closed.wait(1), "closing the page already ended the request, so this proves nothing"
+    save_list(home, False, [])
+    assert server.closed.wait(3), "the request of a closed page stayed open after the permission was removed"
     server.hold = False
 
 
