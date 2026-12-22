@@ -72,8 +72,9 @@ its text, and a later `delivered` or `read` event with that ID says that it did.
 app should show such a message as unconfirmed, not as failed. Home waits 30
 seconds for a late answer. After that, a message that did arrive is confirmed when
 one of the recipient's apps is finished with it: `read` then brings `delivered`
-with it, also hours later. The sender's Home remembers this for the last 256
-messages a person's apps sent, until it restarts. A message that never arrived
+with it, also hours later. The sender's Home keeps the last 256 events for a
+person's apps until it restarts. A message that was read makes two of them, so
+this is enough for about 128 messages. A message that never arrived
 stays unconfirmed, and Home does not send it again. `unreachable` means
 that nothing was sent. A recipient's Home that is too old to know messages from
 apps answers `rejected`. A Home queues up to 64 messages per person in memory, and one
