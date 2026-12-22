@@ -1,3 +1,7 @@
+# These files were committed together. A change to one of them without a new record fails the drift check.
+# Limit: this does not prove that the app was built from these sources. Its bytes differ by build machine, so
+# nobody can check that by rebuilding it. Other code it links, such as the rest of elastos-common, is not listed.
+# The installed test, scripts/v3-acceptance/path-05-paid-content.py, builds the app from source instead.
 e7c7f3741d92c9eb8c4938dcbd1b0e982e7f6af81635dc57fff397bdec41a5eb tests/fixtures/components/bus-v2-paid/src/lib.rs
 75786d8ed7f677933405ae8aae0ca4f11bb679860f76e743b0af52d3ef34c43e tests/fixtures/components/bus-v2-paid/Cargo.toml
 e0f76b976b8d5d770145f854ba601eca0f0ed0190b8e88e1c5377c2aac678360 tests/fixtures/components/bus-v2-paid/Cargo.lock
