@@ -1997,6 +1997,7 @@ async fn installed_folder_rechecks_walked_module_records_before_load() {
     assert!(home.runtime.list_capsules().await.is_empty());
     home.trust(&[&publisher]).await;
     let folder = signed_record_folder(&home, &publisher, &good);
+    fs::remove_file(folder.join("record.json")).unwrap();
     crate::setup::write_install_cid(home.dir.path(), &folder, &folder).unwrap();
     home.runtime.run_local(&folder, vec![]).await.unwrap();
 }
