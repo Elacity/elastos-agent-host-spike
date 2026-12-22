@@ -412,6 +412,23 @@ pub(super) async fn gateway_admission(
             Err(_) => return refused(),
         }
     }
+    #[cfg(unix)]
+    if !public && !sign_in && !home_keys && !open_while_locked(path) {
+        let dir = state.data_dir.clone();
+        let open = crate::HomeKeyVault::is_unlocked(&dir)
+            || !tokio::task::spawn_blocking(move || crate::home_key_custody::apps_locked(&dir))
+                .await
+                .unwrap_or(true);
+        if !open {
+            return (
+                StatusCode::LOCKED,
+                Json(serde_json::json!({
+                    "code":"home_locked", "error":"Unlock Home first."
+                })),
+            )
+                .into_response();
+        }
+    }
     if (sign_in || home_keys) && method == Method::POST {
         let peer = request
             .extensions()
@@ -445,6 +462,31 @@ pub(super) async fn gateway_admission(
         );
     }
     response
+}
+
+/// The only API routes a locked Home still answers: signing in, unlocking,
+/// approving a command from this computer, public package facts, and Wallet,
+/// whose provider holds its own lock. A new route is closed until named here.
+#[cfg(unix)]
+fn open_while_locked(path: &str) -> bool {
+    let Some(route) = path.strip_prefix("/api/") else {
+        return true;
+    };
+    let connector = route
+        .strip_prefix("apps/")
+        .and_then(|app| app.split_once('/'))
+        .is_some_and(|(app, rest)| app.starts_with("wallet") || rest.starts_with("wallet/"));
+    connector
+        || [
+            "auth/",
+            "home/cli-mint/",
+            "capsules/",
+            "carrier/bootstrap",
+            "esp/initialize",
+            "wallet/",
+        ]
+        .iter()
+        .any(|open| route.starts_with(open))
 }
 
 /// Home-page provenance or an exported CLI grant, followed by human owner authority.

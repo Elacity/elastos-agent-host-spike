@@ -99,6 +99,8 @@ async function api(req, res, url) {
     return;
   }
   if (route === "POST /api/auth/sessions/refresh") return json(res, { home_token: "fixture-home-token" });
+  // No admin passkey here, so Home does not ask for its passphrase.
+  if (route === "GET /api/auth/passkeys") return json(res, { passkeys: [] });
   if (route === "GET /api/apps/home/summary") { counts.summary += 1; return json(res, summary()); }
   if (route === "POST /api/apps/home/runtime/ensure") return json(res, { running: true });
   if (route === "GET /api/apps/home/events") {

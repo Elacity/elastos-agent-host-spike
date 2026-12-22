@@ -590,7 +590,7 @@ impl WalletProvider {
         request_id: &str,
         reason: &str,
     ) -> Response {
-        if let Err(response) = self.ensure_initialized() {
+        if let Err(response) = self.ensure_unlocked() {
             return response;
         }
         if let Err(err) = validate_opaque_id(principal_id, "principal_id") {
@@ -948,7 +948,7 @@ impl WalletProvider {
     }
 
     fn sign_managed_approval(&mut self, principal_id: &str, request_id: &str) -> Response {
-        if let Err(response) = self.ensure_initialized() {
+        if let Err(response) = self.ensure_unlocked() {
             return response;
         }
         if let Err(err) = validate_opaque_id(principal_id, "principal_id") {
@@ -1474,6 +1474,7 @@ mod uf_approval_refusal_tests {
             matches!(response, Response::Ok { .. }),
             "init must succeed, got {response:?}"
         );
+        unlock_fixture(&mut provider);
         (dir, provider)
     }
 

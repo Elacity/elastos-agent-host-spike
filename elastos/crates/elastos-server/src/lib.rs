@@ -95,13 +95,15 @@ pub mod enclave;
 pub mod esp_binding;
 pub mod fetcher;
 pub mod gateway_cmd;
-#[cfg(unix)]
 pub(crate) mod home_key_custody;
-#[cfg(unix)]
 pub use home_key_custody::{
-    probe_platform_kek, HomeKekBackend, HomeKeyVault, HomeVaultPoisonedError,
-    PlatformKekAvailability,
+    probe_platform_kek, HomeKeyVault, HomePassphrase, HomeVaultPoisonedError,
+    PlatformKekAvailability, SecretKey32,
 };
+#[cfg(unix)]
+pub(crate) mod wallet_key_custody;
+#[cfg(unix)]
+pub use wallet_key_custody::{deliver_unlocked_home_key, lock_home_wallet, remember_wallet_bridge};
 pub mod host_lock;
 pub(crate) mod host_trust;
 pub mod remote_seal_source;

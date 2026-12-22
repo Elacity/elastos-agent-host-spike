@@ -4,13 +4,14 @@ use bitcoin::{hashes::Hash, sighash::SighashCache, Amount, EcdsaSighashType, Net
 use elastos_auth::normalize_evm_address;
 use elastos_wallet_contract::{PublicNetwork, VerifiedWalletInvocationContext};
 use k256::ecdsa::SigningKey;
-use sha3::{Digest, Keccak256};
+use sha3::{Digest as _, Keccak256};
 use std::path::Path;
 
 mod accounts;
 mod approvals;
 mod browser_signing;
 mod falsifiers;
+mod locked;
 mod proofs;
 mod runtime_lane;
 mod storage_root;

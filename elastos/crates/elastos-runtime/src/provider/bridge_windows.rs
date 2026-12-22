@@ -24,7 +24,8 @@ fn refuse_checked(binary_path: &CheckedExecutable) -> BridgeError {
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub use super::bridge_protocol::{
-    is_bridge_transport_failure, BridgeError, ProviderConfig, ProviderRequest, ProviderResponse,
+    is_bridge_transport_failure, BridgeError, ObjectLine, ProviderConfig, ProviderRequest,
+    ProviderResponse,
 };
 
 /// A confined provider handle. Windows cannot construct one through a start.

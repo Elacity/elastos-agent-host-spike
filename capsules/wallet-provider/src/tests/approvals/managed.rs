@@ -66,6 +66,23 @@ fn typed_data_payload(account_id: &str, address: &str, chain_id: Value) -> Value
 }
 
 #[test]
+fn locked_managed_approval_request_leaves_no_pending_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut provider = init_provider(dir.path());
+    let principal = "person:local:alice";
+    let (id, address) = managed_evm_account(&mut provider, principal);
+    let operation = personal_sign_operation(&id, &address, "Approval while locked");
+    assert!(provider.lock().is_ok());
+    assert!(
+        matches!(invoke_wallet(&mut provider, principal, "documents", operation.clone()),
+        Response::Error {code, ..} if code == "wallet_locked")
+    );
+    assert!(provider.store.approval_requests.is_empty());
+    unlock_fixture(&mut provider);
+    assert!(invoke_wallet(&mut provider, principal, "documents", operation).is_ok());
+}
+
+#[test]
 fn managed_account_signs_only_after_runtime_approval() {
     let dir = tempfile::tempdir().unwrap();
     let mut provider = init_provider(dir.path());

@@ -110,6 +110,8 @@ async fn create_and_export_raw_full_recovery_bundle(
 async fn full_recovery_export_marks_handoff_only_after_the_complete_bundle_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -180,6 +182,8 @@ async fn full_recovery_export_marks_handoff_only_after_the_complete_bundle_succe
 async fn full_recovery_setup_preserves_identity_and_requires_successful_profile_coverage() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -785,6 +789,8 @@ async fn test_full_recovery_bundle_exports_and_restores_wallet_keys() {
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let app = gateway_router(state);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -996,6 +1002,8 @@ async fn test_full_recovery_activation_migrates_existing_plaintext_gba_save() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -1215,6 +1223,8 @@ async fn export_consumes_approval_before_scan_and_survives_long_scan() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -1303,6 +1313,8 @@ async fn export_with_protection_returns_kit_despite_damaged_file() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("alex"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &authority.proof_binding_id)
             .unwrap();
@@ -1356,6 +1368,8 @@ async fn test_full_recovery_bundle_recovers_existing_account_under_new_passkey()
     let (state, wallet_provider) = wallet_chain_test_state_with_observer(dir.path()).await;
     let app = gateway_router(state);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let original_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
             .unwrap();
@@ -1618,6 +1632,8 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
         wallet_chain_test_state_with_observer(original_dir.path()).await;
     let original_app = gateway_router(original_state);
     let original = passkey_authority_with_name(original_dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(original_dir.path());
     let original_principal = crate::auth::load_principal_for_proof_binding(
         original_dir.path(),
         &original.proof_binding_id,
@@ -1706,6 +1722,8 @@ async fn assert_fresh_machine_full_recovery(real_enrollment: bool) {
             "system_token": authority.system_token
         })
     };
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(fresh_dir.path());
     let replacement_principal = crate::auth::load_principal_for_proof_binding(
         fresh_dir.path(),
         replacement["proof_binding_id"].as_str().unwrap(),
@@ -1870,6 +1888,8 @@ async fn test_full_recovery_bundle_returns_committed_root_and_retries_wallet_res
     let dir = tempfile::tempdir().unwrap();
     let export_app = gateway_router(wallet_chain_test_state(dir.path()).await);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let original_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
             .unwrap();
@@ -2008,6 +2028,8 @@ async fn test_full_recovery_bundle_returns_tokens_when_outcome_audit_needs_retry
     let dir = tempfile::tempdir().unwrap();
     let export_app = gateway_router(wallet_chain_test_state(dir.path()).await);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let original_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
             .unwrap();
@@ -2330,6 +2352,8 @@ async fn test_full_recovery_bundle_sanitizes_malformed_wallet_restore_after_reas
     let dir = tempfile::tempdir().unwrap();
     let export_app = gateway_router(wallet_chain_test_state(dir.path()).await);
     let original = passkey_authority_with_name(dir.path(), Some("original"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let original_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &original.proof_binding_id)
             .unwrap();
@@ -2394,6 +2418,8 @@ async fn test_full_recovery_repeat_import_honours_v1_completed_outcome() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let owner_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
     let export =
@@ -2530,6 +2556,8 @@ async fn assert_owner_recovery_restores_same_home(
     }
     let app = gateway_router(wallet_test_state(dir.path()).await);
     let owner = passkey_authority_with_name(dir.path(), Some("owner"));
+    #[cfg(unix)]
+    crate::auth::archive_custody::unlock_fixture(dir.path());
     let owner_principal =
         crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
     // A real Home keeps the owner's (now lost) passkey in its identity store.

@@ -115,10 +115,15 @@ application encryption; file names and filesystem metadata stay readable.
 Runtime creates a person's data key during Profile setup or, if the key is missing,
 during Recovery Kit export. The person's recovery phrase protects that key.
 Runtime keeps an internal recovery record, including the
-phrase, encrypted in `ElastOS/System/Auth/auth-state.json`; the unencrypted
-archive key is in `recovery-archive.key` beside it. Before that protection exists,
+phrase, encrypted in `ElastOS/System/Auth/auth-state.json`; the archive key is
+wrapped as `recovery-archive.key.enc` beside it. The Home passphrase opens it
+and Runtime writes no readable copy. Before a person's data key exists,
 Assistant, direct messages, and People refuse saves. Documents, Library, and
 Home settings can instead write plain data.
+
+After an update, protected files stay closed until the owner sets a Home
+passphrase. Runtime then wraps the Home's existing `recovery-archive.key` and
+keeps only the wrapped file.
 
 After protection exists, Home encrypts a write only when the write goes through
 principal-root protection. Document titles and names in
@@ -151,15 +156,21 @@ System's **Download Recovery Kit** saves one recovery file for the signed-in
 person, with optional password protection. If you leave the password empty, Home
 writes plain JSON that includes Wallet private keys, the recovery phrase, and
 the Profile signing seed when a Profile is present. Use a strong password and
-keep the file offline. Its coverage is listed below. Keys are stored next to
-the data they protect, in the same Home data folder; the person's data key is
-in the Auth archive above. `wallet-key.hex` beside the Wallet service stays
-readable on disk.
+keep the file offline. The Auth archive holds the person's data key.
+
+The Wallet provider starts locked. It accepts a 32-byte storage key from
+Runtime through the private `unlock` request and clears the key on lock,
+shutdown or a new initialization. While locked, it can list accounts. Managed
+signing and recovery operations require an unlocked provider. The provider
+neither reads nor creates `wallet-key.hex`. Runtime keeps the storage key wrapped
+as `ElastOS/SystemServices/Wallet/wallet-key.enc` under the same Home passphrase.
+After an update, the first unlock wraps an existing `wallet-key.hex` and keeps
+only the wrapped file. Protect any other copy as a secret.
 
 | Data and storage path | Encrypted on disk? | Key location | Recovery Kit restores |
 |---|---|---|---|
 | Wallet sign-in authority: `ElastOS/System/Auth/wallet-signin.json` | Plain JSON | None | Wallet sign-in authority is cleared by account recovery; add the wallets again |
-| Home recovery authority: `ElastOS/System/Auth/auth-state.json` | Recovery material only; other auth state is plain | `recovery-archive.key` in the same Auth folder | Home recovery authority and data key (not passkeys or sessions) |
+| Home recovery authority: `ElastOS/System/Auth/auth-state.json` | Recovery material only; other auth state is plain | `recovery-archive.key.enc` in the same Auth folder | Home recovery authority and data key (not passkeys or sessions) |
 | Assistant conversations and drafts: `Users/<person>/.AppData/ElastOS/Assistant/workspace-v2.json` and legacy `workspace.json` | Yes; answers also appear in model run records | Person's data key | Data key; files separate |
 | Direct messages: `Users/<person>/.AppData/ElastOS/Chat/direct-messages.json` | Yes for a Chat service write. A copied plain file at this path stays plain, and Home still starts. | Person's data key | Data key; files separate |
 | Community history: `collaboration/default-conversation/history-v1.json` and plain message envelopes in `state-v1.json` | No | None | Omitted |
@@ -167,7 +178,7 @@ readable on disk.
 | Documents: `Users/<person>/Documents`; titles and file names in `ElastOS/Documents/<document>/document.json`; published bytes in `ipfs-repo` | Bodies Home writes after protection exists use principal-root protection; existing files stay plain if over 16 MiB or if the batch is over 64 files or 64 MiB until re-written; only plain files inside scanned roots for these reasons block Kit export; metadata and published bytes are plain | Person's data key for bodies | Data key; files separate |
 | Library files and records under `Users/<person>`; publication index under `ElastOS/SystemServices/Library`; published bytes in `ipfs-repo` | Private files and records Library writes after protection exists use principal-root protection; an earlier plain file stays plain if it is over 16 MiB, if its batch is over 64 files or 64 MiB, or if it is outside the migration folders; only plain files inside scanned roots block Kit export; files outside those roots remain unchecked and may stay plain; published bytes and shared index are plain | Person's data key for private files/records | Data key; files separate |
 | Notifications: `Local/Shared/System/Notifications` | No | None | Omitted |
-| Built-in Wallet: `ElastOS/SystemServices/Wallet/wallet-state.json` | Signing keys only; account and approval records are plain | Derived from nearby `wallet-key.hex` and the person's principal ID | Active built-in Wallet account keys at export; export a key before removing an account |
+| Built-in Wallet: `ElastOS/SystemServices/Wallet/wallet-state.json` | Signing keys only; account and approval records are plain | Derived in memory from the storage key supplied by Runtime and the person's principal ID | Active built-in Wallet account keys at export; export a key before removing an account |
 | Browser profile: `Users/<person>/BrowserProfiles/default/profile.ext4` | No | None | Omitted |
 | Model run records: `providers/model-provider/journal` | No; retains answers, events, and a hash of the input under its retention policy | None | Omitted |
 | Model provider credentials: `providers/model-provider/secrets` | No; files restricted to the host account | None | Omitted |
@@ -176,9 +187,11 @@ readable on disk.
 Community history, notifications, document metadata, and the Wallet file are
 shared Home files, outside each person's private folder.
 
-The Runtime account, software running as that host account, root, and the
-hosting operator can read stored data, Wallet keys, and recovery material at any
-time, including while Home is locked.
+The Runtime account, software running as that host account, root and the
+hosting operator can read files in the Home data folder even while Home is
+locked. This includes recovery material and, until the owner sets the Home
+passphrase, key files kept from an earlier version.
+An operator with access to process memory can also read keys during use.
 Passkeys and added wallets control sign-in; passkeys approve changes. An unlocked
 self-hosted Home trusts its owner and
 their host software. Protection against

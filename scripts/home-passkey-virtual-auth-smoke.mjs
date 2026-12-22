@@ -833,6 +833,24 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// A Home that restarts comes back locked, and an updated one still has to
+// set its passphrase. The published release has no Home lock and answers 404.
+async function openHomeKeys(page, token) {
+  const status = await browserApi(page, token, "/api/auth/home/lock-status");
+  if (status.status === 404) return;
+  assert(status.ok, "Home did not report its lock", status);
+  const setup = ["none", "legacy-plaintext"].includes(status.body?.kek_backend);
+  for (const action of setup ? ["wrap-keys", "unlock"] : status.body.locked ? ["unlock"] : []) {
+    const changed = await browserApi(page, token, `/api/auth/home/${action}`,
+      { method: "POST", body: { passphrase: "virtual passkey Home phrase" } });
+    assert(changed.ok, `Home refused ${action}`, { status: changed.status });
+  }
+  if (setup || status.body.locked) {
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await waitForSignedHome(page, 60_000);
+  }
+}
+
 async function browserApi(page, token, path, { method = "GET", body = null, timeoutMs = null } = {}) {
   return page.evaluate(async ({ token, path, method, body, timeoutMs }) => {
     const headers = { "x-elastos-home-token": token };
@@ -4478,6 +4496,7 @@ async function checkSystemUpdate(page, passkey) {
     same_passkey = Boolean(passkey.proof_binding_id) && current?.proof_binding_id === passkey.proof_binding_id;
     same_principal = Boolean(passkey.principal_id) && current?.principal_id === passkey.principal_id;
     assert(same_passkey && same_principal, "Home changed account: " + message);
+    await openHomeKeys(page, refreshed.homeToken);
     return refreshed.homeToken;
   };
   // The runner stopped Home, changed the installed release and started Home again:

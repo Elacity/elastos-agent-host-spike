@@ -2990,6 +2990,13 @@ mod stop_gate_tests {
 mod startup_wiring_tests {
     #[test]
     fn reserved_scheme_is_refused_before_it_is_interned() {
+        // Confined wallet tests intern "wallet" for the lifetime of the test process.
+        #[cfg(unix)]
+        if !crate::binaries::run_isolated(
+            "provider_install::startup_wiring_tests::reserved_scheme_is_refused_before_it_is_interned",
+        ) {
+            return;
+        }
         let error = super::claim_scheme_before_spawn("wallet").unwrap_err();
         assert!(
             error.to_string().contains("provider_scheme_reserved"),

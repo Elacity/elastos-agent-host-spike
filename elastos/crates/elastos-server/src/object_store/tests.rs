@@ -5,7 +5,7 @@ use std::fs;
 struct Fixture {
     home: tempfile::TempDir,
     protection: elastos_runtime::auth::PrincipalRootProtectionV1,
-    key: [u8; 32],
+    key: crate::auth::reads::RootDataKey,
     uri: String,
     path: std::path::PathBuf,
     auth_dir: std::path::PathBuf,
@@ -92,7 +92,12 @@ fn row_a_explicit_key_reads_and_writes_with_auth_inaccessible() {
     .unwrap();
     let store = fixture.store();
     assert_eq!(
-        store.open_protected().unwrap().read(&fixture.key).unwrap(),
+        store
+            .open_protected()
+            .unwrap()
+            .read(&fixture.key)
+            .unwrap()
+            .to_vec(),
         b"existing envelope"
     );
     assert_eq!(store.content_bound().unwrap(), 17);
@@ -103,8 +108,9 @@ fn row_a_explicit_key_reads_and_writes_with_auth_inaccessible() {
         .unwrap();
     let bytes = fs::read(&fixture.path).unwrap();
     assert_eq!(
-        auth::decrypt_principal_root_object_envelope_bytes(&fixture.key, &store.expected, &bytes)
-            .unwrap(),
+        auth::decrypt_protected_object(&fixture.key, &store.expected, &bytes)
+            .unwrap()
+            .as_slice(),
         b"store envelope"
     );
     fixture.assert_auth_blocked();
@@ -260,7 +266,12 @@ fn row_c_two_creates_keep_the_first_file() {
         .is_err());
     assert_eq!(fs::read(&fixture.path).unwrap(), first);
     assert_eq!(
-        store.open_protected().unwrap().read(&fixture.key).unwrap(),
+        store
+            .open_protected()
+            .unwrap()
+            .read(&fixture.key)
+            .unwrap()
+            .to_vec(),
         b"first"
     );
     {
@@ -289,7 +300,12 @@ fn legacy_plaintext_and_metadata_keep_the_existing_limits() {
     let sealed = fs::read(&fixture.path).unwrap();
     assert!(store.check_legacy_plaintext(&sealed).is_err());
     assert_eq!(
-        store.open_protected().unwrap().read(&fixture.key).unwrap(),
+        store
+            .open_protected()
+            .unwrap()
+            .read(&fixture.key)
+            .unwrap()
+            .to_vec(),
         bytes
     );
     let file = File::create(&fixture.path).unwrap();
@@ -420,7 +436,12 @@ fn row_reads_open_a_noncanonical_file_and_writes_refuse_it() {
     };
     assert_eq!(store.read_plaintext().unwrap(), bytes);
     assert_eq!(
-        store.open_protected().unwrap().read(&fixture.key).unwrap(),
+        store
+            .open_protected()
+            .unwrap()
+            .read(&fixture.key)
+            .unwrap()
+            .to_vec(),
         b"backup bytes"
     );
     assert!(store.content_bound().is_ok());
@@ -589,7 +610,8 @@ fn bounded_protected_read_caps_before_decrypt_and_after_growth() {
             .open_protected_bounded(cap)
             .unwrap()
             .read(&fixture.key)
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
         b"small authenticated document"
     );
     let held = store.open_protected_bounded(cap).unwrap();

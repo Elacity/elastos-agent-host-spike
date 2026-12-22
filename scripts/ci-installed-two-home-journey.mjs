@@ -4,6 +4,7 @@ import {createRequire} from 'node:module';
 import {writeFileSync, readFileSync, renameSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
+import {openInstalledHomeKeys} from './ci-installed-home-navigation.mjs';
 export function assertCommunityMessage(poll, id, text) {
   const message = poll.objects.find(row => row.message_id === id);
   assert(message && message.body === text && !message.from_current_session, 'Community exact text from the other Home');
@@ -100,7 +101,7 @@ async function run() {
       result.registration_http_status = registration.status();
       if (!registration.ok()) throw new Error('passkey registration HTTP '+registration.status()+' '+await registration.text());
       result.stage='home_ready_'+i;
-      await page.waitForFunction(()=>document.body.dataset.homeStatus==='ready'&&document.body.dataset.homeAuthority==='signed',null,{timeout:60000});
+      await openInstalledHomeKeys(page);
       async function app(target,query={}) {
         const launch=await page.evaluate(async ({target,query})=>{
           const {fetchJson}=await import('/home/shell-core.js?v=home-wallpaper-20261030b');
@@ -324,7 +325,7 @@ async function run() {
     await b.page.reload({waitUntil:'domcontentloaded'});
     await b.page.waitForFunction(()=>document.body.dataset.homeStatus==='ready'||document.querySelector('#home-unlock')?.hidden===false,null,{timeout:60000});
     if(await b.page.locator('#home-unlock-primary').isVisible()) await b.page.locator('#home-unlock-primary').click();
-    await b.page.waitForFunction(()=>document.body.dataset.homeStatus==='ready'&&document.body.dataset.homeAuthority==='signed',null,{timeout:60000});
+    await openInstalledHomeKeys(b.page,'Unlock Home');
     const restarted=await b.app('chat-room',{conversation_id:conversation.conversation_id});
     const recovered=await until('B receives after restart',async()=> (await api(restarted,path)).messages.find(m=>m.text===offlineText&&m.direction==='incoming'&&m.delivery_state==='received'));
     const settledAfterRestart=await until('A receipt settles after restart',async()=>{

@@ -135,7 +135,7 @@ storage and not app capsule storage:
 `localhost://ElastOS/SystemServices/Wallet/...`
 
 The current implementation stores linked-account metadata, default-account
-preferences, encrypted managed EVM wallet envelopes, pending SIWE proof
+preferences, encrypted built-in signing keys, pending SIWE proof
 challenges, and typed wallet approval requests in `wallet-state.json`. Account
 records and defaults are keyed by `principal_id`; proof challenges are
 short-lived, single-use, and bind the exact challenge resource.
@@ -144,11 +144,35 @@ intent and returns no signature. Runtime resolves and supplies the exact
 principal-owned account, chain namespace, intent, resource, reason, payload, and
 expiry before invoking the private adapter.
 
-Built-in wallet signing keys are provider-owned and encrypted at rest in
-`localhost://ElastOS/SystemServices/Wallet/wallet-state.json`. The nearby
-`wallet-key.hex` file is plain hex on disk and names the provider storage key.
-On macOS the
-localhost helper's Seatbelt allows `ElastOS` and then denies
+### Lock and unlock
+
+The provider starts locked. Each `init` clears the previous key before it
+loads `wallet-state.json`. Only the private `unlock` request from Runtime
+can supply the 32-byte storage key as 64 hex digits in `storage_key_hex`.
+The provider derives a separate encryption key for each principal. It neither
+reads nor creates `wallet-key.hex`. It keeps the storage key in memory until
+`lock`, `shutdown`, another unlock attempt or a new `init`.
+
+`status` reports `locked: true` and `managed_wallets_configured: false` while
+the key is absent. A successful unlock reverses both values. The
+`managed_account_count` field counts active built-in accounts in either state.
+While locked, account listings remain available and show `wallet_locked` for
+managed signing. Creating a built-in account, requesting approval for it,
+signing with it and importing or exporting recovery keys return
+`wallet_locked`. Runtime sends the private unlock request when the owner
+unlocks Home and the lock request when Home locks. It keeps the storage key
+wrapped in `ElastOS/SystemServices/Wallet/wallet-key.enc`.
+
+The provider verifies the stored recovery tag when present. For an older
+store without a tag, the key must decrypt an active managed secret. If all
+managed secrets are revoked, one of them can verify the key. Revoked accounts
+stay revoked. A store with neither a tag nor managed secrets accepts an initial
+key. Creating or importing a managed key saves a tag with the account.
+Revoking a managed account while unlocked also saves a missing tag.
+
+### Access to wallet files
+
+On macOS the localhost helper's Seatbelt allows `ElastOS` and then denies
 `ElastOS/SystemServices/Wallet`. macOS localhost start creates that directory when it is missing, at mode 0700, so the deny has a directory to name. Linux Landlock cannot exclude a child of a granted directory. The Linux localhost fence still includes that wallet
 directory because it grants `ElastOS`. The object helper's root is
 `ElastOS/System`, which does not include the wallet directory. On macOS the
@@ -171,14 +195,14 @@ included Profile and contacts, and exported built-in Wallet keys. User files and
 external-wallet links need separate backups. The Recovery Kit does not restore
 MetaMask, WalletConnect, Ledger, Essentials, or UniSat links. Their private
 keys stay in those wallets. Link them again, or restore `wallet-state.json` from
-a separate copy of the data folder. After Kit import, Home may write a new
-`wallet-key.hex`. A lone `wallet-state.json` from an older copy may not open
-managed accounts until you import the Recovery Kit again or export the affected
-Wallet recovery keys before removal.
-`elastos.wallet.recovery-key/v1` remains an advanced per-account escape hatch
-for one built-in wallet key. An old managed account whose key cannot decrypt on
-the current Runtime must remain fail-closed until a full bundle or that account's
-Wallet recovery key is imported or a replacement account is created.
+a separate copy of the data folder. To open the built-in accounts from
+that copy, Runtime also needs the matching storage key.
+
+An unlocked wallet can import an individual `elastos.wallet.recovery-key/v1`
+backup or create a replacement account if a signing key is damaged. If an
+older wallet has no recovery tag and every eligible secret is unreadable,
+the provider stays locked. Restore an intact backup with its matching storage
+key, or import previously exported keys into a fresh unlocked wallet.
 
 Future DID anchoring may publish recovery or credential metadata, but local
 Runtime state remains the operational source for current sessions. DID-backed

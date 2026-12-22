@@ -13,7 +13,7 @@ fn library(
 ) -> Result<Value, String> {
     request["op"] = json!(op);
     request["principal_id"] = json!(ctx.principal_id());
-    let response = crate::library::handle_object_provider_raw_request(dir, &request);
+    let response = crate::library::test_object_request(dir, &request);
     if response["status"] == "ok" {
         return Ok(response["data"].clone());
     }

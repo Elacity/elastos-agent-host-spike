@@ -96,6 +96,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
       } } },
       Date: class extends Date { static now() { return now; } }, crypto: webcrypto, Uint8Array, ArrayBuffer, TextEncoder, AbortController, AbortSignal, atob, btoa,
       setHomeAuthorityToken(value) {authorityToken=value||"";}, getHomeAuthorityToken() {return authorityToken;}, clearHomeAuthorityToken() {authorityToken="";},
+      async openHomeKeysForRecovery() { requests.push({ path: "home-keys" }); },
       async fetchJson(path, options = {}) {
         requests.push({ path, options });
         if (path.startsWith("/api/auth/owner-recovery/")) {
@@ -503,6 +504,10 @@ for (const stage of ["before-begin", "after-create"]) {
   assert.equal(f.requests.filter(r => r.path === "/api/auth/recovery/full-import").length, 3);
   assert.ok(f.requests.findIndex(r => r.path === "/api/auth/passkey/register/complete")
     < f.requests.findIndex(r => r.path === "/api/auth/recovery/full-import"));
+  // The new passkey signs the passphrase step, and the kit is stored after it.
+  const order = f.requests.map(r => r.path);
+  assert.ok(order.indexOf("/api/auth/passkey/register/complete") < order.indexOf("home-keys"));
+  assert.ok(order.indexOf("home-keys") < order.indexOf("/api/auth/recovery/full-import"));
 }
 {
   const f = fixture({ purpose: "recover" }), home = f.reload();
@@ -578,6 +583,7 @@ const section = (text, start, end) => {
     async refreshShellSummary() { return { signed_in: true }; }, homeSummarySignedIn: () => true,
     async fetchJson(path) { assert.equal(path, "/api/apps/home/runtime/ensure"); calls.push("ensure"); },
     hideHomeUnlock() { calls.push("hide"); }, startShellTimers() {}, startHomeCliMintWatch() {},
+    async offerHomeKeys() {},
     enterHostAuthGate() {}, currentSignedProfileDisplayName: () => "", hideHostBootMask() {},
     showHomeUnlock(callback) { unlock = callback; calls.push("unlock"); },
     profileReadinessActionTarget() { calls.push("readiness"); return "people"; },

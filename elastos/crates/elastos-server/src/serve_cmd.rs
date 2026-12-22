@@ -490,10 +490,10 @@ pub async fn run_serve(
             None
         };
 
-        let attach_secret = {
-            let mut buf = [0u8; 32];
-            getrandom::getrandom(&mut buf).expect("getrandom failed");
-            hex::encode(buf)
+        let mut attach_secret = {
+            let mut buf = zeroize::Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(&mut *buf).expect("getrandom failed");
+            zeroize::Zeroizing::new(hex::encode(buf.as_slice()))
         };
         let runtime_kind = std::env::var("ELASTOS_RUNTIME_KIND")
             .ok()
@@ -513,7 +513,7 @@ pub async fn run_serve(
                 "http://127.0.0.1:{}",
                 addr.rsplit(':').next().unwrap_or("3000")
             ),
-            attach_secret: attach_secret.clone(),
+            attach_secret: attach_secret.to_string(),
             pid: std::process::id(),
             runtime_kind: runtime_kind.clone(),
             binary_sha256,
@@ -572,7 +572,7 @@ pub async fn run_serve(
                 tls_config: None,
                 supervisor: sup,
                 ready_tx: None,
-                attach_secret: Some(attach_secret),
+                attach_secret: Some(std::mem::take(&mut *attach_secret)),
                 host_helpers: infra.host_helpers,
                 agents_only: false,
                 listener: None,

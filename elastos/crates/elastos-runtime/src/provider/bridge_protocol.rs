@@ -6,6 +6,43 @@ use super::registry::ProviderError;
 
 // === Wire protocol types (mirror capsules/localhost-provider/src/main.rs) ===
 
+/// Only a successful shared file lock can construct a content guard.
+#[cfg(unix)]
+pub struct LifecycleReader(std::fs::File);
+
+#[cfg(unix)]
+impl LifecycleReader {
+    pub fn try_shared(file: std::fs::File) -> std::io::Result<Self> {
+        file.try_lock_shared()?;
+        Ok(Self(file))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LifecycleReader {
+    fn drop(&mut self) {
+        // Release even if another process inherited the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Metadata carries no content authority. Content holds both applicable
+/// lifecycle locks until the helper replies or the transport closes.
+#[cfg(unix)]
+pub enum ObjectLifecycle {
+    Metadata,
+    Content {
+        local: LifecycleReader,
+        parent: Option<LifecycleReader>,
+    },
+}
+
+#[cfg(unix)]
+pub struct ObjectLine {
+    pub wire: Box<dyn std::ops::Deref<Target = String> + Send>,
+    pub lifecycle: ObjectLifecycle,
+}
+
 /// Request from runtime to provider capsule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]

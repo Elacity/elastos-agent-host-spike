@@ -1,3 +1,4 @@
+import { openHomeKeysForRecovery } from "./home-keys.js";
 import { createHomeWalletSignin } from "./wallet-signin-view.mjs?v=wallet-signin-2";
 import {
   clearHomeAuthorityToken,
@@ -1093,6 +1094,7 @@ async function completeEnrollmentRecovery() {
   const headers = { "x-elastos-home-token": recoverySession.home_token };
   const selectedKit = recoveryKit;
   const password = recoveryPassword?.value || "";
+  await openHomeKeysForRecovery();
   const status = await fetchJson("/api/auth/recovery/status", { headers });
   const request = {
     schema: "elastos.full-recovery-bundle.import.request/v1",

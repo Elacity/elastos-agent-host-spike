@@ -129,7 +129,10 @@ pub(super) fn init_provider(dir: &Path) -> WalletProvider {
         }),
     );
     match response {
-        Response::Ok { .. } => provider,
+        Response::Ok { .. } => {
+            unlock_fixture(&mut provider);
+            provider
+        }
         other => panic!("expected init ok, got {other:?}"),
     }
 }
