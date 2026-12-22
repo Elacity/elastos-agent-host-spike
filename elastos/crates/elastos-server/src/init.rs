@@ -268,6 +268,10 @@ fn has_wasm_target(sysroot: Option<&str>) -> bool {
 }
 
 fn bus2_lock_text(name: &str) -> anyhow::Result<String> {
+    lock_text_from(BUS_V2_LOCK_TEMPLATE, name)
+}
+
+fn lock_text_from(pinned_lock: &str, name: &str) -> anyhow::Result<String> {
     let root = "\nname = \"elastos-bus-v2-conformance\"\n";
     // The app library's two crates come from lib/, so they have no source here.
     let alone = "version = \"0.1.0\"\ndependencies = [\n \"wit-bindgen\",\n]\n";
@@ -277,10 +281,10 @@ fn bus2_lock_text(name: &str) -> anyhow::Result<String> {
          dependencies = [\n \"elastos-frame-rules\",\n]\n\n\
          [[package]]\nname = \"elastos-frame-rules\"\nversion = \"0.1.0\"\n";
     let entry = format!("{root}{alone}");
-    if BUS_V2_LOCK_TEMPLATE.matches(&entry).count() != 1 {
+    if pinned_lock.matches(root).count() != 1 || pinned_lock.matches(&entry).count() != 1 {
         anyhow::bail!("Bus v2 Cargo.lock template must contain the conformance package once");
     }
-    let template = &BUS_V2_LOCK_TEMPLATE.replace(&entry, &format!("{root}{with_library}"));
+    let template = &pinned_lock.replace(&entry, &format!("{root}{with_library}"));
     let pinned = format!("\nname = \"{name}\"\n");
     // Reserve the template root, the guest's bindings and any package
     // with the generated app's exact name and version.
@@ -805,6 +809,18 @@ mod tests {
                 packages.insert(root + 1 + at, package.clone());
             }
             assert_eq!(toml::from_str::<toml::Value>(&lock).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn the_lock_template_names_the_conformance_package_exactly_once() {
+        assert!(lock_text_from(BUS_V2_LOCK_TEMPLATE, "hello").is_ok());
+        let package = "\n[[package]]\nname = \"elastos-bus-v2-conformance\"\nversion = \"0.2.0\"\n";
+        let twice = format!("{BUS_V2_LOCK_TEMPLATE}{package}");
+        let never = BUS_V2_LOCK_TEMPLATE.replace("elastos-bus-v2-conformance", "other");
+        for template in [&twice, &never] {
+            let error = lock_text_from(template, "hello").unwrap_err().to_string();
+            assert!(error.contains("must contain the conformance package once"));
         }
     }
 
