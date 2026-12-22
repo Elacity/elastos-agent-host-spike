@@ -145,6 +145,8 @@ else:
     if (mode != "constant" and lib.read_text() == '"Ttarter"') or (mode == "drift" and stray):
         cid = other
     out.mkdir()
+    if mode == "host-path":
+        cid += str(src)
     if mode == "empty-folder":
         (out / "src").mkdir()
     (out / "capsule.json").write_text(json.dumps({"entrypoint": "guest.component.wasm"}))
@@ -165,7 +167,7 @@ else:
         faults = [f"{fault}-{name}" for fault in ("accept", "leave", "blame")
                   for name in ("no-lockfile", "symlink", "unpinned-image", "no-engine", "tampered-crate",
                                "no-library", "changed-library")]
-        for mode in ("stage", "constant", "drift", "empty-folder", *faults, "success"):
+        for mode in ("stage", "constant", "drift", "empty-folder", "host-path", *faults, "success"):
             output.write_text("receipt of an older run")
             (self.root / "mode").write_text(mode)
             calls = self.root / "calls"
@@ -212,7 +214,17 @@ else:
         self.assertIn("(receipt from a Mac Studio, not a live build)", result.stdout)
         self.assertIn("(built by this job)", result.stdout)
 
-        live = dict(receipt, github_run="77")
+        # Two live halves must also name one commit.
+        for args in (("init", "-q"), ("commit", "-q", "--allow-empty", "-m", "one")):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", self.root, *args], check=True)
+        head = subprocess.check_output(["git", "-C", self.root, "rev-parse", "HEAD"], text=True).strip()
+        live = dict(receipt, github_run="77", commit=head)
+        for commit in ("0" * 40, "", None):
+            with self.subTest(commit=commit):
+                result = against(dict(live, commit=commit), intel, "77")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("was built from commit", result.stderr)
+                self.assertEqual(calls.read_text(), "")
         for host in (intel, apple):
             result = against(live, host, "77")
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -252,7 +264,7 @@ else:
 
         # A receipt that cannot count is refused before anything is built.
         without = [({k: v for k, v in other.items() if k != field}, f"without {field}")
-                   for field in other if field != "github_run"]
+                   for field in other if field not in ("github_run", "commit")]
         relabelled = [(dict(other, host_os=system, host_arch=arch), f"from {system} {arch}")
                       for system, arch in (linux, ("linux", "arm64"), intel, ("windows", "x86_64"))]
         bad_cids = [(dict(other, bundle_cid=cid), f"cid {cid}")

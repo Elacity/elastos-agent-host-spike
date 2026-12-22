@@ -18,6 +18,9 @@ import sys
 
 SOURCE_LIST = "elastos/crates/elastos-server/src/build_cmd/source_digest.rs"
 WORKFLOW = ".github/workflows/ci.yml"
+# Most changes touch main.rs, so only the parts that start a capsule build count.
+MAIN = "elastos/crates/elastos-server/src/main.rs"
+BUILD_COMMAND = re.compile(r"build_cmd|BuildCapsule|CapsuleSubcommand|capsule_build")
 PREFIXES = (
     "elastos/crates/elastos-server/src/build_cmd/",
     "elastos/crates/elastos-bundle-identity/",
@@ -25,6 +28,9 @@ PREFIXES = (
     "tools/capsule-builder/",
 )
 FILES = frozenset({
+    # How the program that runs the build is itself compiled.
+    "elastos/.cargo/config.toml",
+    "elastos/crates/elastos-server/Cargo.toml",
     # elastos init writes the starter app from these.
     "elastos/crates/elastos-server/src/init.rs",
     "elastos/tests/fixtures/components/bus-v2/Cargo.lock",
@@ -51,6 +57,15 @@ def cc2_jobs(workflow):
     return re.findall(r"(?ms)^  cc2-[\w-]+:\n.*?(?=^  \S|\Z)", workflow)
 
 
+def build_commands(main):
+    """main.rs around each line that names the build command: a few lines on both sides."""
+    lines = main.splitlines()
+    near = {n for hit, line in enumerate(lines) if BUILD_COMMAND.search(line) for n in range(hit - 5, hit + 6)}
+    if not near:
+        raise ValueError("main.rs names no build command")
+    return [line for n, line in enumerate(lines) if n in near]
+
+
 def decide(environ, cwd=None):
     """(run, reason). Anything that cannot be read runs the job."""
     try:
@@ -66,6 +81,8 @@ def decide(environ, cwd=None):
                      if path in inputs or path in FILES or path.startswith(PREFIXES))
         if WORKFLOW in changed and cc2_jobs(show(base, WORKFLOW)) != cc2_jobs(show(head, WORKFLOW)):
             hit.append(f"{WORKFLOW} (a cc2 job)")
+        if MAIN in changed and build_commands(show(base, MAIN)) != build_commands(show(head, MAIN)):
+            hit.append(f"{MAIN} (the build command)")
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
         return True, f"the change could not be read ({type(error).__name__})"
     if not changed:

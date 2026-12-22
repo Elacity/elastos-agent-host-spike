@@ -81,6 +81,10 @@ def load_other_half(path, inputs, host):
         run = os.environ.get("GITHUB_RUN_ID")
         require(run and receipt.get("github_run") == run,
                 f"the other live half must come from this CI run ({run}), not {receipt.get('github_run')!r}")
+        # A manual run can name a branch that moves between the two jobs.
+        commit = checkout_commit()
+        require(commit and receipt.get("commit") == commit,
+                f"the other live half was built from commit {receipt.get('commit')!r}, this one from {commit!r}")
         refuse_changed(inputs, receipt, "the two live halves were built from different inputs.", "")
         validate(receipt)
         return receipt
@@ -94,6 +98,13 @@ def load_other_half(path, inputs, host):
                 file.write(f"**CC-2 warning:** {OLDER}. This is the record for Apple chips. For the newest "
                            f"build code, macOS is proven live on Intel only.\n\n```text\n{REMAKE}\n```\n")
     return receipt
+
+
+def checkout_commit():
+    """The commit checked out here, or nothing for a copy without its history."""
+    found = subprocess.run(["git", "-C", REPO, "rev-parse", "--verify", "HEAD"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+    return found.stdout.strip() if found.returncode == 0 else ""
 
 
 def pinned_inputs():
@@ -252,7 +263,8 @@ def build(args, temp):
         # What the program says it used, not what this checkout says it should use.
         for key in ("builder_image", "wasm_std_tree_sha256", "builder_source_sha256"):
             require(result.get(key) == inputs[key], f"elastos used {key} {result.get(key)}, not {inputs[key]}")
-        receipt = dict(host_os=host[0], host_arch=host[1], github_run=os.environ.get("GITHUB_RUN_ID", ""), **inputs,
+        receipt = dict(host_os=host[0], host_arch=host[1], github_run=os.environ.get("GITHUB_RUN_ID", ""),
+                       commit=checkout_commit(), **inputs,
                        bundle_cid=result["bundle_cid"], component_sha256=result["component_sha256"])
         validate(receipt)
         manifest = json.loads((out / "capsule.json").read_bytes())
@@ -264,7 +276,12 @@ def build(args, temp):
         expected.update(p.as_posix() for name in list(expected) for p in Path(name).parents if p.name)
         found = {p.relative_to(out).as_posix() for p in out.rglob("*")}
         require(found == expected, f"unexpected bundle contents: {found ^ expected}")
-        digest = hashlib.sha256((out / entry).read_bytes()).hexdigest()
+        component = (out / entry).read_bytes()
+        # elastos scans for these itself. Look again, so that dropping its scan is noticed.
+        for place in (temp, Path.home(), REPO):
+            for name in {str(place), str(place.resolve())} - {"/"}:
+                require(name.encode() not in component, f"the component names a folder of this machine: {name}")
+        digest = hashlib.sha256(component).hexdigest()
         require(digest == receipt["component_sha256"], "component_sha256 differs from bundle bytes")
         staged = run("stage-bundle", out)["cid"]
         require(staged == receipt["bundle_cid"], f"stage-bundle: {staged} != {receipt['bundle_cid']}")

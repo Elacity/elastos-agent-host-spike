@@ -27,6 +27,9 @@ fixture_git = load("fixture_git_env", Path(__file__).with_name("fixture-git-env.
 JOBS = "jobs:\n  lint:\n    steps: old\n\n  cc2-repro-macos:\n    steps: old\n\n  test-elastos:\n    steps: old\n"
 
 
+MAIN = "fn other() {}\n" + "\n" * 20 + "    Build(options) => {\n        build_cmd::run_with_options(options)?;\n    }\n"
+
+
 def source_list(*paths):
     return "const SOURCES: &[(&str, &[u8])] = sources![\n" + "".join(f'    "{path}",\n' for path in paths) + "];\n"
 
@@ -41,7 +44,7 @@ class Rule(unittest.TestCase):
         self.env = fixture_git.fixture_git_env(self.root, {key: "fixture" for key in fixture_git.IDENTITY})
         self.git("init", "-q", "-b", "main")
         self.base = self.commit({
-            "README.md": "note\n", RULE: (REPO / RULE).read_text(), rule.WORKFLOW: JOBS,
+            "README.md": "note\n", RULE: (REPO / RULE).read_text(), rule.WORKFLOW: JOBS, rule.MAIN: MAIN,
             rule.SOURCE_LIST: source_list("elastos/Cargo.lock", "elastos/old.rs")})
 
     def git(self, *args):
@@ -66,7 +69,7 @@ class Rule(unittest.TestCase):
 
     def test_an_unrelated_change_skips(self):
         self.assertFalse(self.decide(self.change({
-            "README.md": "changed\n", "elastos/crates/elastos-server/src/main.rs": "",
+            "README.md": "changed\n", rule.MAIN: MAIN.replace("fn other() {}", "fn other() { new() }"),
             "tools/capsule-builder-extra/x": "", "elastos/Cargo.lock.bak": ""})))
 
     def test_every_input_runs(self):
@@ -92,6 +95,17 @@ class Rule(unittest.TestCase):
         self.assertFalse(self.decide(self.change({rule.WORKFLOW: JOBS.replace("lint:\n    steps: old", "lint:\n    steps: new")})))
         self.assertTrue(self.decide(self.change({rule.WORKFLOW: JOBS.replace("macos:\n    steps: old", "macos:\n    steps: new")})))
         self.assertEqual(len(rule.cc2_jobs(WORKFLOW)), 3)
+
+    def test_main_is_an_input_only_around_the_build_command(self):
+        for old, new in (("run_with_options(options)?", "run_with_options(other)?"), ("    }\n", "    _ => {}\n    }\n"),
+                         ("build_cmd", "elsewhere")):
+            self.assertIn(old, MAIN)
+            self.assertTrue(self.decide(self.change({rule.MAIN: MAIN.replace(old, new)})), new)
+        real = (REPO / rule.MAIN).read_text()
+        around = "\n".join(rule.build_commands(real))
+        for line in ("build_cmd::run_with_options(options)?;", "build_cmd::run(dir)?;", "Build(build_cmd::BuildOptions),"):
+            self.assertIn(line, around)
+        self.assertLess(len(around), len(real) / 5)
 
     def test_anything_unreadable_runs(self):
         notes = self.change({"README.md": "changed\n"})
