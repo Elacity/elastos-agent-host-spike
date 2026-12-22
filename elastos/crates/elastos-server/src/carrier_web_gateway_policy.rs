@@ -124,16 +124,10 @@ impl std::fmt::Display for TooManyGateways {
     }
 }
 
-/// The list with the gateways of Home's trusted sources added, for each
-/// host the owner allows. `None` when it would not change. A gateway answers
-/// for its source's publisher, so an entry names that identity.
+/// Every gateway of Home's trusted sources that Home can sign. One is left out
+/// when its source does not say which publisher answers there.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn with_trusted_gateways(
-    data_dir: &Path,
-    allows: impl Fn(&str) -> bool,
-) -> Result<Option<Vec<u8>>> {
-    let mut section = load_section(data_dir)?.unwrap_or_default();
-    let before = serde_json::to_vec(&section)?;
+fn trusted_gateways(data_dir: &Path) -> Result<Vec<(RawEntry, AllowlistEntry)>> {
     let mut trusted = Vec::new();
     for source in crate::sources::load_trusted_sources(data_dir)?.sources {
         let Ok(publisher) = source.publisher_node_id.parse::<iroh::PublicKey>() else {
@@ -151,6 +145,26 @@ pub(crate) fn with_trusted_gateways(
             }
         }
     }
+    Ok(trusted)
+}
+
+/// Whether allowing this host gives Home a publisher's gateway to use.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn can_sign_host(data_dir: &Path, host: &str) -> bool {
+    trusted_gateways(data_dir).is_ok_and(|trusted| trusted.iter().any(|(_, e)| e.host == host))
+}
+
+/// The list with the gateways of Home's trusted sources added, for each
+/// host the owner allows. `None` when it would not change. A gateway answers
+/// for its source's publisher, so an entry names that identity.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn with_trusted_gateways(
+    data_dir: &Path,
+    allows: impl Fn(&str) -> bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut section = load_section(data_dir)?.unwrap_or_default();
+    let before = serde_json::to_vec(&section)?;
+    let trusted = trusted_gateways(data_dir)?;
     // Home can sign a plain entry again later. One with pins or peers is kept.
     let plain = |raw: &RawEntry| raw.spki_sha256_pins.is_none() && raw.peer_dids.is_empty();
     for (raw, entry) in &trusted {

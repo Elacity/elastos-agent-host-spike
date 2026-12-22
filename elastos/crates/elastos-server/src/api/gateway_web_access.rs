@@ -1,8 +1,8 @@
 //! What an app still needs from the owner's web access list, the button that
 //! allows it, and the one notice for a Home that was updated.
 use super::*;
-use crate::carrier::web_gateway_policy::TooManyGateways;
-use crate::carrier_www::{allow_hosts_if, allows_host, was_saved, InvalidPolicy};
+use crate::carrier::web_gateway_policy::{can_sign_host, TooManyGateways};
+use crate::carrier_www::{allow_hosts_if, allows_host, can_list, was_saved, InvalidPolicy};
 use crate::chain_web_access::ADDRESSES_OP;
 
 const OPERATION: &str = "web-access.allow";
@@ -71,12 +71,9 @@ async fn needs(state: &GatewayState, app: &str) -> Vec<Need> {
         }
         // A publisher is asked only when the copy that Home knows stopped
         // answering, so its address is named once Home refused it.
-        let refused = crate::carrier_www::recent_refusals(home);
-        let sources = crate::sources::load_trusted_sources(home).map(|config| config.sources);
-        for source in sources.unwrap_or_default() {
-            for gateway in crate::sources::normalize_gateways(&source.gateways) {
-                let host = host(&gateway).filter(|host| refused.iter().any(|(h, ..)| h == host));
-                add(host, "apps", None);
+        for (host, ..) in crate::carrier_www::recent_refusals(home) {
+            if can_sign_host(home, &host) {
+                add(Some(host), "apps", None);
             }
         }
     }
@@ -91,6 +88,18 @@ pub(super) async fn asked_in_apps(state: &GatewayState) -> Vec<String> {
     // A publisher's address is Home's own need: its refusal stays in Inbox.
     let hosts = asked.into_iter().filter(|need| need.purpose != "apps");
     hosts.map(|need| need.host).collect()
+}
+
+/// The publisher's address that Home was refused and that no owner's yes can
+/// repair: its entry here does not say who answers there.
+pub(super) fn incomplete_publisher(home: &FsPath, host: &str) -> bool {
+    let sources = crate::sources::load_trusted_sources(home).map(|config| config.sources);
+    let mut gateways = sources
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|s| s.gateways);
+    let named = |url: String| url::Url::parse(&url).is_ok_and(|url| url.host_str() == Some(host));
+    gateways.any(named) && !can_sign_host(home, host)
 }
 
 fn is_owner(home: &FsPath, context: &HomeLaunchTokenContext) -> bool {
@@ -125,6 +134,9 @@ async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow)
     if owner_page().is_none() || allow.hosts.is_empty() || !allow.hosts.iter().all(named) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if !allow.hosts.iter().all(|host| can_list(host)) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let intent = serde_json::json!({"hosts": allow.hosts});
     let saved = allow_hosts_if(home, allow.hosts.clone(), || {
         let Some(launch) = owner_page() else {
@@ -140,7 +152,8 @@ async fn allow(state: GatewayState, headers: HeaderMap, app: &str, allow: Allow)
     match saved {
         Ok(Some(_)) => Json(serde_json::json!({"allowed": allow.hosts})).into_response(),
         Ok(None) => StatusCode::FORBIDDEN.into_response(),
-        Err(error) if error.is::<InvalidPolicy>() => StatusCode::BAD_REQUEST.into_response(),
+        // Every host fits on the list, so it is the list that has no room.
+        Err(error) if error.is::<InvalidPolicy>() => StatusCode::CONFLICT.into_response(),
         Err(error) if error.is::<TooManyGateways>() => {
             StatusCode::UNPROCESSABLE_ENTITY.into_response()
         }

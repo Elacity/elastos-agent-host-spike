@@ -717,6 +717,7 @@ fn test_market_catalog_reads_each_price_in_its_own_scale() {
 }
 
 /// What the directory test server does with one accepted connection.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 enum DirectoryReply {
     /// Accept and never answer: the request times out, as the first catalog
     /// read after a page load did on the installed Home (R49).
@@ -727,6 +728,7 @@ enum DirectoryReply {
 
 /// A local GraphQL endpoint answering each accepted connection in turn, and
 /// how many connections it accepted.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn spawn_directory_server(
     replies: Vec<DirectoryReply>,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -778,6 +780,7 @@ async fn spawn_directory_server(
     (format!("http://{addr}/graphql"), accepted)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn short_directory_timeouts() -> OnchainDirectoryTimeouts {
     OnchainDirectoryTimeouts {
         connect: std::time::Duration::from_millis(250),
@@ -785,14 +788,15 @@ fn short_directory_timeouts() -> OnchainDirectoryTimeouts {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const DIRECTORY_CATALOG_ANSWER: &str = r#"{"data":{"result":{"total":0,"data":[]}}}"#;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn approved_market_directory() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     MARKET_DIRECTORY
         .store_policy(dir.path(), "principal-directory-test", 1)
         .unwrap();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     crate::carrier_www::set_policy(dir.path(), true, Some(vec!["127.0.0.1".into()])).unwrap();
     dir
 }
@@ -880,6 +884,7 @@ async fn test_directory_needs_its_address_on_the_web_access_list() {
 /// R49: a read whose first request dies in transport -- here it times out,
 /// as the first catalog read after a page load did -- is asked once more with
 /// a fresh client, and the second answer is the catalog.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn test_directory_retries_once_after_a_transport_error() {
     let (endpoint, accepted) = spawn_directory_server(vec![
@@ -898,6 +903,7 @@ async fn test_directory_retries_once_after_a_transport_error() {
 /// R49: two transport failures in a row are the catalog's existing
 /// unavailable answer -- no items, a note, and no approval asked for -- and
 /// never a third request. A connection refused is a transport error too.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn test_directory_is_unavailable_after_two_transport_errors() {
     let (endpoint, accepted) =
@@ -936,6 +942,7 @@ async fn test_directory_is_unavailable_after_two_transport_errors() {
 
 /// R49: an HTTP answer is an answer. A 4xx or 5xx is reported as it came,
 /// never asked again.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn test_directory_does_not_retry_an_http_error_status() {
     for status in [422u16, 503] {

@@ -208,21 +208,24 @@ fn replay_config(config: &serde_json::Value) -> serde_json::Value {
 
 #[cfg(test)]
 thread_local! {
-    static SLOW_CHOICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HELD_POINT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(not(test))]
-async fn slow_choice() {}
+async fn hold_at(_point: u8) {}
 
-/// Test seam: an armed choice is held up, so that others can overtake it.
+/// Test seam: `replace_now` is held up at the armed point, so that other
+/// callers can overtake it there.
 #[cfg(test)]
-async fn slow_choice() {
-    if SLOW_CHOICE.with(|slot| slot.replace(false)) {
+async fn hold_at(point: u8) {
+    if HELD_POINT.with(|slot| slot.get()) == point {
+        HELD_POINT.with(|slot| slot.set(0));
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
-/// The next `replace_now` is held up while it chooses the helper to stop.
+/// Holds up the next `replace_now`: 1 before it has the lock, 2 while no
+/// helper runs.
 #[cfg(all(
     test,
     not(elastos_unsupported_os_check),
@@ -234,8 +237,8 @@ async fn slow_choice() {
         )
     )
 ))]
-pub(super) fn arm_slow_choice() {
-    SLOW_CHOICE.with(|slot| slot.set(true));
+pub(super) fn arm_hold(point: u8) {
+    HELD_POINT.with(|slot| slot.set(point));
 }
 
 /// The next Init the helper accepts meets a restart before it is recorded.
@@ -559,22 +562,21 @@ impl ChainResolver {
     /// Ends every open chain request at once by replacing the helper that
     /// holds it. Callers that meet here share one restart.
     pub(super) async fn replace_now(&self, host: &ProviderBridge) -> Result<(), BridgeError> {
-        // Choose and kill under the lock: a helper that another caller has just
-        // started must not be killed by one who then skips the restart.
-        let lock = self.restart.lock().await;
         let seen = self.generation();
-        slow_choice().await;
+        hold_at(1).await;
+        // One lock from here until the new helper runs: a request that comes
+        // meanwhile waits for it, and nobody stops a helper started since.
+        let _lock = self.restart.lock().await;
+        if self.off.load(Ordering::Acquire) || self.generation() != seen {
+            return Ok(());
+        }
         let live = self.live();
         live.as_deref()
             .unwrap_or(host)
             .abandon_child_for_restart()
             .await;
-        drop(lock);
+        hold_at(2).await;
         let prepared = super::os_entry::prepare_executable(&self.inputs.binary).await;
-        let _lock = self.restart.lock().await;
-        if self.off.load(Ordering::Acquire) || self.generation() != seen {
-            return Ok(());
-        }
         self.restart_once(host, prepared).await
     }
 
@@ -1242,7 +1244,7 @@ mod tests {
             assert_eq!(after["data"]["networks"][0]["id"], "slow", "{after}");
             // One caller is held up while it chooses, and another withdraws
             // meanwhile. The helper that is running afterwards must answer.
-            super::super::arm_slow_choice();
+            super::super::arm_hold(1);
             let (held_up, other) = tokio::join!(
                 started.bridge.end_chain_requests(),
                 started.bridge.end_chain_requests()
@@ -1251,6 +1253,15 @@ mod tests {
             other.unwrap();
             let after = networks(&started.bridge).await.unwrap();
             assert_eq!(after["status"], "ok", "{after}");
+            // A request that comes while no helper runs waits for the new one.
+            super::super::arm_hold(2);
+            let late = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                networks(&started.bridge).await
+            };
+            let (ended, answer) = tokio::join!(started.bridge.end_chain_requests(), late);
+            ended.unwrap();
+            assert_eq!(answer.unwrap()["status"], "ok");
             assert_eq!(started.bridge.chain_addresses(None).len(), 1);
             started.bridge.shutdown().await.unwrap();
         }

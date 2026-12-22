@@ -181,6 +181,16 @@ pub(crate) fn allows_host(home: &Path, host: &str) -> bool {
         .is_some_and(|p| p.enabled && p.allowed_hosts.as_ref().is_none_or(listed))
 }
 
+/// Whether the list can hold this host at all. It holds names, no `[::1]`.
+pub(crate) fn can_list(host: &str) -> bool {
+    let mut one = Policy {
+        schema: SCHEMA.into(),
+        enabled: true,
+        allowed_hosts: Some(vec![host.into()]),
+    };
+    one.normalize().is_ok()
+}
+
 /// Whether this Home ever saved the owner's choice, readable or not.
 pub(crate) fn was_saved(home: &Path) -> bool {
     fs::symlink_metadata(home.join("carrier").join(FILE)).is_ok()

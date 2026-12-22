@@ -112,10 +112,11 @@ test("a full list is named, instead of asking for the passkey again", () => {
     };
     assert.equal(answer(200), "");
     assert.equal(answer(422), "Home can use 16 publisher addresses. Remove one first, in System > Models > Web access.");
-    assert.match(answer(409), /^Nothing was changed/, "only Home's yes to every address counts");
-    assert.match(answer(400), /holds up to 64 addresses, each by its name\. Remove one in System > Models > Web access/);
+    assert.match(answer(400), /not an address with brackets or colons\. Nothing was changed/);
+    assert.doesNotMatch(answer(400), /Remove one/);
+    assert.match(answer(409), /list of allowed addresses is full\. Remove one in System > Models > Web access/);
     assert.match(answer(403), /^Nothing was changed/);
-    assert.doesNotMatch(answer(400), /passkey/);
+    assert.doesNotMatch(answer(409), /passkey/);
   }
 });
 

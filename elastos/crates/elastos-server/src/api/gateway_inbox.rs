@@ -132,6 +132,7 @@ pub(super) async fn append_inbox_requests(
                 notifications.entries.push(card);
             }
             let mut refusals = crate::carrier_www::recent_refusals(&state.data_dir);
+            let home = &state.data_dir;
             // What an owner has allowed since is not waiting for anybody.
             refusals.retain(|(host, ..)| !crate::carrier_www::allows_host(&state.data_dir, host));
             if !refusals.is_empty() {
@@ -150,12 +151,17 @@ pub(super) async fn append_inbox_requests(
                         format!("The www policy is unavailable. Home blocked {host}.")
                     }
                 };
+                let body = if super::gateway_web_access::incomplete_publisher(home, &host) {
+                    format!("Home cannot get apps from {host}, because its entry for this publisher is incomplete. Add the publisher again on the computer that runs Home.")
+                } else {
+                    format!("{why} Open System > Models > Web access.")
+                };
                 notifications.entries.push(HomeNotificationEntrySummary {
                     id: format!("www:{reason:?}:{host}:{created_at}"),
                     source_app: "system".into(),
                     kind: "carrier_www_refusal".into(),
                     title: "Web access refused".into(),
-                    body: format!("{why} Open System > Models > Web access."),
+                    body,
                     severity: "info".into(),
                     read: true,
                     created_at,

@@ -2,19 +2,21 @@
 // addresses; this page only puts them in a sentence and carries the owner's yes.
 const PATH = "/api/apps/marketplace/web-access";
 
-const LIST_FULL = "Home could not add this. The list holds up to 64 addresses, each by its name. Remove one in System > Models > Web access, then try again.";
+const LIST_FULL = "The list of allowed addresses is full. Remove one in System > Models > Web access, then try again.";
+const NOT_A_NAME = "Home can allow names like example.com, but not an address with brackets or colons. Nothing was changed.";
 const PUBLISHERS_FULL = "Home can use 16 publisher addresses. Remove one first, in System > Models > Web access.";
 
 /// What to say when an address was not added.
 export function notAllowedText(error) {
-  return [LIST_FULL, PUBLISHERS_FULL].includes(error?.message)
+  return [LIST_FULL, NOT_A_NAME, PUBLISHERS_FULL].includes(error?.message)
     ? error.message
     : "Nothing was changed. Confirm with an owner's passkey to allow this.";
 }
 
 /// Throws unless Home now allows every address that was asked for.
 export function requireSaved(response) {
-  if (response.status === 400) throw new Error(LIST_FULL);
+  if (response.status === 400) throw new Error(NOT_A_NAME);
+  if (response.status === 409) throw new Error(LIST_FULL);
   if (response.status === 422) throw new Error(PUBLISHERS_FULL);
   if (!response.ok) throw new Error("not saved");
 }

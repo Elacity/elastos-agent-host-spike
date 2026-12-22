@@ -21425,16 +21425,38 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     assert_ne!(market["needs"][0]["host"], PRICES);
     // A publisher's address is asked for only after Home refused it.
     const PUBLISHER: &str = "publisher.example";
+    const INCOMPLETE: &str = "incomplete.example";
+    elastos_identity::load_or_create_did(home)?;
+    let node = iroh::SecretKey::from_bytes(&[46; 32]).public().to_string();
     let mut trusted = crate::sources::TrustedSourcesConfig::empty();
-    trusted.sources.push(serde_json::from_value(
-        json!({"name":"Test","gateways":[format!("https://{PUBLISHER}/")]}),
-    )?);
+    for (name, host, node) in [
+        ("Whole", PUBLISHER, node.as_str()),
+        ("Part", INCOMPLETE, ""),
+    ] {
+        trusted.sources.push(serde_json::from_value(json!({
+            "name":name, "gateways":[format!("https://{host}/")], "publisher_node_id":node
+        }))?);
+    }
     crate::sources::save_trusted_sources(home, &trusted)?;
     assert_eq!(read(MARKET, &owner_marketplace).await.1, market);
-    let publisher = format!("https://{PUBLISHER}").parse()?;
-    assert!(crate::carrier_www::check_allowed(home, &publisher).is_err());
+    for host in [PUBLISHER, INCOMPLETE] {
+        let url = format!("https://{host}").parse()?;
+        assert!(crate::carrier_www::check_allowed(home, &url).is_err());
+    }
+    // An Allow that could not help is not offered. Inbox says what is wrong.
     let (_, seen) = read(MARKET, &owner_marketplace).await;
+    assert_eq!(seen["needs"].as_array().unwrap().len(), 2);
     assert_eq!(seen["needs"][1], json!({"host":PUBLISHER,"purpose":"apps"}));
+    let owner_inbox = token(&owner, INBOX_CAPSULE_ID);
+    let (_, inbox) = read("/api/apps/inbox/summary", &owner_inbox).await;
+    let cards = inbox["notifications"]["entries"].as_array().unwrap();
+    let body = |host: &str| {
+        let texts = cards.iter().filter_map(|card| card["body"].as_str());
+        texts.filter(|text| text.contains(host)).collect::<Vec<_>>()
+    };
+    assert_eq!(body(INCOMPLETE).len(), 1);
+    assert!(body(INCOMPLETE)[0].contains("its entry for this publisher is incomplete"));
+    assert!(!body(PUBLISHER)[0].contains("incomplete"));
 
     let allow = async |path, actor: &str, token: &str, host: &str| {
         let mut body = json!({"hosts":[host]});
@@ -21519,6 +21541,9 @@ async fn web_access_an_app_asks_and_only_an_owner_allows() -> anyhow::Result<()>
     let answer: serde_json::Value = serde_json::from_str(&answer)?;
     assert_eq!(answer, json!({"allowed":[items, PUBLISHER]}));
     assert!(allows_host(home, items) && allows_host(home, PUBLISHER));
+    // Allowed means usable: Home signed the publisher's gateway as well.
+    use crate::carrier::web_gateway_policy::load_from_data_dir;
+    assert_eq!(load_from_data_dir(home)?.len(), 1);
     Ok(())
 }
 

@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import json
 import os
+import re
 import select
 import ssl
 import subprocess
@@ -260,30 +261,50 @@ def allow_from_wallet(home, allowed, other):
     allowed.asked.clear()
 
 
+def switch_media_on(home, allowed):
+    """Marketplace shows Media only on a Home with protected content. Its addresses become this machine's."""
+    home.stop()
+    config = home.data / "config.toml"
+    config.write_text("protected_content = true\n" + config.read_text())
+    home.start(env=home.addresses)  # writes the file with the addresses; nothing is allowed, so nothing is asked
+    home.stop()
+    file = home.data / "protected-content/chain-provider.json"
+    text = file.read_text()
+    for number, url in enumerate(sorted(set(re.findall(r'https?://[^"]+', text)), key=len, reverse=True)):
+        text = text.replace(url, f"{allowed.url}/source{number}")
+    file.write_text(text)
+    home.start(env=home.addresses)
+    sign_in(home)
+
+
 def allow_from_marketplace(home, allowed):
     """What Marketplace does on an updated Home: its page asks, the owner allows, and other people's items appear."""
+    switch_media_on(home, allowed)
     token, needs = home.open_app("marketplace"), "/api/apps/marketplace/web-access"
     page = home.get("/apps/marketplace/web-access.js").text
     assert "Marketplace needs your permission to" in page, "the installed Marketplace has no sentence that asks"
     box = home.get("/apps/home/web-access-confirm.js").text
     assert "home-web-access" in box, "the installed Home has no box that lists the addresses before the passkey"
 
-    def items():
+    def shelf():
+        """What the page reads for Media: whether it shows Media at all, and the items it puts there."""
+        policy = home.app("/api/capsules/catalog", token=token).json["policy"]
         reply = home.app("/api/apps/marketplace/items", token=token)
         assert reply.status == 200, f"Marketplace cannot ask for items: {reply}"
-        return [item.get("name") or item.get("displayName") for item in reply.json["items"]]
+        return [item["displayName"] for item in reply.json["items"]] if policy["protected_content"] is True else None
 
     allowed.asked.clear()
-    assert not items() and not allowed.asked, f"Marketplace asked an address nobody allowed: {allowed.asked}"
+    assert shelf() == [] and not allowed.asked, f"Media is off, or asked an address nobody allowed: {allowed.asked}"
     seen = home.app(needs, token=token)
     assert seen.status == 200 and seen.json["can_allow"], f"Marketplace cannot ask the owner: {seen}"
-    assert {"host": "127.0.0.1", "purpose": "items"} in seen.json["needs"], f"Marketplace does not ask for its items: {seen}"
+    asked_for = {(row["purpose"], row["host"]) for row in seen.json["needs"]}
+    assert {("items", "127.0.0.1"), ("purchases", "127.0.0.1")} <= asked_for, f"Marketplace does not ask for what Media needs: {seen}"
     hosts = list(dict.fromkeys(row["host"] for row in seen.json["needs"]))  # the button sends all that the page names
     assert set(hosts) <= {"127.0.0.1", "localhost", "gateway.invalid"}, f"this test would reach a real address: {hosts}"
     change = {"hosts": hosts}
     done = home.app(needs, dict(change, step_up_token=home.step_up("web-access.allow", change, token)), token=token)
     assert done.status == 200 and done.json == {"allowed": hosts}, f"the owner's Allow in Marketplace fails: {done}"
-    assert items() == [ITEM] and allowed.asked, "Marketplace shows no items after the owner allowed their address"
+    assert shelf() == [ITEM] and allowed.asked, "Media shows no item after the owner allowed its address"
     assert not home.app(needs, token=token).json["needs"], "Marketplace keeps asking for what the owner allowed"
 
 
@@ -342,7 +363,7 @@ def web_access(case):
         hosted = " and an encrypted online model connection"
     updated_home_says_so_once(home)
     allow_from_marketplace(home, allowed)
-    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once, and Marketplace shows its items once their address is allowed there; the owner saves the list in System, it survives a restart and "
+    return ("a new Home refuses every outside request; Wallet's Allow adds only the address Home named; an updated Home tells its owner once, and Media in Marketplace gets its item once the owner allows the address there; the owner saves the list in System, it survives a restart and "
             "another app cannot change it; an address works once the owner allows it with a passkey, another "
             f"one, a redirect to it and a removed one are refused at once; proven with a wallet balance{hosted}")
 
