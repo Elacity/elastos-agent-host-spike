@@ -1050,6 +1050,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     return app ? JSON.stringify([String(app), String(opening || "")]) : "";
   };
   let last = showing();
+  // Each opening and each closing, also of the same running app.
+  let changes = 0;
   // While the tab is in the background Home may have ended this app. What was
   // painted is covered until Home answers again: not seen, not read aloud, and
   // it takes no key or click. Drafts stay, and the focus comes back.
@@ -1089,6 +1091,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const now = showing();
     if (now === last) return;
     last = now;
+    changes += 1;
     failures = 0;
     setStatus("");
     if (reading) reading.drop();
@@ -1116,8 +1119,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           const retry = { handled: true, retry: true };
           if (!payload || !payload.app || currentApp() !== payload.app) return retry;
           // The answer belongs to the opening it was pressed in.
-          const pressed = showing();
-          const current = () => showing() === pressed && (!isCurrent || isCurrent());
+          const [at, pressed] = [changes, showing()];
+          const current = () => changes === at && showing() === pressed && (!isCurrent || isCurrent());
           try {
             const answer = await Promise.resolve(options.press(payload));
             if (!current()) return handled;
