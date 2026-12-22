@@ -1,8 +1,8 @@
 ;; Read both public context interfaces across the canonical ABI. Return the
-;; guest-observed CID, capsule, session and device as an Internal error so the
+;; guest-observed CID, principal DID, capsule, session and device as an Internal error so the
 ;; tests can inspect the actual guest bytes through the normal ending path.
 ;; Wait for one host event before reading, so tests can keep two instances live.
-;; A dash represents None; pipes separate the four fields.
+;; A dash represents None; an unbound launch keeps the original four fields.
 (component
   (import "elastos:bus/types@2.0.0" (instance $types
     (type $error (variant
@@ -30,7 +30,8 @@
     (export "runtime-info" (type $public-info (eq $info)))
     (export "info" (func (result $public-info)))))
   (import "elastos:bus/identity@2.0.0" (instance $identity
-    (type $context (record (field "principal" (option string)) (field "capsule" string)
+    (type $context (record (field "principal" (option string))
+      (field "principal-did" (option string)) (field "capsule" string)
       (field "session" string) (field "device" (option string))))
     (export "identity-context" (type $public-context (eq $context)))
     (export "context" (func (result $public-context)))))
@@ -109,12 +110,14 @@
       ;; runtime-info: ABI(0), version(8), optional CID(16).
       i32.const 272 call $optional
       call $pipe
-      ;; identity-context: optional principal(0), capsule(12), session(20), device(28).
-      i32.const 332 call $string
+      ;; principal(0), principal-did(12), capsule(24), session(32), device(40).
+      i32.const 332 i32.load8_u
+      if i32.const 332 call $optional call $pipe end
+      i32.const 344 call $string
       call $pipe
-      i32.const 340 call $string
+      i32.const 352 call $string
       call $pipe
-      i32.const 348 call $optional
+      i32.const 360 call $optional
       i32.const 1 i32.const 6 i32.const 4096
       global.get $out i32.const 4096 i32.sub call $done
       i32.const 0)

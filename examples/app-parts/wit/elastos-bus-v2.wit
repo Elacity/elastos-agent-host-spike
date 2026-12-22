@@ -3,9 +3,18 @@
 // with elastos_bus_v2_wit_sha256. A guest that names this world carries
 // that digest in wit_world_sha256.
 //
+// This file may change until ElastOS 3.0 is released, and then every app is
+// built again. After that release it is frozen: a change gets a new version
+// beside it.
+//
 // A surface shows a typed document and reports declared button actions.
 // It tells the guest when it opens, closes, or a grant is revoked.
 // A composer sends one UTF-8 text value of at most 1000 bytes.
+// A media surface shows one PNG, JPEG or WebP picture of at most 12 KiB. The
+// app names a file it may read and has read. Home refuses a larger one, so a
+// normal photo does not fit.
+// principal-did is the person's public identity, or none when Home has none
+// to give.
 
 package elastos:bus@2.0.0;
 
@@ -102,7 +111,7 @@ interface modules {
   instantiate: async func(name: string, module: list<u8>, input: list<u8>) -> result<list<u8>, bus-error>;
 }
 interface runtime { record runtime-info { abi: string, runtime-version: string, capsule-cid: option<string> } info: func() -> runtime-info; }
-interface identity { record identity-context { principal: option<string>, capsule: string, session: string, device: option<string> } context: func() -> identity-context; }
+interface identity { record identity-context { principal: option<string>, principal-did: option<string>, capsule: string, session: string, device: option<string> } context: func() -> identity-context; }
 interface lifecycle { use types.{event, bus-error}; run: async func(events: stream<event>) -> result<_, bus-error>; }
 world product-capsule-v2 {
   import runtime; import identity; import capabilities; import providers;

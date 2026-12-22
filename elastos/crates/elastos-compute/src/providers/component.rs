@@ -4655,6 +4655,8 @@ impl v2::elastos::bus::runtime::Host for ComponentState {
 impl v2::elastos::bus::identity::Host for ComponentState {
     fn context(&mut self) -> v2::elastos::bus::identity::IdentityContext {
         v2::elastos::bus::identity::IdentityContext {
+            // ID-1 fills this in. Until then Home has no answer to give.
+            principal_did: None,
             principal: self.principal_id.clone(),
             capsule: self.capsule_id.clone(),
             session: self.launch.session.clone(),
