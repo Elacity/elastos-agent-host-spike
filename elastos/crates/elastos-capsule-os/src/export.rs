@@ -29,7 +29,8 @@ macro_rules! export_app {
                 async fn run(events: wit_bindgen::StreamReader<BusEvent>) -> Result<(), BusError> {
                     let mut app = super::ElastosExportedApp::default();
                     let mut home = Home { grants: Vec::new() };
-                    let ended = $crate::run(&mut app, &mut home, &mut Incoming(events));
+                    let mut events = Incoming(events);
+                    let ended = $crate::run(&mut app, &mut home, &mut events);
                     ended.await.map_err(to_bus_error)
                 }
             }
