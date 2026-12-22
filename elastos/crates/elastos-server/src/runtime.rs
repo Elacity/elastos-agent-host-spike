@@ -17,7 +17,7 @@ use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabC
 use elastos_common::{AuthorityBound, CapsuleManifest, CapsuleType, ElastosError, Result};
 use elastos_compute::providers::{
     component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
-    ComponentProvider, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
+    ComponentProvider, ModuleBundle, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
 };
 use elastos_compute::{CapsuleHandle, ComputeProvider, ResidentLifecycle};
 use elastos_storage::StorageProvider;
@@ -420,25 +420,28 @@ struct FolderStart {
 }
 
 enum FolderIdentity {
-    Walk(LabCid),
+    // Keep the bounded walk until the signer is known. Its sidecar and
+    // entrypoint must come from the same snapshot, even on a receipt hit.
+    Walk(LabCid, CheckedBundle),
+    /// The signed CID and the app's part files.
     #[cfg(unix)]
-    Archive(String),
+    Archive(String, Vec<(String, Vec<u8>)>),
 }
 
 impl FolderIdentity {
     fn archive_verified(&self) -> bool {
         match self {
-            Self::Walk(_) => false,
+            Self::Walk(..) => false,
             #[cfg(unix)]
-            Self::Archive(_) => true,
+            Self::Archive(..) => true,
         }
     }
 
     fn cid_text(&self) -> String {
         match self {
-            Self::Walk(cid) => cid.to_string(),
+            Self::Walk(cid, _) => cid.to_string(),
             #[cfg(unix)]
-            Self::Archive(cid) => cid.clone(),
+            Self::Archive(cid, _) => cid.clone(),
         }
     }
 }
@@ -724,6 +727,7 @@ pub struct Runtime {
     /// through, set with the provider registry. `None` is a Runtime with no
     /// capability plane (the CLI): an ending there has nothing to settle.
     instance_authority: StdRwLock<Option<InstanceAuthority>>,
+    shared_files: Arc<crate::shared_files::SharedFiles>,
     /// A detached activation's stop request, by its capsule id: the flag the
     /// bridge's wait loop reads and the cause its end records. It goes when
     /// the activation ends.
@@ -1277,6 +1281,47 @@ struct InstanceAuthority {
     data_dir: std::path::PathBuf,
     /// Home writes `capability_store/pending_revocations`. The plane does not.
     persist_revocations: bool,
+}
+
+/// Keep the issuing authority and exact row together until the guest accepts the event.
+pub(crate) struct FrameFileGrant {
+    authority: InstanceAuthority,
+    request: elastos_runtime::capability::pending::RequestId,
+    token: elastos_runtime::capability::CapabilityToken,
+}
+
+impl FrameFileGrant {
+    pub(crate) fn encode(&self) -> std::result::Result<(String, String), &'static str> {
+        let grant = self
+            .token
+            .to_base64()
+            .map_err(|_| "Home could not issue the grant")?;
+        Ok((grant, self.token.resource().to_string()))
+    }
+
+    pub(crate) fn token(&self) -> &elastos_runtime::capability::CapabilityToken {
+        &self.token
+    }
+
+    pub(crate) async fn revoke(self, reason: &str) {
+        // A failed save still revokes in memory. Settle the row in both cases.
+        if let Err(error) = self
+            .authority
+            .capability_manager
+            .revoke(*self.token.id(), reason)
+            .await
+        {
+            tracing::error!(%error, "could not save the picker revocation");
+        }
+        self.authority
+            .pending_store
+            .revoke_request_by(
+                self.request.as_str(),
+                reason,
+                elastos_runtime::capability::Settler::Runtime,
+            )
+            .await;
+    }
 }
 
 impl InstanceAuthority {
@@ -2444,6 +2489,7 @@ mod verified_bundle {
 
     use elastos_bundle_identity::{CheckedBundle, LabCid};
     use elastos_common::CapsuleManifest;
+    use elastos_compute::providers::ModuleBundle;
 
     use crate::bundle_admission::{
         self, AcceptedSignature, AdmittedBundle, BundleKind, BundleRefusal,
@@ -2457,6 +2503,7 @@ mod verified_bundle {
     pub(crate) struct VerifiedBundle {
         cid: LabCid,
         admitted: AdmittedBundle,
+        parts: Option<ModuleBundle>,
     }
 
     impl VerifiedBundle {
@@ -2470,10 +2517,13 @@ mod verified_bundle {
             (trust, revocations): bundle_admission::BundleTrust<'_>,
         ) -> std::result::Result<(Self, AcceptedSignature), BundleRefusal> {
             if bundle.cid() != *asked {
-                return Err(BundleRefusal::CidMismatch {
-                    asked: asked.to_string(),
-                    computed: bundle.cid().to_string(),
-                });
+                // Refused either way. Name the part when one is the difference.
+                return Err(bundle_admission::changed_part(bundle).unwrap_or_else(|| {
+                    BundleRefusal::CidMismatch {
+                        asked: asked.to_string(),
+                        computed: bundle.cid().to_string(),
+                    }
+                }));
             }
             let accepted = bundle_admission::check_bundle_signature(signature, asked, trust)?;
             bundle_admission::check_bundle_not_revoked(revocations, asked, &accepted.signer_did)?;
@@ -2485,10 +2535,12 @@ mod verified_bundle {
                 )
                 .map_err(BundleRefusal::NotAComponent)?;
             }
+            let parts = bundle_admission::admit_module_record(bundle, &accepted.signer_did)?;
             Ok((
                 VerifiedBundle {
                     cid: *asked,
                     admitted,
+                    parts,
                 },
                 accepted,
             ))
@@ -2520,6 +2572,11 @@ mod verified_bundle {
 
         pub(crate) fn take_files(&mut self) -> std::collections::BTreeMap<String, Vec<u8>> {
             std::mem::take(&mut self.admitted.files)
+        }
+
+        /// The checked parts the app may run. The loader takes them once.
+        pub(crate) fn take_parts(&mut self) -> Option<ModuleBundle> {
+            self.parts.take()
         }
 
         /// The manifest and the entrypoint bytes the loader compiles.
@@ -2559,6 +2616,7 @@ struct ComponentBridgeTables {
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
     host_state: Option<Arc<elastos_compute::providers::HostState>>,
     plan_book: Arc<StdMutex<PlanBook>>,
+    shared_files: Arc<crate::shared_files::SharedFiles>,
 }
 
 fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
@@ -2600,6 +2658,95 @@ impl Runtime {
         self.component_provider.clone()
     }
 
+    pub(crate) fn browse_frame_files(
+        &self,
+        principal: &str,
+        directory: &str,
+        start: u16,
+    ) -> std::result::Result<serde_json::Value, &'static str> {
+        let authority = self.instance_authority.read().expect("instance authority");
+        let authority = authority.as_ref().ok_or("the file store is unavailable")?;
+        let auth_dir = crate::api::gateway::home_launch_auth_data_dir(&authority.data_dir);
+        crate::library::file_picker_entries(&auth_dir, principal, directory, start)
+            .map_err(|_| "Home could not open this folder")
+    }
+
+    pub(crate) fn grant_frame_file(
+        &self,
+        app: &str,
+        sharer: &crate::shared_files::Sharer,
+        relative: &str,
+    ) -> std::result::Result<FrameFileGrant, &'static str> {
+        use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
+
+        let authority = self.instance_authority.read().expect("instance authority");
+        let authority = authority.as_ref().ok_or("the file store is unavailable")?;
+        if !sharer.is_signed_in() {
+            return Err("sign in again to share a file");
+        }
+        let (principal, auth_dir) = (sharer.person.as_str(), &sharer.auth_dir);
+        let (uri, path) = crate::library::file_picker_target(auth_dir, principal, relative)
+            .map_err(|_| "the selected file is not available")?;
+        if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+            return Err("the selected file is not available");
+        }
+        let ceilings = self
+            .bridge_manifest_capabilities
+            .read()
+            .expect("bridge capabilities");
+        if !ceilings.get(app).is_some_and(|caps| {
+            crate::resource_bridge::manifest_allows_resource(
+                caps,
+                &uri,
+                "read",
+                Some(principal),
+                Some(auth_dir),
+            )
+        }) {
+            return Err("the app cannot read this file");
+        }
+        let resource = ResourceId::new(uri);
+        let (request, token) = authority.pending_store.record_approved_session_grant(
+            elastos_runtime::session::SessionId(app.to_owned()),
+            resource.clone(),
+            Action::Read,
+            "Selected in the Home file picker".into(),
+            || {
+                authority.capability_manager.grant(
+                    app,
+                    resource,
+                    Action::Read,
+                    TokenConstraints::default(),
+                    None,
+                )
+            },
+        )?;
+        Ok(FrameFileGrant {
+            authority: authority.clone(),
+            request,
+            token,
+        })
+    }
+
+    /// The sign-in that answers a picker in Home's window.
+    pub(crate) fn picker_sharer(
+        &self,
+        person: &str,
+        session: &str,
+    ) -> Option<crate::shared_files::Sharer> {
+        let authority = self.instance_authority.read().expect("instance authority");
+        let data_dir = &authority.as_ref()?.data_dir;
+        Some(crate::shared_files::Sharer {
+            auth_dir: crate::api::gateway::home_launch_auth_data_dir(data_dir),
+            person: person.to_owned(),
+            session: session.to_owned(),
+        })
+    }
+
+    pub(crate) fn shared_files(&self) -> &crate::shared_files::SharedFiles {
+        &self.shared_files
+    }
+
     /// Create a new runtime with a single compute provider (backward compatible)
     pub fn new(storage: Arc<dyn StorageProvider>, compute: Arc<dyn ComputeProvider>) -> Self {
         Self {
@@ -2627,6 +2774,7 @@ impl Runtime {
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
+            shared_files: Arc::default(),
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
@@ -2671,6 +2819,7 @@ impl Runtime {
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
+            shared_files: Arc::default(),
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
@@ -2903,6 +3052,7 @@ impl Runtime {
                 launch_contents: self.launch_contents.clone(),
                 host_state: Some(self.host_state()),
                 plan_book: Arc::clone(&self.plan_book),
+                shared_files: Arc::clone(&self.shared_files),
             };
             // The provider owns the hostcall. A weak reference lets it release the closure.
             let launch_provider = Arc::downgrade(component);
@@ -2911,8 +3061,14 @@ impl Runtime {
                 Arc::new(move |line, capsule_id, principal_id| {
                     let ctx = Self::component_bridge_context(&tables, capsule_id, principal_id);
                     let launch_provider = launch_provider.clone();
+                    let shared_files = Arc::clone(&tables.shared_files);
+                    let host_state = tables.host_state.clone();
+                    let app = capsule_id.to_owned();
                     Box::pin(async move {
                         let component = launch_provider.upgrade();
+                        shared_files
+                            .end_signed_out(&app, host_state.as_deref(), component.as_deref())
+                            .await;
                         let response =
                             crate::resource_bridge::handle_component_resource_request_with_launch(
                                 line,
@@ -3330,7 +3486,14 @@ impl Runtime {
         BundleRefusal,
     > {
         let trust = self.trust_now().await;
-        let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)?;
+        let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)
+            .map_err(|refusal| match refusal {
+            // Refused either way. Name the part when one is the difference.
+            BundleRefusal::SignatureNamesAnotherCid { .. } => {
+                bundle_admission::changed_part(bundle).unwrap_or(refusal)
+            }
+            _ => refusal,
+        })?;
         let set = load_revocations(&self.revocation_trust_dir(Some(store))?)?;
         bundle_admission::check_bundle_not_revoked(&set, bundle.cid(), &accepted.signer_did)?;
         let provider = bundle_admission::admit_staged_provider(bundle)?;
@@ -5090,7 +5253,7 @@ impl Runtime {
         // A release folder resolves its dependencies against the installed release.
         // Other folder starts keep the pinned-bundle admission rule.
         #[cfg(unix)]
-        let closed_release = if let (Some(data), Some(cid), Some(left)) =
+        let release_publisher = if let (Some(data), Some(cid), Some(left)) =
             (folder_data_dir.as_deref(), folder_cid.as_ref(), folder_left)
         {
             let pins = crate::setup::installed_launch_release_pins(data)
@@ -5108,12 +5271,15 @@ impl Runtime {
                     pins.resolve(&manifest.name, false)
                         .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?
                 };
-                let expected = pins
+                let record = pins
                     .record(&row)
-                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?
-                    .bundle_cid
-                    .clone();
-                if cid.cid_text() != expected {
+                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                if cid.cid_text() != record.bundle_cid {
+                    if let FolderIdentity::Walk(_, bundle) = cid {
+                        if let Some(refusal) = bundle_admission::changed_part(bundle) {
+                            return Err(ElastosError::InvalidManifest(refusal.to_string()));
+                        }
+                    }
                     return Err(ElastosError::InvalidManifest(format!(
                         "installed folder differs from the signed capsule record bundle CID for {}",
                         manifest.name
@@ -5131,15 +5297,16 @@ impl Runtime {
                     bundle_admission::RequirementRelease::Pins(&pins),
                 )
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
-                true
+                Some(record.signer_did.clone())
             } else {
-                false
+                None
             }
         } else {
-            false
+            None
         };
         #[cfg(not(unix))]
-        let closed_release = false;
+        let release_publisher: Option<String> = None;
+        let closed_release = release_publisher.is_some();
         if let Some(text) = component_folder_requires_refusal(
             admitted_launch || closed_release || serve_wasm.is_some(),
             &manifest,
@@ -5151,24 +5318,76 @@ impl Runtime {
                 .map_err(ElastosError::InvalidManifest)?;
         }
 
+        let publisher = match &signer {
+            Signer::Key { did } => Some(did.as_str()),
+            Signer::InstalledRelease => release_publisher.as_deref(),
+            Signer::UnsignedDev | Signer::Reused(_) => None,
+        };
         // A folder start outside dev mode starts only a component whose walk
         // CID is one this Home already admitted: a by-CID slot staged from a
         // signed bundle, or the CID the Home's own install record holds for
         // this folder. The signature check above names the signer; this names
         // the bytes.
-        match &folder_cid {
-            Some(FolderIdentity::Walk(cid)) if !source_home || serve_wasm.is_none() => {
-                self.accept_folder_start(path, &manifest, cid, folder_data_dir.as_deref())
-                    .await?;
+        // The app's parts come from the same walk and the same publisher.
+        let refused = |refusal: BundleRefusal| ElastosError::InvalidManifest(refusal.to_string());
+        let parts = match folder_cid {
+            Some(FolderIdentity::Walk(cid, bundle)) => {
+                let mut parts = None;
+                let (mut changed, mut unsigned) = (None, None);
+                if let Some(did) = publisher {
+                    parts = bundle_admission::admit_module_record(&bundle, did).map_err(refused)?;
+                } else {
+                    changed = bundle_admission::changed_part(&bundle);
+                    unsigned = bundle_admission::refuse_unsigned_parts(&bundle);
+                }
+                // Release the folder bytes before walking a stored slot.
+                drop(bundle);
+                if !source_home || serve_wasm.is_none() {
+                    let accepted = self
+                        .accept_folder_start(path, &manifest, &cid, folder_data_dir.as_deref())
+                        .await;
+                    let slot = match (accepted, changed.take()) {
+                        (_, Some(refusal)) => return Err(refused(refusal)),
+                        (accepted, None) => accepted?,
+                    };
+                    // The staged copy names the publisher this folder did not.
+                    if slot.is_some() {
+                        unsigned = None;
+                    }
+                    parts = parts.or(slot);
+                }
+                if let Some(refusal) = changed.or(unsigned) {
+                    return Err(refused(refusal));
+                }
+                parts
             }
             #[cfg(unix)]
-            Some(FolderIdentity::Archive(_)) if !closed_release => {
+            Some(FolderIdentity::Archive(..)) if !closed_release => {
                 return Err(ElastosError::InvalidManifest(
                     "archive_launch_not_release_member".into(),
                 ));
             }
-            _ => {}
-        }
+            other => {
+                let files = match &other {
+                    #[cfg(unix)]
+                    Some(FolderIdentity::Archive(_, files)) => files.as_slice(),
+                    _ => &[],
+                };
+                match (&admitted_bytes, publisher) {
+                    (Some(bytes), Some(did)) => {
+                        let files = files.iter();
+                        bundle_admission::app_parts(
+                            files.map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
+                        )
+                        .and_then(|parts| {
+                            bundle_admission::admit_entrypoint_records(bytes, None, parts, did)
+                        })
+                        .map_err(refused)?
+                    }
+                    _ => None,
+                }
+            }
+        };
 
         // A manifest that declares an agent runs only through a launch that
         // admitted it. A start with no admission context has no launcher,
@@ -5257,6 +5476,9 @@ impl Runtime {
             }
             (None, _) => provider.load(path, manifest).await?,
         };
+        if let (Some(parts), Some(component)) = (parts, &self.component_provider) {
+            component.set_module_bundle(&handle.id, parts).await?;
+        }
         if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
             self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
@@ -5352,7 +5574,7 @@ impl Runtime {
                     manifest: archive.manifest,
                     manifest_bytes: archive.manifest_bytes,
                     left: archive.remaining_closure_budget,
-                    cid: FolderIdentity::Archive(archive.cid),
+                    cid: FolderIdentity::Archive(archive.cid, archive.parts),
                     entrypoint: archive.entrypoint,
                     data_dir,
                 }));
@@ -5400,8 +5622,8 @@ impl Runtime {
             manifest_bytes: manifest_bytes.to_vec(),
             #[cfg(unix)]
             left,
-            cid: FolderIdentity::Walk(cid),
             entrypoint: entrypoint.to_vec(),
+            cid: FolderIdentity::Walk(cid, bundle),
             data_dir,
         }))
     }
@@ -5416,43 +5638,44 @@ impl Runtime {
         manifest: &CapsuleManifest,
         cid: &LabCid,
         data_dir: Option<&Path>,
-    ) -> Result<()> {
+    ) -> Result<Option<ModuleBundle>> {
         let recorded = data_dir
             .and_then(|data_dir| crate::setup::recorded_install_cid(data_dir, path))
             .is_some_and(|recorded| recorded == cid.to_string());
         if recorded {
-            return Ok(());
+            return Ok(None);
         }
         let accepted = match data_dir {
             Some(data_dir) => self
                 .by_cid_slot_accepts(data_dir, cid)
                 .await
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
-            None => false,
+            None => None,
         };
-        if !accepted {
+        let Some(parts) = accepted else {
             return Err(ElastosError::InvalidManifest(format!(
                 "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
                 manifest.name, cid
             )));
-        }
-        Ok(())
+        };
+        Ok(parts)
     }
 
     /// Whether the Home at `data_dir` holds a by-CID slot for `cid` whose
     /// bytes recompute to it and whose signature passes this Home's check.
+    /// `Some` is a slot that does, with the parts its publisher signed.
     async fn by_cid_slot_accepts(
         &self,
         data_dir: &Path,
         cid: &LabCid,
-    ) -> std::result::Result<bool, BundleRefusal> {
+    ) -> std::result::Result<Option<Option<ModuleBundle>>, BundleRefusal> {
         let store_dir = shared_home_bundle_and_trust_dir(data_dir);
         let slot = bundle_admission::bundle_slot(&store_dir, cid);
         let Ok(bundle) = checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET) else {
-            return Ok(false);
+            return Ok(None);
         };
         if bundle.cid() != *cid {
-            return Ok(false);
+            return Ok(None);
         }
         let verifier = self.trust_now().await;
         let Ok(accepted) = bundle_admission::check_bundle_signature(
@@ -5460,11 +5683,12 @@ impl Runtime {
             cid,
             &verifier,
         ) else {
-            return Ok(false);
+            return Ok(None);
         };
         let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
         bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)?;
-        Ok(true)
+        // The slot and the capsule can have different trusted signers.
+        bundle_admission::admit_module_record(&bundle, &accepted.signer_did).map(Some)
     }
 
     /// Start the bundle that the Home at `data_dir` holds under the name
@@ -5830,7 +6054,9 @@ impl Runtime {
             ));
         }
         let AdmittedClosure {
-            starts, accepted, ..
+            mut starts,
+            accepted,
+            ..
         } = self
             .admit_bundle_closure(data_dir, cid, budget, false, after_walk)
             .await?;
@@ -5861,9 +6087,14 @@ impl Runtime {
             ));
         };
         let capsule_cid = starts.cid().to_string();
+        let parts = starts.take_parts();
         let (manifest, bytes) = starts.into_component();
         let loaded = component.load_admitted(bytes, manifest).await;
         let mut handle = loaded.map_err(failed)?;
+        if let Some(parts) = parts {
+            let attached = component.set_module_bundle(&handle.id, parts).await;
+            attached.map_err(failed)?;
+        }
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
             .await
             .map_err(failed)?;

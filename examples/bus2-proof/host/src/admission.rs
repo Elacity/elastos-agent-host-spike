@@ -9,7 +9,7 @@ use wasmtime::Engine;
 pub const BUS_V2: &str = "2.0.0";
 /// The interfaces a v2 guest may import (the world's imports, and `types`,
 /// which they use).
-pub const V2_INTERFACES: [&str; 9] = [
+pub const V2_INTERFACES: [&str; 10] = [
     "types",
     "runtime",
     "identity",
@@ -18,6 +18,7 @@ pub const V2_INTERFACES: [&str; 9] = [
     "clock",
     "random",
     "ui",
+    "modules",
     "credentials",
 ];
 

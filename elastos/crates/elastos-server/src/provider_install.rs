@@ -1743,6 +1743,7 @@ pub(crate) async fn start_approved_provider_bundle_within(
     if admitted.kind != BundleKind::Provider {
         return Err(ProviderBundleKindMismatch.into());
     }
+    bundle_admission::admit_module_record(&walked.bundle, &accepted.signer_did)?;
     let manifest_bytes = walked
         .bundle
         .entry(MANIFEST_FILE)

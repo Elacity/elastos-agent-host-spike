@@ -4,6 +4,8 @@ mod bus2_stream;
 pub mod bus2_ui;
 mod component;
 mod fuel_bucket;
+mod module_instantiate;
+pub use module_instantiate::ModuleBundle;
 
 use std::cell::Cell;
 use std::future::Future;
@@ -16,7 +18,7 @@ pub use component::worker::{run_v1_epoch_test, STOP_GRACE_MARKER};
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{
-    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead,
+    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead, PickerInput,
     ResidentActivation, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
     STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
 };

@@ -1,0 +1,20 @@
+[package]
+name = "parts-demo"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+elastos-module-record = { path = "../../elastos/crates/elastos-module-record", default-features = false }
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

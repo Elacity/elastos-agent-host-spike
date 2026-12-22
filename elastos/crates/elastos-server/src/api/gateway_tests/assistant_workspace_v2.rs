@@ -303,7 +303,7 @@ mod component {
         let denied = guest_put(&ctx, person.parent.path(), body).await;
         assert!(
             denied.ends_with(&format!(
-                r#"Denied("protected_record_kept_elsewhere: {KEPT_ELSEWHERE}")"#
+                "denied: protected_record_kept_elsewhere: {KEPT_ELSEWHERE}"
             )),
             "{denied}"
         );

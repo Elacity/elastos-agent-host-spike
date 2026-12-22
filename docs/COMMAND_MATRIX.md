@@ -37,6 +37,10 @@ it when it starts. A command must not silently start a competing host.
 | `elastos run --dev-unsigned-component <path>` | Operator lane | Requires a live operator runtime started with `elastos serve`, checked first. Starts an unsigned local Component only in a source or CI Home with `dev_mode=true`. An installed signed release refuses this path even when its config enables dev mode. A guest Bus call attaches to this Home's operator Runtime and uses the active manifest ceiling. |
 | `elastos run <path>` or `elastos run --cid <cid>`, microVM | Operator lane | Uses the operator runtime supervisor to launch and stop the microVM. |
 | `elastos run`, other manifest types or no manifest | Self-contained | Falls through to the local runner. This is outside the supported capsule-authoring contract. A non-Component WASM manifest is rejected. |
+| `elastos capsule init <name>` | Self-contained | Creates a Bus v2 app project and names any tool that is missing. |
+| `elastos capsule build [dir]` | Self-contained | Compiles the project with its locked dependencies and writes a clean bundle to `dist/bundle`. `--replace` builds over an earlier build of the same app. |
+| `elastos capsule sign [folder]` | Self-contained | Signs the bundle's CID with this person's publisher key, made at first use, and writes the signature beside the folder. Unavailable on Windows. |
+| `elastos capsule dev [bundle]` | Self-contained | Admits the signed bundle into a temporary store and shows it on a loopback address until Ctrl-C. Trusts only the key saved by `capsule sign` on this computer. Attaches to no Home and gives the app no providers. Unavailable on Windows. |
 | `elastos capsule <name>` with `--lifecycle interactive` or `--interactive` | Managed user lane | Reuses an active operator, managed Home, or managed Chat runtime recorded for the same data home. If none is recorded, it starts the managed Home runtime. Either option selects the interactive runtime path; `--interactive` also sets the capsule launch flag. |
 | `elastos capsule <name>` without an interactive option, Component | Operator lane | Resolves and installs through the operator runtime, then executes the Component locally with Runtime Bus authorization and waits for it. |
 | `elastos capsule <name>` without an interactive option, other supported types | Operator lane | Resolves, installs, launches, and waits through the operator supervisor. |
@@ -112,6 +116,7 @@ bootstrap omits the Runtime DID. The default bootstrap requires caller authority
 | Command family | Class | Included behavior |
 | --- | --- | --- |
 | `elastos keys generate`, `elastos keys node-id` | Self-contained | `generate` writes a keypair. `node-id` loads or creates the local Runtime device identity and prints its DID. |
+| `elastos capsule build [--hermetic]` | Self-contained | Builds a [Bus v2 bundle](CAPSULE_AUTHORING.md#build-a-bus-v2-bundle) and reports its CID. Reads no Runtime coordinates. `--hermetic` uses a pinned local builder image and compiles offline. |
 | `elastos sign` | Self-contained | Validates and signs a local capsule manifest and entrypoint. |
 | `elastos verify` | Self-contained | Verifies a local capsule signature. With `--cid`, it fetches and verifies provenance through the content provider. |
 | `elastos sign-payload` | Self-contained | Reads bytes from stdin and writes a domain-separated Ed25519 signature and signer DID as JSON. |

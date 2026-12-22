@@ -8,6 +8,7 @@ mod capsule_publish_cmd;
 mod chat_cmd;
 mod config_cmd;
 mod content_cmd;
+mod dev_cmd;
 mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
@@ -111,6 +112,11 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
 #[cfg(unix)]
 fn should_isolate_process_group(argv: &[String]) -> bool {
     if argv.first().is_some_and(|arg| arg == "__update-controller") {
+        return false;
+    }
+    // The preview runs its app in this process and removes its own store on
+    // Ctrl+C, which only the terminal's foreground group receives.
+    if matches!(argv, [first, second, ..] if first == "capsule" && second == "dev") {
         return false;
     }
     !is_interactive_frontdoor_command(argv)
@@ -729,16 +735,42 @@ enum CapsuleSubcommand {
     },
 
     /// Build a clean Bus v2 capsule bundle and print its CID and directory
-    Build {
-        /// Capsule directory
-        #[arg(default_value = ".")]
-        dir: PathBuf,
+    Build(build_cmd::BuildOptions),
 
-        /// Use a new directory outside the capsule or the default <DIR>/dist/bundle
+    /// Sign a built capsule with your own publisher key
+    Sign {
+        /// Folder made by `elastos capsule build`
+        #[arg(default_value = "dist/bundle")]
+        folder: PathBuf,
+
+        /// Signature file to write, outside the folder (defaults to <FOLDER>.sig.json)
         #[arg(long)]
         out: Option<PathBuf>,
 
-        /// Print bundle_cid, bundle_dir and component_sha256 as JSON
+        /// Print cid, signer_did, fingerprint and signature_file as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Preview a capsule you built and signed, on this computer only
+    Dev {
+        /// Folder made by `elastos capsule build`
+        #[arg(default_value = "dist/bundle")]
+        bundle: PathBuf,
+
+        /// Signature file (defaults to <BUNDLE>.sig.json)
+        #[arg(long)]
+        signature: Option<PathBuf>,
+
+        /// Local port (defaults to any free port)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+
+        /// Print the address without opening a browser
+        #[arg(long)]
+        no_open: bool,
+
+        /// Print the address and what was verified as one JSON line
         #[arg(long)]
         json: bool,
     },
@@ -1837,8 +1869,27 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Some(CapsuleSubcommand::Init { name, dir }) => {
                 init_cmd::run_capsule_init(name, dir)?;
             }
-            Some(CapsuleSubcommand::Build { dir, out, json }) => {
-                build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
+            Some(CapsuleSubcommand::Build(options)) => {
+                build_cmd::run_with_options(options)?;
+            }
+            Some(CapsuleSubcommand::Sign { folder, out, json }) => {
+                dev_cmd::run_sign(folder, out, json)?;
+            }
+            Some(CapsuleSubcommand::Dev {
+                bundle,
+                signature,
+                port,
+                no_open,
+                json,
+            }) => {
+                return dev_cmd::run_dev(dev_cmd::DevOptions {
+                    bundle,
+                    signature,
+                    port,
+                    no_open,
+                    json,
+                })
+                .await;
             }
             None => {
                 let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
@@ -2946,6 +2997,39 @@ mod tests {
     }
 
     #[test]
+    fn capsule_build_hermetic_cli_parses_and_refuses_unpinned_image() {
+        use clap::Parser;
+
+        let args = [
+            "elastos",
+            "capsule",
+            "build",
+            "--hermetic",
+            "hello",
+            "--vendor",
+            "v",
+            "--out",
+            "out",
+        ];
+        assert!(super::Cli::try_parse_from(args).is_ok());
+        for bad in [
+            "builder:latest",
+            "builder@sha256:abcd",
+            &format!("builder@sha256:{}", "z".repeat(64)),
+            &format!("@sha256:{}", "a".repeat(64)),
+        ] {
+            assert!(
+                super::Cli::try_parse_from(args.into_iter().chain(["--builder-image", bad]))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            super::Cli::try_parse_from(["elastos", "capsule", "build", "--vendor", "v"]).is_err()
+        );
+    }
+
+    #[test]
     fn capsule_build_cli_parses_and_preserves_legacy_capsule_launch() {
         use clap::{error::ErrorKind, CommandFactory, Parser};
         use std::path::{Path, PathBuf};
@@ -2957,6 +3041,11 @@ mod tests {
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         let help = help.to_string();
         assert!(help.contains("dist/bundle"), "{help}");
+        assert!(
+            help.contains("--hermetic") && help.contains("--vendor"),
+            "{help}"
+        );
+        assert!(!help.contains("--builder-image"), "{help}");
         for field in ["bundle_cid", "bundle_dir", "component_sha256"] {
             assert!(help.contains(field), "{help}");
         }
@@ -3008,7 +3097,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         assert!(parsed(&["elastos", "capsule"]).is_err());
         assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
-        assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_err());
+        assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_ok());
     }
 
     #[tokio::test]
@@ -3531,6 +3620,10 @@ mod tests {
             assert_eq!(super::should_isolate_process_group(&args), !interactive);
         }
         assert!(super::should_isolate_process_group(&["serve".to_string()]));
+        // The preview stays in the terminal's group; the other capsule commands do not.
+        let capsule = |word: &str| ["capsule", word].map(str::to_string);
+        assert!(!super::should_isolate_process_group(&capsule("dev")));
+        assert!(super::should_isolate_process_group(&capsule("build")));
         // Installer setup has stdin from /dev/null; a watched terminal still
         // keeps it in the foreground group so Ctrl+C stops it.
         assert_eq!(

@@ -72,7 +72,9 @@ mod start_census_tests;
 // The Runtime's component admission check and its import table, for callers
 // outside this crate: the capsule kit's host tests call them (kit item A2) so
 // there is one owner and no copy to drift.
-pub use component::{validate_component_imports, ALLOWED_BUS_IMPORTS};
+pub use component::{
+    validate_component_imports, validate_component_imports_for_contract, ALLOWED_BUS_IMPORTS,
+};
 pub mod content;
 pub mod crypto;
 pub(crate) mod custody_consent;
@@ -88,6 +90,7 @@ pub mod custody_pool_setup;
 pub(crate) mod custody_release_limits;
 pub mod custody_seal_completion;
 pub(crate) mod custody_surface;
+pub mod dev_host;
 pub mod dev_loader;
 pub mod did_route_resolver;
 pub mod documents;
@@ -158,6 +161,7 @@ pub mod runtime_control;
 #[path = "server_infra/home_startup.rs"]
 mod server_infra;
 pub mod setup;
+pub(crate) mod shared_files;
 pub mod shares;
 pub mod signature_envelope;
 pub mod sources;

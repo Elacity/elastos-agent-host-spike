@@ -1552,6 +1552,10 @@ fn gateway_routes(
             )),
         )
         .route(
+            "/api/apps/home/frame/picker",
+            post(home_v2_frame_picker).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
             "/api/apps/home/frame/press",
             post(home_v2_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )

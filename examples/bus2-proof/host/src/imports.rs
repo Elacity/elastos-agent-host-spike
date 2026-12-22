@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 use wasmtime::component::{Accessor, FutureReader, HasSelf, StreamReader};
 
 use crate::elastos::bus::{
-    capabilities, clock, credentials, identity, providers, random, runtime, types, ui,
+    capabilities, clock, credentials, identity, modules, providers, random, runtime, types, ui,
 };
 use crate::{objects, BusError, Credential, Grant, HostState};
 
@@ -32,6 +32,7 @@ impl runtime::Host for HostState {
 impl identity::Host for HostState {
     fn context(&mut self) -> identity::IdentityContext {
         identity::IdentityContext {
+            principal_did: None,
             principal: None,
             capsule: "bus2-proof-guest".into(),
             session: "stub".into(),
@@ -135,6 +136,27 @@ impl providers::HostWithStore<HostState> for HasSelf<HostState> {
     }
 }
 
+impl modules::Host for HostState {
+    fn inputs(&mut self) -> Result<modules::BundleInputs, BusError> {
+        Err(BusError::Unavailable(
+            "module loading is not enabled".into(),
+        ))
+    }
+}
+
+impl modules::HostWithStore<HostState> for HasSelf<HostState> {
+    async fn instantiate(
+        _accessor: &Accessor<HostState, Self>,
+        _name: String,
+        _module: Vec<u8>,
+        _input: Vec<u8>,
+    ) -> Result<Vec<u8>, BusError> {
+        Err(BusError::Unavailable(
+            "module loading is not enabled".into(),
+        ))
+    }
+}
+
 impl ui::Host for HostState {}
 
 impl ui::HostWithStore<HostState> for HasSelf<HostState> {
@@ -206,5 +228,40 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    fn assert_modules_unavailable(err: &BusError) {
+        match err {
+            BusError::Unavailable(message) if message == "module loading is not enabled" => {}
+            other => panic!("module loading must stay unavailable, got {other:?}"),
+        }
+    }
+
+    /// The proof host refuses module loading. Either call returning success
+    /// fails this test.
+    #[tokio::test]
+    async fn modules_inputs_and_instantiate_are_unavailable() {
+        use crate::elastos::bus::modules::{Host, HostWithStore};
+
+        let mut state = HostState::default();
+        let inputs = state.inputs().expect_err("inputs stays unavailable");
+        assert_modules_unavailable(&inputs);
+
+        let engine = crate::engine().unwrap();
+        let mut store = wasmtime::Store::new(&engine, HostState::default());
+        let instantiate = store
+            .run_concurrent(async |accessor| {
+                <HasSelf<HostState> as HostWithStore<HostState>>::instantiate(
+                    accessor,
+                    "helper".into(),
+                    b"module-bytes".to_vec(),
+                    b"kit2-probe".to_vec(),
+                )
+                .await
+            })
+            .await
+            .expect("the hostcall returns a bus result")
+            .expect_err("instantiate stays unavailable");
+        assert_modules_unavailable(&instantiate);
     }
 }

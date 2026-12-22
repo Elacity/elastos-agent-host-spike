@@ -92,6 +92,8 @@ header { white-space: pre-line; overflow-wrap: anywhere; padding: 1rem;
          background: #edf6ff; color: #173451; border-left: .25rem solid #276494; }
 button, textarea, select { font: inherit; padding: .5rem; box-sizing: border-box; }
 textarea { display: block; width: 100%; }
+/* The renderer's own heading is the running app's id; the header names the app. */
+[data-frame-part=heading] { display: none; }
 ";
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
                    img-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";

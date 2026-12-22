@@ -1243,10 +1243,10 @@ function widgets(press) {
   };
   const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
   const sent = [];
-  const paint = (revision, nodes) => paintFrame(panel, { revision, nodes }, undefined, async (body) => {
+  const paint = (revision, nodes, picker) => paintFrame(panel, { revision, nodes }, undefined, async (body) => {
     sent.push(body);
     return press?.(body);
-  });
+  }, undefined, undefined, undefined, picker);
   return { panel, doc, sent, paint, find: (match) => find(panel, match) };
 }
 
@@ -1371,6 +1371,115 @@ for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
     assert.deepEqual(w.sent, how === "confirm" ? [{ app: "notes", revision: 7, action: "remove" }] : []);
   });
 }
+
+for (const outcome of ["cancel", "escape", "select", "stale"]) {
+  test(`Home file picker sends one ${outcome} result for a current frame`, async () => {
+    const w = widgets();
+    const sent = [];
+    const picker = async (body) => {
+      sent.push(body);
+      if (body.choice.kind === "browse") {
+        return { entries: [{ name: "Report.txt", uri: "owner/report", directory: false }] };
+      }
+    };
+    const nodes = [{ kind: "file-picker-intent", spans: label("Attach a file"),
+      action: "attach", disabled: false }];
+    w.paint(7, nodes, picker);
+    const opener = w.find((node) => node["aria-haspopup"] === "dialog");
+    assert.ok(opener, "Home paints a picker opener");
+    await opener.onclick();
+    assert.equal(w.find((node) => node.tag === "dialog").open, true);
+    const choose = w.find((node) => node.textContent === "Report.txt");
+    assert.ok(choose);
+    if (outcome === "stale") w.paint(8, nodes, picker);
+    if (outcome === "cancel") await w.find((node) => node.textContent === "Cancel").onclick();
+    if (outcome === "escape") {
+      await w.find((node) => node.tag === "dialog").oncancel({ preventDefault() {} });
+    }
+    if (outcome === "select" || outcome === "stale") {
+      await choose.onclick();
+      await choose.onclick();
+    }
+    const input = { app: "notes", revision: 7, action: "attach" };
+    assert.deepEqual(sent, [
+      { ...input, choice: { kind: "browse" } },
+      ...outcome === "stale" ? [] : [{ ...input, choice: outcome === "select"
+        ? { kind: "selected", uri: "owner/report" } : { kind: "cancelled" } }],
+    ]);
+    assert.deepEqual(w.sent, []);
+  });
+}
+
+test("Home keeps the picker open for retry or cancel when the capability store is full", async () => {
+  for (const next of ["retry", "cancel"]) {
+    const w = widgets();
+    const sent = [];
+    w.paint(7, [{ kind: "file-picker-intent", spans: label("Attach a file"),
+      action: "attach", disabled: false }], async ({ choice }) => {
+      if (choice.kind === "browse") return { entries: [{ name: "Report.txt", uri: "Report.txt", directory: false }] };
+      sent.push(choice);
+      if (sent.length === 1) {
+        throw Object.assign(new Error("request failed: 409 Conflict the capability store is full"), { status: 409 });
+      }
+    });
+    const opener = w.find((node) => node["aria-haspopup"] === "dialog");
+    await opener.onclick();
+    const choose = w.find((node) => node.textContent === "Report.txt");
+    const dialog = w.find((node) => node.tag === "dialog");
+    await choose.onclick();
+    assert.equal(dialog.open, true);
+    assert.ok(w.find((node) => node.textContent === "Home has reached its permission limit. Try again later or cancel."));
+    const selection = { kind: "selected", uri: "Report.txt" };
+    assert.deepEqual(sent, [selection]);
+    if (next === "retry") await choose.onclick();
+    else await w.find((node) => node.textContent === "Cancel").onclick();
+    assert.deepEqual(sent, [selection, next === "retry" ? selection : { kind: "cancelled" }]);
+    assert.equal(dialog.open, false);
+    assert.equal(w.doc.activeElement, opener);
+  }
+});
+
+test("Home closes the picker when a reply cannot confirm delivery", async () => {
+  for (const [status, reason] of [[503, "the capability store is full"], [409, "the app is not running"]]) {
+    const w = widgets();
+    w.paint(7, [{ kind: "file-picker-intent", spans: label("Attach a file"),
+      action: "attach", disabled: false }], async ({ choice }) => {
+      if (choice.kind === "browse") return { entries: [{ name: "Report.txt", uri: "Report.txt", directory: false }] };
+      throw Object.assign(new Error(reason), { status });
+    });
+    const opener = w.find((node) => node["aria-haspopup"] === "dialog");
+    await opener.onclick();
+    await w.find((node) => node.textContent === "Report.txt").onclick();
+    assert.equal(w.find((node) => node.tag === "dialog").open, false);
+    assert.equal(opener["aria-disabled"], "true");
+    assert.ok(w.find((node) => node.textContent === "Home could not confirm your choice. Open the app again to retry."));
+  }
+});
+
+test("the Home picker browses owner folders and pages without settling the request", async () => {
+  const w = widgets();
+  const calls = [];
+  w.paint(7, [{ kind: "file-picker-intent", spans: label("Attach a file"),
+    action: "attach", disabled: false }], async ({ choice }) => {
+    calls.push(choice);
+    if (!choice.directory) return { entries: [{ name: "Documents", uri: "Documents", directory: true }] };
+    if (!choice.start) return { entries: [], next: 16 };
+    return { entries: [{ name: "Quarterly.txt", uri: "Documents/Quarterly.txt", directory: false }] };
+  });
+  const opener = w.find((node) => node["aria-haspopup"] === "dialog");
+  await opener.onclick();
+  await w.find((node) => node.textContent === "Open folder Documents").onclick();
+  await w.find((node) => node.textContent === "More files").onclick();
+  assert.ok(w.find((node) => node.textContent === "Quarterly.txt"));
+  await w.find((node) => node.textContent === "Up one folder").onclick();
+  assert.deepEqual(calls, [
+    { kind: "browse" },
+    { kind: "browse", directory: "Documents" },
+    { kind: "browse", directory: "Documents", start: 16 },
+    { kind: "browse" },
+  ]);
+  assert.deepEqual(w.sent, []);
+});
 
 for (const change of ["reorder", "remove earlier"]) {
   test(`a confirmation follows its action when openers change (${change})`, () => {
@@ -1583,4 +1692,63 @@ test("a delivered tab press stays locked until a new revision", async () => {
   } finally {
     clearInterval(timer);
   }
+});
+
+const pixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+test("a live media surface uses a sandbox and clears on revoke or stop", () => {
+  const panel = root();
+  panel.dataset.app = "media-app";
+  const media = { kind: "media-surface", alt: "<script>guest text</script>", mime: "image/png", bytes: pixelPng };
+  const show = () => paintFrame(panel, { revision: 1, nodes: [media] });
+  show();
+  const surface = panel.children[1].children[0];
+  assert.equal(surface.tag, "iframe");
+  assert.equal(surface.sandbox, "");
+  assert.ok(surface.srcdoc.includes("data:image/png;base64," + pixelPng));
+  assert.equal(surface.title, media.alt);
+  assert.ok(!surface.srcdoc.includes(media.alt));
+  paintFrame(panel, { revision: 1, nodes: [{ ...media, mime: null, bytes: null }] });
+  assert.equal(panel.children[1].children[0].tag, "p");
+  show();
+  paintFrame(panel, { revision: 0, nodes: [] });
+  assert.deepEqual(panel.children[1].children, []);
+});
+
+test("Home draws no surface for invalid media type, bytes or size", () => {
+  const panel = root();
+  panel.dataset.app = "media-app";
+  for (const bad of [
+    { mime: "image/svg+xml", bytes: "AAAA" },
+    { mime: "image/png", bytes: 'AAAA" onclick="bad' },
+    { mime: "image/png", bytes: "AAAA".repeat(4097) },
+  ]) {
+    paintFrame(panel, { revision: 1, nodes: [{ kind: "media-surface", alt: "Unavailable", ...bad }] });
+    assert.equal(panel.children[1].children[0].tag, "p");
+    assert.equal(panel.children[1].children[0].srcdoc, undefined);
+  }
+});
+
+test("while media is visible Home watches the revision and clears without waiting for the interval", async () => {
+  const panel = root();
+  panel.dataset.app = "media-app";
+  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng };
+  const ready = [];
+  const asked = [];
+  startHomeFrame(panel, async (_signal, after) => {
+    asked.push(after);
+    return { revision: 7, nodes: [after === undefined ? media : { ...media, mime: null, bytes: null }] };
+  }, 2000, {
+    watchMedia: true,
+    setInterval: () => 0,
+    setTimeout: (callback, delay) => { if (delay === 0) ready.push(callback); },
+    clearTimeout: () => {},
+  });
+  await new Promise(setImmediate);
+  assert.equal(panel.children[1].children[0].tag, "iframe");
+  assert.equal(ready.length, 1);
+  await ready.shift()();
+  assert.deepEqual(asked, [undefined, 7]);
+  assert.equal(panel.children[1].children[0].tag, "p");
+  assert.equal(ready.length, 0);
 });

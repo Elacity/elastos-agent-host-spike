@@ -1,0 +1,2 @@
+delta = 6
+reason = "Snapshot a full picker store without waiting and return the request ID for revocation if delivery fails"

@@ -46,7 +46,7 @@ pub struct Staged {
 /// The name a publisher signs: the CID of the bundle in `folder`, from the
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
-pub(crate) fn staged_bundle(folder: &Path) -> Result<CheckedBundle, BundleRefusal> {
+pub fn staged_bundle(folder: &Path) -> Result<CheckedBundle, BundleRefusal> {
     checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)
 }
 
