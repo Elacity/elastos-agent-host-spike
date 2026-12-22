@@ -96,7 +96,15 @@ def look(read):
 
 
 RIGHT, ALLOWED, REFUSED = "right", "allowed", "refused"
-REFUSED_RULES = "refused when tried under its own rules"  # by the harness, not by the live process
+# The harness tried these under the live process's own rules. The process itself did not, so they are counted apart.
+REFUSED_RULES = "refused when tried under its own rules"
+TRIED_UNDER_RULES = {"start another process", "connect to an address", "connect to another program's Unix socket",
+                     "signal another process"} if not LINUX else set()
+COUNTS = ("facts_seen", "facts_required", "tried_under_rules", "tries_required")
+# Part of the box that this harness cannot see. Every result names it, so nobody takes it for seen.
+NOT_VISIBLE = {} if LINUX else {
+    "no core dump": "not visible on macOS, proven on the test engine by "
+                    "confined_engine_runs_with_root_cwd_and_zero_core_limit"}
 
 
 def tally(facts, needed):
@@ -106,7 +114,10 @@ def tally(facts, needed):
     missing = sorted(set(needed) - set(facts))
     require(not missing, "not seen: " + ", ".join(missing), Unsure)
     require(set(facts) == set(needed), "a fact is not on the list of those to see", Unsure)
-    return {"facts": dict(facts), "facts_seen": len(facts), "facts_required": len(set(needed))}
+    tried, tries = {name for name in facts if facts[name] == REFUSED_RULES}, set(needed) & TRIED_UNDER_RULES
+    require(tried == tries, "an answer of the harness was counted for the process, or the reverse", Unsure)
+    return {"facts": dict(facts), "facts_seen": len(facts) - len(tried), "facts_required": len(set(needed) - tries),
+            "tried_under_rules": len(tried), "tries_required": len(tries)}
 
 
 def sha256(path):
@@ -503,11 +514,12 @@ def macos_ps_environment(pid):
     return macos_environment(text, command)
 
 
-MACOS_FACTS = {"started by the Runtime's watcher", "the watcher is the Runtime", "no child process", "environment",
+MACOS_FACTS = {"started by the Runtime's watcher", "the watcher is the Runtime", "no child process", "the installed program",
+               "environment",
                "root folder", "open files"}
 
 
-def macos_facts(pid, runtime, role, data, weight, engine_socket):
+def macos_facts(pid, runtime, role, data, weight, engine_socket, executable_sha):
     watcher, facts = macos_stat(pid)["parent"], {}
 
     def fact(name, right, message):
@@ -517,6 +529,7 @@ def macos_facts(pid, runtime, role, data, weight, engine_socket):
     fact("the watcher is the Runtime", image_digest(watcher) == image_digest(runtime),
          "is started by a program that is not the Runtime")
     fact("no child process", not macos_children(pid), "owns a child process")
+    fact("the installed program", image_digest(pid) == executable_sha, "is not the installed binary")
     # The Runtime's own environment is readable the same way, so an empty answer means empty.
     require(any(entry.startswith("HOME=") for entry in macos_ps_environment(runtime)),
             "macOS does not show a live process environment here", Unsure)
@@ -721,11 +734,11 @@ def check_box(runtime, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER),
     for role, pid in found.items():
         before, absent = identity(pid), []
         try:
+            executable_sha = {ENGINE: engine_sha, PROVIDER: provider_sha}[role]
             if LINUX:
-                facts, count = linux_facts(pid, runtime, role, data, weight,
-                                           {ENGINE: engine_sha, PROVIDER: provider_sha}[role])
+                facts, count = linux_facts(pid, runtime, role, data, weight, executable_sha)
             else:
-                facts, count = macos_facts(pid, runtime, role, data, weight, bound)
+                facts, count = macos_facts(pid, runtime, role, data, weight, bound, executable_sha)
             if role in roles:
                 allowed = {"its model file": weight} if role == ENGINE else {
                     "its journal": data / "providers/model-provider/journal"}
@@ -739,8 +752,8 @@ def check_box(runtime, data, engine_sha, provider_sha, roles=(ENGINE, PROVIDER),
             raise
         require(identity(pid) == before, f"{role} changed while it was read", Unsure)
         receipt[role] = {**tally(facts, needed_facts(role, role in roles, absent)), "open_descriptors": count,
-                         "not_present": absent}
-    return {**receipt, **{key: sum(row[key] for row in receipt.values()) for key in ("facts_seen", "facts_required")}}
+                         "not_present": absent, "not_visible": NOT_VISIBLE}
+    return {**receipt, **{key: sum(row[key] for row in receipt.values()) for key in COUNTS}}
 
 
 NO_ANSWER = "no answer was growing"
@@ -1199,7 +1212,7 @@ def answer(server, engine_sha, provider_sha):
     require(receipt, "the box was not read while an answer grew: " + why, Unsure)
     idle = look(read)
     return {**receipt, "prompts": attempt, "idle": idle, "reply_characters": len(text),
-            **{key: receipt[key] + idle[key] for key in ("facts_seen", "facts_required")}}
+            **{key: receipt[key] + idle[key] for key in COUNTS}}
 
 
 @contextlib.contextmanager
@@ -1356,6 +1369,16 @@ def refuse_without_namespaces(server):
 STOCK_PROFILE = ("aa-exec", "-p", "unprivileged_userns", "--")
 
 
+def summary(stages):
+    """What was seen and what was only tried, never as one number. Both must be complete."""
+    seen, needed, tried, tries = (sum(stage[key] for stage in stages) for key in COUNTS)
+    require(seen == needed and tried == tries, f"{seen} of {needed} facts, {tried} of {tries} tries", Unsure)
+    text = f"{seen} of {needed} facts seen on the live programs"
+    if tries:
+        text += f", {tried} of {tries} tried under their own rules"
+    return "; ".join([text, *(f"{name}: {why}" for name, why in NOT_VISIBLE.items())])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binaries", type=Path, required=True, help="folder with the five built release binaries")
@@ -1406,7 +1429,7 @@ def main():
         require(not list(scratch.glob("em-*")), "Home left a broker socket folder")
         stages = [record[name] for name in (("refusal", "stopped") if arguments.no_namespaces else
                                             ("box", "killed_runtime", "box_after_restart", "stopped"))]
-        record.update({key: sum(stage[key] for stage in stages) for key in ("facts_seen", "facts_required")})
+        record.update({key: sum(stage[key] for stage in stages) for key in COUNTS}, summary=summary(stages))
         record["status"] = "passed"
     except (BoxError, *NOT_SEEN) as error:
         record["reason"] = reason(error)

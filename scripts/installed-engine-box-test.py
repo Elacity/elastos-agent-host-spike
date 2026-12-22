@@ -187,7 +187,8 @@ class MacFacts(unittest.TestCase):
         # Another process: this one's own pipe to lsof comes and goes meanwhile.
         child = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.PIPE)
         try:
-            self.assertEqual([row["fd"] for row in BOX["macos_open_files"](child.pid)][:2], ["cwd", "txt"])
+            rows = BOX["look"](lambda: BOX["macos_open_files"](child.pid))  # it may still be starting
+            self.assertEqual([row["fd"] for row in rows][:2], ["cwd", "txt"])
         finally:
             child.kill()
             child.communicate()
@@ -196,11 +197,12 @@ class MacFacts(unittest.TestCase):
         parents = {2: 1, 3: 2}
         for runtime, images, children, message in ((9, {}, [], "not started by the Runtime's watcher"),
                                                    (1, {1: "runtime", 2: "other"}, [], "not the Runtime"),
-                                                   (1, {1: "runtime", 2: "runtime"}, [4], "owns a child process")):
+                                                   (1, {1: "runtime", 2: "runtime"}, [4], "owns a child process"),
+                                                   (1, {1: "runtime", 2: "runtime", 3: "x"}, [], "not the installed binary")):
             with mock.patch.dict(BOX["macos_facts"].__globals__, {
                     "image_digest": images.get, "macos_stat": lambda pid: {"parent": parents[pid]},
                     "macos_children": lambda _: children}), self.assertRaisesRegex(BoxError, message):
-                BOX["macos_facts"](3, runtime, ENGINE, self.DATA, self.WEIGHT, self.BOUND)
+                BOX["macos_facts"](3, runtime, ENGINE, self.DATA, self.WEIGHT, self.BOUND, "engine")
 
     @unittest.skipUnless(sys.platform == "darwin", "the macOS kernel is asked")
     def test_the_kernel_names_children_and_births(self):
@@ -280,9 +282,14 @@ class OneRule(unittest.TestCase):
             with self.assertRaises(Unsure):
                 BOX["tally"](facts, needed)
 
+    TRIED = {"start another process", "connect to an address", "connect to another program's Unix socket",
+             "signal another process"}
+
     def box(self, linux, identities, facts=None, wrong=None):
         """check_box with every reader replaced, so that only its own judgement is left."""
-        names = {role: {name: "right" for name in needed} for role, needed in self.needed(linux).items()}
+        self.globals(TRIED_UNDER_RULES=set() if linux else self.TRIED)
+        names = {role: {name: BOX["REFUSED_RULES"] if name in self.TRIED and not linux else "right" for name in needed}
+                 for role, needed in self.needed(linux).items()}
         if facts:
             facts(names)
         read = mock.Mock(side_effect=wrong or (lambda pid, runtime, role, *_: (names[role], 3)))
@@ -299,8 +306,28 @@ class OneRule(unittest.TestCase):
     def test_the_numbers_are_the_whole_list(self):
         for linux in (True, False):
             receipt = self.box(linux, [1] * 4)
-            self.assertEqual(receipt["facts_seen"], sum(map(len, self.needed(linux).values())))
-            self.assertEqual(receipt["facts_seen"], receipt["facts_required"])
+            tries = 0 if linux else 8  # four for each of the two processes, never among the facts seen
+            self.assertEqual([receipt[key] for key in BOX["COUNTS"]],
+                             [sum(map(len, self.needed(linux).values())) - tries] * 2 + [tries] * 2)
+
+    def test_a_try_of_the_harness_is_not_a_fact_about_the_process(self):
+        self.globals(TRIED_UNDER_RULES={"tried"})
+        self.assertEqual(BOX["tally"]({"tried": BOX["REFUSED_RULES"], "a": "right"}, {"tried", "a"})["facts_seen"], 1)
+        for facts in ({"tried": "refused", "a": "right"}, {"tried": BOX["REFUSED_RULES"], "a": BOX["REFUSED_RULES"]}):
+            with self.assertRaisesRegex(Unsure, "counted for the process"):
+                BOX["tally"](facts, {"tried", "a"})
+
+    def test_the_result_keeps_the_two_kinds_apart(self):
+        stage = dict(zip(BOX["COUNTS"], (5, 5, 2, 2)))
+        self.globals(NOT_VISIBLE={"no core dump": "not visible"})
+        self.assertEqual(BOX["summary"]([stage, stage]), "10 of 10 facts seen on the live programs, "
+                         "4 of 4 tried under their own rules; no core dump: not visible")
+        self.globals(NOT_VISIBLE={})
+        self.assertNotIn("tried", BOX["summary"]([dict(zip(BOX["COUNTS"], (5, 5, 0, 0)))]))
+        for counts in ((4, 5, 2, 2), (5, 5, 1, 2)):
+            with self.assertRaises(Unsure):
+                BOX["summary"]([dict(zip(BOX["COUNTS"], counts))])
+        self.assertIn("no core dump", BOX["LINUX_FACTS"])
 
     def test_one_missing_fact_is_no_answer(self):
         for linux in (True, False):
@@ -533,7 +560,7 @@ class Answer(unittest.TestCase):
             if isinstance(reading, Exception):
                 raise reading
             return read()
-        check = mock.Mock(side_effect=lambda *_, **__: {"facts_seen": 3, "facts_required": 3})
+        check = mock.Mock(side_effect=lambda *_, **__: dict.fromkeys(BOX["COUNTS"], 3))
         with mock.patch.dict(BOX["answer"].__globals__, {"check_box": check, "during_an_answer": during}):
             try:
                 return BOX["answer"](server, "a", "b")

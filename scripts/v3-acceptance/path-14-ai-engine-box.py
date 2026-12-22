@@ -10,6 +10,11 @@ must keep to the copy inside its own signed program, so the engine still answers
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
 Then Home stops: nothing of the engine may stay.
 
+macOS needs a second kind of answer. It says "refused" about another process's connections and signals even where
+its rules allow some, so the harness takes on the live process's own rules and tries those itself. The result gives
+both numbers, apart. And macOS shows no other process's core-dump limit: the result names that as not visible, and a
+Runtime test reads it from inside a test engine. On Linux both are seen on the live programs.
+
 Not tried here: getting a model from Marketplace (the installed-Home journey in CI does that), the refusal on an
 Ubuntu that forbids private namespaces, and the static release (scripts/ci-engine-box.sh does both).
 
@@ -105,8 +110,6 @@ with Case("SEC-CON-1") as case:
             raise NoResult(why) from why
         except box.BoxError as wrong:
             raise AssertionError(wrong) from wrong
-        facts, needed = (sum(stage[key] for stage in seen) for key in ("facts_seen", "facts_required"))
-        assert facts == needed, f"{facts} of {needed} facts"
         pinned = "the pinned engine" if installed["engine_archive_pinned"] else "the lab's own engine build"
         proven(f"{pinned} answered in its box on {sys.platform}, before and after a killed Home, and was gone when Home "
-               f"stopped: {facts} of {needed} facts seen")
+               f"stopped: {box.summary(seen)}")
