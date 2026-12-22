@@ -10705,22 +10705,19 @@ mod tests {
 
     #[test]
     fn a_read_of_object_model_or_inspect_uses_provider_invoke() {
-        assert!(uses_provider_invoke(&invoke_request(
-            "elastos://object/read",
-            "read"
-        )));
-        assert!(uses_provider_invoke(&invoke_request(
-            "elastos://model/runs/sha256/ab",
-            "read"
-        )));
-        assert!(uses_provider_invoke(&invoke_request(
-            "elastos://inspect/submit_agent_plan",
-            "read"
-        )));
-        assert!(uses_provider_invoke(&invoke_request(
-            "localhost://object/read",
-            "read"
-        )));
+        for scheme in ["elastos", "localhost"] {
+            for path in [
+                "object/read",
+                "model/runs/sha256/ab",
+                "inspect/submit_agent_plan",
+            ] {
+                let name = format!("{scheme}://{path}");
+                assert!(
+                    uses_provider_invoke(&invoke_request(&name, "read")),
+                    "{name}"
+                );
+            }
+        }
         assert!(!uses_provider_invoke(&invoke_request(
             "localhost://Users/self/Documents/note.bin",
             "read"

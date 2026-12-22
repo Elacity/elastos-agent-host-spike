@@ -144,7 +144,7 @@ def old_records(home):
 
 
 def new_records(home):
-    """An update of the same Home: the records of the new release in place of the old ones, signed again."""
+    """Put this release's records, with the new names, in place of the old ones and sign them again."""
     path = home.data / "components.json"
     rows, shipped = json.loads(path.read_text()), json.loads((ROOT / "components.json").read_text())["external"]
     for name, row in rows["external"].items():
@@ -214,9 +214,26 @@ def refused(told, steps, why):
         assert re.match(r"(request|call) refused: ", told[step]), f"{why}, step {STEPS[step]}: {told[step]}"
 
 
+def records_get_new_names_without_a_v2_program(case, built):
+    """This program made this Home, with an owner and their app, while its service records had the old names. Then the
+    records get the new names. No older program runs here: a Home that release 2.0.2 made is UPG-1's to prove."""
+    older = case.home("older").install(old_records).start()
+    older.enrol()
+    before, cid = home_identity(older), install(older, variant(older, built, "old-name", asks=ask("elastos://did/*")))
+    served(older, answers(older, start(older, cid))[0], before, "records with old names")
+    older.stop()
+    new_records(older)
+    older.start()
+    assert older.get("/api/apps/home/summary").status == 200, "the owner is not signed in after the records changed"
+    assert home_identity(older) == before, "new names in the records changed the identity of the Home"
+    served(older, answers(older, start(older, cid))[0], before, "records that got the new names")
+    older.stop()
+
+
 def prove(case, home, proven):
     """The Home is installed, started and enrolled."""
     mine, built, every = home_identity(home), build(home), range(len(STEPS))
+    can_be_added = home.has_command("capsule", "install")
 
     # An app that asks by the new name, and one written with the old name: both names mean the same service.
     for name, asks in (("new-name", "localhost://did/*"), ("old-name", "elastos://did/*")):
@@ -226,7 +243,7 @@ def prove(case, home, proven):
         served(home, told, mine, name)
         assert cards, "the owner was never asked"
         # The same app as a person opens it, once the installed program can add it to Home.
-        if home.has_command("capsule", "install"):
+        if can_be_added:
             home.add_app(bundle, cid)
             try:
                 opened = home.open_from_launcher(name, cid)
@@ -234,19 +251,7 @@ def prove(case, home, proven):
                 raise AssertionError(f"{name} was added to Home, but its owner cannot open it there: {why}") from None
             served(home, answers(home, opened)[0], mine, f"{name}, opened from Home's launcher")
 
-    # Old names in new state: this program made this Home, with an owner and their app, while its records had the old
-    # names. Then the records get the new names. A Home that release 2.0.2 made is the update test's to prove.
-    older = case.home("older").install(old_records).start()
-    older.enrol()
-    before, cid = home_identity(older), install(older, variant(older, built, "old-name", asks=ask("elastos://did/*")))
-    served(older, answers(older, start(older, cid))[0], before, "old names in new state")
-    older.stop()
-    new_records(older)
-    older.start()
-    assert older.get("/api/apps/home/summary").status == 200, "the owner is not signed in after the update"
-    assert home_identity(older) == before, "the update changed the identity of the Home"
-    served(older, answers(older, start(older, cid))[0], before, "old names in new state, after its records changed")
-    older.stop()
+    records_get_new_names_without_a_v2_program(case, built)
 
     # No request in the manifest, or an owner who says no: every step is refused.
     told, cards = answers(home, start(home, install(home, variant(
@@ -279,6 +284,9 @@ def prove(case, home, proven):
                                    "localhost://d\u0456d/*", "localhost://users/*"]):
         folder = provider(home, built, f"bad-claim-{number}", name)
         turned_away(home, folder, "bundle_manifest_invalid", f"the claim {name}")
+    if not can_be_added:
+        raise NotConnected("everything tested here works, but the installed program has no `elastos capsule install`: "
+                           "an owner cannot add such an app to Home and open it from the launcher")
     proven("an app with the owner's approval reaches a service of this Home by its localhost:// name and by its old "
            "elastos:// name and gets this Home's identity; without the approval, or under a name that only looks "
            "like it, it is refused")

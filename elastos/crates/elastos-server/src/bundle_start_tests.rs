@@ -9410,13 +9410,12 @@ int main(void) {
     }
 
     async fn probe_on(registry: &ProviderRegistry, scheme: &str) -> libc::pid_t {
+        probe_name(registry, &format!("elastos://{scheme}/probe")).await
+    }
+
+    async fn probe_name(registry: &ProviderRegistry, name: &str) -> libc::pid_t {
         let response = registry
-            .route(
-                &format!("elastos://{scheme}/probe"),
-                "fixture",
-                ResourceAction::Read,
-                None,
-            )
+            .route(name, "fixture", ResourceAction::Read, None)
             .await
             .unwrap();
         let ResourceResponse::Data(data) = response else {
@@ -10232,6 +10231,43 @@ int main(void) {
             Ok(((), true))
         })
         .unwrap();
+    }
+
+    /// A signed provider is staged, approved and started from its bundle. The
+    /// name in its own manifest, old or new, is where it is registered, and
+    /// one running program answers under both spellings.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn ns1_an_installed_provider_answers_under_both_spellings_of_its_name() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        for claim in ["elastos://example/*", "localhost://example/*"] {
+            let (home, cid) = fixture_manifest(true, |manifest| {
+                manifest["provides"] = claim.into();
+                manifest["authority"]["capabilities"][0]["resource"] = claim.into();
+            })
+            .await;
+            approve(&home, &cid).await;
+            let registry = Arc::new(ProviderRegistry::new());
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &cid,
+            ))
+            .await
+            .unwrap();
+            let old = probe_name(&registry, "elastos://example/probe").await;
+            let new = probe_name(&registry, "localhost://example/probe").await;
+            assert_eq!(old, new, "{claim}: one program has both names");
+            for odd in ["localhost://Example/probe", "elastos://EXAMPLE/probe"] {
+                let found = registry
+                    .route(odd, "fixture", ResourceAction::Read, None)
+                    .await;
+                assert!(found.is_err(), "{claim}: {odd} reached it: {found:?}");
+            }
+            stop(&home.runtime, &registry, &cid).await.unwrap();
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

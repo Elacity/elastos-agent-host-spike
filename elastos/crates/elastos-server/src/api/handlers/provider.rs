@@ -1301,6 +1301,114 @@ mod tests {
         }
     }
 
+    /// A process that Home started has a key of its own. No app reaches the
+    /// identity service there on this route, whatever it was granted: not one
+    /// that is attached itself, and not one whose request the bridge passes
+    /// on. Where no identity was given, the same requests are served, so the
+    /// grants and the operations here are good ones.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ns1_an_app_never_reaches_the_key_of_a_process_home_started() {
+        if !crate::binaries::run_isolated(
+            "api::handlers::provider::tests::ns1_an_app_never_reaches_the_key_of_a_process_home_started",
+        ) {
+            return;
+        }
+        async fn ask(
+            kind: SessionType,
+            passed_on: bool,
+            granted: Option<&str>,
+            scheme: &str,
+            op: &str,
+        ) -> (usize, Result<Json<Value>, (StatusCode, String)>) {
+            let registry = Arc::new(ProviderRegistry::new());
+            let provider = Arc::new(CapturingSchemeProvider::new("did"));
+            registry
+                .register_sub_provider("did", provider.clone())
+                .await
+                .unwrap();
+            let manager = Arc::new(CapabilityManager::new(
+                Arc::new(CapabilityStore::new()),
+                Arc::new(AuditLog::new()),
+                Arc::new(MetricsManager::new()),
+            ));
+            let session = Session::new(kind, None);
+            let mut headers = HeaderMap::new();
+            if passed_on {
+                headers.insert("X-Elastos-Capsule-Id", HeaderValue::from_static("an-app"));
+            }
+            if let Some(pattern) = granted {
+                let token = manager.grant(
+                    session.id.as_str(),
+                    ResourceId::new(pattern),
+                    provider_operation_action("did", op).unwrap(),
+                    TokenConstraints::default(),
+                    None,
+                );
+                headers.insert(
+                    "X-Capability-Token",
+                    HeaderValue::from_str(&token.to_base64().unwrap()).unwrap(),
+                );
+            }
+            let answer = provider_proxy(
+                State(ProviderProxyState {
+                    data_dir: std::path::PathBuf::new(),
+                    registry,
+                    capability_manager: Some(manager),
+                }),
+                Extension(session),
+                Path((scheme.to_owned(), op.to_owned())),
+                headers,
+                "{}".to_owned(),
+            )
+            .await;
+            let reached = provider.requests.lock().await.len();
+            (reached, answer)
+        }
+        let env = crate::api::gateway::HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV;
+        for started_by_home in [false, true] {
+            match started_by_home {
+                true => std::env::set_var(env, "did:key:home"),
+                false => std::env::remove_var(env),
+            }
+            for op in ["get_did", "sign_chat_message"] {
+                for granted in ["localhost://did/*", "elastos://did/*"] {
+                    for (kind, passed_on) in
+                        [(SessionType::Capsule, false), (SessionType::Shell, true)]
+                    {
+                        let what = format!("{kind:?} {op} {granted} {started_by_home}");
+                        if !started_by_home {
+                            let (reached, answer) =
+                                ask(kind, passed_on, Some(granted), "did", op).await;
+                            assert!(answer.is_ok(), "{what}: {answer:?}");
+                            assert_eq!(reached, 1, "{what}");
+                            continue;
+                        }
+                        for scheme in ["did", "DID", "Did"] {
+                            let (reached, answer) =
+                                ask(kind, passed_on, Some(granted), scheme, op).await;
+                            assert_eq!(
+                                answer.unwrap_err(),
+                                (
+                                    StatusCode::FORBIDDEN,
+                                    "an app reads this Home's identity on the app bridge".into()
+                                ),
+                                "{what} {scheme}"
+                            );
+                            assert_eq!(reached, 0, "{what} {scheme}");
+                        }
+                    }
+                }
+            }
+        }
+        // The owner's shell is not an app: it still meets only its own rules.
+        let (_, answer) = ask(SessionType::Shell, false, None, "did", "get_did").await;
+        assert!(
+            !format!("{answer:?}").contains("on the app bridge"),
+            "{answer:?}"
+        );
+    }
+
     #[tokio::test]
     async fn ns1_both_service_names_keep_exit_and_net_owner_only() {
         let state = ProviderProxyState {
