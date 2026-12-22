@@ -1455,6 +1455,71 @@ class ReleasePolicyTests(unittest.TestCase):
                         for command in builds[1:]:
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
 
+    def test_the_installed_paths_build_what_a_release_ships(self):
+        """One place says how a release is built. The release job, the platform table and the v3 paths agree with it."""
+        root = WORKFLOW.parents[2]
+        platforms = runpy.run_path(str(root / "scripts/release-platform-input.py"))["PLATFORMS"]
+        release = (WORKFLOW.parent / "release-package.yml").read_text()
+        clean = {name: value for name, value in os.environ.items()
+                 if name not in ("MACOSX_DEPLOYMENT_TARGET", "V3_START", "CARGO_TARGET_DIR") and "MUSL" not in name}
+        external = json.loads((root / "components.json").read_text())["external"]
+        integrity = runpy.run_path(str(root / "scripts/components-release-integrity-check.py"))
+        names = re.search(r"SUPPORT_BINARY_ASSETS=\((.*?)\)", (root / "scripts/publish-release.sh").read_text(), re.S)[1].split()
+        for name, (platform, target, _) in platforms.items():
+            told = subprocess.run(["bash", "-c", "source scripts/publish-release.sh; release_build_settings " + platform + """
+                echo "$RELEASE_TARGET|${RELEASE_TARGET_ARGS[*]+${RELEASE_TARGET_ARGS[*]}}"
+                env | grep -E '^(MACOSX_DEPLOYMENT_TARGET|CARGO_TARGET_.*_LINKER)='"""],
+                                  cwd=root, env=clean, capture_output=True, text=True, check=True).stdout.splitlines()
+            mac = platform.startswith("darwin")
+            self.assertEqual(told[0], f"{target}|" + ("" if mac else f"--target {target}"))
+            setting, value = told[1].split("=")
+            self.assertEqual(len(told), 2)
+            self.assertRegex(release, rf'(?m)^      {setting}: "?{re.escape(value)}"?$')
+            if not mac:
+                self.assertRegex(release, rf"(?m)^            platform: {name}\n            target: {target}$")
+            # The v3 paths: a stand-in for cargo writes down each build and its settings.
+            system, machine = {"linux-amd64": ("Linux", "x86_64"), "linux-arm64": ("Linux", "aarch64"),
+                               "darwin-arm64": ("Darwin", "arm64")}[platform]
+            with tempfile.TemporaryDirectory() as directory, self.subTest(platform):
+                folder = Path(directory)
+                (folder / "cargo").write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                                              "with open(os.environ['BUILDS'], 'a') as out: out.write(json.dumps("
+                                              "[os.getcwd(), sys.argv[1:], os.environ.get(os.environ['SETTING']), "
+                                              "os.environ.get('ELASTOS_RELEASE_VERSION')]) + '\\n')\n")
+                (folder / "uname").write_text(f'#!/bin/sh\n[ "$1" = -m ] && echo {machine} || echo {system}\n')
+                for shim in ("cargo", "uname"):
+                    (folder / shim).chmod(0o755)
+                done = subprocess.run(
+                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--out", str(folder / "out")], cwd=root,
+                    env={**clean, "V3_BUILD": "shipped", "BUILDS": str(folder / "builds"), "SETTING": setting,
+                         "CARGO_TARGET_DIR": str(folder / "target"), "PATH": f"{folder}:{os.environ['PATH']}"},
+                    capture_output=True, text=True)
+                self.assertNotEqual(done.returncode, 0)  # nothing was built, so there is no program to test
+                # Building ahead of a run makes the same programs and leaves nothing beside them.
+                ahead = subprocess.run(
+                    ["bash", "scripts/v3-installed-binary-acceptance.sh", "--build-only"], cwd=root,
+                    env={**clean, "V3_BUILD": "shipped", "BUILDS": str(folder / "ahead"), "SETTING": setting,
+                         "CARGO_TARGET_DIR": str(folder / "ahead-target"), "PATH": f"{folder}:{os.environ['PATH']}"},
+                    capture_output=True, text=True)
+                if not mac:  # there the signing step needs a real program
+                    self.assertEqual(ahead.returncode, 0, ahead.stderr)
+                    self.assertEqual(list((folder / "ahead-target").iterdir()), [])
+                    self.assertEqual((folder / "ahead").read_text(), (folder / "builds").read_text())
+                builds = [json.loads(line) for line in (folder / "builds").read_text().splitlines()]
+                self.assertEqual(builds.pop(0)[1][-4:], ["-p", "elastos-bundle-identity", "--bin", "bundle-cid"])
+                version = re.search(r'(?ms)^\[workspace\.package\]\n.*?^version = "(.*?)"$',
+                                    (root / "elastos/Cargo.toml").read_text())[1]
+                start = ["build", "--locked", "--release", "--message-format=json-render-diagnostics",
+                         *([] if mac else ["--target", target])]
+                for build in builds:
+                    self.assertEqual((build[1][:len(start)], build[2:]), (start, [value, version]), build)
+                rest = [(Path(build[0]).name, build[1][len(start):]) for build in builds]
+                self.assertEqual(rest.pop(0), ("elastos", ["-p", "elastos-server", "--bin", "elastos"]))
+                if platform in external["browser-vz-engine-supervisor"]["platforms"]:
+                    self.assertEqual(rest.pop(), ("elastos", ["-p", "elastos-vz", "--bin", "browser-vz-engine-supervisor"]))
+                self.assertEqual(rest, [(one, []) for one in [*names, "home-cli"]
+                                        if integrity["resolve_platform_info"](external[one], platform)[1] is not None])
+
     def test_arm64_musl_compile_cache(self):
         # Start from the same pinned actions as test-elastos. Only compiler
         # objects and registry inputs can return, never a built helper or test.
@@ -2753,7 +2818,9 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_a_run_of_the_installed_paths_on_the_branch_always_finishes(self):
         source = WORKFLOW.with_name("v3-installed-paths.yml").read_text()
-        self.assertEqual(field(jobs(source)["v3-installed-paths"], "V3_START"), "home")
+        job = jobs(source)["v3-installed-paths"]
+        self.assertEqual((field(job, "V3_START"), field(job, "V3_BUILD")), ("home", "shipped"))
+        self.assertNotIn("CARGO_PROFILE", job)  # a release has no profile of its own
         concurrency = source.split("\nconcurrency:\n", 1)[1].split("\njobs:\n", 1)[0]
         for event, ref in (("pull_request", "refs/pull/9/merge"), ("push", "refs/heads/spike/agent-host"),
                            ("schedule", "refs/heads/spike/agent-host"), ("workflow_dispatch", "refs/heads/spike/agent-host")):

@@ -4,12 +4,13 @@
   combine.py MAC.json LINUX-ARM64.json LINUX-X86-64.json [--perf perf.json]... [--main REF] [--out FILE] [--require-all]
 
 "passes on all 3" means that a check passed on each of them. A system without a result is named in the row ("not
-run") and never counts as a pass. A pass counts only from a run that started Home as a person does (V3_START=home):
-with `elastos gateway` the row says "gateway only". For a check of run.TWO_HOMES a second Home may use the gateway; the
-last lines name these checks and what stays unproven. A check is "closed" only when, besides that, the commit is
-main's newest one (REF, by default origin/spike/agent-host; run `git fetch` first) and has this very test and this
-runner. So everything a test uses is what main has today, and a branch, or a test that nobody has merged, can show
-that a check works but cannot close it.
+run") and never counts as a pass. A pass counts only from a run of what a release ships (V3_BUILD=shipped) that
+started Home as a person does (V3_START=home). Any other pass reads "quick only", and the row says why. For a check
+of run.TWO_HOMES a second Home may use the gateway; the last lines name these checks and what stays unproven.
+
+A check is "closed" only when, besides that, the commit is main's newest one (REF, by default
+origin/spike/agent-host; run `git fetch` first) and has this very test and this runner. So everything a test uses is
+what main has today, and a branch, or a test that nobody has merged, can show that a check works but cannot close it.
 
 All results must be for the same commit, built from it, without local changes, and made by the tests that lie
 beside this script: a result of an older test says nothing about what the test asks today.
@@ -35,13 +36,13 @@ import run  # noqa: E402 - the runner beside this file
 SYSTEMS = {"Darwin-arm64": "Mac ARM64", "Linux-aarch64": "Linux ARM64", "Linux-x86_64": "Linux x86-64"}
 # The worst state wins, so nothing one system found is hidden by the other.
 ORDER = ("FAIL", "NO RESULT", "NOT CONNECTED", "PASS")
-GATEWAY = "gateway only"  # it passes, but Home was not started as a person does
+QUICK = "quick only"  # it passes, but not with the shipped programs, or not with Home started as a person does
 
 
 def merge(old, new):
-    """Two results of one system. A pass with the quick start adds nothing to a result with the person's start."""
-    both = [state for state in (old, new) if state != GATEWAY]
-    return min(both, key=ORDER.index) if both else GATEWAY
+    """Two results of one system. A quick pass adds nothing to a result that counts."""
+    both = [state for state in (old, new) if state != QUICK]
+    return min(both, key=ORDER.index) if both else QUICK
 
 
 def git(*args):
@@ -70,6 +71,8 @@ def inspect(path, result):
             row.get("start") not in ("none", "home", "home+second", "gateway") or
             result["start"] != "home" and row["start"].startswith("home") for row in result["rows"]):
         refuse("does not say how Home was started")
+    if result.get("build") not in run.BUILDS:
+        refuse("does not say which build was tested")
     if result["platform"] not in SYSTEMS:
         refuse(f"is from {result['platform']}, none of {', '.join(SYSTEMS.values())}")
     listed = dict({name: number for number, (_, names) in run.PATHS.items() for name in names},
@@ -91,9 +94,15 @@ GATE, BROWSER, BUDGETS = "scripts/perf-gate.py", "scripts/perf-gate-home.mjs", "
 HELPER = "elastos-component-worker"
 
 
+def counted(name, values):
+    """As the gate judges: the worst reading counts, and for time the median."""
+    return statistics.median(values) if name == "open" else max(values)
+
+
 def perf(receipts, commit):
     """{system: state} of PERF-1, worked out from the rounds that its gate measured and from the sizes of
-    the installed apps. The receipt's own summary and verdict are not read."""
+    the installed apps, and a line for each measurement that says what it read on which processor: a slow machine is
+    no slow program. The receipt's own summary and verdict are not read."""
     budgets = json.loads(git("show", f"{commit}:{BUDGETS}") or "{}")
     tree = git("rev-parse", f"{commit}^{{tree}}") or b""
     mib = 1024 * 1024
@@ -102,6 +111,8 @@ def perf(receipts, commit):
               "helper": budgets.get("app_helper_memory_mib", 0) * mib,
               "idle": budgets.get("home_idle_memory_mib", 0) * mib}
     found = {platform.replace("-", " "): [] for platform in SYSTEMS}
+    notes, units = [], {"open": ("opening an app", 1, "ms"), "idle": ("Home at rest", mib, "MiB"),
+                        "helper": ("an app's helper", mib, "MiB"), "package": ("the largest app", mib, "MiB")}
     source = {"commit": commit, "clean": True, "tree": tree.decode().strip()}
     for receipt in receipts:
         machine, rounds, basis = receipt["machine"].split(",")[0], receipt["rounds"], receipt["helper_basis"]
@@ -119,16 +130,18 @@ def perf(receipts, commit):
                                 if program["program"] == HELPER), default=None) for row in rounds]}
         good = {name: [value for value in values if value and value > 0] for name, values in read.items()}
         by_home = basis.startswith("started by Home")
+        numbers = [f"{what} {counted(name, good[name]) / size:.3g} of {limits[name] / size:g} {unit}"
+                   for name, (what, size, unit) in units.items() if good[name]]
+        computer = ", ".join(receipt["machine"].split(", ")[1:])
+        notes.append(f"PERF-1 on {SYSTEMS[machine.replace(' ', '-')]} ({computer}): {', '.join(numbers)}.")
         # Five rounds, and every reading in every one of them: a helper that is gone in four rounds was not measured.
         whole = len(rounds) >= 5 and all(good[name] and len(good[name]) == len(read[name])
                                          for name in read if name != "helper" or by_home)
-        # As the gate judges: the worst reading counts, and for time the median.
-        over = any(values and (statistics.median(values) if name == "open" else max(values)) > limits[name]
-                   for name, values in good.items())
+        over = any(values and counted(name, values) > limits[name] for name, values in good.items())
         wrong = over or any(row.get("not_running") for row in rounds) or basis.startswith("installed, but")
         found[machine].append("FAIL" if wrong else "NO RESULT" if not whole else "PASS" if by_home else "NOT CONNECTED")
     return {SYSTEMS[machine.replace(" ", "-")]: min(states, key=ORDER.index) if states else "not run"
-            for machine, states in found.items()}
+            for machine, states in found.items()}, notes
 
 
 def main(argv=None):
@@ -148,7 +161,7 @@ def main(argv=None):
     commit = commits.pop()
     # Every check is in the table, also one that no result names.
     seen, tests = {check: {} for _, checks in run.PATHS.values() for check in checks}, {}
-    seen["PERF-1"], second = {}, {}
+    seen["PERF-1"], second, reasons = {}, {}, {}
     for result in results:
         system = SYSTEMS[result["platform"]]
         for row in result["rows"]:
@@ -163,8 +176,12 @@ def main(argv=None):
             if row["ran"]:
                 as_a_person = row["start"] in ("home", "none") or \
                     row["start"] == "home+second" and row["check"] in run.TWO_HOMES
-                state = row["state"] if as_a_person or row["state"] != "PASS" else GATEWAY
-                states[system] = merge(states.get(system, GATEWAY), state)
+                why = [] if row["state"] != "PASS" else [
+                    *(["not started as a person does"] if not as_a_person else []),
+                    *(["not what a release ships"] if result["build"] != "shipped" else [])]
+                state = QUICK if why else row["state"]
+                states[system] = merge(states.get(system, QUICK), state)
+                reasons[row["check"], system] = " and ".join(why)
                 if state == "PASS" and row["start"] == "home+second":
                     second[row["check"]] = run.TWO_HOMES[row["check"]]
     on_main = (git("rev-parse", "--verify", f"{options.main}^{{commit}}") or b"").decode().strip() == commit
@@ -173,7 +190,7 @@ def main(argv=None):
         "v3-installed-binary-acceptance.sh"))
     ours = {row["check"]: same(commit, row["test_file"], row["test_sha256"])
             for result in results for row in result["rows"] if row["ran"]}
-    seen["PERF-1"] = perf([json.loads(path.read_text()) for path in options.perf], commit)
+    seen["PERF-1"], notes = perf([json.loads(path.read_text()) for path in options.perf], commit)
     ours["PERF-1"] = True  # perf() compares it with the commit itself
     rows = []
     for check, states in seen.items():
@@ -181,22 +198,22 @@ def main(argv=None):
         ran = [state for state in states.values() if state != "not run"]
         missing = [system for system, state in states.items() if state == "not run"]
         nothing = "NO RESULT" if check in run.MEASURED else "NOT CONNECTED"
-        state = min(("PASS" if state == GATEWAY else state for state in ran), key=ORDER.index) if ran else nothing
-        if state == "PASS" and (missing or GATEWAY in ran):
+        state = min(("PASS" if state == QUICK else state for state in ran), key=ORDER.index) if ran else nothing
+        if state == "PASS" and (missing or QUICK in ran):
             state = "NO RESULT"
         rows.append({"check": check, "state": state, "systems": states, "missing": missing,
                      "closed": state == "PASS" and on_main and runner and ours[check]})
     closed = sorted(row["check"] for row in rows if row["closed"])
     every = sum(row["state"] == "PASS" for row in rows)
-    combined = {"schema": "elastos.v3-acceptance-combined/v4", "commit": commit, "newest_on_main": on_main,
+    combined = {"schema": "elastos.v3-acceptance-combined/v5", "commit": commit, "newest_on_main": on_main,
                 "closed": closed, "rows": rows}
     lines = [f"{'check':<10} {'all 3 systems':<16}" + "".join(f"{system:<15}" for system in SYSTEMS.values())]
     for row in rows:
         word = "closed" if row["closed"] else "passes on all 3" if row["state"] == "PASS" else row["state"]
         # One that ran somewhere says where it did not.
         gaps = [f"{system}: not run" for system in row["missing"]] if len(row["missing"]) < len(SYSTEMS) else []
-        gaps += [f"{system}: not started as a person does"
-                 for system, state in row["systems"].items() if state == GATEWAY]
+        gaps += [f"{system}: {reasons[row['check'], system]}"
+                 for system, state in row["systems"].items() if state == QUICK]
         lines.append((f"{row['check']:<10} {word:<16}" + "".join(f"{state:<15}" for state in row["systems"].values())
                       + "; ".join(gaps)).rstrip())
     lines.append(f"{len(closed)} of {len(rows)} checks are closed. {every} pass on {', '.join(SYSTEMS.values())}. "
@@ -207,6 +224,7 @@ def main(argv=None):
             "this is not main's newest commit." if not on_main else
             "this runner is not the one on main." if not runner else
             "the test that ran is not the one in this commit."))
+    lines += notes
     for check, home in second.items():
         lines.append(f"{check}: {home} was started with `elastos gateway`, because the person's start has one port.")
     lines.append(run.WITHOUT_ROW)

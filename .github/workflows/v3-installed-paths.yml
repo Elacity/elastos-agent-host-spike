@@ -39,10 +39,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      # Only the link time differs from a release: no features, no test hooks.
-      CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
-      # Home as a person starts it: no other start closes a check.
+      # What a release ships, and Home as a person starts it: nothing else closes a check.
+      V3_BUILD: shipped
       V3_START: home
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -52,7 +50,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,x86_64-unknown-linux-musl
+      - name: install the musl compiler of the release job
+        run: |
+          apt=(sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30)
+          "${apt[@]}" update
+          "${apt[@]}" install -y musl-tools
       - name: fetch the pinned builder image for CC-2
         # Path 11 builds in this image and fetches nothing itself. Without it CC-2 is NO RESULT.
         continue-on-error: true

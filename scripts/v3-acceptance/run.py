@@ -12,9 +12,10 @@ A PASS also needs a trace that the installed program itself was used for that ch
 was installed must be the one that was built. A result names a commit only when git itself says so, the same
 before the build, before the tests and after them.
 
-One run speaks for one system only, and for one way to start Home (V3_START, see v3home.py). A check is closed when
-it passes on Mac ARM64, Linux ARM64 and Linux x86-64 for the same commit, with Home started as a person starts it:
-scripts/v3-acceptance/combine.py puts the results together.
+One run speaks for one system only, and for one way to start Home (V3_START, see v3home.py), and for one build
+(V3_BUILD). A check is closed when it passes on Mac ARM64, Linux ARM64 and Linux x86-64 for the same commit, with the
+programs a release ships and with Home started as a person starts it: scripts/v3-acceptance/combine.py puts the
+results together.
 
 This repository is public, so the table says PASS, FAIL, NOT CONNECTED or NO RESULT with a neutral reason. What a
 test saw goes only to the file named by --private, which CI may not use.
@@ -34,8 +35,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-SCHEMA = "elastos.v3-acceptance/v3"
+SCHEMA = "elastos.v3-acceptance/v4"
 STARTS = {"home": "`elastos home --browser`, as a person does", "gateway": "`elastos gateway`, the quick way"}
+BUILDS = {"shipped": "what a release ships", "quick": "a quick build, not what a release ships",
+          "given": "given from outside"}
 STATES = ("PASS", "FAIL", "NOT CONNECTED", "NO RESULT")
 NEUTRAL = {"PASS": "the acceptance test passes in the installed program",
            "FAIL": "the acceptance test does not pass; its owner has the details",
@@ -291,6 +294,9 @@ def main():
     start = os.environ.setdefault("V3_START", "gateway")
     if start not in STARTS:
         raise SystemExit(f"V3_START is {start!r}; it can be {' or '.join(STARTS)}")
+    build = os.environ.get("V3_BUILD", "given") if os.environ.get("V3_BUILT") == "1" else "given"
+    if build not in BUILDS:
+        raise SystemExit(f"V3_BUILD is {build!r}; it can be {' or '.join(BUILDS)}")
     tree = Path(os.environ.get("V3_TREE") or ROOT)
     options.out.mkdir(parents=True, exist_ok=True)
     program = Path(os.environ["V3_BIN"]) / "elastos"
@@ -345,7 +351,7 @@ def main():
     drop(program.parent)
     ran = [row for row in rows if row["ran"]]
     count = {state: sum(row["state"] == state for row in ran) for state in STATES}
-    result = {"schema": SCHEMA, "harness": harness(), "commit": commit, "start": start,
+    result = {"schema": SCHEMA, "harness": harness(), "commit": commit, "start": start, "build": build,
               "program_sha256": expected, "platform": f"{os.uname().sysname}-{os.uname().machine}",
               "count": count, "passed": sorted(
                   row["check"] for row in rows if row["state"] == "PASS"
@@ -361,6 +367,7 @@ def main():
                  f"{count['NOT CONNECTED']} not connected, {count['NO RESULT']} no result. {len(rows) - len(ran)} not tried. Commit "
                  + (commit if commit.startswith("unknown") else commit[:12] + commit[40:]) + ".")
     lines.append(f"Home was started with {STARTS[start]}." + ("" if start == "home" else " That closes no check."))
+    lines.append(f"The programs are {BUILDS[build]}." + ("" if build == "shipped" else " That closes no check."))
     other = [row["check"] for row in ran if start == "home" and row["start"] not in ("home", "none")]
     if other:
         lines.append(f"Not every Home of these checks was started so: {', '.join(other)}.")

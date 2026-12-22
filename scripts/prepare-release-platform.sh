@@ -104,11 +104,13 @@ SOURCE_TREE=$(git rev-parse 'HEAD^{tree}')
 [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || die "Source checkout must be clean"
 
 case "$(uname -s):$(uname -m)" in
-    Linux:x86_64) PLATFORM=x86_64-linux; SETUP_PLATFORM=linux-amd64; TARGET=x86_64-unknown-linux-musl ;;
-    Linux:aarch64|Linux:arm64) PLATFORM=aarch64-linux; SETUP_PLATFORM=linux-arm64; TARGET=aarch64-unknown-linux-musl ;;
-    Darwin:arm64|Darwin:aarch64) PLATFORM=aarch64-darwin; SETUP_PLATFORM=darwin-arm64; TARGET=aarch64-apple-darwin ;;
+    Linux:x86_64) PLATFORM=x86_64-linux; SETUP_PLATFORM=linux-amd64 ;;
+    Linux:aarch64|Linux:arm64) PLATFORM=aarch64-linux; SETUP_PLATFORM=linux-arm64 ;;
+    Darwin:arm64|Darwin:aarch64) PLATFORM=aarch64-darwin; SETUP_PLATFORM=darwin-arm64 ;;
     *) die "Native preparation supports Linux x86_64/ARM64 and macOS ARM64" ;;
 esac
+release_build_settings "$SETUP_PLATFORM" || die "No release build settings for $SETUP_PLATFORM"
+TARGET=$RELEASE_TARGET
 if [[ -n "$BROWSER_VM_IMAGE_SET" && "$SETUP_PLATFORM" == linux-amd64 ]]; then
     die "This host uses a remote Browser Engine; ARM64 guest inputs belong to Mac/Jetson"
 fi
@@ -259,8 +261,8 @@ fi
 # missing target on a loaded machine.
 installed_targets="$(rustup target list --installed)" || die "Could not list installed Rust targets"
 grep -Fxq "$TARGET" <<<"$installed_targets" || die "Required Rust target is not installed: $TARGET"
-# Native macOS uses the same Cargo cache as normal source-home builds. Linux
-# keeps its explicit musl target; the receipt still records the actual target.
+# Native macOS names no target. Linux names its musl target; the receipt still
+# records the actual target.
 BUILD_TARGET="$TARGET"
 if [[ "$PLATFORM" == aarch64-darwin ]]; then
     [[ "$(rustc -vV | sed -n 's/^host: //p')" == "$TARGET" ]] || die "Rust host differs from native Mac target"

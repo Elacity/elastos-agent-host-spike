@@ -409,7 +409,7 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                           "test_sha256": "a"}, **(row[0] if row and check in states else {})) for check in numbers]
             paths.append(self.root / f"result-{number}.json")
             paths[-1].write_text(json.dumps(dict({
-                "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "start": "home",
+                "schema": run.SCHEMA, "harness": run.harness(), "commit": "c" * 40, "platform": platform, "start": "home", "build": "shipped",
                 "program_sha256": "e" * 64, "rows": rows,
                 "passed": sorted(row["check"] for row in rows if row["state"] == "PASS")}, **changes)))
         done = subprocess.run([sys.executable, str(self.run_py.with_name("combine.py")), *map(str, paths), "--out",
@@ -456,11 +456,18 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
         gateway = (system, one, quick, quick)
         done, rows = self.combine(*rest, gateway)
         self.assertEqual(rows["CC-4"], "NO RESULT", done.stderr)
-        self.assertRegex(done.stdout, r"(?m)^CC-4 +NO RESULT +PASS +gateway only +PASS +Linux ARM64: not started as a person")
+        self.assertRegex(done.stdout, r"(?m)^CC-4 +NO RESULT +PASS +quick only +PASS +Linux ARM64: not started as a person")
         self.assertEqual(self.combine(*every, gateway)[1]["CC-4"], "PASS")
         self.assertEqual(self.combine(*rest, (system, {"CC-4": "FAIL"}, quick, quick))[1]["CC-4"], "FAIL")
         self.assertEqual(self.combine(*every, (system, {"CC-4": "FAIL"}, quick, quick))[1]["CC-4"], "FAIL")
-        # A path that needs two Homes at once may have the second one that way, and the table says which. No other may.
+        # The same for a build that no release ships, and both reasons are named.
+        for build in ("quick", "given"):
+            done, rows = self.combine(*rest, (system, one, {"build": build}))
+            self.assertEqual(rows["CC-4"], "NO RESULT", done.stderr)
+            self.assertRegex(done.stdout, r"(?m)^CC-4 .*quick only +PASS +Linux ARM64: not what a release ships$")
+        done = self.combine(*rest, (system, one, dict(quick, build="quick"), quick))[0]
+        self.assertIn("Linux ARM64: not started as a person does and not what a release ships", done.stdout)
+        # A check that needs two Homes at once may have the second one that way, and the table says which. No other may.
         beside = {"start": "home+second"}
         done, rows = self.combine(*rest, (system, one, {}, beside))
         self.assertEqual(rows["CC-4"], "PASS", done.stderr)
@@ -490,6 +497,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 "a word for true": ("Linux-x86_64", one, {}, {"ran": "false"}),
                 "rows missing": ("Linux-x86_64", one, {"rows": [row]}),
                 "another system": ("Windows-x86_64", one, {}),
+                "no word about the build": ("Linux-x86_64", one, {"build": None}),
+                "a build nobody knows": ("Linux-x86_64", one, {"build": "mine"}),
                 "no word about the start": ("Linux-x86_64", one, {"start": None}),
                 "no word about one start": ("Linux-x86_64", one, {}, {"start": None}),
                 "a person's start in a quick run": ("Linux-x86_64", one, {"start": "gateway"}, {"start": "home"}),
@@ -745,7 +754,8 @@ esac
                 state, way, private, table = self.start(code, start)
                 self.assertEqual((state, way), wanted, private)
                 self.assertIn(f"Home was started with `elastos {'home --browser' if start == 'home' else 'gateway'}`", table)
-                self.assertEqual("closes no check" in table, start == "gateway")
+                self.assertEqual("the quick way. That closes no check" in table, start == "gateway")
+                self.assertIn("The programs are given from outside. That closes no check.", table)
                 self.assertEqual("Not every Home of these checks was started so: CC-4" in table,
                                  start == "home" and way not in ("home", "none"))
         self.assertIn("V3_START", subprocess.run(
@@ -815,7 +825,7 @@ esac
 
         def every(main="main", again=True, systems=3, **changes):
             if again:
-                self.table({}, "--path", "4", extra={"V3_TREE": str(tree), "V3_START": "home"})
+                self.table({}, "--path", "4", extra={"V3_TREE": str(tree), "V3_START": "home", "V3_BUILD": "shipped"})
             result = json.loads((self.root / "out/v3-acceptance.json").read_text())
             paths = []
             for system in ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")[:systems]:
@@ -884,7 +894,7 @@ esac
         def state(change=None, on="Linux aarch64", machines=systems):
             paths = []
             for machine in machines:
-                receipt = {"source": dict(source), "machine": f"{machine}, 8 cores", "gate_sha256": measured_by,
+                receipt = {"source": dict(source), "machine": f"{machine}, 8 cores, Some Processor", "gate_sha256": measured_by,
                            "gate_parts_sha256": dict(parts),
                            "runtime_sha256": "sha256:" + "e" * 64,
                            "helper_basis": "started by Home, running Documents", "packages": {"documents": 9},
@@ -900,6 +910,9 @@ esac
             done, rows = self.combine(("Darwin-arm64", {}, {"commit": commit}), ("Linux-aarch64", {}, {"commit": commit}),
                                       options=["--main", "main", *paths])
             self.assertEqual(done.returncode, 0, done.stderr)
+            told = [line for line in done.stdout.splitlines() if line.startswith("PERF-1 on ")]
+            self.assertTrue(all("(8 cores, Some Processor): " in line for line in told), told)
+            self.notes = "\n".join(told)
             return rows["PERF-1"], "PERF-1     closed" in done.stdout
 
         def each(*path):
@@ -919,6 +932,7 @@ esac
             return [{"program": "elastos-component-worker", "bytes": size}]
         self.assertEqual(state(), ("PASS", True))
         self.assertEqual(state(lambda r: r.pop("results")), ("PASS", True))  # nobody reads the gate's own verdict
+        self.assertEqual(self.notes.count("opening an app 9 of 500 ms, Home at rest"), 3, self.notes)
         self.assertEqual(state(machines=()), ("NO RESULT", False))
         for missing in systems:
             self.assertEqual(state(machines=[name for name in systems if name != missing]), ("NO RESULT", False))
