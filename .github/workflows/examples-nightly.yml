@@ -154,11 +154,11 @@ jobs:
           cd elastos
           CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --locked --release \
             --target x86_64-unknown-linux-musl -p elastos-server --bin elastos
-      - name: create, build, sign and preview a new app with it
+      - name: create, build, sign and preview new apps with it
         timeout-minutes: 15
         shell: bash
         run: |
           program="$RUNNER_TEMP/target/x86_64-unknown-linux-musl/release/elastos"
           file "$program" | grep -E 'static(ally|-pie) linked'
-          # Remove with #2403: the option accepts one untried case, an app whose inner record was changed.
-          python3 scripts/v3-acceptance/app_journey.py --inner-record-may-be-missing "$program"
+          python3 scripts/v3-acceptance/app_journey.py "$program"
+          python3 scripts/v3-acceptance/kit_journey.py "$program"

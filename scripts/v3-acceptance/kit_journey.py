@@ -11,6 +11,7 @@ It exits 1 unless all of it works. The machine needs Rust with the wasm32-unknow
 """
 import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -111,6 +112,11 @@ def renew(program, project):
 def journey(program, folder, _data):
     every_block(program, folder)
     renew(program, with_part(program, folder))
+    # The first thing a developer may do with either starter: its own test, without Home.
+    for project in ("every-block", "with-part"):
+        done = subprocess.run(["cargo", "test", "--locked", "--quiet"], cwd=folder / project, env=program.env,
+                              capture_output=True, text=True)
+        assert done.returncode == 0, f"`cargo test` fails in {project}: {app_journey.one_line(done.stderr)}"
 
 
 def main(source):
