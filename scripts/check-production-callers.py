@@ -322,6 +322,9 @@ class Source:
                 else:
                     self.scan(tokens, i + 2, stop, item, module)
                     self.add(item, module)
+                    # The program's allocator is called by every allocation, and by no line of code.
+                    if word == "static" and any("global_allocator" in tokens.text[a:b] for a, b in spans):
+                        self.impl_refs[""].append(item)
             i = stop
 
     def add(self, item, module):
