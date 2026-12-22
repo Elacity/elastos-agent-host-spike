@@ -1379,7 +1379,7 @@ pub(crate) fn app_parts<'a>(
             why,
         };
         let name = match file.strip_suffix(".wasm") {
-            Some(name) if elastos_module_record::check_name(name).is_ok() => name,
+            Some(name) if elastos_module_record::check_dependency_name(name).is_ok() => name,
             _ => return Err(refused(file, PartRefusal::BadFile)),
         };
         let size = bytes.len();
