@@ -1111,12 +1111,18 @@ async fn dispatch_inbox_action(
         }
         #[cfg(unix)]
         ensure_may_answer(data_dir, context.principal_id(), request_id).await?;
+        // Taken before the answer: once the child has it, the request is no
+        // longer open, and another look at Inbox forgets the card.
+        #[cfg(unix)]
+        let card = super::super::home_door::take_card(data_dir, request_id);
         let answered = match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
             false => deny_runtime_capability_request(data_dir, request_id).await,
         }?;
         #[cfg(unix)]
-        super::super::home_door::settle_card(data_dir, request_id, approve);
+        if let Some(card) = card.filter(|_| approve) {
+            super::super::home_door::allow(data_dir, card);
+        }
         return Ok(answered);
     }
     if let Some(request_id) = action_id.strip_prefix("service-approve-request:") {

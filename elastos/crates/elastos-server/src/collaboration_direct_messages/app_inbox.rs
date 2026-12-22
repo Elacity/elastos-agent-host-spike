@@ -106,6 +106,9 @@ pub(super) struct AppInbox {
     sent: VecDeque<SentMessage>,
     /// `(app, event)`, oldest first.
     notices: VecDeque<(String, Value)>,
+    /// Messages handed out and not settled yet. They keep their place, so one
+    /// that comes back always fits.
+    handed_out: usize,
 }
 
 fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
@@ -154,21 +157,41 @@ impl AppInbox {
     }
 
     /// An event no app got: it is the next one again.
+    /// One notice that no longer fits is the oldest, and gives way.
     fn give_back(&mut self, app: &str, event: Value) {
         if event["kind"] == "received" {
             self.messages.push_front(event);
-        } else {
+        } else if self.notices.len() < MAX_NOTICES {
             self.notices.push_front((app.to_string(), event));
         }
+    }
+
+    fn settled(&mut self, event: &Value) {
+        if event["kind"] == "received" {
+            self.handed_out = self.handed_out.saturating_sub(1);
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.messages.len() + self.handed_out >= MAX_QUEUED
     }
 
     /// The next event for `app`: its own notices first, then a message.
     fn next(&mut self, app: &str) -> Option<Value> {
         match self.notices.iter().position(|(owner, _)| owner == app) {
             Some(index) => self.notices.remove(index).map(|(_, event)| event),
-            None => self.messages.pop_front(),
+            None => {
+                let message = self.messages.pop_front()?;
+                self.handed_out += 1;
+                Some(message)
+            }
         }
     }
+}
+
+/// The answer to a reference that names no WebSpace object.
+pub(crate) fn bad_attachment() -> Value {
+    refused(BAD_ATTACHMENT)
 }
 
 fn refused((code, message): Refusal) -> Value {
@@ -320,12 +343,18 @@ impl CollaborationDirectMessageService {
         }
         if request["op"] == APP_EVENT_DONE_OP {
             let event = request["event"].clone();
-            if request["handed_over"] == true {
-                self.say_read(&context, &event);
-            } else {
+            let handed_over = request["handed_over"] == true;
+            {
                 let mut inboxes = self.app_inboxes();
                 let person = context.profile.document().profile_did.clone();
-                inboxes.entry(person).or_default().give_back(app, event);
+                let inbox = inboxes.entry(person).or_default();
+                inbox.settled(&event);
+                if !handed_over {
+                    inbox.give_back(app, event.clone());
+                }
+            }
+            if handed_over {
+                self.say_read(&context, &event);
             }
             return Ok(json!({"status": "ok"}));
         }
@@ -504,7 +533,7 @@ impl CollaborationDirectMessageService {
         }
         let mut inboxes = self.app_inboxes();
         let inbox = inboxes.entry(delivery.to).or_default();
-        if inbox.messages.len() >= MAX_QUEUED {
+        if inbox.is_full() {
             return Err(INBOX_FULL);
         }
         inbox.messages.push_back(json!({
@@ -664,6 +693,26 @@ mod tests {
             assert_eq!(inbox.next(app), Some(event));
         }
         assert_eq!(inbox.next("reader").unwrap()["message_id"], "m-2");
+    }
+
+    /// A message that an app holds keeps its place until it is settled.
+    #[test]
+    fn a_message_handed_out_keeps_its_place() {
+        let mut inbox = AppInbox::default();
+        for id in 0..MAX_QUEUED {
+            assert!(!inbox.is_full());
+            let message = json!({"kind": "received", "message_id": id.to_string()});
+            inbox.messages.push_back(message);
+        }
+        let message = inbox.next("reader").unwrap();
+        assert!(inbox.is_full());
+        inbox.settled(&message);
+        inbox.give_back("reader", message);
+        assert!(inbox.is_full());
+        assert_eq!(inbox.messages.len(), MAX_QUEUED);
+        let message = inbox.next("reader").unwrap();
+        inbox.settled(&message);
+        assert!(!inbox.is_full());
     }
 
     /// The oldest notice gives way, and notices take no room from messages.

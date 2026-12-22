@@ -72,6 +72,8 @@ const V2_MESSAGING_NEXT_EVENT_DEADLINE: Duration = Duration::from_secs(30);
 const V2_MESSAGING_BODY_MAX: usize = 32 * 1024;
 const V2_MESSAGING_ATTACHMENTS_MAX: usize = 16;
 const V2_MESSAGING_ATTACHMENT_BYTES_MAX: usize = 512;
+/// Refuses the generic call for a backend with an interface of its own.
+const OWN_INTERFACE: &str = "this service has its own interface; the app must pin it";
 const MESSAGING_SEND_URI: &str = "elastos://messaging/inbox/send";
 const MESSAGING_NEXT_EVENT_URI: &str = "elastos://messaging/inbox/next_event";
 
@@ -4155,6 +4157,9 @@ impl ComponentState {
         if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
             return Err(V2BusError::Denied("Runtime owns this backend".into()));
         }
+        if elastos_common::localhost::has_own_interface(&request.resource) {
+            return Err(V2BusError::Denied(OWN_INTERFACE.into()));
+        }
         if elastos_backend(&request.resource) == Some("peer") {
             return Err(V2BusError::Unavailable(
                 "peer calls are not available".into(),
@@ -4554,6 +4559,9 @@ impl elastos::bus::providers::Host for ComponentState {
                 "Runtime owns this backend".into(),
             ));
         }
+        if elastos_common::localhost::has_own_interface(&request.resource) {
+            return Err(elastos::bus::types::BusError::Denied(OWN_INTERFACE.into()));
+        }
         let Some(grant) = request.grant.filter(|grant| !grant.is_empty()) else {
             return Err(elastos::bus::types::BusError::Denied(
                 "resource invoke requires a capability grant".into(),
@@ -4836,12 +4844,6 @@ fn uses_provider_invoke(request: &v2::elastos::bus::types::InvokeRequest) -> boo
 }
 
 fn provider_host_deadline(resource: &str, operation: &str) -> Duration {
-    if resource == MESSAGING_SEND_URI && operation == "send" {
-        return V2_MESSAGING_SEND_DEADLINE;
-    }
-    if resource == MESSAGING_NEXT_EVENT_URI && operation == "next_event" {
-        return V2_MESSAGING_NEXT_EVENT_DEADLINE;
-    }
     if operation == "submit_agent_plan" && resource == "elastos://inspect/submit_agent_plan" {
         return V2_PLAN_HOST_DEADLINE;
     }
@@ -6524,6 +6526,52 @@ mod tests {
         assert!(!state.may_read_attachments(&[note]));
         state.grants.lock().unwrap().revoke("photos");
         assert!(!state.may_read_attachments(photo));
+    }
+
+    /// The generic call reaches no backend that has its own interface, in
+    /// either Bus generation and whatever grant the app holds.
+    #[test]
+    fn the_generic_call_refuses_a_backend_with_its_own_interface() {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let hostcall: BridgeHostcall = Arc::new(move |_, _, _| {
+            *seen.lock().unwrap() += 1;
+            Err("the bridge was called".into())
+        });
+        let mut state = ComponentState::new(Some(hostcall), "app".into(), None);
+        for resource in [
+            MESSAGING_SEND_URI,
+            MESSAGING_NEXT_EVENT_URI,
+            "elastos://messaging",
+            "elastos://Messaging/inbox/send",
+            "elastos://ui/present",
+        ] {
+            let grants = state.grants.clone();
+            grants.lock().unwrap().hold("held", resource, "message");
+            let v2 = state.provider_invoke_grant(&v2::elastos::bus::types::InvokeRequest {
+                resource: resource.into(),
+                operation: "send".into(),
+                grant: Some("held".into()),
+                params: b"{}".to_vec(),
+            });
+            assert!(matches!(v2, Err(V2BusError::Denied(why)) if why == OWN_INTERFACE));
+            let v1 = elastos::bus::providers::Host::invoke(
+                &mut state,
+                elastos::bus::types::InvokeRequest {
+                    resource: resource.into(),
+                    operation: "send".into(),
+                    grant: Some("held".into()),
+                    body: b"{}".to_vec(),
+                },
+            );
+            assert!(
+                matches!(v1, Err(elastos::bus::types::BusError::Denied(why)) if why == OWN_INTERFACE)
+            );
+        }
+        assert_eq!(*calls.lock().unwrap(), 0);
+        for resource in ["elastos://object/stat", "elastos://did/get_did"] {
+            assert!(!elastos_common::localhost::has_own_interface(resource));
+        }
     }
 
     /// Messaging links only under its own pin.
