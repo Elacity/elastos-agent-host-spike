@@ -670,7 +670,7 @@ async function mountWalletFrame({ preload = false } = {}) {
   frame.hidden = false;
   frame.classList.remove("is-ready");
   try {
-    const launched = await launchHomeTarget("wallet", {});
+    const launched = await launchHomeTarget("wallet", {}, { silent: preload });
     if (launched.attach_kind !== "iframe") {
       throw new Error(`unsupported attach kind: ${launched.attach_kind || "unknown"}`);
     }

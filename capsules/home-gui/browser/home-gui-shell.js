@@ -21,6 +21,7 @@ import {
   desktopBackdrop,
   hasHomeBrowserContextId,
   setHomeGuiLaunchToken,
+  targetTitle,
 } from "./shell-core.js?v=home-20261101d";
 import {
   homeGuiReply,
@@ -95,17 +96,31 @@ window.addEventListener("keydown", (event) => {
 
 function requestHome(type, payload = {}, options = {}) {
   const id = requestId();
-  const timeoutMs =
-    Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0
-      ? Math.min(options.timeoutMs, HOME_GUI_REQUEST_TIMEOUT_MS)
-      : HOME_GUI_REQUEST_TIMEOUT_MS;
+  // Browser renewals have their own shorter handshake. Ordinary opens keep
+  // the same request through Home's 300 s deadline, plus 15 s for delivery.
+  const timed = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0;
+  const opening = type === "home:launch-target" && !payload.renewHomeToken && !timed;
+  const timeoutMs = opening ? 315_000 : timed
+    ? Math.min(options.timeoutMs, HOME_GUI_REQUEST_TIMEOUT_MS)
+    : HOME_GUI_REQUEST_TIMEOUT_MS;
+  let notice;
+  const progress = opening && !options.silent && window.setTimeout(() => {
+    notice = document.createElement("div");
+    notice.textContent = `${targetTitle(currentSummary, payload.target)} is still opening.`;
+    document.getElementById("home-launch-progress").appendChild(notice);
+  }, 5_000);
   return new Promise((resolve, reject) => {
     const timeout = window.setTimeout(() => {
       pendingRequests.delete(id);
-      reject(new Error("Home did not answer the shell request"));
+      const error = new Error("Home did not answer the shell request");
+      error.launchUnconfirmed = opening;
+      reject(error);
     }, timeoutMs);
-    pendingRequests.set(id, { resolve, reject, timeout });
+    pendingRequests.set(id, { resolve, reject, timeout, opening });
     postToHome({ type, requestId: id, ...payload });
+  }).finally(() => {
+    if (progress) window.clearTimeout(progress);
+    notice?.remove();
   });
 }
 
@@ -120,6 +135,7 @@ function settleRequest(message) {
   if (message.error) {
     const error = new Error(String(message.error));
     error.status = Number(message.status || 0);
+    error.launchUnconfirmed = pending.opening && (error.status === 504 || message.launchUnconfirmed === true);
     pending.reject(error);
   } else {
     pending.resolve(message.result);
