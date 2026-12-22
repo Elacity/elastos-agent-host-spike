@@ -1835,6 +1835,12 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
         run: scripts/ci-installed-journeys.sh documents
+      - name: installed app worker
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+        run: scripts/ci-installed-journeys.sh app-worker
       - name: local-carrier setup smoke
         if: matrix.shard == 'all' || matrix.shard == 'core'
         env:
@@ -2257,6 +2263,11 @@ jobs:
         env:
           CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
         run: scripts/ci-installed-journeys.sh documents
+      - name: installed app worker
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh app-worker
       - name: prepare signed SmolLM2 fixture
         timeout-minutes: 20
         env:

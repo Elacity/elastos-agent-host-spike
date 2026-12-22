@@ -133,7 +133,8 @@ trap cleanup EXIT
 echo "[local-carrier-setup] test root: ${TEST_ROOT}"
 echo "[local-carrier-setup] building current binary and first-party Home core assets"
 
-(cd "${ELASTOS_ROOT}" && cargo build --locked --release -p elastos-server -p elastos-component-worker)
+(cd "${ELASTOS_ROOT}" && cargo build --locked --release -p elastos-server)
+(cd "${REPO_ROOT}/elastos" && cargo build --locked --release -p elastos-component-worker)
 export COMPONENT_WORKER_BIN="$(cargo_release_binary elastos elastos-component-worker)"
 (cd "${REPO_ROOT}/elastos/capsules/shell" && cargo build --release)
 (cd "${REPO_ROOT}/elastos/capsules/localhost-provider" && cargo build --release)

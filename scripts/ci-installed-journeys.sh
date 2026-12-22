@@ -71,8 +71,12 @@ with (home / "documents-runtime.private.log").open("wb") as log:
         (evidence / "cleanup.json").write_text(json.dumps(cleanup) + "\n")
         assert cleanup["status"] == "passed", "Documents test process cleanup"
 PYDOCS
-        # The same installed programs, in Homes of their own: every app process
-        # is the key-free worker, and no worker means no app.
+        ;;
+    app-worker)
+        # Install, spoil and restore the worker with the built programs. Then,
+        # in Homes of their own, the installed programs run apps: every app
+        # process is the key-free worker, and no worker means no app.
+        python3 scripts/component-worker-install-smoke.py -v
         ELASTOS_ACCEPTANCE_BIN="$DATA/bin" python3 scripts/app-worker-acceptance.py -v
         ;;
     model-repair)

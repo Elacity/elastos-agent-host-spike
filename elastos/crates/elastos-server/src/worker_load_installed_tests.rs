@@ -283,8 +283,10 @@ async fn a_bus_v1_app_reads_through_its_own_process() {
     let agent = format!("agent:v2:{}", "0".repeat(32));
     provider.set_bridge_principal(&handle.id, Some(agent)).await;
     provider.start(&handle).await.unwrap();
-    let kinds = kinds.lock().unwrap();
-    assert_eq!(*kinds, ["request_capability", "resource_invoke"]);
+    assert_eq!(
+        *kinds.lock().unwrap(),
+        ["request_capability", "resource_invoke"]
+    );
     assert!(provider.status(&handle).await.is_err());
 }
 
