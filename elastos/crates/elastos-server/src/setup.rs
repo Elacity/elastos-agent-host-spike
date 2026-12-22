@@ -6778,10 +6778,7 @@ impl BrowserCapsuleAdmission {
                     fs::read(path)?
                 };
                 if !self.snapshot.is_current() {
-                    let folder = self.snapshot.release.as_ref().map(|(folder, _)| folder);
-                    let app = folder.and_then(|folder| folder.file_name());
-                    let app = app.unwrap_or_default().to_string_lossy().into_owned();
-                    return Err(InputsChanged(app).into());
+                    return Err(InputsChanged(self.snapshot.app.clone()).into());
                 }
                 Ok(bytes)
             })
@@ -6868,6 +6865,7 @@ fn captured_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
 #[cfg(unix)]
 #[derive(Default)]
 struct BrowserAdmissionSnapshot {
+    app: String,
     release: Option<(PathBuf, Option<catalogue_release_cache::ReleaseKey>)>,
     /// Signed bundle id for this admission. An empty id is a refusal.
     bundle_cid: Option<String>,
@@ -7220,7 +7218,10 @@ pub(crate) async fn admit_browser_capsule_folder(
                 });
             }
             cache.remove(&key);
-            let mut snapshot = BrowserAdmissionSnapshot::default();
+            let mut snapshot = BrowserAdmissionSnapshot {
+                app: app.clone(),
+                ..Default::default()
+            };
             for input in [
                 "config.toml",
                 "sources.json",
