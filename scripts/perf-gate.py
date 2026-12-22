@@ -248,7 +248,7 @@ def main():
         spread = ", ".join(f"{value / scale:.2f}" for value in row["values"])
         busy = f"; machine load {', '.join(map(str, loads[name]))}" if loads[name] else ""
         print(f"{'ok  ' if row['holds'] else 'OVER'} {name}: {spread} {unit}; limit {row['limit'] / scale:g} {unit}{busy}")
-    print("helper: " + basis)
+    print("helper: " + basis + ("" if "started by Home" in basis else ". This does not prove its limit"))
     if broken:
         print("Home is not whole, so its idle memory is too low to count. Not running: " + ", ".join(broken))
     raise SystemExit(0 if all(row["holds"] for row in rows.values()) and not broken else 1)
