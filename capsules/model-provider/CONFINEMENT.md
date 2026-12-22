@@ -113,9 +113,11 @@ the shared lab launcher at
 `lab/agent-conformance/standin-runtime/provider_launcher.rs`, which calls the
 planted launch body in `../wallet-provider/tests/confine.rs`. Each leg reads
 its declared rights and compares the launched generated profile with its own
-committed `confine.sb`. The model leg compares 17 named permitted and denied
+committed `confine.sb`. The model leg compares 18 named permitted and denied
 cases, including startup refusal for an unbound executable, with a second run
-under the committed oracle. `standin_journeys_keep_the_shared_launcher_path`
+under the committed oracle. The provider accepts a local offer without opening
+its files; a run of it fails when Home gives no engine, and the provider does
+not start the engine file. `standin_journeys_keep_the_shared_launcher_path`
 checks that the B3 and C0 legs still use the shared launcher. Its one-line
 bypass plant is recorded with the close-out evidence.
 
