@@ -5,6 +5,7 @@ twice: as an app that the owner opens, and as an agent's program. Each says who 
 An app learns the person's public identity only after the person allows it, and forgets it when they take it back.
 Agents are off in a new Home. The owner turns them on, makes one and starts it with the passkey.
 """
+import copy
 import base64
 import hashlib
 import http.cookiejar
@@ -242,28 +243,39 @@ def start_agent(home, agent):
     return home.app(f"{AGENTS}/launch", {"agent_id": agent, "step_up_token": proof}, token=system)
 
 
-def open_probe(home, bundle, name, answer, **changes):
-    """Open a copy of the app and give the owner's answer: (app id, what it said before, after, the request's id)."""
+def asked_for(person):
+    """The Inbox of this person, when an app asks something there."""
+    summary = person.app("/api/apps/inbox/summary", token=person.open_app("inbox"))
+    assert summary.status == 200, f"the person cannot read their Inbox: {summary}"
+    return re.search(r'"capability-approve-request:([^"]+)"', summary.text) and summary.text
+
+
+def open_probe(home, bundle, name, answer, person=None, **changes):
+    """The owner adds a copy of the app. Then the person (the owner, if none is given) opens it and answers it:
+    (app id, what it said before, after, the request's id)."""
     folder = home.folder / name / "copy"
     shutil.copytree(bundle, folder)
     edit_manifest(folder, name=name, **changes)
     accepted, cid = home.install_app(folder, name)
     assert accepted, f"the app was refused: {cid}"
+    owner, home = home, person or home
     launched = home.launch(cid)
     assert launched.status == 200, f"the app does not start: {launched}"
     app, inbox, asked = launched.json["id"], home.open_app("inbox"), None
     before = who(json.dumps(home.frame(app, "before principal=" if answer else "refused principal=")))
     if answer:
-        def card():
-            summary = home.app("/api/apps/inbox/summary", token=inbox)
-            return re.search(r'"capability-approve-request:([^"]+)"', summary.text) and summary.text
-        if not home.until(card, 120):
-            raise NoResult(f"the owner was never asked; the app shows {one_line(home.frame(app))}")
-        text = card()
+        if not home.until(lambda: asked_for(home), 120):
+            raise NoResult(f"the person was never asked; the app shows {one_line(home.frame(app))}")
+        text = asked_for(home)
         assert "wants to know your public identity" in text, f"the card does not say what is asked: {one_line(text)}"
         asked = re.search(r'"capability-approve-request:([^"]+)"', text).group(1)
-        done = home.app("/api/apps/inbox/actions", {"action_id": f"capability-{answer}-request:{asked}"}, token=inbox)
-        assert done.status == 200, f"the owner's answer was not taken: {done}"
+        action = {"action_id": f"capability-{answer}-request:{asked}"}
+        if person:
+            assert not asked_for(owner), "the owner sees what another person's app asks that person"
+            taken = owner.app("/api/apps/inbox/actions", action, token=owner.open_app("inbox"))
+            assert taken.status in (400, 403), f"the owner answered for another person: {taken}"
+        done = home.app("/api/apps/inbox/actions", action, token=inbox)
+        assert done.status == 200, f"the person's answer was not taken: {done}"
     after = "allowed" if answer == "approve" else "refused"
     return app, before, who(json.dumps(home.frame(app, f"{after} principal="))), asked
 
@@ -296,10 +308,14 @@ def person_half(case, home, done, bundle, look):
 
     # Another person on the same Home is somebody else.
     home.allow_guests()
-    owner, home.jar = (home.token, home.system_token, home.principal, home.passkey, home.jar), http.cookiejar.CookieJar()
-    guest = home.enrol("Guest")
-    look("another person has another identity", guest.get("principal_did") in (None, person, computer), False)
-    home.token, home.system_token, home.principal, home.passkey, home.jar = owner
+    guest = copy.copy(home)
+    guest.jar, guest.token = http.cookiejar.CookieJar(), ""
+    other_person = guest.enrol("Guest").get("principal_did")
+    look("another person has another identity", other_person in (None, person, computer), False)
+    _, before, after, _ = open_probe(home, bundle, "guests", "approve", person=guest)
+    look("their app learns their account", before["principal"], guest.principal)
+    look("before they say yes, it does not learn who they are", before["identity"], "none")
+    look("after they say yes, it learns them, not the owner", after["identity"], other_person)
 
     # The same person on another Home.
     system = home.open_app("system")
