@@ -16,6 +16,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use elastos_runtime::signature::SigningKey;
@@ -442,17 +444,44 @@ async fn update_to(start: &str) -> Duration {
             assert!(!name.starts_with(".elastos.update-"), "{name} was left");
         }
     }
-    // The restored Home answers a person's browser.
+    // The restored Home answers a person's browser, also while it saves its own
+    // state in the folder that holds the revocations. The first answer after a
+    // change to the release's inputs always needs a full check of the app.
     let port = elastos_server::update_controller::BROWSER_HOME_PORT;
-    let page = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .get(format!("http://localhost:{port}/home/"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(page.bytes().await.unwrap(), fs::read(document).unwrap());
+    let browser = reqwest::Client::builder().no_proxy().build().unwrap();
+    let expected = fs::read(document).unwrap();
+    let auth = data.join("ElastOS/System/Auth");
+    let saving = Arc::new(AtomicBool::new(true));
+    let saver = std::thread::spawn({
+        let (saving, auth) = (saving.clone(), auth.clone());
+        move || {
+            let mut saves = 0;
+            while saving.load(Ordering::Relaxed) {
+                fs::write(auth.join(".fixture.tmp"), b"{}").unwrap();
+                fs::rename(auth.join(".fixture.tmp"), auth.join("fixture.json")).unwrap();
+                saves += 1;
+            }
+            saves
+        }
+    });
+    let mut refused = Vec::new();
+    for _ in 0..20 {
+        fs::write(data.join("config.toml"), config).unwrap();
+        let page = browser
+            .get(format!("http://localhost:{port}/home/"))
+            .send()
+            .await;
+        match page {
+            Ok(page) if page.status().is_success() => {
+                assert_eq!(page.bytes().await.unwrap(), expected);
+            }
+            other => refused.push(other.map(|page| page.status())),
+        }
+    }
+    saving.store(false, Ordering::Relaxed);
+    let saves = saver.join().unwrap();
+    eprintln!("20 Home pages during {saves} saves: refused {refused:?}");
+    assert!(saves >= 20 && refused.is_empty(), "{}", home.evidence());
     home.stop();
     server.close().await;
     elapsed
