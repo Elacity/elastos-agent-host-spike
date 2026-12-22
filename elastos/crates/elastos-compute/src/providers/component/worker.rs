@@ -439,6 +439,198 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     #[test]
+    fn present_frame_keeps_each_private_grant_and_the_shell_omits_them() {
+        use super::super::{CapsuleId, HostState};
+        use crate::providers::bus2_ui::{
+            accept_frame, encode_frame, Block, Choice, FrameControl, Item, Span, Tab,
+            MAX_ANSWER_BYTES,
+        };
+        use elastos_common::worker_load::{Loaded, Proxy};
+        use serde_json::json;
+
+        let host = HostState::new();
+        let mut state = super::ComponentState::new(
+            Some(super::Arc::new(|_, _, _| {
+                Ok(
+                    json!({"id":1,"response":{"type":"resource_result","audit":"read",
+                    "result":{"status":"ok"},"use_spent":true}})
+                    .to_string(),
+                )
+            })),
+            "app".into(),
+            None,
+        );
+        let id = CapsuleId::new("app");
+        host.register_guest(id.clone(), state.grants.clone());
+        state.frames = host.frames.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let book = state.grants.clone();
+        let frames = state.frames.clone();
+        state.port = Some(super::Port::new(move |msg| {
+            assert!(book.try_lock().is_ok());
+            assert!(frames.try_lock().unwrap().contains_key("app"));
+            tx.try_send(msg).unwrap();
+        }));
+        {
+            let mut book = state.grants.lock().unwrap();
+            for grant in [
+                "picture", "second", "press", "write", "toggle", "select", "tab", "confirm",
+            ] {
+                assert!(book.hold(grant, "Photo: 🦀", "read"));
+                book.note_bytes(grant, b"\x89PNG\r\n\x1a\n");
+            }
+        }
+        let control = |action: &str| FrameControl {
+            action: action.into(),
+            grant: Some(action.into()),
+            disabled: false,
+        };
+        let tab = |selection| Tab {
+            spans: vec![],
+            content: vec![],
+            selection,
+        };
+        let choice = |action: &str, state| Block::Choice {
+            action: action.into(),
+            spans: vec![],
+            grant: Some(action.into()),
+            disabled: false,
+            state,
+        };
+        state
+            .present_document(vec![
+                Block::image("picture", ""),
+                Block::List {
+                    ordered: false,
+                    items: vec![
+                        Item::Spans(vec![Span::Plain("List: 🦀".into())]),
+                        Item::Blocks(vec![
+                            Block::image("second", ""),
+                            Block::Button {
+                                action: "go".into(),
+                                grant: Some("press".into()),
+                                disabled: false,
+                                spans: vec![],
+                            },
+                            Block::Composer {
+                                action: "send".into(),
+                                grant: Some("write".into()),
+                                disabled: false,
+                                spans: vec![],
+                            },
+                            choice("toggle", Choice::Toggle(true)),
+                            choice(
+                                "select",
+                                Choice::Select {
+                                    options: vec!["one".into()],
+                                    selected: "one".into(),
+                                },
+                            ),
+                        ]),
+                    ],
+                },
+                Block::Tabs {
+                    tabs: vec![tab(None), tab(Some(control("tab")))],
+                },
+                Block::ModalConfirm {
+                    spans: vec![],
+                    prompt: vec![],
+                    control: control("confirm"),
+                },
+                Block::Button {
+                    action: "free".into(),
+                    grant: None,
+                    disabled: false,
+                    spans: vec![],
+                },
+            ])
+            .unwrap();
+
+        let loaded = Loaded {
+            activation: "app".into(),
+            generation: 1,
+            total: 2,
+            digest: [1; 32],
+        };
+        let mut wire = Vec::new();
+        loaded
+            .write_proxy(&mut wire, 3, rx.try_recv().unwrap())
+            .unwrap();
+        let Proxy::PresentFrame { revision, frame } =
+            loaded.read_from_worker(&mut wire.as_slice(), 3).unwrap()
+        else {
+            panic!("expected PresentFrame")
+        };
+        let fresh = host.read_v2_frame(None, "app").unwrap();
+        assert_eq!(revision, fresh.revision);
+        assert_eq!(frame["revision"], revision);
+        let nodes = &frame["nodes"];
+        assert_eq!(nodes[0]["grant"], "picture");
+        let nested = &nodes[1]["items"][1]["blocks"];
+        for (index, grant) in ["second", "press", "write", "toggle", "select"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(nested[index]["grant"], *grant);
+        }
+        assert!(nodes[2]["tabs"][0].get("grant").is_none());
+        assert_eq!(nodes[2]["tabs"][1]["grant"], "tab");
+        assert_eq!(nodes[3]["grant"], "confirm");
+        assert!(nodes[4].get("grant").is_none());
+        let public = accept_frame(&encode_frame(&fresh), MAX_ANSWER_BYTES).unwrap();
+        assert_eq!(public.nodes[1]["items"][0]["spans"][0]["text"], "List: 🦀");
+        assert!(accept_frame(&serde_json::to_vec(&frame).unwrap(), MAX_ANSWER_BYTES).is_none());
+        assert_eq!(
+            host.presented_picture_grant(None, "app", "Photo: 🦀")
+                .as_deref(),
+            Some("picture")
+        );
+        host.revoke_grant(&id, nodes[0]["grant"].as_str().unwrap());
+        state
+            .grants
+            .lock()
+            .unwrap()
+            .testing_expire(nested[1]["grant"].as_str().unwrap());
+        let after = host.read_v2_frame(None, "app").unwrap();
+        let public = accept_frame(&encode_frame(&after), MAX_ANSWER_BYTES).unwrap();
+        assert_eq!(public.nodes[0]["empty"], true);
+        let nested = &public.nodes[1]["items"][1]["blocks"];
+        assert_eq!(nested[0]["empty"], false);
+        assert_eq!(nested[1]["disabled"], true);
+        assert_eq!(nested[2]["disabled"], false);
+    }
+
+    #[test]
+    fn private_frame_limit_precedes_grant_spend_and_storage() {
+        use crate::providers::bus2_ui::{encode_frame, Block, Frame};
+        use elastos_common::worker_load::{MAX_FRAME_BODY, MAX_METADATA_BYTES};
+        let image = |id: &str| Block::image(id, "photo");
+        let public = encode_frame(&Frame {
+            revision: u64::MAX,
+            nodes: vec![image("g")],
+        });
+        let limit = MAX_FRAME_BODY - MAX_METADATA_BYTES - public.len() - r#","grant":"""#.len();
+        let mut state = super::sealed_state();
+        state.sealed = false;
+        state.port = Some(super::Port::new(|_| panic!("unexpected send")));
+        let prepare = |grant: &str| {
+            let mut book = state.grants.lock().unwrap();
+            assert!(book.hold_limited(grant, "photo", "read", Some(1), None));
+            book.note_bytes(grant, b"\x89PNG\r\n\x1a\n");
+            drop(book);
+            state.present_parts(vec![image(grant)])
+        };
+        assert!(prepare(&"a".repeat(limit)).is_ok());
+        let over = "b".repeat(limit + 1);
+        assert!(matches!(prepare(&over), Err(V2BusError::Invalid(why))
+            if why == "the frame with grant IDs exceeds 63 KiB"));
+        assert!(!state.grants.lock().unwrap().blocks_read(&over));
+        assert!(state.frames.lock().unwrap().is_empty());
+        state.port = None;
+        assert!(state.present_parts(vec![image(&over)]).is_ok());
+    }
+
+    #[test]
     fn proxied_context_uses_the_admitted_activation() {
         use super::super::v2::elastos::bus::{identity, runtime};
         use elastos_common::worker_load::{Loaded, Run};

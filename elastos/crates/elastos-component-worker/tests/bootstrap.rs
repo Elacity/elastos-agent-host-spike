@@ -1031,6 +1031,7 @@ async fn proxy_exchange(
         assert_eq!(frame["op"], "present_frame", "{frame}");
         assert_eq!(frame["frame"]["revision"], frame["revision"]);
         assert_eq!(frame["frame"]["nodes"][0]["empty"], false);
+        assert_eq!(frame["frame"]["nodes"][0]["grant"], "g");
         write_load(&mut channel, send("revoke_grant", json!({"grant":"g"}))).await;
         let last = if case == "stopped" {
             send("stop", json!({}))

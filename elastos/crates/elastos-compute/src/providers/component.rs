@@ -533,6 +533,11 @@ enum FrameInput<'a> {
     Change(&'a serde_json::Value),
 }
 
+struct PendingFrame {
+    frame: Frame,
+    private: Option<serde_json::Value>,
+}
+
 /// The host's copy of one presented frame. The principal is the caller the
 /// shell read must match.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3880,7 +3885,7 @@ impl ComponentState {
         }
     }
 
-    fn present_parts(&self, blocks: Vec<Block>) -> V2Result<(Frame, Vec<OpenBridge>)> {
+    fn present_parts(&self, blocks: Vec<Block>) -> V2Result<(PendingFrame, Vec<OpenBridge>)> {
         if self.sealed {
             return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
         }
@@ -3891,6 +3896,22 @@ impl ComponentState {
         let now = crate::providers::bus2_ui::wall_ms();
         let frame =
             crate::providers::bus2_ui::present_blocks(blocks, &book, now).map_err(present_error)?;
+        drop(book);
+        // Reserve the envelope and the widest revision before asking Runtime
+        // to spend any grant. The public answer limit excludes grant IDs.
+        let private = if self.port.is_some() {
+            use elastos_common::worker_load::{MAX_FRAME_BODY, MAX_METADATA_BYTES};
+            let mut value = crate::providers::bus2_ui::worker_frame(&frame);
+            value["revision"] = u64::MAX.into();
+            if value.to_string().len() > MAX_FRAME_BODY - MAX_METADATA_BYTES {
+                return Err(V2BusError::Invalid(
+                    "the frame with grant IDs exceeds 63 KiB".into(),
+                ));
+            }
+            Some(value)
+        } else {
+            None
+        };
         let grants = crate::providers::bus2_ui::image_grants(&frame);
         let mut bridges = Vec::new();
         for spend in [false, true] {
@@ -3898,10 +3919,16 @@ impl ComponentState {
                 bridges.push(self.open_bridge(grant_line(grant, resource, spend)));
             }
         }
-        Ok((frame, bridges))
+        Ok((PendingFrame { frame, private }, bridges))
     }
 
-    fn store_present(&mut self, frame: Frame, raws: &[HostAnswer], checks: usize) -> V2Result<()> {
+    fn store_present(
+        &mut self,
+        pending: PendingFrame,
+        raws: &[HostAnswer],
+        checks: usize,
+    ) -> V2Result<()> {
+        let PendingFrame { mut frame, private } = pending;
         for raw in &raws[..checks] {
             if let Err(err) = grant_counted(raw, false) {
                 return Err(self.closed_book_or(err));
@@ -3950,12 +3977,7 @@ impl ComponentState {
         let revision = NEXT_FRAME_REVISION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| V2BusError::Unavailable("frame revisions exhausted".into()))?;
-        let mut frame = frame;
         frame.revision = revision;
-        let update = self.port.as_ref().map(|port| {
-            let bytes = crate::providers::bus2_ui::encode_frame(&frame);
-            (port, serde_json::from_slice(&bytes).expect("encoded frame"))
-        });
         let first = frames
             .insert(
                 self.capsule_id.clone(),
@@ -3969,8 +3991,9 @@ impl ComponentState {
             .is_none();
         drop(frames);
         drop(book);
-        if let Some((port, frame)) = update {
+        if let (Some(port), Some(mut frame)) = (&self.port, private) {
             use elastos_common::worker_load::Proxy;
+            frame["revision"] = revision.into();
             (port.send)(Proxy::PresentFrame { revision, frame });
         }
         // The first stored frame tells the guest the surface opened.

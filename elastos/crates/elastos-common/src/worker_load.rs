@@ -407,6 +407,29 @@ pub enum Input {
     Message(Vec<u8>),
 }
 
+// A payload declaration alone allocates nothing. Validate each chunk header
+// before growing the buffer. The caller caps the total at 9 or 97 MiB.
+fn read_chunks(input: &mut impl Read, total: usize, bytes: &mut Vec<u8>) -> Result<(), WireError> {
+    while bytes.len() < total {
+        let mut header = [0; 4];
+        input.read_exact(&mut header)?;
+        let start = bytes.len();
+        let size = body_length(header)?;
+        if size != MAX_FRAME_BODY.min(total - start) {
+            return Err(WireError::Field("chunk"));
+        }
+        let end = start + size;
+        // Keep amortized growth without rounding a 97 MiB reply up to 128 MiB.
+        if end > bytes.capacity() {
+            let capacity = (bytes.capacity() * 2).clamp(end, total);
+            bytes.reserve_exact(capacity - start);
+        }
+        bytes.resize(end, 0);
+        input.read_exact(&mut bytes[start..])?;
+    }
+    Ok(())
+}
+
 impl Loaded {
     pub fn decode(body: &[u8]) -> Result<Self, WireError> {
         let record = record(body, "loaded")?;
@@ -525,15 +548,8 @@ impl Loaded {
             if n > limit as u64 {
                 return Err(WireError::Oversize);
             }
-            let mut bytes = vec![0; n as usize];
-            for chunk in bytes.chunks_mut(MAX_FRAME_BODY) {
-                let mut header = [0; 4];
-                input.read_exact(&mut header)?;
-                if body_length(header)? != chunk.len() {
-                    return Err(WireError::Field("chunk"));
-                }
-                input.read_exact(chunk)?;
-            }
+            let mut bytes = Vec::new();
+            read_chunks(input, n as usize, &mut bytes)?;
             *text = String::from_utf8(bytes).map_err(|_| WireError::Field("UTF-8"))?;
         }
         Ok(msg)
@@ -751,6 +767,34 @@ mod tests {
         let reply = loaded.read_from_host(&mut input, 4).unwrap();
         assert!(matches!(reply, Proxy::BridgeReply { response: s, call_id: 1 } if s == response));
         assert!(input.is_empty());
+    }
+
+    #[test]
+    fn bridge_payload_allocates_only_for_admitted_chunks() {
+        let mut body = Vec::new();
+        let mut input = &[][..];
+        let eof = read_chunks(&mut input, MAX_CALL_BYTES, &mut body);
+        assert!(matches!(eof, Err(WireError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+        assert_eq!(body.capacity(), 0);
+
+        let mut wire = (MAX_FRAME_BODY as u32 + 1).to_be_bytes().to_vec();
+        let over = read_chunks(&mut wire.as_slice(), MAX_REPLY_BYTES, &mut body);
+        assert!(matches!(over, Err(WireError::Oversize)));
+        assert_eq!(body.capacity(), 0);
+
+        wire = (MAX_FRAME_BODY as u32).to_be_bytes().to_vec();
+        wire.resize(4 + MAX_FRAME_BODY, b'x');
+        let eof = read_chunks(&mut wire.as_slice(), MAX_REPLY_BYTES, &mut body);
+        assert!(matches!(eof, Err(WireError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+        assert_eq!(body.len(), MAX_FRAME_BODY);
+        assert_eq!(body.capacity(), MAX_FRAME_BODY);
+
+        wire.extend(1_u32.to_be_bytes());
+        wire.push(b'y');
+        let total = 2 * MAX_FRAME_BODY + 1;
+        read_chunks(&mut wire.as_slice(), total, &mut body).unwrap();
+        assert_eq!(body.capacity(), total);
+        assert_eq!(body.last(), Some(&b'y'));
     }
 
     #[test]

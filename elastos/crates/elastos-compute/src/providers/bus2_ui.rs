@@ -1001,12 +1001,21 @@ pub fn image_grant_ids(frame: &Frame) -> Vec<String> {
 
 /// Home's frame. No grant id and no image bytes.
 pub fn encode_frame(frame: &Frame) -> Vec<u8> {
-    serde_json::to_vec(&json!({ "revision": frame.revision, "nodes": frame.nodes.iter().map(encode_block).collect::<Vec<_>>() }))
-        .unwrap_or_default()
+    serde_json::to_vec(&frame_value::<false>(frame)).unwrap_or_default()
 }
 
-fn encode_block(block: &Block) -> Value {
-    match block {
+/// Only the private worker pipe carries grant IDs. Home checks them against
+/// its own book, including when revocation races delivery of this snapshot.
+pub(super) fn worker_frame(frame: &Frame) -> Value {
+    frame_value::<true>(frame)
+}
+
+fn frame_value<const PRIVATE: bool>(frame: &Frame) -> Value {
+    json!({ "revision": frame.revision, "nodes": frame.nodes.iter().map(encode_block::<PRIVATE>).collect::<Vec<_>>() })
+}
+
+fn encode_block<const PRIVATE: bool>(block: &Block) -> Value {
+    let mut value = match block {
         Block::Heading { level, spans } => json!({
             "kind": "heading",
             "level": level,
@@ -1021,7 +1030,7 @@ fn encode_block(block: &Block) -> Value {
         Block::List { ordered, items } => json!({
             "kind": "list",
             "ordered": ordered,
-            "items": items.iter().map(encode_item).collect::<Vec<_>>(),
+            "items": items.iter().map(encode_item::<PRIVATE>).collect::<Vec<_>>(),
         }),
         Block::Table(headers, rows) => json!({"kind":"table","headers":headers,"rows":rows}),
         Block::Card(title, body) => json!({"kind":"card","title":title,"body":body}),
@@ -1071,6 +1080,11 @@ fn encode_block(block: &Block) -> Value {
                 if let Some(control) = &tab.selection {
                     value["action"] = json!(control.action);
                     value["disabled"] = json!(control.disabled);
+                    if PRIVATE {
+                        if let Some(grant) = &control.grant {
+                            value["grant"] = json!(grant);
+                        }
+                    }
                 }
                 value
             }).collect::<Vec<_>>(),
@@ -1094,7 +1108,21 @@ fn encode_block(block: &Block) -> Value {
             "alt": alt,
             "empty": empty,
         }),
+    };
+    if PRIVATE {
+        let grant = match block {
+            Block::Image { grant, .. } => Some(grant),
+            Block::Button { grant, .. }
+            | Block::Composer { grant, .. }
+            | Block::Choice { grant, .. } => grant.as_ref(),
+            Block::ModalConfirm { control, .. } => control.grant.as_ref(),
+            _ => None,
+        };
+        if let Some(grant) = grant {
+            value["grant"] = json!(grant);
+        }
     }
+    value
 }
 
 fn encode_spans(spans: &[Span]) -> Vec<Value> {
@@ -1112,11 +1140,11 @@ fn encode_spans(spans: &[Span]) -> Vec<Value> {
         .collect()
 }
 
-fn encode_item(item: &Item) -> Value {
+fn encode_item<const PRIVATE: bool>(item: &Item) -> Value {
     match item {
         Item::Spans(spans) => json!({ "spans": encode_spans(spans) }),
         Item::Blocks(blocks) => {
-            json!({ "blocks": blocks.iter().map(encode_block).collect::<Vec<_>>() })
+            json!({ "blocks": blocks.iter().map(encode_block::<PRIVATE>).collect::<Vec<_>>() })
         }
     }
 }
