@@ -593,18 +593,6 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
     Ok(line)
 }
 
-/// Rotate one Runtime's key in the store that its next start opens.
-async fn rotate_key(dir: &Path, reason: &str) -> anyhow::Result<[u8; 32]> {
-    let store = elastos_server::api::handlers::settle::open_capability_store(dir).await?;
-    let mut manager = capability::CapabilityManager::load_or_generate(
-        dir,
-        Arc::new(store),
-        Arc::new(primitives::audit::AuditLog::new()),
-        Arc::new(primitives::metrics::MetricsManager::new()),
-    )?;
-    Ok(manager.rotate_signing_key(dir, reason)?)
-}
-
 pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<()> {
     match cmd {
         EmergencyCommand::Rotate { reason } => {
@@ -622,6 +610,7 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
             // A linked data folder is the folder it names.
             let data_dir = &data_dir
                 .canonicalize()
+                .and_then(|dir| std::fs::read_dir(&dir).map(|_| dir))
                 .context("Home could not open its data directory.")?;
             const FAILED: &str = "Key rotation failed. Check the Home data directory and capability store before retrying.";
             // The Runtimes that run this Home's apps have keys of their own.
@@ -643,6 +632,16 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                 capability::CapabilityManager::check_rotation(dir).context(FAILED)?;
                 settle::check_pending_list(dir).context(FAILED)?;
             }
+            // Each key is rotated in the store that the next start opens.
+            let rotate = async |dir: &Path| -> anyhow::Result<[u8; 32]> {
+                let mut manager = capability::CapabilityManager::load_or_generate(
+                    dir,
+                    Arc::new(settle::open_capability_store(dir).await?),
+                    Arc::new(primitives::audit::AuditLog::new()),
+                    Arc::new(primitives::metrics::MetricsManager::new()),
+                )?;
+                Ok(manager.rotate_signing_key(dir, &reason)?)
+            };
             // A rotated key ends earlier permissions, so one failure stops no other rotation.
             let mut done = KeyRotation {
                 reason: &reason,
@@ -652,7 +651,7 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
             };
             let mut failure = None;
             for (name, dir) in keys {
-                match rotate_key(&dir, &reason).await {
+                match rotate(&dir).await {
                     Ok(public) => {
                         done.rotated.push(name);
                         if name == "Home" {
