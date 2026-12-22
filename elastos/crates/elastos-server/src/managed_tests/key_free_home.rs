@@ -26,9 +26,9 @@ fn managed_home_refuses_every_key_file_reader() {
                 .mode(0o700)
                 .create(path.parent().unwrap())
                 .unwrap();
-            // A share key is stored as text, every other fixture as bytes.
-            let share = path.ends_with("shares/signing.key");
-            let key = if share {
+            // Share and publisher keys are stored as text, the others as bytes.
+            let text = path.ends_with("signing.key");
+            let key = if text {
                 "07".repeat(32).into_bytes()
             } else {
                 vec![7; 32]
@@ -169,6 +169,22 @@ fn every_place_that_names_a_secret_file_is_listed() {
     // PRESENCE: only asks whether the file is there. RUNTIME: only the process
     // that holds the keys, a helper or a typed command runs this code.
     let listed: &[(&str, &str, &str)] = &[
+        (
+            "elastos-identity/src/store_files.rs",
+            "credentials.json",
+            "GUARDED",
+        ),
+        // Both open only with a data key that the recovery key unlocks.
+        (
+            "elastos-server/src/agent_signing_key.rs",
+            "{localhost_root}/.AppData/ElastOS/Agent/signing-key.json",
+            "SEALED",
+        ),
+        (
+            "elastos-server/src/collaboration_profile_authority.rs",
+            "{localhost_root}/.AppData/ElastOS/Profile/profile-authority.json",
+            "SEALED",
+        ),
         // store.rs reads through IdentityFiles in store_files.rs, which refuses.
         ("elastos-identity/src/store.rs", "device.key", "PRESENCE"),
         (
