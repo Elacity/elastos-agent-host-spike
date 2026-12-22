@@ -1,0 +1,146 @@
+name: engine-llama-amd64
+
+# The pinned x86-64 AI engine: restored from the cache of its exact recipe, or built, and
+# verified. ci.yml and v3-installed-paths.yml call this one job, so there is one recipe,
+# one cache key and one check. scripts/ci-release-policy-test.py reads it in place of the
+# call in ci.yml, so every rule for ci.yml's jobs holds here.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit whose recipe is used
+        required: true
+        type: string
+      use-cache:
+        description: Whether the caches may be read
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  # The same pin as in ci.yml, whose jobs check the archive again.
+  CI_LLAMA_AMD64_SHA256: 13cdb2749401f54e737584b830187c0148ce71625336f6e7a482b02bda534028
+  CI_USE_CACHE: ${{ inputs.use-cache }}
+
+jobs:
+  engine-llama-amd64:
+    name: engine-llama-amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: ubuntu@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      BUILD_CONTAINER_IMAGE: ubuntu@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401
+      ENGINE_BUILD_TOOLS: build-essential cmake git ca-certificates curl binutils file python3
+    steps:
+      # The Ubuntu container may lack git. This first checkout supplies the apt
+      # helper through checkout's REST fallback; the original checkout below
+      # obtains git metadata after the cached tools are installed.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: restore engine build-tool archives
+        if: env.CI_USE_CACHE == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            /var/cache/apt/archives/*.deb
+            /var/cache/apt/ci-lists
+            /var/cache/apt/ci-mirror
+            /var/cache/apt/ci-packages
+          key: apt-engine-ubuntu-24.04-${{ runner.arch }}-${{ env.BUILD_CONTAINER_IMAGE }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.ENGINE_BUILD_TOOLS }}-${{ github.run_id }}
+          restore-keys: apt-engine-ubuntu-24.04-${{ runner.arch }}-${{ env.BUILD_CONTAINER_IMAGE }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.ENGINE_BUILD_TOOLS }}-
+      - name: install engine build tools
+        id: apt-prerequisites
+        timeout-minutes: 13
+        run: bash scripts/ci-apt-prerequisites.sh
+      - name: save engine build-tool archives
+        if: ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && steps.apt-prerequisites.outputs.changed == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            /var/cache/apt/archives/*.deb
+            /var/cache/apt/ci-lists
+            /var/cache/apt/ci-mirror
+            /var/cache/apt/ci-packages
+          key: apt-engine-ubuntu-24.04-${{ runner.arch }}-${{ env.BUILD_CONTAINER_IMAGE }}-${{ hashFiles('scripts/ci-apt-prerequisites.sh') }}-${{ env.ENGINE_BUILD_TOOLS }}-${{ github.run_id }}
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: bind engine cache to build recipe
+        id: engine-recipe
+        run: |
+          recipe_hash=$( {
+            cat scripts/build/build-llama-server-bundle.sh
+            cat scripts/verify-linux-engine.py
+            printf '\n%s\n%s\n' "$BUILD_CONTAINER_IMAGE" "$ENGINE_BUILD_TOOLS"
+            sha256sum /var/cache/apt/ci-packages
+          } | sha256sum | cut -d ' ' -f 1)
+          echo "cache-key=develop-llama-amd64-${recipe_hash}" >> "$GITHUB_OUTPUT"
+      - name: restore pinned AMD64 engine
+        id: engine-cache
+        if: env.CI_USE_CACHE == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/llama-amd64-bundle
+          key: ${{ steps.engine-recipe.outputs.cache-key }}
+      - name: build and validate pinned AMD64 engine
+        id: engine-build
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        run: |
+          RECIPE_COMMIT="$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)"
+          export RECIPE_COMMIT
+          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 "$RUNNER_TEMP/llama-amd64-bundle"
+      - name: verify accepted AMD64 engine archive
+        run: |
+          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle" || verify_status=$?
+          # Report the count even when the pinned archive is missing.
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP"/llama-amd64-bundle/llama-*-bin-*-amd64-cpu.tar.gz)
+          if (( ${#archives[@]} != 1 )); then
+            echo "expected one AMD64 engine archive, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          if [[ -n ${verify_status:-} ]]; then exit "$verify_status"; fi
+          test -f "${archives[0]}"
+          archive_name=${archives[0]##*/}
+          binary_sha=$(tar -xOf "${archives[0]}" "${archive_name%%-bin-*}/llama-server" | sha256sum)
+          gcc_version=$(gcc --version)
+          gxx_version=$(g++ --version)
+          ld_version=$(ld --version)
+          cmake_version=$(cmake --version)
+          binutils_version=$(dpkg-query -W -f='${Version}' binutils)
+          cmake_package=$(dpkg-query -W -f='${Version}' cmake)
+          printf 'llama-server sha256: %s\n' "${binary_sha%% *}"
+          printf 'Toolchain (this job):\n'
+          printf 'gcc: %s\n' "${gcc_version%%$'\n'*}"
+          printf 'g++: %s\n' "${gxx_version%%$'\n'*}"
+          printf 'binutils: %s\n' "$binutils_version"
+          printf 'ld: %s\n' "${ld_version%%$'\n'*}"
+          printf 'cmake: %s\n' "${cmake_version%%$'\n'*}"
+          printf 'cmake-package: %s\n' "$cmake_package"
+      - name: save pinned AMD64 engine
+        if: ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && steps.engine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/llama-amd64-bundle
+          key: ${{ steps.engine-cache.outputs.cache-primary-key }}
+      - name: upload pinned AMD64 engine input
+        # Retain build receipts on a pin mismatch for review; dependent jobs
+        # require this job to succeed before they can consume the archive.
+        if: "!cancelled() && (steps.engine-cache.outputs.cache-hit == 'true' || steps.engine-build.outcome == 'success')"
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: llama-amd64-bundle
+          path: ${{ runner.temp }}/llama-amd64-bundle/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
