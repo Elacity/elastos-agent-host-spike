@@ -4695,8 +4695,11 @@ class InstalledJourneyTests(unittest.TestCase):
                 owner = mock.Mock(outside=[], error=None, failure=None, control=home / "finite-control")
                 owner.start.return_value = mock.Mock(pid=12345, failure=None, poll=mock.Mock(return_value=None))
                 owner.finish.return_value = {"status": "passed"}
-                with contextlib.suppress(RuntimeError):  # the 1 GiB unit itself is a stand-in here
-                    self.execute(home, data, evidence, memory_gib=memory_gib, finite=mock.Mock(return_value=owner))
+                # The 1 GiB unit and its browser are stand-ins. That browser has already
+                # ended: the journey waits for it for as long as it runs.
+                with contextlib.suppress(RuntimeError):
+                    self.execute(home, data, evidence, memory_gib=memory_gib, finite=mock.Mock(return_value=owner),
+                                 exited=1 if memory_gib else None)
                 record = json.loads((evidence / "installed-journeys.json").read_text())
                 if memory_gib == 1:
                     # No engine may start there, so a missing box is not a failure.
