@@ -26,6 +26,9 @@ const tokenOf = (route) => new URLSearchParams(new URL(route, base).hash.slice(1
 async function signIn({ name, id, key, count }) {
   const context = await browser.newContext({ viewport: sizes.desktop });
   const page = await context.newPage();
+  const answers = [];
+  page.on("response", (r) => r.url().includes("/api/") && answers.push(`${r.status()} ${new URL(r.url()).pathname}`));
+  page.on("framenavigated", (frame) => frame === page.mainFrame() && answers.push("(page loaded)"));
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
   const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
@@ -41,13 +44,26 @@ async function signIn({ name, id, key, count }) {
   const signedIn = page.waitForResponse((r) => r.url().endsWith("/api/auth/passkey/authenticate/complete"));
   await page.locator("#home-unlock-person").click();
   assert((await signedIn).ok(), `${name} can sign in`);
-  return { name, context, page };
+  return { name, context, page, answers };
 }
 
+// What Home's page says about itself.
+const said = (page) => page.evaluate(() => ({
+  status: document.body.dataset.homeStatus, signedIn: document.body.dataset.homeAuthority,
+  lockScreen: !document.querySelector("#home-unlock").hidden, text: document.body.innerText.trim().slice(0, 200),
+}));
+
 // Home's desktop, and what its icons do.
-async function desktop({ page }) {
-  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready"
-    && document.body.dataset.homeAuthority === "signed", null, wait);
+async function desktop({ page, answers }) {
+  try {
+    await page.waitForFunction(() => document.body.dataset.homeStatus === "ready"
+      && document.body.dataset.homeAuthority === "signed", null, wait);
+  } catch (error) {
+    const first = await said(page);
+    await page.waitForTimeout(60000);
+    throw new Error(`Home's desktop does not come. After 1 minute: ${JSON.stringify(first)}. After 2: ${
+      JSON.stringify(await said(page))}. Last answers: ${answers.slice(-14).join(", ")}`, { cause: error });
+  }
   const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
   await shell.locator("#desktop").waitFor({ state: "visible", ...wait });
   if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
