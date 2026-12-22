@@ -127,7 +127,9 @@ impl Workers {
                         "it needs {name}, which that process does not provide"
                     ));
                 }
+                let begun = std::time::Instant::now();
                 let worker = workers.worker().await?;
+                stage("worker-named", begun);
                 let start: WorkerStart = Box::new(move |job: WorkerJob| {
                     Box::pin(async move {
                         let resident = Resident {
@@ -215,6 +217,14 @@ impl AppPreparer for Workers {
     }
 }
 
+/// Measuring only.
+fn stage(name: &str, begun: std::time::Instant) {
+    eprintln!(
+        "PERFSTAGE {name} {:.1}",
+        begun.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
 fn digest_of(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -234,11 +244,13 @@ pub(super) async fn run_app(
         Some(made) => made,
         None => {
             let manifest = resident.manifest.clone();
+            let begun = std::time::Instant::now();
             let made = tokio::select! {
                 biased;
                 _ = &mut resident.stop => return Err(resident.stopped_before_run()),
                 made = compile(home, worker, app, &manifest, start_by) => made?,
             };
+            stage("compile-at-click", begun);
             match made {
                 Either::Left(made) => Arc::new(made),
                 Either::Right(outcome) => return Ok(Either::Right(outcome)),
@@ -247,6 +259,15 @@ pub(super) async fn run_app(
     };
     resident.made = Some((made.app.clone(), made.digest));
     resident.start_by = Some(start_by);
+    let begun = std::time::Instant::now();
+    let (ready, was) = oneshot::channel();
+    let told = std::mem::replace(&mut resident.ready, ready);
+    tokio::spawn(async move {
+        if was.await.is_ok() {
+            stage("app-worker-ready", begun);
+            let _ = told.send(());
+        }
+    });
     let work = Work::Run(Box::new(resident));
     spawn(home, &worker.0, made.program.clone(), work).await
 }

@@ -986,6 +986,9 @@ where
 /// beside the request, and a failure only means that an app compiles when it
 /// is opened.
 pub(super) fn prepare_home_apps(data_dir: &FsPath, context: &HomeLaunchTokenContext) {
+    if std::env::var_os("PERF_NO_PREPARE").is_some() {
+        return; // Measuring only: an app opened before it was prepared.
+    }
     let (data_dir, context) = (data_dir.to_path_buf(), context.clone());
     tokio::spawn(async move {
         let folders = data_dir.clone();

@@ -82,8 +82,14 @@ PYDOCS
     performance)
         # PERF-1: the four limits of elastos/perf-budgets.json on this installed release Home.
         cargo build --locked --manifest-path elastos/Cargo.toml --release -p elastos-component-worker
+        status=0
+        echo "=== prepared apps"
         python3 scripts/perf-gate.py "$CI_HOME" "$DATA" "$EVIDENCE/performance" \
-            --helper "${CARGO_TARGET_DIR:-elastos/target}/release/elastos-component-worker"
+            --helper "${CARGO_TARGET_DIR:-elastos/target}/release/elastos-component-worker" || status=$?
+        echo "=== opened before it was prepared"
+        PERF_NO_PREPARE=1 python3 scripts/perf-gate.py "$CI_HOME" "$DATA" "$EVIDENCE/performance/early" \
+            --helper "${CARGO_TARGET_DIR:-elastos/target}/release/elastos-component-worker" || status=$?
+        exit "$status"
         ;;
     model-repair)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair
