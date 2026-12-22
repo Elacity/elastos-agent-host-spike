@@ -155,7 +155,7 @@ const BUS2_NEXT_STEPS: &str = "  elastos capsule build
   elastos capsule dev
 
 build makes the app, sign signs it with your own key, and dev opens it in your
-browser. Press Ctrl-C there to stop the preview.
+browser. To stop the preview, press Ctrl-C in this terminal.
 
 Your app is src/lib.rs. After you change it, run:
 

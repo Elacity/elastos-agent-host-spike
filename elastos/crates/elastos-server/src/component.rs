@@ -220,7 +220,7 @@ fn validate_modular_component_imports(
     check_imports(bytes, &allowed, true, true)
 }
 
-pub(crate) fn validate_component_imports_for_contract(
+pub fn validate_component_imports_for_contract(
     bytes: &[u8],
     contract: &str,
 ) -> std::result::Result<(), String> {

@@ -321,6 +321,73 @@ The builder uses locked dependencies, an isolated target directory, the
 checked-in WIT hash, and stable path remapping. It writes the manifest
 entrypoint inside the capsule directory.
 
+### Build a Bus v2 bundle
+
+`elastos capsule build [--hermetic] [DIR] [--out DIR] [--json]` is
+**Self-contained**. It reads the capsule files and no Runtime coordinates.
+The default build uses the local Rust toolchain with the
+`wasm32-unknown-unknown` target. `elastos init` writes the pinned
+`Cargo.lock`. Keep it with the source so each host uses the same dependencies.
+
+```bash
+elastos init hello --type bus2
+elastos capsule build hello --json
+elastos stage-bundle hello/dist/bundle
+```
+
+The default input is the current directory. The command creates
+`DIR/dist/bundle` with the manifest, the Component and any declared icons.
+Use `--out` to select a new directory outside the source tree. If the
+destination exists, choose a fresh path. The JSON result contains
+`bundle_dir`, `bundle_cid` and `component_sha256`. The `cid` from
+`stage-bundle` without a signature should match `bundle_cid`.
+
+For cross-host builds, use Docker or Podman. The build runs in the official
+`linux/amd64` Rust image pinned in `tools/capsule-builder/builder-pin.json`.
+Apple Silicon needs support for running that platform, such as Rosetta in the
+Podman machine. The image has no `wasm32-unknown-unknown` library, so the CLI
+takes it from your own Rust 1.95.0 install and refuses it unless every file
+matches the pin. Fetch the image, the library and the locked crates first.
+
+```bash
+docker pull --platform=linux/amd64 "$(jq -r .builder_image tools/capsule-builder/builder-pin.json)"
+rustup toolchain install 1.95.0 --target wasm32-unknown-unknown
+cargo fetch --locked --manifest-path hello/Cargo.toml
+elastos capsule build --hermetic hello --out hello-hermetic --json
+```
+
+`--builder-image REF@sha256:<64 hex digits>` selects another local image,
+which must bring its own library. The builder uses `--vendor DIR`, then
+`hello/vendor` if present, or checks the cached crate archives against
+`Cargo.lock`. A vendor folder you supply is used as it is: only the cached
+archives are checked. The container compiles with network access disabled.
+
+The bundle CID and Component SHA-256 should match for the same source on
+macOS and Linux x86_64. CI builds both halves live from the same commit and
+compares them directly: Linux on every change, macOS on an Intel Mac when the
+build code, the pins, the starter app or the check changes, and every night.
+The rule that chooses when the macOS half runs may miss an input. It only saves
+machine time; the nightly run always builds both halves, and the release check
+refuses an older record.
+
+macOS is proven live on Intel and recorded on Apple chips. GitHub's Apple chip
+runners cannot start a Linux virtual machine, so that half is a record,
+`tools/capsule-builder/macos-receipt.json`, made on a Mac Studio. It is not a
+live CI build. CI fails when the record's starter source, lockfile, image,
+library, pin or `elastos` version differs, or when a fingerprint differs.
+
+When only the build code is newer than the record, a pull request and the
+merge queue pass with a warning. Until someone makes the record again, the
+newest build code is proven on Linux and Intel Macs only. A release needs a
+record made with its own build code; the release workflow refuses an older one.
+
+To make the receipt again, start Docker or Podman on an Apple Silicon Mac with
+the pinned image, then run this in the checkout and commit the result:
+
+```bash
+scripts/cc2-remake-macos-receipt.sh
+```
+
 ### Content scaffold
 
 ```bash

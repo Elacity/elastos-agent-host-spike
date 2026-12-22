@@ -6,7 +6,9 @@ second round after a change. path-11 runs the same steps beside an installed Hom
 
   python3 scripts/v3-acceptance/app_journey.py path/to/elastos
 
-It copies the program to an empty folder with its own HOME outside any checkout, and exits 1 unless all of it works.
+It copies the program to an empty folder with its own HOME outside any checkout, and exits 1 unless all of it was tried and works.
+--inner-record-may-be-missing accepts one untried case, an app whose built-in record was changed; it still says
+INCOMPLETE, never PASS. Remove the option when `capsule build` can put a record inside an app.
 The machine needs Rust with the wasm32-unknown-unknown target. Standard library only.
 """
 import base64
@@ -64,9 +66,9 @@ class Program:
 class Preview:
     """`elastos capsule dev`, with its own temporary folder so that what it leaves behind is seen."""
 
-    def __init__(self, program, project):
-        self.program, self.token = program, None
-        self.tmp = Path(tempfile.mkdtemp(prefix="preview-", dir=project.parent))
+    def __init__(self, program, project, tmp=None):
+        self.program = program
+        self.tmp = tmp or Path(tempfile.mkdtemp(prefix="preview-", dir=project.parent))
         with (self.tmp.parent / f"{self.tmp.name}.log").open("wb") as errors:
             self.process = subprocess.Popen([program.elastos, "capsule", "dev", "--no-open", "--json"], cwd=project,
                                             env=dict(program.env, TMPDIR=str(self.tmp)), stdin=subprocess.DEVNULL,
@@ -159,6 +161,7 @@ def preview(program, project, data, built, signed):
             check_page(shown, meta)
             app, token = meta["capsule_id"], meta["csrf_token"]
             first = shown.screen("Starter", "Presses: 0")
+            assert first["revision"] == 1, f"the first screen has revision {first['revision']}, not 1"
             assert shown.send("press", app, first["revision"], "increment", None) == 403, "a press without the token worked"
             assert shown.ask("/api/dev/meta", sec_fetch_site="cross-site")[0] == 403, "another site can read the preview"
             assert shown.send("press", app, first["revision"], "increment", token) == 204, "the button did not work"
@@ -169,6 +172,19 @@ def preview(program, project, data, built, signed):
         assert not key.exists(), "the preview made a new private key"
     finally:
         os.rename(away, key)
+
+
+def crash(program, project):
+    """A preview that is killed leaves its store; the next preview removes it."""
+    with Preview(program, project) as killed:
+        killed.process.kill()
+        killed.process.wait(60)
+        left = set(killed.tmp.iterdir())
+        assert left, "the killed preview left no store, so this test proves nothing"
+    with Preview(program, project, killed.tmp) as shown:
+        shown.screen("Presses: 0")
+        assert not left & set(shown.tmp.iterdir()), "the store of the killed preview is still there"
+        shown.stop()
 
 
 def refused(program, project, code):
@@ -251,7 +267,7 @@ def record_refusal(program, project, data):
     return True
 
 
-def main(source):
+def main(source, record_missing):
     began = time.monotonic()
     folder = Path(tempfile.mkdtemp(prefix="elastos-app-journey-")).resolve()
     home, elastos = folder / "home", folder / "elastos"
@@ -271,18 +287,26 @@ def main(source):
         signed = json.loads(program.run(project, "capsule", "sign", "--json"))
         preview(program, project, data, built, signed)
         refusals(program, project, folder / "someone-else")
+        crash(program, project)
         change(program, project)
         record = record_refusal(program, project, data)
         took = time.monotonic() - began
         assert took < LIMIT, f"the journey took {took:.0f} s; the limit is 10 minutes"
     finally:
         shutil.rmtree(folder, ignore_errors=True)
-    print(f"app journey PASS in {took:.0f} s on {os.uname().sysname} {os.uname().machine}: create, build, sign, preview, "
-          f"use, change, stop, and the refusals{'' if record else ' (this program puts no record inside an app yet)'}; "
-          f"{'with the crates of this machine' if offline else 'from an empty crate cache'}")
+    where = f"on {os.uname().sysname} {os.uname().machine}, " + (
+        "with the crates of this machine" if offline else "from an empty crate cache")
+    if not record:
+        print(f"app journey INCOMPLETE {where}: this program puts no record inside an app, so an app whose inner record "
+              f"was changed was NOT TRIED. Everything else works, in {took:.0f} s")
+        return 0 if record_missing else 1
+    print(f"app journey PASS in {took:.0f} s {where}: create, build, sign, preview, use, change, stop, and every refusal")
+    return 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    known = "--inner-record-may-be-missing"
+    rest = [word for word in sys.argv[1:] if word != known]
+    if len(rest) != 1:
         raise SystemExit(__doc__)
-    main(Path(sys.argv[1]).resolve(strict=True))
+    sys.exit(main(Path(rest[0]).resolve(strict=True), known in sys.argv))

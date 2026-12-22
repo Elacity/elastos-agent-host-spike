@@ -735,28 +735,7 @@ enum CapsuleSubcommand {
     },
 
     /// Build a clean Bus v2 capsule bundle and print its CID and directory
-    Build {
-        /// Capsule directory
-        #[arg(default_value = ".")]
-        dir: PathBuf,
-
-        /// Use a new directory outside the capsule or the default <DIR>/dist/bundle
-        #[arg(long)]
-        out: Option<PathBuf>,
-
-        /// Print bundle_cid, bundle_dir and component_sha256 as JSON
-        #[arg(long)]
-        json: bool,
-
-        /// Build this app again over its earlier build
-        #[arg(long)]
-        replace: bool,
-        /// Sign the component and its dependency pins with a 32-byte key file
-        #[arg(long)]
-        sign_key_file: Option<PathBuf>,
-        #[arg(long = "sign-key", aliases = ["key", "private-key", "signing-key"], hide = true, allow_hyphen_values = true)]
-        inline_key: Option<std::ffi::OsString>,
-    },
+    Build(build_cmd::BuildOptions),
 
     /// Sign a built capsule with your own publisher key
     Sign {
@@ -1890,28 +1869,8 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Some(CapsuleSubcommand::Init { name, dir }) => {
                 init_cmd::run_capsule_init(name, dir)?;
             }
-            Some(CapsuleSubcommand::Build {
-                dir,
-                out,
-                json,
-                replace,
-                sign_key_file,
-                inline_key,
-            }) => {
-                if inline_key.is_some() {
-                    anyhow::bail!("pass the signing key in a file with --sign-key-file");
-                }
-                let build = if replace {
-                    build_cmd::run_replacing
-                } else {
-                    build_cmd::run_with_options
-                };
-                build(build_cmd::BuildOptions {
-                    dir,
-                    out,
-                    json,
-                    sign_key_file,
-                })?;
+            Some(CapsuleSubcommand::Build(options)) => {
+                build_cmd::run_with_options(options)?;
             }
             Some(CapsuleSubcommand::Sign { folder, out, json }) => {
                 dev_cmd::run_sign(folder, out, json)?;
@@ -3038,6 +2997,39 @@ mod tests {
     }
 
     #[test]
+    fn capsule_build_hermetic_cli_parses_and_refuses_unpinned_image() {
+        use clap::Parser;
+
+        let args = [
+            "elastos",
+            "capsule",
+            "build",
+            "--hermetic",
+            "hello",
+            "--vendor",
+            "v",
+            "--out",
+            "out",
+        ];
+        assert!(super::Cli::try_parse_from(args).is_ok());
+        for bad in [
+            "builder:latest",
+            "builder@sha256:abcd",
+            &format!("builder@sha256:{}", "z".repeat(64)),
+            &format!("@sha256:{}", "a".repeat(64)),
+        ] {
+            assert!(
+                super::Cli::try_parse_from(args.into_iter().chain(["--builder-image", bad]))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            super::Cli::try_parse_from(["elastos", "capsule", "build", "--vendor", "v"]).is_err()
+        );
+    }
+
+    #[test]
     fn capsule_build_cli_parses_and_preserves_legacy_capsule_launch() {
         use clap::{error::ErrorKind, CommandFactory, Parser};
         use std::path::{Path, PathBuf};
@@ -3049,6 +3041,11 @@ mod tests {
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         let help = help.to_string();
         assert!(help.contains("dist/bundle"), "{help}");
+        assert!(
+            help.contains("--hermetic") && help.contains("--vendor"),
+            "{help}"
+        );
+        assert!(!help.contains("--builder-image"), "{help}");
         for field in ["bundle_cid", "bundle_dir", "component_sha256"] {
             assert!(help.contains(field), "{help}");
         }
@@ -3100,7 +3097,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         assert!(parsed(&["elastos", "capsule"]).is_err());
         assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
-        assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_err());
+        assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_ok());
     }
 
     #[tokio::test]
