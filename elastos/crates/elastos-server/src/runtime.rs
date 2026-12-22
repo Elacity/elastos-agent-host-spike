@@ -467,14 +467,14 @@ pub(crate) enum FolderProof {
 type FolderProof = Option<String>;
 
 /// Who signed the slot that accepted a folder. An install record names nobody.
-fn proof_slot_signer(proof: FolderProof) -> Option<String> {
+fn proof_slot_signer(proof: &FolderProof) -> Option<String> {
     #[cfg(unix)]
     return match proof {
         FolderProof::Recorded(_) => None,
-        FolderProof::SignedSlot(_, signer) => Some(signer),
+        FolderProof::SignedSlot(_, signer) => Some(signer.clone()),
     };
     #[cfg(not(unix))]
-    proof
+    proof.clone()
 }
 
 impl FolderIdentity {
@@ -5419,6 +5419,9 @@ impl Runtime {
             }
             _ => None,
         };
+        // Whose app a staged folder is follows from its slot, not from the
+        // signature inside its manifest.
+        let mut slot_signer = None;
         #[cfg(unix)]
         let (publisher, check_install) = if let (Some(data), Some(identity), Some(budget)) = (
             folder_data_dir.as_deref(),
@@ -5447,6 +5450,7 @@ impl Runtime {
                         let proof = self
                             .accept_folder_start(path, &manifest, &cid, Some(data))
                             .await?;
+                        slot_signer = proof_slot_signer(&proof);
                         AdmissionPolicy::Local(did, proof)
                     };
                     (CapsuleSource::HeldWalk(path, walked), policy)
@@ -5515,12 +5519,11 @@ impl Runtime {
                 .map_err(ElastosError::InvalidManifest)?;
         }
 
-        let mut slot_signer = None;
         if let Some(cid) = check_install {
             let proof = self
                 .accept_folder_start(path, &manifest, &cid, folder_data_dir.as_deref())
                 .await?;
-            slot_signer = proof_slot_signer(proof);
+            slot_signer = proof_slot_signer(&proof);
         }
         if archive_verified && !closed_release {
             return Err(ElastosError::InvalidManifest(

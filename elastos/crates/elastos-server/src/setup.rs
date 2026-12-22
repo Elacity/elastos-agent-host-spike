@@ -25,7 +25,7 @@ mod catalogue_release_cache;
 #[path = "setup/catalogue_release_cache_windows.rs"]
 mod catalogue_release_cache;
 pub use browser_config::browser_available;
-pub(crate) use browser_config::linux_host_setup_message;
+pub(crate) use browser_config::host_setup_message;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use browser_config::linux_host_setup_message_with_kvm;
 pub(crate) use browser_config::repair_browser_host_components_for_open;
@@ -72,8 +72,11 @@ pub(crate) use browser_vm_image::start_background_verification as start_browser_
 pub(crate) use browser_vm_image::verified_launch_image;
 
 /// Every Browser host program a local Engine starts is this Home's signed
-/// release copy.
-pub fn admit_browser_host_programs(data: &Path, platform: &str) -> anyhow::Result<()> {
+/// release copy. Returns the Engine selection that was checked.
+pub fn admit_browser_host_programs(
+    data: &Path,
+    platform: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
     #[cfg(unix)]
     return browser_config::admit_host_programs(data, platform);
     #[cfg(not(unix))]
@@ -81,6 +84,19 @@ pub fn admit_browser_host_programs(data: &Path, platform: &str) -> anyhow::Resul
         let _ = (data, platform);
         anyhow::bail!("Browser host programs are unavailable on this platform")
     }
+}
+
+/// The same check for a running Home, before it asks its Engine anything that
+/// makes the host programs run.
+pub(crate) async fn admit_browser_host_use(data: &Path) -> anyhow::Result<()> {
+    let data = data.to_path_buf();
+    let admitted =
+        tokio::task::spawn_blocking(move || admit_browser_host_programs(&data, &detect_platform()))
+            .await?;
+    if let Err(error) = &admitted {
+        tracing::warn!("Browser Engine refused: {error:#}");
+    }
+    admitted.map(drop)
 }
 pub(crate) type VerifiedBrowserImage = (
     elastos_common::browser_vm_seed::BrowserVmSeedIdentity,

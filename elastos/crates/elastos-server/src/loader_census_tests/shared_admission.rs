@@ -334,7 +334,8 @@ fn every_row_passes_the_shared_check_or_is_a_named_exception() {
     // The VM host commands have their own table, which pins each to a signed
     // digest or a fixed system path. The userspace vsock program is the one
     // Runtime does not check at its own start: `admit_browser_host_programs`
-    // checks it before the adapter starts and before each Engine launch.
+    // checks it before the adapter starts, before each readiness question and
+    // before each Engine launch.
     let vm_commands: BTreeSet<_> = source::vm_host_tools::COMMANDS
         .iter()
         .map(|command| (command.file, command.function, command.label.to_owned()))
@@ -431,7 +432,7 @@ fn every_row_that_names_the_publisher_is_bound_to_a_call() {
 fn provider_program_starts() -> Vec<(&'static str, &'static str, usize, &'static str)> {
     let companion = "pinned by PROVIDER_HOST_TOOLS at the provider's start";
     let system = "operating-system tool; process query or stop";
-    let browser = "admit_browser_host_programs before the adapter and each launch";
+    let browser = "admit_browser_host_programs before the adapter, each question and each launch";
     // The release signs the archive, not the two files in it. Setup writes
     // down what they hash to when it imports them from that archive.
     let imported = "pinned by imported_media_tool at the provider's start";
@@ -589,9 +590,25 @@ fn provider_started_programs_keep_their_gates() {
             "admit_browser_host_programs(",
         ),
         (
+            "elastos-server/src/setup.rs",
+            "admit_browser_host_use",
+            "admit_browser_host_programs(",
+        ),
+        (
             "elastos-server/src/api/gateway_browser_engine.rs",
             "resolve_browser_engine_adapter",
-            "admit_browser_host_programs(",
+            "admit_browser_host_use(",
+        ),
+        // Another Home that uses this one's Engine asks it here.
+        (
+            "elastos-server/src/carrier_engine.rs",
+            "invoke",
+            "admit_browser_host_use(",
+        ),
+        (
+            "elastos-server/src/api/gateway_browser_remote.rs",
+            "invoke",
+            "admit_browser_host_use(",
         ),
         (
             "elastos-runtime/src/provider/checked_executable.rs",

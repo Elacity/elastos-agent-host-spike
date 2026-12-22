@@ -7,7 +7,7 @@ import shutil
 import signal
 import subprocess
 
-from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, edit_manifest, said, sha
+from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, edit_manifest, said, script, sha
 
 PACKAGES = {"elastos:core@0.1": "core-0.1", "elastos:ui@0.2": "ui-0.2"}
 
@@ -84,15 +84,20 @@ def changed_file(path):
 
 # Home's own words, and where the product says them. A test of the runner compares both, so that new words are noticed
 # at once.
-# Two more come with CC-4 and CORE-1 and are not on main yet: "could not start the installed app"
-# (gateway_home_runtime.rs) and "{name} was refused: {error}" (checked_executable.rs).
 CHECKSUM = "failed checksum verification against"
 RECORD = "bundle_cid_mismatch: installed folder differs from the signed capsule record bundle CID for"
 EXECUTABLE = "provider executable differs from verified release checksum"
+BROWSER_HOST = ("browser-vm-engine-supervisor", "browser-vz-engine-supervisor")
+BROWSER_STARTS, BROWSER_SKIPPED = "browser-engine-adapter capsule from", "Skipping browser-engine-adapter"
+BROWSER_FILE = "is missing or differs from its signed release digest"
+BROWSER_LINK = "does not lead to the program of this Home's release"
+BROWSER_SETTING = "is not one this Home's release accepts"
 SECOND = {"did-provider": "did-provider capsule from", "wallet-provider": "wallet-provider v2 capsule from"}
 SERVER = "elastos/crates/elastos-server/src/"
 SAID_IN = {CHECKSUM: SERVER + "setup.rs", RECORD.split(": ", 1)[1]: SERVER + "bundle_admission.rs",
            EXECUTABLE: "elastos/crates/elastos-runtime/src/provider/checked_executable.rs",
+           **{words: SERVER + "setup/browser_config.rs" for words in (BROWSER_FILE, BROWSER_LINK, BROWSER_SETTING)},
+           **{words: SERVER + "server_infra.rs" for words in (BROWSER_STARTS, BROWSER_SKIPPED)},
            **{words + " {}": SERVER + "server_infra.rs" for words in SECOND.values()},
            **{f"Skipping {name}: {{}}": SERVER + "server_infra.rs" for name in SECOND}}
 
@@ -199,6 +204,97 @@ def programs_of_providers(home):
         assert ended == 1 and "panicked at" not in log and re.search(words, log), \
             f"with a changed {file} the command ended with {ended}, but not with Home's refusal: {said(log)}"
     signed_one_runs("after the files were put back")
+
+
+def with_browser_host(home):
+    """Stand-ins for the programs the shipped Browser adapter makes run, in the shape of the shipped ones: two at their
+    own path, and node out of an archive with its link in bin. Each writes down that it ran."""
+    def program(name, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"""#!/bin/sh\necho "{name} $*" >> '{home.folder / "browser-ran"}'\n""")
+        path.chmod(0o755)
+        return "sha256:" + sha(path)
+    manifest = json.loads((home.data / "components.json").read_text())
+    rows = {name: {"release_path": name, "install_path": f"bin/{name}",
+                   "checksum": program(name, home.data / "bin" / name),
+                   "size": (home.data / "bin" / name).stat().st_size} for name in BROWSER_HOST}
+    node, archive = home.data / "libexec/node/bin/node", b"the archive node came in"
+    rows["node"] = {"release_path": "node.tar.gz", "install_path": "libexec/node", "extract_path": "node",
+                    "binary_path": "bin/node", "executable_checksum": program("node", node), "size": len(archive),
+                    "checksum": "sha256:" + hashlib.sha256(archive).hexdigest(),
+                    "cid": script("holder-canary-fixture").raw_cid(hashlib.sha256(archive).digest())}
+    (home.data / "bin/node").symlink_to(node)
+    key = home.platform_key()
+    manifest["external"].update({name: {"platforms": {key: row}} for name, row in rows.items()})
+    manifest["profiles"] = {"browser-host": {"components": list(rows)}}
+    (home.data / "components.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+
+
+def browser_start(home):
+    """Start Home: (whether the Browser adapter started, which of its programs ran, what Home said)."""
+    ran = home.folder / "browser-ran"
+    home.stop()
+    ran.write_text("")
+    before = home.log.stat().st_size if hasattr(home, "log") else 0
+    home.start()
+
+    def words():
+        with home.log.open("rb") as own:
+            own.seek(before)
+            return own.read().decode(errors="replace")
+    if home.platform_key() != "linux-amd64" and \
+            not home.until(lambda: BROWSER_STARTS in words() or BROWSER_SKIPPED in words(), 120):
+        raise NoResult("Home never said whether the Browser adapter started")
+    return BROWSER_STARTS in words(), ran.read_text(), words()
+
+
+def programs_of_the_browser(home):
+    """Browser's adapter starts, and makes its supervisor run, only with the host programs of the release."""
+    supervisor, link = home.data / "bin/browser-vm-engine-supervisor", home.data / "bin/node"
+    node, planted = home.data / "libexec/node/bin/node", home.folder / "planted-node"
+    selection = home.data / "config/browser-engine-adapter.json"
+    selection.parent.mkdir(exist_ok=True)
+
+    def select(**changes):
+        env = {"ELASTOS_BROWSER_VM_CONTROL_LAUNCHER": str(home.data / "bin/browser-vz-engine-supervisor"),
+               "ELASTOS_BROWSER_VM_DATA_DIR": str(home.data), "ELASTOS_BROWSER_VM_PLATFORM": home.platform_key(),
+               "ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE": "1", **changes}
+        selection.write_text(json.dumps({"adapters": [{
+            "id": "browser-vm-product", "kind": "chromium_microvm", "network_mode": "runtime_net_only",
+            "display_modes": ["webrtc_remote_display"], "supervisor": {"program": str(supervisor), "env": env}}]}))
+        selection.chmod(0o600)
+    select()
+    if home.platform_key() == "linux-amd64":  # Browser has no Engine on this system.
+        started, ran, _ = browser_start(home)
+        assert not started and not ran, f"a Browser program started on a system without an Engine: {ran}"
+        return
+
+    def starts_with(when):
+        started, ran, words = browser_start(home)
+        assert started and "browser-vm-engine-supervisor" in ran, f"{when} Browser's adapter did not start: {said(words)}"
+
+    def refuses(what, reason):
+        started, ran, words = browser_start(home)
+        assert not started and not ran, f"with {what} a Browser program ran: {ran or said(words)}"
+        assert reason in words, f"with {what} the adapter did not start, but not with Home's refusal: {said(words)}"
+    starts_with("with the files of the release")
+    for file in (supervisor, node):
+        put_back = changed_file(file)
+        try:
+            refuses(f"a changed {file.name}", f"{file.name} {BROWSER_FILE}")
+        finally:
+            put_back()
+    shutil.copy2(node, planted)  # the same bytes: only the link is wrong
+    link.unlink()
+    link.symlink_to(planted)
+    refuses("a link that leads elsewhere", f"bin/node {BROWSER_LINK}")
+    link.unlink()
+    link.symlink_to(node)
+    select(ELASTOS_BROWSER_VM_CONTROL_SERVICE=str(planted))
+    refuses("another program in its settings",
+            f"Browser Engine setting ELASTOS_BROWSER_VM_CONTROL_SERVICE {BROWSER_SETTING}")
+    select()
+    starts_with("after the files were put back")
 
 
 def second_process(home, app):
@@ -353,11 +449,13 @@ with Case("CORE-1", "BUS-1", "NS-1", "KIT-2") as case:
         edit_manifest(named, name="inbox")
         home.refused(named, home.sign(named)[1], "bundle_not_release_row")
         programs_of_providers(case.home("providers").install(edit=with_kubo))
+        programs_of_the_browser(case.home("browser").install(edit=with_browser_host))
         providers_of_the_second_process(home, "notes-demo")
         proven("only a signed, unchanged app of an approved publisher installs, not under a release app's name; a "
                "person can add it to Home only with the owner's yes and open it from the launcher; the parts it needs "
-               "must be there under their exact content and name; and the kubo that ipfs-provider starts, and the "
-               "did-provider and wallet-provider where apps run, are the signed ones")
+               "must be there under their exact content and name; and the kubo that ipfs-provider starts, the "
+               "Browser's host programs (stand-ins here), and the did-provider and wallet-provider where apps run, are "
+               "the signed ones")
 
     with case.check("BUS-1") as proven:
         modular = copy(bundle, "modular")

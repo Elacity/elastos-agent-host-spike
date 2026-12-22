@@ -171,7 +171,8 @@ test("effectPendingFrom treats an unrelated failure, and any older server, as no
   assert.equal(
     effectPendingFrom({
       status: "error",
-      message: "Runtime custody media preparation provider is unavailable",
+      message:
+        "Home cannot prepare video or audio on this computer yet. In a terminal, run `elastos setup --with media-provider`, then restart Home.",
     }),
     null,
   );

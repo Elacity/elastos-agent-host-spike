@@ -1926,7 +1926,8 @@ async fn setup_server_infrastructure_impl(
                             }
                         }
                     }
-                    Err(_) => tracing::warn!("Skipping media-provider because startup failed"),
+                    // The refusal names the setup command that repairs it.
+                    Err(error) => tracing::warn!("Skipping media-provider: {error}"),
                 }
             }
             Ok(None) => tracing::info!("media-provider is installed but unconfigured"),
@@ -2340,21 +2341,23 @@ async fn setup_server_infrastructure_impl(
     let browser_engine_adapter = if browser_available {
         binaries::resolve_verified_native_provider_binary("browser-engine-adapter").and_then(
             |adapter| {
-                // Init starts the Browser control service from the installed files.
-                if adapter.is_some() {
-                    elastos_server::setup::admit_browser_host_programs(&data_dir, &platform)?;
-                }
-                Ok(adapter)
+                // Init starts the Browser control service from the installed
+                // files, with the selection checked here.
+                adapter
+                    .map(|adapter| {
+                        elastos_server::setup::admit_browser_host_programs(&data_dir, &platform)
+                            .map(|selection| (adapter, selection))
+                    })
+                    .transpose()
             },
         )
     } else {
         Ok(None)
     };
     match browser_engine_adapter {
-        Ok(Some(path)) => {
+        Ok(Some((path, selection))) => {
             let browser_engine_config = provider::BridgeProviderConfig {
-                extra: browser_engine_adapter_config_from_env(&data_dir)
-                    .unwrap_or(serde_json::Value::Null),
+                extra: selection.unwrap_or(serde_json::Value::Null),
                 ..Default::default()
             };
             match provider::ProviderBridge::spawn_with_owned_helpers(&path, browser_engine_config)
@@ -3095,14 +3098,6 @@ fn exit_provider_config_from_env(data_dir: &std::path::Path) -> Option<serde_jso
         data_dir,
         "ELASTOS_EXIT_PROVIDER_CONFIG",
         "exit-provider.json",
-    )
-}
-
-fn browser_engine_adapter_config_from_env(data_dir: &std::path::Path) -> Option<serde_json::Value> {
-    provider_config_from_env_or_file(
-        data_dir,
-        "ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG",
-        "browser-engine-adapter.json",
     )
 }
 
@@ -14833,7 +14828,10 @@ fn main() {
         );
 
         let data_dir = crate::sources::default_data_dir();
-        let config = browser_engine_adapter_config_from_env(&data_dir).unwrap();
+        let platform = elastos_server::setup::detect_platform();
+        let config = elastos_server::setup::admit_browser_host_programs(&data_dir, &platform)
+            .unwrap()
+            .unwrap();
         assert_eq!(config["adapters"][0]["id"], "linux-proof");
         assert_eq!(config["adapters"][0]["kind"], "contract_proof");
         assert_eq!(

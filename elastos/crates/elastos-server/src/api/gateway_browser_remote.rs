@@ -597,6 +597,10 @@ pub(crate) async fn invoke(
                 operation == "status" || !page.closing.load(Ordering::Acquire),
                 "Engine page is retiring"
             );
+            if operation == "readiness" {
+                // This question makes the Engine's host programs run.
+                crate::setup::admit_browser_host_use(&page.gateway.data_dir).await?;
+            }
             let mut local = request.clone();
             let object = local.as_object_mut().context("Engine request required")?;
             for key in ["grant_id", "lifecycle_generation", "_runtime_invocation"] {

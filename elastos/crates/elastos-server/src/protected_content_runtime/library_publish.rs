@@ -13,6 +13,9 @@ const MEDIA_PROVIDER_INPUT_FILE_NAME: &str = "input.bin";
 const RUNTIME_MEDIA_PREPARATION_RECONCILIATION_MESSAGE: &str =
     "Runtime custody media preparation requires settlement reconciliation";
 
+/// Creator shows this to the person who publishes a video or a sound file.
+pub(crate) const MEDIA_PREPARATION_UNAVAILABLE_MESSAGE: &str = "Home cannot prepare video or audio on this computer yet. In a terminal, run `elastos setup --with media-provider`, then restart Home.";
+
 /// More than one pool is used and none was chosen.
 pub(crate) const RUNTIME_CUSTODY_MINT_POOL_CHOICE_MESSAGE: &str =
     "This Home uses more than one pool: choose one in Creator.";
@@ -646,7 +649,7 @@ pub(super) async fn prepare_runtime_custody_library_source(
     if !runtime_media_provider_is_registered(registry).await
         && !data_dir.join(RUNTIME_MINT_JOURNAL_ROOT).exists()
     {
-        anyhow::bail!("Runtime custody media preparation provider is unavailable");
+        anyhow::bail!(MEDIA_PREPARATION_UNAVAILABLE_MESSAGE);
     }
     // Re-pointed at the source's current attempt, so an attempt after an
     // archived one asks the media provider for an operation of its own.
@@ -671,7 +674,7 @@ pub(super) async fn prepare_runtime_custody_library_source(
         }
         Err(elastos_protected_content_runtime::RuntimeMintJournalError::NotFound) => {
             if !runtime_media_provider_is_registered(registry).await {
-                anyhow::bail!("Runtime custody media preparation provider is unavailable");
+                anyhow::bail!(MEDIA_PREPARATION_UNAVAILABLE_MESSAGE);
             }
             validate_runtime_media_staging_root(&staging_root)?;
             let operation_root = staging_root.join(hex::encode(expected.operation_id().as_bytes()));
@@ -794,7 +797,7 @@ pub(super) async fn prepare_runtime_custody_library_source(
     }
 
     if !runtime_media_provider_is_registered(registry).await {
-        anyhow::bail!("Runtime custody media preparation provider is unavailable");
+        anyhow::bail!(MEDIA_PREPARATION_UNAVAILABLE_MESSAGE);
     }
     validate_runtime_media_staging_root(&staging_root)?;
     reset_runtime_media_operation_root(&operation_root)?;

@@ -1869,7 +1869,14 @@ fn record_runtime_media_tool_pins(data_dir: &Path) -> anyhow::Result<()> {
     })?;
     bytes.push(b'\n');
     let path = runtime_media_provider_root(data_dir).join(MEDIA_TOOL_PINS_FILE);
-    if fs::read(&path).is_ok_and(|kept| kept == bytes) {
+    // Kept only when a start accepts it: an owner-only regular file.
+    let kept = read_owner_only_protected_content_config_bytes(
+        &path,
+        MAX_MEDIA_PROVIDER_CONFIG_BYTES,
+        "media tool fingerprints",
+        invalid_media_provider_config,
+    );
+    if kept.is_ok_and(|kept| kept == bytes) {
         return Ok(());
     }
     // A stop between the two steps leaves no fingerprints, which refuses the

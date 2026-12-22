@@ -191,69 +191,194 @@ fn host_rows<'a>(
 }
 
 /// Check the installed Browser host programs against this Home's signed release:
-/// before the adapter starts, whose Init starts the control service, and before
-/// each Engine launch. The adapter starts the supervisor, and the supervisor
-/// starts the rest, straight from these files. Every selected Engine is held to
-/// them: no setting makes this check smaller.
+/// before the adapter starts, whose Init starts the control service, before
+/// each question about an Engine, which makes that service run some of them,
+/// and before each Engine launch. The supervisor starts them straight from
+/// these files. Every selected Engine is held to them. A Home that selects no
+/// Engine starts none of them. Returns the selection it checked, which is what
+/// the adapter is started with.
 #[cfg(unix)]
-pub(super) fn admit_host_programs(data: &Path, platform: &str) -> anyhow::Result<()> {
+pub(super) fn admit_host_programs(
+    data: &Path,
+    platform: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
     let inline = std::env::var("ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG").ok();
     let Some(selection) = read_engine_selection(data, inline.as_deref())? else {
-        return Ok(());
+        return Ok(None);
     };
+    if selection["adapters"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(Some(selection)); // The adapter refuses a list that is no list.
+    }
     let Some(source) = super::installed_release_source(data)? else {
-        return Ok(()); // Without a release the adapter itself is refused at its start.
+        return Ok(Some(selection)); // Without a release the adapter itself is refused at its start.
     };
     let runtime = fs::canonicalize(&source.install_path)?;
     let (_, components) =
         crate::installed_release::read_signed_release(data, &runtime, &source, false, true)?;
-    let checked = check_host_programs(data, &serde_json::from_slice(&components)?, platform)?;
-    require_checked_programs(data, &selection, &checked)
+    let manifest = serde_json::from_slice(&components)?;
+    let checked = check_host_programs(data, &manifest, platform)?;
+    require_checked_selection(data, platform, &selection, &checked)?;
+    // The adapter and all it starts inherit Home's own environment.
+    for (name, value) in std::env::vars_os() {
+        let (name, value) = (name.to_string_lossy(), value.to_string_lossy());
+        if ENGINE_SETTING_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            require_checked_setting(data, platform, &name, &value, &checked)?;
+        }
+    }
+    Ok(Some(selection))
 }
 
-/// The programs an Engine selection names are the release's own: its installed
-/// supervisor, and as launcher one of the host programs checked just now.
+/// The names the Browser host programs read.
 #[cfg(unix)]
-fn require_checked_programs(
+const ENGINE_SETTING_PREFIXES: &[&str] = &[
+    "ELASTOS_BROWSER_VM_",
+    "ELASTOS_BROWSER_VZ_",
+    "ELASTOS_BROWSER_REMOTE_",
+    "ELASTOS_BROWSER_SELKIES_",
+    "ELASTOS_BROWSER_WEBRTC_",
+    "ELASTOS_DEBUGFS_BIN",
+];
+
+/// Engine settings that name a program, and the release component each names.
+#[cfg(unix)]
+const ENGINE_PROGRAM_SETTINGS: &[(&str, &str)] = &[
+    (
+        "ELASTOS_BROWSER_VM_CONTROL_LAUNCHER",
+        "browser-vz-engine-supervisor",
+    ),
+    ("ELASTOS_BROWSER_VM_TURN_PROGRAM", "turnserver"),
+    ("ELASTOS_BROWSER_VM_TURNSERVER_BIN", "turnserver"),
+    ("ELASTOS_BROWSER_VM_PYTHON", "python3"),
+    ("ELASTOS_DEBUGFS_BIN", "debugfs"),
+];
+
+/// The other Engine settings `browser-source-home-config.mjs` writes for a
+/// local Engine. None names a program: they are limits, addresses, sockets,
+/// work folders, and the image files, which have their own check. A new one
+/// belongs here only if the programs run nothing it names.
+#[cfg(unix)]
+const ENGINE_VALUE_SETTINGS: &[&str] = &[
+    "ELASTOS_BROWSER_VM_CONTROL_LAUNCH_TIMEOUT_MS",
+    "ELASTOS_BROWSER_VM_CONTROL_MAX_ACTIVE_PAGES",
+    "ELASTOS_BROWSER_VM_CONTROL_PROXY_REQUEST_TIMEOUT_MS",
+    "ELASTOS_BROWSER_VM_CONTROL_READY_TIMEOUT_MS",
+    "ELASTOS_BROWSER_VM_CONTROL_SOCKET",
+    "ELASTOS_BROWSER_VM_CONTROL_STATUS_PROBE_TIMEOUT_MS",
+    "ELASTOS_BROWSER_VM_DEBUG_HOLD_ON_OPEN_ERROR_MS",
+    "ELASTOS_BROWSER_VM_ENGINE_TIMEOUT_MS",
+    "ELASTOS_BROWSER_VM_HIBERNATION",
+    "ELASTOS_BROWSER_VM_HIBERNATION_DIR",
+    "ELASTOS_BROWSER_VM_HIBERNATION_MAX_AGE_SECS",
+    "ELASTOS_BROWSER_VM_HIBERNATION_MAX_ENTRIES",
+    "ELASTOS_BROWSER_VM_ICE_CREDENTIAL",
+    "ELASTOS_BROWSER_VM_ICE_SERVER",
+    "ELASTOS_BROWSER_VM_ICE_SERVERS_JSON",
+    "ELASTOS_BROWSER_VM_ICE_TRANSPORT_POLICY",
+    "ELASTOS_BROWSER_VM_ICE_USERNAME",
+    "ELASTOS_BROWSER_VM_IDLE_KEEPALIVE_MS",
+    "ELASTOS_BROWSER_VM_INITRAMFS",
+    "ELASTOS_BROWSER_VM_INITRD",
+    "ELASTOS_BROWSER_VM_KERNEL",
+    "ELASTOS_BROWSER_VM_MEDIA_RELAY_GUEST_IPV4",
+    "ELASTOS_BROWSER_VM_MEDIA_RELAY_HOST_IPV4",
+    "ELASTOS_BROWSER_VM_MEDIA_RELAY_PREFIX",
+    "ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE",
+    "ELASTOS_BROWSER_VM_REUSE_IDLE_VMS",
+    "ELASTOS_BROWSER_VM_ROOT",
+    "ELASTOS_BROWSER_VM_ROOTFS",
+    "ELASTOS_BROWSER_VM_ROOTFS_MANIFEST",
+    "ELASTOS_BROWSER_VM_TRACE",
+];
+
+#[cfg(unix)]
+fn same_file(named: &Path, ours: &Path) -> bool {
+    fs::canonicalize(named).is_ok_and(|real| fs::canonicalize(ours).is_ok_and(|ours| ours == real))
+}
+
+/// One setting the Browser host programs read. It names a program checked just
+/// now, this Home itself, or a value they run nothing from. Any other refuses.
+#[cfg(unix)]
+fn require_checked_setting(
     data: &Path,
-    selection: &serde_json::Value,
-    checked: &[PathBuf],
+    platform: &str,
+    name: &str,
+    value: &str,
+    checked: &[(&str, PathBuf)],
 ) -> anyhow::Result<()> {
-    let same_file = |named: &str, ours: &Path| {
-        Path::new(named) == ours
-            || fs::canonicalize(named)
-                .is_ok_and(|real| fs::canonicalize(ours).is_ok_and(|ours| ours == real))
+    if let Some((_, component)) = ENGINE_PROGRAM_SETTINGS.iter().find(|row| row.0 == name) {
+        let ours = checked.iter().find(|row| row.0 == *component);
+        anyhow::ensure!(
+            ours.is_some_and(|(_, ours)| same_file(Path::new(value), ours)),
+            "Browser Engine setting {name} names {value}, which is not {component} of this Home's release"
+        );
+        return Ok(());
+    }
+    let allowed = match name {
+        // The programs find each other below this folder.
+        "ELASTOS_BROWSER_VM_DATA_DIR" => {
+            Path::new(value) == data || same_file(Path::new(value), data)
+        }
+        "ELASTOS_BROWSER_VM_PLATFORM" => value == platform,
+        _ => ENGINE_VALUE_SETTINGS.contains(&name),
     };
-    let installed = data.join("bin/browser-vm-engine-supervisor");
+    anyhow::ensure!(
+        allowed,
+        "Browser Engine setting {name} is not one this Home's release accepts"
+    );
+    Ok(())
+}
+
+/// An Engine selection starts the release's own supervisor, without arguments
+/// and with settings from the list above.
+#[cfg(unix)]
+fn require_checked_selection(
+    data: &Path,
+    platform: &str,
+    selection: &serde_json::Value,
+    checked: &[(&str, PathBuf)],
+) -> anyhow::Result<()> {
+    let installed = checked
+        .iter()
+        .find(|row| row.0 == "browser-vm-engine-supervisor");
     for adapter in selection["adapters"].as_array().into_iter().flatten() {
         let supervisor = &adapter["supervisor"];
-        if let Some(program) = supervisor["program"].as_str() {
-            anyhow::ensure!(
-                same_file(program, &installed),
-                "Browser Engine program {program} is not this Home's installed supervisor"
-            );
+        if supervisor.is_null() {
+            continue;
         }
-        if let Some(launcher) = supervisor["env"]["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"].as_str() {
-            anyhow::ensure!(
-                checked.iter().any(|ours| same_file(launcher, ours)),
-                "Browser Engine launcher {launcher} is not a program of this Home's release"
-            );
+        let program = supervisor["program"].as_str().unwrap_or_default();
+        anyhow::ensure!(
+            installed.is_some_and(|(_, ours)| same_file(Path::new(program), ours)),
+            "Browser Engine program {program} is not this Home's installed supervisor"
+        );
+        anyhow::ensure!(
+            supervisor["args"].is_null() || supervisor["args"] == serde_json::json!([]),
+            "Browser Engine program takes no arguments in this Home"
+        );
+        for (name, value) in supervisor["env"].as_object().into_iter().flatten() {
+            let value = value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Browser Engine setting {name} must be text"))?;
+            require_checked_setting(data, platform, name, value, checked)?;
         }
     }
     Ok(())
 }
 
 /// Every program a signed release lists for this Browser host is installed at
-/// its signed path with its signed bytes. Returns those paths.
+/// its signed path with its signed bytes, and the link in `bin` through which
+/// the others start it leads there. Returns each with its component name.
 #[cfg(unix)]
-fn check_host_programs(
+fn check_host_programs<'a>(
     data: &Path,
-    manifest: &super::ComponentsManifest,
+    manifest: &'a super::ComponentsManifest,
     platform: &str,
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> anyhow::Result<Vec<(&'a str, PathBuf)>> {
     let rows = host_rows(manifest, platform)?
         .ok_or_else(|| anyhow::anyhow!("the signed release lists no Browser host programs"))?;
-    let mut paths = Vec::with_capacity(rows.len());
+    let mut programs = Vec::with_capacity(rows.len());
     for row in rows {
         let (path, checksum) = match (&row.info.extract_path, &row.info.binary_path) {
             (Some(_), Some(binary)) => (
@@ -270,9 +395,14 @@ fn check_host_programs(
             "{} is missing or differs from its signed release digest",
             row.name
         );
-        paths.push(path);
+        anyhow::ensure!(
+            row.info.binary_path.is_none() || same_file(&data.join("bin").join(row.name), &path),
+            "bin/{} does not lead to the program of this Home's release",
+            row.name
+        );
+        programs.push((row.name, path));
     }
-    Ok(paths)
+    Ok(programs)
 }
 
 /// Every install path of every platform of the release's Browser host
@@ -346,6 +476,43 @@ fn native_host_available(data: &Path, catalogue: bool) -> anyhow::Result<()> {
         super::verify_installed_component_start(data, "browser-vz-engine-supervisor", &program)?
     };
     probe_native_host(&prepared, data, std::time::Duration::from_secs(2))
+}
+
+/// What a person must do before Browser can open here, said where they find
+/// Browser and again when they open it.
+pub(crate) fn host_setup_message(data: &Path, platform: &str) -> Option<&'static str> {
+    linux_host_setup_message(data, platform).or_else(|| {
+        kept_selection(data, platform)
+            .is_err()
+            .then_some(SELECTION_MESSAGE)
+    })
+}
+
+const SELECTION_MESSAGE: &str =
+    "Browser is set to start a program that is not part of this Home's release. Close Home, run: elastos setup. Then start Home again.";
+
+/// Does a signed Home accept the selection it keeps? This compares names only,
+/// so Home can ask it for every list of apps. `admit_host_programs` compares
+/// the programs too.
+#[cfg(unix)]
+fn kept_selection(data: &Path, platform: &str) -> anyhow::Result<()> {
+    if !browser_available(platform) || super::installed_release_source(data)?.is_none() {
+        return Ok(());
+    }
+    let inline = std::env::var("ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG").ok();
+    let Some(selection) = read_engine_selection(data, inline.as_deref())? else {
+        return Ok(());
+    };
+    let installed: Vec<_> = std::iter::once("browser-vm-engine-supervisor")
+        .chain(ENGINE_PROGRAM_SETTINGS.iter().map(|row| row.1))
+        .map(|name| (name, data.join("bin").join(name)))
+        .collect();
+    require_checked_selection(data, platform, &selection, &installed)
+}
+
+#[cfg(windows)]
+fn kept_selection(_data: &Path, _platform: &str) -> anyhow::Result<()> {
+    Ok(())
 }
 
 pub(crate) fn linux_host_setup_message(data: &Path, platform: &str) -> Option<&'static str> {
@@ -745,7 +912,12 @@ fn migrate_debugfs(
             if remote {
                 continue;
             }
-            if supervisor["env"]["ELASTOS_DEBUGFS_BIN"].is_null() {
+            // An earlier setup took the system's copy when it had no other.
+            let superseded = executable(&data.join("bin/debugfs"))
+                && supervisor["env"]["ELASTOS_DEBUGFS_BIN"]
+                    .as_str()
+                    .is_some_and(|path| os_paths.contains(&path));
+            if superseded || supervisor["env"]["ELASTOS_DEBUGFS_BIN"].is_null() {
                 if resolved.is_none() {
                     resolved = Some(resolve_debugfs(data, os_paths)?);
                 }
@@ -778,8 +950,9 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
     }
     let config = data.join("config");
     ensure_viewer_ingress(data)?;
-    // Existing Engine/Exit selection belongs to the Home owner, including a
-    // remote Engine. Setup can replace its exact retired/default local selection.
+    // Existing Engine/Exit selection belongs to the Home owner. Setup can
+    // replace its exact retired/default local selection. `admit_host_programs`
+    // refuses one that starts a program outside a signed release.
     let inline = std::env::var("ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG").ok();
     let mut replace_selection = inline.is_none()
         && fs::read(config.join("browser-engine-adapter.json"))
@@ -806,6 +979,9 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
         if !replace_selection {
             if platform == "darwin-arm64" && inline.is_none() {
                 migrate_debugfs(data, &mut existing, DEBUGFS_OS_PATHS)?;
+            }
+            if let Err(error) = kept_selection(data, platform) {
+                println!("Browser stays off: {error}. To use the Engine of this release, remove {} and run elastos setup again.", config.join("browser-engine-adapter.json").display());
             }
             return Ok(());
         }
@@ -1019,6 +1195,17 @@ mod tests {
         // Once saved, setup keeps the selected path without discovery.
         migrate_debugfs(data, &mut old, &[]).unwrap();
         assert_eq!(old, upgraded);
+        // The release's own copy replaces a system path setup chose earlier,
+        // and never one the owner chose.
+        fs::create_dir_all(data.join("bin")).unwrap();
+        fs::copy("/bin/sh", data.join("bin/debugfs")).unwrap();
+        migrate_debugfs(data, &mut old, &[]).unwrap();
+        assert_eq!(old, upgraded);
+        migrate_debugfs(data, &mut old, &[tool.to_str().unwrap()]).unwrap();
+        assert_eq!(
+            old["adapters"][0]["supervisor"]["env"]["ELASTOS_DEBUGFS_BIN"],
+            data.join("bin/debugfs").to_str().unwrap()
+        );
     }
 
     #[test]
@@ -1359,8 +1546,12 @@ mod tests {
         let manifest = |pin: Option<String>| -> super::super::ComponentsManifest {
             serde_json::from_value(serde_json::json!({
                 "schema": "elastos.components/v1", "capsules": {},
-                "profiles": {"browser-host": {"components": ["module", "node"]}},
+                "profiles": {"browser-host": {"components":
+                    ["browser-vm-engine-supervisor", "module", "node"]}},
                 "external": {
+                    "browser-vm-engine-supervisor": {"platforms": {"p": {
+                        "release_path": "supervisor", "checksum": digest(b"supervisor"),
+                        "install_path": "bin/browser-vm-engine-supervisor", "size": 10}}},
                     "module": {"platforms": {"p": {
                         "release_path": "module", "install_path": "bin/module.mjs",
                         "checksum": digest(b"module"), "size": 6}}},
@@ -1374,6 +1565,7 @@ mod tests {
             .unwrap()
         };
         let release = manifest(Some(digest(b"node")));
+        let supervisor = data.join("bin/browser-vm-engine-supervisor");
         let (module, node) = (
             data.join("bin/module.mjs"),
             data.join("libexec/node/bin/node"),
@@ -1381,12 +1573,19 @@ mod tests {
         fs::create_dir_all(module.parent().unwrap()).unwrap();
         fs::create_dir_all(node.parent().unwrap()).unwrap();
         let install = || {
+            fs::write(&supervisor, b"supervisor").unwrap();
             fs::write(&module, b"module").unwrap();
             fs::write(&node, b"node").unwrap();
         };
         install();
+        let link = data.join("bin/node");
+        std::os::unix::fs::symlink(&node, &link).unwrap();
         check_host_programs(data, &release, "p").unwrap();
-        for (path, name) in [(&module, "module"), (&node, "node")] {
+        for (path, name) in [
+            (&supervisor, "browser-vm-engine-supervisor"),
+            (&module, "module"),
+            (&node, "node"),
+        ] {
             fs::write(path, b"changed").unwrap();
             let changed = check_host_programs(data, &release, "p").unwrap_err();
             assert!(changed.to_string().starts_with(name), "{changed}");
@@ -1398,40 +1597,180 @@ mod tests {
         let unpinned = check_host_programs(data, &manifest(None), "p").unwrap_err();
         assert_eq!(unpinned.to_string(), "node has no signed executable digest");
 
+        // The others start node through its link, so that is held to it too.
+        let other = data.join("other");
+        fs::write(&other, b"node").unwrap();
+        for target in [Some(&other), None] {
+            fs::remove_file(&link).unwrap();
+            if let Some(target) = target {
+                std::os::unix::fs::symlink(target, &link).unwrap();
+            }
+            let moved = check_host_programs(data, &release, "p").unwrap_err();
+            assert!(moved.to_string().starts_with("bin/node "), "{moved}");
+            if target.is_none() {
+                std::os::unix::fs::symlink(&node, &link).unwrap();
+            }
+        }
+
         // A selection names only the release's own supervisor and launcher.
         let checked = check_host_programs(data, &release, "p").unwrap();
-        assert_eq!(checked, [module.clone(), node.clone()]);
-        let check = |program: &str, launcher: Option<&str>| {
-            let mut selection = serde_json::json!({"adapters": [
-                {"kind": "chromium_microvm", "supervisor": {"program": program, "env": {}}}
-            ]});
-            if let Some(launcher) = launcher {
-                selection["adapters"][0]["supervisor"]["env"]
-                    ["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"] = launcher.into();
-            }
-            require_checked_programs(data, &selection, &checked)
+        assert_eq!(
+            checked,
+            [
+                ("browser-vm-engine-supervisor", supervisor.clone()),
+                ("module", module.clone()),
+                ("node", node.clone())
+            ]
+        );
+        let check = |program: &Path, args: serde_json::Value, env: serde_json::Value| {
+            let selection = serde_json::json!({"adapters": [{"kind": "chromium_microvm",
+                "supervisor": {"program": program, "args": args, "env": env}}]});
+            require_checked_selection(data, "p", &selection, &checked).map_err(|e| e.to_string())
         };
-        let installed = data.join("bin/browser-vm-engine-supervisor");
-        let installed = installed.to_str().unwrap();
-        check(installed, None).unwrap();
-        check(installed, module.to_str()).unwrap();
-        for (program, launcher, named) in [
-            ("/tmp/other", None, "/tmp/other"),
-            ("/tmp/other", module.to_str(), "/tmp/other"),
-            (
-                "/owner/browser-vm-remote-vz-launcher",
-                None,
-                "/owner/browser-vm-remote-vz-launcher",
-            ),
-            (
-                installed,
-                Some("/owner/browser-vm-remote-vz-launcher"),
-                "/owner/browser-vm-remote-vz-launcher",
-            ),
+        let none = serde_json::json!([]);
+        check(&supervisor, none.clone(), serde_json::json!({})).unwrap();
+        for program in [
+            Path::new("/tmp/other"),
+            Path::new("/owner/browser-vm-remote-vz-launcher"),
+            &module,
         ] {
-            let refused = check(program, launcher).unwrap_err().to_string();
-            assert!(refused.contains(named), "{refused}");
+            let refused = check(program, none.clone(), serde_json::json!({})).unwrap_err();
+            assert!(refused.contains(program.to_str().unwrap()), "{refused}");
         }
+        let refused = check(
+            &supervisor,
+            serde_json::json!(["--import", "/tmp/other"]),
+            serde_json::json!({}),
+        );
+        assert!(refused.unwrap_err().contains("takes no arguments"));
+    }
+
+    #[test]
+    fn an_engine_setting_names_a_checked_program_or_a_known_value() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let install = |name: &str| {
+            let path = data.join(name);
+            fs::write(&path, name).unwrap();
+            path
+        };
+        let other = install("other");
+        let checked: Vec<_> = [
+            "browser-vz-engine-supervisor",
+            "turnserver",
+            "python3",
+            "debugfs",
+        ]
+        .map(|name| (name, install(name)))
+        .into();
+        let check = |name: &str, value: &Path| {
+            require_checked_setting(data, "p", name, value.to_str().unwrap(), &checked)
+        };
+        for (name, component) in ENGINE_PROGRAM_SETTINGS {
+            check(name, &data.join(component)).unwrap();
+            let link = data.join("link");
+            std::os::unix::fs::symlink(data.join(component), &link).unwrap();
+            check(name, &link).unwrap();
+            fs::remove_file(&link).unwrap();
+            // Another program refuses, and so does a checked one in its place.
+            let swapped = checked.iter().find(|row| row.0 != *component).unwrap();
+            for wrong in [&other, &swapped.1, &data.join("missing")] {
+                let refused = check(name, wrong).unwrap_err().to_string();
+                assert!(refused.contains(name), "{refused}");
+            }
+        }
+        check("ELASTOS_BROWSER_VM_DATA_DIR", data).unwrap();
+        check("ELASTOS_BROWSER_VM_PLATFORM", Path::new("p")).unwrap();
+        for name in ENGINE_VALUE_SETTINGS {
+            check(name, Path::new("1")).unwrap();
+        }
+        for (name, value) in [
+            ("ELASTOS_BROWSER_VM_DATA_DIR", "/tmp"),
+            ("ELASTOS_BROWSER_VM_PLATFORM", "other"),
+            ("ELASTOS_BROWSER_VM_CONTROL_SERVICE", "1"),
+            ("ELASTOS_BROWSER_VM_VZ_SUPERVISOR", "1"),
+            ("ELASTOS_BROWSER_VM_CROSVM_BIN", "1"),
+            ("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", "1"),
+            ("NODE_OPTIONS", "1"),
+            ("PATH", "/tmp"),
+        ] {
+            let refused = check(name, Path::new(value)).unwrap_err().to_string();
+            assert!(refused.contains(name), "{refused}");
+        }
+    }
+
+    /// The person reads the command where they find Browser, before they open
+    /// it, and setup ends the message.
+    #[test]
+    fn a_selection_outside_the_release_is_named_until_setup_ran() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        for directory in ["capsules/browser", "config", "bin"] {
+            fs::create_dir_all(data.join(directory)).unwrap();
+        }
+        for name in [
+            "browser-vm-engine-supervisor",
+            "browser-vz-engine-supervisor",
+            "debugfs",
+        ] {
+            fs::copy("/bin/sh", data.join("bin").join(name)).unwrap();
+        }
+        let system = data.join("system-debugfs");
+        fs::copy("/bin/sh", &system).unwrap();
+        let mut selection = serde_json::json!({"adapters": [{"kind": "chromium_microvm",
+        "supervisor": {"program": data.join("bin/browser-vm-engine-supervisor"), "env": {
+            "ELASTOS_BROWSER_VM_CONTROL_LAUNCHER":
+                data.join("bin/browser-vz-engine-supervisor"),
+            "ELASTOS_DEBUGFS_BIN": &system,
+        }}}]});
+        let file = data.join("config/browser-engine-adapter.json");
+        fs::write(&file, serde_json::to_vec(&selection).unwrap()).unwrap();
+        // A source Home keeps whatever its owner selected.
+        assert_eq!(host_setup_message(data, "darwin-arm64"), None);
+
+        let mut source: crate::sources::TrustedSource =
+            serde_json::from_value(serde_json::json!({"name": "installed"})).unwrap();
+        source.install_path = "/installed/elastos".into();
+        let config = crate::sources::TrustedSourcesConfig {
+            schema: "elastos.trusted-sources/v1".into(),
+            default_source: source.name.clone(),
+            sources: vec![source],
+        };
+        crate::sources::save_trusted_sources(data, &config).unwrap();
+        let message = host_setup_message(data, "darwin-arm64").unwrap();
+        assert!(message.contains("run: elastos setup."), "{message}");
+        migrate_debugfs(data, &mut selection, &[system.to_str().unwrap()]).unwrap();
+        assert_eq!(host_setup_message(data, "darwin-arm64"), None);
+    }
+
+    /// A setting the generator gains must be put in one of the lists, or a
+    /// signed Home would refuse the selection its own setup wrote.
+    #[test]
+    fn the_engine_settings_cover_what_setup_writes() {
+        // Read by the generator, or written for a remote launcher or the
+        // retired crosvm launcher, which a signed Home does not start.
+        let not_written = [
+            "ELASTOS_BROWSER_REMOTE_VZ_",
+            "ELASTOS_BROWSER_RUNTIME_",
+            "ELASTOS_BROWSER_VZ_",
+            "ELASTOS_BROWSER_VM_ROOTFS_COPY_MODE",
+            "ELASTOS_BROWSER_VM_ROOTFS_POOL_",
+        ];
+        let known = |name: &str| {
+            ["ELASTOS_BROWSER_VM_DATA_DIR", "ELASTOS_BROWSER_VM_PLATFORM"].contains(&name)
+                || ENGINE_VALUE_SETTINGS.contains(&name)
+                || ENGINE_PROGRAM_SETTINGS.iter().any(|row| row.0 == name)
+        };
+        let mut found = 0;
+        for word in GENERATOR.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if word.starts_with("ELASTOS_")
+                && !not_written.iter().any(|prefix| word.starts_with(prefix))
+            {
+                assert!(known(word), "{word} is in no list");
+                found += 1;
+            }
+        }
+        assert!(found > 30, "the generator was not read");
     }
 
     #[tokio::test]

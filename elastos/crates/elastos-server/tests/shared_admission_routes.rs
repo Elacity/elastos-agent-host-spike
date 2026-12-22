@@ -26,6 +26,10 @@
 //! ELASTOS_ACCEPTANCE_PROGRAM=target/acceptance/release/elastos \
 //!   cargo test --locked -p elastos-server --test shared_admission_routes
 //! ```
+//!
+//! `ELASTOS_ACCEPTANCE_PROVIDERS` names a folder with release builds of the
+//! providers in the same way. Without it the test takes the ones
+//! `just prepare-providers` built.
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
@@ -144,16 +148,17 @@ fn elastos_program() -> PathBuf {
 
 /// The provider `just prepare-providers` built from this source.
 fn provider_program(name: &str) -> Vec<u8> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    if let Some(named) = std::env::var_os("ELASTOS_ACCEPTANCE_PROVIDERS") {
+        let path = repo.join(named).join(name);
+        return fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    }
     let target = if name == "localhost-provider" {
         "fence-localhost-provider"
     } else {
         "provider-fence-tests"
     };
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target")
-        .join(target)
-        .join("debug")
-        .join(name);
+    let path = repo.join("target").join(target).join("debug").join(name);
     fs::read(&path).unwrap_or_else(|error| {
         panic!(
             "{name} is not at {}: {error}. Run `just prepare-providers` before this test.",
@@ -355,7 +360,20 @@ impl Home {
             let row = self.install_provider(name, provides, &platform);
             external.insert((*name).into(), row);
         }
-        self.publish(&platform, external);
+        let mut host = Vec::new();
+        if providers
+            .iter()
+            .any(|(name, _)| *name == "browser-engine-adapter")
+        {
+            for (name, row) in self.install_browser_host() {
+                external.insert(
+                    name.into(),
+                    json!({"platforms": {(platform.as_str()): row}}),
+                );
+                host.push(name);
+            }
+        }
+        self.publish(&platform, external, &host);
         let keys = [&self.publisher, &self.stranger]
             .map(|key| hex::encode(key.verifying_key().to_bytes()));
         write(
@@ -369,7 +387,37 @@ impl Home {
         );
     }
 
-    fn publish(&self, platform: &str, external: serde_json::Map<String, Value>) {
+    /// Stand-ins for the programs the shipped adapter makes run: two at their
+    /// own path, and node out of an archive with its link in `bin`.
+    fn install_browser_host(&self) -> Vec<(&'static str, Value)> {
+        let mut rows = Vec::new();
+        for name in [
+            "browser-vm-engine-supervisor",
+            "browser-vz-engine-supervisor",
+        ] {
+            let program = self.recording_program(name);
+            let path = format!("bin/{name}");
+            write(&self.data.join(&path), &program, 0o755);
+            let row = json!({"release_path": name, "install_path": path, "size": program.len(),
+                "checksum": format!("sha256:{}", hex_sha(&program)), "cid": raw_cid(&program)});
+            rows.push((name, row));
+        }
+        let node = self.recording_program("node");
+        let path = self.data.join("libexec/node/bin/node");
+        write(&path, &node, 0o755);
+        std::os::unix::fs::symlink(&path, self.data.join("bin/node")).unwrap();
+        let archive = b"the archive node came in";
+        rows.push((
+            "node",
+            json!({"release_path": "node.tar.gz", "install_path": "libexec/node",
+                "extract_path": "node", "binary_path": "bin/node", "size": archive.len(),
+                "checksum": format!("sha256:{}", hex_sha(archive)), "cid": raw_cid(archive),
+                "executable_checksum": format!("sha256:{}", hex_sha(&node))}),
+        ));
+        rows
+    }
+
+    fn publish(&self, platform: &str, external: serde_json::Map<String, Value>, host: &[&str]) {
         let did = elastos_server::crypto::encode_signing_key_did(&self.publisher);
         let (mut v1, mut v2) = (Vec::new(), Vec::new());
         for (name, component) in &external {
@@ -412,7 +460,8 @@ impl Home {
             }
         }
         let components = serde_json::to_vec(&json!({
-            "schema": "elastos.components/v1", "external": external, "capsules": {}, "profiles": {}
+            "schema": "elastos.components/v1", "external": external, "capsules": {},
+            "profiles": {"browser-host": {"components": host}}
         }))
         .unwrap();
         let program = fs::read(&self.program).unwrap();
@@ -477,6 +526,37 @@ impl Home {
             sources: vec![source],
         };
         elastos_server::sources::save_trusted_sources(&self.data, &config).unwrap();
+    }
+
+    /// Start Home with `settings` in its environment, wait until its log holds
+    /// one of `words`, stop it, and return the log.
+    fn serve_until(&self, words: [&str; 2], settings: &[(&str, &str)]) -> String {
+        let log = self.root().join("serve.log");
+        let output = fs::File::create(&log).unwrap();
+        let mut process = Run {
+            child: self
+                .command(&args(["serve", "--addr", "127.0.0.1:0"]))
+                .envs(settings.iter().copied())
+                .stdout(output.try_clone().unwrap())
+                .stderr(output)
+                .spawn()
+                .unwrap(),
+            stopped: false,
+            stdout: None,
+            stderr: None,
+        };
+        let read = || fs::read_to_string(&log).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        while !words.iter().any(|word| read().contains(word)) {
+            assert!(
+                process.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "Home said none of {words:?}:\n{}",
+                read()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        process.stop();
+        read()
     }
 
     fn signature(&self, cid: &str, key: &SigningKey) -> Vec<u8> {
@@ -928,8 +1008,38 @@ fn an_http_launch_is_held_to_the_same_checks() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    let (ok, text) = launch();
-    assert!(ok && text.contains("member"), "it did not launch: {text}");
+    // The answer says that the app is starting. Its row says how it ended.
+    let ran = || {
+        let (ok, text) = launch();
+        assert!(ok, "it did not launch: {text}");
+        let started: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(started["name"], "member", "{text}");
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let row = client.block_on(async {
+                use elastos_server::runtime_control::{attach_to_runtime, read_runtime_coords};
+                let coords = read_runtime_coords(&coords).await.unwrap();
+                let token = attach_to_runtime(&coords).await.unwrap().shell_token;
+                let answer = elastos_server::tls_provider::reqwest_client()
+                    .get(format!("{}/api/capsules", coords.api_url))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap();
+                let listed: Value = answer.json().await.unwrap();
+                let rows = listed["capsules"].as_array().unwrap().clone();
+                rows.into_iter().find(|row| row["id"] == started["id"])
+            });
+            let row = row.expect("the launched app is listed");
+            if !row["cause"].is_null() {
+                assert_eq!(row["cause"], "completed", "the app did not run: {row}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "the app did not end: {row}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    ran();
     with_change(&folder.join("app.component.wasm"), flip, || {
         refused(launch(), "launch, changed byte", &["bundle_cid_mismatch"]);
     });
@@ -952,8 +1062,7 @@ fn an_http_launch_is_held_to_the_same_checks() {
             &["(requirement dep)"],
         );
     });
-    let (ok, text) = launch();
-    assert!(ok, "it did not recover: {text}");
+    ran();
     serve.stop();
 }
 
@@ -1121,6 +1230,8 @@ fn a_provider_is_refused_with_its_own_program_or_the_one_it_starts() {
 
 /// `media-provider` starts the two media tools setup imported. Setup writes down
 /// what they hash to; a changed tool or a missing record refuses the provider.
+/// That the provider runs those copies is shown by its own process test,
+/// `process_prepare_runs_the_tools_beside_it`.
 #[test]
 fn a_media_provider_starts_only_with_the_tools_setup_imported() {
     let home = Home::with_providers(&[CHILD_PROVIDERS[0], ("media-provider", "media")]);
@@ -1161,33 +1272,7 @@ fn a_media_provider_starts_only_with_the_tools_setup_imported() {
         0o600,
     );
     let started = "media-provider capsule from verified install";
-    let start = || {
-        let log = home.root().join("media.log");
-        let output = fs::File::create(&log).unwrap();
-        let mut process = Run {
-            child: home
-                .command(&args(["serve", "--addr", "127.0.0.1:0"]))
-                .stdout(output.try_clone().unwrap())
-                .stderr(output)
-                .spawn()
-                .unwrap(),
-            stopped: false,
-            stdout: None,
-            stderr: None,
-        };
-        let read = || fs::read_to_string(&log).unwrap();
-        let deadline = Instant::now() + LIMIT;
-        while !read().contains(started) && !read().contains("Skipping media-provider") {
-            assert!(
-                process.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                "Home decided nothing about media-provider:\n{}",
-                read()
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        process.stop();
-        read()
-    };
+    let start = || home.serve_until([started, "Skipping media-provider"], &[]);
 
     let text = start();
     assert!(text.contains(started), "it did not start:\n{text}");
@@ -1203,10 +1288,122 @@ fn a_media_provider_starts_only_with_the_tools_setup_imported() {
                 "it started with a changed {}:\n{text}",
                 path.display()
             );
+            // An owner whose Home has no record yet reads how to get one.
+            if !path.exists() {
+                assert!(
+                    text.contains("elastos setup --with media-provider"),
+                    "{text}"
+                );
+            }
         });
     }
     let text = start();
     assert!(text.contains(started), "it did not recover:\n{text}");
+}
+
+/// Home starts the shipped Browser adapter, and the adapter starts the
+/// supervisor, only when the host programs, the link between them and the
+/// selection are what the release signed. Browser has an Engine on these two
+/// systems.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn the_browser_adapter_starts_only_with_the_host_programs_of_the_release() {
+    let home = Home::with_providers(&[
+        CHILD_PROVIDERS[0],
+        ("browser-engine-adapter", "elastos://browser-engine/*"),
+    ]);
+    let bin = home.data.join("bin");
+    let config = home.data.join("config/browser-engine-adapter.json");
+    let select = |program: &Path, args: &[&str], setting: Option<(&str, &str)>| {
+        let mut env = json!({
+            "ELASTOS_BROWSER_VM_CONTROL_LAUNCHER": bin.join("browser-vz-engine-supervisor"),
+            "ELASTOS_BROWSER_VM_DATA_DIR": home.data,
+            "ELASTOS_BROWSER_VM_PLATFORM": elastos_server::setup::detect_platform(),
+            "ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE": "1",
+        });
+        if let Some((name, value)) = setting {
+            env[name] = json!(value);
+        }
+        let selection = json!({"adapters": [{"id": "browser-vm-product",
+            "kind": "chromium_microvm", "network_mode": "runtime_net_only",
+            "display_modes": ["webrtc_remote_display"],
+            "supervisor": {"program": program, "args": args, "env": env}}]});
+        write(&config, selection.to_string().as_bytes(), 0o600);
+    };
+    let supervisor = bin.join("browser-vm-engine-supervisor");
+    let started = "browser-engine-adapter capsule from";
+    let skipped = "Skipping browser-engine-adapter";
+    let start = |settings: &[(&str, &str)]| {
+        let _ = fs::remove_file(home.report());
+        home.serve_until([started, skipped], settings)
+    };
+    let runs = || {
+        let text = start(&[]);
+        assert!(text.contains(started), "it did not start:\n{text}");
+        let ran = fs::read_to_string(home.report()).unwrap();
+        assert!(ran.contains("browser-vm-engine-supervisor"), "{ran}");
+    };
+    let refuses_with = |settings: &[(&str, &str)], reason: &str| {
+        let text = start(settings);
+        assert!(
+            !text.contains(started) && text.contains(reason),
+            "expected {reason}:\n{text}"
+        );
+        assert!(!home.report().exists(), "a host program ran");
+    };
+    let refuses = |reason: &str| refuses_with(&[], reason);
+
+    select(&supervisor, &[], None);
+    runs();
+    let node = home.data.join("libexec/node/bin/node");
+    let launcher = bin.join("browser-vz-engine-supervisor");
+    for path in [&supervisor, &launcher, &node] {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        with_change(path, flip, || {
+            refuses(&format!(
+                "{name} is missing or differs from its signed release digest"
+            ))
+        });
+    }
+    // The same bytes at another path: only the link is wrong.
+    let planted = home.root().join("planted-node");
+    fs::copy(&node, &planted).unwrap();
+    let link = bin.join("node");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&planted, &link).unwrap();
+    refuses("bin/node does not lead to the program of this Home's release");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&node, &link).unwrap();
+
+    select(&planted, &[], None);
+    refuses("is not this Home's installed supervisor");
+    select(&supervisor, &["--import"], None);
+    refuses("Browser Engine program takes no arguments");
+    for (name, value) in [
+        (
+            "ELASTOS_BROWSER_VM_CONTROL_LAUNCHER",
+            planted.to_str().unwrap(),
+        ),
+        (
+            "ELASTOS_BROWSER_VM_CONTROL_SERVICE",
+            planted.to_str().unwrap(),
+        ),
+        ("ELASTOS_BROWSER_VM_DATA_DIR", "/tmp"),
+        ("NODE_OPTIONS", "--import=/tmp/other"),
+    ] {
+        select(&supervisor, &[], Some((name, value)));
+        refuses(&format!("Browser Engine setting {name} "));
+    }
+    select(&supervisor, &[], None);
+    // The adapter would hand Home's own environment on.
+    refuses_with(
+        &[(
+            "ELASTOS_BROWSER_VM_CONTROL_SERVICE",
+            planted.to_str().unwrap(),
+        )],
+        "Browser Engine setting ELASTOS_BROWSER_VM_CONTROL_SERVICE ",
+    );
+    runs();
 }
 
 /// The Runtime that runs apps is a child of Home with its own data folder. It

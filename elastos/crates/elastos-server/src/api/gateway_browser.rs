@@ -858,7 +858,7 @@ fn browser_host_setup_failure(
     if adapter_id.is_some_and(|id| id != "browser-vm-product") {
         return None;
     }
-    crate::setup::linux_host_setup_message(data, platform).map(|message| {
+    crate::setup::host_setup_message(data, platform).map(|message| {
         BrowserOpenFailure::new(
             StatusCode::CONFLICT,
             BrowserOpenFailureBody::HostSetupRequired { message },
