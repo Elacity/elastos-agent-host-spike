@@ -2,7 +2,8 @@
 // Candidate source-home installation; real Home, Bus guest, provider and keyboard.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
 
@@ -16,6 +17,27 @@ assert(!existsSync(join(capsule, "browser")), "installed Documents web tree is r
 const sha = path => createHash("sha256").update(readFileSync(path)).digest("hex");
 assert.equal(sha(wasm), sha(new URL("../capsules/documents/documents.component.wasm", import.meta.url)));
 mkdirSync(evidence, { recursive: true });
+// This Home's app worker processes. A Mac starts a private checked copy, so it
+// is known by its bytes; Linux shows the path it was started from.
+const worker = "elastos-component-worker";
+const workerDigest = sha(join(data, "bin", worker));
+const appWorkers = () => execFileSync("ps", ["-axwwo", "pid=,command="], { encoding: "utf8" }).split("\n")
+  .map(line => line.trim().match(/^(\d+) (.*)$/)).filter(row => row?.[2].startsWith(realpathSync(data)))
+  .filter(([, , command]) => process.platform === "darwin"
+    ? existsSync(command) && sha(command) === workerDigest : command.endsWith(`/bin/${worker}`))
+  .map(([, pid]) => Number(pid));
+// What Home's child Runtime, which runs the apps, records about Documents: one
+// row for each time it was opened, also for those that have ended.
+const recorded = async () => {
+  const { api_url, attach_secret } = JSON.parse(readFileSync(join(data, "home-runtime-coords.json"), "utf8"));
+  const attached = await fetch(new URL("/api/auth/attach", api_url), { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ secret: attach_secret, scope: "shell" }) });
+  assert.equal(attached.status, 200);
+  const listed = await fetch(new URL("/api/capsules", api_url), {
+    headers: { authorization: `Bearer ${(await attached.json()).token}` } });
+  assert.equal(listed.status, 200);
+  return (await listed.json()).capsules.filter(app => app.name === "documents");
+};
 const { chromium } = requireProductSmokePlaywright();
 const browser = await chromium.launch(productSmokeLaunchOptions());
 try {
@@ -107,6 +129,7 @@ try {
   const after = await readFrame();
   assert.equal(after.revision, 2);
   assert.notDeepEqual(after.nodes, before.nodes);
+  assert.equal(appWorkers().length, 1, "Documents answered that press from a worker process of its own");
   assert(!JSON.stringify(after.nodes).includes("Retained body."));
   for (const action of ["view.outline", "unknown"]) {
     const refusal = await page.evaluate(async ({ action }) => {
@@ -275,6 +298,8 @@ try {
       "x-elastos-home-token": guestLibraryToken, origin: "null", referer: `${base}/apps/library/`,
     }, data: { uri: guestUri, data: Buffer.from("# Guest Notes\n\nGuest principal file.\n").toString("base64") } });
     assert.equal(guestWrite.status(), 200, await guestWrite.text());
+    const ownersWorker = appWorkers();
+    assert.equal(ownersWorker.length, 1, "only the owner's Documents runs");
     const guestDocuments = await guestLaunch("documents", { uri: guestUri });
     assert.equal(guestDocuments.attach_kind, "component");
     assert.equal(guestDocuments.launch_status, "launched");
@@ -286,10 +311,51 @@ try {
     const guestText = JSON.stringify(guestFrame.nodes);
     assert(guestText.includes("Guest principal file."));
     assert(!guestText.includes("A name with a space."));
+    // Two people, two Documents, two processes. The owner's is lost: the
+    // owner's app ends, and the guest's still answers a press.
+    const both = appWorkers();
+    assert.equal(both.length, 2, "each person's Documents has a process");
+    const lost = ownersWorker[0];
+    assert(both.includes(lost), "the owner's Documents kept its process");
+    const open = (await recorded()).filter(app => app.status === "running").map(app => app.id);
+    assert.equal(open.length, 2, "two Documents are running");
+    const outcomes = async () => (await recorded()).filter(app => open.includes(app.id))
+      .map(app => `${app.status}: ${app.cause ?? "-"}`).sort();
+    process.kill(lost, "SIGKILL");
+    const ended = ["failed: abnormal worker exit", "running: -"];
+    for (let tries = 0; tries < 100 && String(await outcomes()) !== String(ended); tries++) await page.waitForTimeout(100);
+    assert.deepEqual(await outcomes(), ended, "Home records why the owner's Documents ended");
+    assert.deepEqual((await readFrame()).nodes, []);
+    const kept = both.filter(pid => pid !== lost);
+    assert.deepEqual(appWorkers(), kept);
     const guestPress = guestPage.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
     await guestPage.locator("#home-v2-frame").getByRole("button", { name: "Outline", exact: true }).click();
     assert.equal((await guestPress).status(), 204);
     await guestPage.locator("#home-v2-frame").getByText("Document outline", { exact: true }).waitFor();
+    // The worker is lost, for Home and for the child Runtime that has a copy.
+    // An open is refused, and nothing runs the app instead. Put back in Home's
+    // folder, as `elastos setup` does, the next open works. The guest's app
+    // runs in the same process all along.
+    const installed = join(data, "bin", worker);
+    const share = process.platform === "darwin" ? "Library/Application Support/elastos" : ".local/share/elastos";
+    const childs = join(data, "managed-runtimes/home/home", share, "bin", worker);
+    assert(existsSync(childs), "the child Runtime has its own copy");
+    renameSync(installed, `${installed}.away`);
+    rmSync(childs);
+    const refused = await launch("documents", { uri: spacedUri });
+    assert.equal(refused.launch_status, "failed");
+    assert(JSON.stringify(refused).includes("app_worker_unavailable"), JSON.stringify(refused));
+    assert.deepEqual(appWorkers(), kept);
+    renameSync(`${installed}.away`, installed);
+    const repaired = await launch("documents", { uri: spacedUri });
+    assert.equal(repaired.launch_status, "launched", JSON.stringify(repaired));
+    await page.locator('#home-v2-frame[data-app="documents"]').getByText("New File", { exact: true }).waitFor({ timeout: 60000 });
+    assert.equal(appWorkers().length, 2);
+    assert(appWorkers().includes(kept[0]), "the guest's Documents kept its process");
+    const stillGuests = guestPage.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
+    await guestPage.locator("#home-v2-frame").getByRole("button", { name: "Document", exact: true }).click();
+    assert.equal((await stillGuests).status(), 204, "the guest's Documents still answers");
+    await guestPage.locator("#home-v2-frame").getByText("Guest principal file.", { exact: true }).waitFor();
   } finally {
     await guestContext.close();
   }

@@ -284,11 +284,15 @@ impl HomeKeyVault {
     }
 
     fn remove(dir: &Path) -> bool {
-        VAULTS
+        let was_open = VAULTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(dir)
-            .is_some()
+            .is_some();
+        if was_open {
+            crate::api::home_door::retire_all(dir);
+        }
+        was_open
     }
 
     pub fn is_unlocked(dir: &Path) -> bool {

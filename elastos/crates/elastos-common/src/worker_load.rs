@@ -10,6 +10,8 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+pub mod app;
+
 pub const MAX_FRAME_BODY: usize = 64 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
@@ -167,7 +169,7 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
     let specific: &[&str] = match op {
         "load" => &["index", "chunk", "admitted"],
         "loaded" | "stop" | "guest_ready" => &["digest"],
-        "run" => &["digest", "bus"],
+        "run" => &["digest", "bus", "calls"],
         "ended" => &["digest", "outcome"],
         _ => return Err(WireError::Field("op")),
     };
@@ -227,7 +229,9 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
             match op {
                 "run" => {
                     let bus = number(fields, "bus")?;
-                    if !(2..=total + 1).contains(&seq) || !matches!(bus, 1 | 2) {
+                    // `calls` is present only when Home answers this app's calls.
+                    let calls = matches!(fields.get("calls"), None | Some(Value::Bool(true)));
+                    if !(2..=total + 1).contains(&seq) || !matches!(bus, 1 | 2) || !calls {
                         return Err(WireError::Field("run"));
                     }
                 }
@@ -375,9 +379,18 @@ impl Loaded {
     }
 
     pub fn run_bus(&self, body: &[u8], chunks: u64) -> Result<u64, WireError> {
+        Ok(self.run_mode(body, chunks)?.0)
+    }
+
+    /// The bus of a Run, and whether Home answers this app's calls.
+    pub fn run_mode(&self, body: &[u8], chunks: u64) -> Result<(u64, bool), WireError> {
         let fields = record(body, "run")?;
         self.check(&fields, chunks.saturating_add(1))?;
-        number(&fields, "bus")
+        Ok((number(&fields, "bus")?, fields.contains_key("calls")))
+    }
+
+    pub fn check_stop(&self, body: &[u8], chunks: u64) -> Result<(), WireError> {
+        self.check(&record(body, "stop")?, chunks.saturating_add(2))
     }
 
     /// Home consumes the checked acknowledgement once, after the last Load.
@@ -387,6 +400,17 @@ impl Loaded {
         chunks: u64,
         manifest: &crate::CapsuleManifest,
     ) -> Result<HomeRun, WireError> {
+        self.write_run_mode(output, chunks, manifest, false)
+    }
+
+    /// `calls` tells the worker to link the whole bus and send its calls here.
+    pub fn write_run_mode(
+        self,
+        output: &mut impl Write,
+        chunks: u64,
+        manifest: &crate::CapsuleManifest,
+        calls: bool,
+    ) -> Result<HomeRun, WireError> {
         if !(1..=MAX_TOTAL_BYTES).contains(&chunks) {
             return Err(WireError::Field("chunks"));
         }
@@ -394,8 +418,14 @@ impl Loaded {
         run["bus"] = match manifest.bus_contract.as_deref() {
             Some(crate::ELASTOS_BUS_V1_CONTRACT) => 1.into(),
             Some(crate::ELASTOS_BUS_V2_CONTRACT) => 2.into(),
+            // An app that pins its interfaces. Home's first message names them,
+            // so it can only run with calls.
+            None if calls && manifest.is_modular_bus() => 2.into(),
             _ => return Err(WireError::Field("bus")),
         };
+        if calls {
+            run["calls"] = true.into();
+        }
         write_frame(output, &serde_json::to_vec(&run)?)?;
         Ok(HomeRun {
             loaded: self,
@@ -442,8 +472,22 @@ pub struct HomeRun {
     next: Option<u64>,
 }
 
+/// A buffered Stop authorizes a stop reply only after the pipe write succeeds.
+pub struct PendingStop<'a>(&'a mut HomeRun);
+
+impl PendingStop<'_> {
+    pub fn sent(self) {
+        self.0.stop_seq = None;
+    }
+}
+
 impl HomeRun {
     pub fn write_stop(&mut self, output: &mut impl Write) -> Result<(), WireError> {
+        self.prepare_stop(output)?.sent();
+        Ok(())
+    }
+
+    pub fn prepare_stop(&mut self, output: &mut impl Write) -> Result<PendingStop<'_>, WireError> {
         let seq = self.stop_seq.ok_or(WireError::Field("stop"))?;
         // A failed write leaves the next reply in place so Home can drain it.
         if self.next.is_none() {
@@ -451,8 +495,7 @@ impl HomeRun {
         }
         let stop = self.loaded.control("stop", seq);
         write_frame(output, &serde_json::to_vec(&stop)?)?;
-        self.stop_seq = None;
-        Ok(())
+        Ok(PendingStop(self))
     }
 
     /// A malformed reply closes the exchange just as a terminal reply does.
@@ -720,6 +763,19 @@ mod tests {
         let run = read_frame(&mut frames.as_slice()).unwrap().unwrap();
         assert_eq!(ack().run_bus(&run, 1).unwrap(), 2);
 
+        let mut pinned = manifest.clone();
+        pinned.bus_contract = None;
+        pinned
+            .wit_interfaces
+            .insert("elastos:core@0.1".into(), "d".into());
+        for (calls, bus) in [(true, Some(2)), (false, None)] {
+            frames.clear();
+            let written = ack().write_run_mode(&mut frames, 1, &pinned, calls);
+            assert_eq!(written.is_ok(), bus.is_some());
+            let run = read_frame(&mut frames.as_slice()).unwrap();
+            assert_eq!(run.map(|run| ack().run_mode(&run, 1).unwrap().0), bus);
+        }
+
         for contract in [Some("unknown".into()), None] {
             manifest.bus_contract = contract;
             frames.clear();
@@ -803,6 +859,9 @@ mod tests {
         assert!(ack().run_bus(&run, 1).is_err());
         let stop = read_frame(&mut input).unwrap().unwrap();
         assert_eq!(screen_body(&stop).unwrap(), ack().control("stop", 4));
+        ack().check_stop(&stop, 2).unwrap();
+        assert!(ack().check_stop(&run, 2).is_err());
+        assert!(ack().check_stop(&stop, 1).is_err());
         let mut end = ack().control("ended", 2);
         end["outcome"] = json!("stopped");
         let body = serde_json::to_vec(&end).unwrap();

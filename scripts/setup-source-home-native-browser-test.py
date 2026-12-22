@@ -139,9 +139,10 @@ class NativeSourceHomeTest(unittest.TestCase):
             external[name] = {'install_path': 'capsules/' + name,
                               'platforms': {PLATFORM: {'strategy': 'source-build'}}}
         for manifest in ('elastos/Cargo.toml', 'elastos/capsules/shell/Cargo.toml',
+                         'elastos/crates/elastos-component-worker/Cargo.toml',
                          'capsules/browser-local-exit/Cargo.toml', 'capsules/home-cli/Cargo.toml'):
             write(self.repo / manifest, '[package]\n')
-        for name in ('shell', 'browser-local-exit'):
+        for name in ('shell', 'browser-local-exit', 'elastos-component-worker'):
             external[name] = {'install_path': 'bin/' + name,
                               'platforms': {PLATFORM: {'strategy': 'source-build'}}}
         for name in ('operator-drive-adapter', 'drm-provider', 'rights-provider', 'key-provider', 'decrypt-provider'):
@@ -241,7 +242,13 @@ class NativeSourceHomeTest(unittest.TestCase):
         events = self.recorded_events()
         expected_builds = (['browser-vz-engine-supervisor'] if PLATFORM == 'linux-arm64' else [])
         self.assertEqual([event['name'] for event in events if event['phase'] == 'build'],
-                         expected_builds + ['shell', 'browser-local-exit', 'home-cli'])
+                         expected_builds + ['shell', 'browser-local-exit', 'elastos-component-worker', 'home-cli'])
+        worker = 'elastos-component-worker'
+        self.assertIn(worker, stamped['profiles']['source-home']['components'])
+        built = (self.root / 'built/release' / worker).read_bytes()
+        self.assertEqual((self.data / 'bin' / worker).read_bytes(), built)
+        self.assertEqual(stamped['external'][worker]['platforms'][PLATFORM]['checksum'],
+                         'sha256:' + hashlib.sha256(built).hexdigest())
         self.assertEqual([event['args'][:3] for event in events if event['phase'] == 'runtime'],
                          [['setup', '--with', 'media-provider'], ['setup', '--profile', 'source-home']])
         self.assertEqual(receipt['components_sha256'], events[-1]['components_sha'])

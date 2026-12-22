@@ -741,6 +741,11 @@ enum CapsuleSubcommand {
         /// Print bundle_cid, bundle_dir and component_sha256 as JSON
         #[arg(long)]
         json: bool,
+        /// Sign the component and its dependency pins with a 32-byte key file
+        #[arg(long)]
+        sign_key_file: Option<PathBuf>,
+        #[arg(long = "sign-key", aliases = ["key", "private-key", "signing-key"], hide = true, allow_hyphen_values = true)]
+        inline_key: Option<std::ffi::OsString>,
     },
 }
 
@@ -1837,8 +1842,22 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Some(CapsuleSubcommand::Init { name, dir }) => {
                 init_cmd::run_capsule_init(name, dir)?;
             }
-            Some(CapsuleSubcommand::Build { dir, out, json }) => {
-                build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
+            Some(CapsuleSubcommand::Build {
+                dir,
+                out,
+                json,
+                sign_key_file,
+                inline_key,
+            }) => {
+                if inline_key.is_some() {
+                    anyhow::bail!("pass the signing key in a file with --sign-key-file");
+                }
+                build_cmd::run_with_options(build_cmd::BuildOptions {
+                    dir,
+                    out,
+                    json,
+                    sign_key_file,
+                })?;
             }
             None => {
                 let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
@@ -2828,6 +2847,20 @@ pub(crate) async fn create_folder_runtime(
     create_runtime_with_vm(storage_path.as_ref(), false).await
 }
 
+/// Every app runs in its own worker process, never in this one.
+fn app_component_provider(data_dir: &std::path::Path) -> ComponentProvider {
+    #[cfg(unix)]
+    return elastos_server::worker_load_home::app_provider(data_dir);
+    // No confined worker exists on this system, so an app is refused here.
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        ComponentProvider::in_workers(Arc::new(|_| {
+            Box::pin(async { Err("it is not available on this system".into()) })
+        }))
+    }
+}
+
 async fn create_runtime_with_vm(
     path: &std::path::Path,
     _enable_vm: bool,
@@ -2866,7 +2899,7 @@ async fn create_runtime_with_vm(
     let runtime = Runtime::with_providers_and_component(
         storage,
         compute_providers,
-        Some(Arc::new(ComponentProvider::new())),
+        Some(Arc::new(app_component_provider(&data_dir))),
     );
     runtime
         .configure_home_capsule_admission(

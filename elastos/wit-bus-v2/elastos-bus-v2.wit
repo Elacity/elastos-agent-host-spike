@@ -90,11 +90,18 @@ interface ui {
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }
+interface modules {
+  use types.{bus-error};
+  record module-input { name: string, bytes: list<u8> }
+  record bundle-inputs { root: list<u8>, dependencies: list<module-input>, trusted-creators: list<string> }
+  inputs: func() -> result<bundle-inputs, bus-error>;
+  instantiate: async func(name: string, module: list<u8>, input: list<u8>) -> result<list<u8>, bus-error>;
+}
 interface runtime { record runtime-info { abi: string, runtime-version: string, capsule-cid: option<string> } info: func() -> runtime-info; }
 interface identity { record identity-context { principal: option<string>, capsule: string, session: string, device: option<string> } context: func() -> identity-context; }
 interface lifecycle { use types.{event, bus-error}; run: async func(events: stream<event>) -> result<_, bus-error>; }
 world product-capsule-v2 {
   import runtime; import identity; import capabilities; import providers;
-  import clock; import random; import ui;
+  import clock; import random; import ui; import modules;
   export lifecycle;
 }

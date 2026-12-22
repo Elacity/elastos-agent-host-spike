@@ -107,6 +107,7 @@ pub fn build_capability_resource(
                 "gossip_recv",
             ],
         ),
+        "messaging" => messaging_resource(op),
         "tunnel" => simple_elastos_resource("tunnel", op, &["start", "stop", "status", "ping"]),
         "content" => content_resource(op),
         "inspect" => inspect_resource(op),
@@ -192,6 +193,7 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
             | "gossip_recv" => Some(Action::Message),
             _ => None,
         },
+        "messaging" => matches!(op, "send" | "next_event").then_some(Action::Message),
         "tunnel" => {
             Some(Action::Admin).filter(|_| matches!(op, "start" | "stop" | "status" | "ping"))
         }
@@ -821,6 +823,11 @@ fn object_resource(op: &str) -> Result<String, String> {
             "archive_extract_entries",
         ],
     )
+}
+
+fn messaging_resource(op: &str) -> Result<String, String> {
+    ensure_supported_operation("messaging", op, &["send", "next_event"])?;
+    Ok(format!("elastos://messaging/inbox/{op}"))
 }
 
 fn content_resource(op: &str) -> Result<String, String> {

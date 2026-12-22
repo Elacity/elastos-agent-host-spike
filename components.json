@@ -186,6 +186,33 @@
         }
       }
     },
+    "elastos-component-worker": {
+      "install_path": "bin/elastos-component-worker",
+      "description": "Runs an app in a separate process",
+      "platforms": {
+        "linux-amd64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-component-worker-linux-amd64",
+          "install_path": "bin/elastos-component-worker"
+        },
+        "linux-arm64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-component-worker-linux-arm64",
+          "install_path": "bin/elastos-component-worker"
+        },
+        "darwin-arm64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-component-worker-darwin-arm64",
+          "install_path": "bin/elastos-component-worker"
+        }
+      }
+    },
     "localhost-provider": {
       "install_path": "bin/localhost-provider",
       "description": "Host localhost provider binary required for runtime storage access",
@@ -1561,6 +1588,7 @@
       "description": "Managed Home",
       "components": [
         "shell",
+        "elastos-component-worker",
         "localhost-provider",
         "did-provider",
         "chain-provider",

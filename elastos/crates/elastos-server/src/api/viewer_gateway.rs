@@ -1034,6 +1034,8 @@ pub async fn home_launch_resident(
         let shell =
             gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
                 .await?;
+        #[cfg(unix)]
+        let _launching = super::home_door::launching(&state.data_dir);
         let answer = client
             .post(format!("{}/api/launch/resident", coords.api_url))
             .bearer_auth(shell)
@@ -1044,6 +1046,16 @@ pub async fn home_launch_resident(
         let status = answer.status();
         let content_type = answer.headers().get("content-type").cloned();
         let bytes = answer.bytes().await?;
+        if status.is_success() {
+            let launched: serde_json::Value = serde_json::from_slice(&bytes)?;
+            #[cfg(unix)]
+            super::home_door::record_launch(
+                &state.data_dir,
+                launched["id"].as_str().unwrap_or_default(),
+                &request.cid,
+                &context,
+            );
+        }
         let mut response = (status, bytes).into_response();
         if let Some(content_type) = content_type {
             response.headers_mut().insert("content-type", content_type);

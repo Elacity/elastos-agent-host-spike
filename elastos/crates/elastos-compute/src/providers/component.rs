@@ -1,7 +1,9 @@
 //! WASM Component Model provider for the ElastOS component ABI.
 
 use async_trait::async_trait;
+use elastos_common::worker_load::Outcome;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::AtomicUsize;
@@ -12,7 +14,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, RwLock, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, RwLock, Semaphore};
 use wasmtime::component::{
     bindgen, Component, Destination, HasSelf, Linker, Source, StreamConsumer, StreamProducer,
     StreamReader, StreamResult,
@@ -35,6 +37,8 @@ use crate::providers::bus2_ui::{Block, Choice, Frame, InputKind};
 use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider, ResidentLifecycle};
 
 type HostAnswer = std::result::Result<String, String>;
+use super::module_instantiate::{PartRun, PART_FUEL, PART_MEMORY};
+use super::ModuleBundle;
 use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridgeLeg};
 
 bindgen!({
@@ -42,6 +46,7 @@ bindgen!({
     world: "product-capsule-v1",
 });
 
+pub(super) mod app_bus;
 pub(super) mod worker;
 
 mod v2 {
@@ -52,7 +57,115 @@ mod v2 {
     });
 }
 
-type V2BusError = v2::elastos::bus::types::BusError;
+mod v2_messaging {
+    wasmtime::component::bindgen!({
+        path: "../../wit-bus-v2",
+        world: "messaging-host",
+    });
+}
+
+type V2MessagingError = v2_messaging::elastos::messaging::types::MessagingError;
+type V2InboxEvent = v2_messaging::elastos::messaging::types::InboxEvent;
+
+/// Nested deadlines for `elastos:messaging/inbox@0.1.0` hostcalls:
+/// - `send`: outer 10 s > inner peer route connect (2 s) + reply wait (5 s).
+/// - `next-event`: outer 30 s > inner inbox park (25 s).
+const V2_MESSAGING_SEND_DEADLINE: Duration = Duration::from_secs(10);
+const V2_MESSAGING_NEXT_EVENT_DEADLINE: Duration = Duration::from_secs(30);
+const V2_MESSAGING_BODY_MAX: usize = 32 * 1024;
+const V2_MESSAGING_ATTACHMENTS_MAX: usize = 16;
+const V2_MESSAGING_ATTACHMENT_BYTES_MAX: usize = 512;
+/// Refuses the generic call for a backend with an interface of its own.
+const OWN_INTERFACE: &str = "this service has its own interface; the app must pin it";
+const MESSAGING_SEND_URI: &str = "elastos://messaging/inbox/send";
+const MESSAGING_NEXT_EVENT_URI: &str = "elastos://messaging/inbox/next_event";
+
+mod modular {
+    use super::v2_messaging::elastos::messaging;
+    use super::{v2::elastos::bus, Component, ComponentState, HasSelf, Linker};
+    wasmtime::component::bindgen!({
+        path: ["../../wit/packages/core-0.1", "../../wit/packages/ui-0.2"],
+        inline: "package elastos:host; world pinned { import elastos:ui/ui@0.2.0; export elastos:core/lifecycle@0.1.0; }",
+        world: "elastos:host/pinned",
+        with: { "elastos:core/types": super::v2::elastos::bus::types },
+    });
+
+    pub(super) enum Bindings {
+        Pinned(Pinned),
+        Legacy(super::v2::ProductCapsuleV2),
+    }
+
+    impl Bindings {
+        pub(super) async fn instantiate_async(
+            store: &mut wasmtime::Store<ComponentState>,
+            component: &Component,
+            linker: &Linker<ComponentState>,
+        ) -> wasmtime::Result<Self> {
+            match store.data().modular.clone() {
+                Some(pre) => pre.instantiate_async(store).await.map(Self::Pinned),
+                None => super::v2::ProductCapsuleV2::instantiate_async(store, component, linker)
+                    .await
+                    .map(Self::Legacy),
+            }
+        }
+    }
+
+    // Bind the same host functions (including trappable random.fill) under
+    // exact package names. Wasmtime alone accepts absent empty instances.
+    pub(super) fn prepare(
+        component: &Component,
+        pinned: impl Fn(&str) -> bool,
+    ) -> wasmtime::Result<PinnedPre<ComponentState>> {
+        let mut linker = Linker::<ComponentState>::new(component.engine());
+        let ty = component.component_type();
+        let lifecycle = "elastos:core/lifecycle@0.1.0";
+        if !ty.exports(component.engine()).any(|(n, _)| n == lifecycle) {
+            wasmtime::bail!("component must export {lifecycle}");
+        }
+        for (name, _) in ty.imports(component.engine()) {
+            macro_rules! bind {
+                ($module:ident) => {
+                    bus::$module::add_to_linker_instance::<_, HasSelf<_>>(
+                        &mut linker.instance(name)?,
+                        |s| s,
+                    )?
+                };
+            }
+            match name {
+                "elastos:core/types@0.1.0" => bind!(types),
+                "elastos:core/runtime@0.1.0" => bind!(runtime),
+                "elastos:core/identity@0.1.0" => bind!(identity),
+                "elastos:core/capabilities@0.1.0" => bind!(capabilities),
+                "elastos:core/providers@0.1.0" => bind!(providers),
+                "elastos:core/clock@0.1.0" => bind!(clock),
+                "elastos:core/random@0.1.0" => bind!(random),
+                "elastos:ui/ui@0.2.0" if pinned("elastos:ui@0.2") => {
+                    elastos::ui::ui::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                }
+                "elastos:messaging/types@0.1.0" if pinned("elastos:messaging@0.1") => {
+                    messaging::types::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                }
+                "elastos:messaging/inbox@0.1.0" if pinned("elastos:messaging@0.1") => {
+                    messaging::inbox::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?
+                }
+                _ => wasmtime::bail!("component import {name} is not pinned"),
+            }
+        }
+        PinnedPre::new(linker.instantiate_pre(component)?)
+    }
+}
+
+/// The one place each bus is linked, for this process and for a worker.
+fn link_v1(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
+    ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+}
+
+fn link_v2(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {
+    v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(linker, |state| state)?;
+    v2_messaging::MessagingHost::add_to_linker::<_, HasSelf<_>>(linker, |state| state)
+}
+
+pub(super) type V2BusError = v2::elastos::bus::types::BusError;
 type V2Result<T> = std::result::Result<T, V2BusError>;
 
 const COMPONENT_FUEL: u64 = 100_000_000;
@@ -64,7 +177,7 @@ const COMPONENT_MEMORY_SIZE: usize = 128 * 1024 * 1024;
 /// component in this repository is under 1 MiB.
 pub const COMPONENT_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// How long a load waits for the one compile slot before it gives up.
-const COMPONENT_COMPILE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const COMPONENT_COMPILE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// One deadline tick. Wasmtime calls this the engine "epoch"; this code says
 /// "tick", because "epoch" already names the capability revocation epoch.
 const DEADLINE_TICK: Duration = Duration::from_millis(10);
@@ -207,12 +320,116 @@ struct LaunchContext {
     spent_document: Option<String>,
 }
 
+enum Execution {
+    Local(Engine, Component),
+    Worker(Endpoint),
+}
+
+impl Execution {
+    fn owns_worker(&self, stop: &Arc<ProcessStop>) -> bool {
+        matches!(self, Self::Worker(worker) if Arc::ptr_eq(&worker.stop, stop))
+    }
+
+    fn local(&self) -> (Engine, Component) {
+        let Self::Local(engine, component) = self else {
+            unreachable!("worker already dispatched")
+        };
+        (engine.clone(), component.clone())
+    }
+}
+
+type StopTime = oneshot::Receiver<tokio::time::Instant>;
+type WorkerClaim = (
+    Arc<ActivationOrder>,
+    oneshot::Sender<()>,
+    app_bus::WorkerBus,
+);
+
+/// One admitted app, handed to the driver that owns its process.
+pub struct WorkerJob {
+    pub bytes: Vec<u8>,
+    pub manifest: CapsuleManifest,
+    pub ready: oneshot::Sender<()>,
+    pub stop: oneshot::Receiver<tokio::time::Instant>,
+    pub order: Arc<ActivationOrder>,
+    pub bus: app_bus::WorkerBus,
+}
+
+type WorkerEnd = std::result::Result<Outcome, DriverCause>;
+/// Starts the one process a load was given, and returns after its reap.
+pub type WorkerStart =
+    Box<dyn FnOnce(WorkerJob) -> Pin<Box<dyn Future<Output = WorkerEnd> + Send>> + Send>;
+/// Finds and checks the installed worker for one app. `Err` refuses the load.
+pub type WorkerLauncher = Arc<
+    dyn Fn(&[u8]) -> Pin<Box<dyn Future<Output = std::result::Result<WorkerStart, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Only a test build may run an app inside the calling process. A program
+/// people install has no such path: with no worker, the load is refused.
+const LOCAL_ENGINE: bool = cfg!(any(test, feature = "test-fixtures", feature = "test-hooks"));
+
+/// One worker result. A guest trap is a clean reap. A driver failure names
+/// its cause, and Stop reports only that failure.
+#[derive(Clone)]
+enum WorkerFinish {
+    Guest(ActivationOutcome),
+    Driver(DriverCause),
+}
+
+impl WorkerFinish {
+    fn activation(&self) -> ActivationOutcome {
+        match self {
+            Self::Guest(outcome) => outcome.clone(),
+            Self::Driver(cause) => ActivationOutcome::Driver(cause.clone()),
+        }
+    }
+}
+
+struct Endpoint {
+    start: Option<oneshot::Sender<WorkerClaim>>,
+    stop: Arc<ProcessStop>,
+    outcome: watch::Receiver<Option<WorkerFinish>>,
+}
+
+struct ProcessStop {
+    send: Mutex<Option<oneshot::Sender<tokio::time::Instant>>>,
+    host: Arc<HostState>,
+    id: CapsuleId,
+}
+
+impl ProcessStop {
+    fn request(&self) {
+        if let Some(send) = self
+            .send
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            let _ = send.send(tokio::time::Instant::now());
+            self.host.close_guest(&self.id);
+        }
+    }
+}
+
+struct CancelStart(Option<Arc<ProcessStop>>);
+impl Drop for CancelStart {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            stop.request();
+        }
+    }
+}
+
 struct ComponentActivation {
+    modular: Option<modular::PinnedPre<ComponentState>>,
+    root_hash: [u8; 32],
+    bundle: Option<Arc<ModuleBundle>>,
     launch: LaunchContext,
     #[cfg(test)]
     observed_context: Option<(Option<String>, String, Option<String>)>,
-    engine: Engine,
-    component: Component,
+    execution: Execution,
     status: CapsuleStatus,
     manifest: CapsuleManifest,
     /// Loaded with no bridge: see [`ComponentProvider::load_admitted_sealed`].
@@ -300,6 +517,29 @@ impl Drop for ActivationEntryGuard {
     }
 }
 
+/// Why the worker driver failed. This is not a guest trap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverCause {
+    /// The child or its driver task is gone.
+    LostChild,
+    /// The process exited with a status other than zero.
+    AbnormalExit,
+    /// Any other driver failure. The text is the driver's own message.
+    Failed(String),
+}
+
+impl std::fmt::Display for DriverCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LostChild => f.write_str("lost child"),
+            Self::AbnormalExit => f.write_str("abnormal worker exit"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for DriverCause {}
+
 /// How one resident activation ended, published by its worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivationOutcome {
@@ -313,6 +553,8 @@ pub enum ActivationOutcome {
     Stopped,
     /// A v2 guest did not finish before its Stop deadline.
     InterruptedAtStopDeadline,
+    /// The worker driver failed. `ended` and `outcome` carry the cause.
+    Driver(DriverCause),
 }
 
 /// One sequence orders Runtime stop intents and the worker's observed exit.
@@ -323,20 +565,33 @@ pub struct ActivationOrder(Mutex<ActivationSequence>);
 #[derive(Default)]
 struct ActivationSequence {
     next: u64,
-    exit: Option<u64>,
-    runtime_limit: bool,
+    // A successful wait can precede the last buffered frame. Reserve its
+    // position immediately, but never freeze an invented non-limit result.
+    draining: Option<u64>,
+    exit: Option<(u64, bool)>,
+}
+
+impl ActivationSequence {
+    fn advance(&mut self) -> u64 {
+        let sequence = self.next;
+        self.next = sequence
+            .checked_add(1)
+            .expect("activation sequence exhausted");
+        sequence
+    }
+
+    fn boundary(&self) -> Option<u64> {
+        self.exit.map(|(sequence, _)| sequence).or(self.draining)
+    }
 }
 
 impl ActivationOrder {
     /// Record a stop intent before the provider can end the guest.
     pub fn stop_intent(&self) -> u64 {
-        let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        let sequence = order.next;
-        order.next = order
-            .next
-            .checked_add(1)
-            .expect("activation sequence exhausted");
-        sequence
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .advance()
     }
 
     /// Record the first observed exit, including a failed start.
@@ -348,15 +603,25 @@ impl ActivationOrder {
         self.observe_end(outcome.is_some_and(ActivationOutcome::is_runtime_limit));
     }
 
+    /// Reserve the first exit sequence before a drain, without the limit bit.
+    pub fn observe_process_exit(&self) {
+        let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if order.boundary().is_none() {
+            order.draining = Some(order.advance());
+        }
+    }
+
+    /// Freeze the limit bit from an end that EOF and a zero exit validated.
+    /// The first recorded exit keeps its sequence.
+    pub fn observe_worker_end(&self, outcome: Outcome) {
+        self.observe_end(outcome == Outcome::Limited);
+    }
+
     fn observe_end(&self, runtime_limit: bool) {
         let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
         if order.exit.is_none() {
-            order.exit = Some(order.next);
-            order.next = order
-                .next
-                .checked_add(1)
-                .expect("activation sequence exhausted");
-            order.runtime_limit = runtime_limit;
+            let sequence = order.draining.take().unwrap_or_else(|| order.advance());
+            order.exit = Some((sequence, runtime_limit));
         }
     }
 
@@ -365,13 +630,14 @@ impl ActivationOrder {
         self.0
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .runtime_limit
+            .exit
+            .is_some_and(|(_, limit)| limit)
     }
 
     /// A late stop answers the outcome that the worker already recorded.
     pub fn precedes_exit(&self, intent: u64) -> bool {
         let order = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        order.exit.is_none_or(|exit| intent < exit)
+        order.boundary().is_none_or(|exit| intent < exit)
     }
 }
 
@@ -391,6 +657,7 @@ impl std::fmt::Display for ActivationOutcome {
             }
             Self::Stopped => write!(f, "Compute error: stopped by request"),
             Self::InterruptedAtStopDeadline => f.write_str(ENDING_STOP_DEADLINE),
+            Self::Driver(cause) => write!(f, "Compute error: {cause}"),
         }
     }
 }
@@ -399,7 +666,12 @@ impl std::fmt::Display for ActivationOutcome {
 /// thread; dropping this handle does not end it.
 pub struct ResidentActivation {
     pub handle: CapsuleHandle,
-    outcome: tokio::sync::watch::Receiver<Option<ActivationOutcome>>,
+    outcome: ResidentWatch,
+}
+
+enum ResidentWatch {
+    Local(tokio::sync::watch::Receiver<Option<ActivationOutcome>>),
+    Worker(tokio::sync::watch::Receiver<Option<WorkerFinish>>),
 }
 
 impl ResidentActivation {
@@ -408,28 +680,58 @@ impl ResidentActivation {
         handle: CapsuleHandle,
         outcome: tokio::sync::watch::Receiver<Option<ActivationOutcome>>,
     ) -> Self {
-        Self { handle, outcome }
+        Self {
+            handle,
+            outcome: ResidentWatch::Local(outcome),
+        }
+    }
+
+    fn worker(
+        handle: CapsuleHandle,
+        outcome: tokio::sync::watch::Receiver<Option<WorkerFinish>>,
+    ) -> Self {
+        Self {
+            handle,
+            outcome: ResidentWatch::Worker(outcome),
+        }
+    }
+
+    fn missing_outcome() -> ActivationOutcome {
+        ActivationOutcome::Trapped("Component run ended without publishing an outcome".into())
     }
 
     /// Waits for the worker to publish this activation's outcome.
     pub async fn ended(&mut self) -> ActivationOutcome {
-        loop {
-            if let Some(outcome) = self.outcome.borrow_and_update().clone() {
-                return outcome;
-            }
-            if self.outcome.changed().await.is_err() {
-                // The worker is gone without an outcome (a panic or a dropped
-                // store); report it as a trap rather than waiting for ever.
-                return ActivationOutcome::Trapped(
-                    "Component run ended without publishing an outcome".into(),
-                );
-            }
+        match &mut self.outcome {
+            ResidentWatch::Local(outcome) => loop {
+                if let Some(outcome) = outcome.borrow_and_update().clone() {
+                    return outcome;
+                }
+                if outcome.changed().await.is_err() {
+                    // The worker is gone without an outcome (a panic or a dropped
+                    // store); report it as a trap rather than waiting for ever.
+                    return Self::missing_outcome();
+                }
+            },
+            ResidentWatch::Worker(outcome) => loop {
+                if let Some(end) = outcome.borrow_and_update().clone() {
+                    return end.activation();
+                }
+                if outcome.changed().await.is_err() {
+                    return Self::missing_outcome();
+                }
+            },
         }
     }
 
     /// The outcome if the worker has already published it.
     pub fn outcome(&self) -> Option<ActivationOutcome> {
-        self.outcome.borrow().clone()
+        match &self.outcome {
+            ResidentWatch::Local(outcome) => outcome.borrow().clone(),
+            ResidentWatch::Worker(outcome) => {
+                outcome.borrow().as_ref().map(WorkerFinish::activation)
+            }
+        }
     }
 }
 
@@ -470,6 +772,10 @@ const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
 const BOOK_CLOSED: &str = "the grant book is closed";
 
 struct ComponentState {
+    /// Set only inside a worker process: Home answers this guest's calls.
+    port: Option<Arc<app_bus::AppPort>>,
+    modular: Option<modular::PinnedPre<ComponentState>>,
+    modules: Option<(Arc<ModuleBundle>, Arc<Semaphore>)>,
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
@@ -547,9 +853,24 @@ struct StoredFrame {
 pub struct HostState {
     books: Mutex<HashMap<CapsuleId, Arc<Mutex<crate::providers::bus2_ui::GrantBook>>>>,
     frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
+    /// Moves on every revoke-all, so each worker ends its open streams too.
+    revoked_all: watch::Sender<u64>,
+    /// What the workers of each person's apps may hold here, all together.
+    shares: Mutex<HashMap<Option<String>, std::sync::Weak<app_bus::Share>>>,
 }
 
 impl HostState {
+    fn share(&self, person: Option<String>) -> Arc<app_bus::Share> {
+        let mut shares = self.shares.lock().expect("shares");
+        shares.retain(|_, share| share.strong_count() > 0);
+        if let Some(share) = shares.get(&person).and_then(std::sync::Weak::upgrade) {
+            return share;
+        }
+        let share = Arc::default();
+        shares.insert(person, Arc::downgrade(&share));
+        share
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -602,6 +923,7 @@ impl HostState {
             book.revoke_all_held();
             self.frames.lock().expect("frames").remove(&id.0);
         }
+        self.revoked_all.send_modify(|count| *count += 1);
     }
 
     pub fn read_v2_frame(
@@ -721,6 +1043,8 @@ pub struct ComponentProvider {
     frame_read_bound: Mutex<Option<Duration>>,
     read_budget: Arc<super::bus2_stream::ReadBudget>,
     compile_slot: Arc<Semaphore>,
+    /// Every load goes to a process from here once it is set.
+    worker_launcher: OnceLock<WorkerLauncher>,
     /// Test only: holds the next compile job just after its worker has taken
     /// the compile slot, so a test can act while a compile is in progress.
     #[cfg(test)]
@@ -751,11 +1075,22 @@ impl TestingOpenRead {
 }
 
 impl ComponentProvider {
-    pub fn new() -> Self {
-        Self::with_host_state(Arc::new(HostState::new()))
+    /// Every app gets its own process, started by `launcher`. This is the only
+    /// provider a program people install can build.
+    pub fn in_workers(launcher: WorkerLauncher) -> Self {
+        let provider = Self::with_host_state(Arc::default());
+        let _ = provider.worker_launcher.set(launcher);
+        provider
     }
 
-    pub fn with_host_state(host_state: Arc<HostState>) -> Self {
+    /// Runs apps inside the calling process. Test builds only, so a product
+    /// path that forgets the launcher does not compile.
+    #[cfg(any(test, feature = "test-fixtures", feature = "test-hooks"))]
+    pub fn new() -> Self {
+        Self::with_host_state(Arc::default())
+    }
+
+    fn with_host_state(host_state: Arc<HostState>) -> Self {
         Self {
             instances: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(test)]
@@ -773,6 +1108,7 @@ impl ComponentProvider {
             // One compile at a time: a burst of loads queues instead of
             // starting competing compiler jobs.
             compile_slot: Arc::new(Semaphore::new(1)),
+            worker_launcher: OnceLock::new(),
             #[cfg(test)]
             worker_gate: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-fixtures"))]
@@ -1178,6 +1514,22 @@ impl ComponentProvider {
             .insert(capsule_id.clone(), principal_id);
     }
 
+    pub async fn set_module_bundle(&self, id: &CapsuleId, bundle: ModuleBundle) -> Result<()> {
+        let hash = elastos_module_record::content_sha256(&bundle.root);
+        let mut entries = self.instances.write().await;
+        let Some(entry) = entries.get_mut(id) else {
+            return Err(ElastosError::CapsuleNotFound(id.0.clone()));
+        };
+        if entry.status != CapsuleStatus::Loading || entry.starting {
+            return Err(ElastosError::Compute("module bundle is in use".into()));
+        }
+        if entry.root_hash != hash {
+            return Err(ElastosError::Compute("module bundle root mismatch".into()));
+        }
+        entry.bundle = Some(Arc::new(bundle));
+        Ok(())
+    }
+
     /// Runtime binds the admitted launch before the activation can start.
     pub async fn set_launch_context(
         &self,
@@ -1234,7 +1586,7 @@ impl ComponentProvider {
         {
             return Err(refused());
         }
-        if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT) {
+        if !instance.manifest.uses_bounded_bus() {
             return Err(refused());
         }
         if instance.stop_requested.load(Ordering::Acquire)
@@ -1334,9 +1686,8 @@ impl ComponentProvider {
     /// Takes this capsule's activation entry away, with the principal it ran
     /// for. The Runtime's one end path calls this, so a stopped, cancelled or
     /// failed activation leaves nothing the provider could still run, ask
-    /// with, or hand a late call. A worker that still runs keeps the engine
-    /// and component it took out of the entry; its own removal then finds no
-    /// entry to take.
+    /// with, or hand a late call. An active process keeps its Stopping
+    /// entry until the supervisor observes reap.
     pub async fn forget_instance(&self, capsule_id: &CapsuleId) {
         let join = {
             let mut instances = self.instances.write().await;
@@ -1349,6 +1700,17 @@ impl ComponentProvider {
             raise_flag(&instance.stop_requested, &instance.wake);
             self.host_state.close_guest(capsule_id);
             drop(instance.events.take());
+            if let Execution::Worker(worker) = &instance.execution {
+                worker.stop.request();
+                if instance.starting {
+                    instance.status = CapsuleStatus::Stopping;
+                } else {
+                    instances.remove(capsule_id);
+                }
+                drop(instances);
+                self.clear_bridge_principal(capsule_id).await;
+                return;
+            }
             let join = begin_v2_join(instance);
             if join.is_none() {
                 instances.remove(capsule_id);
@@ -1395,7 +1757,9 @@ impl ComponentProvider {
         entry.run_deadline = Duration::from_secs(30);
         if v2 {
             entry.status = CapsuleStatus::Running;
-            entry.manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            if !entry.manifest.is_modular_bus() {
+                entry.manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            }
         }
         true
     }
@@ -1417,7 +1781,7 @@ impl ComponentProvider {
     /// The shared engine for in-process v1 components.
     /// The v1 ABI uses none of these proposals, so they are off here as well as
     /// compiled out of the build (`threads`, `gc`, `stack-switching` in Cargo.toml).
-    fn engine() -> Result<Engine> {
+    pub(super) fn engine() -> Result<Engine> {
         Self::engine_for(EngineProfile::Standard)
     }
 
@@ -1435,7 +1799,7 @@ impl ComponentProvider {
                 // The Cargo feature makes async the Wasmtime default; v1 opts out.
                 config.wasm_component_model_async(false);
                 config.concurrency_support(false);
-                config.consume_fuel(true);
+                config.consume_fuel(true).max_wasm_stack(512 * 1024);
                 config.epoch_interruption(true);
                 config.wasm_features(
                     WasmFeatures::THREADS
@@ -1552,6 +1916,12 @@ impl ComponentProvider {
         Ok(bytes)
     }
 
+    /// Whether apps run in processes of their own. Then an app compiles when it
+    /// starts and not when it loads.
+    pub fn compiles_at_start(&self) -> bool {
+        self.worker_launcher.get().is_some()
+    }
+
     /// Compiles the bytes the caller already checked. The Runtime passes the
     /// same buffer its signature and import checks read, so a file replaced
     /// after those checks cannot change what runs.
@@ -1593,50 +1963,239 @@ impl ComponentProvider {
                 "component is larger than the {COMPONENT_MAX_BYTES} byte limit"
             )));
         }
+        if let Some(launcher) = self.worker_launcher.get().cloned() {
+            let start = launcher(&bytes).await.map_err(|why| {
+                ElastosError::Compute(format!(
+                    "app_worker_unavailable: this app did not start in a process of its own: {why}"
+                ))
+            })?;
+            let root_hash = elastos_module_record::content_sha256(&bytes);
+            let app = manifest.clone();
+            return self
+                .register_worker(
+                    manifest,
+                    sealed,
+                    root_hash,
+                    move |ready, stop, order, bus| {
+                        start(WorkerJob {
+                            bytes,
+                            manifest: app,
+                            ready,
+                            stop,
+                            order,
+                            bus,
+                        })
+                    },
+                )
+                .await;
+        }
+        if !LOCAL_ENGINE {
+            return Err(ElastosError::Compute(
+                "app_worker_unavailable: this Home has no program to run apps separately".into(),
+            ));
+        }
         // Compiling can take a long time, so it runs off the async workers and
         // one at a time. The wait for the slot is bounded. The compile job owns
         // its slot until it ends, also when its caller was cancelled.
-        let compile_permit = tokio::time::timeout(
-            COMPONENT_COMPILE_WAIT_TIMEOUT,
-            self.compile_slot.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| ElastosError::Compute("Timed out waiting for the component compiler".into()))?
-        .map_err(|_| ElastosError::Compute("Component compiler is unavailable".into()))?;
+        let compile_permit = Self::compile_permit(self.compile_slot.clone())
+            .await
+            .map_err(ElastosError::Compute)?;
         #[cfg(test)]
         let worker_gate = self.worker_gate.lock().unwrap().take();
-        let is_v2 = manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
-        let (engine, component) =
-            tokio::task::spawn_blocking(move || -> Result<(Engine, Component)> {
+        let is_v2 = manifest.uses_bounded_bus();
+        let (engine, component, root_hash) =
+            tokio::task::spawn_blocking(move || -> Result<(Engine, Component, [u8; 32])> {
                 let _compile_permit = compile_permit;
                 #[cfg(test)]
                 if let Some(gate) = worker_gate {
                     gate.hold();
                 }
-                Self::compile_component(&bytes, is_v2)
+                let root_hash = elastos_module_record::content_sha256(&bytes);
+                let (engine, component) = Self::compile_component(&bytes, is_v2)?;
+                Ok((engine, component, root_hash))
             })
             .await
             .map_err(|err| {
                 ElastosError::Compute(format!("Component load task join error: {err}"))
             })??;
-        let id = CapsuleId::new(format!("component-{}", uuid::Uuid::new_v4()));
+        let modular = manifest
+            .is_modular_bus()
+            .then(|| modular::prepare(&component, |id| manifest.wit_interfaces.contains_key(id)))
+            .transpose()
+            .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
+        let local = Execution::Local(engine, component);
+        let handle = self
+            .register(Self::activation_id(), manifest, sealed, root_hash, local)
+            .await?;
+        if let Some(entry) = self.instances.write().await.get_mut(&handle.id) {
+            entry.modular = modular;
+        }
+        Ok(handle)
+    }
 
+    fn activation_id() -> CapsuleId {
+        CapsuleId::new(format!("component-{}", uuid::Uuid::new_v4()))
+    }
+
+    async fn compile_permit(
+        slot: Arc<Semaphore>,
+    ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, String> {
+        tokio::time::timeout(COMPONENT_COMPILE_WAIT_TIMEOUT, slot.acquire_owned())
+            .await
+            .map_err(|_| "Timed out waiting for the component compiler".to_owned())?
+            .map_err(|_| "Component compiler is unavailable".to_owned())
+    }
+
+    /// Keep the admitted load in Home's driver until this entry is claimed.
+    /// The driver returns only after reap, including on a failed start.
+    pub async fn register_worker<D, F>(
+        &self,
+        manifest: CapsuleManifest,
+        sealed: bool,
+        root_hash: [u8; 32],
+        launch: D,
+    ) -> Result<CapsuleHandle>
+    where
+        D: FnOnce(oneshot::Sender<()>, StopTime, Arc<ActivationOrder>, app_bus::WorkerBus) -> F
+            + Send
+            + 'static,
+        F: Future<Output = WorkerEnd> + Send + 'static,
+    {
+        Self::require_component_manifest(&manifest)?;
+        let id = Self::activation_id();
+        let (start, claim) = oneshot::channel::<WorkerClaim>();
+        let (send, mut control) = oneshot::channel();
+        let (done, outcome) = watch::channel(None);
+        let stop = Arc::new(ProcessStop {
+            send: Mutex::new(Some(send)),
+            host: self.host_state.clone(),
+            id: id.clone(),
+        });
+        let endpoint = Endpoint {
+            start: Some(start),
+            stop: stop.clone(),
+            outcome,
+        };
+        let handle = self
+            .register(
+                id.clone(),
+                manifest,
+                sealed,
+                root_hash,
+                Execution::Worker(endpoint),
+            )
+            .await?;
+        #[cfg(test)]
+        let endings = self.endings.clone();
+        let instances = self.instances.clone();
+        let slot = self.compile_slot.clone();
+        tokio::spawn(async move {
+            let Ok((order, reply, bus)) = claim.await else {
+                return;
+            };
+            let run = async {
+                let permit = tokio::select! {
+                    biased;
+                    _ = &mut control => return Ok(Outcome::Stopped),
+                    permit = Self::compile_permit(slot) => permit.map_err(DriverCause::Failed)?,
+                };
+                let (ready, started) = oneshot::channel();
+                let driver = tokio::spawn(launch(ready, control, order.clone(), bus));
+                if started.await.is_ok() {
+                    let mut entries = instances.write().await;
+                    let live = stop.send.lock().unwrap_or_else(|err| err.into_inner());
+                    if let Some(entry) = entries
+                        .get_mut(&id)
+                        .filter(|entry| entry.execution.owns_worker(&stop))
+                    {
+                        let reserved = order
+                            .0
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .boundary()
+                            .is_some();
+                        if live.is_some() && !reserved {
+                            entry.status = CapsuleStatus::Running;
+                            // An open can reuse the activation while it starts.
+                            for message in entry.pending_selectors.drain(..) {
+                                if let Some(events) = &entry.events {
+                                    let _ = events.send(selector_event(message));
+                                }
+                            }
+                            // A live guest runs without the compile slot; a
+                            // reserved exit keeps it until the driver reaps.
+                            drop(permit);
+                        }
+                        // GuestReady confirms the start even if Stop or exit won the race here.
+                        let _ = reply.send(());
+                    }
+                }
+                match driver.await {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(cause)) => Err(cause),
+                    Err(_) => Err(DriverCause::LostChild),
+                }
+            };
+            let result = run.await;
+            let end = match result {
+                Ok(Outcome::Returned) => WorkerFinish::Guest(ActivationOutcome::Returned),
+                Ok(Outcome::Trapped) => {
+                    WorkerFinish::Guest(ActivationOutcome::Trapped("worker guest trapped".into()))
+                }
+                Ok(Outcome::Limited) => {
+                    WorkerFinish::Guest(ActivationOutcome::Limited("worker execution limit".into()))
+                }
+                Ok(Outcome::Stopped) => WorkerFinish::Guest(ActivationOutcome::Stopped),
+                Ok(Outcome::StopDeadline) => {
+                    WorkerFinish::Guest(ActivationOutcome::InterruptedAtStopDeadline)
+                }
+                Err(cause) => WorkerFinish::Driver(cause),
+            };
+            #[cfg(test)]
+            if let WorkerFinish::Driver(DriverCause::Failed(text)) = &end {
+                endings.write().await.insert(id.clone(), text.clone());
+            }
+            let published = end.activation();
+            order.observe_outcome(Some(&published));
+            let mut entries = instances.write().await;
+            if entries
+                .get(&id)
+                .is_some_and(|e| e.execution.owns_worker(&stop))
+            {
+                stop.host.close_guest(&id);
+                entries.remove(&id);
+            }
+            done.send_replace(Some(end));
+        });
+        Ok(handle)
+    }
+
+    async fn register(
+        &self,
+        id: CapsuleId,
+        manifest: CapsuleManifest,
+        sealed: bool,
+        root_hash: [u8; 32],
+        execution: Execution,
+    ) -> Result<CapsuleHandle> {
         let mut instances = self.instances.write().await;
         let grants = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
-        if manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
+        if manifest.uses_bounded_bus() {
             self.host_state.register_guest(id.clone(), grants.clone());
         }
         instances.insert(
             id.clone(),
             ComponentActivation {
+                modular: None,
+                root_hash,
+                bundle: None,
                 launch: LaunchContext {
                     session: id.0.clone(),
                     ..LaunchContext::default()
                 },
                 #[cfg(test)]
                 observed_context: None,
-                engine,
-                component,
+                execution,
                 status: CapsuleStatus::Loading,
                 manifest: manifest.clone(),
                 sealed,
@@ -1695,12 +2254,86 @@ impl ComponentProvider {
         })
     }
 
+    /// What Home holds for one activation: its identity, grants, frame, read
+    /// budget and bridge. A worker's guest is answered from this same state.
+    fn activation_state(
+        &self,
+        instance: &ComponentActivation,
+        id: &CapsuleId,
+        principal_id: Option<String>,
+        sender: &mpsc::UnboundedSender<v2::elastos::bus::types::Event>,
+    ) -> ComponentState {
+        let hostcall = self.bus_hostcall.read().unwrap().clone();
+        let slot = self.compile_slot.clone();
+        ComponentState {
+            modular: instance.modular.clone(),
+            modules: instance.bundle.clone().map(|bundle| (bundle, slot)),
+            launch: instance.launch.clone(),
+            sealed: instance.sealed,
+            grants: instance.grants.clone(),
+            frames: self.host_state.frames.clone(),
+            reads: self.read_budget.clone(),
+            stop_requested: instance.stop_requested.clone(),
+            cancel_requested: instance.cancel_requested.clone(),
+            wake: instance.wake.clone(),
+            async_hostcall: self.bus_hostcall_async.read().unwrap().clone(),
+            #[cfg(test)]
+            in_clock_sleep: instance.in_clock_sleep.clone(),
+            #[cfg(test)]
+            clock_sleep_completed: instance.clock_sleep_completed.clone(),
+            #[cfg(test)]
+            present_gate: instance.present_gate.clone(),
+            #[cfg(test)]
+            host_deadline_tail_ms: instance.host_deadline_tail_ms.clone(),
+            queued_selectors: instance.queued_selectors.clone(),
+            ui_events: Some(sender.downgrade()),
+            ..ComponentState::new(hostcall, id.0.clone(), principal_id)
+        }
+    }
+
+    /// Tell the guest that each picture it shows is over.
+    fn revoke_shown(
+        &self,
+        id: &CapsuleId,
+        sender: &mpsc::UnboundedSender<v2::elastos::bus::types::Event>,
+    ) {
+        let shown = self
+            .host_state
+            .frames
+            .lock()
+            .expect("frames")
+            .get(&id.0)
+            .map(|stored| crate::providers::bus2_ui::image_grant_ids(&stored.frame))
+            .unwrap_or_default();
+        for grant in shown {
+            let _ = sender.send(v2::elastos::bus::types::Event::GrantRevoked(grant));
+        }
+    }
+
+    /// Queue the launch before the app or any app event producer exists.
+    fn queue_launch(
+        instance: &mut ComponentActivation,
+        sender: &mpsc::UnboundedSender<v2::elastos::bus::types::Event>,
+    ) {
+        if let Some(uri) = &instance.launch.document_uri {
+            sender
+                .send(v2::elastos::bus::types::Event::Message(
+                    uri.as_bytes().to_vec(),
+                ))
+                .expect("resident event receiver");
+        }
+        for message in instance.pending_selectors.drain(..) {
+            sender
+                .send(selector_event(message))
+                .expect("resident event receiver");
+        }
+    }
+
     /// A v2 guest on its own thread. The call returns when the guest is ready.
     /// The thread publishes the ending, and this task turns that ending into
     /// the activation's outcome.
     async fn start_v2_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let hostcall = self.bus_hostcall.read().unwrap().clone();
         let principal_id = self
             .bridge_principals
             .read()
@@ -1714,7 +2347,6 @@ impl ComponentProvider {
         let instances = self.instances.clone();
         #[cfg(test)]
         let endings = self.endings.clone();
-        let frames = self.host_state.frames.clone();
         let mut entries = self.instances.write().await;
         let running = entries.values().filter(|item| v2_slot(item)).count();
         let cap = self.v2_resident_cap;
@@ -1730,49 +2362,14 @@ impl ComponentProvider {
                 "v2 component is already running".into(),
             ));
         }
-        // Queue the launch before the worker or any app event producer exists.
-        if let Some(uri) = &instance.launch.document_uri {
-            sender
-                .send(v2::elastos::bus::types::Event::Message(
-                    uri.as_bytes().to_vec(),
-                ))
-                .expect("resident event receiver");
-        }
-        for message in instance.pending_selectors.drain(..) {
-            sender
-                .send(selector_event(message))
-                .expect("resident event receiver");
-        }
-        let reads = self.read_budget.clone();
-        let async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
+        Self::queue_launch(instance, &sender);
         #[cfg(test)]
         let publish_gate = instance.publish_gate.clone();
         #[cfg(feature = "test-fixtures")]
         let publish_hold = instance.publish_hold.take();
         #[cfg(test)]
         let exit_gate = instance.exit_gate.clone();
-        let state = ComponentState {
-            launch: instance.launch.clone(),
-            sealed: instance.sealed,
-            grants: instance.grants.clone(),
-            frames,
-            reads,
-            stop_requested: instance.stop_requested.clone(),
-            cancel_requested: instance.cancel_requested.clone(),
-            wake: instance.wake.clone(),
-            async_hostcall,
-            #[cfg(test)]
-            in_clock_sleep: instance.in_clock_sleep.clone(),
-            #[cfg(test)]
-            clock_sleep_completed: instance.clock_sleep_completed.clone(),
-            #[cfg(test)]
-            present_gate: instance.present_gate.clone(),
-            #[cfg(test)]
-            host_deadline_tail_ms: instance.host_deadline_tail_ms.clone(),
-            queued_selectors: instance.queued_selectors.clone(),
-            ui_events: Some(sender.downgrade()),
-            ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
-        };
+        let state = self.activation_state(instance, &handle.id, principal_id, &sender);
         #[cfg(test)]
         let state = {
             let mut state = state;
@@ -1781,7 +2378,7 @@ impl ComponentProvider {
             instance.observed_context = Some((info.capsule_cid, identity.session, identity.device));
             state
         };
-        let (engine, component) = (instance.engine.clone(), instance.component.clone());
+        let (engine, component) = instance.execution.local();
         let control = V2RunControl {
             exit_order: instance.exit_order.clone(),
             runtime_limit: Arc::new(AtomicBool::new(false)),
@@ -2088,13 +2685,14 @@ impl ComponentProvider {
                 "ComponentProvider only accepts elastos.component/v1 manifests".into(),
             ));
         }
-        // Unit 5 replaces this refusal with modular linking.
-        // Test: provider_refuses_modular_manifest_before_v1_load
-        if manifest.is_modular_bus() {
-            return Err(ElastosError::InvalidManifest(
-                "modular component capsules cannot load: this Runtime does not yet link wit_interfaces"
-                    .into(),
-            ));
+        for id in manifest.wit_interfaces.keys() {
+            if !matches!(
+                id.as_str(),
+                "elastos:core@0.1" | "elastos:ui@0.2" | "elastos:messaging@0.1"
+            ) {
+                let reason = format!("This Runtime cannot link {id}");
+                return Err(ElastosError::InvalidManifest(reason));
+            }
         }
         Ok(())
     }
@@ -2132,13 +2730,14 @@ impl ComponentProvider {
         started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> std::result::Result<(), ActivationOutcome> {
         let mut linker = Linker::new(engine);
-        ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
-            |err| ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}")),
-        )?;
+        link_v1(&mut linker).map_err(|err| {
+            ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}"))
+        })?;
         Self::run_linked(engine, component, state, linker, || {
             if let Some(started) = started {
                 let _ = started.send(());
             }
+            Ok(())
         })
     }
 
@@ -2147,7 +2746,7 @@ impl ComponentProvider {
         component: &Component,
         mut state: ComponentState,
         linker: Linker<ComponentState>,
-        ready: impl FnOnce(),
+        ready: impl FnOnce() -> std::result::Result<(), ActivationOutcome>,
     ) -> std::result::Result<(), ActivationOutcome> {
         // The deadline is armed before instantiation: a start function is guest code.
         state.run_started = Instant::now();
@@ -2169,7 +2768,9 @@ impl ComponentProvider {
                     store.data().ended_by_stop,
                 )
             })?;
-        ready();
+        ready()?;
+        #[cfg(test)]
+        tests::V1_START_GATE.with(|slot| assert!(slot.get().is_none(), "unexpected run"));
         bindings
             .elastos_bus_lifecycle()
             .call_run(&mut store)
@@ -2196,8 +2797,9 @@ impl ComponentProvider {
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
         let mut linker = Linker::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        if state.modular.is_none() {
+            link_v2(&mut linker).map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        }
         let end = Self::run_v2_linked(
             engine,
             component,
@@ -2289,7 +2891,7 @@ impl ComponentProvider {
             }
         });
         let bindings =
-            match v2::ProductCapsuleV2::instantiate_async(&mut store, &component, &linker).await {
+            match modular::Bindings::instantiate_async(&mut store, &component, &linker).await {
                 Ok(bindings) => bindings,
                 Err(err) => {
                     if let Some(order) = &control.exit_order {
@@ -2321,12 +2923,11 @@ impl ComponentProvider {
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
         ready(Ok(())).await?;
+        use modular::Bindings::*;
         let ran = store
-            .run_concurrent(async move |accessor| {
-                bindings
-                    .elastos_bus_lifecycle()
-                    .call_run(accessor, events)
-                    .await
+            .run_concurrent(async move |accessor| match bindings {
+                Pinned(g) => g.elastos_core_lifecycle().call_run(accessor, events).await,
+                Legacy(g) => g.elastos_bus_lifecycle().call_run(accessor, events).await,
             })
             .await;
         if store.data().ended_by_stop {
@@ -2367,6 +2968,13 @@ impl ComponentProvider {
         let stopped = control.stop_requested.load(Ordering::Acquire);
         match guest {
             Err(V2BusError::Denied(_)) if stopped => Ok(V2End::Stopped),
+            Err(V2BusError::Denied(message)) => {
+                // A person reads this one: the app's own words, on one line.
+                let words = message.replace(char::is_control, " ");
+                Err(ElastosError::Compute(format!(
+                    "the app ended: denied: {words}"
+                )))
+            }
             Err(err) => Err(ElastosError::Compute(format!(
                 "V2 lifecycle denied: {err:?}"
             ))),
@@ -2418,6 +3026,9 @@ impl StreamProducer<ComponentState> for V2EventFeed {
                     let queued = &store.data().queued_selectors;
                     if queued.load(Ordering::Relaxed) > 0 {
                         queued.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    if let Some(port) = &store.data().port {
+                        port.selector_read();
                     }
                 }
                 note_delivered_event(&self.1, &self.2, &self.3, &event);
@@ -3075,7 +3686,7 @@ fn bridge_failure(err: String) -> elastos::bus::types::BusError {
 /// A v2 guest that is running, stopping, or still has a worker that has not
 /// joined. A stop/start loop cannot pass the cap by leaving the thread up.
 fn v2_slot(item: &ComponentActivation) -> bool {
-    item.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
+    item.manifest.uses_bounded_bus()
         && (item.starting
             || item.join.is_some()
             || matches!(
@@ -3109,6 +3720,13 @@ impl Drop for ComponentProvider {
         };
         let mut joins = Vec::new();
         for (id, instance) in instances.iter_mut() {
+            if let Execution::Worker(worker) = &mut instance.execution {
+                raise_flag(&instance.cancel_requested, &instance.wake);
+                raise_flag(&instance.stop_requested, &instance.wake);
+                worker.stop.request();
+                worker.start.take();
+                continue;
+            }
             drop(instance.events.take());
             raise_flag(&instance.cancel_requested, &instance.wake);
             raise_flag(&instance.stop_requested, &instance.wake);
@@ -3135,6 +3753,7 @@ impl Drop for ComponentProvider {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures", feature = "test-hooks"))]
 impl Default for ComponentProvider {
     fn default() -> Self {
         Self::new()
@@ -3150,20 +3769,6 @@ impl ResidentLifecycle for ComponentProvider {
     /// the activation entry when the run ends.
     async fn start_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation> {
         self.reap_joined_residents().await;
-        let is_v2 = self
-            .instances
-            .read()
-            .await
-            .get(&handle.id)
-            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?
-            .manifest
-            .bus_contract
-            .as_deref()
-            == Some(ELASTOS_BUS_V2_CONTRACT);
-        if is_v2 {
-            return self.start_v2_resident(handle).await;
-        }
-        let hostcall = self.bus_hostcall.read().unwrap().clone();
         let principal_id = self
             .bridge_principals
             .read()
@@ -3171,9 +3776,68 @@ impl ResidentLifecycle for ComponentProvider {
             .get(&handle.id)
             .cloned()
             .flatten();
+        let mut entries = self.instances.write().await;
+        let entry = entries
+            .get(&handle.id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
+        let is_v2 = entry.manifest.uses_bounded_bus();
+        if is_v2
+            && matches!(entry.execution, Execution::Worker(_))
+            && v2_resident_start_refused(
+                entries.values().filter(|item| v2_slot(item)).count(),
+                self.v2_resident_cap,
+            )
+        {
+            return Err(ElastosError::Compute(format!(
+                "v2 resident cap {}",
+                self.v2_resident_cap
+            )));
+        }
+        let entry = entries.get_mut(&handle.id).unwrap();
+        if let Execution::Worker(worker) = &mut entry.execution {
+            let order = entry.exit_order.clone().ok_or_else(|| {
+                ElastosError::Compute("worker activation order is missing".into())
+            })?;
+            let send = worker
+                .start
+                .take()
+                .ok_or_else(|| ElastosError::Compute("worker already claimed".into()))?;
+            let (reply, started) = oneshot::channel();
+            let mut cancel = CancelStart(Some(worker.stop.clone()));
+            let mut activation = ResidentActivation::worker(handle.clone(), worker.outcome.clone());
+            entry.starting = true;
+            let (sender, receiver) = mpsc::unbounded_channel();
+            Self::queue_launch(entry, &sender);
+            let share = self.host_state.share(principal_id.clone());
+            let state = self.activation_state(entry, &handle.id, principal_id, &sender);
+            entry.events = Some(sender);
+            let revoked_all = self.host_state.revoked_all.subscribe();
+            let bus = app_bus::WorkerBus::new(state, &entry.manifest, share, receiver, revoked_all);
+            drop(entries);
+            let _ = send.send((order, reply, bus));
+            let ready = started.await.is_ok();
+            cancel.0 = None;
+            if ready {
+                return Ok(activation);
+            }
+            return Err(ElastosError::Compute(match activation.ended().await {
+                ActivationOutcome::Trapped(_) => {
+                    "its program could not be compiled, or failed while it started".into()
+                }
+                ActivationOutcome::Limited(message) => message,
+                ActivationOutcome::Driver(cause) => cause.to_string(),
+                _ if is_v2 => STOPPED_DURING_START.into(),
+                _ => STOPPED_BEFORE_RUN.into(),
+            }));
+        }
+        drop(entries);
+        if is_v2 {
+            return self.start_v2_resident(handle).await;
+        }
+        let hostcall = self.bus_hostcall.read().unwrap().clone();
         #[cfg(any(test, feature = "test-hooks"))]
         let v1_cleanup_hold;
-        let (engine, component, sealed, stop_requested, fuel, run_deadline, exit_order) = {
+        let ((engine, component), sealed, stop_requested, fuel, run_deadline, exit_order) = {
             let mut instances = self.instances.write().await;
             let instance = instances
                 .get_mut(&handle.id)
@@ -3190,8 +3854,7 @@ impl ResidentLifecycle for ComponentProvider {
                 v1_cleanup_hold = instance.v1_cleanup_hold.take();
             }
             (
-                instance.engine.clone(),
-                instance.component.clone(),
+                instance.execution.local(),
                 instance.sealed,
                 instance.stop_requested.clone(),
                 instance.fuel,
@@ -3290,14 +3953,19 @@ impl ComputeProvider for ComponentProvider {
     /// v2 guest stays up: this returns when that guest is ready. A resident
     /// caller uses [`ComponentProvider::start_resident`] and waits for the end.
     async fn start(&self, handle: &CapsuleHandle) -> Result<()> {
+        // A bounded start has no watcher to bring its own ordering record.
+        if let Some(instance) = self.instances.write().await.get_mut(&handle.id) {
+            instance.exit_order.get_or_insert_with(Arc::default);
+        }
         let mut resident = self.start_resident(handle).await?;
-        if resident.handle.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
+        if resident.handle.manifest.uses_bounded_bus() {
             return Ok(());
         }
         match resident.ended().await {
             ActivationOutcome::Trapped(message) | ActivationOutcome::Limited(message) => {
                 Err(ElastosError::Compute(message))
             }
+            ActivationOutcome::Driver(cause) => Err(ElastosError::Compute(cause.to_string())),
             // A natural return and an intentional stop both end well.
             ActivationOutcome::Returned
             | ActivationOutcome::Stopped
@@ -3316,7 +3984,27 @@ impl ComputeProvider for ComponentProvider {
             return Ok(());
         };
         let id = handle.id.clone();
-        let v2 = instance.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+        if let Execution::Worker(worker) = &instance.execution {
+            raise_flag(&instance.stop_requested, &instance.wake);
+            // The worker itself tells the guest the surface closed.
+            if let Some(sender) = instance.events.take() {
+                self.revoke_shown(&id, &sender);
+            }
+            worker.stop.request();
+            if !instance.starting {
+                instances.remove(&id);
+                return Ok(());
+            }
+            instance.status = CapsuleStatus::Stopping;
+            let mut activation = ResidentActivation::worker(handle.clone(), worker.outcome.clone());
+            drop(instances);
+            let outcome = activation.ended().await;
+            if let ActivationOutcome::Driver(cause) = outcome {
+                return Err(ElastosError::Compute(cause.to_string()));
+            }
+            return Ok(());
+        }
+        let v2 = instance.manifest.uses_bounded_bus();
         if !v2 && instance.status == CapsuleStatus::Running {
             // A resident v1 activation is ended by its own epoch callback; the
             // worker removes the entry when the run ends.
@@ -3332,17 +4020,7 @@ impl ComputeProvider for ComponentProvider {
         raise_flag(&instance.stop_requested, &instance.wake);
         // The surface closes: each picture it showed is revoked, then closed.
         if let Some(sender) = instance.events.as_ref() {
-            let shown = self
-                .host_state
-                .frames
-                .lock()
-                .expect("frames")
-                .get(&id.0)
-                .map(|stored| crate::providers::bus2_ui::image_grant_ids(&stored.frame))
-                .unwrap_or_default();
-            for grant in shown {
-                let _ = sender.send(v2::elastos::bus::types::Event::GrantRevoked(grant));
-            }
+            self.revoke_shown(&id, sender);
             let _ = sender.send(v2::elastos::bus::types::Event::Closed);
         }
         self.host_state.close_guest(&id);
@@ -3615,6 +4293,9 @@ impl ComponentState {
         principal_id: Option<String>,
     ) -> Self {
         Self {
+            port: None,
+            modular: None,
+            modules: None,
             sealed: false,
             hostcall,
             launch: LaunchContext {
@@ -3655,6 +4336,12 @@ impl ComponentState {
     /// own running time is used up; otherwise go on for one more tick. Time
     /// this run spent inside Bus calls does not count as its own running.
     fn deadline_update(&mut self) -> UpdateDeadline {
+        #[cfg(test)]
+        tests::V1_START_GATE.with(|slot| {
+            if let Some(gate) = slot.get() {
+                gate.wait();
+            }
+        });
         if self.stop_requested.load(Ordering::Acquire) {
             self.ended_by_stop = true;
             return UpdateDeadline::Interrupt;
@@ -3675,15 +4362,22 @@ impl ComponentState {
         if self.sealed {
             return Err(bus_error("denied", SEALED_BRIDGE));
         }
-        let hostcall = self
-            .hostcall
-            .clone()
-            .ok_or_else(|| bus_error("unavailable", "component bridge is not configured"))?;
+        let hostcall = self.hostcall.clone();
+        if self.port.is_none() && hostcall.is_none() {
+            return Err(bus_error(
+                "unavailable",
+                "component bridge is not configured",
+            ));
+        }
         let line = guest_bus::bridge_envelope_json(1, request)
             .map_err(|err| bus_error("internal", err.to_string()))?;
         let asked = Instant::now();
         let _leg = BridgeLegGuard::enter(ComponentBridgeLeg::Caller);
-        let raw = hostcall(&line, &self.capsule_id, self.principal_id.as_deref());
+        let raw = match (&self.port, hostcall) {
+            (Some(port), _) => port.line(&line),
+            (None, Some(call)) => call(&line, &self.capsule_id, self.principal_id.as_deref()),
+            (None, None) => Err("component bridge is not configured".into()),
+        };
         self.in_bus += asked.elapsed();
         let raw = raw.map_err(|err| bus_error("internal", err))?;
         let envelope: ResponseEnvelope =
@@ -4015,6 +4709,9 @@ impl ComponentState {
         }
         if elastos_common::localhost::is_system_only_backend_resource(&request.resource) {
             return Err(V2BusError::Denied("Runtime owns this backend".into()));
+        }
+        if elastos_common::localhost::has_own_interface(&request.resource) {
+            return Err(V2BusError::Denied(OWN_INTERFACE.into()));
         }
         if elastos_backend(&request.resource) == Some("peer") {
             return Err(V2BusError::Unavailable(
@@ -4415,6 +5112,9 @@ impl elastos::bus::providers::Host for ComponentState {
                 "Runtime owns this backend".into(),
             ));
         }
+        if elastos_common::localhost::has_own_interface(&request.resource) {
+            return Err(elastos::bus::types::BusError::Denied(OWN_INTERFACE.into()));
+        }
         let Some(grant) = request.grant.filter(|grant| !grant.is_empty()) else {
             return Err(elastos::bus::types::BusError::Denied(
                 "resource invoke requires a capability grant".into(),
@@ -4454,8 +5154,11 @@ impl v2::elastos::bus::types::Host for ComponentState {}
 
 impl v2::elastos::bus::runtime::Host for ComponentState {
     fn info(&mut self) -> v2::elastos::bus::runtime::RuntimeInfo {
+        let legacy = ELASTOS_BUS_V2_CONTRACT;
+        let core = "elastos:core@0.1.0";
+        let abi = if self.modular.is_some() { core } else { legacy };
         v2::elastos::bus::runtime::RuntimeInfo {
-            abi: ELASTOS_BUS_V2_CONTRACT.into(),
+            abi: abi.into(),
             runtime_version: env!("CARGO_PKG_VERSION").into(),
             capsule_cid: self.launch.cid.clone(),
         }
@@ -4648,6 +5351,9 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
         reason: String,
     ) -> std::result::Result<v2::elastos::bus::types::Grant, v2::elastos::bus::types::BusError>
     {
+        if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
+            return port.request(accessor, resource, actions, reason).await;
+        }
         let (opened, bucket, pending) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
@@ -5000,36 +5706,20 @@ async fn invoke_provider(
     let grant_id = pending.grant.clone();
     let deadline = provider_host_deadline(&request.resource, &request.operation);
     let raw = await_v2_bridge(&pending.bridge, deadline).await;
-    let (prepared, stop_requested, cancel_requested, grants) = accessor.with(|mut access| {
+    let prepared = accessor.with(|mut access| {
         release_access(&mut access);
-        let stop_requested = access.get().stop_requested.clone();
-        let cancel_requested = access.get().cancel_requested.clone();
-        let grants = access.get().grants.clone();
-        let prepared = access.get().finish_provider_invoke(pending, raw);
-        (prepared, stop_requested, cancel_requested, grants)
-    });
-    let prepared = prepared?;
+        access.get().finish_provider_invoke(pending, raw)
+    })?;
     let status = v2::elastos::bus::types::InvokeStatus {
         status: prepared.status,
         audit: prepared.audit,
     };
-    accessor
-        .with(|mut access| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let stop = Arc::new(move || {
-                v2_read_stopped(&stop_requested, &cancel_requested, &grants, &grant_id)
-            });
-            let stream = StreamReader::new(
-                &mut access,
-                super::bus2_stream::WindowRead::new(prepared.bytes, tx, prepared.hold)
-                    .stop_when(stop),
-            )?;
-            let trailer = wasmtime::component::FutureReader::new(&mut access, async move {
-                Ok::<_, wasmtime::Error>(await_read_trailer(rx).await.map_err(V2BusError::Invalid))
-            })?;
-            Ok((status, stream, trailer))
-        })
-        .map_err(|_err: wasmtime::Error| V2BusError::Internal("could not open the result".into()))
+    app_bus::open_result(accessor, status, prepared.bytes, prepared.hold, grant_id)
+}
+
+/// A ranged read names its revision, so a later read can ask for the same one.
+fn read_status(revision: Option<String>) -> String {
+    revision.map_or_else(|| "ok".into(), |rev| format!("ok;revision={rev}"))
 }
 
 impl v2::elastos::bus::providers::Host for ComponentState {}
@@ -5039,6 +5729,9 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
         request: v2::elastos::bus::types::InvokeRequest,
         body: Option<StreamReader<u8>>,
     ) -> std::result::Result<ProviderInvokeOut, V2BusError> {
+        if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
+            return port.invoke(accessor, request, body).await;
+        }
         if uses_provider_invoke(&request) {
             return invoke_provider(accessor, request, body).await;
         }
@@ -5088,9 +5781,7 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
                 })?;
                 Ok::<_, wasmtime::Error>((
                     v2::elastos::bus::types::InvokeStatus {
-                        status: read
-                            .revision
-                            .map_or_else(|| "ok".into(), |rev| format!("ok;revision={rev}")),
+                        status: read_status(read.revision),
                         audit: read.audit,
                     },
                     stream,
@@ -5101,37 +5792,456 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
     }
 }
 
-impl v2::elastos::bus::ui::Host for ComponentState {}
-impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
-    async fn present(
+fn messaging_error_from_code(code: &str, message: String) -> V2MessagingError {
+    match code {
+        "no_capability"
+        | "missing_token"
+        | "invalid_token"
+        | "capability_denied"
+        | "manifest_capability_denied"
+        | "denied" => V2MessagingError::NoCapability(message),
+        "payload_too_large" => V2MessagingError::PayloadTooLarge(message),
+        "busy" => V2MessagingError::Busy(message),
+        "offline" | "stopped" => V2MessagingError::Offline(message),
+        "timeout" => V2MessagingError::Timeout(message),
+        "unreachable" | "unavailable" | "provider_error" => V2MessagingError::Unreachable(message),
+        _ => V2MessagingError::Rejected(message),
+    }
+}
+
+struct PendingMessaging {
+    bridge: OpenBridge,
+    grant: String,
+    _hold: super::bus2_stream::ReadHold,
+}
+
+impl ComponentState {
+    fn begin_messaging(
+        &self,
+        resource: &str,
+        operation: &str,
+        body: serde_json::Value,
+    ) -> std::result::Result<PendingMessaging, V2MessagingError> {
+        if self.sealed {
+            return Err(V2MessagingError::NoCapability(SEALED_BRIDGE.into()));
+        }
+        if self.book_closed() {
+            return Err(V2MessagingError::Offline("this app is stopping".into()));
+        }
+        let grant = self
+            .grants
+            .lock()
+            .expect("grant book")
+            .live_grant_for(resource, "message")
+            .ok_or_else(|| {
+                V2MessagingError::NoCapability(format!(
+                    "missing message capability for {operation}"
+                ))
+            })?;
+        let line = guest_bus::bridge_envelope_json(
+            1,
+            guest_bus::invoke_request(guest_bus::InvokeRequest {
+                resource: resource.to_string(),
+                operation: operation.to_string(),
+                body,
+                grant: Some(grant.clone()),
+            }),
+        )
+        .map_err(|_| V2MessagingError::Rejected("could not encode message request".into()))?;
+        if line.len() > V2_BRIDGE_FRAME_MAX {
+            return Err(V2MessagingError::PayloadTooLarge(
+                "message exceeds the frame size limit".into(),
+            ));
+        }
+        let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, line.len()).ok_or_else(
+            || V2MessagingError::Busy("the host transfer cap is already in use".into()),
+        )?;
+        Ok(PendingMessaging {
+            bridge: self.open_bridge(line),
+            grant,
+            _hold: hold,
+        })
+    }
+
+    fn finish_messaging(
+        &self,
+        pending: PendingMessaging,
+        raw: HostAnswer,
+    ) -> std::result::Result<serde_json::Value, V2MessagingError> {
+        let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
+        let PendingMessaging { grant, .. } = pending;
+        let outcome = (|| {
+            if self.book_closed() {
+                return Err(V2MessagingError::Offline("this app is stopping".into()));
+            }
+            let raw = match raw {
+                Ok(text) => text,
+                Err(err) if err == "stopped" => {
+                    return Err(V2MessagingError::Offline("this app is stopping".into()));
+                }
+                Err(err) if err == "timeout" => {
+                    return Err(V2MessagingError::Timeout(
+                        "messaging operation timed out".into(),
+                    ));
+                }
+                Err(_) => {
+                    return Err(V2MessagingError::Unreachable(
+                        "messaging service is unavailable".into(),
+                    ));
+                }
+            };
+            let envelope: ResponseEnvelope = serde_json::from_str(&raw).map_err(|_| {
+                V2MessagingError::Rejected("messaging service returned an invalid reply".into())
+            })?;
+            match envelope.response {
+                RuntimeResponse::ResourceResult { result, .. } => {
+                    if result.get("status").and_then(|v| v.as_str()) == Some("ok") {
+                        Ok(result
+                            .get("data")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null))
+                    } else {
+                        let code = result
+                            .get("code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("rejected");
+                        let message = result
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("message request was refused")
+                            .to_string();
+                        Err(messaging_error_from_code(code, message))
+                    }
+                }
+                RuntimeResponse::Error { code, message } => {
+                    Err(messaging_error_from_code(&code, message))
+                }
+                _ => Err(V2MessagingError::Rejected(
+                    "unexpected reply from messaging service".into(),
+                )),
+            }
+        })();
+        if spent {
+            self.grants.lock().expect("grant book").spend(&grant);
+        }
+        outcome
+    }
+}
+
+impl ComponentState {
+    /// An app attaches only what it may read itself. A reference that names
+    /// no WebSpace object is left to the service, which refuses it by name.
+    fn may_read_attachments(&self, attachments: &[String]) -> bool {
+        let grants = self.grants.lock().expect("grant book");
+        attachments
+            .iter()
+            .filter(|uri| elastos_common::localhost::is_webspace_object(uri))
+            .all(|uri| grants.live_grant_for(uri, "read").is_some())
+    }
+}
+
+impl v2_messaging::elastos::messaging::types::Host for ComponentState {}
+impl v2_messaging::elastos::messaging::inbox::Host for ComponentState {}
+impl v2_messaging::elastos::messaging::inbox::HostWithStore<ComponentState>
+    for HasSelf<ComponentState>
+{
+    async fn send(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-        document: Vec<v2::elastos::bus::ui::Block>,
-    ) -> std::result::Result<(), v2::elastos::bus::types::BusError> {
+        to: String,
+        body: String,
+        attachments: Vec<String>,
+    ) -> std::result::Result<String, V2MessagingError> {
+        let (opened, bucket, pending) = accessor.with(|mut access| {
+            let opened = charge_access(&mut access);
+            let bucket = access.get().fuel_bucket.clone();
+            // Home refuses every name that is no verified contact in the same
+            // words, an empty one too.
+            let pending = if body.len() > V2_MESSAGING_BODY_MAX {
+                Err(V2MessagingError::PayloadTooLarge(
+                    "message body exceeds 32 KiB".into(),
+                ))
+            } else if attachments.len() > V2_MESSAGING_ATTACHMENTS_MAX {
+                Err(V2MessagingError::PayloadTooLarge(
+                    "too many attachments (maximum 16)".into(),
+                ))
+            } else if attachments
+                .iter()
+                .any(|item| item.len() > V2_MESSAGING_ATTACHMENT_BYTES_MAX)
+            {
+                Err(V2MessagingError::PayloadTooLarge(
+                    "attachment reference exceeds 512 bytes".into(),
+                ))
+            } else if !access.get().may_read_attachments(&attachments) {
+                Err(V2MessagingError::NoCapability(
+                    "this app may not read an attachment".into(),
+                ))
+            } else {
+                access.get().begin_messaging(
+                    MESSAGING_SEND_URI,
+                    "send",
+                    serde_json::json!({
+                        "to": to,
+                        "body": body,
+                        "attachments": attachments,
+                    }),
+                )
+            };
+            (opened, bucket, pending)
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(err) => {
+                accessor.with(|mut access| release_access(&mut access));
+                return Err(err);
+            }
+        };
+        let raw = await_v2_bridge(&pending.bridge, V2_MESSAGING_SEND_DEADLINE).await;
+        let data = accessor.with(|mut access| {
+            release_access(&mut access);
+            access.get().finish_messaging(pending, raw)
+        })?;
+        data.get("message_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| V2MessagingError::Rejected("messaging reply omitted message id".into()))
+    }
+
+    async fn next_event(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+    ) -> std::result::Result<V2InboxEvent, V2MessagingError> {
+        let (opened, bucket, pending) = accessor.with(|mut access| {
+            let opened = charge_access(&mut access);
+            let bucket = access.get().fuel_bucket.clone();
+            let pending = access.get().begin_messaging(
+                MESSAGING_NEXT_EVENT_URI,
+                "next_event",
+                serde_json::json!({}),
+            );
+            (opened, bucket, pending)
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(err) => {
+                accessor.with(|mut access| release_access(&mut access));
+                return Err(err);
+            }
+        };
+        let raw = await_v2_bridge(&pending.bridge, V2_MESSAGING_NEXT_EVENT_DEADLINE).await;
+        let data = accessor.with(|mut access| {
+            release_access(&mut access);
+            access.get().finish_messaging(pending, raw)
+        })?;
+        match data.get("kind").and_then(|v| v.as_str()) {
+            Some("received") => {
+                let message_id = data
+                    .get("message_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let from = data
+                    .get("from")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let body = data
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let attachments = data
+                    .get("attachments")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if message_id.is_empty() || from.is_empty() {
+                    return Err(V2MessagingError::Rejected(
+                        "received message is missing required identity fields".into(),
+                    ));
+                }
+                Ok(V2InboxEvent::Received((
+                    message_id,
+                    from,
+                    body,
+                    attachments,
+                )))
+            }
+            Some("delivered") => data
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| V2InboxEvent::Delivered(id.to_string()))
+                .ok_or_else(|| {
+                    V2MessagingError::Rejected("delivered event omitted message id".into())
+                }),
+            Some("read") => data
+                .get("message_id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| V2InboxEvent::Read(id.to_string()))
+                .ok_or_else(|| V2MessagingError::Rejected("read event omitted message id".into())),
+            _ => Err(V2MessagingError::Rejected(
+                "messaging reply carried an unknown inbox event".into(),
+            )),
+        }
+    }
+}
+
+impl ComponentState {
+    async fn present_blocks<T>(
+        accessor: &wasmtime::component::Accessor<ComponentState, HasSelf<ComponentState>>,
+        document: Vec<T>,
+        convert: fn(T) -> Block,
+    ) -> V2Result<()> {
+        let blocks: Vec<_> = document.into_iter().map(convert).collect();
+        if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
+            return port.present(accessor, blocks).await;
+        }
         let (opened, bucket, prepared) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
-            let blocks = document.into_iter().map(host_block).collect();
             let prepared = access.get().present_parts(blocks);
             (opened, bucket, prepared)
         });
         let _guard = arm_host_wait(opened, &bucket);
-        let deadline = std::time::Instant::now() + V2_HOST_DEADLINE;
-        let outcome = async {
-            let (frame, bridges) = prepared?;
-            let half = bridges.len() / 2;
-            let mut raws = await_bridges(&bridges[..half], deadline, false).await;
-            let checks = raws.len();
-            if !raws.iter().any(|raw| grant_counted(raw, false).is_err()) {
-                raws.extend(await_bridges(&bridges[half..], deadline, true).await);
-            }
-            Ok((frame, raws, checks))
-        }
-        .await;
+        let outcome = present_checks(prepared).await;
         accessor.with(|mut access| {
             release_access(&mut access);
             outcome
                 .and_then(|(frame, raws, checks)| access.get().store_present(frame, &raws, checks))
         })
+    }
+}
+
+/// Ask the Runtime about every grant the frame shows, then spend one use of
+/// each. The number is how many answers were checks.
+async fn present_checks(
+    prepared: V2Result<(Frame, Vec<OpenBridge>)>,
+) -> V2Result<(Frame, Vec<HostAnswer>, usize)> {
+    let deadline = std::time::Instant::now() + V2_HOST_DEADLINE;
+    let (frame, bridges) = prepared?;
+    let half = bridges.len() / 2;
+    let mut raws = await_bridges(&bridges[..half], deadline, false).await;
+    let checks = raws.len();
+    if !raws.iter().any(|raw| grant_counted(raw, false).is_err()) {
+        raws.extend(await_bridges(&bridges[half..], deadline, true).await);
+    }
+    Ok((frame, raws, checks))
+}
+
+impl v2::elastos::bus::modules::Host for ComponentState {
+    fn inputs(
+        &mut self,
+    ) -> std::result::Result<
+        v2::elastos::bus::modules::BundleInputs,
+        v2::elastos::bus::types::BusError,
+    > {
+        use v2::elastos::bus::modules::{BundleInputs, ModuleInput};
+        let Some((b, _)) = &self.modules else {
+            return Err(V2BusError::NotFound("module bundle is missing".into()));
+        };
+        if self.book_closed() {
+            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+        }
+        // Copied bytes cost the app one fuel each, as `random.fill` does.
+        if let Some(bucket) = &self.fuel_bucket {
+            bucket.lock().expect("fuel").charge_host(b.input_bytes());
+        }
+        let mut dependencies = Vec::with_capacity(b.dependencies.len());
+        for (name, bytes) in &b.dependencies {
+            dependencies.push(ModuleInput {
+                name: name.clone(),
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(BundleInputs {
+            root: b.root.clone(),
+            dependencies,
+            trusted_creators: b.trusted_creators.clone(),
+        })
+    }
+}
+
+/// Take one part call's share of this app's fuel and memory. `copied` bytes
+/// came in with the call and cost one fuel each.
+fn begin_part(
+    store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
+    copied: usize,
+) -> V2Result<(Arc<ModuleBundle>, Arc<Semaphore>, PartRun)> {
+    let mut context = store.as_context_mut();
+    let state = context.data_mut();
+    let Some((bundle, slot)) = state.modules.clone() else {
+        return Err(V2BusError::Denied(
+            "a verified module bundle is required".into(),
+        ));
+    };
+    if state.book_closed() {
+        return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+    }
+    let Some(memory) = state.guest_memory.reserve_part(PART_MEMORY) else {
+        return Err(V2BusError::Denied(
+            "the app has no memory left to run another part".into(),
+        ));
+    };
+    let (stop, cancel) = (state.stop_requested.clone(), state.cancel_requested.clone());
+    let bucket = state.fuel_bucket.clone();
+    let mut fuel = PART_FUEL;
+    if let Some(bucket) = &bucket {
+        settle_guest_burn(bucket, &mut context);
+        let mut slot = bucket.lock().expect("fuel");
+        slot.charge_host(copied as u64);
+        fuel = slot.lend_part(PART_FUEL);
+        if let Err(name) = write_fuel(&mut context, slot.lent) {
+            slot.fault = Some(name);
+        }
+    }
+    let run = PartRun {
+        bucket,
+        fuel,
+        _memory: memory,
+        stop,
+        cancel,
+    };
+    Ok((bundle, slot, run))
+}
+
+impl v2::elastos::bus::modules::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn instantiate(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        name: String,
+        module: Vec<u8>,
+        input: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, v2::elastos::bus::types::BusError> {
+        let (begun, opened, bucket, wake) = accessor.with(|mut access| {
+            let begun = begin_part(&mut access, module.len().saturating_add(input.len()));
+            let opened = charge_access(&mut access);
+            let state = access.get();
+            (begun, opened, state.fuel_bucket.clone(), state.wake.clone())
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let result = match begun {
+            Ok((bundle, slot, run)) => {
+                let (stop, cancel) = (run.stop.clone(), run.cancel.clone());
+                tokio::select! {
+                    biased;
+                    () = wait_for_flag(&stop, &cancel, &wake) => {
+                        Err(V2BusError::Denied(BOOK_CLOSED.into()))
+                    }
+                    result = super::module_instantiate::verify_and_run(
+                        bundle, slot, run, name, module, input,
+                    ) => result,
+                }
+            }
+            Err(err) => Err(err),
+        };
+        accessor.with(|mut access| release_access(&mut access));
+        result
     }
 }
 
@@ -5203,9 +6313,23 @@ fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, g
     }
 }
 
-fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::Block {
+// The UI packages share frame and grant checks. The legacy package
+// alone has table, card and status-badge blocks.
+macro_rules! ui_blocks {
+    ($ui:ident, $($extra:tt)*) => {
+impl $ui::Host for ComponentState {}
+impl $ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    async fn present(
+        accessor: &wasmtime::component::Accessor<ComponentState, Self>,
+        document: Vec<$ui::Block>,
+    ) -> V2Result<()> {
+        ComponentState::present_blocks(accessor, document, host_block).await
+    }
+}
+
+fn host_block(block: $ui::Block) -> crate::providers::bus2_ui::Block {
     use crate::providers::bus2_ui::{Block, FrameControl, Tab};
-    use v2::elastos::bus::ui::Block as Guest;
+    use $ui::Block as Guest;
     match block {
         Guest::Heading((level, spans)) => Block::Heading {
             level,
@@ -5226,9 +6350,7 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             items: items.into_iter().map(host_item).collect(),
         },
         Guest::Choice(choice) => host_choice(choice),
-        Guest::Table(t) => Block::Table(t.headers, t.rows),
-        Guest::Card(c) => Block::Card(c.title, c.body),
-        Guest::StatusBadge(b) => Block::StatusBadge(b.label, b.state),
+        $($extra)*
         Guest::Tabs(tabs) => Block::Tabs {
             tabs: tabs
                 .into_iter()
@@ -5274,8 +6396,8 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
     }
 }
 
-fn host_choice(choice: v2::elastos::bus::ui::Choice) -> Block {
-    use v2::elastos::bus::ui::ChoiceState;
+fn host_choice(choice: $ui::Choice) -> Block {
+    use $ui::ChoiceState;
     Block::Choice {
         action: choice.control.action,
         spans: choice.control.label.into_iter().map(host_span).collect(),
@@ -5291,9 +6413,9 @@ fn host_choice(choice: v2::elastos::bus::ui::Choice) -> Block {
     }
 }
 
-fn host_span(span: v2::elastos::bus::ui::Span) -> crate::providers::bus2_ui::Span {
+fn host_span(span: $ui::Span) -> crate::providers::bus2_ui::Span {
     use crate::providers::bus2_ui::Span as Host;
-    use v2::elastos::bus::ui::Span as Guest;
+    use $ui::Span as Guest;
     match span {
         Guest::Plain(text) => Host::Plain(text),
         Guest::Strong(text) => Host::Strong(text),
@@ -5302,18 +6424,18 @@ fn host_span(span: v2::elastos::bus::ui::Span) -> crate::providers::bus2_ui::Spa
     }
 }
 
-fn host_item(item: v2::elastos::bus::ui::Item) -> crate::providers::bus2_ui::Item {
+fn host_item(item: $ui::Item) -> crate::providers::bus2_ui::Item {
     use crate::providers::bus2_ui::Item as Host;
-    use v2::elastos::bus::ui::Item as Guest;
+    use $ui::Item as Guest;
     match item {
         Guest::Spans(spans) => Host::Spans(spans.into_iter().map(host_span).collect()),
         Guest::Blocks(blocks) => Host::Blocks(blocks.into_iter().map(host_nested).collect()),
     }
 }
 
-fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui::Block {
+fn host_nested(block: $ui::Nested) -> crate::providers::bus2_ui::Block {
     use crate::providers::bus2_ui::{Block, Item};
-    use v2::elastos::bus::ui::Nested as Guest;
+    use $ui::Nested as Guest;
     match block {
         Guest::Heading((level, spans)) => Block::Heading {
             level,
@@ -5357,6 +6479,21 @@ fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui
             empty: false,
         },
     }
+}
+    };
+}
+
+use v2::elastos::bus::ui as legacy_ui;
+ui_blocks!(legacy_ui,
+        legacy_ui::Block::Table(t) => Block::Table(t.headers, t.rows),
+        legacy_ui::Block::Card(c) => Block::Card(c.title, c.body),
+        legacy_ui::Block::StatusBadge(b) => Block::StatusBadge(b.label, b.state),
+);
+
+mod pinned_ui {
+    use super::modular::elastos::ui::ui;
+    use super::{Block, Choice, ComponentState, HasSelf, V2Result};
+    ui_blocks!(ui,);
 }
 
 #[cfg(test)]
@@ -5551,6 +6688,109 @@ mod tests {
         for bad in [vec![], vec![0; 64], vec![1; 63]] {
             assert!(std::panic::catch_unwind(|| assert_random_fill(&bad, 64)).is_err());
         }
+    }
+
+    fn module_guest(child: &[u8]) -> Vec<u8> {
+        let source = include_str!("../../../../tests/fixtures/components/v2-part-call.wat");
+        let bytes: String = child.iter().map(|b| format!("\\{b:02x}")).collect();
+        let source = source
+            .replace("PART-LENGTH", &child.len().to_string())
+            .replace("PART-BYTES", &bytes);
+        wat::parse_str(source).unwrap()
+    }
+
+    #[tokio::test]
+    async fn modules_guest_runs_only_pinned_helper() {
+        let wat = r#"(module (memory (export "memory") 1)
+            (func (export "alloc") (param i32) (result i32) i32.const 16)
+            (func (export "run") (param i32 i32) (result i64)
+              local.get 0 local.get 0 i32.load8_u i32.const 1 i32.add i32.store8
+              i64.const 0x1000000001) (@custom "marker" "x"))"#;
+        let helper = wat::parse_str(wat).unwrap();
+        use super::super::module_instantiate::signed;
+        let certified = signed(helper.clone(), None).root;
+        for (pin, tamper) in [(&certified, false), (&helper, false), (&helper, true)] {
+            let mut child = pin.clone();
+            if tamper {
+                *child.last_mut().unwrap() ^= 1;
+            }
+            let provider = ComponentProvider::new();
+            let bundle = signed(module_guest(&child), Some(pin));
+            let handle = load_v2_fixture(&provider, bundle.root.clone()).await;
+            let id = &handle.id;
+            provider.set_module_bundle(id, bundle).await.unwrap();
+            let _resident = provider.start_resident(&handle).await.unwrap();
+            let ending = v2_ending(&provider, &handle).await;
+            if tamper {
+                let expected = "the app ended: denied: dependency hash mismatch: helper";
+                assert!(ending.ends_with(expected), "{ending}");
+            } else {
+                assert_eq!(ending, "returned");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn modules_attach_before_start() {
+        use super::super::module_instantiate::signed;
+        use v2::elastos::bus::modules::Host;
+        let bundle = || signed(v2_variant(&[]), Some(b"abc"));
+        let b = Arc::new(bundle());
+        let p = ComponentProvider::new();
+        let id = load_v2_fixture(&p, b.root.clone()).await.id;
+        let mut state = ComponentState::new(None, id.0.clone(), None);
+        state.modules = Some((b.clone(), p.compile_slot.clone()));
+        let inputs = state.inputs().unwrap();
+        assert_eq!(inputs.root, b.root);
+        assert_eq!(inputs.trusted_creators, b.trusted_creators);
+        assert_eq!(inputs.dependencies[0].name, "helper");
+        assert_eq!(inputs.dependencies[0].bytes, b"abc");
+        let other = signed(v2_variant(&[]), None);
+        let err = p.set_module_bundle(&id, other).await.unwrap_err();
+        assert!(err.to_string().ends_with("module bundle root mismatch"));
+        let loading = (true, CapsuleStatus::Loading);
+        for (starting, status) in [loading, (false, CapsuleStatus::Running)] {
+            let mut entries = p.instances.write().await;
+            let e = entries.get_mut(&id).unwrap();
+            assert!(e.bundle.is_none());
+            e.starting = starting;
+            e.status = status;
+            drop(entries);
+            let err = p.set_module_bundle(&id, bundle()).await.unwrap_err();
+            assert!(err.to_string().ends_with("module bundle is in use"));
+        }
+    }
+
+    #[tokio::test]
+    async fn modules_require_a_bundle() {
+        use v2::elastos::bus::modules::{Host, HostWithStore};
+
+        let mut state = ComponentState::new(None, "modules-stub".into(), None);
+        assert!(
+            matches!(state.inputs(), Err(V2BusError::NotFound(s)) if s == "module bundle is missing")
+        );
+
+        let mut store = Store::new(
+            &quiet_v2_engine(),
+            ComponentState::new(None, "modules-stub".into(), None),
+        );
+        store.set_fuel(1_000_000).expect("fuel");
+        let instantiate = store
+            .run_concurrent(async |accessor| {
+                <HasSelf<ComponentState> as HostWithStore<ComponentState>>::instantiate(
+                    accessor,
+                    "helper".into(),
+                    b"module-bytes".to_vec(),
+                    b"kit2-probe".to_vec(),
+                )
+                .await
+            })
+            .await
+            .expect("the hostcall returns a bus result")
+            .expect_err("missing bundle");
+        assert!(
+            matches!(instantiate, V2BusError::Denied(s) if s == "a verified module bundle is required")
+        );
     }
 
     /// Linux counts the tasks in this directory. A missing directory is the
@@ -5765,7 +7005,7 @@ mod tests {
         let handle = provider.load_admitted(bytes, manifest).await.unwrap();
         let instances = provider.instances.read().await;
         assert!(Engine::same(
-            &instances[&handle.id].engine,
+            &instances[&handle.id].execution.local().0,
             &ComponentProvider::v2_engine().unwrap()
         ));
         drop(instances);
@@ -5775,6 +7015,132 @@ mod tests {
 
     /// Direct provider loads skip the server import check. A modular
     /// manifest with a Bus v1 binary must fail closed here, not run as v1.
+    pub(super) fn modular_manifest(pins: &[&str]) -> CapsuleManifest {
+        let (_, mut manifest) = component_fixture();
+        manifest.bus_contract = None;
+        manifest.wit_world_sha256 = None;
+        for id in pins {
+            let digest = elastos_common::wit_interface_sha256(id).unwrap();
+            manifest.wit_interfaces.insert(id.to_string(), digest);
+        }
+        manifest.validate().unwrap();
+        manifest
+    }
+
+    /// The same guest under the names of the pinned packages.
+    fn pinned_names(wat: &str) -> Vec<u8> {
+        let wat = wat
+            .replace("elastos:bus/", "elastos:core/")
+            .replace("@2.0.0", "@0.1.0");
+        wat::parse_str(wat).unwrap()
+    }
+
+    /// The guest reports what it reads. Linking the runtime interface as an
+    /// empty instance, or answering with the legacy name, fails this test.
+    #[tokio::test]
+    async fn a_pinned_guest_reads_its_own_contract_name() {
+        let guest = include_str!("../../../../tests/fixtures/components/v2-context.wat");
+        let optional_cid = "i32.const 272 call $optional";
+        assert!(guest.contains(optional_cid));
+        let with_abi = format!("i32.const 256 call $string call $pipe {optional_cid}");
+        let guest = pinned_names(&guest.replacen(optional_cid, &with_abi, 1));
+        let worker = super::app_bus::tests::joined_and(true);
+        for provider in [ComponentProvider::new(), worker] {
+            let manifest = modular_manifest(&["elastos:core@0.1"]);
+            let load = provider.load_checked(guest.clone(), manifest, false);
+            let handle = load.await.unwrap();
+            provider.start(&handle).await.unwrap();
+            provider
+                .deliver_grant_revoked(&handle.id, "context-probe")
+                .await
+                .unwrap();
+            let ending = v2_ending(&provider, &handle).await;
+            let id = &handle.id.0;
+            let expected = format!("elastos:core@0.1.0|-|{id}|{id}|");
+            assert!(ending.contains(&expected), "{ending}");
+        }
+    }
+
+    /// Dropping the grant lookup, or accepting a write grant, fails this.
+    #[test]
+    fn an_app_attaches_only_what_it_may_read() {
+        let state = ComponentState::new(None, "app".into(), None);
+        let photo = "localhost://WebSpaces/Photos/a.png".to_string();
+        let note = "localhost://WebSpaces/Notes/a.md".to_string();
+        {
+            let mut grants = state.grants.lock().unwrap();
+            grants.hold("photos", "localhost://WebSpaces/Photos/*", "read");
+            grants.hold("notes", "localhost://WebSpaces/Notes/*", "write");
+        }
+        assert!(state.may_read_attachments(&[]));
+        let photo = std::slice::from_ref(&photo);
+        assert!(state.may_read_attachments(photo));
+        assert!(!state.may_read_attachments(&[note]));
+        state.grants.lock().unwrap().revoke("photos");
+        assert!(!state.may_read_attachments(photo));
+    }
+
+    /// The generic call reaches no backend that has its own interface, in
+    /// either Bus generation and whatever grant the app holds.
+    #[test]
+    fn the_generic_call_refuses_a_backend_with_its_own_interface() {
+        let calls = Arc::new(Mutex::new(0));
+        let seen = calls.clone();
+        let hostcall: BridgeHostcall = Arc::new(move |_, _, _| {
+            *seen.lock().unwrap() += 1;
+            Err("the bridge was called".into())
+        });
+        let mut state = ComponentState::new(Some(hostcall), "app".into(), None);
+        for resource in [
+            MESSAGING_SEND_URI,
+            MESSAGING_NEXT_EVENT_URI,
+            "elastos://messaging",
+            "elastos://Messaging/inbox/send",
+            "elastos://ui/present",
+        ] {
+            let grants = state.grants.clone();
+            grants.lock().unwrap().hold("held", resource, "message");
+            let v2 = state.provider_invoke_grant(&v2::elastos::bus::types::InvokeRequest {
+                resource: resource.into(),
+                operation: "send".into(),
+                grant: Some("held".into()),
+                params: b"{}".to_vec(),
+            });
+            assert!(matches!(v2, Err(V2BusError::Denied(why)) if why == OWN_INTERFACE));
+            let v1 = elastos::bus::providers::Host::invoke(
+                &mut state,
+                elastos::bus::types::InvokeRequest {
+                    resource: resource.into(),
+                    operation: "send".into(),
+                    grant: Some("held".into()),
+                    body: b"{}".to_vec(),
+                },
+            );
+            assert!(
+                matches!(v1, Err(elastos::bus::types::BusError::Denied(why)) if why == OWN_INTERFACE)
+            );
+        }
+        assert_eq!(*calls.lock().unwrap(), 0);
+        for resource in ["elastos://object/stat", "elastos://did/get_did"] {
+            assert!(!elastos_common::localhost::has_own_interface(resource));
+        }
+    }
+
+    /// Messaging links only under its own pin.
+    #[tokio::test]
+    async fn messaging_needs_its_pin() {
+        let guest = include_str!("../../../../tests/fixtures/components/v2-resident.wat");
+        let messaging = r#"(component (import "elastos:messaging/inbox@0.1.0" (instance))"#;
+        let bytes = pinned_names(&guest.replacen("(component", messaging, 1));
+        let provider = ComponentProvider::new();
+        let core = modular_manifest(&["elastos:core@0.1"]);
+        let refused = provider.load_checked(bytes.clone(), core, false).await;
+        let expected = "component import elastos:messaging/inbox@0.1.0 is not pinned";
+        assert!(matches!(refused, Err(ElastosError::InvalidManifest(why)) if why == expected));
+        let both = modular_manifest(&["elastos:core@0.1", "elastos:messaging@0.1"]);
+        provider.load_checked(bytes, both, false).await.unwrap();
+    }
+
     #[tokio::test]
     async fn provider_refuses_modular_manifest_before_v1_load() {
         let provider = ComponentProvider::new();
@@ -5788,8 +7154,32 @@ mod tests {
         manifest.validate().unwrap();
         assert!(manifest.is_modular_bus());
         let bytes = std::fs::read(path.join(&manifest.entrypoint)).unwrap();
-        let expected =
-            "modular component capsules cannot load: this Runtime does not yet link wit_interfaces";
+        let guest = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
+            .replace("elastos:bus/", "elastos:core/")
+            .replace("@2.0.0", "@0.1.0");
+        let runtime = r#"(component (import "elastos:core/runtime@0.1.0" (instance))"#;
+        let guest = guest.replace("(component", runtime);
+        let ui = r#"(component (import "elastos:ui/ui@0.2.0" (instance))"#;
+        let extra = wat::parse_str(guest.replace("(component", ui)).unwrap();
+        let core = wat::parse_str(guest).unwrap();
+        let mut m = manifest.clone();
+        for wasm in [core, extra.clone()] {
+            let loaded = provider.load_checked(wasm, m.clone(), false).await;
+            assert!(loaded.is_ok(), "{loaded:?}");
+            let handle = loaded.unwrap();
+            let mut resident = provider.start_resident(&handle).await.unwrap();
+            provider.stop(&handle).await.unwrap();
+            assert_eq!(resident.ended().await, ActivationOutcome::Stopped);
+            let id = "elastos:ui@0.2";
+            if !m.wit_interfaces.contains_key(id) {
+                let attempt = provider.load_checked(extra.clone(), m.clone(), false).await;
+                let expected = "component import elastos:ui/ui@0.2.0 is not pinned";
+                assert!(matches!(attempt, Err(ElastosError::InvalidManifest(s)) if s == expected));
+                m.wit_interfaces
+                    .insert(id.into(), elastos_common::wit_interface_sha256(id).unwrap());
+            }
+        }
+        let expected = "component must export elastos:core/lifecycle@0.1.0";
 
         let err = provider
             .load_admitted(bytes.clone(), manifest.clone())
@@ -6035,7 +7425,7 @@ mod tests {
         let ending = v2_ending(&provider, &handle).await;
         let expected = format!("M{uri}|");
         assert!(
-            ending.contains(&format!("Denied({expected:?})")),
+            ending.ends_with(&format!("denied: {expected}")),
             "the guest did not report the launch document: {ending}"
         );
         assert_eq!(
@@ -6199,7 +7589,7 @@ mod tests {
             let expected =
                 document.map_or_else(|| "Mlater|".to_string(), |uri| format!("M{uri}|Mlater|"));
             assert!(
-                ending.ends_with(&format!("Denied({expected:?})")),
+                ending.ends_with(&format!("denied: {expected}")),
                 "guest report: {ending}"
             );
             if let Some(uri) = document {
@@ -8985,10 +10375,11 @@ mod tests {
                 .await;
             provider.start(&guest).await.unwrap();
             let ending = invoke_ending(&provider, &guest).await;
-            assert!(
-                ending.ends_with(&format!(r#"{variant}("{code}: detail")"#)),
-                "{code}: {ending}"
-            );
+            let expected = match variant {
+                "Denied" => format!("denied: {code}: detail"),
+                _ => format!(r#"{variant}("{code}: detail")"#),
+            };
+            assert!(ending.ends_with(&expected), "{code}: {ending}");
         }
     }
 
@@ -9686,10 +11077,17 @@ mod tests {
         .expect("v2 task must end within the test bound")
     }
 
+    /// The same refusal in this process and across the worker's two ends.
     async fn assert_invoke_refused_before_the_body_drains(bytes: Vec<u8>, needle: &str) {
+        let worker = super::app_bus::tests::joined_and(true);
+        for provider in [ComponentProvider::new(), worker] {
+            assert_invoke_refused_by(provider, bytes.clone(), needle).await;
+        }
+    }
+
+    async fn assert_invoke_refused_by(provider: ComponentProvider, bytes: Vec<u8>, needle: &str) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let provider = ComponentProvider::new();
         provider.set_bus_hostcall(Arc::new(move |line, _capsule, _principal| {
             seen.lock().expect("calls").push(line.to_string());
             Ok(provider_invoke_ok())
@@ -9730,6 +11128,29 @@ mod tests {
             "Invalid(\"invoke body is over the cap\")",
         )
         .await;
+    }
+
+    /// A call without a grant is refused while its body is still open. Waiting
+    /// for the body first would take the host's two seconds and hide the reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invoke_without_a_grant_is_refused_before_its_body_drains() {
+        let bytes = open_invoke_guest(OpenInvoke {
+            resource_ptr: 128,
+            resource_len: SHORT_RESOURCE.len(),
+            operation_ptr: 200,
+            operation_len: SHORT_OPERATION.len(),
+            params_ptr: INVOKE_BUFFER,
+            params_len: 8,
+        });
+        let worker = super::app_bus::tests::joined_and(true);
+        for provider in [ComponentProvider::new(), worker] {
+            let handle = load_v2_fixture(&provider, bytes.clone()).await;
+            let started = Instant::now();
+            provider.start(&handle).await.unwrap();
+            let ending = invoke_ending(&provider, &handle).await;
+            assert!(ending.contains("the grant is closed"), "{ending}");
+            assert!(started.elapsed() < V2_HOST_DEADLINE, "{ending}");
+        }
     }
 
     /// The operation alone fits in the frame. Added to the resource, it is one
@@ -12212,6 +13633,41 @@ mod tests {
         assert!(provider.instances.read().await.get(&handle.id).is_none());
     }
 
+    // The synchronous v1 guest stays on this test's disposable thread.
+    std::thread_local! {
+        pub(super) static V1_START_GATE: std::cell::OnceCell<Arc<TestGate>> =
+            const { std::cell::OnceCell::new() };
+    }
+
+    #[test]
+    fn worker_stop_inside_v1_start_skips_ready_and_run() {
+        let gate = TestGate::new();
+        let hold = gate.clone();
+        let stop = Arc::new(worker::WorkerStop::default());
+        let guest = stop.clone();
+        let bytes = lifecycle_component_bytes(true, true);
+        let thread = std::thread::spawn(move || {
+            V1_START_GATE.with(|slot| assert!(slot.set(hold).is_ok()));
+            worker::run_v1(bytes, &guest, || panic!("unexpected Ready"))
+        });
+        // The first epoch check is inside the looping start function.
+        let (entered, _) = gate
+            .enter
+            .wait_timeout_while(
+                gate.entered.lock().unwrap(),
+                Duration::from_secs(5),
+                |entered| !*entered,
+            )
+            .unwrap();
+        assert!(*entered);
+        stop.request_stop().unwrap();
+        gate.open();
+        assert_eq!(
+            thread.join().unwrap().unwrap(),
+            elastos_common::worker_load::Outcome::Stopped
+        );
+    }
+
     #[test]
     fn stop_during_start_function_publishes_stopped_outcome() {
         let engine = ComponentProvider::engine().unwrap();
@@ -12235,6 +13691,583 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("stop ends the start function");
         assert_eq!(outcome, Err(ActivationOutcome::Stopped));
+    }
+
+    #[test]
+    fn worker_exit_reserves_the_first_sequence_until_ended_freezes_the_limit() {
+        let order = ActivationOrder::default();
+        let before = order.stop_intent();
+        order.observe_process_exit();
+        let late = order.stop_intent();
+        assert!(!order.precedes_exit(late));
+        assert!(order.0.lock().unwrap().exit.is_none());
+        order.observe_process_exit();
+        order.observe_worker_end(Outcome::Limited);
+        assert_eq!(order.0.lock().unwrap().exit, Some((before + 1, true)));
+        order.observe_exit();
+        assert!(order.ended_by_runtime_limit());
+        assert!(order.precedes_exit(before) && !order.precedes_exit(late));
+    }
+
+    async fn bind_worker_order(provider: &ComponentProvider, handle: &CapsuleHandle) {
+        provider
+            .set_activation_order(&handle.id, Arc::default())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn worker_start_requires_an_activation_order_before_claim() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let order = Arc::new(ActivationOrder::default());
+        let expected = order.clone();
+        let handle = provider
+            .register_worker(
+                manifest,
+                false,
+                [0; 32],
+                move |ready, _, bound, _| async move {
+                    ready.send(()).unwrap();
+                    assert!(Arc::ptr_eq(&bound, &expected));
+                    Ok(Outcome::Returned)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            provider.start_resident(&handle).await,
+            Err(ElastosError::Compute(message)) if message == "worker activation order is missing"
+        ));
+        provider.set_activation_order(&handle.id, order).await;
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        assert_eq!(activation.ended().await, ActivationOutcome::Returned);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_worker_keeps_both_slots_and_exit_order_through_reap() {
+        let provider = ComponentProvider::new().with_resident_cap(2);
+        let local = load_v2_fixture(&provider, v2_variant(&[])).await;
+        let (entered, running) = oneshot::channel();
+        let (frozen, observed) = oneshot::channel();
+        let (reap, held) = oneshot::channel();
+        let handle = provider
+            .register_worker(
+                local.manifest.clone(),
+                false,
+                [0; 32],
+                move |ready, stop, order, _| async move {
+                    entered.send(()).unwrap();
+                    stop.await.unwrap();
+                    ready.send(()).unwrap(); // late, while Stop owns the entry
+                    order.observe_worker_end(Outcome::Limited);
+                    frozen.send(()).unwrap();
+                    held.await.unwrap();
+                    Ok(Outcome::Limited)
+                },
+            )
+            .await
+            .unwrap();
+        let order = Arc::new(ActivationOrder::default());
+        let id = &handle.id;
+        provider.set_activation_order(id, order.clone()).await;
+        let before = order.stop_intent();
+        let mut start = provider.start_resident(&handle);
+        tokio::select! { _ = &mut start => panic!("early Ready"), _ = running => () }
+        drop(start);
+        let mut a = provider.stop(&handle);
+        let mut b = provider.stop_resident(&handle);
+        tokio::select! { biased;
+            _ = &mut a => panic!("early stop"),
+            _ = &mut b => panic!("early stop"),
+            result = observed => result.unwrap(),
+        }
+        let late = order.stop_intent();
+        assert!(!order.precedes_exit(late));
+        assert!(order.ended_by_runtime_limit());
+        order.observe_exit();
+        assert!(order.ended_by_runtime_limit());
+        assert_eq!(provider.compile_slot.available_permits(), 0);
+        let status = provider.status(&handle).await.unwrap();
+        assert_eq!(status, CapsuleStatus::Stopping);
+        assert!(v2_slot(&provider.instances.read().await[id]));
+        let queued = provider
+            .register_worker(local.manifest.clone(), false, [0; 32], |_, _, _, _| async {
+                panic!("a second compile started before reap")
+            })
+            .await
+            .unwrap();
+        bind_worker_order(&provider, &queued).await;
+        let mut waiting = provider.start_resident(&queued);
+        tokio::select! { biased;
+            _ = &mut waiting => panic!("second start completed early"),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => (),
+        }
+        let (finish, hold) = oneshot::channel();
+        let third = provider
+            .register_worker(
+                local.manifest,
+                false,
+                [0; 32],
+                |ready, stop, _, _| async move {
+                    ready.send(()).unwrap();
+                    stop.await.unwrap();
+                    hold.await.unwrap();
+                    Ok(Outcome::Stopped)
+                },
+            )
+            .await
+            .unwrap();
+        bind_worker_order(&provider, &third).await;
+        let refused = provider.start_resident(&third).await.err().unwrap();
+        assert!(refused.to_string().contains("v2 resident cap"));
+        let error = tokio::time::timeout(Duration::from_secs(31), waiting)
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Compute error: Timed out waiting for the component compiler"
+        );
+        reap.send(()).unwrap();
+        a.await.unwrap();
+        b.await.unwrap();
+        assert_eq!(provider.compile_slot.available_permits(), 1);
+        assert!(provider.status(&handle).await.is_err());
+        assert!(order.ended_by_runtime_limit());
+        assert!(order.precedes_exit(before) && !order.precedes_exit(late));
+        let mut active = provider.start_resident(&third).await.unwrap();
+        provider.forget_instance(&third.id).await;
+        assert_eq!(
+            provider.status(&third).await.unwrap(),
+            CapsuleStatus::Stopping
+        );
+        finish.send(()).unwrap();
+        assert_eq!(active.ended().await, ActivationOutcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn stop_succeeds_on_a_clean_guest_trap() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let handle = provider
+            .register_worker(manifest, false, [0; 32], |ready, stop, _, _| async move {
+                ready.send(()).unwrap();
+                let _ = stop.await;
+                Ok(Outcome::Trapped)
+            })
+            .await
+            .unwrap();
+        bind_worker_order(&provider, &handle).await;
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        provider.stop(&handle).await.unwrap();
+        assert_eq!(
+            activation.ended().await,
+            ActivationOutcome::Trapped("worker guest trapped".into())
+        );
+        assert_eq!(
+            activation.outcome(),
+            Some(ActivationOutcome::Trapped("worker guest trapped".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_reports_a_lost_child() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let handle = provider
+            .register_worker(manifest, false, [0; 32], |ready, stop, _, _| async move {
+                ready.send(()).unwrap();
+                let _ = stop.await;
+                Err(DriverCause::LostChild)
+            })
+            .await
+            .unwrap();
+        bind_worker_order(&provider, &handle).await;
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        let error = provider.stop(&handle).await.unwrap_err();
+        assert_eq!(error.to_string(), "Compute error: lost child");
+        let end = ActivationOutcome::Driver(DriverCause::LostChild);
+        assert_eq!(activation.ended().await, end);
+        assert_eq!(activation.outcome(), Some(end));
+    }
+
+    #[tokio::test]
+    async fn stop_reports_an_abnormal_worker_exit() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let handle = provider
+            .register_worker(manifest, false, [0; 32], |ready, stop, _, _| async move {
+                ready.send(()).unwrap();
+                let _ = stop.await;
+                Err(DriverCause::AbnormalExit)
+            })
+            .await
+            .unwrap();
+        bind_worker_order(&provider, &handle).await;
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        let error = provider.stop(&handle).await.unwrap_err();
+        assert_eq!(error.to_string(), "Compute error: abnormal worker exit");
+        let end = ActivationOutcome::Driver(DriverCause::AbnormalExit);
+        assert_eq!(activation.ended().await, end);
+        assert_eq!(activation.outcome(), Some(end));
+    }
+
+    #[tokio::test]
+    async fn stop_reports_a_failed_driver() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let cause = DriverCause::Failed("compiler slot closed".into());
+        let handle = provider
+            .register_worker(manifest, false, [0; 32], |ready, stop, _, _| async move {
+                ready.send(()).unwrap();
+                let _ = stop.await;
+                Err(DriverCause::Failed("compiler slot closed".into()))
+            })
+            .await
+            .unwrap();
+        bind_worker_order(&provider, &handle).await;
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        let error = provider.stop(&handle).await.unwrap_err();
+        assert_eq!(error.to_string(), "Compute error: compiler slot closed");
+        let end = ActivationOutcome::Driver(cause);
+        assert_eq!(activation.ended().await, end);
+        assert_eq!(activation.outcome(), Some(end));
+    }
+
+    /// Records that its owner was dropped without being run: a launch that a
+    /// guard releases instead of driving.
+    struct LaunchProbe(Arc<AtomicBool>);
+    impl Drop for LaunchProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// A worker whose driver was never claimed must be released by `stop`, not
+    /// awaited: the unclaimed-entry guard removes the entry instead of waiting
+    /// for an activation that will never publish an outcome.
+    #[tokio::test]
+    async fn stop_before_the_first_start_drops_an_unclaimed_worker_launch() {
+        let provider = ComponentProvider::new();
+        let host_state = provider.host_state();
+        let (_, mut manifest) = component_fixture();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        let launched = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = LaunchProbe(dropped.clone());
+        let handle = provider
+            .register_worker(manifest, false, [0; 32], {
+                let launched = launched.clone();
+                move |ready, stop, _, _| {
+                    launched.store(true, Ordering::Release);
+                    async move {
+                        let _probe = probe;
+                        ready.send(()).unwrap();
+                        stop.await.unwrap();
+                        Ok(Outcome::Stopped)
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        provider
+            .testing_hold_grant(
+                &handle.id,
+                "picture",
+                "localhost://Public/picture.png",
+                "read",
+            )
+            .await;
+        assert!(host_state.guest_holds_grant(&handle.id, "picture"));
+        tokio::time::timeout(Duration::from_secs(2), provider.stop(&handle))
+            .await
+            .expect("stop returns without waiting for the unclaimed driver")
+            .expect("stop succeeds");
+        assert!(provider.status(&handle).await.is_err());
+        assert!(!launched.load(Ordering::Acquire));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dropped.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the unclaimed launch is dropped");
+        assert!(!host_state.guest_holds_grant(&handle.id, "picture"));
+    }
+
+    /// `forget_instance` before the first start releases the unclaimed worker
+    /// entry instead of leaving it parked on a claim that will never come.
+    #[tokio::test]
+    async fn forget_before_the_first_start_drops_an_unclaimed_worker_launch() {
+        let provider = ComponentProvider::new();
+        let host_state = provider.host_state();
+        let (_, mut manifest) = component_fixture();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        let launched = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = LaunchProbe(dropped.clone());
+        let handle = provider
+            .register_worker(manifest, false, [0; 32], {
+                let launched = launched.clone();
+                move |ready, stop, _, _| {
+                    launched.store(true, Ordering::Release);
+                    async move {
+                        let _probe = probe;
+                        ready.send(()).unwrap();
+                        stop.await.unwrap();
+                        Ok(Outcome::Stopped)
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        provider
+            .testing_hold_grant(
+                &handle.id,
+                "picture",
+                "localhost://Public/picture.png",
+                "read",
+            )
+            .await;
+        provider.forget_instance(&handle.id).await;
+        assert!(provider.status(&handle).await.is_err());
+        assert!(!launched.load(Ordering::Acquire));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dropped.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the unclaimed launch is dropped");
+        assert!(!host_state.guest_holds_grant(&handle.id, "picture"));
+    }
+
+    /// Dropping the provider releases an unclaimed worker (its claim is taken,
+    /// so the driver never starts) and stops a live worker (its driver sees
+    /// the stop request); both host-state guests close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_releases_an_unclaimed_and_stops_a_live_worker() {
+        let provider = ComponentProvider::new();
+        let host_state = provider.host_state();
+        let (_, mut manifest) = component_fixture();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        let unclaimed_launched = Arc::new(AtomicBool::new(false));
+        let unclaimed_dropped = Arc::new(AtomicBool::new(false));
+        let unclaimed_probe = LaunchProbe(unclaimed_dropped.clone());
+        let unclaimed = provider
+            .register_worker(manifest.clone(), false, [0; 32], {
+                let launched = unclaimed_launched.clone();
+                move |ready, stop, _, _| {
+                    launched.store(true, Ordering::Release);
+                    async move {
+                        let _probe = unclaimed_probe;
+                        ready.send(()).unwrap();
+                        stop.await.unwrap();
+                        Ok(Outcome::Stopped)
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        let live_stopped = Arc::new(AtomicBool::new(false));
+        let live = provider
+            .register_worker(manifest, false, [0; 32], {
+                let stopped = live_stopped.clone();
+                move |ready, stop, _, _| async move {
+                    ready.send(()).unwrap();
+                    stop.await.unwrap();
+                    stopped.store(true, Ordering::Release);
+                    Ok(Outcome::Stopped)
+                }
+            })
+            .await
+            .unwrap();
+        for id in [&unclaimed.id, &live.id] {
+            provider
+                .testing_hold_grant(id, "picture", "localhost://Public/picture.png", "read")
+                .await;
+            assert!(host_state.guest_holds_grant(id, "picture"));
+        }
+        bind_worker_order(&provider, &live).await;
+        provider.start_resident(&live).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(provider))
+            .await
+            .expect("drop provider");
+        assert!(!unclaimed_launched.load(Ordering::Acquire));
+        for (flag, message) in [
+            (&unclaimed_dropped, "the unclaimed launch is dropped"),
+            (&live_stopped, "the live driver sees the stop"),
+        ] {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !flag.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect(message);
+        }
+        for id in [&unclaimed.id, &live.id] {
+            assert!(!host_state.guest_holds_grant(id, "picture"));
+        }
+    }
+
+    #[tokio::test]
+    async fn start_refuses_when_the_exit_is_reserved_without_a_ready() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let (release, hold) = oneshot::channel();
+        let (entered, gate) = oneshot::channel();
+        let handle = provider
+            .register_worker(
+                manifest,
+                false,
+                [0; 32],
+                |ready, _stop, order, _| async move {
+                    order.observe_process_exit();
+                    entered.send(()).unwrap();
+                    hold.await.unwrap();
+                    drop(ready);
+                    Ok(Outcome::Returned)
+                },
+            )
+            .await
+            .unwrap();
+        bind_worker_order(&provider, &handle).await;
+        let start = provider.start_resident(&handle);
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            result = &mut start => match result {
+                Ok(_) => panic!("a start without a Ready was accepted"),
+                Err(error) => panic!("start failed before the guest returned: {error}"),
+            },
+            _ = gate => {}
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            provider.status(&handle).await.unwrap(),
+            CapsuleStatus::Loading
+        );
+        tokio::select! {
+            biased;
+            result = &mut start => match result {
+                Ok(_) => panic!("a start without a Ready was accepted"),
+                Err(error) => panic!("start failed before the guest returned: {error}"),
+            },
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        let error = match start.await {
+            Err(error) => error,
+            Ok(_) => panic!("a start without a Ready was accepted"),
+        };
+        assert!(error.to_string().contains(STOPPED_BEFORE_RUN), "{error}");
+        assert!(provider.status(&handle).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fast_returning_guest_still_completes_its_start() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let (release, hold) = oneshot::channel();
+        let handle = provider
+            .register_worker(
+                manifest,
+                false,
+                [0; 32],
+                |ready, _stop, order, _| async move {
+                    order.observe_process_exit();
+                    ready.send(()).unwrap();
+                    hold.await.unwrap();
+                    Ok(Outcome::Returned)
+                },
+            )
+            .await
+            .unwrap();
+        bind_worker_order(&provider, &handle).await;
+        let mut activation =
+            tokio::time::timeout(Duration::from_secs(2), provider.start_resident(&handle))
+                .await
+                .unwrap_or_else(|_| panic!("a fast-returning guest did not complete its start"))
+                .unwrap();
+        // The exit was reserved before Ready, so the entry is never Running.
+        assert_eq!(
+            provider.status(&handle).await.unwrap(),
+            CapsuleStatus::Loading
+        );
+        release.send(()).unwrap();
+        assert_eq!(activation.ended().await, ActivationOutcome::Returned);
+        assert!(provider.status(&handle).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_stop_preserves_a_fast_returning_worker_start() {
+        check_stop_after_worker_ready(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_stop_keeps_a_ready_worker_stopping_until_reap() {
+        check_stop_after_worker_ready(false).await;
+    }
+
+    async fn check_stop_after_worker_ready(returned_before_stop: bool) {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let (launch, launched) = oneshot::channel();
+        let (reap, held) = oneshot::channel();
+        let handle = provider
+            .register_worker(
+                manifest,
+                false,
+                [0; 32],
+                |ready, stop, order, _| async move {
+                    assert!(launch.send((ready, order)).is_ok());
+                    stop.await.unwrap();
+                    held.await.unwrap();
+                    Ok(Outcome::Returned)
+                },
+            )
+            .await
+            .unwrap();
+        bind_worker_order(&provider, &handle).await;
+        let mut start = provider.start_resident(&handle);
+        let (ready, order) = tokio::select! {
+            _ = &mut start => panic!("start completed before Ready"),
+            result = launched => result.unwrap(),
+        };
+        // On this single-thread runtime, poll Stop before yielding to the Ready receiver.
+        ready.send(()).unwrap();
+        if returned_before_stop {
+            order.observe_worker_end(Outcome::Returned);
+        }
+        let intent = order.stop_intent();
+        let mut stop = provider.stop(&handle);
+        let mut activation = tokio::select! { biased;
+            _ = &mut stop => panic!("stop completed before reap"),
+            result = tokio::time::timeout(Duration::from_secs(2), start) => result
+                .expect("Ready must complete start before reap")
+                .expect("Stop after Ready must preserve the successful start"),
+        };
+        assert_eq!(
+            provider.status(&handle).await.unwrap(),
+            CapsuleStatus::Stopping
+        );
+        assert_eq!(provider.compile_slot.available_permits(), 0);
+        if !returned_before_stop {
+            order.observe_worker_end(Outcome::Returned);
+        }
+        assert_eq!(order.precedes_exit(intent), !returned_before_stop);
+        reap.send(()).unwrap();
+        stop.await.unwrap();
+        assert_eq!(activation.ended().await, ActivationOutcome::Returned);
+        assert_eq!(provider.compile_slot.available_permits(), 1);
+        assert!(provider.status(&handle).await.is_err());
     }
 
     #[tokio::test]

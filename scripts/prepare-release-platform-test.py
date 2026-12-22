@@ -223,7 +223,8 @@ class PrepareWorkerTest(unittest.TestCase):
             r"SUPPORT_BINARY_ASSETS=\((.*?)\n\)", publisher, re.S).group(1).split()))
         external = {}
         for name in self.native:
-            capsule = self.repo / "capsules" / name
+            directory = "elastos/crates" if name == "elastos-component-worker" else "capsules"
+            capsule = self.repo / directory / name
             capsule.mkdir(parents=True)
             (capsule / "Cargo.toml").write_text(f'[package]\nname="{name}"\nversion="0.1.0"\n')
             if name not in LINUX_ONLY:
@@ -1155,6 +1156,14 @@ class PrepareWorkerTest(unittest.TestCase):
             output, result = self.prepare(platform, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((output / f"artifacts/elastos-{platform}").is_file())
+            worker = "elastos-component-worker"
+            artifact = output / "artifacts" / f"{worker}-{setup_platform}"
+            self.assertTrue(artifact.is_file(), artifact)
+            components = json.loads((output / "components.json").read_bytes())
+            info = components["external"][worker]["platforms"][setup_platform]
+            self.assertEqual(info["install_path"], f"bin/{worker}")
+            self.assertEqual(info["release_path"], artifact.name)
+            self.assertEqual(info["checksum"], "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest())
             self.assert_media_archive(output, platform, setup_platform)
             if platform == "aarch64-linux":
                 prepared = json.loads((output / "components.json").read_bytes())
