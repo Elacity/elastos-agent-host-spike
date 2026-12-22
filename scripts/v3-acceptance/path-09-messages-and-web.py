@@ -442,6 +442,18 @@ async fn answer(command: &str) -> String {
             Ok(id) => format!("sent|{id}"),
             Err(error) => refusal(error),
         },
+        // Around the messaging interface, through the call for any other service.
+        (Some("invoke"), Some(verb), Some(grant)) => {
+            let asked = elastos::core::capabilities::request(
+                format!("elastos://messaging/inbox/{verb}"), vec!["message".to_string()], "messages".to_string()).await;
+            let id = match asked { Ok(held) => held.id, Err(_) => grant.to_string() };
+            let call = elastos::core::types::InvokeRequest {
+                resource: format!("elastos://messaging/inbox/{verb}"), operation: verb.to_string(), grant: Some(id), params: b"{}".to_vec() };
+            match elastos::core::providers::invoke(call, None).await {
+                Ok(_) => "invoked".to_string(),
+                Err(error) => format!("invoke refused|{error:?}"),
+            }
+        }
         (Some("next"), _, _) => match next_event().await {
             Ok(InboxEvent::Received((id, from, body, _))) => format!("received|{id}|{from}|{body}"),
             Ok(InboxEvent::Delivered(id)) => format!("delivered|{id}"),
@@ -689,6 +701,12 @@ def messages_to_people(case):
     heard = [sender.type("next"), sender.type("next")]
     assert heard == [f"delivered|{reply[5:]}", f"read|{reply[5:]}"], f"Alice's app was not told what became of it: {heard}"
 
+    # Its own interface is the only way to messages, also for an app that may use them.
+    for verb in ("send", "next_event"):
+        reply = sender.type(f"invoke|{verb}|none")
+        assert reply.startswith("invoke refused|") and "own interface" in reply, \
+            f"an app reached messages without the messaging interface: {reply}"
+
     # Only a verified contact can be named. Every other name gets the same answer.
     device = re.search(r"DID:\s*(did:key:\S+)", bob.run("identity", "show")).group(1)
     assert device != bob_did, "the test needs a device name that differs from the person's name"
@@ -723,7 +741,7 @@ def messages_to_people(case):
     assert got.startswith("refused|timeout|"), f"a refused message reached Bob's app: {got}"
     return ("an app on one Home sends to a person and the app on their Home gets it, named by the Runtime, and the sender hears that it was delivered and taken, also when that app was closed at first; every name that "
             "is no verified contact gets the same refusal, also after a contact is removed; an app that was not allowed, "
-            "did not declare or did not pin messaging is refused, and so are one that opens its own connection, a message that is too "
+            "did not declare or did not pin messaging is refused, and so are the generic call for messages, one that opens its own connection, a message that is too "
             "large, and an attachment the app may not read")
 
 
