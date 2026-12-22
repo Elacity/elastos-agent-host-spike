@@ -1,0 +1,6 @@
+{
+  "standard_app_package_mib": 2,
+  "first_app_open_ms": 500,
+  "app_helper_memory_mib": 24,
+  "home_idle_memory_mib": 250
+}

@@ -11,7 +11,7 @@ export CI_MODEL_INPUTS="${CI_HOME}/model-inputs/inputs"
 mkdir -p "$EVIDENCE"
 # A journey can fail before it writes its first receipt.
 case "${1:-}" in
-    documents|home|home-repeat|model-repair|two-home-messages) touch "$EVIDENCE/.started" ;;
+    documents|performance|home|home-repeat|model-repair|two-home-messages) touch "$EVIDENCE/.started" ;;
 esac
 
 case "${1:-}" in
@@ -78,6 +78,12 @@ PYDOCS
         # process is the key-free worker, and no worker means no app.
         python3 scripts/component-worker-install-smoke.py -v
         ELASTOS_ACCEPTANCE_BIN="$DATA/bin" python3 scripts/app-worker-acceptance.py -v
+        ;;
+    performance)
+        # PERF-1: the four limits of elastos/perf-budgets.json on this installed release Home.
+        cargo build --locked --manifest-path elastos/Cargo.toml --release -p elastos-component-worker
+        python3 scripts/perf-gate.py "$CI_HOME" "$DATA" "$EVIDENCE/performance" \
+            --helper "${CARGO_TARGET_DIR:-elastos/target}/release/elastos-component-worker"
         ;;
     model-repair)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair
@@ -279,5 +285,5 @@ if spread["status"] == "incomplete" or any(result != "passed" for result in resu
     raise SystemExit("installed journey acceptance is incomplete")
 PY
         ;;
-    *) echo "Usage: $0 prepare|home|home-repeat|documents|app-worker|model-repair|two-home-messages|summary" >&2; exit 2 ;;
+    *) echo "Usage: $0 prepare|home|home-repeat|documents|app-worker|performance|model-repair|two-home-messages|summary" >&2; exit 2 ;;
 esac

@@ -116,6 +116,7 @@ release() {
   python3 scripts/app-worker-facts-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
   python3 scripts/ci-installed-two-home-test.py
+  python3 scripts/perf-gate-test.py
   python3 scripts/ci-download-cache-test.py
   python3 scripts/components-release-integrity-check.py --self-test
   python3 scripts/publish-platform-artifacts-test.py
