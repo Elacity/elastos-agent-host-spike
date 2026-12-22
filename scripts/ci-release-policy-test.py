@@ -5721,23 +5721,145 @@ class ModelRepairJourneyTests(unittest.TestCase):
                         closed.assert_not_called()
 
     def test_engine_pidfd_binding_rejects_process_reuse_and_closes_descriptor(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, data, _, _ = InstalledJourneyTests().fixture(Path(temp), "linux")
+            journey, owner, engine, expected, rows, identities = self.repair_engine_owner(data)
+            reads = {"engine": 0}
+
+            def identity(pid):
+                row = dict(identities[pid])
+                if pid == 103:
+                    reads["engine"] += 1
+                    if reads["engine"] <= 2:
+                        row["start_ticks"] = 70 + reads["engine"]
+                return row
+
+            with mock.patch.dict(owner.engine_running.__globals__, {
+                    "process_rows": lambda: {}, "owned_processes": lambda *_: rows,
+                    "linux_process_identity": identity, "pidfd_exited": lambda _: False,
+                    "installed_engine_artifact": lambda _: (engine, expected),
+            }), mock.patch.object(os, "pidfd_open", return_value=77, create=True), \
+                    mock.patch.object(os, "close") as closed:
+                self.assertEqual(owner.engine_running()["engine_pid"], 103)
+            closed.assert_called_with(77)
+            self.assertEqual(owner.engine_fds, {103: 77})
+
+    def repair_engine_owner(self, data):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
         owner = journey["RepairRuntime"].__new__(journey["RepairRuntime"])
-        owner.data, owner.child, owner.stop = Path("/fixture/data"), mock.Mock(pid=100), mock.Mock()
-        owner.stop.is_set.return_value = False
+        owner.data, owner.child, owner.stop = data, mock.Mock(pid=100), journey["threading"].Event()
         owner.engine_fds, owner.record = {}, {}
-        identities = [dict(pid=103, uid=os.getuid(), parent=100, start_ticks=ticks, executable="/fixture/engine", device=1, inode=1)
-                      for ticks in (71, 72)]
-        rows = {103: {"role": "llama_server", "ppid": 100}, 101: {"role": "model_provider", "ppid": 100}}
-        with mock.patch.dict(owner.engine_running.__globals__, {"process_rows": lambda: [],
-                "owned_processes": lambda *_: rows, "linux_process_identity": mock.Mock(side_effect=identities),
-                "pidfd_exited": lambda _, timeout=0: False}), \
-                mock.patch.object(os, "pidfd_open", return_value=77, create=True), \
-                mock.patch.object(os, "close") as closed:
-            with self.assertRaisesRegex(RuntimeError, "changed during pidfd binding"):
-                owner.engine_running()
-        closed.assert_called_once_with(77)
-        self.assertEqual(owner.engine_fds, {})
+        engine, expected = journey["installed_engine_artifact"](data)
+        paths = {103: engine, 101: data / "bin/model-provider"}
+        owner.provider_sha = journey["digest"](paths[101])
+        rows = {103: {"role": "llama_server", "ppid": 100},
+                101: {"role": "model_provider", "ppid": 100}}
+        identities = {pid: dict(pid=pid, parent=100, uid=os.getuid(), start_ticks=pid + 700,
+                                executable=str(path), device=1, inode=pid) for pid, path in paths.items()}
+        return journey, owner, engine, expected, rows, identities
+
+    def test_engine_running_retries_when_the_inspected_process_goes_away(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, data, _, _ = InstalledJourneyTests().fixture(Path(temp), "linux")
+            journey, owner, engine, expected, rows, identities = self.repair_engine_owner(data)
+            reads = {"engine": 0}
+
+            def identity(pid):
+                if pid == 103:
+                    reads["engine"] += 1
+                    if reads["engine"] == 1:
+                        raise FileNotFoundError("/proc/103/stat")
+                return identities[pid]
+
+            with mock.patch.dict(owner.engine_running.__globals__, {
+                    "process_rows": lambda: {}, "owned_processes": lambda *_: rows,
+                    "linux_process_identity": identity, "pidfd_exited": lambda _: False,
+                    "installed_engine_artifact": lambda _: (engine, expected),
+            }), mock.patch.object(os, "pidfd_open", return_value=77, create=True), \
+                    mock.patch.object(os, "close"):
+                self.assertEqual(owner.engine_running(), {"engine_pid": 103, "engine_start_ticks": 803,
+                                                         "runtime_owned_engine": True})
+            self.assertGreater(reads["engine"], 1)
+            self.assertEqual(owner.engine_fds, {103: 77})
+
+    def test_engine_running_retries_when_the_inspected_process_changes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, data, _, _ = InstalledJourneyTests().fixture(Path(temp), "linux")
+            journey, owner, engine, expected, rows, identities = self.repair_engine_owner(data)
+            reads = {"engine": 0}
+
+            def identity(pid):
+                row = dict(identities[pid])
+                if pid == 103:
+                    reads["engine"] += 1
+                    if reads["engine"] == 2:
+                        row["start_ticks"] = 804
+                return row
+
+            with mock.patch.dict(owner.engine_running.__globals__, {
+                    "process_rows": lambda: {}, "owned_processes": lambda *_: rows,
+                    "linux_process_identity": identity, "pidfd_exited": lambda _: False,
+                    "installed_engine_artifact": lambda _: (engine, expected),
+            }), mock.patch.object(os, "pidfd_open", return_value=77, create=True), \
+                    mock.patch.object(os, "close") as closed:
+                self.assertEqual(owner.engine_running(), {"engine_pid": 103, "engine_start_ticks": 803,
+                                                         "runtime_owned_engine": True})
+            closed.assert_called_with(77)
+            self.assertEqual(owner.engine_fds, {103: 77})
+
+    def test_engine_running_wrong_owner_file_or_digest_fails_at_once(self):
+        for fault, message in (("uid", "process ownership"), ("path", "artifact binding"),
+                               ("digest", "artifact binding")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                _, data, _, _ = InstalledJourneyTests().fixture(Path(temp), "linux")
+                journey, owner, engine, expected, rows, identities = self.repair_engine_owner(data)
+                if fault == "uid":
+                    identities[103]["uid"] += 1
+                elif fault == "path":
+                    identities[103]["executable"] = "/foreign/llama-server"
+                with mock.patch.dict(owner.engine_running.__globals__, {
+                        "process_rows": lambda: {}, "owned_processes": lambda *_: rows,
+                        "linux_process_identity": identities.__getitem__, "pidfd_exited": lambda _: False,
+                        "installed_engine_artifact": lambda _: (engine, "0" * 64 if fault == "digest" else expected),
+                }), mock.patch.object(os, "pidfd_open", return_value=77, create=True), \
+                        mock.patch.object(os, "close"), \
+                        mock.patch.object(journey["time"], "sleep", side_effect=AssertionError("retried a binding fault")):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        owner.engine_running()
+                self.assertEqual(owner.engine_fds, {})
+
+    def test_engine_running_changed_process_uses_the_existing_deadline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, data, _, _ = InstalledJourneyTests().fixture(Path(temp), "linux")
+            journey, owner, engine, expected, rows, identities = self.repair_engine_owner(data)
+            clock, reads = {"now": 0.0}, {"engine": 0}
+
+            def identity(pid):
+                row = dict(identities[pid])
+                if pid == 103:
+                    reads["engine"] += 1
+                    row["start_ticks"] = 71 if reads["engine"] % 2 else 72
+                return row
+
+            def monotonic():
+                return clock["now"]
+
+            def sleep(seconds):
+                clock["now"] += seconds
+
+            with mock.patch.dict(owner.engine_running.__globals__, {
+                    "process_rows": lambda: {}, "owned_processes": lambda *_: rows,
+                    "linux_process_identity": identity, "pidfd_exited": lambda _: False,
+                    "installed_engine_artifact": lambda _: (engine, expected),
+            }), mock.patch.object(journey["time"], "monotonic", side_effect=monotonic), \
+                    mock.patch.object(journey["time"], "sleep", side_effect=sleep), \
+                    mock.patch.object(os, "pidfd_open", return_value=77, create=True), \
+                    mock.patch.object(os, "close"):
+                with self.assertRaisesRegex(RuntimeError, "engine changed"):
+                    owner.engine_running()
+            self.assertGreaterEqual(clock["now"], 20)
+            self.assertLess(clock["now"], 20.1)
+            self.assertEqual(owner.engine_fds, {})
 
     def test_stopped_owner_cannot_launch_a_runtime_after_cleanup(self):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
@@ -6005,7 +6127,10 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     owner.stop.wait.side_effect = wait
                     owner.observe()
                     saved = writer(response)
-                    self.assertEqual(saved, {"id": 2 if fault == "replay" else 1, "status": "failed"})
+                    expected = {"id": 2 if fault == "replay" else 1, "status": "failed"}
+                    if not finite:
+                        expected["reason"] = "control_failed"
+                    self.assertEqual(saved, expected)
                     self.assertIsNotNone(owner.error)
                     self.assertEqual(owner.failure["type"], "RuntimeError")
                     if fault in non_objects:
@@ -7357,9 +7482,41 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             self.journey["private_json"](owner.control / "request.json", {"id": 1, "action": "engine_running"})
             owner.engine_running = mock.Mock(side_effect=RuntimeError("repair journey engine deadline"))
             owner.observe()
+            saved = self.journey["private_json"](owner.control / "response.json")
         self.assertEqual(owner.error, "installed_model_repair_control_failed")
         self.assertEqual(owner.record["control_failure"], {"phase": "stage_engine_running", "type": "RuntimeError",
                                                            "message": "repair journey engine deadline"})
+        self.assertEqual(saved, {"id": 1, "status": "failed", "reason": "no_engine"})
+        self.assertNotIn("/", json.dumps(saved))
+        self.assertNotIn("pid", json.dumps(saved))
+
+    def test_repair_control_failure_names_engine_changed_wrong_file_and_wrong_owner(self):
+        cases = (
+            (RuntimeError("repair journey engine changed"), "engine_changed"),
+            (RuntimeError("repair journey native artifact binding differs"), "wrong_file"),
+            (RuntimeError("repair journey native process ownership differs"), "wrong_owner"),
+            (RuntimeError("repair journey engine parent differs"), "wrong_owner"),
+            (FileNotFoundError("/proc/103/stat"), "engine_changed"),
+            (RuntimeError("repair journey Stop closure deadline"), "engine_open"),
+        )
+        for error, reason in cases:
+            with self.subTest(reason=reason, error=type(error).__name__), tempfile.TemporaryDirectory() as temp:
+                owner = self.journey["RepairRuntime"].__new__(self.journey["RepairRuntime"])
+                owner.control, owner.record = Path(temp), {"actions": []}
+                owner.home, owner.data = Path(temp), Path(temp) / "data"
+                owner.control.chmod(0o700)
+                owner.stop = mock.Mock()
+                owner.stop.wait.return_value = False
+                action = "engine_stopped" if reason == "engine_open" else "engine_running"
+                self.journey["private_json"](owner.control / "request.json", {"id": 1, "action": action})
+                setattr(owner, action, mock.Mock(side_effect=error))
+                owner.observe()
+                saved = self.journey["private_json"](owner.control / "response.json")
+                self.assertEqual(saved, {"id": 1, "status": "failed", "reason": reason})
+                text = json.dumps(saved)
+                self.assertNotIn("/proc", text)
+                self.assertNotIn("103", text)
+                self.assertNotIn(str(Path(temp)), text)
 
     def test_finite_start_requires_actual_runtime_and_every_kernel_limit(self):
         for fault in (None, "launcher_pid", "wrong_parent", "unit_max", "swap", "tasks", "tighter_parent",

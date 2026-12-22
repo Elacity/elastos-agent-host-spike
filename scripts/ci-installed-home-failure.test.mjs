@@ -108,6 +108,36 @@ test("Stop failures name the exact assertion and bounded observed values", () =>
   }
 });
 
+test("engine control failures print only a fixed reason", () => {
+  const { publicEngineControlReason, engineControlFailureLine } = journey;
+  assert.equal(typeof publicEngineControlReason, "function");
+  assert.equal(typeof engineControlFailureLine, "function");
+  for (const reason of ["no_engine", "engine_changed", "wrong_file", "wrong_owner", "engine_open", "control_failed"]) {
+    assert.equal(publicEngineControlReason(reason), reason);
+    assert.equal(engineControlFailureLine("engine_running", reason), `engine control engine_running ${reason}`);
+    assert.equal(engineControlFailureLine("engine_stopped", reason), `engine control engine_stopped ${reason}`);
+    const error = { name: "AssertionError", journeyAssertion: "engine_running_status",
+      journeyActual: "failed", journeyExpected: "passed", engineControlReason: reason };
+    assert.deepEqual(publicJourneyFailure(error, "model_stop_get_different", "stop_real_stream"), {
+      failure_stage: "model_stop_get_different", failure: "assertion_failed", failure_check: "stop_real_stream",
+      failure_assertion: "engine_running_status", observed: "failed", expected: "passed",
+      engine_control_reason: reason,
+    });
+  }
+  const secret = "home_token=fixture-secret /private/operator/home pid=103";
+  for (const reason of [secret, "", "NO_ENGINE", "no_engine ", "engine_changed\n", { reason: "no_engine" }, ["no_engine"]]) {
+    assert.equal(publicEngineControlReason(reason), "invalid");
+    assert.equal(engineControlFailureLine("engine_running", reason), "engine control engine_running invalid");
+    const failure = publicJourneyFailure({ name: "AssertionError", journeyAssertion: "engine_running_status",
+      journeyActual: "failed", journeyExpected: "passed", engineControlReason: reason },
+      "model_stop_get_different", "stop_real_stream");
+    assert.equal(failure.engine_control_reason, "invalid");
+    assert(!JSON.stringify(failure).includes("fixture-secret"));
+    assert(!JSON.stringify(failure).includes("/private/operator"));
+    assert(!JSON.stringify(failure).includes("pid=103"));
+  }
+});
+
 test("assertion observations exclude tokens, arbitrary strings, objects and inherited names", () => {
   const secret = "home_token=fixture-secret\n/private/operator/home";
   for (const actual of [secret, { token: secret }, [secret], undefined, null, Infinity, -1, 1000001]) {

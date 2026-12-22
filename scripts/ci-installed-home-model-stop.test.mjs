@@ -56,7 +56,15 @@ function fixture({ holdSettlement = false, status = "cancelled" } = {}) {
 test("Stop cancels an accepted run when visible text may already be terminal", async () => {
   const app = fixture();
   assert.equal(await stopInstalledModelRun(app), app.owner);
-  assert.deepEqual(app.calls, ["engine_running", "accepted", "observe_cancel", "click_stop", "engine_stopped", "assistant_settled"]);
+  assert.deepEqual(app.calls, ["accepted", "engine_running", "observe_cancel", "click_stop", "engine_stopped", "assistant_settled"]);
+});
+
+test("Stop does not bind the engine after the accepted run has already ended", async () => {
+  const app = fixture();
+  app.owner.run.terminal = { status: "completed" };
+  await assert.rejects(stopInstalledModelRun(app), error => error.journeyAssertion === "stop_create_terminal"
+    && error.journeyActual === true && error.journeyExpected === false);
+  assert.deepEqual(app.calls, ["accepted"]);
 });
 
 test("Stop waits for Runtime's terminal and Assistant's settled control", async () => {

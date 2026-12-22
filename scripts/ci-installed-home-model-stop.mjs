@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { assertJourneyEqual } from "./ci-installed-home-failure.mjs";
 
 export async function stopInstalledModelRun({ assistant, startTurn, resourceAction }) {
-  // Bind the warm engine from the preceding reply before starting this run.
+  // Start this answer first: Home may already have released the idle engine.
+  // Bind the live engine only after Runtime accepts a run that has not ended.
   // Text may arrive with a terminal; Runtime acceptance is the Stop trigger.
-  await resourceAction("engine_running");
   const owner = await startTurn();
   assertJourneyEqual("stop_create_terminal", Boolean(owner.run.terminal), false);
+  await resourceAction("engine_running");
   const cancelled = assistant.page().waitForResponse(response => response.url().endsWith("/api/provider/model/runs_cancel") &&
     response.request().frame() === assistant && response.request().postDataJSON()?.run_id === owner.run.run_id, { timeout: 30000 });
   cancelled.catch(() => {});
