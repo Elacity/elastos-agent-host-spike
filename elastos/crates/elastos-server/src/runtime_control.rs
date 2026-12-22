@@ -1030,8 +1030,8 @@ async fn runtime_version_from_health(api_url: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// The one place that ends a Runtime which coordinates name. While a gateway
-/// owns this Home it ends only what the gateway's records name.
+/// The one place that ends a Runtime which coordinates name, and only one that
+/// this Home's gateway has on record.
 #[cfg(unix)]
 async fn terminate_managed_chat_runtime(
     data_dir: &Path,
@@ -1040,9 +1040,9 @@ async fn terminate_managed_chat_runtime(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         gateway_children::may_end(data_dir, coords_path, coords.pid),
-        "another runtime (pid {}) answers for this Home and does not fit it. This Home did not \
-         start it, so it was left running. Stop it, then try again.",
-        coords.pid
+        "another runtime (pid {pid}) answers for this Home and does not fit it. This Home has no \
+         record of starting it, so it was left running. Stop it with `kill {pid}`, then try again.",
+        pid = coords.pid
     );
     let _ = std::fs::remove_file(coords_path);
 

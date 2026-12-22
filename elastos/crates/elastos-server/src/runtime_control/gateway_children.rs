@@ -386,18 +386,10 @@ pub(super) fn own_running(data_dir: &Path, coords_path: &Path) -> Vec<u32> {
     running
 }
 
-/// Whether Home may end the Runtime `pid` that it found through `coords_path`.
-/// The gateway's records decide. The one exception is a Home without a gateway,
-/// where none are kept: its file is absent, nobody holds the host lock, which a
-/// gateway takes before anything else, and the coordinates are one of the two
-/// files of this Home's own folder, not a path from the environment.
+/// Whether Home may end the Runtime `pid` that it found through `coords_path`:
+/// only if its gateway's records name it. Coordinates alone prove nothing. A
+/// copied Home folder, for one, still names the Runtime of the original.
 pub(super) fn may_end(data_dir: &Path, coords_path: &Path, pid: u32) -> bool {
-    let gateway = std::fs::symlink_metadata(gateway_runtime_coord_path(data_dir));
-    if gateway.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
-        let own = ["runtime-coords.json", "home-runtime-coords.json"];
-        return own.iter().any(|name| coords_path == data_dir.join(name))
-            && matches!(crate::host_lock::active_host_process(data_dir), Ok(None));
-    }
     Owner::read(data_dir).is_ok_and(|owner| recorded(&owner, coords_path).contains(&pid))
 }
 
@@ -905,23 +897,7 @@ mod tests {
         // Without a gateway there are no records, so nothing is ours.
         let mut unrecorded = start();
         assert!(own_running(data, &home).is_empty());
-        // Nor is anything of this Home kept from being replaced, as after an
-        // update. Coordinates of another Home are not this one's.
-        assert!(may_end(data, &home, unrecorded.id()));
-        let elsewhere = tempfile::tempdir().unwrap();
-        let theirs = managed_runtime_coord_path(elsewhere.path(), RUNTIME_KIND_MANAGED_HOME);
-        assert!(!may_end(data, &theirs, unrecorded.id()));
-        assert!(!may_end(
-            data,
-            &data.join("named-by-the-environment"),
-            unrecorded.id()
-        ));
-        assert!(may_end(data, &chat, unrecorded.id()));
-        // A gateway that has started and written nothing yet.
-        let host = crate::host_lock::acquire_host_process_lock(data, "gateway", "127.0.0.1:1");
         assert!(!may_end(data, &home, unrecorded.id()));
-        drop(host.unwrap());
-        assert!(may_end(data, &home, unrecorded.id()));
 
         let (published, owner) = fixture_owner(data, "records");
         let record = |coords_path: &Path| {
@@ -953,6 +929,17 @@ mod tests {
         for pid in [chatting.child.id(), reused.child.id(), unrecorded.id()] {
             assert!(!may_end(data, &home, pid));
         }
+        // A copy of this folder, records and all, is another Home.
+        let copy = tempfile::tempdir().unwrap();
+        let copied = Command::new("/bin/cp")
+            .arg("-Rp")
+            .arg(data.join("."))
+            .arg(copy.path())
+            .status();
+        assert!(copied.unwrap().success());
+        let theirs = managed_runtime_coord_path(copy.path(), RUNTIME_KIND_MANAGED_HOME);
+        assert!(Owner::read(copy.path()).is_ok());
+        assert!(!may_end(copy.path(), &theirs, leftover.child.id()));
         // A gateway file that cannot be read allows nothing.
         let gateway = gateway_runtime_coord_path(data);
         let bytes = std::fs::read(&gateway).unwrap();
@@ -1004,11 +991,9 @@ mod tests {
         kept.child.wait().unwrap();
         assert!(own_running(data, &home).is_empty());
         drop(published);
-        assert!(
-            !gateway.exists(),
-            "the gateway is gone, and its rule with it"
-        );
-        assert!(may_end(data, &home, unrecorded.id()));
+        assert!(!gateway.exists());
+        assert!(!may_end(data, &home, chatting.child.id()));
+        assert!(!may_end(data, &chat, chatting.child.id()));
         for child in [&mut chatting.child, &mut reused.child, &mut unrecorded] {
             child.kill().unwrap();
             child.wait().unwrap();
