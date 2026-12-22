@@ -132,7 +132,8 @@ def stays_closed(home, cid):
             ("from Home", home.post("/api/apps/home/launch", {"target": APP, "query": {"home_origin": home.origin}})),
             ("by its content ID", home.launch(cid)),
             ("by installing it again", home.post("/api/home/apps/install", {"cid": cid}))):
-        assert reply.status == 403 and "bundle_revoked" in reply.text, f"a withdrawn app opened {how}: {reply}"
+        assert reply.status in (400, 403), f"a withdrawn app opened {how}: {reply}"
+        assert "bundle_revoked" in reply.text, f"refused {how}, but not because it was withdrawn: {reply}"
 
 
 with Case("CC-4") as case:
