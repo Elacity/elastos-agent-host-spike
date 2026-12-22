@@ -1422,18 +1422,26 @@ async fn run_upgrade_with_restart(
                 &source.publisher_dids,
             )?;
         }
-        // Every release with signed records can open keys the owner protected
-        // with a passphrase. An older one would make new keys and lose access.
-        #[cfg(unix)]
+        // Every release with signed app records can open keys the owner protected
+        // with a Home passphrase. An older one would make new keys and lose access.
         if explicit_rollback
             && version_order == Ordering::Less
             && records
                 .as_ref()
                 .is_err_and(|error| error.is::<crate::capsule_record::UpdateRequired>())
-            && crate::auth::reads::archive_key_state(data_dir)?.is_wrapped()
         {
+            #[cfg(unix)]
+            let protected = crate::auth::reads::archive_key_state(data_dir)
+                .map_or(true, |state| state.is_wrapped());
+            #[cfg(not(unix))]
+            let protected = false;
+            let reason = if protected {
+                "That version cannot open keys protected by a Home passphrase, so your private files and wallet would not open."
+            } else {
+                "That version has no signed app records, so Home cannot check its apps."
+            };
             anyhow::bail!(
-                "Your Home stays on {installed_version}. ElastOS {version} cannot open keys protected by a Home passphrase, so your private files and wallet would not open. Nothing was changed. ({})",
+                "This Home cannot go back from {installed_version} to {version} with Undo. {reason} Nothing was changed. ({})",
                 crate::capsule_record::UpdateRequired
             );
         }
@@ -5562,10 +5570,7 @@ mod tests {
                     .unwrap()]),
                     "Capsule record is not signed by an accepted publisher",
                 ),
-                (
-                    serde_json::json!([]),
-                    &crate::capsule_record::UpdateRequired.to_string(),
-                ),
+                (serde_json::json!([]), UNDO_WITHOUT_RECORDS),
             ];
         for (records, expected) in cases {
             for check in [true, false] {
@@ -5609,11 +5614,16 @@ mod tests {
         }
     }
 
-    /// v2.0.2 does not know keys protected by a passphrase: it would make new
-    /// ones. Undo says so in plain words and changes nothing.
+    /// Undo from the fixture's 0.7.0 to its 0.6.9 without signed app records.
+    const UNDO_WITHOUT_RECORDS: &str = "This Home cannot go back from 0.7.0 to 0.6.9 with Undo. \
+        That version has no signed app records, so Home cannot check its apps. Nothing was changed. \
+        (update required: this Home's release predates signed capsule records)";
+
+    /// v2.0.2 has no signed app records and does not know keys protected by a
+    /// passphrase. Undo gives the reason that fits this Home and changes nothing.
     #[cfg(unix)]
     #[tokio::test]
-    async fn undo_to_a_release_that_cannot_open_protected_keys_is_refused_in_plain_words() {
+    async fn undo_to_a_release_without_app_records_says_why_in_plain_words() {
         for (protected, unreadable) in [(false, false), (true, false), (false, true)] {
             let (fixture, data, _binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
             let key = data.join("ElastOS/System/Auth/recovery-archive.key.enc");
@@ -5621,7 +5631,7 @@ mod tests {
             if protected {
                 std::fs::write(&key, b"{}").unwrap();
             } else if unreadable {
-                // Undo cannot tell, so it must not go on.
+                // Undo cannot tell, so it names the reason that costs more.
                 std::os::unix::fs::symlink(fixture.path(), &key).unwrap();
             }
             let before = installer::files(fixture.path(), false);
@@ -5649,15 +5659,19 @@ mod tests {
             let text = error.to_string();
             assert_eq!(
                 text.contains("cannot open keys protected by a Home passphrase"),
-                protected,
+                protected || unreadable,
                 "{text}"
             );
-            if !unreadable {
-                assert!(
-                    text.contains(&crate::capsule_record::UpdateRequired.to_string()),
-                    "{text}"
-                );
-            }
+            assert_eq!(
+                text.contains("has no signed app records"),
+                !protected && !unreadable,
+                "{text}"
+            );
+            assert!(
+                text.starts_with("This Home cannot go back from 0.7.0 to 0.6.9 with Undo.")
+                    && text.contains(&crate::capsule_record::UpdateRequired.to_string()),
+                "{text}"
+            );
             assert_eq!(installer::files(fixture.path(), false), before);
         }
     }
@@ -5754,10 +5768,7 @@ mod tests {
                 .await
                 .unwrap_err();
                 assert!(error.is::<ReleaseRefused>(), "{error:#}");
-                assert_eq!(
-                    error.to_string(),
-                    crate::capsule_record::UpdateRequired.to_string()
-                );
+                assert_eq!(error.to_string(), UNDO_WITHOUT_RECORDS);
                 assert_eq!(installer::files(fixture.path(), false), whole_tree);
             })
             .await;
@@ -5981,10 +5992,14 @@ mod tests {
                     "{error:#}"
                 );
             } else if matches!(records, "missing v2" | "no records") {
-                assert_eq!(
-                    error.to_string(),
-                    crate::capsule_record::UpdateRequired.to_string()
-                );
+                if version == "0.6.9" {
+                    assert_eq!(error.to_string(), UNDO_WITHOUT_RECORDS);
+                } else {
+                    assert_eq!(
+                        error.to_string(),
+                        crate::capsule_record::UpdateRequired.to_string()
+                    );
+                }
             } else if records == "bad v1" {
                 assert_eq!(error.to_string(), "Capsule record envelope refused");
             }
@@ -6999,10 +7014,7 @@ mod tests {
             .await
             .unwrap_err();
             assert!(error.is::<ReleaseRefused>(), "{error:#}");
-            assert_eq!(
-                error.to_string(),
-                crate::capsule_record::UpdateRequired.to_string()
-            );
+            assert_eq!(error.to_string(), UNDO_WITHOUT_RECORDS);
             assert_eq!(files(fixture.path(), false), before);
             assert!(InstallTransaction::has_pending_recovery(&binary));
         }
