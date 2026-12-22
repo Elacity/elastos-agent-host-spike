@@ -586,6 +586,14 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let root = runtime.path();
             let did = crate::server_infra::managed_tests::start_install(root);
+            // Only a fresh install moves files inside the first check. With app
+            // folders present that work waits, and no lock would be taken.
+            for name in LOCALHOST_ENCRYPTED_ROOTS {
+                let folder = root.join(name);
+                if folder.exists() {
+                    std::fs::remove_dir_all(folder).unwrap();
+                }
+            }
             let lock =
                 std::fs::File::create(root.join("identity/localhost-file-key.lock")).unwrap();
             lock.try_lock().unwrap();
