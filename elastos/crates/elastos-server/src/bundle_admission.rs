@@ -91,6 +91,8 @@ pub enum PartRefusal {
     Missing,
     NotPinned,
     OtherSigner,
+    /// The part's own record is damaged or belongs to other bytes.
+    BadRecord,
     /// The app started without a publisher this Home accepts.
     Unsigned,
     BadFile,
@@ -232,6 +234,7 @@ impl BundleRefusal {
                 PartRefusal::Missing => "bundle_part_missing",
                 PartRefusal::NotPinned => "bundle_part_not_pinned",
                 PartRefusal::OtherSigner => "bundle_part_other_signer",
+                PartRefusal::BadRecord => "bundle_part_bad_record",
                 PartRefusal::Unsigned => "bundle_part_unsigned",
                 PartRefusal::BadFile => "bundle_part_bad_file",
                 PartRefusal::TooLarge => "bundle_part_too_large",
@@ -328,6 +331,9 @@ impl fmt::Display for BundleRefusal {
                     PartRefusal::Missing => "is missing",
                     PartRefusal::NotPinned => "is not one the app's signature names",
                     PartRefusal::OtherSigner => "was signed by someone else",
+                    PartRefusal::BadRecord => {
+                        "has a signature of its own that is damaged or does not fit it"
+                    }
                     PartRefusal::Unsigned => "has no signature this Home accepts",
                     PartRefusal::BadFile => "is not a file an app can load",
                     PartRefusal::TooLarge => {
@@ -1292,6 +1298,81 @@ fn record_manifest(bytes: Option<&[u8]>) -> Result<CapsuleManifest, BundleRefusa
 /// Folder of a component bundle that holds its parts, one `<name>.wasm` each.
 pub(crate) const PARTS_FOLDER: &str = "modules/";
 
+/// What an app brings beside its program: the files of its parts folder and
+/// its `record.json`, by bundle path. A start that does not keep the walk
+/// carries these on, so that it can check and load the app's parts.
+pub(crate) type AppFiles = Vec<(String, Vec<u8>)>;
+
+pub(crate) fn app_files(bundle: &CheckedBundle) -> AppFiles {
+    let files = bundle.entries().iter();
+    files
+        .filter(|entry| entry.path.starts_with(PARTS_FOLDER) || entry.path == MODULE_RECORD_FILE)
+        .map(|entry| (entry.path.clone(), entry.content.clone()))
+        .collect()
+}
+
+/// The same files of a development folder. Such a folder holds a whole project,
+/// so nothing else in it is read. A file over its own limit is read one byte
+/// past it, which [`app_parts`] and the record check then refuse.
+pub(crate) fn development_app_files(folder: &Path) -> Result<AppFiles, BundleRefusal> {
+    use std::io::Read;
+    let read = |path: &str, limit: usize| -> std::io::Result<Vec<u8>> {
+        let file = folder.join(path);
+        if !file.symlink_metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Vec::new();
+        let limit = limit as u64 + 1;
+        std::fs::File::open(file)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let store = |error: std::io::Error| BundleRefusal::Store(error.to_string());
+    let mut files = Vec::new();
+    match read(MODULE_RECORD_FILE, elastos_module_record::MAX_RECORD_BYTES) {
+        Ok(bytes) => files.push((MODULE_RECORD_FILE.to_string(), bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(store(error)),
+    }
+    // The build refuses the same two things: a folder behind a link, and more
+    // files than an app may have parts.
+    let parts = folder.join(PARTS_FOLDER.trim_end_matches('/'));
+    match parts.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(BundleRefusal::Walk {
+                code: "bundle_walk_not_regular_file",
+                detail: "modules must be a directory without links".into(),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(error) => return Err(store(error)),
+    }
+    let mut left = elastos_module_record::MAX_DEPENDENCIES_BYTES;
+    for (count, entry) in std::fs::read_dir(parts).map_err(store)?.enumerate() {
+        if count == elastos_module_record::MAX_DEPENDENCIES {
+            let why = "too many module dependencies";
+            return Err(BundleRefusal::RecordUnparsed(why.into()));
+        }
+        let name = entry.map_err(store)?.file_name();
+        let name = name.to_string_lossy().into_owned();
+        let refused = |name: &str, why| BundleRefusal::Part {
+            name: name.to_string(),
+            why,
+        };
+        let path = format!("{PARTS_FOLDER}{name}");
+        let bytes = read(&path, elastos_module_record::MAX_DEPENDENCY_BYTES)
+            .map_err(|_| refused(&name, PartRefusal::BadFile))?;
+        left = left.checked_sub(bytes.len()).ok_or_else(|| {
+            let part = name.strip_suffix(".wasm").unwrap_or(&name);
+            refused(part, PartRefusal::TooLarge)
+        })?;
+        files.push((path, bytes));
+    }
+    Ok(files)
+}
+
 /// The parts a bundle brings, by name. Every file in the parts folder is a
 /// part, so a file that cannot be one is refused.
 pub(crate) fn app_parts<'a>(
@@ -1311,7 +1392,7 @@ pub(crate) fn app_parts<'a>(
             why,
         };
         let name = match file.strip_suffix(".wasm") {
-            Some(name) if !name.is_empty() && !name.contains('/') => name,
+            Some(name) if elastos_module_record::check_dependency_name(name).is_ok() => name,
             _ => return Err(refused(file, PartRefusal::BadFile)),
         };
         let size = bytes.len();
@@ -1366,9 +1447,10 @@ pub(crate) fn admit_module_record(
 }
 
 /// A bundle that brings parts loads them or does not start.
-pub(crate) fn refuse_unsigned_parts(bundle: &CheckedBundle) -> Option<BundleRefusal> {
-    let mut files = bundle.entries().iter();
-    let file = files.find_map(|entry| entry.path.strip_prefix(PARTS_FOLDER))?;
+pub(crate) fn refuse_unsigned_parts<'a>(
+    mut paths: impl Iterator<Item = &'a str>,
+) -> Option<BundleRefusal> {
+    let file = paths.find_map(|path| path.strip_prefix(PARTS_FOLDER))?;
     Some(BundleRefusal::Part {
         name: file.strip_suffix(".wasm").unwrap_or(file).to_string(),
         why: PartRefusal::Unsigned,
@@ -1467,10 +1549,23 @@ pub(crate) fn admit_entrypoint_records(
         match elastos_module_record::module_record_sections(bytes) {
             Ok(0) => {}
             Ok(_) => {
-                elastos_module_record::verify_signed_wasm(bytes, &[], &[signer_did])
-                    .map_err(|_| part(name, PartRefusal::OtherSigner))?;
+                let signed_by =
+                    |did: &str| elastos_module_record::verify_signed_wasm(bytes, &[], &[did]);
+                if signed_by(signer_did).is_err() {
+                    // A name in a record says nothing until its signature holds.
+                    let other = claimed_creator(bytes).filter(|did| did != signer_did);
+                    let other = other.is_some_and(|did| signed_by(&did).is_ok());
+                    return Err(match other {
+                        true => part(name, PartRefusal::OtherSigner),
+                        false => part(name, PartRefusal::BadRecord),
+                    });
+                }
             }
             Err(_) => return Err(part(name, PartRefusal::BadFile)),
+        }
+        // The rule of a run, so nobody installs an app whose part never could.
+        if elastos_compute::providers::check_part(bytes).is_err() {
+            return Err(part(name, PartRefusal::BadFile));
         }
     }
     // The record inside is the app's record, so a second one is refused even

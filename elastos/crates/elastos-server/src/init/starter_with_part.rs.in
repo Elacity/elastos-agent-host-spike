@@ -4,10 +4,11 @@
 //! A part is a small program of its own. It gets bytes and gives bytes back,
 //! and it has no files, no clock and no way to call Home.
 
-use elastos_capsule_os::{export_app, App, Bus, Document, Event, HostError};
+use elastos_capsule_os::{export_app, App, Block, Bus, Document, Event, HostError, Span};
 
 #[derive(Default)]
 struct MyApp {
+    text: String,
     answer: String,
 }
 
@@ -15,7 +16,13 @@ impl App for MyApp {
     fn screen(&self) -> Result<Document, String> {
         let mut page = Document::new();
         page.heading(1, "Starter")?;
-        page.paragraph(&self.answer)?;
+        // One text holds at most 1000 bytes, so what you wrote is a text of its own.
+        page.push(Block::Paragraph {
+            spans: vec![
+                Span::Plain(format!("{} ", self.answer)),
+                Span::Plain(self.text.clone()),
+            ],
+        })?;
         page.text_field("ask", "Send words to the part")?;
         Ok(page)
     }
@@ -24,6 +31,7 @@ impl App for MyApp {
         if let Event::TextSubmitted { text, .. } = event {
             let answer = home.run_part("words", text.as_bytes()).await?;
             self.answer = String::from_utf8_lossy(&answer).into_owned();
+            self.text = text;
         }
         Ok(())
     }
@@ -40,9 +48,11 @@ mod tests {
     #[test]
     fn a_text_goes_to_the_part_and_its_answer_is_shown() {
         let (mut app, mut home) = (MyApp::default(), FakeHost::new());
-        home.parts.insert("words".into(), b"2 words".to_vec());
-        let text = Event::text_submitted("ask".into(), "hello there".into());
+        home.parts.insert("words".into(), b"The part read 1 word:".to_vec());
+        // As much as a person can send at once.
+        let text = Event::text_submitted("ask".into(), "a".repeat(1000));
         drive(app.on_event(text, &mut home)).unwrap();
-        assert_eq!(app.answer, "2 words");
+        assert_eq!(app.answer, "The part read 1 word:");
+        app.screen().unwrap();
     }
 }

@@ -269,13 +269,16 @@ The project brings its own copy of the app library in `lib/`, so it builds
 without this repository and without a package registry entry for it. An app
 implements two functions: `screen` returns what it shows, and `on_event` gets
 what a person did. The library draws headings, texts, lists, tables, cards,
-badges, buttons, toggles, choices, tabs, questions, text fields and pictures,
-and calls Home: storage, permissions, messages, parts and the clock.
+badges, buttons, toggles, choices, tabs, questions, text fields and pictures.
+It also asks Home for a permission, reads what the permission is for, runs the
+app's parts, gives random bytes, and says who uses the app. It cannot write,
+send messages or sleep yet; the interface in `wit/` can.
 `cargo test` runs an app's own tests on your computer without Home; the starter
 has one.
 
-An app's clock starts at 0 and moves only while the app sleeps. It is not the
-time of day, and it does not show how long something took.
+An app's clock starts at 0 and moves only while the app sleeps. The library has
+no sleep yet, so `now_ms` stays at 0. It is not the time of day, and it does not
+show how long something took.
 
 `lib/VERSION` names the elastos version that the copy came from. When another
 elastos builds the app and has another library, `build` says so and still uses
@@ -384,10 +387,10 @@ and the compiler may crash there.
 
 The image has no `wasm32-unknown-unknown` library, so the CLI takes it from your
 own Rust 1.95.0 install and refuses it unless every file matches the pin. Fetch
-the image, the library and the locked crates first.
+the library and the locked crates first. If the image is missing, the build
+names the command that fetches it; run that, then build again.
 
 ```bash
-docker pull --platform=linux/amd64 "$(jq -r .builder_image tools/capsule-builder/builder-pin.json)"
 rustup toolchain install 1.95.0 --target wasm32-unknown-unknown
 cargo fetch --locked --manifest-path hello/Cargo.toml
 elastos capsule build --hermetic hello --out hello-hermetic --json
@@ -400,7 +403,9 @@ which must bring its own library. The builder uses `--vendor DIR`, then
 archives are checked. The container compiles with network access disabled.
 
 The bundle CID and Component SHA-256 should match for the same source on
-macOS and Linux x86_64. CI builds both halves live from the same commit and
+macOS and Linux x86_64. An app with parts holds a record that its developer's
+key signed, so there they match only for builds with the same key. CI does not
+compare an app with parts, or a build on ARM Linux, yet. CI builds both halves live from the same commit and
 compares them directly: Linux on every change, macOS on an Intel Mac when the
 build code, the pins, the starter app or the check changes, and every night.
 The rule that chooses when the macOS half runs may miss an input. It only saves
@@ -525,6 +530,9 @@ A Bus v2 app can bring parts: core WebAssembly modules without imports, one
 file `modules/<name>.wasm` each, up to 2 MiB a part, 8 MiB together and 32
 parts. They come from `parts/<name>/`, a crate that `build` compiles, or from
 `modules/<name>.wasm`, a file that is ready. Use one of the two for a name.
+`build` checks that Home could run each of them before it signs. When a ready
+part carries a signed record of its own, `sign` and Home check that record;
+`build` does not.
 
 ```bash
 elastos capsule build
@@ -535,9 +543,11 @@ elastos capsule sign
 `--sign-key-file <path>` names another key.
 
 The build writes a signed record into the app's program. It names each part
-and its SHA-256. Home checks it at install and at every start, and names the
-part it refuses: one that changed, is missing, is not in the record, or
-carries another publisher's record. The app reads its parts with
+and its SHA-256. Home checks it when `elastos stage-bundle` installs the app and
+at every start, and names the part it refuses: one that changed, is missing, is
+not in the record, or carries a damaged record or another publisher's. An app
+that comes with a Home release is checked at its starts; until then the
+release's own signature covers its files. The app reads its parts with
 `modules.inputs`, checks them, and runs one with `modules.instantiate`. A part
 runs on its app's fuel and memory, and ends when the app stops.
 [examples/app-parts](../examples/app-parts/src/lib.rs) is a complete app.

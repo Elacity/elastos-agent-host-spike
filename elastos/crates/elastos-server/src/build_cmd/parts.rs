@@ -42,9 +42,14 @@ pub(super) fn names(dir: &Path) -> Result<Vec<String>> {
 
 /// The compiled part, by the rule Home applies when it runs one.
 pub(super) fn check(core: Core) -> Result<Vec<u8>> {
-    elastos_compute::providers::check_part(&core.wasm).map_err(anyhow::Error::msg)?;
+    check_module(&core.wasm)?;
     modules::scan_forbidden_host_paths(&core.wasm, &core.forbidden_paths)?;
     Ok(core.wasm)
+}
+
+/// The rule Home applies when it runs a part.
+pub(super) fn check_module(wasm: &[u8]) -> Result<()> {
+    elastos_compute::providers::check_part(wasm).map_err(anyhow::Error::msg)
 }
 
 /// This person's publisher key, made at first use, for the app's record.

@@ -8,7 +8,7 @@ fn answer(input: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(input);
     let words = text.split_whitespace().count();
     let ending = if words == 1 { "" } else { "s" };
-    format!("The part read {words} word{ending}: {text}").into_bytes()
+    format!("The part read {words} word{ending}:").into_bytes()
 }
 
 /// Room for the input, `len` bytes.
@@ -33,6 +33,6 @@ mod tests {
     #[test]
     fn it_counts_words() {
         let answer = super::answer(b"hello there");
-        assert_eq!(answer, b"The part read 2 words: hello there");
+        assert_eq!(answer, b"The part read 2 words:");
     }
 }

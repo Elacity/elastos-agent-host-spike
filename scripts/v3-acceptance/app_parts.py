@@ -21,7 +21,7 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("V3_TREE") or Path(__file__).resolve().parents[2])  # as in v3home.py
 PART = "modules/greeting.wasm"
 REFUSED = 'the app\'s part "greeting" '
 
@@ -154,6 +154,24 @@ def named(answer, words):
     assert "Denied(" not in text and "Err(" not in text, text
 
 
+def not_signed(home, folder):
+    """Why `sign-bundle` does not sign this app. It leaves no signature behind."""
+    out = folder.parent / "bundle.sig.json"
+    out.unlink(missing_ok=True)
+    code, _, why = home.command("sign-bundle", folder, "--out", out)
+    assert code != 0 and not out.exists(), "an app that Home refuses was signed"
+    return why
+
+
+def sign_by_hand(home, folder, key):
+    """A right signature over the wrong app, as somebody with a tool of their own could make: (cid, signature file)."""
+    cid = json.loads(home.run("stage-bundle", folder))["cid"]  # without a signature it only names the folder
+    made = json.loads(home.run("sign-payload", "--domain", "elastos.capsule.bundle.v1", "--key", key, stdin=cid.encode()))
+    out = folder.parent / "bundle.sig.json"
+    out.write_text(json.dumps(dict(made, schema="elastos.capsule.bundle-signature/v1", cid=cid)))
+    return cid, out
+
+
 def prove(home, proven):
     """The whole journey in a Home that is running and has an owner."""
     key = re.search(r"^publisher key: (.+)$", home.run("keys", "publisher"), re.M).group(1)
@@ -173,9 +191,7 @@ def prove(home, proven):
         assert not accepted, f"installed although its part {words}"
         named(why, words)
         # The publisher cannot sign over it either: the app's own record still pins the part.
-        accepted, why = home.install_app(folder)
-        assert not accepted, f"signed again and installed although its part {words}"
-        named(why, words)
+        named(not_signed(home, folder), words)
 
     # A part another publisher signed, pinned and shipped by this one.
     stranger = home.folder / "stranger.key"
@@ -183,7 +199,9 @@ def prove(home, proven):
     stranger.chmod(0o600)
     lent = make_project(home, "lent")
     sign_part(home, lent / PART, stranger)
-    accepted, why = home.install_app(build(home, lent, key))
+    lent = build(home, lent, key)
+    named(not_signed(home, lent), "was signed by someone else")
+    accepted, why = home.stage(lent, sign_by_hand(home, lent, key)[1])
     assert not accepted, "an app with a part signed by someone else was installed"
     named(why, "was signed by someone else")
 
@@ -195,13 +213,15 @@ def prove(home, proven):
     begin = data.rindex(b'"signature":"') + len(b'"signature":"')
     program.chmod(0o644)
     program.write_bytes(data[:begin] + b"0" * 128 + data[begin + 128:])
-    signed_again, proof = home.sign(forged)
-    assert signed_again["cid"] != signed["cid"], "the forged app kept its name"
+    why = not_signed(home, forged)
+    assert "does not verify" in why, f"signing refused the forged app for another reason: {why}"
+    forged_cid, proof = sign_by_hand(home, forged, key)
+    assert forged_cid != signed["cid"], "the forged app kept its name"
     accepted, why = home.stage(forged, proof)
     assert not accepted, "an app with a false signature in its own record was installed"
     assert "bundle_record_unparsed: bad signature in elastos.module.v1" in why, why
     store = home.data / "capsules/by-cid"
-    left = [path.name for path in store.glob(signed_again["cid"] + "*")]
+    left = [path.name for path in store.glob(forged_cid + "*")]
     assert not left, f"a refused app left files behind: {left}"
 
     # The signed app installs, opens, and shows what its part answered.
@@ -262,7 +282,9 @@ def prove(home, proven):
     (slot / PART).write_bytes(saved)
     again = home.launch(cid)
     assert again.status == 200, f"the repaired app does not start: {again}"
-    home.frame(again.json["id"], "The part read:")
+    assert again.json["id"] != app, "Home showed the app that was already open instead of starting it again"
+    home.frame(again.json["id"], "The part read: hello")
+    ask(home, again.json["id"], "after the repair")
     assert home.get("/healthz").status == 200, "Home stopped answering"
     proven("an app ran its signed part and showed long and foreign text; the check inside the app refused wrong files "
            "by itself; a changed, a missing and a stranger's part were refused by name; a false signature in the app's "

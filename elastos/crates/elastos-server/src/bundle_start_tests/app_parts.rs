@@ -112,10 +112,10 @@ async fn start_resident(home: &Home, cid: &str) -> Result<String, BundleRefusal>
 
 /// Wait until the app shows its part's answer to "hello", then stop it.
 #[cfg(unix)]
-async fn shows_the_answer(home: &Home, id: &str, label: &str) {
+async fn shows_the_answer(home: &Home, id: &str, who: &str, label: &str) {
     let state = home.runtime.host_state();
     for _ in 0..1000 {
-        let shown = crate::component::v2_frame_answer(state.as_ref(), PERSON, id).await;
+        let shown = crate::component::v2_frame_answer(state.as_ref(), who, id).await;
         let shown = String::from_utf8(shown.unwrap()).unwrap();
         // `part` answers with the first letter, one higher.
         if shown.contains(r#""text":"i""#) {
@@ -148,7 +148,7 @@ async fn an_app_runs_its_signed_part_from_the_store_and_from_its_folder() {
         let cid = bundle_cid(&folder).unwrap();
         plant(&home.data(), &folder, &cid, &publisher);
         let by_cid = start_resident(&home, &cid).await.unwrap();
-        shows_the_answer(&home, &by_cid, &format!("{label} by CID")).await;
+        shows_the_answer(&home, &by_cid, PERSON, &format!("{label} by CID")).await;
 
         sign_folder(&folder, &publisher);
         // A folder start looks in the store beside this Home's settings.
@@ -159,7 +159,118 @@ async fn an_app_runs_its_signed_part_from_the_store_and_from_its_folder() {
             .runtime
             .run_local_with_principal(&folder, Vec::new(), person);
         let by_folder = started.await.unwrap().id.0;
-        shows_the_answer(&home, &by_folder, &format!("{label} by folder")).await;
+        shows_the_answer(&home, &by_folder, PERSON, &format!("{label} by folder")).await;
+    }
+}
+
+/// A development Home keeps no walk of the folder. It still gives a signed app
+/// its parts, and refuses parts that nobody signed instead of leaving them out.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_development_home_gives_a_signed_app_its_part() {
+    let publisher = key(65);
+    let home = Home::trusting(&[]).await;
+    home.admit(&[&publisher], true).await;
+    let helper = part("a");
+    let component = loader_app(&helper, &publisher);
+    let folder = app(&home, "dev", &component, &[("greeting.wasm", &helper)]);
+    // A development folder is a whole project. What else it holds, here more
+    // than a bundle may have, is not read.
+    fs::create_dir(folder.join("target")).unwrap();
+    let other = fs::File::create(folder.join("target/build")).unwrap();
+    other
+        .set_len(BUNDLE_WALK_BUDGET.max_total_bytes + 1)
+        .unwrap();
+    let start = || {
+        let person = Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+        home.runtime
+            .run_local_with_principal(&folder, Vec::new(), person)
+    };
+    let said = start().await.unwrap_err().to_string();
+    let unsigned = "the app's part \"greeting\" has no signature this Home accepts";
+    assert!(said.ends_with(unsigned), "{said}");
+    sign_folder(&folder, &publisher);
+    let id = start().await.unwrap().id.0;
+    shows_the_answer(&home, &id, PERSON, "development").await;
+    fs::write(folder.join("modules/greeting.wasm"), part("b")).unwrap();
+    let said = start().await.unwrap_err().to_string();
+    let changed = "the app's part \"greeting\" was changed after the app was signed";
+    assert!(said.ends_with(changed), "{said}");
+    // As many files as an app may have parts are looked at, and not one more.
+    let most = elastos_module_record::MAX_DEPENDENCIES;
+    for (count, words) in [
+        (
+            most,
+            "\" is empty or too large; one part may have 2 MiB and all parts 8 MiB",
+        ),
+        (most + 1, "too many module dependencies"),
+    ] {
+        fs::remove_dir_all(folder.join("modules")).unwrap();
+        fs::create_dir(folder.join("modules")).unwrap();
+        for index in 0..count {
+            fs::write(folder.join(format!("modules/m{index}.wasm")), []).unwrap();
+        }
+        let said = start().await.unwrap_err().to_string();
+        assert!(said.ends_with(words), "{count}: {said}");
+    }
+    // The right part behind a link to its folder is refused.
+    fs::rename(folder.join("modules"), folder.join("old")).unwrap();
+    fs::create_dir(folder.join("elsewhere")).unwrap();
+    fs::write(folder.join("elsewhere/greeting.wasm"), &helper).unwrap();
+    std::os::unix::fs::symlink("elsewhere", folder.join("modules")).unwrap();
+    let said = start().await.unwrap_err().to_string();
+    assert!(
+        said.ends_with("modules must be a directory without links"),
+        "{said}"
+    );
+}
+
+/// The launch of a stored agent loads what its admission walked. The app gets
+/// its part from that walk, not from the folder, which is empty by then.
+#[cfg(all(unix, feature = "prototype-agents"))]
+#[tokio::test]
+async fn an_admitted_agent_gets_its_part_from_the_walk() {
+    use crate::agents::tests::{home_with_agents, OWNER_ID};
+    let publisher = key(66);
+    let home = Home::trusting(&[&publisher]).await;
+    let helper = part("a");
+    let component = loader_app(&helper, &publisher);
+    for brought in [true, false] {
+        let files = [("greeting.wasm", helper.as_slice())];
+        let files = &files[..usize::from(brought)];
+        let folder = app(&home, &format!("agent-{brought}"), &component, files);
+        let file = folder.join("capsule.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        manifest["name"] = crate::agent_admission::tests::AGENT_HOST.into();
+        manifest["agent"] = serde_json::json!({"kind": "agent"});
+        fs::write(&file, manifest.to_string()).unwrap();
+        sign_folder(&folder, &publisher);
+        let cid = bundle_cid(&folder).unwrap();
+        let (agents_home, agents) = home_with_agents(1, &cid);
+        let data = agents_home.path();
+        let walked = crate::agent_admission::walk_launch(&folder).unwrap();
+        fs::remove_dir_all(folder.join("modules")).unwrap();
+        let admission = crate::agent_admission::admit_launch(
+            data,
+            data,
+            Some(OWNER_ID),
+            Some(&agents[0]),
+            walked,
+        );
+        let admission = admission.unwrap().unwrap();
+        let started = home
+            .runtime
+            .run_local_admitted(&folder, Vec::new(), admission)
+            .await;
+        if brought {
+            let id = started.unwrap().0.id.0;
+            shows_the_answer(&home, &id, &agents[0], "agent").await;
+        } else {
+            let said = started.unwrap_err().to_string();
+            let missing = "the app's part \"greeting\" is missing";
+            assert!(said.ends_with(missing), "{said}");
+        }
     }
 }
 
@@ -175,8 +286,18 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
     let mut changed = helper.clone();
     *changed.last_mut().unwrap() ^= 1;
     let theirs = recorded(helper.clone(), "helper", &[], &stranger);
+    // A record with one digit of its signature changed: the publisher's own,
+    // and one that names a stranger who did not sign it.
+    let [damaged, damaged_theirs] = [&publisher, &stranger].map(|key| {
+        let mut part = recorded(helper.clone(), "helper", &[], key);
+        let digit = part.len() - 3;
+        part[digit] = if part[digit] == b'0' { b'1' } else { b'0' };
+        part
+    });
     let component = caller(&helper, &publisher);
     let pins_theirs = caller(&theirs, &publisher);
+    let pins_damaged = caller(&damaged, &publisher);
+    let pins_damaged_theirs = caller(&damaged_theirs, &publisher);
     let good = app(&home, "good", &component, &[("helper.wasm", &helper)]);
     let good_cid = bundle_cid(&good).unwrap();
     type Row<'a> = (
@@ -187,7 +308,8 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
         PartRefusal,
         &'a str,
     );
-    let rows: [Row<'_>; 6] = [
+    let bad_record = "bundle_part_bad_record: the app's part \"helper\" has a signature of its own that is damaged or does not fit it";
+    let rows: [Row<'_>; 9] = [
         (
             "changed",
             &component,
@@ -227,6 +349,30 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
             "helper",
             PartRefusal::OtherSigner,
             "bundle_part_other_signer: the app's part \"helper\" was signed by someone else",
+        ),
+        (
+            "damaged",
+            &pins_damaged,
+            vec![("helper.wasm", &damaged)],
+            "helper",
+            PartRefusal::BadRecord,
+            bad_record,
+        ),
+        (
+            "damaged-stranger",
+            &pins_damaged_theirs,
+            vec![("helper.wasm", &damaged_theirs)],
+            "helper",
+            PartRefusal::BadRecord,
+            bad_record,
+        ),
+        (
+            "bad-name",
+            &component,
+            vec![("extra copy.wasm", &helper), ("helper.wasm", &helper)],
+            "extra copy.wasm",
+            PartRefusal::BadFile,
+            "bundle_part_bad_file: the app's part \"extra copy.wasm\" is not a file an app can load",
         ),
         (
             "not-a-part",
