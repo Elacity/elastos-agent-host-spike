@@ -702,6 +702,13 @@ fn read_capped(file: File, limit: u64, bound: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Observe the actual digest reads for the Marketplace fixture, across blocking workers.
+#[cfg(all(test, unix))]
+pub(crate) static MARKETPLACE_DIGESTS: std::sync::OnceLock<(
+    PathBuf,
+    std::sync::atomic::AtomicUsize,
+)> = std::sync::OnceLock::new();
+
 pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
     let mut file = open_regular(path, false)?;
     let before = file.metadata()?;
@@ -719,6 +726,12 @@ pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
         before.len() == after.len() && before.modified()? == after.modified()?,
         "Installed artifact changed during admission"
     );
+    #[cfg(all(test, unix))]
+    if let Some((watched, reads)) = MARKETPLACE_DIGESTS.get() {
+        if path == watched {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     Ok((hex::encode(digest.finalize()), after.len()))
 }
 

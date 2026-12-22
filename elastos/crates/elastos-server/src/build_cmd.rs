@@ -9,15 +9,42 @@ use elastos_common::{
 use sha2::{Digest, Sha256};
 
 mod encode;
+mod hermetic;
+mod source_digest;
 
 const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
 const TARGET: &str = "wasm32-unknown-unknown";
 
+#[derive(clap::Args, Default)]
 pub struct BuildOptions {
+    /// Capsule directory
+    #[arg(default_value = ".")]
     pub dir: PathBuf,
+
+    /// Use a new directory outside the capsule or the default <DIR>/dist/bundle
+    #[arg(long)]
     pub out: Option<PathBuf>,
+
+    /// Print bundle_cid, bundle_dir and component_sha256 as JSON
+    #[arg(long)]
     pub json: bool,
+
+    /// Build offline with a pinned linux/amd64 image in Docker or Podman
+    #[arg(long)]
+    pub hermetic: bool,
+
+    /// Vendored dependencies for the offline build (default <DIR>/vendor)
+    #[arg(long, requires = "hermetic", value_name = "DIR")]
+    pub vendor: Option<PathBuf>,
+
+    #[arg(
+        long,
+        requires = "hermetic",
+        hide = true,
+        value_name = "REF@sha256:DIGEST"
+    )]
+    pub builder_image: Option<hermetic::BuilderImage>,
 }
 
 pub fn run(dir: PathBuf) -> anyhow::Result<()> {
@@ -36,6 +63,17 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
 }
 
 pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
+    let image = if options.hermetic {
+        let image = hermetic::builder_image(options.builder_image)?;
+        anyhow::ensure!(
+            !is_symlink(directory_for_nofollow(&options.dir))?,
+            "capsule directory is a symlink"
+        );
+        Some(image)
+    } else {
+        None
+    };
+    let builder = image.as_ref().map(hermetic::BuilderImage::receipt);
     let dir = options.dir.canonicalize()?;
     let out = options.out.unwrap_or_else(|| dir.join("dist/bundle"));
     if options.json && out.to_str().is_none() {
@@ -46,14 +84,41 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     checked_bundle_path(&dir, &out)?;
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
-    let component = build_component(&dir)?;
-    let cid = assemble_clean_bundle(&dir, &manifest, &bytes, &component, &out)?;
+    let entry = Path::new(&manifest.entrypoint);
+    let scratch;
+    let (component, inputs) = if let Some(image) = image {
+        scratch = tempfile::tempdir()?;
+        let root = scratch.path().canonicalize()?;
+        anyhow::ensure!(
+            !root.starts_with(&dir),
+            "the build directory must stay outside the capsule"
+        );
+        let workspace = root.join("workspace");
+        hermetic::stage_hermetic_source(&dir, &workspace, entry)?;
+        anyhow::ensure!(
+            checked_entry(&workspace)?.1 == bytes,
+            "capsule.json changed during staging"
+        );
+        check_wit(&workspace)?;
+        let component =
+            hermetic::run_hermetic_cargo(&dir, &root, options.vendor.as_deref(), image)?;
+        (component, workspace)
+    } else {
+        (build_component(&dir)?, dir.clone())
+    };
+    let cid = assemble_clean_bundle(&dir, &inputs, &manifest, &bytes, &component, &out)?;
     if options.json {
-        let receipt = serde_json::json!({
+        let mut receipt = serde_json::json!({
             "bundle_cid": cid,
             "bundle_dir": out,
             "component_sha256": hex::encode(Sha256::digest(&component)),
         });
+        // Report the builder this build used, so a check need not trust a checkout.
+        if let Some((image, library)) = builder {
+            receipt["builder_image"] = image.into();
+            receipt["wasm_std_tree_sha256"] = library.into();
+            receipt["builder_source_sha256"] = source_digest::builder_source_sha256().into();
+        }
         println!("{receipt}");
     } else {
         println!("bundle_cid: {cid}\nbundle_dir: {}", out.display());
@@ -61,7 +126,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
+fn check_wit(dir: &Path) -> anyhow::Result<()> {
     // One byte past the embedded contract is enough to tell a longer file
     // from a match, and the read stops there.
     // A missing file is a contract mismatch. Permission errors and other I/O
@@ -74,6 +139,11 @@ fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
             anyhow::bail!("{WIT_FILE} does not match the embedded Bus v2 WIT");
         }
     }
+    Ok(())
+}
+
+fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
+    check_wit(dir)?;
     let cdylib = one_cdylib(dir)?;
     let scratch = tempfile::tempdir()?;
     let target_dir = scratch.path().canonicalize()?;
@@ -105,8 +175,15 @@ fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
         .join(format!("{cdylib}.wasm"));
     let core = std::fs::read(&core_path)
         .map_err(|_| anyhow::anyhow!("missing built core module {}", core_path.display()))?;
-    let component = encode::componentize_core(&core, Some(ELASTOS_BUS_V2_CONTRACT))?;
-    scan_forbidden_host_paths(&component, &remaps.forbidden_paths)?;
+    encode_and_scan(&core, &remaps.forbidden_paths)
+}
+
+fn encode_and_scan(core: &[u8], forbidden: &[String]) -> anyhow::Result<Vec<u8>> {
+    let component = encode::componentize_core(core, Some(ELASTOS_BUS_V2_CONTRACT))?;
+    // The Runtime's own check, so a build never reports a component that Home would refuse.
+    elastos_server::validate_component_imports_for_contract(&component, ELASTOS_BUS_V2_CONTRACT)
+        .map_err(anyhow::Error::msg)?;
+    scan_forbidden_host_paths(&component, forbidden)?;
     Ok(component)
 }
 
@@ -252,6 +329,7 @@ fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
 
 fn assemble_clean_bundle(
     dir: &Path,
+    inputs: &Path,
     manifest: &CapsuleManifest,
     manifest_bytes: &[u8],
     component_bytes: &[u8],
@@ -276,7 +354,7 @@ fn assemble_clean_bundle(
     if let Some(icon) = &manifest.icon {
         for size in [32, 64, 128, 256] {
             let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
-            let file = bundle_file(dir, &path, false)
+            let file = bundle_file(inputs, &path, false)
                 .with_context(|| format!("cannot open icon {}", path.display()))?;
             let meta = file.metadata()?;
             anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
@@ -546,6 +624,12 @@ fn write_without_following(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+// A trailing slash or "/." would make the OS follow the final directory link.
+// Trim those suffixes without resolving links or collapsing "..".
+fn directory_for_nofollow(path: &Path) -> &Path {
+    path.components().as_path()
+}
+
 fn is_symlink(path: &Path) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(meta.file_type().is_symlink()),
@@ -663,24 +747,26 @@ fn cargo(dir: &Path) -> Command {
             command.env(key, value);
         }
     }
-    command.envs([
-        ("RUSTUP_AUTO_INSTALL", "0"),
-        ("RUSTC_WRAPPER", ""),
-        ("RUSTC_WORKSPACE_WRAPPER", ""),
-        ("CARGO_INCREMENTAL", "0"),
-        ("SOURCE_DATE_EPOCH", "0"),
-        ("TZ", "UTC"),
-        ("LC_ALL", "C"),
-        ("LANG", "C"),
-        ("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s"),
-        ("CARGO_PROFILE_RELEASE_LTO", "true"),
-        ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1"),
-        ("CARGO_PROFILE_RELEASE_PANIC", "abort"),
-        ("CARGO_PROFILE_RELEASE_STRIP", "true"),
-        ("CARGO_PROFILE_RELEASE_DEBUG", "0"),
-    ]);
+    command.envs(BUILD_ENV.iter().copied());
     command
 }
+
+const BUILD_ENV: &[(&str, &str)] = &[
+    ("RUSTUP_AUTO_INSTALL", "0"),
+    ("RUSTC_WRAPPER", ""),
+    ("RUSTC_WORKSPACE_WRAPPER", ""),
+    ("CARGO_INCREMENTAL", "0"),
+    ("SOURCE_DATE_EPOCH", "0"),
+    ("TZ", "UTC"),
+    ("LC_ALL", "C"),
+    ("LANG", "C"),
+    ("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s"),
+    ("CARGO_PROFILE_RELEASE_LTO", "true"),
+    ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1"),
+    ("CARGO_PROFILE_RELEASE_PANIC", "abort"),
+    ("CARGO_PROFILE_RELEASE_STRIP", "true"),
+    ("CARGO_PROFILE_RELEASE_DEBUG", "0"),
+];
 
 #[derive(Debug)]
 struct Remaps {
@@ -1247,6 +1333,7 @@ pub fn cabi_realloc(_: i32, _: i32, _: i32, _: i32) -> i32 { 0 }
                         dir: dir.to_owned(),
                         out: Some(out.clone()),
                         json: true,
+                        ..Default::default()
                     })
                     .unwrap();
                     (
@@ -1355,6 +1442,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                         dir,
                         out: Some(out.clone()),
                         json: true,
+                        ..Default::default()
                     });
                     assert!(
                         matches!(&result, Err(e) if e.to_string().contains("unremapped host path")),
@@ -1365,6 +1453,394 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
             },
         );
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hermetic_build_drives_pinned_offline_container_and_emits_clean_bundle_cid() {
+        use clap::Parser;
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        const CHILD: &str = "ELASTOS_TEST_HERMETIC_BUILD";
+        const EXPECT_ERROR: &str = "ELASTOS_TEST_HERMETIC_INPUT_ERROR";
+        if let Ok(image) = std::env::var(CHILD) {
+            // 077 hides a missing chmod: config must still be 0755/0644.
+            let _previous = nix::sys::stat::umask(
+                nix::sys::stat::Mode::S_IRWXG | nix::sys::stat::Mode::S_IRWXO,
+            );
+            let mut args = vec![
+                "elastos",
+                "capsule",
+                "build",
+                "--hermetic",
+                "hello",
+                "--out",
+                "out",
+                "--json",
+            ];
+            if !image.is_empty() {
+                args.extend(["--builder-image", &image]);
+            }
+            if Path::new("deps").exists() {
+                args.extend(["--vendor", "deps"]);
+            }
+            let cli = crate::Cli::try_parse_from(args).unwrap();
+            let Some(crate::Commands::Capsule {
+                command: Some(crate::CapsuleSubcommand::Build(options)),
+                ..
+            }) = cli.command
+            else {
+                panic!("expected capsule build")
+            };
+            println!();
+            let result = super::run_with_options(options);
+            if let Ok(expected) = std::env::var(EXPECT_ERROR) {
+                assert_eq!(result.unwrap_err().to_string(), expected);
+            } else {
+                result.unwrap();
+            }
+            return;
+        }
+
+        let _guard = build_lock();
+        let (temp, project) = generated();
+        let root = temp.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        let out = root.join("out");
+        let image = format!("registry:5000/builder@sha256:{}", "a".repeat(64));
+        for dir in [
+            "bin",
+            "deps",
+            "cargo-home",
+            "scan-tmp",
+            "home",
+            "hello/target",
+            "hello/dist",
+            "hello/.git",
+        ] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        for name in [".DS_Store", "hello.component.wasm", "Cargo.lock"] {
+            fs::write(project.join(name), "stale").unwrap();
+        }
+        fs::set_permissions(
+            project.join("src/lib.rs"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::write(root.join("core.wasm"), bus_v2_core()).unwrap();
+        fs::write(root.join("deps/vendor-marker"), "vendored").unwrap();
+        for tool in ["cargo", "rustc"] {
+            let trap = bin.join(tool);
+            fs::write(
+                &trap,
+                r#"#!/bin/sh
+: > "$0.called"
+exit 1
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&trap, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let docker = bin.join("docker");
+        fs::write(&docker, FAKE_DOCKER).unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        let invoke_with = |pin: &str, extra: &[(&str, &str)]| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--exact")
+                .arg("build_cmd::tests::hermetic_build_drives_pinned_offline_container_and_emits_clean_bundle_cid")
+                .arg("--nocapture")
+                .env(CHILD, pin)
+                .env("PATH", &bin)
+                .env("CARGO_HOME", "./cargo-home")
+                .env("TMPDIR", root.join("scan-tmp"))
+                .env("HOME", root.join("home"))
+                .env_remove("RUSTUP_HOME")
+                .env_remove(EXPECT_ERROR)
+                .env_remove("PYTHONOPTIMIZE")
+                .current_dir(&root);
+            for (key, value) in extra {
+                command.env(key, value);
+            }
+            let result = command.output().unwrap();
+            assert!(!bin.join("cargo.called").exists());
+            assert!(!bin.join("rustc.called").exists());
+            result
+        };
+        let invoke = |pin: &str| invoke_with(pin, &[]);
+        let refuse = |pin: &str, reason: &str| {
+            let result = invoke(pin);
+            assert!(
+                !result.status.success()
+                    && String::from_utf8_lossy(&result.stderr).contains(reason),
+                "{result:?}"
+            );
+            assert!(!out.exists());
+        };
+        let called = root.join("runtime.called");
+        let missing_input = |expected: &str| {
+            let result = invoke_with(&image, &[(EXPECT_ERROR, expected)]);
+            assert!(
+                !called.try_exists().unwrap(),
+                "runtime called for {expected}"
+            );
+            assert!(result.status.success(), "{result:?}");
+            assert!(!out.exists());
+        };
+        let result = invoke_with(&image, &[("CARGO_HOME", ".")]);
+        assert!(result.status.success(), "{result:?}");
+        assert!(called.is_file());
+        let receipt: serde_json::Value = String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| serde_json::from_str(line).ok())
+            .expect("JSON receipt");
+        assert_eq!(
+            receipt["bundle_cid"],
+            elastos_server::stage_cmd::bundle_cid(&out).unwrap()
+        );
+        assert_eq!(receipt["builder_image"], *image);
+        assert!(receipt["wasm_std_tree_sha256"].is_null());
+        assert_eq!(
+            receipt["builder_source_sha256"],
+            super::source_digest::builder_source_sha256()
+        );
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+        assert!(out.join("hello.component.wasm").is_file());
+        fs::rename(&out, root.join("first")).unwrap();
+        // Inject one sibling directory at a time so each scan has to catch its own path.
+        let refuse_leak = |dir: &str| {
+            use wasm_encoder::Section;
+            let mut core = bus_v2_core();
+            wasm_encoder::CustomSection {
+                name: "host-path".into(),
+                data: root.join(dir).as_os_str().as_encoded_bytes().into(),
+            }
+            .append_to(&mut core);
+            fs::write(root.join("core.wasm"), core).unwrap();
+            let leaked = invoke(&image);
+            assert!(
+                !leaked.status.success()
+                    && String::from_utf8_lossy(&leaked.stderr).contains("unremapped host path"),
+                "expected rejection of {dir} path: {leaked:?}"
+            );
+            assert!(!out.exists());
+        };
+        refuse_leak("cargo-home");
+        // Home refuses a component with two module records, so the build must too.
+        let mut two_records = bus_v2_core();
+        for _ in 0..2 {
+            use wasm_encoder::Section;
+            wasm_encoder::CustomSection {
+                name: "elastos.module.v1".into(),
+                data: (&[][..]).into(),
+            }
+            .append_to(&mut two_records);
+        }
+        fs::write(root.join("core.wasm"), two_records).unwrap();
+        refuse(&image, "more than one");
+        fs::write(root.join("core.wasm"), bus_v2_core()).unwrap();
+        // Without --builder-image the command asks for the embedded pin.
+        refuse(
+            "",
+            "cannot inspect the local builder image digest for docker.io/library/rust@sha256:",
+        );
+        refuse("builder:latest", "sha256");
+        let link = project.join("src/link");
+        symlink("lib.rs", &link).unwrap();
+        refuse(&image, "symlink");
+        fs::remove_file(link).unwrap();
+        let lock = project.join("Cargo.lock");
+        fs::remove_file(&called).unwrap();
+        fs::remove_file(&lock).unwrap();
+        missing_input("hermetic builds require a regular Cargo.lock file");
+        fs::write(lock, "lock").unwrap();
+        fs::rename(root.join("deps"), root.join("unused")).unwrap();
+        missing_input("cannot read Cargo.lock for offline vendor");
+        fs::write(project.join("vendor"), "").unwrap();
+        missing_input(
+            "hermetic builds require --vendor <DIR> or a vendor directory in the capsule",
+        );
+        fs::remove_file(project.join("vendor")).unwrap();
+        fs::rename(root.join("unused"), project.join("vendor")).unwrap();
+        fs::write(root.join("wrong"), "").unwrap();
+        refuse(&image, "digest");
+        fs::remove_file(root.join("wrong")).unwrap();
+        fs::rename(&docker, bin.join("podman")).unwrap();
+        refuse_leak("hello");
+        fs::write(root.join("link"), "").unwrap();
+        refuse(&image, "cannot open built core");
+        fs::remove_file(bin.join("podman")).unwrap();
+        refuse(&image, "docker");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn hermetic_build_refuses_directory_symlinks_with_trailing_slashes_and_dots() {
+        const SUFFIXES: [&str; 4] = ["", "/", "/.", "/./"];
+        fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+            let mut raw = path.as_os_str().to_owned();
+            raw.push(suffix);
+            raw.into()
+        }
+
+        const CHILD: &str = "ELASTOS_TEST_HERMETIC_VENDOR_SLASH";
+        let image: super::hermetic::BuilderImage =
+            format!("registry:5000/builder@sha256:{}", "a".repeat(64))
+                .parse()
+                .unwrap();
+        if let Some(root) = std::env::var_os(CHILD) {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            assert!(
+                path.is_empty(),
+                "vendored check inherited a container CLI search path: {path:?}"
+            );
+            let root = PathBuf::from(root);
+            let project = root.join("hello");
+            let vendor = root.join("vendor-real");
+            let vendor_link = root.join("vendor-link");
+            let vendored = |dir: PathBuf| {
+                super::run_with_options(super::BuildOptions {
+                    dir: project.clone(),
+                    hermetic: true,
+                    builder_image: Some(image.clone()),
+                    vendor: Some(dir),
+                    out: Some(root.join("out")),
+                    ..Default::default()
+                })
+                .unwrap_err()
+                .to_string()
+            };
+            for suffix in SUFFIXES {
+                assert_eq!(
+                    vendored(suffixed(&vendor_link, suffix)),
+                    "cannot stage --vendor directory",
+                    "vendor-link{suffix}"
+                );
+                let real = vendored(suffixed(&vendor, suffix));
+                assert!(real.contains("docker or podman"), "{real}");
+            }
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("capsule");
+        std::fs::create_dir(&real).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let capsule = |dir: PathBuf| {
+            super::run_with_options(super::BuildOptions {
+                dir,
+                hermetic: true,
+                builder_image: Some(image.clone()),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        for suffix in SUFFIXES {
+            assert_eq!(
+                capsule(suffixed(&link, suffix)),
+                "capsule directory is a symlink",
+                "link{suffix}"
+            );
+            let directory = capsule(suffixed(&real, suffix));
+            assert_ne!(directory, "capsule directory is a symlink");
+        }
+
+        let _guard = build_lock();
+        let (root, project) = generated();
+        std::fs::write(project.join("Cargo.lock"), "lock").unwrap();
+        let vendor = root.path().join("vendor-real");
+        std::fs::create_dir(&vendor).unwrap();
+        std::fs::write(vendor.join("marker"), "vendored").unwrap();
+        let vendor_link = root.path().join("vendor-link");
+        std::os::unix::fs::symlink(&vendor, &vendor_link).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "build_cmd::tests::hermetic_build_refuses_directory_symlinks_with_trailing_slashes_and_dots",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path())
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "vendored check ran a container CLI\n{stdout}{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child selected no test: {stdout}{stderr}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const FAKE_DOCKER: &str = r#"#!/usr/bin/python3
+import json, os, stat, sys
+from pathlib import Path
+Path('runtime.called').touch()
+if sys.flags.optimize:
+    sys.stderr.write("PYTHONOPTIMIZE disabled assert checks\n")
+    sys.exit(1)
+args = sys.argv[1:]
+image = 'registry:5000/builder@sha256:' + 'a'*64
+if args[:2] == ['image', 'inspect']:
+    assert args[2:] == [image]
+    print(json.dumps([{'RepoDigests': [image + '0' if Path('wrong').exists() else image]}]))
+    sys.exit()
+assert not Path('wrong').exists()
+assert args[0] == 'run'
+for flag in ['--rm', '--pull=never', '--platform=linux/amd64', '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges']:
+    assert flag in args, flag
+assert args[args.index('--user')+1] == f'{os.getuid()}:{os.getgid()}'
+assert args[args.index('--tmpfs')+1] == '/tmp:rw,nosuid'
+assert args[args.index('-w')+1] == '/workspace'
+mounts = {}
+for i, arg in enumerate(args):
+    if arg == '-v':
+        src, dest, mode = args[i+1].split(':')
+        assert mode == ('rw' if dest == '/target' else 'ro')
+        mounts[dest] = Path(src)
+assert set(mounts) == {'/workspace','/target','/cargo-config','/vendor'}
+assert (mounts['/vendor']/'vendor-marker').read_text() == 'vendored'
+ws = mounts['/workspace']
+assert ws != Path('hello').resolve()
+for name in ['.DS_Store', 'target', 'dist', '.git', 'hello.component.wasm']:
+    assert not (ws/name).exists(), name
+assert (ws/'Cargo.lock').is_file()
+assert stat.S_IMODE((ws/'src').stat().st_mode) == 0o755
+assert stat.S_IMODE((ws/'src/lib.rs').stat().st_mode) == 0o644
+runtime = Path(sys.argv[0]).name
+if runtime == 'podman' and os.getuid() != 0:
+    assert '--userns=keep-id' in args
+else:
+    assert '--userns=keep-id' not in args
+cfg_dir = mounts['/cargo-config']
+assert stat.S_IMODE(cfg_dir.stat().st_mode) == 0o755, oct(stat.S_IMODE(cfg_dir.stat().st_mode))
+cfg_file = cfg_dir/'config.toml'
+assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o644, oct(stat.S_IMODE(cfg_file.stat().st_mode))
+cfg = cfg_file.read_text()
+for setting in ['offline = true', 'replace-with = "vendored-sources"', 'directory = "/vendor"']:
+    assert setting in cfg
+assert args[args.index(image)+1:] == ['cargo','build','--locked','--offline','--lib','--target','wasm32-unknown-unknown','--release','--manifest-path','/workspace/Cargo.toml','--config','/cargo-config/config.toml']
+for var in ['CARGO_HOME=/tmp/cargo-home', 'HOME=/tmp/home', 'USER=builder', 'CARGO_TARGET_DIR=/target', 'CARGO_INCREMENTAL=0', 'SOURCE_DATE_EPOCH=0', 'TZ=UTC', 'LC_ALL=C', 'LANG=C', 'CARGO_PROFILE_RELEASE_LTO=true', 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1']:
+    assert var in args, var
+flags = next(s.split('=',1)[1] for s in args if s.startswith('CARGO_ENCODED_RUSTFLAGS=')).split('\x1f')
+for path in ['/workspace','/vendor','/target','/usr/local/rustup','/usr/local/cargo']:
+    assert any(f.startswith('--remap-path-prefix='+path+'=') for f in flags)
+target = mounts['/target']/'wasm32-unknown-unknown/release'
+target.mkdir(parents=True)
+wasm = target/'hello.wasm'
+if Path('link').exists():
+    wasm.symlink_to(Path('core.wasm').resolve())
+else:
+    wasm.write_bytes(Path('core.wasm').read_bytes())
+"#;
 
     #[cfg(unix)]
     #[test]
@@ -1388,6 +1864,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                 out: Some(dir.with_file_name("out")),
                 dir,
                 json: true,
+                ..Default::default()
             })
             .unwrap();
             return;
@@ -1463,6 +1940,7 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                     dir: dir.to_owned(),
                     out: None,
                     json: false,
+                    ..Default::default()
                 })
             };
             let out = dir.join("dist/bundle");

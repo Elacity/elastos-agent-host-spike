@@ -187,15 +187,31 @@ fn wasm_target_hint(sysroot: Option<&str>, rustup_present: bool) -> Option<&'sta
 }
 
 fn bus2_lock_text(name: &str) -> anyhow::Result<String> {
+    let template = BUS_V2_LOCK_TEMPLATE;
     let root = "\nname = \"elastos-bus-v2-conformance\"\n";
-    if BUS_V2_LOCK_TEMPLATE.matches(root).count() != 1 {
+    if template.matches(root).count() != 1 {
         anyhow::bail!("Bus v2 Cargo.lock template must contain the conformance package name once");
     }
     let pinned = format!("\nname = \"{name}\"\n");
-    if BUS_V2_LOCK_TEMPLATE.contains(&pinned) {
-        anyhow::bail!("Capsule name '{name}' is already a package in the pinned Bus v2 Cargo.lock");
+    // Reserve the template root, the guest's bindings and any package
+    // with the generated app's exact name and version.
+    let mut lock = template.replace(root, &pinned);
+    for entry in template.split(&pinned).skip(1) {
+        let version = entry
+            .strip_prefix("version = \"")
+            .and_then(|s| s.split_once('"'))
+            .map(|(v, _)| v)
+            .ok_or_else(|| anyhow::anyhow!("Missing Bus v2 Cargo.lock version"))?;
+        if name == "wit-bindgen" || version == "0.1.0" {
+            anyhow::bail!(
+                "Capsule name '{name}' conflicts with a reserved Bus v2 Cargo.lock entry"
+            );
+        }
+        // Cargo --locked requires qualified references once a name has
+        // multiple versions. Already qualified references stay intact.
+        lock = lock.replace(&format!(" \"{name}\","), &format!(" \"{name} {version}\","));
     }
-    Ok(BUS_V2_LOCK_TEMPLATE.replace(root, &pinned))
+    Ok(lock)
 }
 
 fn write_component_capsule(dir: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
@@ -741,15 +757,44 @@ mod tests {
     }
 
     #[test]
-    fn bus2_scaffold_refuses_a_name_already_pinned_in_the_lock() {
-        for name in ["log", "wit-bindgen", "anyhow", "elastos-bus-v2-conformance"] {
+    fn auditmed_dependency_names_keep_their_pins() {
+        for name in ["log", "bytes", "syn", "anyhow"] {
+            let temp = tempfile::tempdir().unwrap();
+            let result = init_bus2_capsule_in(temp.path(), name);
+            assert!(result.is_ok(), "{name}: {result:?}");
+            let lock = std::fs::read_to_string(temp.path().join(name).join("Cargo.lock")).unwrap();
+            let mut expected: toml::Value = toml::from_str(BUS_V2_LOCK_TEMPLATE).unwrap();
+            let packages = expected["package"].as_array_mut().unwrap();
+            let version = packages
+                .iter()
+                .find(|p| p["name"].as_str() == Some(name))
+                .map(|p| p["version"].as_str().unwrap().to_owned());
+            for p in packages {
+                if p.get("source").is_none() {
+                    p["name"] = name.into();
+                }
+                if let Some(deps) = p.get_mut("dependencies") {
+                    for dep in deps.as_array_mut().unwrap() {
+                        if dep.as_str() == Some(name) {
+                            *dep = format!("{name} {}", version.as_ref().unwrap()).into();
+                        }
+                    }
+                }
+            }
+            assert_eq!(toml::from_str::<toml::Value>(&lock).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn auditmed_bus2_refuses_collisions_before_writing() {
+        for name in ["elastos-bus-v2-conformance", "leb128fmt", "wit-bindgen"] {
             let temp = tempfile::tempdir().unwrap();
             let error = init_component_capsule_in(temp.path(), name, true)
                 .unwrap_err()
                 .to_string();
-            assert!(
-                error.contains(name) && error.contains("Cargo.lock"),
-                "{name}: {error}"
+            assert_eq!(
+                error,
+                format!("Capsule name '{name}' conflicts with a reserved Bus v2 Cargo.lock entry")
             );
             assert!(
                 !temp.path().join(name).exists(),

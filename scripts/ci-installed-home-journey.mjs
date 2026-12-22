@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { appendFileSync, readFileSync, statfsSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { applyRunEventsPage, terminalOutputText } from "../capsules/assistant/browser/model-contract.js";
-import { assertJourneyEqual, publicJourneyFailure, recordJourneyFailure } from "./ci-installed-home-failure.mjs";
+import { assertJourneyEqual, observeModelRequests, publicJourneyFailure, recordJourneyFailure, showModelDetail } from "./ci-installed-home-failure.mjs";
 import { stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
 import { openAssistantFromMarketplace, openInstalledApp, openInstalledAssistant, readyInstalledDesktop, reopenInstalledAssistant, resizeInstalledHome, returnInstalledHome } from "./ci-installed-home-navigation.mjs";
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
@@ -19,6 +19,7 @@ const cid = fixture.cid;
 const readyMs = fixture.carrier_holder === true ? 15 * 60 * 1000 : 180000;
 let browser, browserOpening, browserClosing, page;
 let journeyFailed = false;
+let stopModelTimings;
 function closeBrowser() {
   browserClosing ??= (async () => {
     const owned = browser ?? await browserOpening;
@@ -375,16 +376,6 @@ async function repairJourney(assistant, offer) {
   results.model_interrupted_get_retry = "passed";
 }
 
-// The Marketplace detail reads the model each time it opens (Refresh shows only
-// after a failed read), so reopening it is the fresh read.
-async function showModelDetail(marketplace, modelCid) {
-  const close = marketplace.locator('[data-action="close-detail"]').first();
-  if (await close.isVisible()) await close.click();
-  await marketplace.locator(`[data-action="model-detail"][data-app="model:${modelCid}"]`).click();
-  await marketplace.locator('#detail-modal.active [data-model-management] li[role="status"]:not(:has-text("Loading models…"))')
-    .waitFor({ state: "attached", timeout: 60000 });
-}
-
 async function clickModelUse(marketplace, modelCid, label) {
   const use = marketplace.locator('[data-model-control="use"]');
   await use.waitFor({ state: "visible", timeout: 30000 });
@@ -458,6 +449,7 @@ try {
   await resizeInstalledHome(page, { width: 1440, height: 900 });
   stage = "model_package_admission";
   subcheck = "open_marketplace";
+  stopModelTimings = observeModelRequests(page, () => subcheck);
   const marketplace = await app("marketplace");
   subcheck = "catalog";
   const initialCatalog = await projection(marketplace, "/api/capsules/catalog");
@@ -469,8 +461,8 @@ try {
     assert.equal(initialModel?.model_memory_fit, "fits", "signed minimum fits; dynamic run admission remains separate");
   }
   assert.equal(initialModel?.model_runtime?.dispatch_ready, false, "fresh Home starts before model admission");
-  subcheck = "model_detail";
-  await showModelDetail(marketplace, cid);
+  await showModelDetail(marketplace, cid, name => { subcheck = name; });
+  subcheck = "get_visible";
   const get = marketplace.locator('[data-model-control="use"]');
   await get.waitFor({ state: "visible", timeout: 30000 });
   assert.equal((await get.textContent()).trim(), "Get");
@@ -486,6 +478,8 @@ try {
   const usedResponse = await useResponse;
   assert(usedResponse.ok(), "Marketplace Get invokes Content Use successfully");
   assert.equal((await usedResponse.json()).status, "ok");
+  stopModelTimings();
+  stopModelTimings = null;
   if (mode === "--home-only") {
     stage = "engine_absent_refusal";
     subcheck = "first_refusal";
@@ -661,6 +655,7 @@ try {
   await page?.screenshot({ path: join(evidence, "home-failure.png"), fullPage: true }).catch(() => {});
   throw new Error(`Installed Home journey failed: stage=${failure.failure_stage} code=${failure.failure}${failure.failure_check ? ` check=${failure.failure_check}` : ""}${failure.failure_assertion ? ` assert=${failure.failure_assertion} observed=${JSON.stringify(failure.observed)} expected=${JSON.stringify(failure.expected)}` : ""}`);
 } finally {
+  stopModelTimings?.();
   try { await closeBrowser(); }
   catch (error) {
     const log = join(data, "journey-browser.private.log");
