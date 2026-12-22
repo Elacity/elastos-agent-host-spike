@@ -1183,11 +1183,8 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 /* A picture of an app lies in a page of its own, without any rights. */
 #home-v2-frame iframe {
   display: block;
-  width: 100%;
-  height: min(320px, 50dvh);
   margin: 12px 0;
   border: 0;
-  border-radius: 12px;
   background: #fff;
 }
 #home-v2-frame img {

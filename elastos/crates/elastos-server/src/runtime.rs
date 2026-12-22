@@ -1300,7 +1300,7 @@ impl FrameFileGrant {
         &self.token
     }
 
-    pub(crate) async fn revoke(self, reason: &str) {
+    pub(crate) async fn revoke(&self, reason: &str) {
         // A failed save still revokes in memory. Settle the row in both cases.
         if let Err(error) = self
             .authority
@@ -2041,6 +2041,7 @@ struct ActivationContextHeld {
     /// The launch contents, by capsule id: a content launch's program reads
     /// its content from here until its end, and no other activation does.
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
+    shared_files: Arc<crate::shared_files::SharedFiles>,
     /// This activation's stop request, the same value the bridge and the stop
     /// route hold.
     stop: Arc<ActivationStop>,
@@ -2106,6 +2107,7 @@ impl ActivationContextHeld {
             model_token_ceilings: runtime.bridge_model_token_ceilings.clone(),
             activation_stops: runtime.activation_stops.clone(),
             launch_contents: runtime.launch_contents.clone(),
+            shared_files: runtime.shared_files.clone(),
             stop,
             authority,
             agent_sessions: runtime.agent_launches.clone(),
@@ -2271,6 +2273,7 @@ impl ActivationContextHeld {
                     Some(self.component.as_ref()),
                 )
                 .await;
+                self.shared_files.forget(&self.id.0);
                 let ended = match settled {
                     Ok(()) => (status.to_string(), cause.to_string()),
                     Err(error) => (
@@ -2382,6 +2385,7 @@ impl ActivationContextHeld {
             model_token_ceilings: self.model_token_ceilings.clone(),
             activation_stops: self.activation_stops.clone(),
             launch_contents: self.launch_contents.clone(),
+            shared_files: self.shared_files.clone(),
             stop: self.stop.clone(),
             authority: self.authority.clone(),
             agent_sessions: self.agent_sessions.clone(),

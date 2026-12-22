@@ -50,7 +50,12 @@ fn a_real_file_of_each_format_is_measured_and_never_past_its_end() {
         assert!(!picture_measures_ok(cut), "a header that is cut off");
     }
     assert_eq!(picture_size(&riff(&[lossy(24, 30)])), Some((24, 30)));
-    for other in [&b"<svg/>"[..], b"GIF89a\x18\0\x1e\0", b""] {
+    for other in [
+        &b"RIFF\xFF\xFF\xFF\xFFWEBP"[..],
+        b"<svg/>",
+        b"GIF89a\x18\0\x1e\0",
+        b"",
+    ] {
         assert!(!picture_measures_ok(other));
     }
 }
@@ -62,7 +67,8 @@ fn a_picture_that_claims_too_much_is_refused() {
         with(PNG, &[0, 0, 0, 24, 0, 0, 0, 30], &size)
     };
     assert!(picture_measures_ok(&png(2048, 2048)));
-    assert!(!picture_measures_ok(&png(2049, 2048)));
+    assert!(!picture_measures_ok(&png(2049, 1)));
+    assert!(!picture_measures_ok(&png(1, 2049)));
     assert!(!picture_measures_ok(&png(u32::MAX, u32::MAX)));
     assert!(!picture_measures_ok(&png(0, 30)));
     let jpeg = with(JPEG, &[0, 30, 0, 24], &[0xFF; 4]);

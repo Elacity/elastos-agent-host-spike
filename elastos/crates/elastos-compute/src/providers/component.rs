@@ -612,6 +612,12 @@ impl HostState {
         })
     }
 
+    /// Whether this guest runs, so that there is somebody to tell.
+    pub fn has_guest(&self, id: &CapsuleId) -> bool {
+        self.book(id)
+            .is_some_and(|book| !book.lock().expect("grant book").closed)
+    }
+
     /// What the guest calls this grant. See [`GrantBook::name_of`].
     pub fn guest_grant_name(&self, id: &CapsuleId, grant: &str) -> String {
         self.book(id).map_or_else(
@@ -1151,7 +1157,7 @@ impl ComponentProvider {
                 Some(ControlKind::Picker),
             ) if !instance.sealed => {
                 let (grant, exact) = issue(resource)?;
-                let name = format!("shared-file:{}", uuid::Uuid::new_v4());
+                let name = crate::providers::bus2_ui::shared_name();
                 picked = Some((name.clone(), grant, exact));
                 Event::FilePicked((action.clone(), name))
             }
@@ -8807,7 +8813,27 @@ mod tests {
             let frame = host.read_v2_frame(Some("owner"), app).unwrap();
             let answer = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
             assert_eq!(answer.nodes[0]["mime"], mime);
+            assert_eq!(answer.nodes[0]["size"], serde_json::json!([24, 30]));
         }
+        // A file with a very long name fills nothing of the screen's text.
+        let deep = format!("localhost://Users/self/{}photo", "folder/".repeat(2000));
+        {
+            let mut book = state.grants.lock().unwrap();
+            book.hold_picked("deep", "deep", &deep);
+            book.note_bytes("deep", png);
+        }
+        let words = elastos_frame_rules::MAX_DOCUMENT_BYTES - "Photo".len();
+        let mut full: Vec<Block> = Vec::new();
+        for start in (0..words).step_by(1000) {
+            full.push(Block::text("w".repeat(1000.min(words - start))));
+        }
+        full.push(media("deep"));
+        state.present_document(full.clone()).unwrap();
+        let frame = host.read_v2_frame(Some("owner"), app).unwrap();
+        assert!(accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).is_some());
+        full.push(Block::text("w"));
+        let error = state.present_document(full).unwrap_err();
+        assert!(format!("{error:?}").contains("size cap 16384"), "{error:?}");
         for id in ["revoke", "stop"] {
             state.present_document(vec![media(id)]).unwrap();
             let frame = host.read_v2_frame(Some("owner"), app).unwrap();

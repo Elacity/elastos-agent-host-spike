@@ -1759,7 +1759,7 @@ const pixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8
 test("a live media surface uses a sandbox and clears on revoke or stop", () => {
   const panel = root();
   panel.dataset.app = "media-app";
-  const media = { kind: "media-surface", alt: "<script>guest text</script>", mime: "image/png", bytes: pixelPng };
+  const media = { kind: "media-surface", alt: "<script>guest text</script>", mime: "image/png", bytes: pixelPng, size: [1, 1] };
   const show = () => paintFrame(panel, { revision: 1, nodes: [media] });
   show();
   const surface = panel.children[1].children[0];
@@ -1767,8 +1767,10 @@ test("a live media surface uses a sandbox and clears on revoke or stop", () => {
   assert.equal(surface.sandbox, "");
   assert.ok(surface.srcdoc.includes("data:image/png;base64," + pixelPng));
   assert.equal(surface.title, media.alt);
+  assert.equal(surface.style.aspectRatio, "1 / 1");
+  assert.match(surface.style.width, /^min\(100%, 1px, /);
   assert.ok(!surface.srcdoc.includes(media.alt));
-  paintFrame(panel, { revision: 1, nodes: [{ ...media, mime: null, bytes: null }] });
+  paintFrame(panel, { revision: 1, nodes: [{ ...media, mime: null, bytes: null, size: null }] });
   assert.equal(panel.children[1].children[0].tag, "p");
   show();
   paintFrame(panel, { revision: 0, nodes: [] });
@@ -1782,22 +1784,51 @@ test("Home draws no surface for invalid media type, bytes or size", () => {
     { mime: "image/svg+xml", bytes: "AAAA" },
     { mime: "image/png", bytes: 'AAAA" onclick="bad' },
     { mime: "image/png", bytes: "AAAA".repeat(4097) },
+    { mime: "image/png", bytes: pixelPng, size: null },
+    { mime: "image/png", bytes: pixelPng, size: [0, 1] },
+    { mime: "image/png", bytes: pixelPng, size: [1, "1px; x"] },
   ]) {
-    paintFrame(panel, { revision: 1, nodes: [{ kind: "media-surface", alt: "Unavailable", ...bad }] });
+    paintFrame(panel, { revision: 1, nodes: [{ kind: "media-surface", alt: "Unavailable", size: [1, 1], ...bad }] });
     assert.equal(panel.children[1].children[0].tag, "p");
     assert.equal(panel.children[1].children[0].srcdoc, undefined);
+  }
+});
+
+test("one lost answer keeps the app and asks again at once; a second or a refusal clears it", async () => {
+  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng, size: [1, 1] };
+  const lost = new Error("deadline");
+  const refused = Object.assign(new Error("signed out"), { status: 403 });
+  for (const [answers, asked, left] of [
+    [[lost, "again"], [undefined, 7, undefined], 1], [[lost, lost], [undefined, 7, undefined], 0], [[refused], [undefined, 7], 0],
+  ]) {
+    const panel = root();
+    panel.dataset.app = "media-app";
+    const ready = [];
+    const seen = [];
+    startHomeFrame(panel, async (_signal, after) => {
+      seen.push(after);
+      const answer = seen.length === 1 ? "first" : answers.shift();
+      if (answer instanceof Error) throw answer;
+      return { revision: 7, nodes: [media] };
+    }, 2000, { watchMedia: true, setInterval: () => 0, clearTimeout: () => {},
+      setTimeout: (callback, delay) => { if (delay === 0) ready.push(callback); } });
+    await new Promise(setImmediate);
+    await ready.shift()();
+    await new Promise(setImmediate);
+    assert.deepEqual(seen, asked);
+    assert.equal(panel.children[1].children.length, left);
   }
 });
 
 test("while media is visible Home watches the revision and clears without waiting for the interval", async () => {
   const panel = root();
   panel.dataset.app = "media-app";
-  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng };
+  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng, size: [1, 1] };
   const ready = [];
   const asked = [];
   startHomeFrame(panel, async (_signal, after) => {
     asked.push(after);
-    return { revision: 7, nodes: [after === undefined ? media : { ...media, mime: null, bytes: null }] };
+    return { revision: 7, nodes: [after === undefined ? media : { ...media, mime: null, bytes: null, size: null }] };
   }, 2000, {
     watchMedia: true,
     setInterval: () => 0,

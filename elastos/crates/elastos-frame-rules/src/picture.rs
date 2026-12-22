@@ -5,15 +5,16 @@
 //! framing. A file that cannot be followed from its start to its picture data,
 //! that names two sizes, or that moves has no size here and is not shown.
 
-/// The most pixels a picture may claim.
-pub const MAX_PICTURE_PIXELS: u64 = 2048 * 2048;
+/// The most pixels a picture may claim on each side.
+pub const MAX_PICTURE_SIDE: u32 = 2048;
 
 type Size = (u32, u32);
 
 /// Whether a browser may be asked to unpack this picture.
 pub fn picture_measures_ok(bytes: &[u8]) -> bool {
     picture_size(bytes).is_some_and(|(width, height)| {
-        (1..=MAX_PICTURE_PIXELS).contains(&(u64::from(width) * u64::from(height)))
+        let fits = |side| (1..=MAX_PICTURE_SIDE).contains(&side);
+        fits(width) && fits(height)
     })
 }
 
@@ -48,7 +49,7 @@ fn little(bytes: &[u8], at: usize, len: usize) -> Option<u32> {
 fn png(bytes: &[u8]) -> Option<Size> {
     let (mut at, mut size) = (8usize, None);
     loop {
-        let data = at + 8;
+        let data = usize::checked_add(at, 8)?;
         let end = data.checked_add(big(bytes, at, 4)? as usize)?;
         match (bytes.get(at + 4..data)?, size) {
             (b"IHDR", None) => size = Some((big(bytes, data, 4)?, big(bytes, data + 4, 4)?)),
@@ -113,7 +114,7 @@ fn jpeg(bytes: &[u8]) -> Option<Size> {
 }
 
 fn webp(bytes: &[u8]) -> Option<Size> {
-    let end = little(bytes, 4, 4)? as usize + 8;
+    let end = (little(bytes, 4, 4)? as usize).checked_add(8)?;
     let (mut at, mut canvas, mut still) = (12usize, None, None);
     while at < end {
         let length = little(bytes, at + 4, 4)? as usize;

@@ -9,7 +9,7 @@ use crate::host::{
     check_rooted_uri, check_utf8_text, Bus, Grant, HostError, IdentityContext, RuntimeInfo,
     SHARED_FILE,
 };
-use crate::ui::Document;
+use crate::ui::{Block, Document};
 
 #[derive(Clone, Debug, Default)]
 pub struct FakeHost {
@@ -20,6 +20,8 @@ pub struct FakeHost {
     pub bytes: Vec<u8>,
     pub deny_grants: bool,
     pub deny_present: bool,
+    /// Rights that have ended: a picture that uses one is refused.
+    pub ended: Vec<String>,
     /// What each part of the app answers.
     pub parts: BTreeMap<String, Vec<u8>>,
     grants: Vec<Grant>,
@@ -172,6 +174,10 @@ impl FakeHost {
                 "the host refused the document".to_string(),
             ));
         }
+        let gone = |block: &Block| matches!(block, Block::Picture { grant, .. } if self.ended.contains(grant));
+        if document.blocks().iter().any(gone) {
+            return Err(HostError::Denied("the grant is closed".to_string()));
+        }
         self.presented.push(document.clone());
         Ok(())
     }
@@ -181,7 +187,6 @@ impl FakeHost {
 mod tests {
     use super::*;
     use crate::host::{check_rooted_uri, check_utf8_text};
-    use crate::ui::Block;
 
     #[test]
     fn fake_host_denies_grant_read_and_present() {

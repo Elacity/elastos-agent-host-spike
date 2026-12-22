@@ -29,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-picker-media-2";
+import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-submit-choice-picker-media-3";
 import {
   addAccountPasskey,
   bindHomeUnlock,

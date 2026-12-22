@@ -1002,12 +1002,17 @@ function paintComposer(doc, block, { root, drafts }) {
 
 const mediaTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 const maxMediaEncoded = 16 * 1024;
+// Home holds the read of a shown picture for up to 900 ms, once, and answers
+// any second try at once. So a watched read may take this much longer.
+const pictureHoldMs = 1000;
 function paintMedia(doc, block, read) {
   const alt = typeof block.alt === "string" ? block.alt : "";
-  const { mime, bytes } = block;
+  const { mime, bytes, size } = block;
+  const [width, height] = Array.isArray(size) ? size : [];
   if (!read.app || !mediaTypes.has(mime) || typeof bytes !== "string"
     || !bytes.length || bytes.length > maxMediaEncoded || bytes.length % 4 !== 0
-    || !/^[A-Za-z0-9+/]+={0,2}$/.test(bytes) || /\s/.test(bytes)) {
+    || !/^[A-Za-z0-9+/]+={0,2}$/.test(bytes) || /\s/.test(bytes)
+    || !(Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0)) {
     const place = box(doc.createElement("p"));
     place.textContent = alt;
     return place;
@@ -1015,9 +1020,17 @@ function paintMedia(doc, block, read) {
   const surface = box(doc.createElement("iframe"));
   surface.title = alt || "App media";
   surface.setAttribute("sandbox", "");
-  // Only fixed MIME strings and base64 enter this Home-owned document.
+  surface.setAttribute("scrolling", "no");
+  // The place has the picture's own shape. It is never wider than the screen
+  // or the picture, nor higher than most of the screen, so nothing scrolls.
+  surface.style.width = `min(100%, ${width}px, calc(70vh * ${width} / ${height}))`;
+  surface.style.aspectRatio = `${width} / ${height}`;
+  // Only fixed MIME strings and base64 enter this Home-owned document. Home's
+  // rules for its pages allow no styles here, so the picture fills its place
+  // by plain attributes.
   surface.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:">`
-    + `<img alt="" src="data:${mime};base64,${bytes}">`;
+    + `<body topmargin="0" leftmargin="0" marginwidth="0" marginheight="0">`
+    + `<img alt="" width="100%" align="top" src="data:${mime};base64,${bytes}">`;
   return surface;
 }
 
@@ -1324,7 +1337,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           timer = scheduleDeadline(() => {
             if (controller) controller.abort();
             reject(new Error("deadline"));
-          }, deadlineMs);
+          }, deadlineMs + (after === undefined ? 0 : pictureHoldMs));
         }),
       ]);
       failures = 0;
@@ -1339,10 +1352,15 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       if (retryCurrent && !retryCurrent()) setStatus("");
       watch = frame?.nodes?.some((node) => node?.kind === "media-surface" && node.bytes)
         && Number.isSafeInteger(frame.revision) ? { app, epoch, revision: frame.revision } : null;
-    } catch {
+    } catch (error) {
       failures += 1;
-      if ((after !== undefined || failures >= 2) && root.dataset?.frameEpoch === epoch) {
+      const refused = error?.status === 401 || error?.status === 403;
+      if ((refused || failures >= 2) && root.dataset?.frameEpoch === epoch) {
         paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
+      } else if (after !== undefined) {
+        // One lost answer does not take the app away, but a picture does not
+        // stay without one: ask again at once.
+        again = true;
       }
       watch = null;
     } finally {

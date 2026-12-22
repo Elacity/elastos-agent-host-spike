@@ -83,7 +83,14 @@ pub async fn run(
 ) -> Result<(), HostError> {
     let mut shown = app.screen()?;
     bus.present(&shown).await?;
+    // Rights can end together, and the app hears of them one by one. So Home
+    // can refuse a picture before the app knows why. That refusal waits for the
+    // next event: a GrantRevoked explains it, and anything else ends the app.
+    let mut refused = None;
     while let Some(event) = events.next().await {
+        if let (Some(why), false) = (refused.take(), matches!(event, Event::GrantRevoked(_))) {
+            return Err(why);
+        }
         // Home waits for a new screen after everything a person sends. It sends
         // these by itself, also right at the start; an app that they do not
         // change keeps its screen, so a press under way still fits it.
@@ -91,11 +98,14 @@ pub async fn run(
         app.on_event(event, bus).await?;
         let screen = app.screen()?;
         if !by_home || screen != shown {
-            bus.present(&screen).await?;
-            shown = screen;
+            match bus.present(&screen).await {
+                Ok(()) => shown = screen,
+                Err(why @ HostError::Denied(_)) if screen.has_picture() => refused = Some(why),
+                Err(why) => return Err(why),
+            }
         }
     }
-    Ok(())
+    refused.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -177,10 +187,33 @@ mod tests {
                     self.1 = bus.read_bytes(&grant, 8).await?;
                     self.0 = Some(grant);
                 }
-                Event::Cancelled(_) | Event::GrantRevoked(_) => self.0 = None,
+                Event::Cancelled(_) => self.0 = None,
+                Event::GrantRevoked(ended) if Some(&ended) == self.0.as_ref() => self.0 = None,
                 _ => {}
             }
             Ok(())
+        }
+    }
+
+    /// The right ends after the app read the file and before it shows it.
+    #[test]
+    fn an_app_outlives_a_refused_picture_only_when_it_then_hears_that_a_right_ended() {
+        let pressed = Event::Pressed("choose".into());
+        for (next, lives) in [
+            (Some(Event::GrantRevoked("shared-file:0".into())), true),
+            (Some(pressed), false),
+            (None, false),
+        ] {
+            let mut host = FakeHost::new();
+            let grant = host.hand_over_a_file();
+            host.ended.push(grant.clone());
+            let action = "choose".into();
+            let mut events = vec![Event::FilePicked { action, grant }];
+            events.extend(next);
+            let result = drive(run(&mut Viewer::default(), &mut host, &mut Script(events)));
+            assert_eq!(result.is_ok(), lives, "{result:?}");
+            assert!(lives || matches!(result, Err(HostError::Denied(_))));
+            assert_eq!(host.presented().len(), 1 + usize::from(lives));
         }
     }
 

@@ -34,7 +34,8 @@ An app asks for a file with `file-picker-intent`. Home shows the person's own
 files and the person chooses one or cancels. The app gets `file-picked` with a
 grant for that one file, read through `elastos://picker/selection`. It never
 gets a name, a folder or a path. The right to read ends when it is revoked, when
-the app stops, and when the person who shared the file signs out.
+the app stops, when the app has been handed 32 newer files, and when the person
+who shared the file signs out.
 
 `media-surface` shows one PNG, JPEG or WebP picture of at most 12 KiB per
 screen, from a file the app may read and has read. Home refuses a larger one,

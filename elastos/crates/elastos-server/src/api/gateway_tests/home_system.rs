@@ -1877,6 +1877,15 @@ enum PickerCase {
     ClosedPipe,
     Spent,
     SignedOut(crate::auth::RuntimePrincipalRole),
+    Many,
+}
+
+/// An app holds 32 files. The one that makes room for the next ends there and
+/// then, and the others end with the person's sign-in.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_file_that_makes_room_ends_and_the_rest_end_at_sign_out() {
+    managed_picker_journey(PickerCase::Many).await;
 }
 
 #[cfg(unix)]
@@ -2282,6 +2291,49 @@ async fn managed_picker_journey(case: PickerCase) {
             answer(name, json!({"kind":"cancelled"}), next).await,
             (StatusCode::OK, r#"{"answered":true}"#.into())
         );
+    }
+
+    if matches!(case, PickerCase::Many) {
+        for _ in 0..32 {
+            present();
+            let shown = provider.read_v2_frame(Some(principal), id).await.unwrap();
+            assert_eq!(
+                answer(name, select(chosen), shown.revision).await,
+                (StatusCode::OK, r#"{"answered":true}"#.into())
+            );
+        }
+        let live = || async {
+            let rows = pending.list_requests().await;
+            assert_eq!(rows.len(), 33);
+            let mut live = 0;
+            for row in rows.iter().filter(|row| row.is_granted()) {
+                live += usize::from(
+                    manager
+                        .can_still_validate(row.granted_token().unwrap())
+                        .await,
+                );
+            }
+            live
+        };
+        assert!(!manager.can_still_validate(token).await, "the first one");
+        assert_eq!(live().await, 32);
+        assert_eq!(read().await, Err("denied: the grant is closed".into()));
+        let rows = pending.list_requests().await;
+        let kept = rows.iter().find(|row| row.is_granted()).unwrap();
+        let kept = kept.granted_token().unwrap().to_base64().unwrap();
+        let read = || provider.testing_picker_read(&handle.id, &kept, "elastos://picker/selection");
+        assert_eq!(read().await.unwrap(), chosen.as_bytes());
+        let state = test_state(parent);
+        crate::auth::revoke_session_grant(
+            &state.data_dir,
+            &owner.session_id,
+            crate::auth::now_ts(),
+        )
+        .unwrap();
+        assert_eq!(read().await, Err("denied: the grant is closed".into()));
+        assert_eq!(live().await, 0);
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        return;
     }
 
     if matches!(case, PickerCase::SignedOut(_)) {

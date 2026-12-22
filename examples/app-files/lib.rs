@@ -8,121 +8,99 @@
 //! "asks": [{ "resource": "localhost://Users/self/Documents/*", "actions": ["read"] }]
 //! ```
 //!
-//! The person chooses the file in Home. The app gets a grant for that one file
-//! and reads it through `elastos://picker/selection`. It never learns the
-//! file's name or folder. The grant ends when it is revoked, when the app
-//! stops, and when the person who shared the file signs out.
+//! The person chooses the file in Home. The app gets a random name for it and
+//! reads it with that name. It never learns what the file is called or where it
+//! is kept. The right to read ends when it is revoked, when the app stops, when
+//! the app has been handed 32 newer files, and when the person who shared the
+//! file signs out.
 //!
 //! Home shows PNG, JPEG and WebP pictures of at most 12 KiB, so a normal photo
 //! does not fit.
-wit_bindgen::generate!({ path: "wit", world: "product-capsule-v2" });
+use elastos_capsule_os::{export_app, fits_as_picture, App, Bus, Document, Event, HostError};
 
-use elastos::bus::providers;
-use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{present, Block, Button, Image, Span};
-
-const CHOSEN: &str = "elastos://picker/selection";
 /// More than Home shows as a picture, so that Home is the one that refuses.
 const MOST: usize = 64 * 1024;
 
-struct Capsule;
-
 /// What the screen says about the shared file.
+#[derive(Default)]
 enum Shown {
-    Nothing(&'static str),
-    Text(String),
+    #[default]
+    NoFile,
+    Said(String),
     Picture,
-    Refused(String),
 }
 
-/// The whole file, or the reason there is none.
-async fn read(resource: &str, grant: &str) -> Result<Vec<u8>, BusError> {
-    let request = InvokeRequest {
-        resource: resource.into(),
-        operation: "read".into(),
-        grant: Some(grant.into()),
-        params: format!(r#"{{"max_bytes":{MOST}}}"#).into_bytes(),
-    };
-    let (_, body, trailer) = providers::invoke(request, None).await?;
-    let bytes = body.collect().await;
-    // Only this answer says that the bytes are the whole file.
-    trailer.await?;
-    Ok(bytes)
+#[derive(Default)]
+struct Files {
+    shown: Shown,
+    file: Option<String>,
 }
 
-fn is_picture(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG") || bytes.starts_with(b"\xff\xd8\xff") || bytes.starts_with(b"RIFF")
-}
-
-async fn look(resource: &str, grant: &str) -> Shown {
-    match read(resource, grant).await {
-        Ok(bytes) if is_picture(&bytes) => Shown::Picture,
-        Ok(bytes) => Shown::Text(String::from_utf8_lossy(&bytes).chars().take(200).collect()),
-        Err(error) => Shown::Refused(format!("{error:?}")),
-    }
-}
-
-fn button(action: &str, label: &str) -> Button {
-    Button {
-        action: action.into(),
-        label: vec![Span::Plain(label.into())],
-        grant: None,
-    }
-}
-
-fn screen(shown: &Shown, grant: Option<&str>) -> Vec<Block> {
-    let mut blocks = vec![
-        Block::Heading((1, vec![Span::Plain("Shared file".into())])),
-        Block::FilePickerIntent(button("choose", "Choose a file")),
-    ];
-    let words = match shown {
-        Shown::Nothing(words) => (*words).to_string(),
-        Shown::Text(text) => format!("The file says: {text}"),
-        Shown::Picture => "The file is a picture.".into(),
-        Shown::Refused(why) => format!("Home refused: {why}"),
-    };
-    blocks.push(Block::Paragraph(vec![Span::Plain(words)]));
-    if let (Shown::Picture, Some(grant)) = (shown, grant) {
-        blocks.push(Block::MediaSurface(Image {
-            grant: grant.into(),
-            alt: "The picture you chose".into(),
-        }));
-    }
-    if grant.is_some() {
-        blocks.push(Block::Button(button("again", "Read it again")));
-    }
-    blocks
-}
-
-impl exports::elastos::bus::lifecycle::Guest for Capsule {
-    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        let mut grant: Option<String> = None;
-        let mut shown = Shown::Nothing("No file chosen yet.");
-        loop {
-            if let Err(error) = present(screen(&shown, grant.as_deref())).await {
-                // Home may refuse a picture that the app could read.
-                present(screen(&Shown::Refused(format!("{error:?}")), grant.as_deref())).await?;
-            }
-            shown = loop {
-                match events.next().await {
-                    Some(Event::FilePicked((_, given))) => {
-                        let seen = look(CHOSEN, &given).await;
-                        grant = Some(given);
-                        break seen;
-                    }
-                    Some(Event::Cancelled(_)) => break Shown::Nothing("You chose no file."),
-                    Some(Event::Pressed(action)) if action == "again" => {
-                        break look(CHOSEN, grant.as_deref().unwrap_or_default()).await;
-                    }
-                    Some(Event::GrantRevoked(ended)) if Some(&ended) == grant.as_ref() => {
-                        break Shown::Nothing("The file is no longer shared.");
-                    }
-                    Some(Event::StopRequested) | None => return Ok(()),
-                    Some(_) => {}
-                }
-            };
+impl Files {
+    /// Read the file and see how it can be shown.
+    async fn look<B: Bus>(&mut self, bus: &mut B) -> Shown {
+        let file = self.file.clone().unwrap_or_default();
+        let bytes = match bus.read_bytes(&file, MOST).await {
+            Ok(bytes) => bytes,
+            Err(why) => return Shown::Said(format!("Home refused: {why}")),
+        };
+        let kind = bytes.get(..4).unwrap_or_default();
+        if !matches!(kind, b"\x89PNG" | b"RIFF") && !kind.starts_with(b"\xFF\xD8") {
+            // A screen takes no control characters.
+            let text = String::from_utf8_lossy(&bytes);
+            let text: String = text.chars().filter(|ch| !ch.is_control()).take(200).collect();
+            return Shown::Said(format!("The file says: {text}"));
         }
+        self.shown = Shown::Picture;
+        if fits_as_picture(&bytes) {
+            return Shown::Picture;
+        }
+        // An app can stop here. This one asks Home too, to show its answer.
+        let home = match self.screen() {
+            Ok(page) => bus.present(&page).await,
+            Err(why) => Err(why.into()),
+        };
+        Shown::Said(match home {
+            Err(why) => format!("Home refused: {why}"),
+            Ok(()) => "Home showed what the library would not.".into(),
+        })
     }
 }
 
-export!(Capsule);
+impl App for Files {
+    fn screen(&self) -> Result<Document, String> {
+        let mut page = Document::new();
+        page.heading(1, "Shared file")?;
+        page.file_picker("choose", "Choose a file")?;
+        match (&self.shown, &self.file) {
+            (Shown::Said(words), _) => page.paragraph(words)?,
+            (Shown::Picture, Some(file)) => {
+                page.paragraph("The file is a picture.")?;
+                page.picture(file, "The picture you chose")?;
+            }
+            _ => page.paragraph("No file chosen yet.")?,
+        }
+        if self.file.is_some() {
+            page.button("again", "Read it again")?;
+        }
+        Ok(page)
+    }
+
+    async fn on_event<B: Bus>(&mut self, event: Event, bus: &mut B) -> Result<(), HostError> {
+        match event {
+            Event::FilePicked { grant, .. } => {
+                self.file = Some(grant);
+                self.shown = self.look(bus).await;
+            }
+            Event::Pressed(_) => self.shown = self.look(bus).await,
+            Event::Cancelled(_) => self.shown = Shown::Said("You chose no file.".into()),
+            Event::GrantRevoked(ended) if Some(&ended) == self.file.as_ref() => {
+                self.shown = Shown::Said("The file is no longer shared.".into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+export_app!(Files);

@@ -284,7 +284,12 @@ fn admit(node: &Block, depth: usize, counts: &mut Counts) -> Result<(), String> 
         Block::Picture { .. } if std::mem::replace(&mut counts.picture, true) => {
             Err("a document has at most one picture".to_string())
         }
-        Block::Image { grant, alt } | Block::Picture { grant, alt } => {
+        // As in Home: only the words a person reads count.
+        Block::Picture { grant, .. } if grant.is_empty() => {
+            Err("a picture names a file the app has read".to_string())
+        }
+        Block::Picture { alt, .. } => text(alt, counts),
+        Block::Image { grant, alt } => {
             if grant.is_empty() {
                 return Err("a control names a grant".to_string());
             }
@@ -397,6 +402,11 @@ impl Document {
 
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
+    }
+
+    pub(crate) fn has_picture(&self) -> bool {
+        let picture = |block: &Block| matches!(block, Block::Picture { .. });
+        self.blocks.iter().any(picture)
     }
 }
 
@@ -567,6 +577,15 @@ mod tests {
         assert!(doc.picture("", "nothing").is_err());
         doc.picture("shared-file:1", "one").unwrap();
         assert!(doc.picture("shared-file:2", "two").is_err());
+        // Home counts the same words, so what fits here fits there.
+        let mut full = Document::new();
+        full.picture("shared-file:1", "Photo").unwrap();
+        let words = MAX_DOCUMENT_BYTES - "Photo".len();
+        for start in (0..words).step_by(1000) {
+            full.paragraph(&"w".repeat(1000.min(words - start)))
+                .unwrap();
+        }
+        assert!(full.paragraph("w").is_err());
         for block in &doc.blocks {
             let items = vec![Item::Blocks(vec![block.clone()])];
             fail(Block::List {

@@ -2,7 +2,7 @@
 //! both call these. This crate has no runtime, server, or wasmtime dependency.
 
 mod picture;
-pub use picture::{picture_measures_ok, picture_size, MAX_PICTURE_PIXELS};
+pub use picture::{picture_measures_ok, picture_size, MAX_PICTURE_SIDE};
 
 pub const MAX_BUTTONS: usize = 8;
 pub const MAX_ACTION_BYTES: usize = 64;

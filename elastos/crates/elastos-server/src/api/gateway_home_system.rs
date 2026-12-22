@@ -2124,8 +2124,8 @@ async fn managed_frame_nodes(
             else {
                 return (0, Vec::new());
             };
-            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, after).await
-            {
+            // The first try may have used up the wait, so this one answers at once.
+            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, None).await {
                 FrameAnswer::Frame(revision, nodes) => (revision, nodes),
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
