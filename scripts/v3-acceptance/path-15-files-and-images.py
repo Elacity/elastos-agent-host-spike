@@ -1,8 +1,11 @@
 """Path 15: the app kit, files and images (KIT-1).
 
-A real app asks for a file. The person chooses one in Home, the app shows it as text or as a picture, and nothing
-else of the person's files is within its reach. As the owner and as a guest, in Home's own page at desktop and phone
-size, in an installed Home that runs `elastos gateway` with its apps in their second process.
+Files and images: a real app asks for a file. The person chooses one in Home, the app shows it as text or as a
+picture, and nothing else of the person's files is within its reach. As the owner and as a guest, in Home's own page
+at desktop and phone size, in an installed Home that runs `elastos gateway` with its apps in their second process.
+
+The kit itself, with kit_journey.py: a new project with the app library, every kind of block, a part of its own, and
+renewing the library.
 """
 import base64
 import copy
@@ -15,6 +18,8 @@ import subprocess
 import zlib
 from pathlib import Path
 
+import app_journey
+import kit_journey
 import v3home
 from v3home import ROOT, Case, NoResult, edit_manifest, one_line, script
 
@@ -270,6 +275,11 @@ with Case("KIT-1") as case:
         for person, _ in people:
             after_sign_out(person)
         browser(home, (owner, guest))
-        proven("as the owner and as a guest, the app got only the one file its person chose, never another file, a "
+        # The kit last: its projects and previews need no Home, and use the program that this Home installed.
+        kit = home.folder / "kit"
+        kit.mkdir()
+        kit_journey.journey(app_journey.Program(home.elastos, home.env, lambda what: home.record(home.installed(), what)),
+                            kit, home.data)
+        proven("a new project used every kind of block and a part of its own, and renewed its library; as the owner and as a guest, the app got only the one file its person chose, never another file, a "
                "folder or a name; Home showed a picture of up to 12 KiB and refused a larger one; the right ended at "
                "sign-out; and all of it was used in Home's page at desktop and phone size")
