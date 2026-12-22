@@ -52,17 +52,11 @@ impl AdmittedRuntime {
 /// An installed Home admits only bytes that match its signed release.
 /// A source Home with no release continues only through `dev_mode = true`.
 pub fn checked_running_runtime(data_dir: &Path) -> anyhow::Result<AdmittedRuntime> {
-    admit_runtime(data_dir, running_sha256, || Ok(std::env::current_exe()?))
-}
-
-#[cfg(unix)]
-fn running_sha256() -> anyhow::Result<String> {
-    crate::running_executable::RunningExecutable::launch_sha256()
-}
-
-#[cfg(not(unix))]
-fn running_sha256() -> anyhow::Result<String> {
-    Ok(crate::running_executable::RunningExecutable::current()?.sha256)
+    admit_runtime(
+        data_dir,
+        || Ok(crate::running_executable::RunningExecutable::current()?.sha256),
+        || Ok(std::env::current_exe()?),
+    )
 }
 
 fn admit_runtime(
@@ -1574,9 +1568,9 @@ ns['main']()
     #[test]
     fn a_kept_good_hash_never_lets_changed_bytes_start() {
         use crate::program_digest::tests::{
-            full_reads, needs_fine_times, plant, rely_on_this_file_system,
+            full_reads, needs_fine_times, plant, rely_on_this_machine,
         };
-        let _relied = rely_on_this_file_system();
+        let _relied = rely_on_this_machine();
         let folder = tempfile::tempdir().unwrap();
         let install = folder.path().join("runtime");
         std::fs::write(&install, b"signed program").unwrap();
@@ -1586,10 +1580,8 @@ ns['main']()
         let fixture = crate::installed_release::tests::Fixture::bound_to(&install);
         let good = hex::encode(sha2::Sha256::digest(b"signed program"));
         let admit = || admit_runtime(&fixture.data, || Ok(good.clone()), || Ok(install.clone()));
-        let settle = || std::thread::sleep(std::time::Duration::from_millis(2100));
 
         // An unchanged program is read once, checked every time, and starts.
-        settle();
         admit().unwrap();
         let reads = full_reads();
         let admitted = admit().unwrap();
@@ -1601,7 +1593,6 @@ ns['main']()
         assert!(admit().is_err());
 
         // The worst case: "good" is kept for exactly these changed bytes.
-        settle();
         plant(&install, &good);
         let reads = full_reads();
         let admitted = admit().expect("the kept result says the installation matches");

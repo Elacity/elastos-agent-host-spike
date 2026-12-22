@@ -1050,6 +1050,13 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     return app ? JSON.stringify([String(app), String(opening || "")]) : "";
   };
   let last = showing();
+  // While the tab is in the background Home may have ended this app. What was
+  // painted is covered until Home answers again; drafts and focus stay.
+  const cover = (on) => {
+    if (!root.style) return;
+    root.style.opacity = on ? "0" : "";
+    root.style.pointerEvents = on ? "none" : "";
+  };
   // The read in flight, so a new opening does not wait behind it.
   let reading = null;
   const hidden = () => {
@@ -1068,8 +1075,10 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const now = showing();
     if (now === last) return;
     last = now;
+    failures = 0;
     setStatus("");
     if (reading) reading.drop();
+    cover(false);
     if (!painted.has(root)) return;
     const authorized =
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
@@ -1149,6 +1158,13 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const authorized =
       typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
     let dropped = false;
+    // Asked at the moment of painting, whatever is painted.
+    const onScreen = () => !dropped && !hidden() && showing() === asked &&
+      (typeof authorized !== "function" || authorized());
+    const paint = (frame, ...input) => {
+      paintFrame(root, frame, options.readImage, handlePress, authorized, ...input);
+      cover(false);
+    };
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined)),
@@ -1165,15 +1181,13 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
         }),
       ]);
       failures = 0;
-      if (dropped || showing() !== asked || (typeof authorized === "function" && !authorized())) return;
-      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change);
+      if (!onScreen()) return;
+      paint(frame, options.submit, options.change);
       if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
       // Home did not fail: this page stopped asking about the app it left.
       if (!dropped) failures += 1;
-      if (!dropped && failures >= 2) {
-        paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
-      }
+      if (failures >= 2 && onScreen()) paint(unavailableFrame);
     } finally {
       clearDeadline(timer);
       busy = false;
@@ -1189,7 +1203,9 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   const poll = schedulePoll(tick, intervalMs);
   if (typeof document !== "undefined" && typeof options.hidden !== "function") {
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) tick();
+      if (!document.hidden) return repoll();
+      if (reading) reading.drop();
+      cover(true);
     });
   }
   return poll;

@@ -676,6 +676,31 @@ test("a newly opened app never shows what was painted before it", async () => {
   }
 });
 
+test("what is on screen is asked at the moment of painting, without any notice", async () => {
+  for (const change of ["opening", "background"]) {
+    const panel = root();
+    panel.dataset.app = "documents";
+    panel.dataset.opening = "one";
+    let answer;
+    let background = false;
+    const timer = startHomeFrame(
+      panel,
+      () => new Promise((resolve) => { answer = resolve; }),
+      60000,
+      { deadlineMs: 60000, hidden: () => background },
+    );
+    try {
+      if (change === "opening") panel.dataset.opening = "two";
+      else background = true;
+      answer({ revision: 1, nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "late words" }] }] });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.ok(!texts(panel).includes("late words"), change);
+    } finally {
+      clearInterval(timer);
+    }
+  }
+});
+
 test("button blocks render as native buttons with action, spans and disabled state", () => {
   const panel = root();
   panel.dataset.app = "docs-v2";

@@ -292,6 +292,12 @@ let refreshV2Frame = null;
 const homeV2Frame = document.getElementById("home-v2-frame");
 const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 
+// The page counts what a person opens in the panel. A launch answer is used
+// only while nothing was opened after it. Home gets the launches one after the
+// other, so the last one asked for is also the last one it starts.
+let v2Openings = 0;
+let v2LaunchTurn = Promise.resolve();
+
 // `opening` is the id of the running app that this launch opened. The frame of
 // that one app is all the panel ever shows.
 function showV2App(id, opening = "") {
@@ -720,11 +726,23 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
   };
   const readBackgroundImage = [HOME_GUI_SHELL_ID, SYSTEM_APP_ID].includes(target)
     ? createHomeBackgroundImageReader() : null;
-  const launched = await fetchJson("/api/apps/home/launch", {
+  const send = () => fetchJson("/api/apps/home/launch", {
     method: "POST",
     ...(renewHomeToken ? { headers: { "x-elastos-browser-renew-token": renewHomeToken } } : {}),
     body: JSON.stringify(body),
   });
+  // Only what is known to open elsewhere is no opening in the panel: a window,
+  // the renewal of one, and the desktop itself.
+  const panel = !renewHomeToken && query.shell_mode !== "root" &&
+    targetById(shellState.currentSummary, target)?.attach_kind !== "iframe";
+  const number = panel ? ++v2Openings : 0;
+  if (panel) {
+    v2LaunchTurn = v2LaunchTurn.catch(() => {}).then(() => {
+      if (!authorityCurrent()) throw new Error("Home session changed");
+      return send();
+    });
+  }
+  const launched = await (panel ? v2LaunchTurn : send());
   const capsuleId = typeof launched?.capsule_id === "string" ? launched.capsule_id : "";
   if (launched?.attach_kind === "iframe") {
     rememberLaunchedAppContext(launched, readBackgroundImage, authorityCurrent);
@@ -739,11 +757,15 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     }
   }
   // A typed-frame app draws in the v2 frame without an iframe window. An
-  // iframe launch, a renewal, and a launch with no capsule id leave the frame
-  // that is already showing.
+  // iframe launch, a renewal, a launch with no capsule id, one that something
+  // else was opened after, and one of a person who left leave the frame that is
+  // already showing.
   if (
     launched?.attach_kind === "component" &&
     capsuleId &&
+    !renewHomeToken &&
+    (!panel || number === v2Openings) &&
+    authorityCurrent() &&
     (!launched.launch_status || launched.launch_status === "launched")
   ) {
     showV2App(capsuleId, typeof launched.opening === "string" ? launched.opening : "");
@@ -3329,6 +3351,12 @@ async function pressHomeV2Frame({ app, revision, action }) {
   return { ok: response.ok, status: response.status, text };
 }
 
+function readHomeV2Frame(signal) {
+  const app = homeV2Frame.dataset.opening || homeV2Frame.dataset.app || "";
+  if (!app) return Promise.resolve({ revision: 0, nodes: [] });
+  return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
+}
+
 if (homeV2Frame) {
   const sendFrameInput = (kind, body) => fetchJson("/api/apps/home/frame/" + kind, {
     method: "POST",
@@ -3336,11 +3364,7 @@ if (homeV2Frame) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(3000),
   });
-  startHomeFrame(homeV2Frame, (signal) => {
-    const app = homeV2Frame.dataset.opening || homeV2Frame.dataset.app || "";
-    if (!app) return Promise.resolve({ revision: 0, nodes: [] });
-    return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
-  }, 2000, {
+  startHomeFrame(homeV2Frame, readHomeV2Frame, 2000, {
     checkAuthority: createHomeAuthorityCheck,
     press: pressHomeV2Frame,
     submit: (body) => sendFrameInput("submit", body),
