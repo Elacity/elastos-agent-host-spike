@@ -477,6 +477,74 @@ esac
   proven("one yes for one app")
 """)[0], state)
 
+    def test_path_2_takes_only_homes_own_refusal_of_a_changed_file(self):
+        """A program that crashes, ends early, cannot read a file or cannot start has not refused anything."""
+        helpers = (SOURCE / "path-02-app-install.py").read_text().split("\nwith Case(")[0]
+        differs = "installed folder differs from the signed capsule record bundle CID for"
+        kubo = {"bin/kubo": "Error: kubo was refused: /h/bin/kubo differs from the executable extracted from its signed "
+                            "archive",
+                "capsules/kubo/ipfs": f"Error: kubo was refused: bundle_cid_mismatch: {differs} kubo: record a",
+                "bin/ipfs-provider": "installed component 'ipfs-provider' at /h failed checksum verification against /c"}
+        # What the command answers for a changed file: (how it ended, what it said). None is Home's own refusal.
+        for name, answer, state in (
+                ("refused", None, "PASS"), ("crash", (-11, ""), "FAIL"), ("early exit", (0, ""), "FAIL"),
+                ("parse error", (1, "Error: expected value at line 1"), "FAIL"),
+                ("spawn error", (1, "Error: Failed to spawn ipfs-provider: killed"), "FAIL"),
+                ("panic with the right words", (1, "panicked at {words}"), "FAIL"),
+                ("right words, but no refusal", (0, "{words}"), "FAIL")):
+            for broken in kubo:  # one file at a time; the others are refused as they should be
+                with self.subTest(f"kubo: {name}, {broken}"):
+                    self.assertEqual(self.one(helpers + RAN + f"""home, kubo = c.homes[0], {kubo!r}
+  for file in kubo:
+      (home.data / file).parent.mkdir(parents=True, exist_ok=True); (home.data / file).write_text("the file")
+  def kubo_that_ran(home):
+      for file, words in kubo.items():
+          if (home.data / file).read_text() != "the file":
+              ended, said = {answer!r} if file == {broken!r} and {answer!r} else (1, words)
+              return "", ended, said.replace("{{words}}", words)
+      return "signed kubo daemon", None, ""
+  programs_of_providers(home)
+  proven("refused")
+""")[0], state)
+        checksum = "installed component '{name}' at /h failed checksum verification against /c"
+        record = "bundle_cid_mismatch: " + differs + " {name}: record a"
+        for name, says, state in (
+                ("refused", None, "PASS"), ("crash", "Skipping {name}: Failed to spawn {name}: signal 9", "FAIL"),
+                ("ends early", "Skipping {name}: exited before it was ready", "FAIL"),
+                ("parse error", "Skipping {name}: cannot admit '{name}': capsule.json: expected value", "FAIL"),
+                ("panic", "Skipping {name}: {words}\npanicked at x", "FAIL"),
+                ("started all the same", "{start} /h\nSkipping {name}: {words}", "FAIL"),
+                ("another file's refusal", "Skipping {name}: {other}", "FAIL")):
+            for opens in (True, False):
+                with self.subTest(f"provider: {name}, app opens: {opens}"):
+                    self.assertEqual(self.one(helpers + RAN + f"""home, says = c.homes[0], {says!r}
+  for name in SECOND:
+      for file, text in ((f"bin/{{name}}", "the file"), (f"capsules/{{name}}/capsule.json", '{{"description": "it"}}')):
+          (home.data / file).parent.mkdir(parents=True, exist_ok=True); (home.data / file).write_text(text)
+  home.log = home.folder / "home.log"; home.log.write_text("could not start the installed app: an older start")
+  (home.data / "logs").mkdir()
+  def start():
+      runtime = own = ""
+      home.opens = True
+      for name, line in SECOND.items():
+          program = (home.data / "bin" / name).read_text() != "the file"
+          manifest = "it" not in (home.data / "capsules" / name / "capsule.json").read_text()
+          words = ({checksum!r} if program else {record!r}).replace("{{name}}", name)
+          other = ({record!r} if program else {checksum!r}).replace("{{name}}", name)
+          if not program and not manifest: runtime += line + " /h\\n"; continue
+          told = (says or "Skipping {{name}}: {{words}}").replace("{{words}}", words).replace("{{other}}", other)
+          told = told.replace("{{start}}", line).replace("{{name}}", name) + "\\n"
+          home.opens = {opens}
+          runtime += told if {opens} or "{{start}}" in (says or "") else ""
+          own += "" if {opens} else "Runtime could not start the installed app error=" + told.split(": ", 1)[1]
+      (home.data / "logs/runtime.log").write_text(runtime if home.opens or "capsule from" in runtime and says else "")
+      home.log.open("a").write(own)
+  home.stop, home.start = (lambda: None), start
+  home.post = lambda *_: type("Reply", (), dict(status=200, json=dict(capsule_id="a" if home.opens else None)))
+  providers_of_the_second_process(home, "app")
+  proven("refused")
+""", seconds=20)[0], state)
+
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}
         for change in ({"commit": "d" * 40}, {"schema": "elastos.v3-acceptance/v1"}, {"harness": "b" * 64}):

@@ -63,18 +63,29 @@ def add(home, bundle, cid):
     assert home.passkey.count == before + 1, "an app was added to Home without the owner's passkey"
 
 
-def flipped(path):
-    """Change one byte of an installed file: a function that puts it back."""
+def changed_file(path):
+    """Change an installed file a little: a function that puts it back. A manifest stays valid JSON with one other
+    letter, so that only comparing it with the signed release can refuse it."""
     kept, mode = path.read_bytes(), path.stat().st_mode
-    path.chmod(mode | 0o600)
-    path.write_bytes(kept[:-1] + bytes([kept[-1] ^ 1]))
-    path.chmod(mode)
+    if path.suffix == ".json":
+        word = json.loads(kept)["description"].encode()
+        new = kept.replace(word, word[:-1] + (b"y" if word.endswith(b"x") else b"x"), 1)
+        assert json.loads(new) != json.loads(kept), "the test did not change the manifest"
+    else:
+        new = kept[:-1] + bytes([kept[-1] ^ 1])
 
-    def put_back():
+    def write(content):
         path.chmod(mode | 0o600)
-        path.write_bytes(kept)
+        path.write_bytes(content)
         path.chmod(mode)
-    return put_back
+    write(new)
+    return lambda: write(kept)
+
+
+def refusal(name, file):
+    """The words of Home's own check for this changed file. Any other way to end, such as a crash, is no refusal."""
+    return (rf"installed component '{name}' at .* failed checksum verification" if file.startswith("bin/") else
+            rf"bundle_cid_mismatch: installed folder differs from the signed capsule record bundle CID for {name}:")
 
 
 def stand_in_kubo(home, label):
@@ -122,7 +133,7 @@ def family(pid):
 
 def kubo_that_ran(home):
     """Start ipfs-provider, which starts kubo itself, while the environment names another kubo:
-    (what the kubo that ran wrote down, what the command said)."""
+    (what the kubo that ran wrote down, how the command ended or None, all it said)."""
     ran, planted = home.folder / "kubo-ran", home.folder / "planted-kubo"
     ran.write_text("")
     planted.write_text(stand_in_kubo(home, "planted"))
@@ -139,6 +150,7 @@ def kubo_that_ran(home):
                 words = said((home.folder / "provider.log").read_text(errors="replace"))
                 raise NoResult(f"ipfs-provider neither started kubo's daemon nor ended: {ran.read_text()!r}; {words}")
         finally:
+            ended = provider.poll()
             # A provider that is left over would hold the lock that the next one waits for.
             for one in reversed(family(provider.pid)):
                 try:
@@ -147,22 +159,32 @@ def kubo_that_ran(home):
                     pass
             provider.wait(30)
     home.record(program, "command run ipfs-provider")
-    return ran.read_text(), said((home.folder / "provider.log").read_text(errors="replace"))
+    return ran.read_text(), ended, (home.folder / "provider.log").read_text(errors="replace")
+
+
+KUBO_REFUSALS = {
+    "bin/kubo": r"kubo was refused: .*bin/kubo differs from the executable extracted from its signed archive",
+    "capsules/kubo/ipfs": rf"kubo was refused: .*{refusal('kubo', 'capsules/')}",
+    "bin/ipfs-provider": refusal("ipfs-provider", "bin/")}
 
 
 def programs_of_providers(home):
     """A program that a provider starts itself is the signed one, also when the environment names another."""
-    ran, words = kubo_that_ran(home)
-    assert "signed kubo daemon" in ran and "planted" not in ran, \
-        f"ipfs-provider did not start the signed kubo: {ran or words}"
-    for file in ("bin/kubo", "capsules/kubo/ipfs", "bin/ipfs-provider"):
-        put_back = flipped(home.data / file)
+    def signed_one_runs(when):
+        ran, _, log = kubo_that_ran(home)
+        assert "signed kubo daemon" in ran and "planted" not in ran, \
+            f"{when} ipfs-provider did not start the signed kubo: {ran or said(log)}"
+    signed_one_runs("with the files of the release")
+    for file, words in KUBO_REFUSALS.items():
+        put_back = changed_file(home.data / file)
         try:
-            ran, words = kubo_that_ran(home)
+            ran, ended, log = kubo_that_ran(home)
         finally:
             put_back()
         assert not ran, f"with a changed {file} a kubo ran: {ran}"
-    assert "signed kubo daemon" in kubo_that_ran(home)[0], "after the files were put back no kubo ran"
+        assert ended == 1 and "panicked at" not in log and re.search(words, log), \
+            f"with a changed {file} the command ended with {ended}, but not with Home's refusal: {said(log)}"
+    signed_one_runs("after the files were put back")
 
 
 SECOND = {"did-provider": "did-provider capsule from", "wallet-provider": "wallet-provider v2 capsule from"}
@@ -170,46 +192,49 @@ SECOND = {"did-provider": "did-provider capsule from", "wallet-provider": "walle
 
 def second_process(home, app):
     """Start Home and open an app from its launcher: (which of the two providers started in the Runtime process that
-    runs apps, whether that process started at all, what it or Home said)."""
+    runs apps, by its own log; whether the app opened; that log; what Home's log says since this start)."""
     log = home.data / "logs/runtime.log"
     home.stop()
     log.write_text("")
     before = home.log.stat().st_size
     home.start()
     launched = home.post("/api/apps/home/launch", {"target": app, "query": {"home_origin": home.origin}})
+    opened = launched.status == 200 and bool(launched.json.get("capsule_id"))
 
     def decided():
         text = log.read_text(errors="replace")
         return all(line in text or f"Skipping {name}" in text for name, line in SECOND.items())
-    # Home checks some programs before it starts that process. Then only Home's own log names the reason.
-    runs = launched.status == 200 and bool(launched.json.get("capsule_id"))
-    if runs and not home.until(decided):
+    # Home checks some programs before it starts that process. Then the app does not open, and Home's log says why.
+    if opened and not home.until(decided):
         raise NoResult("the process that runs apps never said which providers it started")
-    text = log.read_text(errors="replace")
-    if not runs:
-        with home.log.open("rb") as own:
-            own.seek(before)
-            text = f"{own.read().decode(errors='replace')}\n{launched}"
-    return {name for name, line in SECOND.items() if line in text}, runs, text
+    runtime = log.read_text(errors="replace")
+    with home.log.open("rb") as own:
+        own.seek(before)
+        return {name for name, line in SECOND.items() if line in runtime}, opened, runtime, \
+            own.read().decode(errors="replace")
 
 
 def providers_of_the_second_process(home, app):
-    started, runs, text = second_process(home, app)
-    assert runs and started == set(SECOND), f"where apps run, only {sorted(started)} started: {said(text)}"
+    def both_start(when):
+        started, opened, runtime, own = second_process(home, app)
+        assert opened and started == set(SECOND), \
+            f"{when} only {sorted(started)} started where apps run: {said(runtime)}; {said(own)}"
+    both_start("with the files of the release")
     for name in SECOND:
         for file in (f"bin/{name}", f"capsules/{name}/capsule.json"):
-            put_back = flipped(home.data / file)
+            put_back = changed_file(home.data / file)
             try:
-                started, runs, text = second_process(home, app)
+                started, opened, runtime, own = second_process(home, app)
             finally:
                 put_back()
             assert name not in started, f"{name} started although {file} was changed"
-            refusal = rf"Skipping {name}" if runs else rf"'{name}' at .* failed checksum verification"
-            assert re.search(refusal, text), f"nobody refused the changed {file}: {said(text)}"
-            assert not runs or started == set(SECOND) - {name}, f"a changed {file} also stopped the other provider"
-    started, runs, text = second_process(home, app)
-    assert runs and started == set(SECOND), \
-        f"after the files were put back only {sorted(started)} started: {said(text)}"
+            assert "panicked at" not in runtime + own, f"with a changed {file} a program crashed: {said(runtime + own)}"
+            # The refusal must come from the process that runs apps, or from Home when it did not start that process.
+            told = re.search(rf"Skipping {name}: {refusal(name, file)}", runtime) if opened else \
+                re.search(rf"could not start the installed app.*{refusal(name, file)}", own)
+            assert told, f"{name} did not start, but not because {file} was refused: {said(runtime)}; {said(own)}"
+            assert not opened or started == set(SECOND) - {name}, f"a changed {file} also stopped the other provider"
+    both_start("after the files were put back")
 
 
 def app_that_needs(home, bundle, name, part):
