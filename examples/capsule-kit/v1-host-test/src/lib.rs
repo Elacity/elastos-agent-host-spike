@@ -7,13 +7,14 @@
 //! capsule's own `host-test/tests/component.rs` keeps its fixtures and tests.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use elastos_common::localhost::canonicalize_resource_uri as one_name;
 use elastos_common::CapsuleManifest;
-use elastos_compute::providers::ComponentProvider;
 use elastos_compute::ComputeProvider;
+use elastos_server::worker_load_home::app_provider;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -251,7 +252,45 @@ pub fn error(code: &str, message: &str) -> Value {
     json!({ "type": "error", "code": code, "message": message })
 }
 
-/// Loads and starts the capsule in `capsule_dir` once in `ComponentProvider`.
+/// A Home folder with the app worker of this checkout. The owner's `dev_mode`
+/// lets a Home without a signed release start it, as a developer's Home does.
+fn home_with_worker() -> &'static Path {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let elastos = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../elastos");
+        let built = Command::new(env!("CARGO"))
+            .current_dir(elastos)
+            .args(["build", "--locked", "-p", "elastos-component-worker"])
+            .arg("--message-format=json")
+            .output()
+            .expect("cargo builds the app worker");
+        let said = String::from_utf8_lossy(&built.stderr);
+        assert!(
+            built.status.success(),
+            "the app worker does not build: {said}"
+        );
+        let worker = String::from_utf8(built.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|row| row["executable"].as_str().map(PathBuf::from))
+            .expect("cargo names the app worker");
+        let home = worker.with_file_name("capsule-v1-host-test-home");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        // Test processes can share this folder, so each file appears whole.
+        let place = |from: PathBuf, to: PathBuf| std::fs::rename(from, to).unwrap();
+        let mine = home.join(format!("worker-{}", std::process::id()));
+        std::fs::copy(&worker, &mine).unwrap();
+        place(mine, home.join("bin").join(worker.file_name().unwrap()));
+        let mine = home.join(format!("config-{}", std::process::id()));
+        std::fs::write(&mine, "dev_mode = true\n").unwrap();
+        place(mine, home.join("config.toml"));
+        home
+    })
+}
+
+/// Loads and starts the capsule in `capsule_dir` once in `ComponentProvider`,
+/// the way Home does it: the app runs in a worker process of its own.
 /// Returns the Runtime's result and the bridge after the run.
 pub async fn run(
     capsule_dir: &Path,
@@ -259,7 +298,7 @@ pub async fn run(
     bridge: Bridge,
 ) -> (Result<(), String>, Bridge) {
     let bridge = Arc::new(Mutex::new(bridge));
-    let provider = ComponentProvider::new();
+    let provider = app_provider(home_with_worker());
     let host = bridge.clone();
     provider.set_bus_hostcall(Arc::new(move |line, capsule, principal| {
         let response = dispatch_principal(&mut host.lock().unwrap(), line, capsule, principal);
