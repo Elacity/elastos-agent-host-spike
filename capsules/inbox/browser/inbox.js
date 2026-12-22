@@ -1235,9 +1235,25 @@
       button.addEventListener("click", () => {
         Promise.resolve(onClick(button)).catch((error) => {
           setStatus(error.message || "Action failed.");
+          showRefusal(button);
         });
       });
       return button;
+    }
+
+    // The side panel has no status line, and the window cuts a long one. So the
+    // answer to a button also stands right under the buttons of its card.
+    function showRefusal(button) {
+      const actions = button.closest?.(".entry-actions");
+      const text = elements.statusText.textContent;
+      if (!actions?.parentElement || !text) return;
+      actions.parentElement.querySelector(".entry-refusal")?.remove();
+      const note = document.createElement("p");
+      note.className = "entry-refusal";
+      note.setAttribute("role", "alert");
+      note.textContent = text;
+      actions.after(note);
+      note.scrollIntoView({ block: "nearest" });
     }
 
     function createActionButton(label, actionId, className) {
