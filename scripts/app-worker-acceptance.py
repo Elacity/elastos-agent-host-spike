@@ -189,7 +189,6 @@ class InstalledHome(unittest.TestCase):
                 return None
 
         self.token = until("the Runtime", attached, 120)
-        self.before = set(self.family())
 
     def end_host(self):
         if self.host.poll() is None:
@@ -248,11 +247,12 @@ class InstalledHome(unittest.TestCase):
 
     def workers(self):
         """A Mac starts a private checked copy, so the bytes it runs name the
-        worker. Linux hides those of a protected process, so there it is each
-        process that appeared after this Runtime was ready."""
+        worker. Linux hides those of a protected process, but shows the path
+        it was started from. Another provider can start at any time."""
         family = self.family()
         if sys.platform == "linux":
-            return {pid: command for pid, command in family.items() if pid not in self.before}
+            installed = str(self.data / "bin" / WORKER)
+            return {pid: command for pid, command in family.items() if command.startswith(installed)}
         found = {}
         for pid, command in family.items():
             try:
