@@ -15,8 +15,15 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
     guarantee_level: BrowserGuaranteeLevel,
 ) -> Result<(String, Option<crate::setup::VerifiedBrowserImage>), BrowserCompatibilityError> {
     let platform = crate::setup::detect_platform();
-    let refused = |_| BrowserCompatibilityError::EngineNotReady {
-        reason: BrowserEngineReadinessReason::ArtifactInvalid,
+    let refused = |_| {
+        if crate::setup::browser_available(&platform) {
+            BrowserCompatibilityError::EngineNotReady {
+                reason: BrowserEngineReadinessReason::ArtifactInvalid,
+            }
+        } else {
+            // Setup cannot repair what this computer has no Engine for.
+            BrowserCompatibilityError::EngineUnavailable
+        }
     };
     // The readiness question already makes the host programs run, and an image
     // can take minutes to arrive before it.

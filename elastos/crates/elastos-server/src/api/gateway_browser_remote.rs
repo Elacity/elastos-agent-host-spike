@@ -928,6 +928,8 @@ async fn launch(page: &ServedPage) -> Result<Value> {
         !page.closing.load(Ordering::Acquire),
         "Engine launch was canceled"
     );
+    // The other Home may launch long after it prepared.
+    crate::setup::admit_browser_host_use(&page.gateway.data_dir).await?;
     spawn_browser_vz_fixed_media_listener(&prepared.authority).await?;
     mark_browser_vz_transport_dispatched(
         &page.gateway.data_dir,

@@ -87,16 +87,28 @@ pub fn admit_browser_host_programs(
 }
 
 /// The same check for a running Home, before it asks its Engine anything that
-/// makes the host programs run.
+/// makes the host programs run. The Engine keeps the selection it was started
+/// with, so a selection that is gone or empty by now refuses it: there is
+/// nothing left to hold it to.
 pub(crate) async fn admit_browser_host_use(data: &Path) -> anyhow::Result<()> {
     let data = data.to_path_buf();
-    let admitted =
-        tokio::task::spawn_blocking(move || admit_browser_host_programs(&data, &detect_platform()))
-            .await?;
+    let admitted = tokio::task::spawn_blocking(move || {
+        let selection = admit_browser_host_programs(&data, &detect_platform())?;
+        let named = selection
+            .as_ref()
+            .and_then(|selection| selection["adapters"].as_array())
+            .is_some_and(|adapters| !adapters.is_empty());
+        anyhow::ensure!(
+            named || installed_release_source(&data)?.is_none(),
+            "this Home selects no Browser Engine"
+        );
+        Ok(())
+    })
+    .await?;
     if let Err(error) = &admitted {
         tracing::warn!("Browser Engine refused: {error:#}");
     }
-    admitted.map(drop)
+    admitted
 }
 pub(crate) type VerifiedBrowserImage = (
     elastos_common::browser_vm_seed::BrowserVmSeedIdentity,

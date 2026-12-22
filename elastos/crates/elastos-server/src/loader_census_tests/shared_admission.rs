@@ -611,6 +611,16 @@ fn provider_started_programs_keep_their_gates() {
             "admit_browser_host_use(",
         ),
         (
+            "elastos-server/src/api/gateway_browser_remote.rs",
+            "launch",
+            "admit_browser_host_use(",
+        ),
+        (
+            "elastos-server/src/api/gateway_browser.rs",
+            "execute_browser_open",
+            "admit_browser_host_use(",
+        ),
+        (
             "elastos-runtime/src/provider/checked_executable.rs",
             "verify_at_spawn",
             "program.open_verified(",

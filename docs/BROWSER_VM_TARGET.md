@@ -383,11 +383,13 @@ Protocol 2.1 requires that Engine to report readiness; a local socket alone
 provides diagnostic connectivity evidence.
 
 A Home with a signed release starts only the Browser programs of that release.
-Its Engine selection must name the installed `bin/browser-vm-engine-supervisor`
-and, as `ELASTOS_BROWSER_VM_CONTROL_LAUNCHER`, no program outside the release;
-Home refuses any other before the adapter starts and at each Engine launch. An
-owner's own launcher, such as `bin/browser-vm-remote-vz-launcher`, works in
-source Homes only.
+Its Engine selection names each of them by its place in the Home's `bin` folder,
+also the launcher, Python, TURN and debugfs, and names the Home's own data folder
+and platform. A name that is missing, empty or a link refuses the Engine, and so
+does a selection that is gone. Home checks this before the adapter starts, before
+each readiness question and before each launch. `elastos setup` adds names that an
+older selection lacks. An owner's own launcher, such as
+`bin/browser-vm-remote-vz-launcher`, works in source Homes only.
 
 `scripts/setup-source-home.sh` consumes a verified image set. Its artifact
 helper checks rootfs, kernel and initrd against the same build manifest before
