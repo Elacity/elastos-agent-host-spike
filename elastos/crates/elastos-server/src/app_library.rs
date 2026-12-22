@@ -194,6 +194,14 @@ pub fn renew(dir: &Path) -> Result<Option<String>> {
 
 fn renew_with(dir: &Path, before_the_swap: impl FnOnce()) -> Result<Option<String>> {
     let dir = dir.canonicalize()?;
+    // Before anything is read: a link here leads to files of another place.
+    for parent in ["lib", "wit"] {
+        let found = std::fs::symlink_metadata(dir.join(parent));
+        ensure!(
+            found.map_or(true, |meta| meta.is_dir()),
+            "{parent} is not a folder of its own"
+        );
+    }
     let copy = recorded(&dir)?
         .context("this folder has no app library to renew; `elastos capsule init` writes one")?;
     let old = library_files(&dir)?;
@@ -441,6 +449,8 @@ mod tests {
     fn a_link_or_an_empty_folder_stops_renewing() {
         use std::os::unix::fs::symlink;
         for path in [
+            "lib",
+            "wit",
             FOLDERS[0],
             "lib/elastos-capsule-os/src/ui.rs",
             WIT_FILE,
