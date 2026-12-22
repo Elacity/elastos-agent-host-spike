@@ -204,6 +204,16 @@ def unsaved_key(home):
     key.chmod(0o600)
 
 
+def changed_review(home):
+    """One changed byte anywhere in the signed review is refused."""
+    signed = REVIEW.read_bytes()
+    copy = home.folder / "changed-review.json"
+    for place in range(0, len(signed), max(1, len(signed) // 12)):
+        copy.write_bytes(signed[:place] + bytes([signed[place] ^ 1]) + signed[place + 1:])
+        code, _, _ = home.command("security", "verify-audit", copy, "--repo", ROOT, "--custodian", REVIEWER)
+        assert code != 0, f"the signed review with another byte at {place} is accepted"
+
+
 with Case("SEC-AUD") as case:
     with case.check("SEC-AUD") as proven:
         home = case.home().install()
@@ -241,4 +251,5 @@ with Case("SEC-AUD") as case:
                                "exist yet: four review reports and one person's signature are missing")
         code, out, err = home.command("security", "verify-audit", REVIEW, "--repo", ROOT, "--custodian", REVIEWER)
         assert code == 0, f"the signed review does not verify: {said(err or out)}"
+        changed_review(home)
         proven("a real Home's signed audit record and the signed review verify; every change is refused")

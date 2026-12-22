@@ -419,6 +419,7 @@ mod tests {
     use crate::primitives::metrics::MetricsManager;
     #[cfg(unix)]
     use elastos_common::bounded_line::NonBlockingFd;
+    use elastos_common::bounded_line::READ_BUF_BYTES;
     use elastos_common::{CapsuleManifest, CapsuleStatus, CapsuleType};
     use elastos_compute::{CapsuleHandle, CapsuleInfo as ComputeCapsuleInfo, ComputeProvider};
     use std::future::Future;
@@ -823,25 +824,89 @@ mod tests {
         }
     }
 
+    /// The replies to `input`, and how many of its bytes the bridge took. More input
+    /// follows, so a reader that does not stop takes more.
+    async fn wire_u05_exchange(mut input: Vec<u8>) -> (Vec<serde_json::Value>, usize) {
+        struct Counted(Cursor<Vec<u8>>, Arc<std::sync::atomic::AtomicUsize>);
+        impl std::io::Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = std::io::Read::read(&mut self.0, buf)?;
+                self.1.fetch_add(read, std::sync::atomic::Ordering::SeqCst);
+                Ok(read)
+            }
+        }
+        impl FrameRead for Counted {
+            fn wait_readable(&mut self, _: Option<std::time::Instant>) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        input.resize(input.len() + 4 * READ_BUF_BYTES, b' ');
+        input.extend_from_slice(b"\n{\"id\":77,\"request\":{\"type\":\"ping\"}}\n");
+        let (bridge, _) = create_test_bridge().await;
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut output = Vec::new();
+        let reader = Counted(Cursor::new(input), taken.clone());
+        bridge.process_lines(reader, &mut output).await;
+        let replies = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (replies, taken.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn wire_u05_stdio_caps_before_trim_and_stops_at_overflow() {
+        let ping = r#"{"id":1,"request":{"type":"ping"}}"#;
+        let full = format!("{ping}{}", " ".repeat(MAX_LINE_BYTES - ping.len()));
+        let (replies, taken) = wire_u05_exchange(format!("{full} \n{ping}\n").into_bytes()).await;
+        assert_eq!(taken, MAX_LINE_BYTES + READ_BUF_BYTES);
+        assert_eq!(replies.len(), 1, "nothing after the refusal is a request");
+        assert_eq!(replies[0]["response"]["code"], "request_too_large");
+        let (bridge, _) = create_test_bridge().await;
+        let direct = bridge.process_line(&format!("{full} ")).await.unwrap();
+        let direct: serde_json::Value = serde_json::from_str(&direct).unwrap();
+        assert_eq!(direct, replies[0]);
+        assert_eq!(
+            bridge.process_line(&full).await,
+            bridge.process_line(ping).await
+        );
+    }
+
     #[tokio::test]
     async fn wire_u05_stdio_counts_bytes_before_utf8_and_accepts_limit() {
-        let (bridge, _) = create_test_bridge().await;
         let ping = r#"{"id":9,"request":{"type":"ping","note":"Name: 💡"}}"#;
         let mut input = ping.as_bytes().to_vec();
         input.resize(MAX_LINE_BYTES, b' ');
         input.push(b'\n');
         input.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES - 1));
         input.extend_from_slice("💡\n".as_bytes());
-        let mut output = Vec::new();
-        bridge.process_lines(Cursor::new(input), &mut output).await;
-        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output)
-            .into_iter()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let (replies, taken) = wire_u05_exchange(input).await;
+        assert_eq!(taken, 2 * MAX_LINE_BYTES + READ_BUF_BYTES);
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[0]["id"], 9);
         assert_eq!(replies[0]["response"]["type"], "pong");
         assert_eq!(replies[1]["response"]["code"], "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn wire_u05_stdio_refuses_partial_request() {
+        let (bridge, _) = create_test_bridge().await;
+        let mut output = Vec::new();
+        let partial = Cursor::new(r#"{"id":1,"request":{"type":"ping"}}"#);
+        bridge.process_lines(partial, &mut output).await;
+        let reply: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply["response"]["code"], "incomplete_request");
+    }
+
+    /// The program that sent the bytes gets an answer before the end, so it does not
+    /// wait for one that never comes. The answer repeats none of the bytes.
+    #[tokio::test]
+    async fn wire_u05_stdio_answers_invalid_utf8_once_and_stops() {
+        let (replies, taken) = wire_u05_exchange(b"\xff\n{}\n".to_vec()).await;
+        assert_eq!(taken, READ_BUF_BYTES);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], 0);
+        assert_eq!(replies[0]["response"]["code"], "parse_error");
     }
 
     #[tokio::test]
