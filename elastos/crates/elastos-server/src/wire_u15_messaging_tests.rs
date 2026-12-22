@@ -224,12 +224,31 @@ mod live_two_homes {
             .unwrap();
         let localhost_bytes = std::fs::read(&installed_localhost).unwrap();
         let localhost_sha = format!("sha256:{}", hex::encode(Sha256::digest(&localhost_bytes)));
+        // Home runs each app in this program, and only as the release names it.
+        let installed_worker = bin_dir.join("elastos-component-worker");
+        std::fs::copy(find_binary("elastos-component-worker"), &installed_worker).unwrap();
+        std::fs::set_permissions(&installed_worker, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let worker_bytes = std::fs::read(&installed_worker).unwrap();
+        let worker_sha = format!("sha256:{}", hex::encode(Sha256::digest(&worker_bytes)));
         let elastos_bytes = std::fs::read(elastos_bin).unwrap();
         let platform = crate::setup::detect_platform();
         let release_platform = crate::update::detect_release_platform();
         let components_json = json!({
             "schema": "elastos.components/v1",
             "external": {
+                "elastos-component-worker": {
+                    "version": "2.0.0",
+                    "description": "Runs one app in a separate process",
+                    "install_path": "bin/elastos-component-worker",
+                    "platforms": {
+                        platform.clone(): {
+                            "url": "https://example.invalid/elastos-component-worker",
+                            "checksum": worker_sha,
+                            "size": worker_bytes.len(),
+                        }
+                    }
+                },
                 "localhost-provider": {
                     "version": "2.0.0",
                     "description": "Localhost provider",
