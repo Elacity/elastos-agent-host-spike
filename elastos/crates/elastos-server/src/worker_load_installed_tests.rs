@@ -276,6 +276,7 @@ async fn a_missing_or_changed_worker_refuses_the_launch() {
     id.unwrap();
     let error = launch.opened().await.unwrap_err();
     assert!(error.contains("the app did not start"), "{error}");
+    assert!(error.contains("app_worker_unavailable"), "{error}");
     assert!(error.contains("differs from verified release"), "{error}");
     assert!(runtime.list_capsules().await.is_empty());
     assert!(!mark.exists(), "the changed worker ran");
@@ -298,6 +299,7 @@ async fn a_worker_swapped_between_admission_and_start_does_not_run() {
         .unwrap();
     let mark = swap_worker(&data);
     let error = provider.start(&app).await.unwrap_err().to_string();
+    assert!(error.contains("app_worker_unavailable"), "{error}");
     assert!(error.contains("differs from verified release"), "{error}");
     assert!(!mark.exists(), "the swapped worker ran");
 }

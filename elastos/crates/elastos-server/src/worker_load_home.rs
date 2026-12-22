@@ -158,7 +158,8 @@ pub(super) async fn spawn(
     };
     let confined =
         ProviderBridge::spawn_path_allow(WORKER, &authority, executable, home, Default::default())
-            .await?;
+            .await
+            .map_err(|why| anyhow::anyhow!("app_worker_unavailable: {why}"))?;
     let exit = confined.bridge().clone_exit_watch().await;
     let supervised = resident.is_some();
     if exit.is_none() {

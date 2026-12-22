@@ -55,7 +55,9 @@ def pinned_app(home, name):
     code = source.read_text()
     start = code.index("wit_bindgen::generate!(")
     code = code[:start] + PINNED + code[code.index("});", start) + 3:]
-    source.write_text(code.replace("elastos::bus::ui", "elastos::ui::ui").replace("elastos::bus", "elastos::core"))
+    code = code.replace("elastos::bus::ui", "elastos::ui::ui").replace("elastos::bus", "elastos::core")
+    assert code.count(TITLE) == 1, "the starter app shows another title now"
+    source.write_text(code.replace(TITLE, PINNED_TITLE))
     pins = {}
     for folder, package in (("core-0.1", "elastos:core@0.1"), ("ui-0.2", "elastos:ui@0.2")):
         (project / "wit" / folder).mkdir(parents=True)
@@ -66,6 +68,9 @@ def pinned_app(home, name):
     home.build_app(project)
     return project / "dist/bundle"
 
+
+# Each app shows its own title, so a screen says which program drew it.
+TITLE, PINNED_TITLE = '"Starter"', '"Pinned starter"'
 
 PINNED = '''wit_bindgen::generate!({
     path: ["wit/core-0.1", "wit/ui-0.2"],
@@ -133,6 +138,8 @@ with Case("CORE-3") as case:
         second, screen = start(pinned)
         kept = one_new(home, (lost,))
         assert first != second, "the second launch gave the first app again"
+        titles = [PINNED_TITLE.strip('"') in json.dumps(shown["nodes"]) for shown in (last_screen, screen)]
+        assert titles == [False, True], "the second app is not the one with pinned interfaces"
         digest = hashlib.sha256((home.data / "bin" / WORKER).read_bytes()).hexdigest()
         for pid in (lost, kept):
             assert confined(pid) is True, "an app's worker process is not confined by the operating system"

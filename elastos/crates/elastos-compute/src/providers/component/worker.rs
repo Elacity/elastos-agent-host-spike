@@ -547,29 +547,43 @@ mod tests {
                 probed.extend(expected.then_some(name));
             }
         }
-        // Pinned packages have a linker of their own, one import at a time.
+        // Pinned packages have a linker of their own, one import at a time. An
+        // import with no type of its own never fits, and the refusal tells a
+        // function that is there from one that is not.
         let engine = super::resolve_engine(true).unwrap();
-        let app = |name: &str| {
+        let refusal = |name: &str, function: &str, pins: &[&str]| {
             let guest = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
                 .replace("elastos:bus/", "elastos:core/")
                 .replace("@2.0.0", "@0.1.0");
-            let import = format!(r#"(component (import "{name}" (instance))"#);
+            let odd = r#"(param "odd" (tuple u8 char))"#;
+            let import = format!(
+                r#"(component (import "{name}" (instance (export "{function}" (func {odd}))))"#
+            );
             let guest = wat::parse_str(guest.replacen("(component", &import, 1)).unwrap();
-            super::Component::new(&engine, guest).unwrap()
+            let app = super::Component::new(&engine, guest).unwrap();
+            let error = super::super::modular::prepare(&app, |id| pins.contains(&id)).err();
+            format!("{:#}", error.expect("an import that does not fit"))
         };
-        for interface in [
-            "core/runtime@0.1.0",
-            "core/identity@0.1.0",
-            "core/capabilities@0.1.0",
-            "core/providers@0.1.0",
-            "core/clock@0.1.0",
-            "core/random@0.1.0",
-            "ui/ui@0.2.0",
+        let pins = ["elastos:core@0.1", "elastos:ui@0.2"];
+        for (interface, function) in [
+            ("core/runtime@0.1.0", "info"),
+            ("core/identity@0.1.0", "context"),
+            ("core/capabilities@0.1.0", "request"),
+            ("core/providers@0.1.0", "invoke"),
+            ("core/clock@0.1.0", "now-ms"),
+            ("core/random@0.1.0", "fill"),
+            ("ui/ui@0.2.0", "present"),
         ] {
             let name = format!("elastos:{interface}");
-            super::super::modular::prepare(&app(&name), |_| true).unwrap();
+            let missing = "implementation is missing";
+            let there = refusal(&name, function, &pins);
+            assert!(!there.contains(missing), "{name} {function}: {there}");
+            let absent = refusal(&name, "no-such-function", &pins);
+            assert!(absent.contains(missing), "{name}: {absent}");
             probed.push(name);
         }
+        let unpinned = refusal("elastos:ui/ui@0.2.0", "present", &["elastos:core@0.1"]);
+        assert!(unpinned.contains("is not pinned"), "{unpinned}");
         // An interface of types only has nothing to link.
         let mut listed = super::LINKED_INTERFACES.to_vec();
         listed.retain(|name| !name.contains("/types@"));
@@ -577,6 +591,7 @@ mod tests {
         probed.sort_unstable();
         assert_eq!(probed, listed);
         let inbox = "elastos:messaging/inbox@0.1.0";
+        assert!(linked(true, inbox, "send"), "{inbox}");
         // These two are bound, but Home does not answer them for a worker yet.
         // Until it does, an app that needs one is refused by its name.
         for name in ["elastos:bus/modules@2.0.0", inbox] {
