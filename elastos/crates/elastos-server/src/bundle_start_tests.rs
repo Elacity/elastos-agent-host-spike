@@ -13261,7 +13261,6 @@ async fn two_process_managed_home_reads_folder_signatures_and_pins_from_the_pare
         "{text}"
     );
 }
-<<<<<<< HEAD
 
 #[cfg(unix)]
 async fn stage_notes(
@@ -15474,8 +15473,6 @@ async fn catalog_refresh_reports_an_unreachable_runtime_sweep_as_unavailable() -
         .exists());
     Ok(())
 }
-||||||| 8ebc16cd3
-=======
 
 /// A signed Bus v2 program may pin a signed provider bundle. Starting the
 /// program does not start the provider. A program that pins content or a
@@ -15890,4 +15887,3 @@ fn pinned_provider_cids_refuses_unpinned_requirement_and_unknown_key() {
         BundleRefusal::ManifestFieldRefused("capabilities".to_string())
     );
 }
->>>>>>> 914022c81
