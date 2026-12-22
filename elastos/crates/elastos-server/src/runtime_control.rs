@@ -650,6 +650,41 @@ pub fn managed_runtime_data_dirs(parent: &Path) -> Vec<(&'static str, PathBuf)> 
     }
 }
 
+/// Only a managed serve in its own child directory shares the gateway's
+/// executable without owning installation recovery for it.
+pub fn is_managed_child_root(data: &Path) -> bool {
+    #[cfg(unix)]
+    if crate::host_lock::is_subordinate_managed_runtime() {
+        let kind = std::env::var("ELASTOS_RUNTIME_KIND").unwrap_or_default();
+        let parent = crate::api::gateway::home_launch_auth_data_dir(data);
+        if is_managed_user_runtime_kind(&kind) {
+            if let (Ok(root), Ok(child)) = (parent.canonicalize(), data.canonicalize()) {
+                return child
+                    == managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
+                        &root, &kind,
+                    ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+    false
+}
+
+/// Data roots of the managed Runtimes under this gateway Home. A root that is
+/// missing, or redirected to another directory, is left out.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn managed_child_data_dirs(parent: &Path) -> Vec<PathBuf> {
+    let Ok(root) = parent.canonicalize() else {
+        return Vec::new();
+    };
+    managed_runtime_data_dirs(&root)
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .filter(|dir| dir.canonicalize().is_ok_and(|real| real == *dir))
+        .collect()
+}
+
 #[cfg(unix)]
 pub(crate) fn managed_home_child_data_dir(parent: &Path) -> PathBuf {
     managed_runtime_child_data_dir(&managed_runtime_child_home_dir(

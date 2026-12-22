@@ -1646,6 +1646,7 @@ async fn http_status(url: &str) -> u16 {
 async fn a_stopped_plan_is_not_minted() {
     let home = Home::open();
     let flag = std::sync::Arc::new(crate::resource_bridge::ActivationStopFlag {
+        guest: None,
         requested: std::sync::atomic::AtomicBool::new(true),
         cancelled: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2803,6 +2804,7 @@ async fn a_live_plane_does_not_hide_a_retiring_effect_or_stop() {
             session_id: session.to_string(),
             principal: Some("agent-shadow".to_string()),
             cause: None,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -3003,6 +3005,7 @@ async fn a_pending_plan_stays_when_its_capsule_is_still_running() {
             session_id: "session:still".to_string(),
             principal: Some(home.owner.clone()),
             cause: None,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -5656,6 +5659,7 @@ fn planted_capsule(id: &str, agent: &str, ended: bool) -> crate::runtime::Runnin
         session_id: id.to_string(),
         principal: Some(agent.to_string()),
         cause: None,
+        wipe_failed: false,
         ended_at: ended.then(std::time::Instant::now),
     }
 }
@@ -6032,6 +6036,7 @@ async fn a_409_stop_answer_is_signed_failed_and_owed() {
             session_id: "session-no-start".to_string(),
             principal: Some(agent.clone()),
             cause: None,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -6191,6 +6196,7 @@ async fn register_live(home: &Home, session: &str, agent: &str) {
             session_id: session.to_string(),
             principal: Some(agent.to_string()),
             cause: None,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -6352,6 +6358,7 @@ async fn a_stop_for_one_session_leaves_another_sessions_ask_waiting() {
             session_id: "session-kept".to_string(),
             principal: Some(agent.clone()),
             cause: None,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;

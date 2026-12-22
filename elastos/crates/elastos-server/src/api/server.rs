@@ -323,7 +323,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(routes::community_status_router(
             provider_registry.clone(),
             session_registry.clone(),
-        ));
+        ))
+        .layer(Extension(runtime.clone()));
 
     // Attach endpoint — exchanges local secret for a session token.
     let attach_shells = handlers::attach::AttachShells::default();
@@ -578,7 +579,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .layer(Extension(routes::AgentsOnly(false)));
 
     // One read of a resident's stored frame. The shell is the attach shell.
-    let frame_routes = resident_frame_routes(runtime, session_registry.clone(), attach_shells);
+    let frame_routes =
+        resident_frame_routes(runtime, session_registry.clone(), attach_shells.clone());
 
     // Combine all routes
     let mut app = Router::new()
@@ -594,6 +596,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(identity_routes)
         .merge(docs_routes)
         .merge(capsule_mgmt_routes)
+        .layer(Extension(attach_shells))
         .layer(cors.clone());
 
     app = attach_public_capsule_data(app, data_dir.as_deref());

@@ -436,7 +436,7 @@ async fn build_home_summary(
                 &state.data_dir,
                 contact_authority.as_ref(),
                 contact_read.as_ref(),
-                state.collaboration_chat_product_port.as_ref(),
+                state.community_reads(context),
                 &mut home_state.notifications,
             )?;
             apply_services_peer_authority_from_snapshot(
@@ -6693,7 +6693,7 @@ async fn home_realtime_snapshot(
             .ok()
             .and_then(|authority| authority.as_ref()),
         contact_read.as_ref().ok().and_then(|read| read.as_ref()),
-        state.collaboration_chat_product_port.as_ref(),
+        state.community_reads(context),
         &mut home_state.notifications,
     )
     .is_err()

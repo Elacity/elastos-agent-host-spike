@@ -1540,7 +1540,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     }
     if matches!(
         &command,
-        Commands::Serve { .. } | Commands::Gateway { .. } | Commands::Home { browser: true, .. }
+        Commands::Gateway { .. } | Commands::Home { browser: true, .. }
     ) {
         let data_dir = sources::default_data_dir();
         elastos_server::host_lock::authorize_host_process_start(&data_dir)?;

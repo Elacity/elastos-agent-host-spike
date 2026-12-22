@@ -288,7 +288,10 @@ mod imp {
     }
 
     #[cfg(test)]
-    thread_local! { pub(super) static RECREATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    thread_local! {
+        pub(super) static RECREATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(in crate::enclave) static FAIL_LAST_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     pub fn finalize_and_verify_slot_removal(
         root_fd: &OwnedFd,
@@ -317,12 +320,17 @@ mod imp {
                 Err(Errno::ENOTEMPTY | Errno::EEXIST) => return Err(Failed),
                 result => result?,
             }
-            Ok(fsync(root_fd)?)
+            #[cfg(test)]
+            if FAIL_LAST_SYNC.replace(false) {
+                return Err(E::RemovalUnconfirmed);
+            }
+            fsync(root_fd).map_err(|_| E::RemovalUnconfirmed)
         })();
         // A concurrently spawned child can retain this description until exec.
         let unlocked = lock_file.unlock().map_err(io);
         drop(lock_file);
-        remove.and(unlocked)?;
+        remove?;
+        unlocked.map_err(|_| E::RemovalUnconfirmed)?;
         #[cfg(test)]
         if RECREATE.replace(false) {
             nix::unistd::symlinkat(c"missing", root_fd, slot_name)?;
@@ -330,17 +338,33 @@ mod imp {
         match fstatat(root_fd, slot_name, NOFOLLOW) {
             Err(Errno::ENOENT) => Ok(()),
             Ok(_) => Err(Failed),
-            Err(e) => Err(e.into()),
+            Err(_) => Err(E::RemovalUnconfirmed),
+        }
+    }
+
+    /// Ask the disk once more to confirm a slot this Home has removed.
+    pub(crate) fn confirm_removal(root_fd: &OwnedFd, slot_name: &CStr) -> Res<()> {
+        match fstatat(root_fd, slot_name, NOFOLLOW) {
+            Err(Errno::ENOENT) => fsync(root_fd).map_err(|_| E::RemovalUnconfirmed),
+            Ok(_) => Err(Failed),
+            Err(_) => Err(E::RemovalUnconfirmed),
         }
     }
 }
 
 #[cfg(all(
+    test,
     not(elastos_unsupported_os_check),
     any(target_arch = "x86_64", target_arch = "aarch64"),
     any(target_os = "linux", target_os = "macos")
 ))]
-pub(crate) use imp::unlink_name;
+pub(super) use imp::FAIL_LAST_SYNC;
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) use imp::{confirm_removal, unlink_name};
 
 #[cfg(any(
     elastos_unsupported_os_check,

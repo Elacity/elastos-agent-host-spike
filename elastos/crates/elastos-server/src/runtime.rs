@@ -275,6 +275,8 @@ pub struct RunningCapsuleInfo {
     /// Why the activation ended, once it has: `completed` for a natural
     /// return, or the trap's message.
     pub cause: Option<String>,
+    /// Set only by guest storage settlement. A trap also supplies free-form cause text.
+    pub wipe_failed: bool,
     /// When the activation ended; `None` while it is starting or running.
     pub ended_at: Option<std::time::Instant>,
 }
@@ -646,6 +648,7 @@ impl<'a> AdmittedLoadGuard<'a> {
 
 /// The main ElastOS runtime
 pub struct Runtime {
+    pub enclaves: std::sync::OnceLock<Arc<crate::enclave::EnclaveManager>>,
     // Keep the storage provider alive for runtime/lifecycle ownership even
     // before direct storage API calls are exposed from this layer.
     _storage: Arc<dyn StorageProvider>,
@@ -725,6 +728,8 @@ pub struct Runtime {
     /// bridge's wait loop reads and the cause its end records. It goes when
     /// the activation ends.
     activation_stops: Arc<StdRwLock<HashMap<String, Arc<ActivationStop>>>>,
+    /// Guests whose files could not be wiped, each with the name of its app.
+    unwiped_guests: UnwipedGuests,
     /// For each program a content launch is running, by its capsule id: the
     /// content it was launched with. Kept like the ceilings, beside them.
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
@@ -1284,17 +1289,28 @@ impl InstanceAuthority {
     }
 }
 
-/// Settle one instance. `None` revokes nothing and reports success. `Some`
+const GUEST_WIPE_FAILED: &str = "guest storage wipe failed";
+const EARLIER_FILES_LEFT: &str =
+    "This app's earlier files could not be removed yet. Try again, or sign out first.";
+
+/// Settle one instance. Close the slot even without an authority. `Some`
 /// closes that instance's pending plans, revokes its one-use plan token, and
 /// revokes the grants in its store. `guests` hears each revoked grant.
 async fn settle_instance_authority(
     authority: Option<&InstanceAuthority>,
     capsule_id: &str,
     cause: &str,
-    host_state: Option<&elastos_compute::providers::HostState>,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
+    slot: Option<&Arc<crate::enclave::bridge::Guest>>,
 ) -> std::result::Result<(), String> {
-    match authority {
+    let mut wipe_failed = false;
+    if let Some(guest) = slot {
+        wipe_failed = guest.wipe().await.is_err();
+        #[cfg(test)]
+        note_guest_step(if wipe_failed { "not wiped" } else { "wiped" });
+        guest.release_managed_shell().await;
+    }
+    let revoked = match authority {
         Some(authority) => {
             let _ = crate::api::gateway::close_instance_plans(
                 &authority.data_dir,
@@ -1313,12 +1329,18 @@ async fn settle_instance_authority(
                 authority.revocation_dir(),
                 capsule_id,
                 cause,
-                host_state,
+                guests.map(|g| g.host_state()).as_deref(),
                 guests,
             )
             .await
         }
         None => Ok(()),
+    }
+    .map_err(|error| format!("revocation not saved: {error}"));
+    match (revoked, wipe_failed) {
+        (result, false) => result,
+        (Ok(()), true) => Err(GUEST_WIPE_FAILED.into()),
+        (Err(error), true) => Err(format!("{error}; {GUEST_WIPE_FAILED}")),
     }
 }
 
@@ -1348,7 +1370,10 @@ struct ActivationStop {
 impl ActivationStop {
     fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
-            flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
+            flag: Arc::new(crate::resource_bridge::ActivationStopFlag {
+                guest: crate::enclave::bridge::current(),
+                ..Default::default()
+            }),
             calls: StdMutex::new(StopCalls {
                 cause: None,
                 open: HashSet::new(),
@@ -1985,6 +2010,38 @@ enum OwedEnd {
 /// ceiling and principal go away, one `capsule_stop` is audited with the
 /// cause, and the registry entry records the status, cause and end. Nothing
 /// here starts the activation again.
+/// A guest's new start that is loaded and waits for the earlier one to end. If
+/// it never runs, for whatever reason, the component provider forgets it.
+struct PreparedStart(Option<(Arc<ComponentProvider>, elastos_common::CapsuleId)>);
+
+impl PreparedStart {
+    fn give_back(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let (component, id) = self.0.take()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(async move {
+            component.forget_instance(&id).await;
+            #[cfg(test)]
+            note_guest_step("given back");
+        }))
+    }
+}
+
+impl Drop for PreparedStart {
+    fn drop(&mut self) {
+        let _ = self.give_back();
+    }
+}
+
+type UnwipedGuests = Arc<StdMutex<Vec<(String, Arc<crate::enclave::bridge::Guest>)>>>;
+
+/// Test only: what happened to guests' starts, in order.
+#[cfg(test)]
+static GUEST_STEPS: StdMutex<Vec<&'static str>> = StdMutex::new(Vec::new());
+#[cfg(test)]
+fn note_guest_step(step: &'static str) {
+    GUEST_STEPS.lock().unwrap().push(step);
+}
+
 struct ActivationContextHeld {
     id: elastos_common::CapsuleId,
     handle: CapsuleHandle,
@@ -1993,6 +2050,7 @@ struct ActivationContextHeld {
     manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
     model_token_ceilings: Arc<StdRwLock<HashMap<String, AgentModelCeiling>>>,
     activation_stops: Arc<StdRwLock<HashMap<String, Arc<ActivationStop>>>>,
+    unwiped_guests: UnwipedGuests,
     /// The launch contents, by capsule id: a content launch's program reads
     /// its content from here until its end, and no other activation does.
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
@@ -2060,6 +2118,7 @@ impl ActivationContextHeld {
             manifest_capabilities: runtime.bridge_manifest_capabilities.clone(),
             model_token_ceilings: runtime.bridge_model_token_ceilings.clone(),
             activation_stops: runtime.activation_stops.clone(),
+            unwiped_guests: runtime.unwiped_guests.clone(),
             launch_contents: runtime.launch_contents.clone(),
             stop,
             authority,
@@ -2199,6 +2258,19 @@ impl ActivationContextHeld {
         drop(self.live_run.take());
     }
 
+    /// Audit records outlive a guest's files, so they name none of them.
+    fn leave_file_names_out(&self, on: bool) {
+        if let Some(authority) = &self.authority {
+            let logs = [
+                authority.pending_store.audit_log(),
+                authority.capability_manager.audit_log().clone(),
+            ];
+            for log in logs {
+                log.leave_file_names_out(&self.id.0, on);
+            }
+        }
+    }
+
     async fn end_instance(mut self, status: &str, cause: &str) {
         // The end of this session is decided here, under the plan lock, before
         // the entry records `ended_at`. `begin_agent_stop` does not decide it.
@@ -2222,16 +2294,13 @@ impl ActivationContextHeld {
                     self.authority.as_ref(),
                     &self.id.0,
                     cause,
-                    Some(self.component.host_state().as_ref()),
                     Some(self.component.as_ref()),
+                    self.stop.flag.guest.as_ref(),
                 )
                 .await;
                 let ended = match settled {
                     Ok(()) => (status.to_string(), cause.to_string()),
-                    Err(error) => (
-                        CAPSULE_FAILED.to_string(),
-                        format!("{cause}; revocation not saved: {error}"),
-                    ),
+                    Err(error) => (CAPSULE_FAILED.to_string(), format!("{cause}; {error}")),
                 };
                 self.settled = Some(ended.clone());
                 ended
@@ -2266,12 +2335,28 @@ impl ActivationContextHeld {
             }
             self.audited = true;
         }
+        let guest = self.stop.flag.guest.as_ref();
+        if let Some(guest) = guest.filter(|guest| guest.is_unwiped()) {
+            let left = (self.handle.manifest.name.clone(), guest.clone());
+            let unwiped = self.unwiped_guests.lock();
+            unwiped.unwrap_or_else(|e| e.into_inner()).push(left);
+        }
+        #[cfg(test)]
+        if guest.is_some() {
+            note_guest_step("ended");
+        }
         let ended_at = std::time::Instant::now();
         let mut capsules = self.registry.write().await;
         let recorded = if let Some(info) = capsules.get_mut(&self.id.0) {
             if info.ended_at.is_none() {
                 info.status = status.to_string();
                 info.cause = Some(cause.to_string());
+                info.wipe_failed = self
+                    .stop
+                    .flag
+                    .guest
+                    .as_ref()
+                    .is_some_and(|g| g.wipe_failed());
                 info.ended_at = Some(ended_at);
                 true
             } else {
@@ -2306,6 +2391,7 @@ impl ActivationContextHeld {
             .write()
             .unwrap_or_else(|err| err.into_inner())
             .remove(&self.id.0);
+        self.leave_file_names_out(false);
         self.armed = false;
 
         // The sweeper removes the entry at its retention, whichever runtime
@@ -2336,6 +2422,7 @@ impl ActivationContextHeld {
             manifest_capabilities: self.manifest_capabilities.clone(),
             model_token_ceilings: self.model_token_ceilings.clone(),
             activation_stops: self.activation_stops.clone(),
+            unwiped_guests: self.unwiped_guests.clone(),
             launch_contents: self.launch_contents.clone(),
             stop: self.stop.clone(),
             authority: self.authority.clone(),
@@ -2554,6 +2641,26 @@ fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
 }
 
 impl Runtime {
+    pub(crate) fn detach_guest(&self, owner: &elastos_runtime::session::SessionId) -> bool {
+        // Release the activation table before the manager takes its slot lock.
+        let guests: Vec<_> = self
+            .activation_stops
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(|s| s.flag.guest.clone())
+            .filter(|g| &g.owner == owner)
+            .collect();
+        // Try every wipe even if an earlier one failed.
+        let mut all_closed = true;
+        for guest in &guests {
+            if guest.close().is_err() {
+                all_closed = false;
+            }
+        }
+        all_closed
+    }
+
     /// Home's shared grant and frame projection, also used by the Supervisor.
     pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
         self.host_state.clone()
@@ -2576,6 +2683,7 @@ impl Runtime {
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
+            enclaves: Default::default(),
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -2590,6 +2698,7 @@ impl Runtime {
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
             activation_stops: Arc::default(),
+            unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
             access_gate: closed_access_gate(),
@@ -2616,6 +2725,7 @@ impl Runtime {
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
+            enclaves: Default::default(),
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -2633,6 +2743,7 @@ impl Runtime {
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
             activation_stops: Arc::default(),
+            unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
             access_gate: closed_access_gate(),
@@ -4574,6 +4685,7 @@ impl Runtime {
             session_id: session_id.to_string(),
             principal: Some(agent_id.to_string()),
             cause: None,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -5144,6 +5256,12 @@ impl Runtime {
             }
         })?;
 
+        let foreign = crate::enclave::bridge::current().is_some();
+        if foreign && !manifest.is_component_capsule() {
+            return Err(ElastosError::InvalidManifest(
+                "Guest storage requires a component capsule.".into(),
+            ));
+        }
         // Only the checked manifest can select reuse. Hold the turn through
         // registration so simultaneous first opens cannot both start a guest.
         let _single_turn;
@@ -5152,7 +5270,13 @@ impl Runtime {
         }) {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
             _single_turn = turn.lock_owned().await;
-            if let Some(info) = self.reuse_single_resident(&manifest.name, launcher).await? {
+            // Guest storage belongs to one start of an app, so a guest's earlier
+            // start is not reused. It ends below, once this one is ready.
+            let reused = match foreign {
+                true => None,
+                false => self.reuse_single_resident(&manifest.name, launcher).await?,
+            };
+            if let Some(info) = reused {
                 if let Some(handle) = info.handle.clone() {
                     let open_fresh = if let Some((principal, message)) = selector.as_ref() {
                         let component = self.component_guests().ok_or_else(|| {
@@ -5200,6 +5324,8 @@ impl Runtime {
             }
             (None, _) => provider.load(path, manifest).await?,
         };
+        let component = self.component_provider.clone().filter(|_| foreign);
+        let mut prepared = PreparedStart(component.map(|c| (c, handle.id.clone())));
         if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
             self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
@@ -5214,6 +5340,18 @@ impl Runtime {
                     .await?;
             }
         }
+        if let Some(guest) = principal_id.as_ref().filter(|_| foreign) {
+            #[cfg(test)]
+            note_guest_step("prepared");
+            if let Err(error) = self.end_earlier_start(&handle.manifest, guest).await {
+                if let Some(done) = prepared.give_back() {
+                    let _ = done.await;
+                }
+                return Err(error);
+            }
+        }
+        // From here the start itself owns its end.
+        prepared.0 = None;
         self.start_loaded(
             provider,
             &mut handle,
@@ -6177,6 +6315,46 @@ impl Runtime {
         self.reuse_single_resident("documents", principal).await
     }
 
+    /// Under the caller's launch turn, end this guest's earlier start of a
+    /// one-window app. A wipe that failed, now or before, is tried again until
+    /// the files are gone or the visit is over. Until then nothing new starts.
+    async fn end_earlier_start(
+        &self,
+        app: &CapsuleManifest,
+        guest: &BridgePrincipal,
+    ) -> Result<()> {
+        let refused = || ElastosError::Compute(EARLIER_FILES_LEFT.into());
+        if single_v2_app(app) {
+            let same = |id: &str| guest.same_id(id);
+            for earlier in self.live_residents_matching(&app.name, same).await {
+                let ended = self
+                    .stop_capsule_with_reason(&earlier.id, "replaced")
+                    .await?;
+                if ended.is_none_or(|info| info.ended_at.is_none()) {
+                    return Err(refused());
+                }
+            }
+        }
+        let unwiped = || {
+            self.unwiped_guests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        unwiped().retain(|(_, left)| left.is_unwiped());
+        let left: Vec<_> = unwiped()
+            .iter()
+            .filter(|(name, left)| *name == app.name && left.is_for(guest))
+            .map(|(_, left)| left.clone())
+            .collect();
+        for left in left {
+            if !left.wipe_settled().await {
+                return Err(refused());
+            }
+            unwiped().retain(|(_, other)| !Arc::ptr_eq(other, &left));
+        }
+        Ok(())
+    }
+
     /// Under the caller's launch turn, keep the live resident with a visible frame.
     async fn reuse_single_resident(
         &self,
@@ -6281,6 +6459,15 @@ impl Runtime {
         let held = detached_component.as_ref().map(|component| {
             ActivationContextHeld::new(self, handle, component.clone(), carried.take())
         });
+        if let Some(held) = held.as_ref().filter(|h| h.stop.flag.guest.is_some()) {
+            held.leave_file_names_out(true);
+        }
+        // Published before revalidation: detach either sees this slot or won already.
+        if let Some(guest) = held.as_ref().and_then(|h| h.stop.flag.guest.as_ref()) {
+            if !guest.attached().await {
+                return Err(ElastosError::InvalidManifest("Guest session ended.".into()));
+            }
+        }
         drop(live_run);
         drop(carried);
         self.hold_launch_context(handle, principal_id.clone(), model_admission)
@@ -6313,6 +6500,7 @@ impl Runtime {
                 session_id: id.0.clone(),
                 principal: principal_id,
                 cause: None,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -6641,6 +6829,10 @@ impl Runtime {
                 .set_activation_order(&handle.id, Arc::clone(&held.stop.order))
                 .await;
             let component: &dyn ResidentLifecycle = component.as_ref();
+            #[cfg(test)]
+            if held.stop.flag.guest.is_some() {
+                note_guest_step("started");
+            }
             let outcome = match component.start_resident(&handle).await {
                 Ok(mut activation) => {
                     // Only the compute worker's `started` moves the entry from
@@ -6650,7 +6842,20 @@ impl Runtime {
                     }
                     #[cfg(all(test, unix))]
                     pause_watch(&held.plant_key, "outcome").await;
-                    Ok(activation.ended().await)
+                    if let Some(guest) = &held.stop.flag.guest {
+                        tokio::select! {
+                            outcome = activation.ended() => Ok(outcome),
+                            () = guest.wait_for_session_end() => {
+                                let ticket = OpenStop::stage(&held.stop, "Guest session ended.");
+                                if held.component.stop(&handle).await.is_ok() {
+                                    ticket.commit();
+                                }
+                                Ok(activation.ended().await)
+                            }
+                        }
+                    } else {
+                        Ok(activation.ended().await)
+                    }
                 }
                 Err(err) => Err(err),
             };
@@ -8488,6 +8693,218 @@ pub(crate) mod tests {
         (runtime, component)
     }
 
+    #[cfg(all(
+        unix,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn guest_stop_reports_failed_wipe() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (runtime, component) = rt.block_on(retention_runtime(&dir));
+        crate::enclave::bridge::tests::with_guest(|home| {
+            rt.block_on(async {
+                let (mut held, id) = retained_activation(&runtime, component, "guest-stop").await;
+                let ctx = crate::resource_bridge::tests::plan_wait_bridge_for_test(
+                    home, "visitor", &id, &id,
+                );
+                use elastos_runtime::{
+                    capability::{Action, ResourceId},
+                    session::SessionId,
+                };
+                let resource = ResourceId::new("localhost://Local/note");
+                let session = SessionId::from_string(&id);
+                let pending = ctx.pending_store;
+                let manager = ctx.capability_manager;
+                let ask = pending
+                    .create_request(session, resource.clone(), Action::Write)
+                    .await;
+                let token = manager.grant(&id, resource, ask.action, Default::default(), None);
+                pending
+                    .grant_request(ask.id.as_str(), token.clone(), GrantDuration::Session)
+                    .await
+                    .unwrap();
+                held.authority = Some(InstanceAuthority {
+                    pending_store: pending,
+                    capability_manager: manager.clone(),
+                    data_dir: home.into(),
+                    persist_revocations: true,
+                });
+                let slot = std::fs::read_dir(home.join("enclaves"))?
+                    .next()
+                    .unwrap()?
+                    .path();
+                std::fs::rename(slot, home.join("moved"))?;
+                held.end_instance(CAPSULE_STOPPED, "user").await;
+                assert!(!manager.can_still_validate(&token).await);
+                let ended = runtime.get_capsule(&id).await.unwrap();
+                assert_eq!(ended.status, CAPSULE_FAILED);
+                assert_eq!(
+                    ended.cause.as_deref(),
+                    Some("user; guest storage wipe failed")
+                );
+                assert!(ended.ended_at.is_some());
+                use axum::{extract::Path, http::StatusCode, Extension};
+                let runtime = Extension(Arc::new(runtime));
+                let response =
+                    crate::api::routes::stop_capsule(runtime, Path(id), Default::default()).await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                Ok(())
+            })
+        })
+    }
+
+    /// A guest opens a one-window app again: the new start is made ready, then
+    /// the earlier one ends with its files, and only then does the new one run.
+    #[cfg(all(
+        unix,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_guests_second_start_waits_until_the_first_is_wiped() -> anyhow::Result<()> {
+        use crate::enclave::bridge::tests::{sign_in, signed_in, Visitor};
+
+        let home = tempfile::tempdir()?;
+        let visitor = Visitor::new(home.path())?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(Box::pin(async {
+            let (runtime, dir) = people_runtime().await;
+            let folder = dir.path().join("people");
+            let open_as = async |visit: &str| {
+                let person = signed_in(visit);
+                let start = runtime.start_local_with_signer(
+                    &folder,
+                    vec![],
+                    Some(person.clone()),
+                    Some("people"),
+                    None,
+                );
+                Box::pin(visitor.open(home.path(), &person, start)).await
+            };
+            let open = || open_as("visitor");
+            let steps = || std::mem::take(&mut *GUEST_STEPS.lock().unwrap());
+            let slots = || -> Vec<PathBuf> {
+                let slots = std::fs::read_dir(home.path().join("enclaves")).unwrap();
+                slots.map(|slot| slot.unwrap().path()).collect()
+            };
+            let live = async || -> Vec<String> {
+                let all = runtime.list_capsules().await.into_iter();
+                all.filter(|info| info.ended_at.is_none())
+                    .map(|info| info.id)
+                    .collect()
+            };
+            let refused = |answer: Result<(CapsuleHandle, Signer)>| {
+                answer.expect_err("nothing new starts").to_string()
+            };
+
+            steps();
+            let first = open().await?.0.id.0;
+            wait_v2_status(&runtime, &first, true).await;
+            let first_slot = slots();
+            assert_eq!(first_slot.len(), 1);
+            assert_eq!(steps(), ["prepared", "started"]);
+            let second = open().await?.0.id.0;
+            wait_v2_status(&runtime, &second, true).await;
+            assert_eq!(live().await, std::slice::from_ref(&second));
+            let ended = runtime.get_capsule(&first).await.unwrap();
+            assert_eq!(ended.cause.as_deref(), Some("stopped: replaced"));
+            let second_slot = slots();
+            assert_eq!(second_slot.len(), 1);
+            assert_ne!(second_slot, first_slot);
+            assert_eq!(steps(), ["prepared", "wiped", "ended", "started"]);
+
+            // A start that cannot be made ready leaves the running app alone.
+            let program = folder.join(ended.handle.unwrap().manifest.entrypoint);
+            let bytes = std::fs::read(&program)?;
+            std::fs::write(&program, v2_home_bytes("invalid"))?;
+            assert!(refused(open().await).contains("compile"));
+            std::fs::write(&program, bytes)?;
+            assert_eq!(steps(), Vec::<&str>::new());
+            assert_eq!(live().await, std::slice::from_ref(&second));
+            assert_eq!(slots(), second_slot);
+
+            // Its files cannot be removed: nothing new starts, however often
+            // the guest tries.
+            let moved = home.path().join("moved");
+            std::fs::rename(&second_slot[0], &moved)?;
+            for _ in 0..2 {
+                assert!(refused(open().await).contains(EARLIER_FILES_LEFT));
+                assert_eq!(live().await, Vec::<String>::new());
+                assert_eq!(slots(), Vec::<PathBuf>::new());
+            }
+            let twice = ["prepared", "not wiped", "ended", "given back"];
+            assert_eq!(steps(), [&twice[..], &["prepared", "given back"]].concat());
+            // The next try can remove them, and the app opens.
+            std::fs::rename(&moved, &second_slot[0])?;
+            let third = open().await?.0.id.0;
+            wait_v2_status(&runtime, &third, true).await;
+            assert_eq!(steps(), ["prepared", "started"]);
+            let third_slot = slots();
+            assert_eq!(third_slot.len(), 1);
+            assert_ne!(third_slot, second_slot);
+
+            // Or the guest signs out, and signs in again.
+            std::fs::rename(&third_slot[0], &moved)?;
+            assert!(refused(open().await).contains(EARLIER_FILES_LEFT));
+            crate::auth::revoke_session_grant(home.path(), "auth:visitor", crate::auth::now_ts())?;
+            sign_in(home.path(), "next-visit")?;
+            let fourth = open_as("next-visit").await?.0.id.0;
+            wait_v2_status(&runtime, &fourth, true).await;
+            assert_eq!(live().await, std::slice::from_ref(&fourth));
+            runtime.stop_capsule_by_id(&fourth).await?;
+
+            // It does not end in time: nothing new starts either.
+            let component = runtime.component_guests().unwrap().clone();
+            let (_held, stuck) = retained_activation(&runtime, component, "people").await;
+            let mut rows = runtime.running_capsules.write().await;
+            rows.get_mut(&stuck).unwrap().principal = Some("person:local:visitor".into());
+            drop(rows);
+            // The guest gives up while it waits: the new start is given back.
+            steps();
+            let noted = async |step| {
+                while !GUEST_STEPS.lock().unwrap().contains(&step) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                _ = open_as("next-visit") => panic!("the earlier start is still there"),
+                () = noted("prepared") => {}
+            }
+            noted("given back").await;
+            assert_eq!(steps(), ["prepared", "given back"]);
+            let _limit = runtime.limit_stop_wait_for_test(std::time::Duration::from_millis(20));
+            assert!(refused(open_as("next-visit").await).contains(EARLIER_FILES_LEFT));
+            assert_eq!(live().await, [stuck]);
+            assert_eq!(steps(), ["prepared", "given back"]);
+            Ok(())
+        }))
+    }
+
+    #[tokio::test]
+    async fn guest_trap_text_cannot_report_a_wipe_failure() {
+        use axum::{extract::Path, http::StatusCode, Extension};
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, component) = retention_runtime(&dir).await;
+        let (held, id) = retained_activation(&runtime, component, "trap").await;
+        held.end_instance(CAPSULE_FAILED, "trap: guest storage wipe failed")
+            .await;
+        let response = crate::api::routes::stop_capsule(
+            Extension(Arc::new(runtime)),
+            Path(id),
+            Default::default(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
     /// Registers an entry as a start does and makes its context, with
     /// [`ROW_RETENTION`], on the runtime this is awaited on: the activation's
     /// start runtime.
@@ -8514,6 +8931,7 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: None,
                 cause: None,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -11823,6 +12241,12 @@ pub(crate) mod tests {
                 "call $new global.set $set\n      (loop $spin br $spin) i32.const 0)",
                 1,
             ),
+            // Its parts can be read, but the compiler refuses it.
+            "invalid" => source.replacen(
+                "call $new global.set $set\n      call $next)",
+                "call $new global.set $set\n      call $next drop)",
+                1,
+            ),
             _ => source.to_string(),
         };
         wat::parse_str(source).expect("v2 home guest")
@@ -13203,6 +13627,7 @@ pub(crate) mod tests {
                 session_id: id,
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -13471,6 +13896,7 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -13630,6 +14056,7 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -13694,6 +14121,7 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -13832,6 +14260,7 @@ pub(crate) mod tests {
                         session_id: ID.to_string(),
                         principal: None,
                         cause: None,
+                        wipe_failed: false,
                         ended_at: None,
                     })
                     .await;

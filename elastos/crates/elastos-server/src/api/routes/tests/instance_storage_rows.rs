@@ -597,6 +597,7 @@ async fn two_runs_of_one_agent_at_once_keep_separate_storage_grants() {
             session_id: second_id.to_string(),
             principal: Some(agent.clone()),
             cause: None,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;

@@ -6,7 +6,7 @@
 //! Phase 3: Simple file-based logging
 //! Later: Tamper-evident storage, cryptographic chaining, audit capsule
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -281,6 +281,8 @@ pub struct AuditLog {
     echo_stdout: bool,
     /// In-memory buffer of recent events (ring buffer)
     memory_buffer: RwLock<VecDeque<AuditEvent>>,
+    /// Capsules running for a visitor, whose file names are not recorded.
+    unnamed: RwLock<HashSet<String>>,
 }
 
 impl AuditLog {
@@ -291,6 +293,7 @@ impl AuditLog {
             log_path: None,
             echo_stdout: false,
             memory_buffer: RwLock::new(VecDeque::with_capacity(MAX_MEMORY_EVENTS)),
+            unnamed: RwLock::default(),
         }
     }
 
@@ -312,13 +315,52 @@ impl AuditLog {
             log_path: Some(path),
             echo_stdout: false,
             memory_buffer: RwLock::new(VecDeque::with_capacity(MAX_MEMORY_EVENTS)),
+            unnamed: RwLock::default(),
         })
+    }
+
+    /// While `on`, record no file name for this capsule. A name can say as much
+    /// as the file, and records outlive a visitor's files. Checks still see it.
+    pub fn leave_file_names_out(&self, capsule: &str, on: bool) {
+        let mut unnamed = self.unnamed.write().unwrap_or_else(|e| e.into_inner());
+        if on {
+            unnamed.insert(capsule.to_string());
+        } else {
+            unnamed.remove(capsule);
+        }
+    }
+
+    fn without_file_name(&self, mut event: AuditEvent) -> AuditEvent {
+        use AuditEvent::{CapabilityGrant, CapabilityRequested, CapabilityUse};
+        if let CapabilityGrant {
+            capsule_id: id,
+            resource,
+            ..
+        }
+        | CapabilityUse {
+            capsule_id: id,
+            resource,
+            ..
+        }
+        | CapabilityRequested {
+            session_id: id,
+            resource,
+            ..
+        } = &mut event
+        {
+            let unnamed = self.unnamed.read().unwrap_or_else(|e| e.into_inner());
+            if resource.starts_with("localhost://") && unnamed.contains(id) {
+                *resource = "localhost://Local".to_string();
+            }
+        }
+        event
     }
 
     /// Emit an audit event
     ///
     /// This is the ONLY way to create audit records. Capsules cannot call this directly.
     pub fn emit(&self, event: AuditEvent) {
+        let event = self.without_file_name(event);
         // Store in memory buffer
         {
             if let Ok(mut buffer) = self.memory_buffer.write() {

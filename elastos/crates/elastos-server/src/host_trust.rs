@@ -138,8 +138,8 @@ pub(crate) fn write_host_trust(
     crate::auth::atomic_write(&host_trust_path(data_dir), &bytes)
 }
 
-fn captured() -> &'static Mutex<HashMap<PathBuf, bool>> {
-    static CAPTURED: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+fn captured() -> &'static Mutex<HashMap<PathBuf, HostTrustReadV1>> {
+    static CAPTURED: OnceLock<Mutex<HashMap<PathBuf, HostTrustReadV1>>> = OnceLock::new();
     CAPTURED.get_or_init(Default::default)
 }
 
@@ -147,13 +147,24 @@ fn captured() -> &'static Mutex<HashMap<PathBuf, bool>> {
 /// was first read in this process for `data_dir`, and never re-read while
 /// running (restart-only activation).
 pub(crate) fn host_trusted(data_dir: &Path) -> bool {
+    captured_read(data_dir) == HostTrustReadV1::WciOperated
+}
+
+/// Whether a guest here is a visitor on somebody else's Home, whose files must
+/// not stay. A setting that cannot be read counts as yes: this Home was set up
+/// for hosting once, so a damaged file must not let visitors' files stay.
+pub(crate) fn hosts_visitors(data_dir: &Path) -> bool {
+    captured_read(data_dir) != HostTrustReadV1::Everyday
+}
+
+fn captured_read(data_dir: &Path) -> HostTrustReadV1 {
     let mut captured = captured()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *captured.entry(data_dir.to_path_buf()).or_insert_with(|| {
-        let trusted = read_host_trust(data_dir) == HostTrustReadV1::WciOperated;
-        tracing::debug!(trusted, "host trust setting captured");
-        trusted
+        let read = read_host_trust(data_dir);
+        tracing::debug!(?read, "host trust setting captured");
+        read
     })
 }
 
@@ -170,7 +181,14 @@ pub(crate) fn seed_for_test(data_dir: &Path, trusted: bool) {
     captured()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), trusted);
+        .insert(
+            data_dir.to_path_buf(),
+            if trusted {
+                HostTrustReadV1::WciOperated
+            } else {
+                HostTrustReadV1::Everyday
+            },
+        );
 }
 
 /// Test-only: a WCI-operated host as `elastos setup --host-trust wci-operated
