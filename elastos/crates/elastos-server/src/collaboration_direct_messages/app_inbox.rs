@@ -13,9 +13,11 @@
 //! it. A `read` notice is sent once, so one that cannot reach the sender's
 //! Home is lost.
 //!
-//! An event handed to an app is lent to it. The app is finished with it when
-//! it asks for the next one. Until then no other app gets the event, and when
-//! the app ends, it is the next event again.
+//! An event handed to an app is lent to that launch of it. The app is finished
+//! with it when it asks for the next one. Until then no other launch gets the
+//! event. Every call for an event names the launches that may read now, and an
+//! event that any other launch holds is the next one again. So no news of an
+//! ended app can be missed.
 
 use super::*;
 use crate::did_route_resolver::{
@@ -30,7 +32,6 @@ pub(super) const APP_DELIVER_OP: &str = "app_deliver";
 pub(super) const APP_READ_OP: &str = "app_read";
 pub(super) const APP_SEND_OP: &str = "app_send";
 pub(super) const APP_NEXT_EVENT_OP: &str = "app_next_event";
-pub(super) const APP_ENDED_OP: &str = "app_ended";
 const APP_SOURCE: &str = "messaging-inbox";
 const LOCAL_TRANSPORT: &str = "runtime-local-provider-plane";
 
@@ -108,7 +109,8 @@ struct AppRead {
     message_id: String,
 }
 
-/// A message on its way to `to`. Only `app` hears what becomes of it.
+/// A message on its way to `to`. Only `app` hears what becomes of it, in the
+/// launch that sent it or a later one.
 struct SentMessage {
     message_id: String,
     to: String,
@@ -123,14 +125,18 @@ pub(super) struct AppInbox {
     sent: VecDeque<SentMessage>,
     /// `(app, event)`, oldest first.
     notices: VecDeque<(String, Value)>,
-    /// The one event each app holds. A message keeps its place in the queue's
-    /// limit, so one that comes back always fits.
+    /// The one event each launch holds. A message keeps its place in the
+    /// queue's limit, so one that comes back always fits.
     lent: BTreeMap<String, Loan>,
     loans: u64,
+    /// Sender and message ID of the last messages taken in. A sender's Home
+    /// that got no answer may deliver a message again.
+    taken_in: VecDeque<(String, String)>,
 }
 
 struct Loan {
     number: u64,
+    app: String,
     event: Value,
 }
 
@@ -179,15 +185,21 @@ impl AppInbox {
         self.sent.retain(|sent| sent.message_id != message_id);
     }
 
-    /// `app` has ended. The event it held is the next one again.
-    fn take_back(&mut self, app: &str) {
-        let Some(Loan { event, .. }) = self.lent.remove(app) else {
-            return;
-        };
-        if event["kind"] == "received" {
-            self.messages.push_front(event);
-        } else if self.notices.len() < MAX_NOTICES {
-            self.notices.push_front((app.to_string(), event));
+    /// Frees what a launch holds that may not read now. The oldest is next.
+    fn free_all_but(&mut self, readers: &[String]) {
+        let mut free = Vec::new();
+        for launch in self.lent.keys().cloned().collect::<Vec<_>>() {
+            if !readers.contains(&launch) {
+                free.extend(self.lent.remove(&launch));
+            }
+        }
+        free.sort_by_key(|loan| std::cmp::Reverse(loan.number));
+        for Loan { app, event, .. } in free {
+            if event["kind"] == "received" {
+                self.messages.push_front(event);
+            } else if self.notices.len() < MAX_NOTICES {
+                self.notices.push_front((app, event));
+            }
         }
     }
 
@@ -197,29 +209,33 @@ impl AppInbox {
         self.messages.len() + lent.count() >= MAX_QUEUED
     }
 
-    /// The event that `app` is finished with, if that is the one it holds.
-    fn finish(&mut self, app: &str, finished: Option<u64>) -> Option<Value> {
-        let held = self.lent.get(app)?.number;
+    /// The event that `launch` is finished with, if that is the one it holds.
+    fn finish(&mut self, launch: &str, finished: Option<u64>) -> Option<Value> {
+        let held = self.lent.get(launch)?.number;
         (finished == Some(held))
-            .then(|| self.lent.remove(app))
+            .then(|| self.lent.remove(launch))
             .flatten()
             .map(|loan| loan.event)
     }
 
-    /// The event that `app` holds, or else the next one, which it then holds:
-    /// its own notices first, then a message.
-    fn lend(&mut self, app: &str) -> Option<Value> {
-        if !self.lent.contains_key(app) {
+    /// The event that `launch` holds, or else the next one, which it then
+    /// holds: first a notice for `app`, then a message.
+    fn lend(&mut self, app: &str, launch: &str) -> Option<Value> {
+        if !self.lent.contains_key(launch) {
             let own = self.notices.iter().position(|(owner, _)| owner == app);
             let event = match own {
                 Some(index) => self.notices.remove(index).map(|(_, event)| event),
                 None => self.messages.pop_front(),
             }?;
             self.loans += 1;
-            let number = self.loans;
-            self.lent.insert(app.to_string(), Loan { number, event });
+            let loan = Loan {
+                number: self.loans,
+                app: app.to_string(),
+                event,
+            };
+            self.lent.insert(launch.to_string(), loan);
         }
-        let loan = self.lent.get(app)?;
+        let loan = self.lent.get(launch)?;
         let mut event = loan.event.clone();
         event["loan"] = json!(loan.number);
         Some(event)
@@ -267,52 +283,42 @@ fn is_local_app_call(runtime: &Value) -> bool {
         && runtime["carrier"].is_null()
 }
 
-/// Apps of this process that may hold an event, and who lent it.
+/// Who asks: an app, which launch of it, and the person it was opened for.
 #[cfg(unix)]
-static BORROWERS: Mutex<BTreeMap<String, Arc<ProviderRegistry>>> = Mutex::new(BTreeMap::new());
+pub(crate) struct Asker<'a> {
+    pub person: Option<&'a str>,
+    /// Stays the same when the app is opened again.
+    pub app: &'a str,
+    pub launch: &'a str,
+}
+
+/// Launches of this process that have asked for an event and not ended.
+#[cfg(unix)]
+static READERS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 #[cfg(unix)]
-fn borrowers() -> std::sync::MutexGuard<'static, BTreeMap<String, Arc<ProviderRegistry>>> {
-    BORROWERS.lock().unwrap_or_else(|error| error.into_inner())
+fn readers_here() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+    READERS.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 /// One app call from an app in this process.
 #[cfg(unix)]
 pub(crate) async fn invoke_for_app(
-    registry: &Arc<ProviderRegistry>,
-    principal_id: Option<&str>,
-    app: &str,
+    registry: &ProviderRegistry,
+    asker: &Asker<'_>,
     call: &AppCall,
     stopped: impl Fn() -> bool,
 ) -> Value {
     if matches!(call, AppCall::NextEvent(_)) && !stopped() {
-        borrowers().insert(app.to_string(), registry.clone());
+        readers_here().insert(asker.launch.to_string());
     }
-    let answer = ask(registry, principal_id, app, call, &stopped).await;
-    if stopped() {
-        app_ended_here(app).await;
-    }
-    answer
+    ask(registry, asker, call, stopped).await
 }
 
-/// An app of this process has ended.
+/// This launch of an app of this process has ended.
 #[cfg(unix)]
-pub(crate) async fn app_ended_here(app: &str) {
-    let lender = borrowers().remove(app);
-    if let Some(registry) = lender {
-        app_ended(&registry, app).await;
-    }
-}
-
-/// `app` has ended, or may not read messages any more. What it held is the
-/// next event again. This needs no person: it is also true when their session
-/// or their passkey is gone.
-#[cfg(unix)]
-pub(crate) async fn app_ended(registry: &ProviderRegistry, app: &str) {
-    let request = json!({"op": APP_ENDED_OP, "app": app});
-    if let Err(error) = local_call(registry, APP_ENDED_OP, request).await {
-        tracing::debug!(%error, "an app's event was not taken back");
-    }
+pub(crate) fn ended_here(launch: &str) {
+    readers_here().remove(launch);
 }
 
 #[cfg(unix)]
@@ -336,13 +342,11 @@ async fn local_call(
 }
 
 /// One app call, made as the person the app was launched for. `next_event`
-/// waits for an event until its deadline or until the app is stopped. The app
-/// then holds the event until it asks again or [`app_ended`] is called.
+/// waits for an event until its deadline or until the app is stopped.
 #[cfg(unix)]
 pub(crate) async fn ask(
     registry: &ProviderRegistry,
-    principal_id: Option<&str>,
-    app: &str,
+    asker: &Asker<'_>,
     call: &AppCall,
     stopped: impl Fn() -> bool,
 ) -> Value {
@@ -350,11 +354,19 @@ pub(crate) async fn ask(
         AppCall::Send(message) => (APP_SEND_OP, json!(message)),
         AppCall::NextEvent(next) => (APP_NEXT_EVENT_OP, json!(next)),
     };
-    let request = json!({"op": op, "principal_id": principal_id, "app": app, "body": body});
+    let mut request = json!({
+        "op": op, "principal_id": asker.person, "app": asker.app, "launch": asker.launch,
+        "body": body,
+    });
     let deadline = tokio::time::Instant::now() + NEXT_EVENT_WAIT;
     loop {
         if stopped() {
             return refused(("stopped", "this app is stopping"));
+        }
+        if op == APP_NEXT_EVENT_OP {
+            let mut readers = crate::api::home_door::readers();
+            readers.extend(readers_here().iter().cloned());
+            request["readers"] = json!(readers);
         }
         match local_call(registry, op, request.clone()).await {
             Ok(answer) if answer["status"] != "empty" => return answer,
@@ -377,28 +389,31 @@ impl CollaborationDirectMessageService {
                 "invalid direct message provider invocation".to_string(),
             ));
         }
-        let Some(app) = request["app"].as_str().filter(|app| !app.is_empty()) else {
+        let name = |field: &str| request[field].as_str().filter(|name| !name.is_empty());
+        let (Some(app), Some(launch)) = (name("app"), name("launch")) else {
             return Ok(refused(UNAVAILABLE));
         };
-        if request["op"] == APP_ENDED_OP {
-            for inbox in self.app_inboxes().values_mut() {
-                inbox.take_back(app);
-            }
-            return Ok(json!({"status": "ok"}));
-        }
         let Some(context) = self.context_for_principal(request["principal_id"].as_str()) else {
             return Ok(refused(UNAVAILABLE));
         };
         let body = request["body"].clone();
         if request["op"] == APP_NEXT_EVENT_OP {
-            let Ok(NextEvent { finished }) = serde_json::from_value(body) else {
+            let readers = serde_json::from_value::<Vec<String>>(request["readers"].clone());
+            let (Ok(NextEvent { finished }), Ok(readers)) = (serde_json::from_value(body), readers)
+            else {
                 return Ok(refused(("rejected", "the request is not complete")));
             };
+            // The app ended while this call was on its way.
+            if !readers.iter().any(|reader| reader == launch) {
+                return Ok(json!({"status": "empty"}));
+            }
             let (done, next) = {
                 let mut inboxes = self.app_inboxes();
                 let person = context.profile.document().profile_did.clone();
                 let inbox = inboxes.entry(person).or_default();
-                (inbox.finish(app, finished), inbox.lend(app))
+                let done = inbox.finish(launch, finished);
+                inbox.free_all_but(&readers);
+                (done, inbox.lend(app, launch))
             };
             if let Some(event) = done {
                 self.say_read(&context, &event);
@@ -583,9 +598,16 @@ impl CollaborationDirectMessageService {
         }
         let mut inboxes = self.app_inboxes();
         let inbox = inboxes.entry(delivery.to).or_default();
+        let known =
+            |(from, id): &(String, String)| *from == delivery.from && *id == delivery.message_id;
+        if inbox.taken_in.iter().any(known) {
+            return Ok(());
+        }
         if inbox.is_full() {
             return Err(INBOX_FULL);
         }
+        let message = (delivery.from.clone(), delivery.message_id.clone());
+        push_bounded(&mut inbox.taken_in, message);
         inbox.messages.push_back(json!({
             "kind": "received",
             "message_id": delivery.message_id,
@@ -642,44 +664,62 @@ mod tests {
             bad[field] = value;
             assert_eq!(direct.receive_app_message(bad, device), refusal, "{field}");
         }
-        for _ in 1..MAX_QUEUED {
-            assert_eq!(direct.receive_app_message(good.clone(), device), ok);
+        let numbered = |id: usize| {
+            let mut message = good.clone();
+            message["message_id"] = json!(format!("n-{id}"));
+            message
+        };
+        for id in 1..MAX_QUEUED {
+            assert_eq!(direct.receive_app_message(numbered(id), device), ok);
         }
-        let full = direct.receive_app_message(good.clone(), device);
+        let full = direct.receive_app_message(numbered(0), device);
         assert_eq!(full, refused(INBOX_FULL));
+        // A message that arrives again is acknowledged and not queued again.
+        assert_eq!(direct.receive_app_message(good.clone(), device), ok);
+        assert_eq!(direct.app_inboxes()[bob].messages.len(), MAX_QUEUED);
 
         // The queue answers the person's own apps, and only them.
         let registry = &direct.inner.registry;
         let owner = Some(b.store.principal_id());
         let next = AppCall::NextEvent(NextEvent::default());
-        let event = invoke_for_app(registry, owner, "reader", &next, || false).await;
+        let ask = async |person, launch, call: &AppCall, stop: bool| {
+            let app = "app";
+            let asker = Asker {
+                person,
+                app,
+                launch,
+            };
+            invoke_for_app(registry, &asker, call, || stop).await
+        };
+        let event = ask(owner, "delivery-1", &next, false).await;
+        assert_eq!(event["data"]["message_id"], "m-1");
         assert_eq!(event["data"]["from"], alice);
         assert_eq!(event["data"]["body"], "hi");
-        for principal in [None, Some("someone-else")] {
-            let other = invoke_for_app(registry, principal, "reader", &next, || false).await;
+        for person in [None, Some("someone-else")] {
+            let other = ask(person, "delivery-1", &next, false).await;
             assert_eq!(other["code"], "unavailable");
         }
-        // The event is lent. No other app gets it, and the same app gets the
-        // same one until it says that it has it.
-        let lent = event["data"]["loan"].as_u64();
-        let again = invoke_for_app(registry, owner, "reader", &next, || false).await;
-        assert_eq!(again, event);
-        let other = invoke_for_app(registry, owner, "other", &next, || false).await;
-        assert_ne!(other["data"]["loan"].as_u64(), lent);
-        let done = AppCall::NextEvent(NextEvent { finished: lent });
-        let following = invoke_for_app(registry, owner, "reader", &done, || false).await;
-        assert_ne!(following["data"]["loan"].as_u64(), lent);
-        // What an ended app held is free again, also without its person.
-        let waiting = |inbox: &AppInbox| inbox.messages.len();
-        let before = waiting(&direct.app_inboxes()[bob]);
-        let contexts = std::mem::take(&mut *direct.inner.contexts.lock().unwrap());
-        app_ended_here("reader").await;
-        app_ended_here("reader").await;
-        assert_eq!(waiting(&direct.app_inboxes()[bob]), before + 1);
-        *direct.inner.contexts.lock().unwrap() = contexts;
-        let stopped = invoke_for_app(registry, owner, "other", &next, || true).await;
+        // The event is lent. No other launch gets it, and the same one gets
+        // it again until it says that it has it.
+        assert_eq!(ask(owner, "delivery-1", &next, false).await, event);
+        let other = ask(owner, "delivery-2", &next, false).await;
+        assert_eq!(other["data"]["message_id"], "n-1");
+        let done = AppCall::NextEvent(NextEvent {
+            finished: event["data"]["loan"].as_u64(),
+        });
+        let following = ask(owner, "delivery-1", &done, false).await;
+        assert_eq!(following["data"]["message_id"], "n-2");
+        assert_eq!(direct.receive_app_message(good.clone(), device), ok);
+        // Two launches end. Nobody has to say so to the inbox: what they held
+        // comes next, the older message first.
+        ended_here("delivery-1");
+        ended_here("delivery-2");
+        let stopped = ask(owner, "delivery-1", &next, true).await;
         assert_eq!(stopped["code"], "stopped");
-        assert_eq!(waiting(&direct.app_inboxes()[bob]), before + 2);
+        for (launch, id) in [("delivery-3", "n-1"), ("delivery-4", "n-2")] {
+            let event = ask(owner, launch, &next, false).await;
+            assert_eq!(event["data"]["message_id"], id);
+        }
 
         let now = now_ts();
         b.service
@@ -692,7 +732,7 @@ mod tests {
             body: "hi".to_string(),
             attachments: vec![],
         });
-        let sent = invoke_for_app(registry, owner, "writer", &to_removed, || false).await;
+        let sent = ask(owner, "delivery-3", &to_removed, false).await;
         assert_eq!(sent["message"], NOT_VERIFIED.1);
     }
 
@@ -738,11 +778,11 @@ mod tests {
         }
         let mut inboxes = direct.app_inboxes();
         let inbox = inboxes.get_mut(bob).unwrap();
-        assert_eq!(inbox.lend("reader"), None);
+        assert_eq!(inbox.lend("reader", "r"), None);
         let mut had = None;
         let mut next = || {
-            inbox.finish("writer", had.take());
-            let event = inbox.lend("writer")?;
+            inbox.finish("w", had.take());
+            let event = inbox.lend("writer", "w")?;
             had = event["loan"].as_u64();
             Some(event)
         };
@@ -756,8 +796,9 @@ mod tests {
     }
 
     /// An app that ends with an event in its hands leaves it as the next one.
+    /// Its notices wait for the next launch of the same app.
     #[test]
-    fn an_event_taken_back_is_the_next_one() {
+    fn an_event_of_an_ended_launch_is_the_next_one() {
         let mut inbox = AppInbox::default();
         for id in ["m-1", "m-2"] {
             let message = json!({"kind": "received", "message_id": id});
@@ -765,16 +806,23 @@ mod tests {
         }
         inbox.notice("writer", "read", "m-0");
         for app in ["writer", "reader"] {
-            let event = inbox.lend(app).unwrap();
-            inbox.take_back(app);
-            let again = inbox.lend(app).unwrap();
+            let event = inbox.lend(app, "first").unwrap();
+            inbox.free_all_but(&["first".to_string()]);
+            assert_eq!(inbox.lend(app, "first").as_ref(), Some(&event));
+            inbox.free_all_but(&["second".to_string()]);
+            if app == "writer" {
+                assert_eq!(inbox.lend("other", "third").unwrap()["message_id"], "m-1");
+                inbox.free_all_but(&[]);
+            }
+            let again = inbox.lend(app, "second").unwrap();
             assert_eq!(again["message_id"], event["message_id"]);
-            // The loan that ended is not the one the app holds now.
-            assert_eq!(inbox.finish(app, event["loan"].as_u64()), None);
-            assert_eq!(inbox.finish(app, None), None);
-            assert_eq!(inbox.lend(app), Some(again));
+            // The loan that ended is not the one that is held now.
+            assert_eq!(inbox.finish("second", event["loan"].as_u64()), None);
+            assert_eq!(inbox.finish("second", None), None);
+            assert_eq!(inbox.lend(app, "second").as_ref(), Some(&again));
+            assert!(inbox.finish("second", again["loan"].as_u64()).is_some());
         }
-        assert_eq!(inbox.lend("other").unwrap()["message_id"], "m-2");
+        assert_eq!(inbox.lend("other", "third").unwrap()["message_id"], "m-2");
     }
 
     /// A message that an app holds keeps its place until the app is finished.
@@ -786,13 +834,14 @@ mod tests {
             let message = json!({"kind": "received", "message_id": id.to_string()});
             inbox.messages.push_back(message);
         }
-        inbox.lend("reader").unwrap();
+        inbox.lend("reader", "first").unwrap();
         assert!(inbox.is_full());
-        inbox.take_back("reader");
+        inbox.free_all_but(&[]);
         assert!(inbox.is_full());
         assert_eq!(inbox.messages.len(), MAX_QUEUED);
-        let loan = inbox.lend("reader").unwrap()["loan"].as_u64();
-        assert_eq!(inbox.finish("reader", loan).unwrap()["message_id"], "0");
+        let loan = inbox.lend("reader", "second").unwrap()["loan"].as_u64();
+        let done = inbox.finish("second", loan).unwrap();
+        assert_eq!(done["message_id"], "0");
         assert!(!inbox.is_full());
     }
 
@@ -804,7 +853,7 @@ mod tests {
             inbox.notice("writer", "read", &index.to_string());
         }
         assert_eq!(inbox.notices.len(), MAX_NOTICES);
-        assert_eq!(inbox.lend("writer").unwrap()["message_id"], "1");
+        assert_eq!(inbox.lend("writer", "w").unwrap()["message_id"], "1");
         assert!(inbox.messages.is_empty());
     }
 
@@ -818,7 +867,7 @@ mod tests {
             "carrier": {"source_endpoint_did": b.store.local_device_did()},
         });
         for stamp in [Value::Null, peer] {
-            for op in [APP_SEND_OP, APP_NEXT_EVENT_OP, APP_ENDED_OP] {
+            for op in [APP_SEND_OP, APP_NEXT_EVENT_OP] {
                 let call = json!({
                     "op": op, "principal_id": b.store.principal_id(),
                     "_runtime_invocation": stamp,
