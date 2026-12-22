@@ -445,8 +445,9 @@ async fn answer(command: &str) -> String {
             let call = elastos::core::types::InvokeRequest {
                 resource: object.to_string(), operation: "read".to_string(), grant: Some(grant), params: br#"{"max_bytes":1024}"#.to_vec() };
             match elastos::core::providers::invoke(call, None).await {
-                Ok(_) => "read".to_string(),
-                Err(error) => format!("read refused|{error:?}"),
+                Ok((_, bytes, _)) => format!("read|{}", String::from_utf8_lossy(&bytes.collect().await)),
+                Err(BusError::Denied(why)) => format!("read refused|{why}"),
+                Err(error) => format!("read failed|{error:?}"),
             }
         }
         (Some("crash"), _, _) => panic!("the test asked for it"),
@@ -511,6 +512,7 @@ impl exports::elastos::core::lifecycle::Guest for Capsule {
 export!(Capsule);
 '''
 INBOX = "elastos://messaging/inbox/"
+NOTE = "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt"  # and a file of the Home
 PHOTO = "localhost://WebSpaces/Photos/holiday.png"  # an object that the message app asks to read
 DIRECT = {"ELASTOS_CARRIER_NETWORK": "direct", "ELASTOS_CARRIER_MDNS": "0"}  # these Homes find each other on this machine only
 STRANGER = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"  # a valid key that belongs to no contact
@@ -661,7 +663,7 @@ def message_app(home, name="people-chat"):
         wit = shutil.copyfile(ROOT / "elastos/wit/packages" / name / "package.wit", project / "wit" / name / "package.wit")
         pins[f"elastos:{package}"] = sha(wit)
     edit_manifest(project, bus_contract=None, wit_world_sha256=None, wit_interfaces=pins, asks=[{"resource": INBOX + verb, "actions": ["message"]} for verb in ("send", "next_event")]
-                  + [{"resource": PHOTO, "actions": ["read"]}])
+                  + [{"resource": object, "actions": ["read"]} for object in (PHOTO, NOTE)])
     home.build_app(project)
     return project / "dist/bundle"
 
@@ -873,7 +875,7 @@ def messages_to_people(case):
     # Alice takes sending back from the running app. It can ask again, and she is asked again.
     take_right_back(alice, sender.app, "people-chat wants to send messages to your contacts as you.")
     reply = sender.type(f"send|{bob_did}|after the withdrawal")
-    assert reply.startswith("refused|no-capability|"), f"an app still sent after its right was withdrawn: {reply}"
+    assert reply == "refused|no-capability|missing message capability for send", f"an app still sent after its right was withdrawn: {reply}"
     approvals = len(alice.approved)
     assert sender.type("ask|send") == "granted", "the owner allowed sending again, but the app did not get it"
     assert len(alice.approved) == approvals + 1, "a withdrawn right came back without a new request in Inbox"
@@ -883,27 +885,53 @@ def messages_to_people(case):
     got = receiver.type("next")
     assert got == f"received|{reply[5:]}|{alice_did}|{again}", f"Bob's app got something else than the message after the new approval: {got}"
 
-    # Bob takes reading back while his app holds that message. The app hears it, and when he allows it once more, the app
-    # goes on after the message it had. He takes it back again while the app waits: the wait ends at once, and says why.
+    held = reply[5:]
+    drained = {sender.type("next") for _ in range(3)}
+    assert f"delivered|{held}" in drained and f"read|{held}" not in drained, \
+        f"Alice's app did not hear that the message arrived, or heard that it was read: {drained}"
+
+    # Bob takes reading back while his app holds that message. The app hears it. When he allows it once more, the app goes
+    # on after the message it had: that is when Alice's app hears `read`, and the next message comes once.
     reads = "people-chat wants to read messages that your contacts send to your apps."
     take_right_back(bob, receiver.app, reads)
     reply = receiver.type("next")
-    assert reply.startswith("refused|no-capability|"), f"an app still read messages after its right was withdrawn: {reply}"
+    assert reply == "refused|no-capability|missing message capability for next_event", \
+        f"an app still read messages after its right was withdrawn: {reply}"
     assert receiver.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
-    nothing = receiver.type("next")
-    assert nothing.startswith("refused|timeout|"), f"an app got a message twice after its right was withdrawn: {nothing}"
     receiver.start("next")
+    reply = sender.type("next")
+    assert reply == f"read|{held}", f"Alice's app was not told that Bob's app is finished with the message it held: {reply}"
+    following = "the one after it " + os.urandom(8).hex()
+    reply = sender.type(f"send|{bob_did}|{following}")
+    assert reply.startswith("sent|"), f"the next message was not sent: {reply}"
+    got = receiver.finish()
+    assert got == f"received|{reply[5:]}|{alice_did}|{following}", f"Bob's app got something else than the next message: {got}"
+
+    # He takes it back again while the app waits. Alice's app hears `read` for the last message only once Bob's app has
+    # asked for another, so then it does wait. The wait ends at once, not after its 25 seconds, and says why.
+    receiver.start("next")
+    heard = [sender.type("next"), sender.type("next")]
+    assert heard == [f"delivered|{reply[5:]}", f"read|{reply[5:]}"], f"Alice's app was not told what became of it: {heard}"
+    began = time.monotonic()
     take_right_back(bob, receiver.app, reads)
     reply = receiver.finish()
     assert reply == "refused|no-capability|the person took this right back", f"a wait went on after the withdrawal: {reply}"
+    took = time.monotonic() - began
+    assert took < 10, f"the wait ended {took:.0f} s after the withdrawal"
     assert receiver.type("ask|next_event") == "granted", "the owner allowed reading again, but the app did not get it"
 
-    # The same button takes back an object that has nothing to do with messages.
-    before = sender.type(f"read|{PHOTO}")
-    assert "Denied" not in before, f"the app may read the object, and is refused: {before}"
+    # The same button takes back a file that has nothing to do with messages, and what the app may attach.
+    note = "a note of this Home " + os.urandom(8).hex()
+    file = alice.data / NOTE.removeprefix("localhost://")
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(note)
+    assert sender.type(f"ask to read|{NOTE}") == "granted", "the owner allowed the file, but the app did not get it"
+    before = sender.type(f"read|{NOTE}")
+    assert before == f"read|{note}", f"the app may read the file, and did not get its text: {before}"
+    take_right_back(alice, sender.app, f"people-chat requests read access to {NOTE}.")
+    after = sender.type(f"read|{NOTE}")
+    assert after.startswith("read refused|"), f"an app still read a file after its right was withdrawn: {after}"
     take_right_back(alice, sender.app, f"people-chat requests read access to {PHOTO}.")
-    after = sender.type(f"read|{PHOTO}")
-    assert "Denied" in after, f"an app still read an object after its right was withdrawn: {before}, then {after}"
     reply = sender.type(f"attach|{bob_did}|{PHOTO}")
     assert reply == "refused|no-capability|this app may not read an attachment", f"an app attached an object it may not read any more: {reply}"
 

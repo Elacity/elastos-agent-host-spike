@@ -697,15 +697,22 @@ fn card_request(request: &RuntimeCapabilityPendingRequest) -> super::super::home
     }
 }
 
-/// Refuses an answer to a request that this person may not answer, as the
-/// child lists that request now.
+/// One answer to an app's request, or one withdrawal, at a time. Two answers
+/// to one request would each see it open.
 #[cfg(unix)]
-async fn ensure_may_answer(
+pub(super) fn app_answer_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// The card this person answers, as the child lists that request now. Refuses
+/// one that they may not answer. `None` for an app that Home did not open.
+#[cfg(unix)]
+async fn card_to_answer(
     data_dir: &std::path::Path,
     principal_id: &str,
     request_id: &str,
-) -> anyhow::Result<()> {
-    use super::super::home_door::{show_card, Shown};
+) -> anyhow::Result<Option<super::super::home_door::Card>> {
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
@@ -714,12 +721,13 @@ async fn ensure_may_answer(
         .iter()
         .find(|request| request.request_id == request_id)
         .ok_or_else(|| anyhow::anyhow!("This request is no longer open."))?;
-    let shown = show_card(data_dir, principal_id, &card_request(request));
-    anyhow::ensure!(
-        !matches!(shown, Shown::Hidden),
-        "Only the person who opened this app can answer its request, as Inbox shows it."
-    );
-    Ok(())
+    super::super::home_door::take_card(data_dir, principal_id, &card_request(request)).map_err(
+        |()| {
+            anyhow::anyhow!(
+                "Only the person who opened this app can answer its request, as Inbox shows it."
+            )
+        },
+    )
 }
 
 /// What the card says. An app that this person opened by its bundle is named
@@ -1117,24 +1125,29 @@ async fn dispatch_inbox_action(
         {
             return answer_agent_ask(data_dir, context.principal_id(), id, approve).await;
         }
-        #[cfg(unix)]
-        ensure_may_answer(data_dir, context.principal_id(), request_id).await?;
         // Taken before the answer: once the child has it, the request is no
-        // longer open, and another look at Inbox forgets the card. An approval
-        // counts here first, because the app can use it at once.
+        // longer open. An approval counts here first, because the app can use
+        // it at once.
         #[cfg(unix)]
-        let person = context.principal_id();
+        let _one = app_answer_gate().lock().await;
         #[cfg(unix)]
-        let card = super::super::home_door::take_card(data_dir, person, request_id)
+        let card = card_to_answer(data_dir, context.principal_id(), request_id)
+            .await?
             .filter(|_| approve)
             .inspect(|card| super::super::home_door::allow(data_dir, card));
         let answered = match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
             false => deny_runtime_capability_request(data_dir, request_id).await,
         };
+        // The grant can be there although its answer is lost. Then it is ended
+        // here, or it stays in System until somebody ends it.
         #[cfg(unix)]
         if let (Err(_), Some(card)) = (&answered, &card) {
-            super::super::home_door::disallow(data_dir, card);
+            super::super::home_door::doubt(data_dir, card);
+            let grant = [request_id.to_string()];
+            if let Ok(true) = withdraw_app_grants(data_dir, &grant).await {
+                super::super::home_door::confirm_gone(data_dir, card.launch(), &grant);
+            }
         }
         let answered = answered?;
         return Ok(answered);
@@ -1785,11 +1798,13 @@ fn sign_agent_grant(
 
 /// Withdraws grants of an app in the Runtime that runs apps, each of them also
 /// when another fails. The caller has ended the right in `home_door` first.
+/// A grant that is gone already is no error. `true` when the Runtime ended
+/// every one of them now.
 #[cfg(unix)]
 pub(super) async fn withdraw_app_grants(
     data_dir: &std::path::Path,
     request_ids: &[String],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
@@ -1797,19 +1812,24 @@ pub(super) async fn withdraw_app_grants(
         .timeout(Duration::from_secs(3))
         .build()?;
     let shell = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
-    let mut withdrawn = Ok(());
+    let mut ended = Ok(true);
     for id in request_ids {
         let answer = client
             .delete(format!("{}/api/capability/{id}", coords.api_url))
             .header(AUTHORIZATION, format!("Bearer {shell}"))
             .send()
-            .await
-            .and_then(|answer| answer.error_for_status());
-        if let Err(error) = answer {
-            withdrawn = Err(error.into());
+            .await;
+        // The Runtime answers 404 for one it does not know and 400 for one
+        // that is not granted any more.
+        match answer.map(|answer| (answer.status(), answer.error_for_status())) {
+            Ok((_, Ok(_))) => {}
+            Ok((StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST, _)) => {
+                ended = ended.map(|_| false);
+            }
+            Ok((_, Err(error))) | Err(error) => ended = Err(error.into()),
         }
     }
-    withdrawn
+    ended
 }
 
 /// Withdraws an agent's grant in the Runtime behind `coords`. An app's right

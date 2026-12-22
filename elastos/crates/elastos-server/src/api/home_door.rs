@@ -235,11 +235,18 @@ pub(in crate::api) struct Card {
     launch: String,
     pub resource: String,
     pub action: String,
+    /// The person took it back, and the apps' Runtime has not confirmed that
+    /// yet. It allows nothing here, and System goes on showing it.
+    pub leaving: bool,
 }
 
 impl Card {
     fn is_same_right(&self, other: &Card) -> bool {
         self.resource == other.resource && self.action == other.action
+    }
+
+    fn gives(&self, resource: &str, action: &str) -> bool {
+        !self.leaving && self.resource == resource && self.action == action
     }
 }
 
@@ -552,57 +559,62 @@ pub(in crate::api) fn show_card(
     principal_id: &str,
     request: &Request<'_>,
 ) -> Shown {
-    with_home(data_dir, |home| {
-        let Some(record) = home.launches.get(request.launch) else {
-            let closed = home.closed.iter().any(|id| id == request.launch);
-            return match home.launching {
-                0 if !closed => Shown::Unknown,
-                _ => Shown::Hidden,
-            };
-        };
-        if record.context.principal_id() != principal_id {
-            return Shown::Hidden;
-        }
-        // One card is one operation: a pattern over messages is not shown.
-        let names_one = [SEND_RESOURCE, NEXT_EVENT_RESOURCE].contains(&request.resource);
-        if request.resource.starts_with(MESSAGING) && !(names_one && request.action == "message") {
-            return Shown::Hidden;
-        }
-        let card = Card {
-            id: request.id.to_string(),
-            launch: request.launch.to_string(),
-            resource: request.resource.to_string(),
-            action: request.action.to_string(),
-        };
-        let name = record.app_name.clone();
-        let of_launch = home.cards.values().filter(|c| c.launch == card.launch);
-        let full = of_launch.count() >= MAX_CARDS_PER_LAUNCH;
-        match home.cards.get(request.id) {
-            Some(seen) if *seen == card => Shown::Theirs(name),
-            None if !full => {
-                home.cards.insert(request.id.to_string(), card);
-                Shown::Theirs(name)
-            }
-            _ => Shown::Hidden,
-        }
-    })
-    .unwrap_or(Shown::Unknown)
+    with_home(data_dir, |home| show_in(home, principal_id, request)).unwrap_or(Shown::Unknown)
 }
 
-/// The request as it was shown, for the answer of the person who opened the
-/// app.
+fn show_in(home: &mut Home, principal_id: &str, request: &Request<'_>) -> Shown {
+    let Some(record) = home.launches.get(request.launch) else {
+        let closed = home.closed.iter().any(|id| id == request.launch);
+        return match home.launching {
+            0 if !closed => Shown::Unknown,
+            _ => Shown::Hidden,
+        };
+    };
+    if record.context.principal_id() != principal_id {
+        return Shown::Hidden;
+    }
+    // One card is one operation: a pattern over messages is not shown.
+    let names_one = [SEND_RESOURCE, NEXT_EVENT_RESOURCE].contains(&request.resource);
+    if request.resource.starts_with(MESSAGING) && !(names_one && request.action == "message") {
+        return Shown::Hidden;
+    }
+    let card = Card {
+        id: request.id.to_string(),
+        launch: request.launch.to_string(),
+        resource: request.resource.to_string(),
+        action: request.action.to_string(),
+        leaving: false,
+    };
+    let name = record.app_name.clone();
+    let of_launch = home.cards.values().filter(|c| c.launch == card.launch);
+    let full = of_launch.count() >= MAX_CARDS_PER_LAUNCH;
+    match home.cards.get(request.id) {
+        Some(seen) if *seen == card => Shown::Theirs(name),
+        None if !full => {
+            home.cards.insert(request.id.to_string(), card);
+            Shown::Theirs(name)
+        }
+        _ => Shown::Hidden,
+    }
+}
+
+/// The same request, taken for this person's answer to it: shown and taken in
+/// one step, so another look at Inbox cannot come between. `Err` when it is
+/// not theirs to answer, `None` for an app that Home did not open.
 pub(in crate::api) fn take_card(
     data_dir: &Path,
     principal_id: &str,
-    request_id: &str,
-) -> Option<Card> {
-    with_home(data_dir, |home| {
-        let launch = home.launches.get(&home.cards.get(request_id)?.launch)?;
-        (launch.context.principal_id() == principal_id)
-            .then(|| home.cards.remove(request_id))
-            .flatten()
-    })
-    .flatten()
+    request: &Request<'_>,
+) -> Result<Option<Card>, ()> {
+    let mut homes = homes();
+    let Some(home) = homes.get_mut(&home_key(data_dir)) else {
+        return Ok(None);
+    };
+    match show_in(home, principal_id, request) {
+        Shown::Unknown => Ok(None),
+        Shown::Hidden => Err(()),
+        Shown::Theirs(_) => Ok(home.cards.remove(request.id)),
+    }
 }
 
 /// The person approved this card. Its launch may do what the card named, and
@@ -615,13 +627,32 @@ pub(in crate::api) fn allow(data_dir: &Path, card: &Card) {
     });
 }
 
-/// The approval did not reach the app, so it does not count here either.
-pub(in crate::api) fn disallow(data_dir: &Path, card: &Card) {
+/// Nobody knows whether this approval reached the app. It counts for nothing
+/// here, and stays on record until the apps' Runtime says that it is gone.
+pub(in crate::api) fn doubt(data_dir: &Path, card: &Card) {
     with_home(data_dir, |home| {
         if let Some(launch) = home.launches.get_mut(&card.launch) {
-            launch.allowed.retain(|right| right.id != card.id);
+            let same = |right: &&mut Card| right.id == card.id;
+            if let Some(right) = launch.allowed.iter_mut().find(same) {
+                right.leaving = true;
+            }
         }
     });
+}
+
+/// The apps' Runtime confirmed that these grants are gone.
+pub(in crate::api) fn confirm_gone(data_dir: &Path, launch: &str, grants: &[String]) {
+    with_home(data_dir, |home| {
+        if let Some(launch) = home.launches.get_mut(launch) {
+            launch.allowed.retain(|right| !grants.contains(&right.id));
+        }
+    });
+}
+
+impl Card {
+    pub(in crate::api) fn launch(&self) -> &str {
+        &self.launch
+    }
 }
 
 /// One running app of a person and what they allowed it.
@@ -653,17 +684,19 @@ pub(in crate::api) fn rights_of(data_dir: &Path, principal_id: &str) -> Vec<AppR
 fn each_once(allowed: &[Card]) -> Vec<Card> {
     let mut rights: Vec<Card> = Vec::new();
     for card in allowed {
-        if !rights.iter().any(|right| right.is_same_right(card)) {
+        let shown = |right: &Card| right.is_same_right(card) && right.leaving == card.leaving;
+        if !rights.iter().any(shown) {
             rights.push(card.clone());
         }
     }
     rights
 }
 
-/// The person takes one right back from an app they opened. Answers every
-/// grant that gave it, and none when there is no such right of theirs. A
-/// wait for messages ends with the right to read them, and what the app held
-/// is the next event again.
+/// The person takes one right back from an app they opened. It counts here at
+/// once. Answers every grant that gave it, for the apps' Runtime to end, and
+/// none when there is no such right of theirs. Asked again, it answers those
+/// that are not confirmed yet. A wait for messages ends with the right to read
+/// them, and what the app held is free for another app.
 pub(in crate::api) fn withdraw(
     data_dir: &Path,
     principal_id: &str,
@@ -676,16 +709,19 @@ pub(in crate::api) fn withdraw(
             return None;
         }
         let right = launch.allowed.iter().find(|card| card.id == right)?.clone();
-        let (gone, kept) = std::mem::take(&mut launch.allowed)
-            .into_iter()
-            .partition(|card| card.is_same_right(&right));
-        launch.allowed = kept;
-        if right.resource == NEXT_EVENT_RESOURCE {
+        let mut grants = Vec::new();
+        for card in launch.allowed.iter_mut() {
+            // A new approval of the same right stands for itself.
+            if card.is_same_right(&right) && card.leaving == right.leaving {
+                grants.push(card.id.clone());
+                card.leaving = true;
+            }
+        }
+        if right.resource == NEXT_EVENT_RESOURCE && !right.leaving {
             launch.retired.store(true, Ordering::Release);
             launch.retired = Arc::default();
         }
-        let gone: Vec<Card> = gone;
-        Some(gone.into_iter().map(|card| card.id).collect())
+        Some(grants)
     })
     .flatten()
     .unwrap_or_default()
@@ -724,13 +760,15 @@ pub(crate) fn retire_all(data_dir: &Path) {
 fn allows(launch: &Launch, resource: &str, action: &str) -> bool {
     launch.allowed.iter().any(|card| {
         let pattern = ResourceId::new(card.resource.as_str());
-        card.action == action && ResourceId::new(resource).matches(&pattern)
+        !card.leaving && card.action == action && ResourceId::new(resource).matches(&pattern)
     })
 }
 
 fn is_allowed(launch: &Launch, (resource, action): (&str, &str)) -> bool {
-    let named = |card: &Card| card.resource == resource && card.action == action;
-    launch.allowed.iter().any(named)
+    launch
+        .allowed
+        .iter()
+        .any(|card| card.gives(resource, action))
 }
 
 /// The launches of this process's Homes that may read messages now.
@@ -1133,15 +1171,34 @@ mod tests {
             show_card(self.dir(), person, &request)
         }
 
+        /// The card of this request, taken for the person's answer.
+        fn take(&self, person: &str, id: &str, what: (&str, &str)) -> Result<Option<Card>, ()> {
+            let (resource, action) = what;
+            let request = Request {
+                id,
+                launch: "app-1",
+                resource,
+                action,
+            };
+            take_card(self.dir(), person, &request)
+        }
+
         /// The owner sees the request of `launch` and approves it.
         fn allow(&self, launch: &str, resource: &str, action: &str) {
             let id = format!("{launch} {resource}");
             let person = self.owner.principal_id();
-            for _shown_then_answered in 0..2 {
+            for _look in 0..2 {
                 let shown = self.show(person, &id, launch, (resource, action));
                 assert!(matches!(shown, Shown::Theirs(name) if name == "chat"));
             }
-            allow(self.dir(), &take_card(self.dir(), person, &id).unwrap());
+            let request = Request {
+                id: &id,
+                launch,
+                resource,
+                action,
+            };
+            let card = take_card(self.dir(), person, &request).unwrap().unwrap();
+            allow(self.dir(), &card);
         }
 
         /// An event arrives for the person's apps.
@@ -1228,13 +1285,13 @@ mod tests {
         assert!(!hidden(home.show(owner, "r-1", "app-1", next)));
         assert!(hidden(home.show(owner, "r-1", "app-1", send)));
         assert!(hidden(home.show("person:b", "r-1", "app-1", next)));
-        allow(home.dir(), &take_card(home.dir(), owner, "r-1").unwrap());
+        // An answer is held to the same: only the owner, only as it was shown.
+        for (person, what) in [("person:b", send), ("person:b", next), (owner, send)] {
+            assert!(home.take(person, "r-1", what).is_err());
+        }
+        let card = home.take(owner, "r-1", next).unwrap().unwrap();
+        allow(home.dir(), &card);
         assert_eq!(code(&home.send("app-1").await), "denied");
-        assert!(
-            take_card(home.dir(), owner, "r-1").is_none(),
-            "answered once"
-        );
-        assert!(take_card(home.dir(), owner, "never shown").is_none());
         assert!(!hidden(home.show(owner, "r-2", "app-1", send)));
         assert_eq!(code(&home.send("app-1").await), "denied");
         assert_eq!(home.asked(), 0);
@@ -1249,14 +1306,8 @@ mod tests {
         home.allow("app-1", SEND_RESOURCE, "message");
         home.allow("app-1", NEXT_EVENT_RESOURCE, "message");
         // The app asked twice to send. It is one right, by two grants.
-        let again = Request {
-            id: "again",
-            launch: "app-1",
-            resource: SEND_RESOURCE,
-            action: "message",
-        };
-        show_card(home.dir(), owner, &again);
-        allow(home.dir(), &take_card(home.dir(), owner, "again").unwrap());
+        let again = home.take(owner, "again", (SEND_RESOURCE, "message"));
+        allow(home.dir(), &again.unwrap().unwrap());
         let rights = rights_of(home.dir(), owner);
         assert_eq!(rights.len(), 1);
         assert_eq!(rights[0].launch, "app-1");
@@ -1276,7 +1327,26 @@ mod tests {
 
         let gone = withdraw(home.dir(), owner, "app-1", &send.id);
         assert_eq!(gone, [send.id.as_str(), "again"]);
+        assert_eq!(code(&home.send("app-1").await), "denied");
+        // The apps' Runtime did not confirm. System shows it, and the person
+        // can try again. An approval in between is a right of its own.
+        let left = |unfinished: bool| {
+            let rights = rights_of(home.dir(), owner).remove(0).allowed;
+            let sends = rights.iter().filter(|r| r.resource == SEND_RESOURCE);
+            sends.filter(|r| r.leaving == unfinished).count()
+        };
+        assert_eq!((left(true), left(false)), (1, 0));
+        let new = home.take(owner, "new", (SEND_RESOURCE, "message"));
+        allow(home.dir(), &new.unwrap().unwrap());
+        assert_eq!((left(true), left(false)), (1, 1));
+        assert_eq!(home.send("app-1").await["status"], "ok");
+        assert_eq!(withdraw(home.dir(), owner, "app-1", &send.id), gone);
+        confirm_gone(home.dir(), "app-1", &gone);
+        assert_eq!((left(true), left(false)), (0, 1));
         assert!(withdraw(home.dir(), owner, "app-1", &send.id).is_empty());
+        let new = withdraw(home.dir(), owner, "app-1", "new");
+        assert_eq!(new, ["new"]);
+        confirm_gone(home.dir(), "app-1", &new);
         assert_eq!(code(&home.send("app-1").await), "denied");
         let wait = wait_in(&home).await;
         assert_eq!(withdraw(home.dir(), owner, "app-1", &next.id).len(), 1);
@@ -1314,19 +1384,24 @@ mod tests {
     }
 
     /// The child closes a request before Home hears that it was approved. A
-    /// look at Inbox in between forgets the card, and the approval holds.
+    /// look at Inbox in between forgets the card, and the approval holds. When
+    /// nobody knows whether it got there, it allows nothing and stays in view.
     #[tokio::test]
     async fn another_look_at_inbox_does_not_undo_an_approval() {
         let home = Fixture::new().await;
         let owner = home.owner.principal_id();
         home.show(owner, "r-1", "app-1", (SEND_RESOURCE, "message"));
-        assert!(take_card(home.dir(), "person:b", "r-1").is_none());
-        let card = take_card(home.dir(), owner, "r-1").unwrap();
+        keep_cards(home.dir(), &[]);
+        let card = home.take(owner, "r-1", (SEND_RESOURCE, "message"));
+        let card = card.unwrap().unwrap();
         keep_cards(home.dir(), &[]);
         allow(home.dir(), &card);
         assert_eq!(home.send("app-1").await["status"], "ok");
-        disallow(home.dir(), &card);
+        doubt(home.dir(), &card);
         assert_eq!(code(&home.send("app-1").await), "denied");
+        assert!(rights_of(home.dir(), owner)[0].allowed[0].leaving);
+        confirm_gone(home.dir(), card.launch(), &["r-1".to_string()]);
+        assert!(rights_of(home.dir(), owner)[0].allowed.is_empty());
     }
 
     /// One card never stands for sending and reading together.

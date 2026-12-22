@@ -14,6 +14,9 @@ struct Right {
     id: String,
     /// The words the person read when they approved it.
     sentence: String,
+    /// Taken back, and the apps' Runtime has not confirmed it. It can be asked
+    /// again.
+    unfinished: bool,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +36,7 @@ fn list(data_dir: &FsPath, principal_id: &str) -> Response {
             rights.push(Right {
                 id: right.id,
                 sentence,
+                unfinished: right.leaving,
             });
         }
         apps.push(RunningApp {
@@ -64,6 +68,7 @@ pub(super) async fn withdraw(
             Err(error) => return system_error_response(error),
         };
     let person = context.principal_id();
+    let _one = gateway_inbox::app_answer_gate().lock().await;
     let grants =
         crate::api::home_door::withdraw(&state.data_dir, person, &input.launch, &input.right);
     if grants.is_empty() {
@@ -71,8 +76,8 @@ pub(super) async fn withdraw(
     }
     if let Err(error) = gateway_inbox::withdraw_app_grants(&state.data_dir, &grants).await {
         tracing::warn!(%error, "a right was withdrawn in Home only");
-        let partly = "Home took the right back for messages. The running app may still use it for other things until Home starts again.";
-        return (StatusCode::BAD_GATEWAY, partly).into_response();
+        return (StatusCode::BAD_GATEWAY, "Home could not finish. Try again.").into_response();
     }
+    crate::api::home_door::confirm_gone(&state.data_dir, &input.launch, &grants);
     list(&state.data_dir, person)
 }

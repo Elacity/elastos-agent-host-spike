@@ -113,7 +113,8 @@ the person, the app, the grant and the limits from its own record. Messages are
 available to apps that a person opens by their bundle, on macOS and Linux. A
 person sees what each of these running apps may do in System, under Security,
 and takes a right back there. The next call is refused, an open wait ends, and
-the app has to ask again in Inbox. Every right also ends with the app, a sign-out
+the app has to ask again in Inbox. When Home cannot finish this, System goes on
+showing the right as taken back and unfinished, and the person can try again. Every right also ends with the app, a sign-out
 or a Home lock.
 
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)

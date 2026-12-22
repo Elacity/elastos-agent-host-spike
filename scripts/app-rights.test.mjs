@@ -54,13 +54,14 @@ test("no open app, and a name with markup stays text", async () => {
 });
 
 test("a withdrawal that did not fully work says so and shows what is true now", async () => {
-  for (const [status, words] of [[502, /gone for messages/], [404, /no longer has that right/], [500, /Try again/]]) {
-    const view = panel([open([right]), { status }, open(status === 500 ? [right] : [])]);
+  const unfinished = { ...right, unfinished: true };
+  for (const [status, words] of [[502, /Try again/], [404, /no longer has that right/], [500, /Try again/]]) {
+    const view = panel([open([right]), { status }, open(status === 502 ? [unfinished] : status === 500 ? [right] : [])]);
     await view.load();
     await view.buttons()[0].onclick();
     assert.match(view.status.textContent, words);
     assert.equal(view.calls.length, 3);
-    assert.equal(view.buttons().length, status === 500 ? 1 : 0);
+    assert.equal(view.buttons().length, status === 404 ? 0 : 1);
   }
 });
 
@@ -88,4 +89,16 @@ test("an answer that comes late does not bring a withdrawn right back", async ()
   await before;
   assert.equal(view.buttons().length, 0);
   assert.equal(view.status.textContent, "Chat no longer has that right.");
+});
+
+test("a withdrawal that Home could not finish stays on screen until it is confirmed", async () => {
+  const unfinished = open([{ ...right, unfinished: true }]);
+  const view = panel([unfinished, unfinished, open([])]);
+  for (let visit = 0; visit < 2; visit++) {
+    await view.load();
+    assert.match(view.words().join(" "), /took this back, and Home could not finish/);
+    assert.equal(view.buttons()[0].textContent, "Try again");
+  }
+  await view.buttons()[0].onclick();
+  assert.deepEqual(view.words(), ["Chat", "This app has no rights that you approved."]);
 });

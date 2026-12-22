@@ -38,7 +38,7 @@ export function bindAppRights(document, fetchJson, shellHeaders) {
     const button = document.createElement("button");
     button.className = "pc2-btn";
     button.type = "button";
-    button.textContent = "Withdraw";
+    button.textContent = right.unfinished ? "Try again" : "Withdraw";
     button.setAttribute("aria-label", `Withdraw: ${right.sentence}`);
     button.onclick = async () => {
       if (withdrawing) return;
@@ -58,12 +58,14 @@ export function bindAppRights(document, fetchJson, shellHeaders) {
         await load();
         status.textContent = error.status === 404
           ? "This app no longer has that right."
-          : error.status === 502
-            ? "The right is gone for messages. The app may still use it for other things until Home starts again."
-            : "Home could not take the right back. Try again.";
+          : "Home could not finish. Try again.";
       }
     };
-    row.append(text(right.sentence), button);
+    const words = document.createElement("div");
+    words.append(text(right.sentence));
+    // It stays until Home has the confirmation, whatever happens to this page.
+    if (right.unfinished) words.append(text("You took this back, and Home could not finish. The app may still use it for other things than messages."));
+    row.append(words, button);
     return row;
   }
 
