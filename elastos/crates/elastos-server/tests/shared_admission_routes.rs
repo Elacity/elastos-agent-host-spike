@@ -46,6 +46,9 @@ use elastos_runtime::signature::SigningKey;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
+#[path = "fixtures/app_worker.rs"]
+mod app_worker;
+
 const LIMIT: Duration = Duration::from_secs(120);
 
 fn hex_sha(bytes: &[u8]) -> String {
@@ -352,6 +355,14 @@ impl Home {
                 "role": "content", "type": "data", "install_path": "capsules/kubo",
                 "platforms": {(&platform): metadata}}}),
         );
+
+        // The program that every app of this Home runs in.
+        app_worker::install_binary(&self.data);
+        let (name, worker) = (app_worker::WORKER, app_worker::worker_binary());
+        let row = json!({"release_path": format!("{name}-{platform}"), "size": worker.len(),
+            "install_path": format!("bin/{name}"), "cid": raw_cid(worker),
+            "checksum": format!("sha256:{}", hex_sha(worker))});
+        external.insert(name.into(), json!({"platforms": {(&platform): row}}));
 
         // The provider this source builds. It looks for kubo and starts it.
         let row = self.install_provider("ipfs-provider", "elastos://ipfs/*", &platform);
@@ -1063,6 +1074,14 @@ fn an_http_launch_is_held_to_the_same_checks() {
             launch(),
             "launch, missing dependency",
             &["(requirement dep)"],
+        );
+    });
+    let worker = home.data.join("bin").join(app_worker::WORKER);
+    with_change(&worker, flip, || {
+        refused(
+            launch(),
+            "launch, changed worker",
+            &["app_worker_unavailable"],
         );
     });
     ran();

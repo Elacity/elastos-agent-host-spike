@@ -886,8 +886,8 @@ fn installed_home(end: End) -> anyhow::Result<()> {
     app_worker::install_binary(&data);
     let components = json!({"external":{
         (app_worker::WORKER):app_worker::row(),
-        "localhost-provider":provider("localhost-provider","localhost://"),
-        "did-provider":provider("did-provider","elastos://did/"),
+        "localhost-provider":provider("localhost-provider","localhost://*"),
+        "did-provider":provider("did-provider","localhost://did/*"),
         "guest-notes":{"install_path":"capsules/guest-notes","platforms":{}}},
         "capsules":{},"profiles":{}});
     fs::write(data.join("components.json"), components.to_string())?;
@@ -1155,6 +1155,9 @@ fn installed_home(end: End) -> anyhow::Result<()> {
     let mut stays: Vec<_> = [visitor_id.as_str(), "Visitor"]
         .iter()
         .flat_map(|mark| readable_copies(&data, mark.as_bytes()))
+        // The app worker is a program with the word "Visitor" in it. A kill can
+        // leave the copy that ran. Only its exact bytes are left out.
+        .filter(|path| fs::read(path).unwrap() != app_worker::worker_binary())
         .map(|path| {
             let path = path.strip_prefix(&data).unwrap();
             // A kill can interrupt a save and leave its unfinished copy.

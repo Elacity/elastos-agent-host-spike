@@ -340,7 +340,13 @@ pub(super) fn pinned_worker(home: &Path) -> Result<(CheckedExecutable, String)> 
         "{WORKER} is not installed. Run `elastos setup` again"
     );
     // The bytes are checked once, when they are held for the start.
-    let pin = match crate::setup::installed_component_digest(home, WORKER, &path)? {
+    // A source Home's second Runtime has no word of its own on this: the Home
+    // that started it does.
+    let owner = match crate::setup::installed_release_source(home)? {
+        Some(_) => home.to_path_buf(),
+        None => crate::runtime::shared_home_bundle_and_trust_dir(home),
+    };
+    let pin = match crate::setup::installed_component_digest(&owner, WORKER, &path)? {
         Some(signed) => signed,
         // A source Home with dev_mode = true has no signed release. The bytes
         // found now are pinned, and the process is confined all the same.

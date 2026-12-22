@@ -166,6 +166,22 @@ mod app_worker;
 #[cfg(unix)]
 use app_worker::{worker_binary, WORKER};
 
+#[cfg(unix)]
+fn raw_cid(bytes: &[u8]) -> String {
+    let hash = cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap();
+    cid::Cid::new_v1(0x55, hash).to_string()
+}
+
+/// The owner's approval of this publisher, as Home writes it. A Home that has a
+/// signed release takes other apps only from a publisher its owner approved.
+fn approved(key: &SigningKey) -> String {
+    format!(
+        "\n[[trusted_publishers]]\ndid = {:?}\nfingerprint = {:?}\napproved_at = 1\n",
+        elastos_server::crypto::encode_signing_key_did(key),
+        elastos_server::publisher_key::fingerprint(&key.verifying_key())
+    )
+}
+
 /// Install the app worker as setup does. `signed` adds this Home's signed
 /// release, which names the worker's digest. A dev_mode Home has none.
 #[cfg(unix)]
@@ -184,7 +200,9 @@ fn install_worker(data: &Path, signed: bool) {
     let mut info = row["platforms"][&platform].take();
     info["checksum"] = serde_json::json!(format!("sha256:{:x}", Sha256::digest(worker_binary())));
     info["size"] = serde_json::json!(worker_binary().len());
-    row["platforms"] = serde_json::json!({(platform): info});
+    info["cid"] = serde_json::json!(raw_cid(worker_binary()));
+    let worker = info.clone();
+    row["platforms"] = serde_json::json!({(&platform): info});
     let components = serde_json::to_vec(&serde_json::json!({
         "external": {(WORKER): row}, "capsules": {}, "profiles": {}
     }))
@@ -192,10 +210,7 @@ fn install_worker(data: &Path, signed: bool) {
     fs::write(data.join("components.json"), &components).unwrap();
 
     let key = SigningKey::from_bytes(&[0x71; 32]);
-    let cid = |bytes: &[u8]| {
-        let hash = cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap();
-        cid::Cid::new_v1(0x55, hash).to_string()
-    };
+    let cid = raw_cid;
     let named = |bytes: &[u8]| {
         serde_json::json!({"cid": cid(bytes), "sha256": hex::encode(Sha256::digest(bytes)),
             "size": bytes.len()})
@@ -208,11 +223,25 @@ fn install_worker(data: &Path, signed: bool) {
         }))
         .unwrap()
     };
+    let record = |version: u8| {
+        let mut row = serde_json::json!({
+            "schema": format!("elastos.capsule.record/v{version}"), "name": WORKER,
+            "platform": platform, "capsule_version": null,
+            "signer_did": encode_signing_key_did(&key),
+            "release_path": worker["release_path"], "size": worker["size"], "cid": worker["cid"],
+            "sha256": hex::encode(Sha256::digest(worker_binary()))});
+        if version == 2 {
+            row["bundle_cid"] = worker["cid"].clone();
+        }
+        let domain = format!("elastos.capsule.record.v{version}");
+        serde_json::from_slice::<serde_json::Value>(&sign(row, &domain)).unwrap()
+    };
     let runtime = data.join("installed-runtime");
     fs::write(&runtime, b"installed runtime").unwrap();
     let release = sign(
         serde_json::json!({"schema": "elastos.release/v1", "version": "0.7.0",
-            "channel": "stable", "platforms": {
+            "channel": "stable", "capsule_records": [record(1)],
+            "capsule_records_v2": [record(2)], "platforms": {
             (elastos_server::update::detect_release_platform()): {
                 "binary": named(b"installed runtime"), "components": named(&components)}}}),
         "elastos.release.v1",
@@ -299,7 +328,7 @@ fn documented_stage_then_run_and_explicit_development_commands() {
         .append(true)
         .open(config_path)
         .unwrap()
-        .write_all(format!("trusted_keys = [\"{key_hex}\"]\n").as_bytes())
+        .write_all(format!("trusted_keys = [\"{key_hex}\"]\n{}", approved(&key)).as_bytes())
         .unwrap();
     #[cfg(unix)]
     install_worker(Path::new(config_path).parent().unwrap(), true);
@@ -443,6 +472,15 @@ fn pinned_component_cli_refuses_unstaged_folder() {
 /// A Home that trusts `key`, and the data directory that Home's CLI uses.
 #[cfg(unix)]
 fn trusted_home(key: &SigningKey) -> (tempfile::TempDir, std::path::PathBuf) {
+    let (home, data_dir) = home_without_release(key);
+    install_worker(&data_dir, true);
+    (home, data_dir)
+}
+
+/// Apps cannot start here. A provider from outside a release can be stored only
+/// in a Home that has none.
+#[cfg(unix)]
+fn home_without_release(key: &SigningKey) -> (tempfile::TempDir, std::path::PathBuf) {
     let home = tempfile::tempdir().unwrap();
     assert_isolated_home(home.path());
     let configured = command(home.path(), &["config", "set", "dev_mode", "false"]);
@@ -458,10 +496,9 @@ fn trusted_home(key: &SigningKey) -> (tempfile::TempDir, std::path::PathBuf) {
         .append(true)
         .open(&config_path)
         .unwrap()
-        .write_all(format!("trusted_keys = [\"{key_hex}\"]\n").as_bytes())
+        .write_all(format!("trusted_keys = [\"{key_hex}\"]\n{}", approved(key)).as_bytes())
         .unwrap();
     let data_dir = Path::new(&config_path).parent().unwrap().to_path_buf();
-    install_worker(&data_dir, true);
     (home, data_dir)
 }
 
@@ -680,7 +717,7 @@ fn installed_start_refuses_a_pinned_member_changed_between_stage_and_launch() {
 #[test]
 fn run_bundle_rechecks_an_older_stdio_provider_record() {
     let key = SigningKey::from_bytes(&[94; 32]);
-    let (home, data) = trusted_home(&key);
+    let (home, data) = home_without_release(&key);
     let source = home.path().join("provider");
     let manifest = serde_json::json!({
         "schema":"elastos.capsule/v1", "name":"example-provider", "version":"0.1.0",

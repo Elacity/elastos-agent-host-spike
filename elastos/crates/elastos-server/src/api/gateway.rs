@@ -2702,7 +2702,8 @@ pub(crate) use gateway_tests::provider_install::{
     provider_lifecycle_for_start_test,
 };
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 #[tokio::test]
 async fn marketplace_checks_the_announced_app_before_install() -> anyhow::Result<()> {
     use crate::carrier::{self, CarrierGossipProvider, CarrierNode};

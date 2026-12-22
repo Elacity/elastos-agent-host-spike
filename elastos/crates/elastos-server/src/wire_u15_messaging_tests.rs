@@ -215,6 +215,7 @@ mod live_two_homes {
         data_dir: &Path,
         elastos_bin: &Path,
         localhost_bin: &Path,
+        apps: &[&str],
     ) {
         let bin_dir = data_dir.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -274,16 +275,24 @@ mod live_two_homes {
         });
         let components_bytes = serde_json::to_vec(&components_json).unwrap();
         std::fs::write(data_dir.join("components.json"), &components_bytes).unwrap();
+        // The apps are members of the release: no other folder starts here.
+        crate::setup::release_closure_tests::sign_installed_route_capsules(data_dir, apps);
+        for app in apps {
+            let folder = data_dir.join("capsules").join(app);
+            crate::setup::record_install_cid(data_dir, &folder, &folder);
+        }
+        let components_bytes = std::fs::read(data_dir.join("components.json")).unwrap();
 
         let key = ed25519_dalek::SigningKey::from_bytes(&[73; 32]);
+        let records = crate::capsule_record::records_matching_components(&components_bytes, &key);
         let release = signed_release_doc(
             &key,
             &json!({
                 "schema": "elastos.release/v1",
                 "version": "2.0.0",
                 "channel": "stable",
-                "capsule_records": [],
-                "capsule_records_v2": [],
+                "capsule_records": records["capsule_records"],
+                "capsule_records_v2": records["capsule_records_v2"],
                 "platforms": {
                     release_platform: {
                         "binary": descriptor(&elastos_bytes),
@@ -1063,32 +1072,12 @@ mod live_two_homes {
         wat::parse_str(wat).expect("parse receiver wat")
     }
 
-    fn sign_capsule_for_home(cap_dir: &Path, data_dir: &Path) {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[73; 32]);
-        let cid_str = crate::stage_cmd::bundle_cid(cap_dir).unwrap();
-        let cid = cid_str.parse().unwrap();
-        let (signature, signer_did) = crate::crypto::domain_separated_sign(
-            &key,
-            crate::bundle_admission::BUNDLE_SIGNATURE_DOMAIN,
-            cid_str.as_bytes(),
-        );
-        let slot = crate::bundle_admission::bundle_slot(data_dir, &cid);
-        std::fs::create_dir_all(&slot).unwrap();
-        std::fs::copy(cap_dir.join("capsule.json"), slot.join("capsule.json")).unwrap();
-        std::fs::copy(cap_dir.join("app.wasm"), slot.join("app.wasm")).unwrap();
-        let sig_path = crate::bundle_admission::bundle_signature_path(data_dir, &cid);
-        std::fs::create_dir_all(sig_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            sig_path,
-            serde_json::to_vec(&json!({
-                "schema": crate::bundle_admission::BUNDLE_SIGNATURE_SCHEMA,
-                "cid": cid_str,
-                "signer_did": signer_did,
-                "signature": signature,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    fn install_app(cap_dir: &Path, data_dir: &Path) {
+        let folder = data_dir.join("capsules").join(cap_dir.file_name().unwrap());
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in ["capsule.json", "app.wasm"] {
+            std::fs::copy(cap_dir.join(file), folder.join(file)).unwrap();
+        }
     }
 
     fn write_message_capsule(dir: &Path, name: &str, wasm: &[u8], capability: &str) -> PathBuf {
@@ -1154,6 +1143,7 @@ mod live_two_homes {
             &data_dir,
             &programs.elastos,
             &programs.localhost_provider,
+            apps,
         );
         std::fs::write(
             data_dir.join("config.toml"),
@@ -1293,12 +1283,12 @@ mod live_two_homes {
             .unwrap()
         }
 
-        async fn launch_app(&self, client: &reqwest::Client, dir: &Path, name: &str) -> Value {
+        async fn launch_app(&self, client: &reqwest::Client, name: &str) -> Value {
             let resp = client
                 .post(format!("{}/api/capsules", self.api_url))
                 .bearer_auth(&self.shell_token)
                 .json(&json!({
-                    "path": dir.to_string_lossy(),
+                    "path": self.data_dir.join("capsules").join(name),
                     "launch_grant": self.launch_token(name),
                 }))
                 .send()
@@ -1642,8 +1632,8 @@ mod live_two_homes {
             "elastos://messaging/inbox/send",
         );
 
-        sign_capsule_for_home(&receiver_dir, &data_b);
-        sign_capsule_for_home(&receiver_stop_dir, &data_b);
+        install_app(&receiver_dir, &data_b);
+        install_app(&receiver_stop_dir, &data_b);
         for cap in [
             &sender_dir,
             &no_cap_dir,
@@ -1652,7 +1642,7 @@ mod live_two_homes {
             &big_dir,
             &bad_att_dir,
         ] {
-            sign_capsule_for_home(cap, &data_a);
+            install_app(cap, &data_a);
         }
 
         let home_b = spawn_live_home(
@@ -1688,14 +1678,12 @@ mod live_two_homes {
         .await;
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        home_b
-            .launch_app(&client, &receiver_dir, "u15-receiver")
-            .await;
+        home_b.launch_app(&client, "u15-receiver").await;
         home_b
             .grant_next_pending(&client, "elastos://messaging/inbox/next_event")
             .await;
 
-        home_a.launch_app(&client, &sender_dir, "u15-sender").await;
+        home_a.launch_app(&client, "u15-sender").await;
         home_a
             .grant_next_pending(&client, "elastos://messaging/inbox/send")
             .await;
@@ -1717,7 +1705,7 @@ mod live_two_homes {
         );
 
         // Falsifier 1: missing capability -> no-capability (tag 3)
-        home_a.launch_app(&client, &no_cap_dir, "u15-nocap").await;
+        home_a.launch_app(&client, "u15-nocap").await;
         let nocap_frame = home_a.wait_frame_text(&client, "u15-nocap").await;
         assert!(
             nocap_frame.starts_with("err:3:"),
@@ -1725,9 +1713,7 @@ mod live_two_homes {
         );
 
         // Falsifier 2: stranger DID -> rejected (tag 2)
-        home_a
-            .launch_app(&client, &stranger_dir, "u15-stranger")
-            .await;
+        home_a.launch_app(&client, "u15-stranger").await;
         home_a
             .grant_next_pending(&client, "elastos://messaging/inbox/send")
             .await;
@@ -1738,7 +1724,7 @@ mod live_two_homes {
         );
 
         // Falsifier 3: oversized body -> payload-too-large (tag 6)
-        home_a.launch_app(&client, &big_dir, "u15-oversize").await;
+        home_a.launch_app(&client, "u15-oversize").await;
         home_a
             .grant_next_pending(&client, "elastos://messaging/inbox/send")
             .await;
@@ -1749,7 +1735,7 @@ mod live_two_homes {
         );
 
         // Falsifier 4: invalid attachment -> rejected (tag 2)
-        home_a.launch_app(&client, &bad_att_dir, "u15-badatt").await;
+        home_a.launch_app(&client, "u15-badatt").await;
         home_a
             .grant_next_pending(&client, "elastos://messaging/inbox/send")
             .await;
@@ -1770,9 +1756,7 @@ mod live_two_homes {
             )
             .await
             .unwrap();
-        home_a
-            .launch_app(&client, &removed_dir, "u15-removed")
-            .await;
+        home_a.launch_app(&client, "u15-removed").await;
         home_a
             .grant_next_pending(&client, "elastos://messaging/inbox/send")
             .await;
@@ -1784,9 +1768,7 @@ mod live_two_homes {
 
         // Falsifier 6: none of the refused sends reached Bob's inbox, so this
         // receiver stays parked in `next-event`. Stopping a receiver parked in `next-event` ends as `stopped`, not `failed`.
-        let parked = home_b
-            .launch_app(&client, &receiver_stop_dir, "u15-receiver-stop")
-            .await;
+        let parked = home_b.launch_app(&client, "u15-receiver-stop").await;
         let parked_id = parked["id"].as_str().unwrap().to_string();
         home_b
             .grant_next_pending(&client, "elastos://messaging/inbox/next_event")
