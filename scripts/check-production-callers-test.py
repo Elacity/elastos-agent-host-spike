@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Plant each fault in a small workspace and see scripts/check-production-callers.py catch it."""
+import contextlib
+import importlib.util
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("callers", Path(__file__).with_name("check-production-callers.py"))
+callers = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(callers)
+
+SERVER = "elastos/crates/server/"
+FILES = {
+    SERVER + "Cargo.toml": '[package]\nname = "server"\n[dependencies]\nlib-a = { path = "../lib-a" }\n'
+                           '[features]\ndefault = ["on"]\non = []\noff = []\n',
+    SERVER + "src/main.rs": '''
+        mod live;
+        #[cfg(unix)]
+        mod system { pub fn unix() {} }
+        fn main() { live::start(); server::api::serve(); system::unix(); lib_a::used(); }
+    ''',
+    SERVER + "src/lib.rs": "pub mod api;\npub mod store;\n",
+    SERVER + "src/live.rs": "use server::store::{self as kept, Vault};\npub fn start() { Vault::open().lock(); kept::sweep(); let w = \"worker-bin\"; }\n",
+    SERVER + "src/api.rs": "pub fn serve() { helper() }\nfn helper() {}\n#[cfg(test)]\nmod tests { fn t() { super::serve() } }\n",
+    SERVER + "src/store.rs": '''
+        pub struct Vault;
+        impl Vault { pub fn open() -> Self { Vault } pub fn lock(&self) {} }
+        impl Drop for Vault { fn drop(&mut self) { wipe() } }
+        fn wipe() {}
+        pub fn sweep() {}
+        const _: () = assert!(1 + 1 == 2);
+    ''',
+    "elastos/crates/lib-a/Cargo.toml": '[package]\nname = "lib-a"\n',
+    "elastos/crates/lib-a/src/lib.rs": "pub fn used() {}\n",
+    "components.json": '{"external": {"worker-bin": {}}}',
+    callers.ALLOW: '{\n "about": "known",\n "allowed": {\n }\n}\n',
+    callers.CONFIG: json.dumps({
+        "shipped": ["elastos/crates/server"], "v3_files": [SERVER + "src/store.rs"],
+        "entry_points": [{"check": "V3-1", "file": SERVER + "src/store.rs", "fn": "Vault::lock"},
+                         {"check": "V3-2", "binary": "worker-bin",
+                          "started_by": {"file": SERVER + "src/live.rs", "fn": "start"}}]}),
+}
+
+
+class CallersTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        for name, text in FILES.items():
+            self.write(name, text)
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def plant(self, name, old, new):
+        text = (self.root / name).read_text()
+        self.assertIn(old, text)
+        self.write(name, text.replace(old, new))
+
+    def check(self, *options):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = callers.main(["--root", str(self.root), *options])
+        return code, out.getvalue()
+
+    def caught(self, *words):
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        for word in words:
+            self.assertIn(word, out)
+        return out
+
+    def test_connected_code_passes(self):
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+
+    def test_an_entry_point_that_loses_its_caller_is_caught(self):
+        self.plant(SERVER + "src/live.rs", "Vault::open().lock();", "Vault::open();")
+        self.caught("entry-point: Vault::lock: V3-1", "unreachable-fn: Vault::lock")
+
+    def test_a_caller_that_only_tests_reach_does_not_count(self):
+        self.plant(SERVER + "src/live.rs", "Vault::open().lock();", "Vault::open();")
+        self.plant(SERVER + "src/api.rs", "super::serve()", "server::store::Vault::open().lock()")
+        self.caught("entry-point: Vault::lock")
+
+    def test_a_block_the_release_never_runs_does_not_count(self):
+        for dead in ("if cfg!(test) { Vault::open().lock(); }", 'if cfg!(feature = "off") { Vault::open().lock(); }',
+                     "if cfg!(debug_assertions) { Vault::open().lock(); }", "if !cfg!(unix) { Vault::open().lock(); }"):
+            with self.subTest(dead):
+                self.write(SERVER + "src/live.rs", FILES[SERVER + "src/live.rs"].replace("Vault::open().lock();", dead))
+                self.caught("entry-point: Vault::lock")
+        kept = 'if cfg!(test) { kept::sweep(); } else { Vault::open().lock(); }'
+        self.write(SERVER + "src/live.rs", FILES[SERVER + "src/live.rs"].replace("Vault::open().lock();", kept))
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+
+    def test_naming_a_function_is_not_calling_it(self):
+        self.plant(SERVER + "src/live.rs", "Vault::open().lock();", "Vault::open(); let _unused = Vault::lock;")
+        self.caught("entry-point: Vault::lock", "fn-reference: lock")
+
+    def test_a_renamed_entry_point_is_caught(self):
+        self.plant(SERVER + "src/store.rs", "pub fn lock", "pub fn close")
+        self.caught("entry-point: Vault::lock: V3-1: does not exist")
+
+    def test_a_program_nobody_installs_or_starts_is_caught(self):
+        self.write("components.json", '{"external": {}}')
+        self.caught("entry-point: worker-bin: V3-2: not in components.json")
+        self.write("components.json", FILES["components.json"])
+        self.plant(SERVER + "src/live.rs", '"worker-bin"', '"other"')
+        self.caught("start does not name this program")
+
+    def test_a_program_is_not_connected_by_its_name_alone(self):
+        config = json.loads(FILES[callers.CONFIG])
+        config["entry_points"][1]["started_by"] = None
+        self.write(callers.CONFIG, json.dumps(config))
+        self.caught("no function that starts it is named")
+        self.write(callers.CONFIG, FILES[callers.CONFIG])
+        self.plant(SERVER + "src/main.rs", "live::start();", "")
+        self.caught("start, which starts it, is not reached from main")
+
+    def test_a_public_module_without_a_caller_is_caught(self):
+        self.plant(SERVER + "src/lib.rs", "pub mod store;", "pub mod store;\npub mod island;")
+        self.write(SERVER + "src/island.rs", "pub fn feature() { inner() }\nfn inner() {}\n")
+        self.caught("dead-module: island: none of its 2 functions")
+
+    def test_a_crate_nobody_links_is_caught(self):
+        self.write("elastos/crates/lib-b/Cargo.toml", '[package]\nname = "lib-b"\n')
+        self.write("elastos/crates/lib-b/src/lib.rs", "pub fn feature() {}\n")
+        self.caught("dead-crate: lib-b")
+
+    def test_tricks_that_quiet_the_compiler_are_caught(self):
+        for planted, rule in (
+                ("fn idle() {}\nconst _: fn() = idle;", "fn-reference: idle"),
+                ("#[allow(dead_code)]\nfn idle() {}", "allow-dead-code: idle"),
+                ("#[cfg_attr(not(test), allow(dead_code))]\nfn idle() {}", "allow-dead-code: idle"),
+                ('#[cfg(all(test, unix))]\npub mod vault_service { }', "test-only-item: vault_service"),
+                ('#[cfg(all(test, unix))]\npub fn feature() {}', "test-only-item: feature"),
+                ('#[cfg(feature = "off")]\npub fn feature() {}', "feature-gated: feature"),
+                ('pub fn on() -> bool { cfg!(feature = "off") }', "feature-gated: on"),
+                ("struct A { b_did: u8 }\nimpl A { fn b_did(&self) {} fn parts(self) { let _ = self.b_did(); } }",
+                 "discard: A::parts"),
+                ("fn parts(record: R) { let _carried = (record.name, record.signature); }", "discard: parts")):
+            with self.subTest(planted):
+                self.write(SERVER + "src/store.rs", FILES[SERVER + "src/store.rs"] + planted)
+                self.caught(rule)
+
+    def test_an_entry_point_cannot_be_replaced_by_a_copy_of_another(self):
+        one, two = ({"check": "V3-1", "file": SERVER + "src/store.rs", "fn": name} for name in ("sweep", "wipe"))
+        before = {"entry_points": [one, two], "v3_files": [], "shipped": []}
+        self.assertEqual(list(callers.weaker(self.root, before, before)), [])
+        self.assertEqual(len(list(callers.weaker(self.root, before, dict(before, entry_points=[one, one])))), 1)
+
+    def test_an_entry_point_behind_an_off_feature_is_caught(self):
+        config = json.loads(FILES[callers.CONFIG])
+        config["entry_points"][0]["feature"] = "off"
+        self.write(callers.CONFIG, json.dumps(config))
+        self.caught("switched off: the shipped build leaves out the `off` feature")
+
+    def allow(self, *keys, **entry):
+        entry = entry or {"owner": "V3-1", "reason": "waits for its step"}
+        body = ",\n".join(f"  {json.dumps(key)}: {json.dumps(entry)}" for key in keys)
+        self.write(callers.ALLOW, '{\n "about": "known",\n "allowed": {\n' + body + ('\n' if body else '') + " }\n}\n")
+
+    def test_the_list_needs_an_owner_and_a_reason_and_only_shrinks(self):
+        self.plant(SERVER + "src/lib.rs", "pub mod store;", "pub mod store;\npub mod island;")
+        self.write(SERVER + "src/island.rs", "pub fn feature() {}\n")
+        key = f"dead-module {SERVER}src/island.rs island"
+        self.allow(key, owner="", reason="later")
+        self.caught("needs an owner and a reason")
+        self.allow(key)
+        self.assertEqual(self.check()[0], 0)
+        self.plant(SERVER + "src/lib.rs", "\npub mod island;", "")  # fixed: the line must go
+        self.caught("is fixed; remove its line")
+        self.assertEqual(self.check("--prune")[0], 0)
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+
+    def test_a_new_line_in_the_list_is_refused_against_the_base(self):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+                            "-C", str(self.root), *args], check=True, capture_output=True)
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        self.plant(SERVER + "src/lib.rs", "pub mod store;", "pub mod store;\npub mod island;")
+        self.write(SERVER + "src/island.rs", "pub fn feature() {}\n")
+        self.allow(f"dead-module {SERVER}src/island.rs island")
+        self.assertEqual(self.check()[0], 0)
+        code, out = self.check("--base", "HEAD")
+        self.assertEqual(code, 1)
+        self.assertIn("is a new line; connect the code instead", out)
+        with self.assertRaises(SystemExit):
+            self.check("--base", "no-such-commit")
+        self.allow()
+        self.plant(SERVER + "src/lib.rs", "\npub mod island;", "")
+        self.assertEqual(self.check("--base", "HEAD")[0], 0, self.check("--base", "HEAD")[1])
+        # The config must not get weaker either.
+        config = json.loads(FILES[callers.CONFIG])
+        for name, changed, words in (
+                ("an entry point dropped", dict(config, entry_points=config["entry_points"][1:]), "fewer entry points"),
+                ("a file dropped", dict(config, v3_files=[]), "no longer in v3_files"),
+                ("a program nobody ships", dict(config, shipped=config["shipped"] + ["elastos/crates/lib-a"]),
+                 "components.json does not ship it")):
+            with self.subTest(name):
+                self.write(callers.CONFIG, json.dumps(changed))
+                if name.startswith("a program"):
+                    self.write("elastos/crates/lib-a/src/main.rs", "fn main() {}\n")
+                self.assertIn(words, self.check("--base", "HEAD")[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -123,6 +123,14 @@ jobs:
         run: ./scripts/test-source-gate.sh bus-wit
       - name: trusted code list
         run: ./scripts/test-source-gate.sh trusted
+      # A v3 module or entry point that the shipped program cannot reach fails
+      # here. The list of known cases is compared with the base commit's list.
+      - name: production callers
+        env:
+          CALLERS_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          [[ -z "$CALLERS_BASE" ]] || git fetch --no-tags --depth=1 origin "$CALLERS_BASE"
+          ./scripts/test-source-gate.sh callers
 
   # cancel-on-failure cannot run for a fork pull request (its token cannot cancel), so
   # there the compile jobs wait here for source-gate's verdict and are skipped when it

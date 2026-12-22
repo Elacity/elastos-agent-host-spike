@@ -2956,7 +2956,7 @@ class ReleasePolicyTests(unittest.TestCase):
         sources = {path.name: path.read_text() for path in WORKFLOWS}
         self.assertEqual(
             set(sources),
-            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "release-package.yml"},
+            {"canary-holder-linux.yml", "ci.yml", "examples-nightly.yml", "release-package.yml", "v3-installed-paths.yml"},
         )
         validate_no_indirect_cache_writers(sources)
         node = "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4\n        with:\n"
