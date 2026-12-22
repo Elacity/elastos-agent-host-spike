@@ -3947,7 +3947,9 @@ mod tests {
 
     fn shrink_unix_stream_buffers(stream: &impl AsRawFd) {
         let fd = stream.as_raw_fd();
-        let size: libc::c_int = 2048;
+        // 8192 keeps Linux small-write fill above the 99-byte head. A 2048
+        // shrink filled only 125 bytes on 64-bit Linux, 26 bytes past the head.
+        let size: libc::c_int = 8192;
         for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
             let rc = unsafe {
                 libc::setsockopt(
@@ -3990,8 +3992,8 @@ mod tests {
     async fn unix_pair_unread_capacity() -> usize {
         let capacity = unix_pair_forward_write_unread().await;
         assert!(
-            capacity > STALLED_REPLY_HEAD.len(),
-            "shrunk unix pair holds the response head: {capacity}"
+            capacity > STALLED_REPLY_HEAD.len() + 3,
+            "shrunk unix pair holds the head and a body write: {capacity}"
         );
         assert!(
             capacity > STALLED_END_CHUNK.len(),
@@ -4192,6 +4194,12 @@ Connection: close\r\n\
     async fn unix_pair_capacity_matches_forward_chunk_writes() {
         let capacity = unix_pair_unread_capacity().await;
         let filled = unix_pair_forward_write_unread().await;
+        // This assertion fails when a 2048 shrink leaves Linux small-write
+        // fill below head plus End (125 < 136).
+        assert!(
+            capacity >= STALLED_REPLY_HEAD.len() + STALLED_END_CHUNK.len(),
+            "shrunk unix pair holds the head and the End chunk: {capacity}"
+        );
         assert!(
             filled > STALLED_REPLY_HEAD.len(),
             "forward writes put body bytes on the unread pair: {filled}"
@@ -4207,7 +4215,9 @@ Connection: close\r\n\
     #[test]
     fn unix_pipe_full_waits_for_body_when_capacity_is_below_head_plus_end() {
         // Independent of the helper: this fixture's head is 99 bytes and the
-        // End chunk is 37. 64-bit Linux small-write fill sits near 125.
+        // End chunk is 37. A 2048-byte shrink on 64-bit Linux filled 125
+        // bytes, below head plus End. The live shrink is larger; this row
+        // still pins the body check for that smaller fill.
         assert_eq!(STALLED_REPLY_HEAD.len(), 99);
         assert_eq!(STALLED_END_CHUNK.len(), 37);
         let linux_small_write_capacity = 125usize;
@@ -4229,14 +4239,14 @@ Connection: close\r\n\
             unix_pipe_full_after_stalled_body(linux_small_write_capacity, after_body),
             "once body bytes arrive and free space cannot hold End, the pipe is full"
         );
-        let mac_capacity = 2048usize;
+        let roomy_capacity = 8192usize;
         assert!(
-            !unix_pipe_full_after_stalled_body(mac_capacity, after_head),
-            "macOS still has room for End after the head alone"
+            !unix_pipe_full_after_stalled_body(roomy_capacity, after_head),
+            "a roomy pair still has room for End after the head alone"
         );
         assert!(
-            unix_pipe_full_after_stalled_body(mac_capacity, mac_capacity),
-            "a filled macOS pair cannot hold the End chunk"
+            unix_pipe_full_after_stalled_body(roomy_capacity, roomy_capacity),
+            "a filled roomy pair cannot hold the End chunk"
         );
     }
 
