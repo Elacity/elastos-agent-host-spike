@@ -30,8 +30,8 @@ to the launch path. The following launch sites are in
 - Wallet and DID use confined starts (`server_infra.rs:525,1542`). macOS uses
   Seatbelt. Linux x86-64 and ARM64 apply the admitted rights before execution
   (`elastos/crates/elastos-runtime/src/provider/bridge.rs:1522`).
-- The localhost, object and chain providers use path allow-lists in the same
-  kind of box (`server_infra.rs:584,916,1409,1828,2160`).
+- The localhost, object and chain providers use path allow-lists
+  (`server_infra.rs:584,916,1409,1828,2160`), enforced by the same kind of box.
 - Runtime confines the model provider (`server_infra.rs:1997,2011`) and starts
   `llama-server` separately (`elastos/crates/elastos-runtime/src/provider/engine_owner.rs:585`).
   Both use Seatbelt on macOS and Landlock and seccomp on Linux.
