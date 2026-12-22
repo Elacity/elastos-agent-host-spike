@@ -57,12 +57,12 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
     )
 }
 
-// The 300 s Home budget includes managed startup (up to 170 s waiting for
-// another starter), coord checks (2 s each), attach (5 s) and the 90 s POST.
-// The GUI keeps its request for 315 s. Only the POST waits for admission
-// (30 s for a compiler slot, then compilation and registration).
+// GUI 315 s > Home 300 s > POST until second 299. Startup, health
+// (2 s each) and attach (5 s) spend the same Home budget. Runtime's
+// 30 s compiler-slot wait does not bound compilation or registration.
 const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
-const CAPSULE_POST_LIMIT: Duration = Duration::from_secs(90);
+const HOME_REPLY_MARGIN: Duration = Duration::from_secs(1);
+tokio::task_local! { static HOME_DEADLINE: tokio::time::Instant; }
 const RUNTIME_ATTACH_LIMIT: Duration = Duration::from_secs(5);
 
 type HomeLaunchResult = Result<Json<HomeLaunchResponse>, (StatusCode, Json<serde_json::Value>)>;
@@ -80,22 +80,17 @@ async fn finish_home_launch(
     launch: impl std::future::Future<Output = HomeLaunchResult>,
 ) -> HomeLaunchResult {
     let start = tokio::time::Instant::now();
-    tokio::time::timeout(HOME_LAUNCH_LIMIT, launch)
+    let deadline = start + HOME_LAUNCH_LIMIT;
+    tokio::time::timeout_at(deadline, HOME_DEADLINE.scope(deadline, launch))
         .await
-        .unwrap_or_else(|_| {
-            tracing::warn!(
-                elapsed_ms = start.elapsed().as_millis() as u64,
-                limit_s = HOME_LAUNCH_LIMIT.as_secs(),
-                "Home launch timed out"
-            );
-            Err((
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(serde_json::json!({
-                    "code": "launch_unconfirmed",
-                    "error": "Home could not confirm that the app opened."
-                })),
-            ))
-        })
+        .map_err(|_| {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let limit_s = HOME_LAUNCH_LIMIT.as_secs();
+            tracing::warn!(elapsed_ms, limit_s, "Home launch timed out");
+            let body = serde_json::json!({"code": "launch_unconfirmed",
+                "error": "Home could not confirm that the app opened."});
+            (StatusCode::GATEWAY_TIMEOUT, Json(body))
+        })?
 }
 
 async fn launch_home_app(
@@ -905,10 +900,8 @@ async fn send_runtime_capsule_launch(
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     let start = std::time::Instant::now();
     let Some(coords) = load_live_runtime_coords(data_dir).await else {
-        tracing::warn!(
-            elapsed_ms = start.elapsed().as_millis() as u64,
-            "Home Runtime unavailable before launch"
-        );
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        tracing::warn!(elapsed_ms, "Home Runtime unavailable before launch");
         anyhow::bail!("runtime_unavailable");
     };
     let client = home_launch_client()?;
@@ -916,11 +909,8 @@ async fn send_runtime_capsule_launch(
     let home_token = home_attach_shell(&client, &coords.api_url, &coords.attach_secret)
         .await
         .map_err(|err| {
-            tracing::warn!(
-                elapsed_ms = start.elapsed().as_millis() as u64,
-                limit_s = RUNTIME_ATTACH_LIMIT.as_secs(),
-                error = ?err, "Home Runtime attach failed"
-            );
+            tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64,
+                limit_s = RUNTIME_ATTACH_LIMIT.as_secs(), error = ?err, "Home Runtime attach failed");
             anyhow::anyhow!("runtime_attach_failed")
         })?;
     post_runtime_capsule(&client, &coords.api_url, &home_token, request).await
@@ -941,17 +931,22 @@ async fn post_runtime_capsule(
     home_token: &str,
     request: serde_json::Value,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
-    let start = std::time::Instant::now();
-    // After dispatch a missing reply cannot tell us whether Runtime started
-    // the resident. Keep the outcome distinct and never replay the grant.
+    let start = tokio::time::Instant::now();
+    // Direct catalog calls have no enclosing Home request and get the full budget.
+    let remaining = HOME_DEADLINE
+        .try_with(|end| end.saturating_duration_since(start))
+        .unwrap_or(HOME_LAUNCH_LIMIT);
+    let limit = remaining.saturating_sub(HOME_REPLY_MARGIN);
+    if limit.is_zero() {
+        tracing::warn!(?remaining, "Home launch deadline reached before dispatch");
+        anyhow::bail!("runtime_launch_deadline");
+    }
+    // A lost reply after dispatch leaves the outcome open. Never replay the grant.
     let transport = |error: reqwest::Error| {
         let connect = error.is_connect();
-        tracing::warn!(
-            elapsed_ms = start.elapsed().as_millis() as u64,
-            limit_s = CAPSULE_POST_LIMIT.as_secs(),
-            timeout = error.is_timeout(), connect,
-            cause = ?error.without_url(), "Home capsule launch transport error"
-        );
+        tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64, limit_s = limit.as_secs_f64(),
+            timeout = error.is_timeout(), connect, cause = ?error.without_url(),
+            "Home capsule launch transport error");
         let (status, detail) = if connect {
             ("failed", "runtime_unavailable")
         } else {
@@ -965,7 +960,7 @@ async fn post_runtime_capsule(
     };
     let response = client
         .post(format!("{api_url}/api/capsules"))
-        .timeout(CAPSULE_POST_LIMIT)
+        .timeout(limit)
         .header(AUTHORIZATION, format!("Bearer {home_token}"))
         .json(&request)
         .send()
@@ -2829,9 +2824,16 @@ mod tests {
         assert_eq!(body["code"], "launch_unconfirmed");
     }
 
+    fn assert_unconfirmed(outcome: GatewayRuntimeLaunchOutcome) {
+        assert_eq!(outcome.status, "unconfirmed");
+        assert_eq!(outcome.detail.as_deref(), Some("launch_unconfirmed"));
+        assert!(outcome.capsule_id.is_none());
+    }
+
     #[tokio::test]
     async fn home_launch_distinguishes_refusal_lost_reply_and_timeout_without_replay() {
         use tokio::io::AsyncReadExt as _;
+        use tokio::time::{self, timeout, Instant};
 
         let (warnings, _guard) = capture_launch_warnings();
         let client = home_launch_client().unwrap();
@@ -2839,51 +2841,54 @@ mod tests {
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
         let launch = || post_runtime_capsule(&client, &url, "fixture-token", serde_json::json!({}));
-        // Bound but not listening. No other server can claim the port.
         let refused = launch().await.unwrap();
         assert_eq!(refused.status, "failed");
         assert_eq!(refused.detail.as_deref(), Some("runtime_unavailable"));
         assert!(refused.capsule_id.is_none());
 
         let listener = socket.listen(1).unwrap();
-        for stall in [false, true] {
-            let receive = async {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                assert_eq!(stream.read_u8().await.unwrap(), b'P');
-                if stall {
-                    // Start the virtual clock only once real request bytes arrive.
-                    tokio::time::pause();
-                    tokio::time::advance(Duration::from_secs(91)).await;
-                    return Some(stream);
-                }
-                // Drop the connection with no response after receiving the POST.
-                None
+        let receive = || async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'P');
+            stream
+        };
+        let lost = async { tokio::join!(launch(), async { drop(receive().await) }).0 };
+        let result = timeout(Duration::from_secs(95), lost).await.unwrap();
+        assert_unconfirmed(result.unwrap());
+        let next = || timeout(Duration::from_millis(10), listener.accept());
+        assert!(next().await.is_err());
+
+        // Spend 100 s before dispatch. Poll the POST first to set its timer
+        // before resuming real time for the loopback connection.
+        time::pause();
+        let start = Instant::now();
+        let mut refusal = None;
+        let _ = finish_home_launch(async {
+            time::advance(Duration::from_secs(100)).await;
+            let mut post = std::pin::pin!(launch());
+            let _stream = tokio::select! {
+                biased;
+                result = &mut post => panic!("early result: {result:?}"),
+                stream = async {
+                    time::resume();
+                    timeout(Duration::from_secs(95), receive()).await
+                } => stream.unwrap(),
             };
-            let (result, _held) = tokio::time::timeout(Duration::from_secs(95), async {
-                tokio::join!(launch(), receive)
-            })
-            .await
-            .unwrap();
-            let outcome = result.unwrap();
-            assert_eq!(outcome.status, "unconfirmed");
-            assert_eq!(outcome.detail.as_deref(), Some("launch_unconfirmed"));
-            assert!(outcome.capsule_id.is_none());
-            assert!(
-                tokio::time::timeout(Duration::from_millis(10), listener.accept())
-                    .await
-                    .is_err()
-            );
-        }
+            time::pause();
+            let before = start + Duration::from_secs(298);
+            assert!(time::timeout_at(before, &mut post).await.is_err());
+            assert_unconfirmed(post.await.unwrap());
+            assert_eq!(start.elapsed().as_secs(), 299);
+            assert!(next().await.is_err());
+            refusal = launch().await.err();
+            std::future::pending().await
+        })
+        .await;
+        assert_eq!(refusal.unwrap().to_string(), "runtime_launch_deadline");
+        assert!(next().await.is_err());
         let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
-        for field in [
-            "elapsed_ms=",
-            "limit_s=90",
-            "connect=true",
-            "timeout=false",
-            "connect=false",
-            "timeout=true",
-            "cause=",
-        ] {
+        let fields = "elapsed_ms= limit_s=199 limit_s=299 connect=true timeout=false connect=false timeout=true cause=";
+        for field in fields.split_whitespace() {
             assert!(log.contains(field), "{field}: {log}");
         }
         assert!(!log.contains("fixture-token"));
@@ -2894,32 +2899,26 @@ mod tests {
         use serde_json::json;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let reply = |Json(redirect): Json<bool>| async move {
+            if redirect {
+                axum::response::Redirect::temporary("/replay").into_response()
+            } else {
+                r#"{"id":"truncated"#.into_response()
+            }
+        };
         let app = Router::new()
-            .route(
-                "/api/capsules",
-                post(|Json(redirect): Json<bool>| async move {
-                    if redirect {
-                        axum::response::Redirect::temporary("/replay").into_response()
-                    } else {
-                        r#"{"id":"truncated"#.into_response()
-                    }
-                }),
-            )
+            .route("/api/capsules", post(reply))
             .route("/replay", post(|| async { Json(json!({"id":"second"})) }));
         let client = home_launch_client().unwrap();
-        let check = async {
-            let launch =
-                |redirect: bool| post_runtime_capsule(&client, &url, "fixture", json!(redirect));
-            let error = launch(true).await.unwrap_err();
-            assert!(error.to_string().contains("307 Temporary Redirect"));
-            let lost = launch(false).await.unwrap();
-            assert_eq!(lost.status, "unconfirmed");
-            assert_eq!(lost.detail.as_deref(), Some("launch_unconfirmed"));
-            assert!(lost.capsule_id.is_none());
-        };
+        let launch =
+            |redirect: bool| post_runtime_capsule(&client, &url, "fixture", json!(redirect));
         tokio::select! {
             _ = async { axum::serve(listener, app).await.unwrap() } => panic!("server exited"),
-            _ = check => {}
+            _ = async {
+                let error = launch(true).await.unwrap_err();
+                assert!(error.to_string().contains("307 Temporary Redirect"));
+                assert_unconfirmed(launch(false).await.unwrap());
+            } => {}
         }
     }
 
@@ -2929,10 +2928,8 @@ mod tests {
         use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
         let launch = || send_runtime_capsule_launch(dir.path(), json!({}));
-        assert_eq!(
-            launch().await.unwrap_err().to_string(),
-            "runtime_unavailable"
-        );
+        let unavailable = launch().await.unwrap_err();
+        assert_eq!(unavailable.to_string(), "runtime_unavailable");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         std::fs::write(
             crate::runtime_control::home_runtime_coord_path(dir.path()),
@@ -2941,18 +2938,16 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let attach = |Json(body): Json<serde_json::Value>| async move {
+            if body["scope"] == "shell" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            }
+        };
         let app = Router::new()
             .route("/api/health", get(|| async { StatusCode::OK }))
-            .route(
-                "/api/auth/attach",
-                post(|Json(body): Json<serde_json::Value>| async move {
-                    if body["scope"] == "shell" {
-                        StatusCode::FORBIDDEN
-                    } else {
-                        StatusCode::OK
-                    }
-                }),
-            );
+            .route("/api/auth/attach", post(attach));
         tokio::select! {
             _ = async { axum::serve(listener, app).await.unwrap() } => panic!("server exited"),
             result = launch() => assert_eq!(result.unwrap_err().to_string(), "runtime_attach_failed"),
