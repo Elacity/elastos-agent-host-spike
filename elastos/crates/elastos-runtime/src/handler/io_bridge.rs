@@ -64,11 +64,10 @@ impl CapsuleIoBridge {
     /// Returns the JSON response string, or None if the input is invalid.
     /// Rejects lines exceeding MAX_LINE_BYTES to prevent OOM from malicious capsules.
     pub async fn process_line(&self, line: &str) -> Option<String> {
-        let line = line.trim();
-        if line.is_empty() {
-            return None;
-        }
+        self.process_frame(line.as_bytes(), true).await
+    }
 
+    async fn process_frame(&self, line: &[u8], complete: bool) -> Option<String> {
         if line.len() > MAX_LINE_BYTES {
             tracing::warn!(
                 "Capsule {} sent oversized request ({} bytes, max {})",
@@ -84,6 +83,21 @@ impl CapsuleIoBridge {
                 ),
             };
             return serde_json::to_string(&error_response).ok();
+        }
+
+        if !complete {
+            return serde_json::to_string(&ResponseEnvelope {
+                id: 0,
+                response: RuntimeResponse::error(
+                    "incomplete_request",
+                    "Request ended before the newline",
+                ),
+            })
+            .ok();
+        }
+        let line = std::str::from_utf8(line).ok()?.trim();
+        if line.is_empty() {
+            return None;
         }
 
         // Parse request envelope
@@ -127,27 +141,42 @@ impl CapsuleIoBridge {
     /// Process multiple lines and return responses
     ///
     /// This is useful for testing with in-memory buffers.
-    pub async fn process_lines<R, W>(&self, reader: R, mut writer: W)
+    pub async fn process_lines<R, W>(&self, mut reader: R, mut writer: W)
     where
         R: BufRead,
         W: Write,
     {
-        for line_result in reader.lines() {
-            match line_result {
-                Ok(line) => {
-                    if let Some(response_json) = self.process_line(&line).await {
-                        if writeln!(writer, "{}", response_json).is_err() {
-                            break;
-                        }
-                        if writer.flush().is_err() {
-                            break;
-                        }
-                    }
-                }
+        use std::io::Read;
+        let mut frame = Vec::with_capacity(MAX_LINE_BYTES + 1);
+        loop {
+            frame.clear();
+            let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64 + 1);
+            match limited.read_until(b'\n', &mut frame) {
+                Ok(0) => break,
+                Ok(_) => {}
                 Err(e) => {
                     tracing::error!("Error reading from capsule {}: {}", self.capsule_id, e);
                     break;
                 }
+            }
+            // Only LF can follow a full payload. Never dispatch the suffix
+            // of an oversized frame as another request.
+            let line = frame.strip_suffix(b"\n");
+            let reply = self
+                .process_frame(line.unwrap_or(&frame), line.is_some())
+                .await;
+            if let Some(reply) = reply {
+                if writeln!(writer, "{reply}")
+                    .and_then(|_| writer.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            } else if std::str::from_utf8(&frame).is_err() {
+                break;
+            }
+            if line.is_none() {
+                break;
             }
         }
     }
@@ -302,6 +331,74 @@ mod tests {
         let response: ResponseEnvelope = serde_json::from_str(&output).unwrap();
         assert_eq!(response.id, 0);
         assert!(matches!(response.response, RuntimeResponse::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn wire_u05_stdio_caps_before_trim_and_stops_at_overflow() {
+        let (bridge, _) = create_test_bridge().await;
+        let ping = r#"{"id":1,"request":{"type":"ping"}}"#;
+        let full = format!("{ping}{}", " ".repeat(MAX_LINE_BYTES - ping.len()));
+        let input = format!("{full} \n{ping}\n");
+        let mut reader = Cursor::new(&input);
+        let mut output = Vec::new();
+        bridge.process_lines(&mut reader, &mut output).await;
+        assert_eq!(reader.position(), MAX_LINE_BYTES as u64 + 1);
+        let reply: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply["response"]["code"], "request_too_large");
+        let direct: serde_json::Value =
+            serde_json::from_str(&bridge.process_line(&format!("{full} ")).await.unwrap()).unwrap();
+        assert_eq!(direct, reply);
+        assert_eq!(
+            bridge.process_line(&full).await,
+            bridge.process_line(ping).await
+        );
+    }
+
+    #[tokio::test]
+    async fn wire_u05_stdio_counts_bytes_before_utf8_and_accepts_limit() {
+        let (bridge, _) = create_test_bridge().await;
+        let ping = r#"{"id":9,"request":{"type":"ping","note":"Name: 💡"}}"#;
+        let mut input = ping.as_bytes().to_vec();
+        input.resize(MAX_LINE_BYTES, b' ');
+        input.push(b'\n');
+        input.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES));
+        input.extend_from_slice("💡\n".as_bytes());
+        let mut output = Vec::new();
+        let mut reader = Cursor::new(input);
+        bridge.process_lines(&mut reader, &mut output).await;
+        assert_eq!(reader.position(), 2 * (MAX_LINE_BYTES as u64 + 1));
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], 9);
+        assert_eq!(replies[0]["response"]["type"], "pong");
+        assert_eq!(replies[1]["response"]["code"], "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn wire_u05_stdio_refuses_partial_request() {
+        let (bridge, _) = create_test_bridge().await;
+        let mut output = Vec::new();
+        bridge
+            .process_lines(
+                Cursor::new(r#"{"id":1,"request":{"type":"ping"}}"#),
+                &mut output,
+            )
+            .await;
+        let reply: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply["response"]["code"], "incomplete_request");
+    }
+
+    #[tokio::test]
+    async fn wire_u05_stdio_stops_on_invalid_utf8() {
+        let (bridge, _) = create_test_bridge().await;
+        let mut reader = Cursor::new(b"\xff\n{}\n");
+        let mut output = Vec::new();
+        bridge.process_lines(&mut reader, &mut output).await;
+        assert_eq!(reader.position(), 2);
+        assert!(output.is_empty());
     }
 
     #[tokio::test]
