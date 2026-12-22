@@ -4692,7 +4692,8 @@ class InstalledJourneyTests(unittest.TestCase):
         for memory_gib in (0, 1):
             with self.subTest(memory_gib=memory_gib), tempfile.TemporaryDirectory() as temp:
                 home, data, evidence, _ = self.fixture(Path(temp), "linux")
-                owner = mock.Mock(outside=[], error=None, failure=None, control=home / "finite-control")
+                (home / "journey-runtime.private.log").write_text("")
+                owner = mock.Mock(outside=[], error=None, failure=None, known={}, control=home / "finite-control")
                 owner.start.return_value = mock.Mock(pid=12345, failure=None, poll=mock.Mock(return_value=None))
                 owner.finish.return_value = {"status": "passed"}
                 # The 1 GiB unit and its browser are stand-ins. That browser has already
