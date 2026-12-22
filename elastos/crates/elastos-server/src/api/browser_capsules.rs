@@ -1522,6 +1522,23 @@ mod tests {
             cache_dir: home.data.join("cache"),
             data_dir: home.data.clone(),
         });
+        let page = || async {
+            let request = axum::http::Request::get("/apps/system/")
+                .header("host", "localhost")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let page = router.clone().oneshot(request).await.unwrap();
+            let status = page.status();
+            let body = axum::body::to_bytes(page.into_body(), 1 << 20).await;
+            (status, body.unwrap_or_default())
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Without a save the page opens, so a refusal below is about the saves.
+        let good = (StatusCode::OK, axum::body::Bytes::from(expected));
+        assert_eq!(runtime.block_on(page()), good);
         let (stop, saves) = (AtomicBool::new(false), AtomicUsize::new(0));
         let (asked, refused) = std::thread::scope(|scope| {
             let saver = scope.spawn(|| {
@@ -1536,24 +1553,13 @@ mod tests {
                 // Keep asking until enough saves have happened, on any disk.
                 while (asked < 20 || saves.load(Ordering::Relaxed) < 20) && !saver.is_finished() {
                     asked += 1;
-                    let request = axum::http::Request::get("/apps/system/")
-                        .header("host", "localhost:61180")
-                        .body(axum::body::Body::empty())
-                        .unwrap();
-                    let page = router.clone().oneshot(request).await.unwrap();
-                    let served = page.status() == StatusCode::OK;
-                    let body = axum::body::to_bytes(page.into_body(), 1 << 20).await;
-                    if !served || body.unwrap_or_default() != expected {
+                    if page().await != good {
                         refused += 1;
                     }
                 }
                 (asked, refused)
             };
-            let counts = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(requests);
+            let counts = runtime.block_on(requests);
             stop.store(true, Ordering::Relaxed);
             counts
         });
