@@ -1050,6 +1050,13 @@ fn rows() -> Vec<HeldRow> {
         mark("delegated", "home and home-shell grant", "Home page", "Content open asks the Runtime with a home-shell projection of a proof-bound context"),
     ),
     row(
+        "elastos-server/src/access_gate.rs",
+        "sign",
+        "load_existing_did",
+        1,
+        mark("home-own", "device signer", "person running the paid app", "Home signs a 60-second proof for one running paid app, after it asked again whether that person holds the item"),
+    ),
+    row(
         "elastos-server/src/auth.rs",
         "arm_owner_enrollment",
         "load_or_create_did",

@@ -127,6 +127,19 @@ class Screen:
         assert words and not self.open and words in self.why, f"{what}: open={self.open}, the app says {self.why!r}"
 
 
+def allow_chain(home):
+    """The owner lets this Home reach the test's own chain, as System's web access page does. A Home that does
+    not have that list yet reaches the chain without it."""
+    page, path = home.open_app("system"), "/api/apps/system/www-policy"
+    now = home.app(path, token=page)
+    if now.status == 404:
+        return
+    assert now.status == 200, f"System cannot read the web access list: {now}"
+    change = {"enabled": True, "allowed_hosts": ["127.0.0.1"]}
+    saved = home.app(path, dict(change, step_up_token=home.step_up("system.www.set", change, page)), token=page)
+    assert saved.status == 200, f"the owner cannot allow the test's chain: {saved}"
+
+
 def build_app(home):
     """The app compiled now from its Rust source, not the copy the unit tests use."""
     out = home.folder / "built"
@@ -173,6 +186,7 @@ def paid_path(home, chain):
     holder = Person(home, "Holder")
     with holder:
         home.allow_guests()
+        allow_chain(home)
     visitor = Person(home, "Visitor")
     assert holder.wallet != visitor.wallet, "both people have one wallet"
 
