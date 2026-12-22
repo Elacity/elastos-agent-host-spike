@@ -1,7 +1,5 @@
 #[cfg(any(unix, test))]
 use std::future::Future;
-#[cfg(target_os = "macos")]
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::ExitStatus;
@@ -225,20 +223,21 @@ async fn wait_for_managed_runtime_ready(
     }
 }
 
-#[cfg(unix)]
-fn current_process_managed_runtime_child(runtime_kind: &str) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        current_process_child_pids()
-            .into_iter()
-            .find(|child_pid| process_env_contains_runtime_kind(*child_pid, runtime_kind))
-    }
+/// The app Runtimes of this kind that this process started and that still run.
+/// Every app launch asks. On a Mac the gateway's own records say it, so no
+/// program is started and nothing is judged by its looks: a process without a
+/// record is not ours.
+#[cfg(target_os = "macos")]
+fn own_managed_runtimes(data_dir: &Path, runtime_kind: &str) -> Vec<u32> {
+    let coords_path = managed_runtime_coord_path(data_dir, runtime_kind);
+    gateway_children::own_running(data_dir, &coords_path)
+}
 
-    #[cfg(not(unix))]
-    {
-        let _ = runtime_kind;
-        None
-    }
+#[cfg(all(unix, not(target_os = "macos")))]
+fn own_managed_runtimes(_data_dir: &Path, runtime_kind: &str) -> Vec<u32> {
+    let mut children = current_process_child_pids();
+    children.retain(|pid| process_env_contains_runtime_kind(*pid, runtime_kind));
+    children
 }
 
 #[cfg(target_os = "linux")]
@@ -263,79 +262,6 @@ fn current_process_child_pids() -> Vec<u32> {
     children.sort_unstable();
     children.dedup();
     children
-}
-
-/// Asks macOS itself. Every app launch runs this, so it starts no program for
-/// the list and for each child.
-#[cfg(target_os = "macos")]
-fn current_process_child_pids() -> Vec<u32> {
-    let mut children: Vec<libc::pid_t> = vec![0; 32];
-    let found = loop {
-        let room = children.len();
-        // SAFETY: the buffer is writable for the size given with it, and any
-        // integer is a valid pid_t.
-        let found = unsafe {
-            libc::proc_listchildpids(
-                libc::getpid(),
-                children.as_mut_ptr().cast(),
-                std::mem::size_of_val(children.as_slice()) as libc::c_int,
-            )
-        };
-        match usize::try_from(found) {
-            // A full buffer may have left some out.
-            Ok(found) if found >= room => children.resize(room * 2, 0),
-            Ok(found) => break found,
-            Err(_) => return Vec::new(),
-        }
-    };
-    children.truncate(found);
-    let mut children: Vec<u32> = children
-        .into_iter()
-        .filter_map(|pid| u32::try_from(pid).ok())
-        .filter(|pid| *pid > 0)
-        .collect();
-    children.sort_unstable();
-    children.dedup();
-    children
-}
-
-/// The program and the arguments `pid` was started with. `None` for a process
-/// that has ended.
-#[cfg(target_os = "macos")]
-fn process_start(pid: u32) -> Option<(PathBuf, Vec<String>)> {
-    let mut query = [
-        libc::CTL_KERN,
-        libc::KERN_PROCARGS2,
-        libc::pid_t::try_from(pid).ok()?,
-    ];
-    // The most a process can be started with, so nothing is cut off.
-    // SAFETY: sysconf takes and returns integers.
-    let mut size = usize::try_from(unsafe { libc::sysconf(libc::_SC_ARG_MAX) }).ok()?;
-    let mut bytes = vec![0_u8; size];
-    // SAFETY: the query holds three integers, and the buffer is writable for
-    // the size given with it. No new value is set.
-    let answer = unsafe {
-        libc::sysctl(
-            query.as_mut_ptr(),
-            query.len() as libc::c_uint,
-            bytes.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if answer != 0 {
-        return None;
-    }
-    // The number of arguments, the program's path, zeros, then each argument.
-    let (count, rest) = bytes.get(..size)?.split_first_chunk::<4>()?;
-    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
-    let (program, rest) = rest.split_at(rest.iter().position(|byte| *byte == 0)?);
-    let program = PathBuf::from(std::ffi::OsStr::from_bytes(program));
-    let rest = &rest[rest.iter().position(|byte| *byte != 0)?..];
-    let arguments = rest.split(|byte| *byte == 0).take(count);
-    let text = |argument| String::from_utf8_lossy(argument).into_owned();
-    Some((program, arguments.map(text).collect()))
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -380,26 +306,6 @@ fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
         .any(|entry| entry == format!("ELASTOS_RUNTIME_KIND={runtime_kind}").as_bytes())
 }
 
-#[cfg(target_os = "macos")]
-fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
-    let _ = runtime_kind;
-    // Exactly as `managed_runtime_command` starts it: Home's program, then
-    // `serve --addr <address>` and nothing else.
-    process_start(pid).is_some_and(|(program, arguments)| {
-        matches!(arguments.as_slice(), [_, serve, addr, _] if serve == "serve" && addr == "--addr")
-            && is_home_program(&program)
-    })
-}
-
-/// Home starts itself from a private copy of its signed program, and a source
-/// Home, which has no signed one, from the program that is running.
-#[cfg(target_os = "macos")]
-fn is_home_program(program: &Path) -> bool {
-    let running = || std::env::current_exe()?.canonicalize();
-    crate::setup::verified_executable::private_exec_dir(program).is_some()
-        || matches!((program.canonicalize(), running()), (Ok(a), Ok(b)) if a == b)
-}
-
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
     let _ = runtime_kind;
@@ -417,36 +323,15 @@ fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn terminate_sibling_managed_runtime_children(
-    runtime_kind: &str,
-    keep_pid: u32,
-) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        for child_pid in current_process_child_pids() {
-            if child_pid == keep_pid {
-                continue;
-            }
-            if process_env_contains_runtime_kind(child_pid, runtime_kind) {
-                unsafe {
-                    libc::kill(child_pid as i32, libc::SIGTERM);
-                }
+fn terminate_sibling_managed_runtime_children(data_dir: &Path, runtime_kind: &str, keep_pid: u32) {
+    for pid in own_managed_runtimes(data_dir, runtime_kind) {
+        if pid != keep_pid {
+            // SAFETY: a signal to one process by its number.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
             }
         }
     }
-
-    #[cfg(not(unix))]
-    {
-        let _ = runtime_kind;
-        let _ = keep_pid;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "managed Runtime sibling termination is unsupported on Windows",
-        )
-        .into());
-    }
-    #[cfg(unix)]
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -1496,7 +1381,7 @@ async fn ensure_managed_runtime(
             )
             .await
             {
-                terminate_sibling_managed_runtime_children(runtime_kind, coords.pid)?;
+                terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
                 return Ok(coords);
             }
             anyhow::bail!(
@@ -1551,9 +1436,10 @@ async fn ensure_managed_runtime(
                                 && coords.dependency_sha256 == dependency_sha256
                             {
                                 terminate_sibling_managed_runtime_children(
+                                    data_dir,
                                     runtime_kind,
                                     coords.pid,
-                                )?;
+                                );
                                 return Ok(coords);
                             }
                             if runtime_notices_enabled() {
@@ -1604,7 +1490,7 @@ async fn ensure_managed_runtime(
         std::fs::create_dir_all(managed_runtime_child_xdg_data_home(child_home_dir))?;
     }
 
-    if let Some(pid) = current_process_managed_runtime_child(runtime_kind) {
+    if let Some(pid) = own_managed_runtimes(data_dir, runtime_kind).first() {
         if runtime_notices_enabled() {
             eprintln!(
                 "Managed {} runtime is already starting (pid {}). Waiting for readiness...",
@@ -1618,7 +1504,7 @@ async fn ensure_managed_runtime(
         )
         .await
         {
-            terminate_sibling_managed_runtime_children(runtime_kind, coords.pid)?;
+            terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
             drop(start_guard);
             return Ok(coords);
         }
@@ -1752,7 +1638,7 @@ async fn ensure_managed_runtime(
     .await?;
     match ready {
         StartWait::Ready(coords) => {
-            terminate_sibling_managed_runtime_children(runtime_kind, coords.pid)?;
+            terminate_sibling_managed_runtime_children(data_dir, runtime_kind, coords.pid);
             child.ready();
             drop(start_guard);
             // The child adopted the private copy before it became ready.
@@ -2107,183 +1993,6 @@ fn reserve_managed_chat_addr() -> std::io::Result<String> {
 mod tests {
     use super::*;
     use axum::{routing::get, Json, Router};
-
-    /// A folder that holds `executable`, like Home's private copy of itself.
-    #[cfg(target_os = "macos")]
-    fn private_copy() -> tempfile::TempDir {
-        use std::os::unix::fs::PermissionsExt as _;
-        let folder = tempfile::Builder::new()
-            .prefix("elastos-exec-")
-            .tempdir()
-            .unwrap();
-        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::os::unix::fs::symlink("/usr/bin/yes", folder.path().join("executable")).unwrap();
-        folder
-    }
-
-    /// A child started as `program`, a link to `yes`, which takes any arguments
-    /// and then waits because nobody reads what it says.
-    #[cfg(target_os = "macos")]
-    fn waiting_child(program: &Path, arguments: &[&str]) -> std::process::Child {
-        std::process::Command::new(program)
-            .args(arguments)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
-    }
-
-    #[cfg(target_os = "macos")]
-    const LEFTOVER: &[&str] = &["serve", "--addr", "127.0.0.1:0"];
-
-    /// The stop looks at every child of its process. Each proof therefore runs
-    /// alone in a process of its own, away from the children of other tests.
-    #[cfg(target_os = "macos")]
-    fn alone(name: &str, proof: impl FnOnce()) {
-        const ALONE: &str = "ELASTOS_TEST_SIBLINGS_ALONE";
-        if std::env::var_os(ALONE).is_some() {
-            return proof();
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("runtime_control::tests::{name}"),
-                "--nocapture",
-            ])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && said.contains("1 passed"),
-            "{said}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_leftover_runtime_is_stopped_and_other_children_are_left_alone() {
-        use std::os::unix::process::ExitStatusExt as _;
-        alone(
-            "a_leftover_runtime_is_stopped_and_other_children_are_left_alone",
-            || {
-                let folder = private_copy();
-                let home = folder.path().join("executable");
-                let mut leftover = waiting_child(&home, LEFTOVER);
-                let mut kept = waiting_child(&home, LEFTOVER);
-                // Another program, also one with Home's name in its path.
-                let named = tempfile::Builder::new()
-                    .prefix("elastos-")
-                    .tempdir()
-                    .unwrap();
-                let similar = named.path().join("elastos-helper");
-                std::os::unix::fs::symlink("/usr/bin/yes", &similar).unwrap();
-                let yes = Path::new("/usr/bin/yes");
-                let mut others = [
-                    waiting_child(&similar, LEFTOVER),
-                    waiting_child(&similar, &["--addr", "127.0.0.1:9000", "serve"]),
-                    waiting_child(yes, LEFTOVER),
-                    waiting_child(yes, &["note", "elastos serve --addr x"]),
-                    // Home's program, but not started as the app Runtime.
-                    waiting_child(&home, &["provider", "serve", "--addr", "x"]),
-                    waiting_child(&home, &["serve", "127.0.0.1:0", "--addr"]),
-                    waiting_child(&home, &["serve", "--addr", "x", "--more"]),
-                    waiting_child(&home, &["serve"]),
-                ];
-                assert!(is_home_program(&std::env::current_exe().unwrap()));
-                terminate_sibling_managed_runtime_children(RUNTIME_KIND_MANAGED_HOME, kept.id())
-                    .unwrap();
-                assert_eq!(leftover.wait().unwrap().signal(), Some(libc::SIGTERM));
-                for child in others.iter_mut().chain([&mut kept]) {
-                    assert!(child.try_wait().unwrap().is_none());
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                }
-            },
-        );
-    }
-
-    /// `ps` is what this replaced, so it says what the answer must be. More
-    /// children than the first buffer holds.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_names_the_same_children_and_command_lines_as_ps() {
-        alone(
-            "macos_names_the_same_children_and_command_lines_as_ps",
-            || {
-                let yes = Path::new("/usr/bin/yes");
-                let mut children: Vec<_> = (0..40)
-                    .map(|n| waiting_child(yes, &["elastos", "two words", "", &n.to_string()]))
-                    .collect();
-                let mut pids: Vec<u32> = children.iter().map(|child| child.id()).collect();
-                pids.sort_unstable();
-                assert_eq!(current_process_child_pids(), pids);
-                for pid in &pids {
-                    let ps = std::process::Command::new("ps")
-                        .args(["-ww", "-p", &pid.to_string(), "-o", "ppid=,command="])
-                        .output()
-                        .unwrap();
-                    let ps = String::from_utf8(ps.stdout).unwrap();
-                    let (parent, command) = ps.trim().split_once(' ').unwrap();
-                    assert_eq!(parent, std::process::id().to_string());
-                    let (program, arguments) = process_start(*pid).unwrap();
-                    assert_eq!(
-                        (program.as_path(), arguments.join(" ").as_str()),
-                        (yes, command)
-                    );
-                }
-                for child in &mut children {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                }
-            },
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_child_that_ends_while_it_is_looked_at_is_no_match_and_no_error() {
-        alone(
-            "a_child_that_ends_while_it_is_looked_at_is_no_match_and_no_error",
-            || {
-                // Ended after the list was made: first not yet collected, so
-                // still listed, then gone.
-                let folder = private_copy();
-                let home = folder.path().join("executable");
-                let mut child = waiting_child(&home, LEFTOVER);
-                let pid = child.id();
-                assert_eq!(current_process_child_pids(), [pid]);
-                assert!(process_env_contains_runtime_kind(
-                    pid,
-                    RUNTIME_KIND_MANAGED_HOME
-                ));
-                child.kill().unwrap();
-                while process_start(pid).is_some() {
-                    std::thread::yield_now();
-                }
-                assert_eq!(current_process_child_pids(), [pid]);
-                terminate_sibling_managed_runtime_children(RUNTIME_KIND_MANAGED_HOME, 0).unwrap();
-                child.wait().unwrap();
-                assert_eq!(process_start(pid), None);
-
-                // Ending in the very moment it is read: the whole line or
-                // nothing, never a part of it.
-                for _ in 0..50 {
-                    let mut child = waiting_child(&home, LEFTOVER);
-                    let pid = child.id();
-                    let whole = process_start(pid).unwrap();
-                    let ending = std::thread::spawn(move || {
-                        child.kill().unwrap();
-                        child.wait().unwrap();
-                    });
-                    while let Some(command) = process_start(pid) {
-                        assert_eq!(command, whole);
-                    }
-                    ending.join().unwrap();
-                }
-            },
-        );
-    }
 
     // A Runtime on a Jetson is ready after 49-79 s; every managed start waits
     // RUNTIME_READY_TIMEOUT for it, and stops waiting once that budget is spent.
