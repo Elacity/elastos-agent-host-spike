@@ -19751,6 +19751,42 @@ async fn home_shared_content_check_then_get_fetches_a_contacts_linked_file_once(
         "{ensured} {receipt}"
     );
 
+    let (_, missing) =
+        home_shared_content_post(&app, &home_token, CHECK, check(&cid, &shared)).await;
+    assert_eq!(missing["state"], "sender_offline");
+
+    // A different person publishes these bytes on Alice's Home. Preview can
+    // use that directory, but receiving Bob's file must survive its removal.
+    let data = alice_dir.path();
+    let owner = "did:key:z6MkOtherPublisher";
+    let root = crate::auth::store_test_principal_root_protection(data, owner).localhost_root;
+    let uri = format!("{root}/Documents/notes.bin");
+    let library = |op: &str, mut request: Value| {
+        request["op"] = json!(op);
+        request["principal_id"] = json!(owner);
+        request["uri"] = json!(uri);
+        let registry = alice.registry.clone();
+        async move {
+            let result = Box::pin(crate::library::handle_object_provider_runtime_request(
+                data, registry, &request,
+            ))
+            .await;
+            assert_eq!(result["status"], "ok", "{result}");
+            result["data"].clone()
+        }
+    };
+    library(
+        "write",
+        json!({"data":base64::engine::general_purpose::STANDARD.encode(&bytes)}),
+    )
+    .await;
+    assert_eq!(library("publish", json!({})).await["cid"], cid);
+    let mut preview = check(&cid, &shared);
+    preview.as_object_mut().unwrap().remove("source");
+    let (_, body) = home_shared_content_post(&app, &home_token, CHECK, preview).await;
+    assert_eq!(body["state"], "local");
+    assert!(!received.pinned.lock().unwrap().contains(&cid));
+
     // Bob is a contact. With no presence record the check says so, and get is
     // still allowed.
     let (status, body) =
@@ -19779,6 +19815,12 @@ async fn home_shared_content_check_then_get_fetches_a_contacts_linked_file_once(
     // The check id is single-use.
     let (status, _) = home_shared_content_post(&app, &home_token, GET, get).await;
     assert_eq!(status, StatusCode::GONE);
+    let withdrawn = library("unpublish", json!({})).await;
+    assert_eq!(
+        withdrawn["availability"]["note"],
+        "Home kept the stored copy because another item uses it."
+    );
+    assert_eq!(received.added.lock().unwrap().get(&cid), Some(&bytes));
     // Now the file is here.
     let (status, body) =
         home_shared_content_post(&app, &home_token, CHECK, check(&cid, &shared)).await;
