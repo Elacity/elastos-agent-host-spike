@@ -199,6 +199,7 @@ pub const CAPSULE_FAILED: &str = "failed";
 pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
     "Apps with interface pins or elastos:bus@2.0.0 run as Home residents. Start this app with POST /api/capsules.";
+const OTHER_PUBLISHER: &str = "Capsule signature verification failed for the installed publisher";
 pub(crate) const PAID_AGENT_REFUSAL: &str = "a paid app does not start as an agent";
 
 /// Keep the gate's decision typed until the caller chooses HTTP or CLI errors.
@@ -668,6 +669,17 @@ struct FolderStart {
     cid: FolderIdentity,
     entrypoint: Vec<u8>,
     data_dir: Option<PathBuf>,
+}
+
+/// What the one check found out about a component folder.
+#[cfg(unix)]
+struct HeldFolder {
+    /// The signer of its release record, for a member of the release.
+    publisher: Option<String>,
+    members: bundle_admission::SignedMembers,
+    parts: Option<ModuleBundle>,
+    /// Whose app it is, for the folder of a staged bundle.
+    slot_signer: Option<String>,
 }
 
 enum FolderIdentity {
@@ -5845,14 +5857,7 @@ impl Runtime {
             Some(signer)
         } else if let Some(signer) = folder_signer {
             Some(signer)
-        } else if folder_cid.is_some()
-            && manifest.signature.is_none()
-            && manifest.agent.is_none()
-            && matches!(
-                *self.unsigned_capsules.read().await,
-                UnsignedCapsules::InstalledRelease(_)
-            )
-        {
+        } else if folder_cid.is_some() && self.release_names_signer(&manifest).await {
             None
         } else {
             self.verify_capsule_signature(
@@ -5902,62 +5907,15 @@ impl Runtime {
             folder_cid.filter(|_| serve_wasm.is_none()),
             folder_budget,
         ) {
-            use bundle_admission::{admit_capsule, AdmissionPolicy, CapsuleSource};
-            let invalid = |e: BundleRefusal| ElastosError::InvalidManifest(e.to_string());
-            let (pins, row, archive);
-            let (source, policy) = match identity {
-                FolderIdentity::Walk { cid, walked } => {
-                    pins = crate::setup::installed_launch_release_pins(data)
-                        .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
-                    let policy = if let Some(pins) = &pins {
-                        row = pins
-                            .resolve_installed_path(data, path)
-                            .filter(|row| row.name() == manifest.name)
-                            .ok_or_else(|| {
-                                ElastosError::InvalidManifest("bundle_not_release_row".into())
-                            })?;
-                        AdmissionPolicy::Release { pins, row: &row }
-                    } else {
-                        let Some(Signer::Key { did }) = &signer else {
-                            return Err(invalid(BundleRefusal::Unsigned).into());
-                        };
-                        // Refused either way. Name the part when one is the difference.
-                        let proof = self
-                            .accept_folder_start(path, &manifest, &cid, Some(data))
-                            .await
-                            .map_err(|refusal| {
-                                bundle_admission::changed_part(&walked.bundle)
-                                    .map_or(refusal, invalid)
-                            })?;
-                        slot_signer = proof_slot_signer(&proof);
-                        AdmissionPolicy::Local(did, proof)
-                    };
-                    (CapsuleSource::HeldWalk(path, walked), policy)
-                }
-                FolderIdentity::Archive(held) => {
-                    archive = held;
-                    let row = &archive.row;
-                    let pins = row
-                        .pins
-                        .as_deref()
-                        .ok_or_else(|| invalid(BundleRefusal::Unsigned))?;
-                    (
-                        CapsuleSource::HeldArchive(&archive),
-                        AdmissionPolicy::Release { pins, row },
-                    )
-                }
-            };
-            let release = matches!(policy, AdmissionPolicy::Release { .. });
-            let admitted = admit_capsule(data, source, policy, budget, data)
-                .await
-                .map_err(invalid)?;
-            members.extend(admitted.members);
-            parts = admitted.parts;
+            let held = self
+                .admit_held_folder(path, &manifest, identity, data, budget, signer.as_ref())
+                .await?;
+            members.extend(held.members);
+            parts = held.parts;
+            slot_signer = held.slot_signer;
             // Local admission consumed its proof. Release walks still need one.
-            (
-                admitted.publisher.filter(|_| release),
-                check_install.filter(|_| release),
-            )
+            let check_install = check_install.filter(|_| held.publisher.is_some());
+            (held.publisher, check_install)
         } else {
             (served, check_install)
         };
@@ -5966,10 +5924,7 @@ impl Runtime {
         let closed_release = publisher.is_some();
         let signer = match signer {
             Some(Signer::Key { ref did }) if publisher.as_ref().is_some_and(|p| p != did) => {
-                return Err(ElastosError::InvalidManifest(
-                    "Capsule signature verification failed for the installed publisher".into(),
-                )
-                .into())
+                return Err(ElastosError::InvalidManifest(OTHER_PUBLISHER.into()).into())
             }
             Some(signer) => signer,
             #[cfg(unix)]
@@ -6283,6 +6238,87 @@ impl Runtime {
         }
     }
 
+    /// Whether the signed release has to name who signed this manifest: it
+    /// carries no signature of its own in a Home that has a release.
+    async fn release_names_signer(&self, manifest: &CapsuleManifest) -> bool {
+        manifest.signature.is_none()
+            && manifest.agent.is_none()
+            && matches!(
+                *self.unsigned_capsules.read().await,
+                UnsignedCapsules::InstalledRelease(_)
+            )
+    }
+
+    /// The one admission check of a component folder, for the bytes that its
+    /// one walk or its signed archive holds. A start and a preparation both ask
+    /// it, before anything is compiled.
+    #[cfg(unix)]
+    async fn admit_held_folder(
+        &self,
+        path: &Path,
+        manifest: &CapsuleManifest,
+        identity: FolderIdentity,
+        data: &Path,
+        budget: Budget,
+        signer: Option<&Signer>,
+    ) -> Result<HeldFolder> {
+        use bundle_admission::{admit_capsule, AdmissionPolicy, CapsuleSource};
+        let invalid = |e: BundleRefusal| ElastosError::InvalidManifest(e.to_string());
+        let mut slot_signer = None;
+        let (pins, row, archive);
+        let (source, policy) = match identity {
+            FolderIdentity::Walk { cid, walked } => {
+                pins = crate::setup::installed_launch_release_pins(data)
+                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                let policy = if let Some(pins) = &pins {
+                    row = pins
+                        .resolve_installed_path(data, path)
+                        .filter(|row| row.name() == manifest.name)
+                        .ok_or_else(|| {
+                            ElastosError::InvalidManifest("bundle_not_release_row".into())
+                        })?;
+                    AdmissionPolicy::Release { pins, row: &row }
+                } else {
+                    let Some(Signer::Key { did }) = signer else {
+                        return Err(invalid(BundleRefusal::Unsigned));
+                    };
+                    // Refused either way. Name the part when one is the difference.
+                    let proof = self
+                        .accept_folder_start(path, manifest, &cid, Some(data))
+                        .await
+                        .map_err(|refusal| {
+                            bundle_admission::changed_part(&walked.bundle).map_or(refusal, invalid)
+                        })?;
+                    slot_signer = proof_slot_signer(&proof);
+                    AdmissionPolicy::Local(did, proof)
+                };
+                (CapsuleSource::HeldWalk(path, walked), policy)
+            }
+            FolderIdentity::Archive(held) => {
+                archive = held;
+                let row = &archive.row;
+                let pins = row
+                    .pins
+                    .as_deref()
+                    .ok_or_else(|| invalid(BundleRefusal::Unsigned))?;
+                (
+                    CapsuleSource::HeldArchive(&archive),
+                    AdmissionPolicy::Release { pins, row },
+                )
+            }
+        };
+        let release = matches!(policy, AdmissionPolicy::Release { .. });
+        let admitted = admit_capsule(data, source, policy, budget, data)
+            .await
+            .map_err(invalid)?;
+        Ok(HeldFolder {
+            publisher: admitted.publisher.filter(|_| release),
+            members: admitted.members,
+            parts: admitted.parts,
+            slot_signer,
+        })
+    }
+
     /// Prepares one installed app. `None` for a folder that has no app with a
     /// program of this kind, or that this Home reads only when it is opened.
     pub(crate) async fn prepare_app(
@@ -6297,40 +6333,78 @@ impl Runtime {
         let (cid, Some(data)) = (start.cid.cid_text(), start.data_dir) else {
             return Ok(None);
         };
-        // A paid app is compiled only after a launch has checked its person.
-        if start.manifest.access.is_some() {
+        // A paid app is compiled only after a launch has checked its person,
+        // and an agent only after its launch was admitted.
+        let manifest = start.manifest;
+        if manifest.access.is_some() || manifest.agent.is_some() {
             return Ok(None);
         }
-        if !start.manifest.is_component_capsule() || withdrawn(&data, &cid) {
+        if !manifest.is_component_capsule() || withdrawn(&data, &cid) {
             return Ok(None);
         }
-        // The same gates as a launch: this Home admitted the folder's bytes,
-        // and the app imports nothing it may not have.
-        if let FolderIdentity::Walk { cid, .. } = &start.cid {
-            self.accept_folder_start(folder, &start.manifest, cid, Some(&data))
+        // No worker runs on another system.
+        #[cfg(not(unix))]
+        return Ok(None);
+        #[cfg(unix)]
+        {
+            let invalid = |text: String| ElastosError::InvalidManifest(text);
+            let refused = |refusal: BundleRefusal| invalid(refusal.to_string());
+            // The check of a launch, on the bytes of the one walk. Only what it
+            // admitted is compiled.
+            let walk = match &start.cid {
+                FolderIdentity::Walk { cid, .. } => Some(*cid),
+                FolderIdentity::Archive(_) => None,
+            };
+            let signer = match self.release_names_signer(&manifest).await {
+                true => None,
+                false => Some(
+                    self.verify_capsule_signature(
+                        &manifest,
+                        folder,
+                        Some(&start.entrypoint),
+                        Some(&start.manifest_bytes),
+                    )
+                    .await?,
+                ),
+            };
+            let held = self
+                .admit_held_folder(
+                    folder,
+                    &manifest,
+                    start.cid,
+                    &data,
+                    start.budget,
+                    signer.as_ref(),
+                )
                 .await?;
-        }
-        crate::component::validate_component_imports_for_manifest(
-            &start.entrypoint,
-            &start.manifest,
-        )
-        .map_err(ElastosError::InvalidManifest)?;
-        let refused = |refusal: BundleRefusal| ElastosError::InvalidManifest(refusal.to_string());
-        let parts = match &start.cid {
-            FolderIdentity::Walk { walked, .. } => {
-                let files = walked.bundle.entries().iter();
-                bundle_admission::app_parts(files.map(|file| (&file.path[..], &file.content[..])))
+            let owner = held.publisher.as_deref();
+            match signer {
+                Some(Signer::Key { did }) if owner.is_some_and(|owner| owner != did) => {
+                    return Err(invalid(OTHER_PUBLISHER.into()));
+                }
+                None if owner.is_none() => {
+                    return Err(invalid("bundle_not_release_row".into()));
+                }
+                _ => {}
             }
-            #[cfg(unix)]
-            FolderIdentity::Archive(archive) => {
-                let files = archive.parts.iter();
-                bundle_admission::app_parts(files.map(|(path, file)| (&path[..], &file[..])))
+            if let Some(text) = component_folder_requires_refusal(owner.is_some(), &manifest) {
+                return Err(invalid(text));
             }
+            if let (Some(cid), Some(_)) = (&walk, owner) {
+                self.accept_folder_start(folder, &manifest, cid, Some(&data))
+                    .await?;
+            }
+            if let Some(publisher) = &held.slot_signer {
+                let shared = shared_home_bundle_and_trust_dir(&data);
+                listed_installation(&shared, publisher, &manifest.name, &cid).map_err(refused)?;
+            }
+            crate::component::validate_component_imports_for_manifest(&start.entrypoint, &manifest)
+                .map_err(invalid)?;
+            let parts: Vec<_> = held.parts.iter().flat_map(ModuleBundle::parts).collect();
+            let made = component.compile_ahead(folder, &start.entrypoint, &parts, manifest);
+            made.await.map_err(ElastosError::Compute)?;
+            Ok(Some((cid, data)))
         }
-        .map_err(refused)?;
-        let made = component.prepare(folder, &start.entrypoint, &parts, start.manifest);
-        made.await.map_err(ElastosError::Compute)?;
-        Ok(Some((cid, data)))
     }
 
     /// The dev-only component load: no CID, no closure, maybe no signature.

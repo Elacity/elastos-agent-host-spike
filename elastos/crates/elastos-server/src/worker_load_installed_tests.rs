@@ -790,7 +790,7 @@ async fn an_app_too_large_to_open_says_so() {
     let known = workers.kept.lock().unwrap()[1].1.clone();
     refused(open(&provider, large.clone()).await.unwrap_err());
     let manifest = app_manifest("large");
-    let prepare = provider.prepare(Path::new("large"), &large, &[], manifest);
+    let prepare = provider.compile_ahead(Path::new("large"), &large, &[], manifest);
     prepare.await.unwrap();
     let kept = workers.kept.lock().unwrap();
     assert_eq!(kept.len(), 2);
@@ -808,7 +808,7 @@ async fn only_the_program_made_from_an_app_opens_it() {
         async move {
             let manifest = app_manifest("prepared");
             provider
-                .prepare(Path::new(folder), &app, &[], manifest)
+                .compile_ahead(Path::new(folder), &app, &[], manifest)
                 .await
         }
     };
@@ -853,7 +853,7 @@ async fn an_early_press_leaves_its_program_to_the_preparing() {
     };
     assert_eq!(Arc::strong_count(&left), 2, "the list and this test");
     let (bytes, manifest) = (parked_guest(), app_manifest("early"));
-    let prepare = provider.prepare(Path::new("early"), &bytes, &[], manifest);
+    let prepare = provider.compile_ahead(Path::new("early"), &bytes, &[], manifest);
     prepare.await.unwrap();
     {
         let kept = workers.kept.lock().unwrap();
@@ -875,7 +875,7 @@ async fn prepared_programs_stay_within_their_limits() {
         async move {
             let manifest = app_manifest("one-more");
             provider
-                .prepare(Path::new("one-more"), &app, &[], manifest)
+                .compile_ahead(Path::new("one-more"), &app, &[], manifest)
                 .await
         }
     };
@@ -1040,7 +1040,9 @@ async fn a_press_goes_before_preparing() {
         let provider = provider.clone();
         async move {
             let manifest = app_manifest("prepared");
-            provider.prepare(Path::new("a"), b"", &[], manifest).await
+            provider
+                .compile_ahead(Path::new("a"), b"", &[], manifest)
+                .await
         }
     });
     let reach = |count: usize, slow: Arc<Slow>| async move {
@@ -1406,4 +1408,79 @@ async fn two_one_window_apps_opened_together_do_not_wait_for_each_other() {
     for launch in [one, two] {
         assert!(launch.opened().await.is_err());
     }
+}
+
+/// Counts the apps that Home hands over to be compiled ahead of a press.
+#[derive(Default)]
+struct Handed(Mutex<Vec<Vec<u8>>>);
+
+impl elastos_compute::providers::AppPreparer for Handed {
+    fn prepare(
+        self: Arc<Self>,
+        _: PathBuf,
+        _: [u8; 32],
+        source: Vec<u8>,
+        _: CapsuleManifest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+        self.0.lock().unwrap().push(source);
+        Box::pin(async { Ok(()) })
+    }
+    fn keep(&self, _: &dyn Fn(Option<&Path>) -> bool) {}
+}
+
+/// Preparing asks the check of a start first. What it refuses reaches no
+/// compiler, also when the list of installed folders was changed with it.
+#[tokio::test]
+async fn only_an_admitted_app_is_compiled_ahead() {
+    let told = Arc::new(tokio::sync::Semaphore::new(0));
+    let prepare = async |data: &Path, folder: &Path, key: Option<&SigningKey>| {
+        let handed = Arc::new(Handed::default());
+        let provider = workers_that_wait(told.clone(), true).preparing(handed.clone());
+        let runtime = runtime_of(data, provider).await;
+        if let Some(key) = key {
+            let keys = [hex::encode(key.verifying_key().to_bytes())];
+            let trusted = runtime.configure_capsule_admission(data, &keys, false);
+            trusted.await.unwrap();
+        }
+        let component = runtime.component_guests().unwrap();
+        let answer = runtime.prepare_app(&component, folder).await;
+        let handed = handed.0.lock().unwrap().len();
+        (answer.map(|made| made.is_some()), handed)
+    };
+    let refused = |(answer, handed): (elastos_common::Result<bool>, usize), why: &str| {
+        let answer = answer.unwrap_err().to_string();
+        assert!(answer.contains(why), "{answer}");
+        assert_eq!(handed, 0, "{why}: it was handed to the compiler");
+    };
+
+    // A member of the release, and the same folder changed with its record.
+    let (_, home, folder) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    assert!(matches!(prepare(&data, &folder, None).await, (Ok(true), 1)));
+    fs::write(folder.join("note.txt"), "changed").unwrap();
+    crate::setup::record_install_cid(&data, &folder, &folder);
+    refused(
+        prepare(&data, &folder, None).await,
+        "differs from the signed capsule record",
+    );
+
+    // The release of a Home from before the records.
+    let (_, home, folder) = installed(true, parked_guest(), worker_binary()).await;
+    let data = home.path().canonicalize().unwrap();
+    crate::installed_release::tests::sign_recorded_test_install(&data, None);
+    refused(prepare(&data, &folder, None).await, "update required");
+
+    // A Home without a release takes an app of a key it trusts, and no part
+    // that the publisher did not sign.
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().canonicalize().unwrap();
+    let key = SigningKey::from_bytes(&[0x71; 32]);
+    let folder = signed_app(&data, "parts", true, &parked_guest(), None);
+    crate::setup::record_install_cid(&data, &folder, &folder);
+    let answer = prepare(&data, &folder, Some(&key)).await;
+    assert!(matches!(answer, (Ok(true), 1)), "{answer:?}");
+    fs::create_dir(folder.join("modules")).unwrap();
+    fs::write(folder.join("modules/extra.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    crate::setup::record_install_cid(&data, &folder, &folder);
+    refused(prepare(&data, &folder, Some(&key)).await, "extra");
 }

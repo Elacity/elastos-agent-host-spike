@@ -637,6 +637,265 @@ fn every_capsule_load_spawn_and_registration_is_listed_with_its_gate() {
     assert!(unlisted.is_empty(), "unlisted callers: {unlisted:#?}");
 }
 
+/// Each call that brings an app's bytes to a compiler or starts the program
+/// that has one, with the gate before it.
+const COMPILES: &[(&str, &str, &str, &str)] = &[
+    (
+        "elastos-compute/src/providers/component.rs",
+        "load_checked",
+        "launcher(",
+        "each loader above it admits the app; the census of starts lists them",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "compile_ahead",
+        ".prepare(",
+        "called by prepare_app only, after the one check",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "load_checked",
+        "compile_component(",
+        "test builds only: LOCAL_ENGINE",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "check_startable",
+        "check_v2_startable(",
+        "test builds only: LOCAL_ENGINE",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "check_v2_startable",
+        "compile_component(",
+        "test builds only: LOCAL_ENGINE",
+    ),
+    (
+        "elastos-compute/src/providers/component.rs",
+        "compile_component",
+        "Component::from_binary(",
+        "test builds only: LOCAL_ENGINE",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "guest_bytes",
+        "Component::from_binary(",
+        "inside the confined worker",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "load_compiled",
+        "Component::deserialize(",
+        "inside the confined worker, after digest and engine match",
+    ),
+    (
+        "elastos-compute/src/providers/component/worker.rs",
+        "load_compiled",
+        "Module::deserialize(",
+        "inside the confined worker, after digest and engine match",
+    ),
+    (
+        "elastos-compute/src/providers/module_instantiate.rs",
+        "compile_part",
+        "Module::from_binary(",
+        "inside the confined worker; the part was admitted with its app",
+    ),
+    (
+        "elastos-server/src/api/agent_plane.rs",
+        "app_provider",
+        "app_provider(",
+        "builds the provider; its Runtime admits each start",
+    ),
+    (
+        "elastos-server/src/api/agent_plane.rs",
+        "listen",
+        "app_provider(",
+        "builds the provider; its Runtime admits each start",
+    ),
+    (
+        "elastos-server/src/api/gateway.rs",
+        "app_checker",
+        "app_provider(",
+        "builds the provider for check_admitted_app",
+    ),
+    (
+        "elastos-server/src/main.rs",
+        "app_component_provider",
+        "app_provider(",
+        "builds the provider; its Runtime admits each start",
+    ),
+    (
+        "elastos-server/src/main.rs",
+        "app_component_provider",
+        "in_workers(",
+        "a system without workers: refuses every app",
+    ),
+    (
+        "elastos-server/src/runtime.rs",
+        "check_admitted_app",
+        ".check_startable(",
+        "after the whole closure, asks and imports",
+    ),
+    (
+        "elastos-server/src/runtime.rs",
+        "prepare_app",
+        ".compile_ahead(",
+        "the one check of a start, on the bytes of the one walk",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "worker",
+        "pinned_worker(",
+        "installed_component_digest: signed release row and digest",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "pinned_worker",
+        "installed_component_digest(",
+        "admit_installed_native_component",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "provider",
+        ".launcher(",
+        "asks for the checked worker before each app",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "provider",
+        ".preparing(",
+        "asks for the checked worker before each app",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "provider",
+        "in_workers(",
+        "asks for the checked worker before each app",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "prepare",
+        "compile(",
+        "called by compile_ahead only; checked worker",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "run_app",
+        "compile(",
+        "an app that load_checked took; checked worker",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "run_app",
+        "spawn(",
+        "an app that load_checked took; checked worker",
+    ),
+    (
+        "elastos-server/src/worker_load_home.rs",
+        "compile",
+        "spawn(",
+        "the two callers above; checked worker",
+    ),
+];
+
+/// The census above follows a start. An app is also compiled ahead of a press
+/// and tried before an install, and Home does both in the same worker. A new
+/// way there fails this test until it is listed with its gate.
+#[test]
+fn every_way_to_a_compiler_is_listed_with_its_gate() {
+    let calls = [
+        ".check_startable(",
+        ".compile_ahead(",
+        ".preparing(",
+        ".launcher(",
+        "in_workers(",
+        "app_provider(",
+        "pinned_worker(",
+        "installed_component_digest(",
+        "run_app(",
+        "launcher(",
+        "check_v2_startable(",
+        "compile_component(",
+        "compile_app(",
+        "Component::new(",
+        "Component::from_binary(",
+        "Component::deserialize(",
+        "Module::new(",
+        "Module::from_binary(",
+        "Module::deserialize(",
+    ];
+    let mut found: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    for (file, text) in &sources_with(&["elastos-compute/src/lib.rs"]) {
+        let code = code_only(text);
+        let own = file.ends_with("/worker_load_home.rs");
+        let private: &[&str] = match own {
+            true => &["compile(", "spawn(", ".prepare("],
+            // Elsewhere other things are prepared too.
+            false if file.starts_with("elastos-compute/") => &[".prepare("],
+            false => &[],
+        };
+        for call in calls.iter().chain(private) {
+            for (at, _) in code.match_indices(call) {
+                let before = &code[..at];
+                let named = |c: char| c.is_ascii_alphanumeric() || "_.:".contains(c);
+                if !call.starts_with('.') && before.ends_with(named) || before.ends_with("fn ") {
+                    let path = before.ends_with("::") && !before.ends_with("tokio::");
+                    if !path || before.ends_with("fn ") {
+                        continue;
+                    }
+                }
+                let key = (file.clone(), enclosing_fn(&code, at), call.to_string());
+                *found.entry(key).or_default() += 1;
+            }
+        }
+    }
+    let mut listed = BTreeMap::new();
+    for (file, function, call, gate) in COMPILES {
+        assert!(!gate.is_empty(), "{file} {function}: no gate");
+        let key = (file.to_string(), function.to_string(), call.to_string());
+        *listed.entry(key).or_default() += 1;
+    }
+    assert_eq!(found, listed, "a way to a compiler is new, moved or gone");
+
+    // The gate itself, before the compile, in each of the functions that call one.
+    let runtime = code_only(&sources_with(&[])["elastos-server/src/runtime.rs"]);
+    for (function, gates, compile) in [
+        (
+            "prepare_app",
+            &[".admit_held_folder("][..],
+            ".compile_ahead(",
+        ),
+        (
+            "check_admitted_app",
+            &["refuse_paid(", "validate_component_imports_for_manifest("],
+            ".check_startable(",
+        ),
+        (
+            "admit_app_install",
+            &[".admit_bundle_closure("],
+            ".check_admitted_app(",
+        ),
+        (
+            "admit_app_offer",
+            &[".admit_staged_bundle("],
+            ".check_admitted_app(",
+        ),
+    ] {
+        let place = |call: &str| {
+            let mut at = runtime.match_indices(call).map(|(at, _)| at);
+            at.find(|at| enclosing_fn(&runtime, *at) == function)
+        };
+        let compiled = place(compile).unwrap_or_else(|| panic!("{function}: no {compile}"));
+        for gate in gates {
+            assert!(
+                place(gate).is_some_and(|at| at < compiled),
+                "{function}: {gate}"
+            );
+        }
+    }
+    assert_eq!(runtime.matches(".check_admitted_app(").count(), 2);
+}
+
 /// Each row proves that a named check in the load's own function precedes the
 /// listed load. Keep this separate from the authority label: a regular file
 /// check does not establish the capsule's signing authority.
@@ -928,6 +1187,11 @@ fn fn_prefix(prefix: &str) -> bool {
 /// A map of every file each crate compiles for production, keyed from the
 /// crates directory, with every `#[cfg(test)]` item removed.
 pub(super) fn production_sources() -> BTreeMap<String, String> {
+    sources_with(&[])
+}
+
+/// The same sources and those of `more` crate roots.
+fn sources_with(more: &[&str]) -> BTreeMap<String, String> {
     let crates = fs::canonicalize(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -948,6 +1212,7 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
         crates.join("elastos-crosvm/src/lib.rs"),
     ];
+    queue.extend(more.iter().map(|root| crates.join(root)));
     let mut sources = BTreeMap::new();
     while let Some(path) = queue.pop() {
         let path = fs::canonicalize(&path).unwrap_or_else(|_| panic!("missing {}", path.display()));

@@ -1165,16 +1165,16 @@ impl ComponentProvider {
 
     /// Prepares one app. It waits while a launch needs the compiler, and one
     /// that comes meanwhile takes it: the half-made program is given up.
-    pub async fn prepare(
+    pub async fn compile_ahead(
         &self,
         folder: &Path,
         app: &[u8],
-        parts: &[(String, Vec<u8>)],
+        parts: &[(&str, &[u8])],
         manifest: CapsuleManifest,
     ) -> std::result::Result<(), String> {
         let digest = elastos_module_record::content_sha256(app);
-        let parts = parts.iter().map(|(name, part)| (name.as_str(), &part[..]));
-        let source = worker::pack_source(app, parts).map_err(|err| err.to_string())?;
+        let source =
+            worker::pack_source(app, parts.iter().copied()).map_err(|err| err.to_string())?;
         let Some(preparer) = self.preparer.get() else {
             return Ok(());
         };
