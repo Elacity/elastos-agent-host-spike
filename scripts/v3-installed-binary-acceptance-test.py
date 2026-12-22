@@ -580,38 +580,32 @@ esac
                 self.assertIn(sentence, (HERE.parent / file).read_text(), f"{file} no longer says this")
 
     def test_path_11_tells_the_machine_from_the_program(self):
-        """Stand-ins for the container engine, cargo and the build check. A machine that cannot run the builder, also
-        when it loses it in the middle, is NO RESULT. While the builder works, a failed build is the program's fault."""
+        """A stand-in for the container engine. A machine that cannot run the builder is NO RESULT. It is asked once;
+        whatever goes wrong afterwards is the program's fault."""
         helpers = (SOURCE / "path-11-developer-tools.py").read_text().split("\nwith Case(")[0]
         tools = self.root / "tools"
         (tools / "rust/toolchains/1.2.3-here/lib/rustlib/wasm32-unknown-unknown").mkdir(parents=True)
-        for name, text in {"docker": """echo "$*" >> "$0.calls"
+        engine = tools / "docker"
+        engine.write_text("""#!/bin/sh
+echo "$*" >> "$0.calls"
 case "$1 $V3_KIND" in
   "image missing") exit 1 ;;
   "run crashes") echo "qemu: uncaught target signal 11" >&2; exit 139 ;;
   "run silent") exit 0 ;;
   "run other") echo "host: aarch64-unknown-linux-gnu" ;;
   "run denied") echo "Error: Mounts denied" >&2; exit 125 ;;
-  "run "*) [ ! -e "$0.gone" ] || { echo "cannot connect to the engine" >&2; exit 125; }
-           echo "host: x86_64-unknown-linux-gnu"
+  "run "*) echo "host: x86_64-unknown-linux-gnu"
            for word in "$@"; do case "$word" in *:/target:rw) shared=${word%:/target:rw} ;; esac; done
            [ "$V3_KIND" = apart ] || cat "$shared/question" > "$shared/answer" ;;
 esac
-""", "cargo": """echo "warning: /app/Cargo.toml: unused manifest key" >&2
-[ -z "$V3_SAYS" ] || { echo "$V3_SAYS" >&2; exit 101; }
-""", "check": """[ "$1" != loses ] || touch "$(dirname "$0")/docker.gone"
-[ -z "$2" ] || { printf '%s\\n' "$2" >&2; exit 1; }
-"""}.items():
-            (tools / name).write_text("#!/bin/sh\n" + text)
-            (tools / name).chmod(0o700)
+""")
+        engine.chmod(0o700)
         calls = tools / "docker.calls"
 
-        def state(code, kind="works", says="", channel="1.2.3", room=0):
+        def state(code, kind="works", channel="1.2.3", room=0):
             calls.write_text("")
-            (tools / "docker.gone").unlink(missing_ok=True)
             return self.one(helpers + RAN + f"""ROOM = {room}
-  os.environ.update(PATH="{tools}" + os.pathsep + os.environ["PATH"], RUSTUP_HOME="{tools}/rust", V3_KIND="{kind}",
-                    V3_SAYS={says!r})
+  os.environ.update(PATH="{tools}" + os.pathsep + os.environ["PATH"], RUSTUP_HOME="{tools}/rust", V3_KIND="{kind}")
   pin = dict(builder_image="the-image", rust_channel="{channel}")
   builder(pin, c.homes[0].folder)
   {code}
@@ -630,34 +624,20 @@ esac
                     self.assertIn(f"rm --force {words[words.index('--name') + 1]}", lines)
         self.assertEqual(state("", channel="9.9.9"), "NO RESULT")  # no wasm32 library of that Rust here
         self.assertEqual(state("", room=1 << 80), "NO RESULT")  # no room on the disk
-        command = "CC-2: Command '['/home/bin/elastos', 'capsule', 'build']' returned non-zero exit status 1."
-        broken = "AttributeError: 'list' object has no attribute 'get'"  # what [] instead of an answer leads to
-        other = "CC-2: no-lockfile: expected 'require a regular Cargo.lock file', got 'cannot connect to the engine'"
-        proven = ("CC-2: component_sha256 differs from bundle bytes", "CC-2: bundle_cid differs: a != b", broken,
-                  "CC-2: symlink: the build was not refused", "CC-2: Expecting value: line 1 column 1 (char 0)")
-        for builder, says, wanted in (
-                ("keeps", "", "PASS"),
-                # What the words prove stays so, also when the builder dies right afterwards.
-                *((builder, says, "FAIL") for says in proven for builder in ("keeps", "loses")),
-                # These can come from a lost builder, so the machine is asked.
-                *((builder, says, wanted) for says in (command, other, "CC-2: [Errno 28] No space left on device")
-                  for builder, wanted in (("keeps", "FAIL"), ("loses", "NO RESULT")))):
-            with self.subTest(f"{builder} the builder: {says}"):
-                self.assertEqual(state(f'sealed_build(["{tools}/check", "{builder}", {says!r}], pin, '
-                                       "dict(os.environ, TMPDIR=str(c.homes[0].folder)))"),
-                                 wanted, self.private.read_text())
-        for says, wanted in (
-                ("", "PASS"),
-                ("error: failed to parse lock file at: /app/Cargo.lock", "FAIL"),
-                ("error: cannot update the lock file /app/Cargo.lock because --locked was passed to prevent this\nto do "
-                 "so without accessing the network use --offline", "FAIL"),
-                ("error: something nobody has seen before", "FAIL"),
-                ("error: failed to download `wit-bindgen v0.57.1`\nattempting to make an HTTP request, but --offline was "
-                 "specified", "NO RESULT"),
-                ("error: toolchain '1.95.0' is not installed", "NO RESULT")):
-            with self.subTest(says):
-                self.assertEqual(state('fetch(Path("/app"), dict(os.environ))', says=says), wanted,
-                                 self.private.read_text())
+        for code, wanted in (
+                ("pass", "PASS"),
+                ("subprocess.run(['/bin/sh', '-c', 'echo CC-2: a command failed >&2; exit 1'], check=True, "
+                 "capture_output=True, text=True)", "CC-2: a command failed"),
+                ("subprocess.run(['sleep', '9'], timeout=0.1)", "timed out"),
+                ("[].get('bundle_cid')", "has no attribute 'get'"),
+                ("assert 1 == 2, 'bundle_cid differs'", "bundle_cid differs"),
+                ("raise NoResult('the engine has gone')", "the engine has gone")):
+            with self.subTest(code):
+                got, private = state(f"with ours(): {code}"), self.private.read_text()
+                self.assertEqual(got, "PASS" if wanted == "PASS" else "FAIL", private)
+                if wanted != "PASS":
+                    self.assertIn(wanted, private)
+                    self.assertIn("if this computer lost its builder in the middle, repeat the run", private)
 
     def test_results_that_prove_nothing_together_are_refused(self):
         one = {"CC-4": "PASS"}
