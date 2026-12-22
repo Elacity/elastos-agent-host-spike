@@ -73,8 +73,8 @@ pub async fn install_discovered_capsule(
     // Refuse before anything is staged: files that are installed from another
     // publisher, a full list, and an app that cannot open.
     let cid = &p.bundle_cid;
-    let taken = app_install::belongs_to_another_publisher(home, cid, &p.publisher_did)?;
-    ensure!(!taken, "installed_from_another_publisher");
+    let taken = app_install::installed_from_another(home, cid, &p.publisher_did)?;
+    ensure!(taken.is_none(), "installed_from_another_publisher");
     app_install::room_for(home, &p.publisher_did, &p.name)?;
     let manifest = crate::bundle_admission::admit_bundle_manifest(&fetched[0].0)?.manifest;
     let component = fetched[0].0.entry(&manifest.entrypoint);
