@@ -8,6 +8,7 @@ mod capsule_publish_cmd;
 mod chat_cmd;
 mod config_cmd;
 mod content_cmd;
+mod dev_cmd;
 mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
@@ -104,7 +105,7 @@ fn is_interactive_frontdoor_command(argv: &[String]) -> bool {
 
     matches!(
         argv.first().map(String::as_str),
-        None | Some("home") | Some("chat") | Some("run")
+        None | Some("home") | Some("chat") | Some("run") | Some("dev")
     )
 }
 
@@ -713,6 +714,21 @@ enum Commands {
         /// Repair an invalid installed version with a verified same or newer release
         #[arg(long)]
         force: bool,
+    },
+
+    /// Preview a local app folder on this machine
+    Dev {
+        /// App folder to preview
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+
+        /// Local port to listen on (defaults to any free local port)
+        #[arg(long)]
+        port: Option<u16>,
+
+        /// Print the preview address without opening a browser
+        #[arg(long)]
+        no_open: bool,
     },
 }
 
@@ -1970,6 +1986,10 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 ELASTOS_VERSION,
             )
             .await?;
+        }
+
+        Commands::Dev { dir, port, no_open } => {
+            return dev_cmd::run_dev(dir, port, no_open).await;
         }
     }
 
