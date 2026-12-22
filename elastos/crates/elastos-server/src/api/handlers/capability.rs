@@ -814,20 +814,22 @@ pub async fn revoke_capability(
                 token,
             )
             .await;
-            let saved = state
+            // The token is dead in this process from here on. The request is
+            // marked only once that is saved, so another try saves it again.
+            state
                 .capability_manager
                 .revoke(*token.id(), "Revoked by user via API")
-                .await;
+                .await
+                .map_err(|error| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Revocation could not be saved: {error}"),
+                    )
+                })?;
             state
                 .pending_store
                 .revoke_request_by(&request_id, "Revoked by user", Settler::Shell)
                 .await;
-            saved.map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Revocation could not be saved: {error}"),
-                )
-            })?;
 
             Ok(Json(RevokeCapabilityOutput {
                 success: true,
@@ -3048,15 +3050,25 @@ mod tests {
             .expect("open read");
         assert_eq!(open.pull(1).unwrap(), b"i");
         std::fs::create_dir(dir.path().join("revoked_tokens")).unwrap();
-        let refused = revoke_capability(
-            State(state),
-            Extension(Session::new_shell("shell".into())),
-            Path(id),
-        )
-        .await
-        .expect_err("the save fails");
-        assert_eq!(refused.0, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(refused.1.contains("could not be saved"), "{}", refused.1);
+        let revoke = || {
+            revoke_capability(
+                State(state.clone()),
+                Extension(Session::new_shell("shell".into())),
+                Path(id.clone()),
+            )
+        };
+        // It is not done until it is saved, however often it is asked.
+        for _ in 0..2 {
+            let refused = revoke().await.expect_err("the save fails");
+            assert_eq!(refused.0, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(refused.1.contains("could not be saved"), "{}", refused.1);
+        }
+        std::fs::remove_dir(dir.path().join("revoked_tokens")).unwrap();
+        assert!(revoke().await.expect("the next try saves it").success);
+        let saved = std::fs::read_to_string(dir.path().join("revoked_tokens")).unwrap();
+        assert_eq!(saved.trim(), token.id().to_string());
+        let gone = revoke().await.expect_err("nothing is left to revoke");
+        assert_eq!(gone.0, StatusCode::BAD_REQUEST);
         assert!(
             open.pull(1).is_none(),
             "the open read still delivered bytes"

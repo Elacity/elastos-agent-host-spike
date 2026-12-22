@@ -102,3 +102,12 @@ test("a withdrawal that Home could not finish stays on screen until it is confir
   await view.buttons()[0].onclick();
   assert.deepEqual(view.words(), ["Chat", "This app has no rights that you approved."]);
 });
+
+test("a newer approval of the same right is not called gone", async () => {
+  const newer = { id: "r-2", sentence };
+  const view = panel([open([{ ...right, unfinished: true }, newer]), open([newer])]);
+  await view.load();
+  await view.buttons()[0].onclick();
+  assert.deepEqual(view.words(), ["Chat", sentence, "Withdraw"]);
+  assert.match(view.status.textContent, /still has this right, because you approved it again/);
+});

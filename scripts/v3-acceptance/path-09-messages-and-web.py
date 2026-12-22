@@ -931,7 +931,7 @@ def messages_to_people(case):
     assert before == f"read|{note}", f"the app may read the file, and did not get its text: {before}"
     take_right_back(alice, sender.app, f"people-chat requests read access to {NOTE}.")
     after = sender.type(f"read|{NOTE}")
-    assert after.startswith("read refused|"), f"an app still read a file after its right was withdrawn: {after}"
+    assert after == "read refused|the grant is closed", f"an app still read a file after its right was withdrawn: {after}"
     take_right_back(alice, sender.app, f"people-chat requests read access to {PHOTO}.")
     reply = sender.type(f"attach|{bob_did}|{PHOTO}")
     assert reply == "refused|no-capability|this app may not read an attachment", f"an app attached an object it may not read any more: {reply}"

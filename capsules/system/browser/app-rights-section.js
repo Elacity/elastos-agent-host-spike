@@ -46,12 +46,17 @@ export function bindAppRights(document, fetchJson, shellHeaders) {
       newest += 1;
       status.textContent = "";
       try {
-        show(await fetchJson(`${PATH}/withdraw`, {
+        const answer = await fetchJson(`${PATH}/withdraw`, {
           method: "POST",
           headers: shellHeaders({ "content-type": "application/json" }),
           body: JSON.stringify({ launch, right: right.id }),
-        }));
-        status.textContent = `${app} no longer has that right.`;
+        });
+        show(answer);
+        const left = answer.apps.find((open) => open.launch === launch)?.rights ?? [];
+        // The app may have asked again meanwhile, and the person said yes.
+        status.textContent = left.some((other) => other.sentence === right.sentence && !other.unfinished)
+          ? `The earlier approval is gone. ${app} still has this right, because you approved it again.`
+          : `${app} no longer has that right.`;
         withdrawing = false;
       } catch (error) {
         withdrawing = false;

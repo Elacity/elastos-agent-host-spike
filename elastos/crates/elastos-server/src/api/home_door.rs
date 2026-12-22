@@ -618,10 +618,11 @@ pub(in crate::api) fn take_card(
 }
 
 /// The person approved this card. Its launch may do what the card named, and
-/// nothing else.
+/// nothing else. An approval that is given again stands once.
 pub(in crate::api) fn allow(data_dir: &Path, card: &Card) {
     with_home(data_dir, |home| {
         if let Some(launch) = home.launches.get_mut(&card.launch) {
+            launch.allowed.retain(|right| right.id != card.id);
             launch.allowed.push(card.clone());
         }
     });
@@ -1400,6 +1401,15 @@ mod tests {
         doubt(home.dir(), &card);
         assert_eq!(code(&home.send("app-1").await), "denied");
         assert!(rights_of(home.dir(), owner)[0].allowed[0].leaving);
+        // The request is still open, and the person approves it again. It is
+        // one right, in force, and it can be taken back at once.
+        allow(home.dir(), &card);
+        let rights = rights_of(home.dir(), owner).remove(0).allowed;
+        assert_eq!(rights.len(), 1);
+        assert!(!rights[0].leaving);
+        assert_eq!(home.send("app-1").await["status"], "ok");
+        assert_eq!(withdraw(home.dir(), owner, "app-1", "r-1"), ["r-1"]);
+        assert_eq!(code(&home.send("app-1").await), "denied");
         confirm_gone(home.dir(), card.launch(), &["r-1".to_string()]);
         assert!(rights_of(home.dir(), owner)[0].allowed.is_empty());
     }
