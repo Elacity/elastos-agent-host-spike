@@ -6,7 +6,7 @@
 //! `cargo test --locked -p elastos-server --lib --features prototype-agents`
 //! on a Mac runs the eight rows. The default Studio receipt builds the
 //! featureless library, so cargo lists `hosted_agent_rows_are_not_compiled`
-//! as ignored and the eight rows are absent. CI job `test-elastos`
+//! as ignored and the eight rows are absent. CI job `test-elastos-agents`
 //! (ubuntu-24.04), step "cargo test with prototype-agents", runs
 //! `hosted_agent_rows_stay_in_the_agents_build` and does not contain the
 //! eight rows, because each row is `target_os = "macos"`. Job

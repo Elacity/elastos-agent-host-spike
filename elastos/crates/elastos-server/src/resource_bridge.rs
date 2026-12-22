@@ -14342,7 +14342,7 @@ pub(crate) mod tests {
     mod model_wait;
 
     /// The eight macOS rows stay declared from this module. Linux CI runs
-    /// this count in job `test-elastos`, in the step that tests the agents
+    /// this count in job `test-elastos-agents`, in the step that tests the agents
     /// build. A Studio receipt of that library test on a Mac runs the eight
     /// rows. The default Studio receipt is featureless, so it lists the
     /// ignored row and does not run the eight. Job `source-home-macos`, step
