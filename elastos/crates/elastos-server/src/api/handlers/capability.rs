@@ -287,6 +287,8 @@ pub async fn request_status(
 
 #[derive(Debug, Serialize)]
 pub struct PendingRequestOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub request_id: String,
     pub session_id: String,
     pub resource: String,
@@ -313,6 +315,7 @@ pub async fn list_pending(
     let requests = pending
         .into_iter()
         .map(|r| PendingRequestOutput {
+            principal_did: r.principal_did,
             request_id: r.id.to_string(),
             session_id: r.session_id.to_string(),
             resource: r.resource.to_string(),
@@ -400,8 +403,9 @@ pub async fn grant_request(
     };
 
     // Use session ID as capsule ID for now
-    let token = state.capability_manager.grant(
+    let token = state.capability_manager.grant_for_principal_did(
         &request.session_id.to_string(),
+        request.principal_did.clone(),
         request.resource.clone(),
         request.action,
         constraints,
@@ -479,6 +483,8 @@ pub async fn deny_request(
 
 #[derive(Debug, Serialize)]
 pub struct CapabilityOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub request_id: String,
     /// The grant's session. Only the `all_sessions_live` view names it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -514,6 +520,7 @@ fn capability_output(
         return None;
     };
     Some(CapabilityOutput {
+        principal_did: r.principal_did.clone(),
         request_id: r.id.to_string(),
         session_id,
         resource: r.resource.to_string(),
@@ -556,7 +563,11 @@ async fn is_live(
     match r.granted_token() {
         Some(token) => {
             manager
-                .can_still_validate_for_caller(token, r.session_id.as_str())
+                .can_still_validate_for_principal(
+                    token,
+                    r.session_id.as_str(),
+                    r.principal_did.as_deref(),
+                )
                 .await
                 || guest_still_holds(guests, r.session_id.as_str(), token).await
         }
@@ -581,10 +592,24 @@ pub async fn create_request_retiring(
     action: Action,
     reason: String,
 ) -> PendingCapabilityRequest {
+    let caller = (session_id, None);
+    create_request_retiring_as(store, manager, guests, caller, resource, action, reason).await
+}
+
+pub(crate) async fn create_request_retiring_as(
+    store: &PendingRequestStore,
+    manager: &CapabilityManager,
+    guests: Option<&elastos_compute::providers::HostState>,
+    (session_id, principal_did): (SessionId, Option<String>),
+    resource: ResourceId,
+    action: Action,
+    reason: String,
+) -> PendingCapabilityRequest {
     retire_dead_grants(store, manager, guests).await;
     if plan_submit_reuses_its_card(&resource) {
         if let Some(existing) = store.list_requests().await.into_iter().find(|request| {
             request.is_pending()
+                && request.principal_did == principal_did
                 && request.session_id.as_str() == session_id.as_str()
                 && request.resource.as_str() == resource.as_str()
                 && request.action == action
@@ -592,7 +617,8 @@ pub async fn create_request_retiring(
             return existing;
         }
     }
-    let request = store.create_request_with_reason(session_id, resource, action, reason);
+    let request =
+        store.create_request_with_context(session_id, principal_did, resource, action, reason);
     request.await
 }
 

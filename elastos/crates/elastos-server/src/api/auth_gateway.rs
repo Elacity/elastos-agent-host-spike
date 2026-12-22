@@ -100,6 +100,8 @@ pub struct EvmVerifyRequest {
 
 #[derive(Debug, Serialize)]
 pub struct EvmVerifyResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub schema: String,
     pub principal_id: String,
     pub proof_binding_id: String,
@@ -141,6 +143,8 @@ pub struct BtcVerifyRequest {
 
 #[derive(Debug, Serialize)]
 pub struct BtcVerifyResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub schema: String,
     pub principal_id: String,
     pub proof_binding_id: String,
@@ -374,6 +378,8 @@ pub struct PasskeyAuthenticateCompleteRequest {
 
 #[derive(Debug, Serialize)]
 pub struct PasskeyVerifyResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub schema: String,
     pub principal_id: String,
     pub proof_binding_id: String,
@@ -386,6 +392,8 @@ pub struct PasskeyVerifyResponse {
 
 #[derive(Debug, Serialize)]
 pub struct AuthSessionRefreshResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_did: Option<String>,
     pub schema: String,
     pub principal_id: String,
     pub proof_binding_id: String,
@@ -2690,7 +2698,7 @@ async fn full_recovery_bundle_import_inner(
             })?);
         }
     }
-    let recovery_response = recovery_kit_import_inner(
+    let mut recovery_response = recovery_kit_import_inner(
         state,
         headers,
         RecoveryKitMaterialImport {
@@ -2714,6 +2722,17 @@ async fn full_recovery_bundle_import_inner(
         &restored_proof_binding_id,
     )
     .await;
+    // The new session began before the Profile was back.
+    if let Some(token) = &recovery_response.home_token {
+        let dir = &state.data_dir;
+        let apps = &[HOME_CAPSULE_ID];
+        let verified = super::gateway::require_carried_home_launch_token(dir, token, apps)?;
+        let id = verified.context.session_id();
+        let grant = crate::auth::load_active_session_grant(dir, id, crate::auth::now_ts())?;
+        let (_, home, system) = bind_session(state, grant)?;
+        recovery_response.home_token = Some(home);
+        recovery_response.system_token = Some(system);
+    }
     let wallet_authority = if recovery_response.status == "reassigned" {
         replacement_wallet_authority(
             &state.data_dir,
@@ -3918,6 +3937,7 @@ pub(crate) async fn recovery_kit_import_inner(
                 grant_id: format!("grant:{}", random_hex(16)),
                 session_id: format!("auth:{}", random_hex(16)),
                 principal_id: kit.principal_id.clone(),
+                principal_did: None,
                 proof_binding_id: proof_binding_id.clone(),
                 issued_at: now,
                 expires_at: now.saturating_add(AUTH_SESSION_TTL_SECS),
@@ -4431,16 +4451,18 @@ fn refresh_session_inner(
     {
         anyhow::bail!("home launch token authority context mismatch");
     }
-    let grant = AuthSessionGrantV1 {
+    let refreshed = AuthSessionGrantV1 {
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: previous.grant_id.clone(),
         session_id: previous.session_id.clone(),
         principal_id: previous.principal_id.clone(),
+        principal_did: previous.principal_did.clone(),
         proof_binding_id: previous.proof_binding_id.clone(),
         issued_at: previous.issued_at,
         expires_at: now.saturating_add(AUTH_SESSION_TTL_SECS),
         apps: previous.apps,
     };
+    let grant = crate::principal_did::bound(&auth_data_dir, refreshed);
     crate::auth::renew_session_grant_with_audit(
         &auth_data_dir,
         grant.clone(),
@@ -4466,6 +4488,7 @@ fn refresh_session_inner(
         &grant,
     )?;
     Ok(AuthSessionRefreshResponse {
+        principal_did: grant.principal_did,
         schema: "elastos.auth.session.refresh/v1".to_string(),
         principal_id: grant.principal_id,
         proof_binding_id: grant.proof_binding_id,
@@ -5328,6 +5351,7 @@ pub(in crate::api) async fn evm_verify_for_wallet_link(
         ),
     )?;
     Ok(EvmVerifyResponse {
+        principal_did: context.principal_did,
         schema: "elastos.auth.evm.verify/v1".to_string(),
         principal_id: principal.principal_id,
         proof_binding_id: principal.proof_binding_id,
@@ -5542,6 +5566,7 @@ pub(in crate::api) async fn btc_verify_for_wallet_link(
         ),
     )?;
     Ok(BtcVerifyResponse {
+        principal_did: context.principal_did,
         schema: "elastos.auth.btc.verify/v1".to_string(),
         principal_id: principal.principal_id,
         proof_binding_id: principal.proof_binding_id,
@@ -5700,6 +5725,20 @@ fn issue_named_passkey_session_grant(
     passkey_response_for_grant(state, grant)
 }
 
+/// The session bound to its person's identity, with new Home and System tokens.
+fn bind_session(
+    state: &GatewayState,
+    grant: AuthSessionGrantV1,
+) -> anyhow::Result<(AuthSessionGrantV1, String, String)> {
+    let dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
+    let grant = crate::principal_did::bind(&dir, grant)?;
+    let data = &state.data_dir;
+    let system = super::gateway::SYSTEM_CAPSULE_ID;
+    let home_token = issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &grant)?;
+    let system_token = issue_home_launch_token_for_auth_grant(data, system, &grant)?;
+    Ok((grant, home_token, system_token))
+}
+
 fn passkey_response_for_grant(
     state: &GatewayState,
     grant: AuthSessionGrantV1,
@@ -5715,13 +5754,7 @@ fn passkey_response_for_grant(
             result => result?,
         }
     }
-    let home_token =
-        issue_home_launch_token_for_auth_grant(&state.data_dir, HOME_CAPSULE_ID, &grant)?;
-    let system_token = issue_home_launch_token_for_auth_grant(
-        &state.data_dir,
-        super::gateway::SYSTEM_CAPSULE_ID,
-        &grant,
-    )?;
+    let (grant, home_token, system_token) = bind_session(state, grant)?;
     let profile_readiness = super::gateway::profile_readiness_for_principal(
         &state.data_dir,
         &principal.principal_id,
@@ -5729,6 +5762,7 @@ fn passkey_response_for_grant(
     )
     .readiness;
     Ok(PasskeyVerifyResponse {
+        principal_did: grant.principal_did,
         schema: "elastos.auth.passkey.verify/v2".to_string(),
         principal_id: principal.principal_id,
         proof_binding_id: principal.proof_binding_id,
@@ -11952,12 +11986,13 @@ mod tests {
             "initial passkey grant",
         )
         .unwrap();
+        assert_eq!(first.principal_did, None);
         let principal =
             crate::auth::load_principal_for_proof_binding(temp.path(), &first.proof_binding_id)
                 .unwrap();
         elastos_identity::load_or_create_did(temp.path()).unwrap();
         crate::auth::store_test_principal_root_protection(temp.path(), &principal.principal_id);
-        crate::collaboration_profile_authority::update_profile_authority(
+        let profile = crate::collaboration_profile_authority::update_profile_authority(
             temp.path(),
             &principal.principal_id,
             &principal.localhost_root,
@@ -11977,6 +12012,15 @@ mod tests {
             "passkey authentication with verified Profile",
         )
         .unwrap();
+        let (dir, session) = (temp.path(), &authenticated.session_id);
+        let stored =
+            crate::auth::load_active_session_grant(dir, session, crate::auth::now_ts()).unwrap();
+        let did = Some(&profile.document().profile_did);
+        assert_eq!(stored.principal_did.as_ref(), did);
+        assert_eq!(authenticated.principal_did.as_ref(), did);
+        let headers = home_token_headers(&authenticated.home_token);
+        let fresh = refresh_session_inner(&state, &headers).unwrap();
+        assert_eq!(fresh.principal_did.as_ref(), did);
 
         assert_eq!(
             serde_json::to_value(&authenticated.profile_readiness).unwrap(),
@@ -13681,6 +13725,7 @@ mod tests {
             grant_id: format!("grant:{}", random_hex(16)),
             session_id: format!("auth:{}", random_hex(16)),
             principal_id: principal.principal_id.clone(),
+            principal_did: None,
             proof_binding_id: principal.proof_binding_id.clone(),
             issued_at: now,
             expires_at: now + AUTH_SESSION_TTL_SECS,

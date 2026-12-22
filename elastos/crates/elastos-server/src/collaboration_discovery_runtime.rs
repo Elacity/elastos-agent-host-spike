@@ -5589,6 +5589,7 @@ pub(crate) mod tests {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{label}:{now}"),
             session_id: format!("auth:{label}:{now}"),
+            principal_did: None,
             principal_id: identity.principal_id.clone(),
             proof_binding_id: identity.proof_binding_id.clone(),
             issued_at: now,

@@ -3320,8 +3320,7 @@ pub(crate) mod tests {
             &self,
             agent_id: &str,
         ) -> Result<Json<LaunchResponse>, (StatusCode, String)> {
-            let grants =
-                grant_probe_requests(self.pending_store.clone(), self.capability_manager.clone());
+            let grants = self.grant_probe_requests();
             let launched = self.launch(agent_id).await;
             if let Ok(answer) = &launched {
                 self.wait_ended(&answer.0.session_id).await;
@@ -3734,7 +3733,18 @@ pub(crate) mod tests {
 
     /// Grants every pending capability request the probe makes, as the shell
     /// would, and keeps doing it until the test stops the task.
-    pub(crate) fn grant_probe_requests(
+    impl ProbeLaunch {
+        fn grant_probe_requests(&self) -> tokio::task::JoinHandle<()> {
+            grant_probe_requests(
+                self.runtime.clone(),
+                self.pending_store.clone(),
+                self.capability_manager.clone(),
+            )
+        }
+    }
+
+    fn grant_probe_requests(
+        runtime: Arc<Runtime>,
         store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
         manager: Arc<elastos_runtime::capability::CapabilityManager>,
     ) -> tokio::task::JoinHandle<()> {
@@ -3743,8 +3753,9 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             loop {
                 for pending in store.list_pending().await {
-                    let token = manager.grant(
+                    let token = manager.grant_for_principal_did(
                         &pending.session_id.0,
+                        runtime.bridge_principal_did(&pending.session_id.0),
                         pending.resource.clone(),
                         pending.action,
                         TokenConstraints::default(),
@@ -3765,6 +3776,7 @@ pub(crate) mod tests {
     /// pushed to `made`, so a row can check a token it made afterwards.
     #[cfg(unix)]
     pub(crate) fn grant_requests_of(
+        runtime: Arc<Runtime>,
         store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
         manager: Arc<elastos_runtime::capability::CapabilityManager>,
         sessions: Vec<String>,
@@ -3788,8 +3800,9 @@ pub(crate) mod tests {
                     {
                         continue;
                     }
-                    let token = manager.grant(
+                    let token = manager.grant_for_principal_did(
                         &pending.session_id.0,
+                        runtime.bridge_principal_did(&pending.session_id.0),
                         pending.resource.clone(),
                         pending.action,
                         TokenConstraints::default(),
@@ -3827,8 +3840,7 @@ pub(crate) mod tests {
         let [a, b] = home.agents.as_slice() else {
             panic!("two agents");
         };
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
 
         let first = home.launch(a).await.unwrap().0;
         let second = home.launch(b).await.unwrap().0;
@@ -3952,8 +3964,7 @@ pub(crate) mod tests {
         let home = ProbeLaunch::new(&["a", "b"]).await;
         let agents = home.agents.clone();
         assert_eq!(agents.len(), 2, "two agents");
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         for agent in &agents {
             let launched = home.launch(agent).await.unwrap().0;
             assert_eq!(launched.status, "starting");
@@ -4195,8 +4206,7 @@ pub(crate) mod tests {
 
         // Release both guests: each is granted its own call, and both run to
         // an end with a cause.
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let a_end = home.wait_ended(&a_launch.id).await;
         let a_ended_at = a_end.ended_at.expect("A recorded an end instant");
         assert!(
@@ -4304,6 +4314,7 @@ pub(crate) mod tests {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: format!("grant:{}", gateway::uuid_like_token()),
             session_id: format!("auth:{}", gateway::uuid_like_token()),
+            principal_did: None,
             principal_id: principal.principal_id.clone(),
             proof_binding_id: principal.proof_binding_id.clone(),
             issued_at: now,
@@ -4581,8 +4592,7 @@ pub(crate) mod tests {
             "the second agent does not launch as the first"
         );
 
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let a_end = home.wait_ended(&a_launch.id).await;
         let b_end = home.wait_ended(&b_launch.id).await;
         grants.abort();
@@ -4653,8 +4663,7 @@ pub(crate) mod tests {
         assert_eq!(entry.principal.as_deref(), Some(agent.as_str()));
 
         // End it so the Home is quiet.
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         home.wait_ended(&answer.id).await;
         grants.abort();
     }
@@ -4800,8 +4809,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let answer = home.launch(x).await.unwrap().0;
         assert_eq!(answer.status, "starting");
         let entry = home.wait_ended(&answer.id).await;
@@ -4864,6 +4872,7 @@ pub(crate) mod tests {
         home.wait_pending(&run_a.id).await;
         home.wait_pending(&run_b.id).await;
         let grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![run_a.id.clone()],
@@ -4980,6 +4989,7 @@ pub(crate) mod tests {
 
         // B completes when its own calls are granted.
         let b_grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![run_b.id.clone()],
@@ -5053,6 +5063,7 @@ pub(crate) mod tests {
         // asked for and which stays pending until A ends.
         let made = Arc::new(std::sync::Mutex::new(Vec::new()));
         let grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![run.id.clone()],
@@ -5096,7 +5107,14 @@ pub(crate) mod tests {
         for token in &made {
             assert_eq!(
                 home.capability_manager
-                    .validate(token, &run.id, token.action(), token.resource(), None)
+                    .validate_for_principal(
+                        token,
+                        &run.id,
+                        token.principal_did(),
+                        token.action(),
+                        token.resource(),
+                        None
+                    )
                     .await,
                 Err(ValidationError::TokenRevoked),
                 "a grant of A's session survives its end"
@@ -5105,6 +5123,7 @@ pub(crate) mod tests {
 
         // B finishes on its own calls, so the Home is quiet.
         let b_grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![run_b.id.clone()],
@@ -5193,6 +5212,7 @@ pub(crate) mod tests {
         let run_b = home.launch(b).await.unwrap().0;
         let made = Arc::new(std::sync::Mutex::new(Vec::new()));
         let grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![run_a.id.clone(), run_b.id.clone()],
@@ -5234,15 +5254,36 @@ pub(crate) mod tests {
             let session = token.capsule().to_string();
             let here = home
                 .capability_manager
-                .validate(token, &session, token.action(), token.resource(), None)
+                .validate_for_principal(
+                    token,
+                    &session,
+                    token.principal_did(),
+                    token.action(),
+                    token.resource(),
+                    None,
+                )
                 .await;
             assert_eq!(here, Err(ValidationError::TokenRevoked), "in this process");
             let alone = saved_alone
-                .validate(token, &session, token.action(), token.resource(), None)
+                .validate_for_principal(
+                    token,
+                    &session,
+                    token.principal_did(),
+                    token.action(),
+                    token.resource(),
+                    None,
+                )
                 .await;
             assert_eq!(alone, Ok(()), "the saved store alone lacks the revoke");
             let after = restarted
-                .validate(token, &session, token.action(), token.resource(), None)
+                .validate_for_principal(
+                    token,
+                    &session,
+                    token.principal_did(),
+                    token.action(),
+                    token.resource(),
+                    None,
+                )
                 .await;
             assert_eq!(
                 after,
@@ -5285,6 +5326,7 @@ pub(crate) mod tests {
         };
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![run.id.clone()],
@@ -5340,6 +5382,7 @@ pub(crate) mod tests {
             "the stop leaves the entry to the run's own end"
         );
         let grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![second.id.clone()],
@@ -5815,8 +5858,9 @@ pub(crate) mod tests {
         content: Vec<u8>,
     ) -> String {
         use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
-        let token = home.capability_manager.grant(
+        let token = home.capability_manager.grant_for_principal_did(
             session,
+            home.runtime.bridge_principal_did(session),
             ResourceId::new("elastos://inspect/submit_agent_plan"),
             Action::Write,
             TokenConstraints::default(),
@@ -6017,6 +6061,7 @@ pub(crate) mod tests {
 
         // The other agent completes on its own calls.
         let grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![other.id.clone()],
@@ -6289,6 +6334,7 @@ pub(crate) mod tests {
 
         // B completes on its own calls.
         let grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![run_b.id.clone()],
@@ -6406,6 +6452,7 @@ pub(crate) mod tests {
         ));
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![run.id.clone()],
@@ -6687,6 +6734,7 @@ pub(crate) mod tests {
             pending_store: home.pending_store.clone(),
             capsule_id: instance.to_string(),
             session_id: instance.to_string(),
+            principal_did: tables.principal_did,
             principal_id: Some(principal.to_string()),
             manifest_capabilities: tables.manifest_capabilities,
             data_dir: Some(home.data_dir.clone()),
@@ -6938,6 +6986,7 @@ pub(crate) mod tests {
         // A's own calls are granted as the shell would grant them; the seeded
         // ask is held, so it stays pending until A's end.
         let grants = grant_requests_of(
+            home.runtime.clone(),
             home.pending_store.clone(),
             home.capability_manager.clone(),
             vec![run.id.clone()],
@@ -6974,8 +7023,7 @@ pub(crate) mod tests {
         let [x, y] = home.agents.as_slice() else {
             panic!("two agents");
         };
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
 
         // Y's own guest writes Y's journal and notes under Y's stored root.
         let y_run = home.launch(y).await.unwrap().0;
@@ -7054,8 +7102,7 @@ pub(crate) mod tests {
         let [x] = home.agents.as_slice() else {
             panic!("one agent");
         };
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let run = home
             .launch(x)
             .await
@@ -7172,8 +7219,7 @@ pub(crate) mod tests {
         let y_before = tree_hashes(&y_dir);
 
         home.plan(x, &plan);
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let run = home.launch(x).await.unwrap().0;
         assert_eq!(run.status, "starting");
         let end = home.wait_ended(&run.id).await;
@@ -7861,6 +7907,7 @@ pub(crate) mod tests {
             pending_store: home.pending_store.clone(),
             capsule_id: "a5-s5-protected-path-companion".to_string(),
             session_id: "a5-s5-protected-path-companion".to_string(),
+            principal_did: None,
             principal_id: Some(x.clone()),
             manifest_capabilities: Vec::new(),
             data_dir: Some(home.data_dir.clone()),
@@ -7978,6 +8025,7 @@ pub(crate) mod tests {
     /// first request stays pending so A remains live throughout B's launch.
     #[cfg(unix)]
     fn grant_requests_under(
+        runtime: Arc<Runtime>,
         store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
         manager: Arc<elastos_runtime::capability::CapabilityManager>,
         roots: [String; 2],
@@ -8008,8 +8056,9 @@ pub(crate) mod tests {
                     } else {
                         pending.resource.clone()
                     };
-                    let token = manager.grant(
+                    let token = manager.grant_for_principal_did(
                         &pending.session_id.0,
+                        runtime.bridge_principal_did(&pending.session_id.0),
                         granted_resource,
                         pending.action,
                         TokenConstraints::default(),
@@ -8136,6 +8185,7 @@ pub(crate) mod tests {
             let a_before = tree_hashes(&a_dir);
 
             let grants = grant_requests_under(
+                home.runtime.clone(),
                 home.pending_store.clone(),
                 home.capability_manager.clone(),
                 [root_b.clone(), root_a.clone()],
@@ -8167,8 +8217,7 @@ pub(crate) mod tests {
             );
             assert_eq!(tree_hashes(&a_dir), a_before, "B changed A's tree");
             grants.abort();
-            let all =
-                grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+            let all = home.grant_probe_requests();
             (a_first, b_run, b_end, all)
         };
         let (a_run, (a_first, b_run, b_end, all)) = tokio::join!(a_launch, b_work);
@@ -9009,8 +9058,7 @@ pub(crate) mod tests {
         }
         let home = ProbeLaunch::new(&["a"]).await;
         let agent = home.agents.first().expect("one agent").clone();
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
 
         let run = home.launch(&agent).await.unwrap().0;
         assert_eq!(run.status, "starting");
@@ -9260,8 +9308,7 @@ pub(crate) mod tests {
         let agent = home.create_agent_for_host("c", &claim_cid);
         let root = home.root(&agent);
         assert_ne!(root, root_b, "the claim names another agent's root");
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
 
         // The claim names another agent's root; admission still binds the agent
         // the request names, so the launch is the stored agent's own.
@@ -9357,8 +9404,7 @@ pub(crate) mod tests {
                 "invoke\telastos://model/offers\telastos://model/offers\toffers_list\tread\t{body}"
             )],
         );
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let launched = home.launch_from(dir, agent).await.unwrap().0;
         assert_eq!(launched.status, "starting");
         let end = home.wait_ended(&launched.id).await;
@@ -9473,8 +9519,7 @@ pub(crate) mod tests {
         lines: &[String],
     ) -> String {
         home.plan(agent, lines);
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let launched = home.launch_from(dir, agent).await.unwrap().0;
         assert_eq!(launched.status, "starting");
         let end = home.wait_ended(&launched.id).await;
@@ -9532,8 +9577,7 @@ pub(crate) mod tests {
         );
         let launched = home.launch_from(&dir, &agent).await.unwrap().0;
         assert_eq!(launched.status, "starting");
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let end = home.wait_ended(&launched.id).await;
         grants.abort();
         assert_eq!(end.cause.as_deref(), Some("completed"));
@@ -9669,8 +9713,9 @@ pub(crate) mod tests {
             &serde_json::json!({"offer_id": "offer:fixture"}),
         )
         .unwrap();
-        let token = home.capability_manager.grant(
+        let token = home.capability_manager.grant_for_principal_did(
             session,
+            home.runtime.bridge_principal_did(session),
             ResourceId::new(&resource),
             Action::Execute,
             TokenConstraints::default(),
@@ -9747,8 +9792,7 @@ pub(crate) mod tests {
                 session_id: planted.to_string(),
             })
             .await;
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let first = home.launch_from(&dir, &agent).await.unwrap().0;
         assert_eq!(first.status, "starting");
         home.runtime
@@ -9974,8 +10018,7 @@ pub(crate) mod tests {
                 format!("send\t{offers}\t{offers}\toffers_list\tread\t{body_uri}"),
             ],
         );
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let launched = home.launch_from(&dir, &agent).await.unwrap().0;
         assert_eq!(launched.status, "starting");
         let end = home.wait_ended(&launched.id).await;
@@ -10221,7 +10264,7 @@ pub(crate) mod tests {
         .unwrap();
         crate::setup::record_install_cid(&data_dir, &dir, &dir);
 
-        let grants = grant_probe_requests(pending_store, capability_manager);
+        let grants = grant_probe_requests(runtime.clone(), pending_store, capability_manager);
         let launched = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             runtime.run_local(&dir, Vec::new()),
@@ -10365,8 +10408,7 @@ pub(crate) mod tests {
         assert!(audit["launch_id"]
             .as_str()
             .is_some_and(|id| id.starts_with("launch:")));
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let ended = home
             .wait_ended(answer["session_id"].as_str().unwrap())
             .await;
@@ -10473,8 +10515,7 @@ pub(crate) mod tests {
             &home.context,
         )
         .unwrap();
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let (status, body) = post_agent_grant(&home, agent, &grant).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -10541,8 +10582,7 @@ pub(crate) mod tests {
             1,
             "double click started only one guest"
         );
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         home.wait_ended(answer["session_id"].as_str().unwrap())
             .await;
         grants.abort();
@@ -10572,8 +10612,7 @@ pub(crate) mod tests {
             home.runtime.agent_session(&session).await.is_some(),
             "the running guest has no start record"
         );
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let ended = home.wait_ended(&session).await;
         grants.abort();
         assert_eq!(ended.cause.as_deref(), Some("completed"));
@@ -10854,8 +10893,7 @@ pub(crate) mod tests {
             )
             .await,
         );
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let grant = gateway::issue_home_agent_launch_token_with_context(
             &data_dir,
             &agent,
@@ -11426,8 +11464,9 @@ pub(crate) mod tests {
         let root = home.root(principal);
         let concrete = uri.replacen("localhost://UsersAI/self", &root, 1);
         let tables = home.runtime.bridge_tables_for_test(session);
-        let token = home.capability_manager.grant(
+        let token = home.capability_manager.grant_for_principal_did(
             session,
+            home.runtime.bridge_principal_did(session),
             ResourceId::new(&concrete),
             Action::Write,
             TokenConstraints::default(),
@@ -11456,6 +11495,7 @@ pub(crate) mod tests {
             pending_store: home.pending_store.clone(),
             capsule_id: session.to_string(),
             session_id: session.to_string(),
+            principal_did: tables.principal_did,
             principal_id: Some(principal.to_string()),
             manifest_capabilities: tables.manifest_capabilities,
             data_dir: Some(home.data_dir.clone()),
@@ -11653,8 +11693,7 @@ pub(crate) mod tests {
         assert_ne!(again.0.id, first.id);
         let (status, _) = stop_route(&home, &again.0.id, Some("user")).await;
         assert_eq!(status, StatusCode::OK);
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let beside_end = home.wait_ended(&beside.id).await;
         grants.abort();
         assert_eq!(beside_end.cause.as_deref(), Some("completed"));
@@ -11712,8 +11751,7 @@ pub(crate) mod tests {
             peer.as_bytes(),
         )
         .unwrap();
-        let grants =
-            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let grants = home.grant_probe_requests();
         let first = home.launch(x).await.expect("the first start is admitted").0;
         let ended = home.wait_ended(&first.id).await;
         assert_eq!(ended.status, "failed", "{ended:?}");

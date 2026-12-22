@@ -748,6 +748,7 @@ mod tests {
                     pending_store: pending.clone(),
                     capsule_id: capsule.to_string(),
                     session_id: capsule.to_string(),
+                    principal_did: None,
                     principal_id: principal.map(str::to_string),
                     manifest_capabilities: vec![AuthorityBound::from(
                         "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
@@ -868,6 +869,7 @@ mod tests {
                 pending_store: pending.clone(),
                 capsule_id: handle.id.0.clone(),
                 session_id: handle.id.0.clone(),
+                principal_did: None,
                 principal_id: None,
                 manifest_capabilities: vec![AuthorityBound::from(
                     "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
@@ -906,6 +908,7 @@ mod tests {
             pending_store: pending.clone(),
             capsule_id: handle.id.0.clone(),
             session_id: handle.id.0.clone(),
+            principal_did: None,
             principal_id: None,
             manifest_capabilities: vec![AuthorityBound::from(
                 "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
@@ -1048,6 +1051,7 @@ mod tests {
                     pending_store: pending.clone(),
                     capsule_id: capsule.to_string(),
                     session_id: capsule.to_string(),
+                    principal_did: None,
                     principal_id: principal.map(str::to_string),
                     manifest_capabilities: vec![AuthorityBound::from(
                         "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),

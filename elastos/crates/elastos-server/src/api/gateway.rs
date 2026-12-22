@@ -129,6 +129,7 @@ pub(crate) use gateway_inspect_actions::deny_agent_plan_request;
 pub(in crate::api) use gateway_inspect_actions::dispatch_approved_agent_plan;
 pub(crate) use gateway_inspect_actions::expire_pending_agent_plans;
 pub(crate) use gateway_inspect_actions::reconcile_lost_plan_receipts;
+#[cfg(all(test, unix))]
 pub(crate) use gateway_inspect_actions::submit_pending_agent_plan;
 #[cfg(all(test, unix))]
 pub(in crate::api) use gateway_inspect_actions::{
@@ -1990,14 +1991,19 @@ async fn landing_page() -> Html<String> {
 
 include!("gateway_models.rs");
 
-pub(in crate::api::gateway) fn load_existing_gateway_runtime_did(
-    data_dir: &std::path::Path,
-) -> Option<String> {
-    if let Some(did) = std::env::var_os(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV)
+/// This Home's identity, as Home gave it to a Runtime that it started. `None`
+/// in the process that holds the identity itself.
+pub(crate) fn identity_home_gave() -> Option<String> {
+    std::env::var_os(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV)
         .and_then(|value| value.into_string().ok())
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-    {
+}
+
+pub(in crate::api::gateway) fn load_existing_gateway_runtime_did(
+    data_dir: &std::path::Path,
+) -> Option<String> {
+    if let Some(did) = identity_home_gave() {
         return Some(did);
     }
 

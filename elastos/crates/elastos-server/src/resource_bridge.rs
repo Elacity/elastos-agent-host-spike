@@ -280,15 +280,19 @@ fn launch_response(
 /// a `String` to `BridgeContext::principal_id` (supervisor.rs and runtime.rs),
 /// and inside the witness modules' single pinned construction literals.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BridgePrincipal(String);
+pub struct BridgePrincipal(String, Option<String>);
 
 impl BridgePrincipal {
     pub(crate) fn from_grant(grant: &crate::api::gateway::VerifiedLaunchGrant) -> Self {
-        Self(grant.principal_id().to_string())
+        Self(
+            grant.principal_id().to_string(),
+            grant.principal_did().map(ToString::to_string),
+        )
     }
 
-    pub(crate) fn from_admission(admission: &crate::agent_admission::AdmissionContext) -> Self {
-        Self(admission.actor().to_string())
+    pub(crate) fn from_admission(actor: &crate::agent_admission::AdmittedActor) -> Self {
+        let (id, did) = actor.identity();
+        Self(id.to_string(), Some(did.to_string()))
     }
 
     pub(crate) fn principal_str(&self) -> &str {
@@ -309,13 +313,22 @@ impl BridgePrincipal {
         self.0 == id
     }
 
+    pub(crate) fn public_did(&self) -> Option<String> {
+        self.1.clone()
+    }
+
     pub(crate) fn into_bridge_principal_string(self) -> String {
         self.0
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn for_test_with_did(id: &str, did: &str) -> Self {
+        Self(id.into(), Some(did.into()))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(id: &str) -> Self {
-        Self(id.to_string())
+        Self(id.to_string(), None)
     }
 }
 
@@ -342,6 +355,9 @@ pub struct BridgeContext {
     pub session_id: String,
     /// Runtime principal used to resolve capsule-facing `Users/self` aliases.
     pub principal_id: Option<String>,
+    /// The public identity of whoever this app runs for. Its requests and
+    /// grants are bound to it.
+    pub principal_did: Option<String>,
     /// Manifest-declared resource ceilings for capsule-requestable authority:
     /// each a resource pattern and, for a manifest with asks, its actions.
     pub manifest_capabilities: Vec<AuthorityBound>,
@@ -397,9 +413,10 @@ pub(crate) async fn own_root_token_replay_refused_for_test(request_id: &str) -> 
     };
     token.constraints().max_uses() == Some(1)
         && manager
-            .validate(
+            .validate_for_principal(
                 &token,
                 token.capsule(),
+                token.principal_did(),
                 token.action(),
                 token.resource(),
                 None,
@@ -443,9 +460,10 @@ pub(crate) async fn own_root_token_revoked_for_test(request_id: &str) -> bool {
     };
     matches!(
         manager
-            .validate(
+            .validate_for_principal(
                 &token,
                 token.capsule(),
+                token.principal_did(),
                 token.action(),
                 token.resource(),
                 None,
@@ -1441,7 +1459,7 @@ pub(crate) async fn grant_agent_plan_capability_for_test(
     request_id: &str,
     step: &serde_json::Value,
 ) {
-    let (manager, store, capsule_id, principal_id, data_dir) = {
+    let (manager, store, capsule_id, principal_id, principal_did, data_dir) = {
         let authorities = plan_authorities().lock().unwrap();
         let held = authorities.get(request_id).unwrap();
         (
@@ -1449,6 +1467,7 @@ pub(crate) async fn grant_agent_plan_capability_for_test(
             held.context.pending_store.clone(),
             held.context.capsule_id.clone(),
             held.context.principal_id.clone(),
+            held.context.principal_did.clone(),
             held.context.data_dir.clone(),
         )
     };
@@ -1464,14 +1483,17 @@ pub(crate) async fn grant_agent_plan_capability_for_test(
     .unwrap();
     let resource = ResourceId::new(&dispatch.resource);
     let pending = store
-        .create_request(
+        .create_request_with_context(
             elastos_runtime::session::SessionId(capsule_id.clone()),
+            principal_did.clone(),
             resource.clone(),
             dispatch.required_action,
+            String::new(),
         )
         .await;
-    let token = manager.grant(
+    let token = manager.grant_for_principal_did(
         &capsule_id,
+        principal_did,
         resource,
         dispatch.required_action,
         elastos_runtime::capability::TokenConstraints::default(),
@@ -1685,10 +1707,12 @@ async fn register_one_use_grant(
 ) -> Result<String, ()> {
     let pending = ctx
         .pending_store
-        .create_request(
+        .create_request_with_context(
             elastos_runtime::session::SessionId(ctx.capsule_id.clone()),
+            ctx.principal_did.clone(),
             ResourceId::new(resource),
             action,
+            String::new(),
         )
         .await;
     let id = pending.id.as_str().to_string();
@@ -2073,11 +2097,12 @@ pub(crate) async fn revoke_abandoned_plan_grant(request_id: &str) {
 }
 
 /// The product spend of a bridge token. A dropped dispatch's grant is refused
-/// here before `validate` counts a use.
+/// here before `validate_for_principal` counts a use.
 async fn spend_invoked_capability(
     manager: &CapabilityManager,
     token: &CapabilityToken,
     caller: &str,
+    expected_principal_did: Option<&str>,
     action: Action,
     resource: &ResourceId,
 ) -> Result<(), elastos_runtime::capability::manager::ValidationError> {
@@ -2085,7 +2110,14 @@ async fn spend_invoked_capability(
         return Err(elastos_runtime::capability::manager::ValidationError::TokenRevoked);
     }
     manager
-        .validate(token, caller, action, resource, None)
+        .validate_for_principal(
+            token,
+            caller,
+            expected_principal_did,
+            action,
+            resource,
+            None,
+        )
         .await
 }
 
@@ -2098,6 +2130,7 @@ pub(crate) async fn spend_plan_grant_for_test(
         manager,
         token,
         token.capsule(),
+        token.principal_did(),
         token.action(),
         token.resource(),
     )
@@ -2278,8 +2311,9 @@ pub(crate) async fn dispatch_agent_plan_step(
         if instance_has_ended(&ctx) {
             return stopped_before_send();
         }
-        let token = ctx.capability_manager.grant(
+        let token = ctx.capability_manager.grant_for_principal_did(
             &ctx.capsule_id,
+            ctx.principal_did.clone(),
             ResourceId::new(&dispatch.resource),
             dispatch.required_action,
             elastos_runtime::capability::TokenConstraints::new(0, false, None, Some(1)),
@@ -2319,7 +2353,11 @@ pub(crate) async fn dispatch_agent_plan_step(
                 && ResourceId::new(&dispatch.resource).matches(token.resource())
                 && ctx
                     .capability_manager
-                    .can_still_validate_for_caller(token, &ctx.capsule_id)
+                    .can_still_validate_for_principal(
+                        token,
+                        &ctx.capsule_id,
+                        ctx.principal_did.as_deref(),
+                    )
                     .await
             {
                 granted = Some(token.clone());
@@ -3007,7 +3045,11 @@ async fn authorize_and_dispatch_resource_invoke(
             && !plan_grant_spend_is_refused(token.id())
             && bridge_ctx
                 .capability_manager
-                .can_still_validate_for_caller(&token, &bridge_ctx.capsule_id)
+                .can_still_validate_for_principal(
+                    &token,
+                    &bridge_ctx.capsule_id,
+                    bridge_ctx.principal_did.as_deref(),
+                )
                 .await;
         let response = match ready {
             true => serde_json::json!({"type": "resource_result", "result": {"status": "ok"}}),
@@ -3021,6 +3063,7 @@ async fn authorize_and_dispatch_resource_invoke(
         &bridge_ctx.capability_manager,
         &token,
         &bridge_ctx.capsule_id,
+        bridge_ctx.principal_did.as_deref(),
         dispatch.required_action,
         &resource_id,
     )
@@ -4577,8 +4620,9 @@ async fn handle_request_with_launch(
                         };
                     let response = match bound {
                         true => {
-                            let token = ctx.capability_manager.grant(
+                            let token = ctx.capability_manager.grant_for_principal_did(
                                 &ctx.capsule_id,
+                                ctx.principal_did.clone(),
                                 resource_id,
                                 action,
                                 elastos_runtime::capability::TokenConstraints::default(),
@@ -4620,8 +4664,9 @@ async fn handle_request_with_launch(
                             .await
                         {
                             elastos_compute::providers::LaunchRead::Granted => {
-                                let token = ctx.capability_manager.grant(
+                                let token = ctx.capability_manager.grant_for_principal_did(
                                     &ctx.capsule_id,
+                                    ctx.principal_did.clone(),
                                     resource_id,
                                     action,
                                     elastos_runtime::capability::TokenConstraints::new(
@@ -4654,11 +4699,12 @@ async fn handle_request_with_launch(
                 }
 
                 // Create a pending request — the shell decides whether to grant.
-                let pending = crate::api::handlers::capability::create_request_retiring(
+                let caller = elastos_runtime::session::SessionId(ctx.capsule_id.clone());
+                let pending = crate::api::handlers::capability::create_request_retiring_as(
                     &ctx.pending_store,
                     &ctx.capability_manager,
                     ctx.host_state.as_deref(),
-                    elastos_runtime::session::SessionId(ctx.capsule_id.clone()),
+                    (caller, ctx.principal_did.clone()),
                     resource_id.clone(),
                     action,
                     reason,
@@ -5747,6 +5793,7 @@ pub(crate) mod tests {
             ),
             capsule_id: "test-capsule".to_string(),
             session_id: "test-session".to_string(),
+            principal_did: None,
             principal_id: None,
             manifest_capabilities: any_action(vec![
                 "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
@@ -8231,8 +8278,9 @@ pub(crate) mod tests {
     }
 
     fn bridge_token(ctx: &BridgeContext, resource: &str, action: Action) -> String {
-        let token = ctx.capability_manager.grant(
+        let token = ctx.capability_manager.grant_for_principal_did(
             &ctx.capsule_id,
+            ctx.principal_did.clone(),
             ResourceId::new(resource),
             action,
             TokenConstraints::default(),
@@ -9786,7 +9834,8 @@ pub(crate) mod tests {
         use elastos_runtime::capability::pending::{GrantDuration, Settler};
         use elastos_runtime::capability::pending::{MAX_PENDING_PER_SESSION, MAX_PENDING_REQUESTS};
         use elastos_runtime::capability::TokenConstraints;
-        let ctx = bridge_context();
+        let mut ctx = bridge_context();
+        ctx.principal_did = Some("did:key:person".into());
         let (store, manager) = (ctx.pending_store.clone(), ctx.capability_manager.clone());
         let resource = ResourceId::new("localhost://Local/SharedByLocalUsersAndBots/Home/a.txt");
         for n in 0..MAX_PENDING_REQUESTS {
@@ -9832,6 +9881,8 @@ pub(crate) mod tests {
             tokio::task::yield_now().await;
         };
         let admitted = admitted.expect("the bridge admits a request once dead grants are retired");
+        let row = store.get_request(&admitted).await.unwrap();
+        assert_eq!(row.principal_did.as_deref(), Some("did:key:person"));
         store
             .deny_request_by(&admitted, "test done", Settler::Shell)
             .await
@@ -13123,6 +13174,7 @@ pub(crate) mod tests {
     ) -> (BridgeContext, Arc<CapturingProvider>) {
         let mut ctx = bridge_context();
         ctx.principal_id = Some(principal.to_string());
+        ctx.principal_did = crate::agents::agent_did_for_principal(data_dir, principal).unwrap();
         ctx.capsule_id = "component-7c1b2a4d".to_string();
         // The Runtime supplies the activation id; it is not read from the Bus
         // identity field.

@@ -213,11 +213,8 @@ pub(super) async fn signin_complete(
         )?;
         let grant: AuthSessionGrantV1 = serde_json::from_value(value)?;
         gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await?;
-        crate::auth::load_active_session_grant(
-            &home_launch_auth_data_dir(&state.data_dir),
-            &grant.session_id,
-            now_ts(),
-        )?;
+        let auth_dir = home_launch_auth_data_dir(&state.data_dir);
+        let grant = crate::principal_did::bind_active(&auth_dir, &grant.session_id)?;
         // Revocation may have won while the relay closed; token issuance checks
         // the live grant once more through the common Home launch path.
         let home_token =

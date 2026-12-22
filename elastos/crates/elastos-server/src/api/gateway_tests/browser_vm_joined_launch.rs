@@ -322,6 +322,7 @@ fn passkey_authority(data_dir: &std::path::Path, display_name: &str) -> JoinedAu
     )
     .unwrap();
     let grant = AuthSessionGrantV1 {
+        principal_did: None,
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", super::gateway_home_token::uuid_like_token()),
         session_id: format!("auth:{}", super::gateway_home_token::uuid_like_token()),
@@ -345,6 +346,7 @@ fn passkey_authority(data_dir: &std::path::Path, display_name: &str) -> JoinedAu
 fn app_token(data_dir: &std::path::Path, authority: &JoinedAuthority) -> String {
     let now = crate::auth::now_ts();
     let grant = AuthSessionGrantV1 {
+        principal_did: None,
         schema: AuthSessionGrantV1::SCHEMA.to_string(),
         grant_id: format!("grant:{}", super::gateway_home_token::uuid_like_token()),
         session_id: format!("auth:{}", super::gateway_home_token::uuid_like_token()),

@@ -2085,6 +2085,7 @@ pub(crate) fn complete_owner_recovery(
             });
         let grant = AuthSessionGrantV1 {
             schema: AuthSessionGrantV1::SCHEMA.into(),
+            principal_did: None,
             grant_id: format!("grant:{}", random_secret_hex()),
             session_id: format!("auth:{}", random_secret_hex()),
             principal_id: kit.principal_id.clone(),
@@ -2667,6 +2668,7 @@ pub(crate) fn complete_owner_enrollment_with_intent(
         )?;
         let grant = AuthSessionGrantV1 {
             schema: AuthSessionGrantV1::SCHEMA.into(),
+            principal_did: None,
             grant_id: format!("grant:{}", random_secret_hex()),
             session_id: format!("auth:{}", random_secret_hex()),
             principal_id: principal_id.clone(),
@@ -4689,6 +4691,7 @@ fn grant_passkey_session_in_state(
         };
         let grant = AuthSessionGrantV1 {
             schema: AuthSessionGrantV1::SCHEMA.into(),
+            principal_did: None,
             grant_id: format!("grant:{}", random_secret_hex()),
             session_id: format!("auth:{}", random_secret_hex()),
             principal_id: principal.principal_id,
@@ -8335,10 +8338,7 @@ fn ensure_recovered_root_reassignable_in_state(
 
 pub fn append_audit_event(data_dir: &Path, event: RuntimeAuditEventV1) -> anyhow::Result<()> {
     let event = sign_audit_event(data_dir, event)?;
-    mutate_auth_state(data_dir, |state| {
-        push_audit_event(data_dir, state, event)?;
-        Ok(())
-    })
+    mutate_auth_state(data_dir, |state| push_audit_event(data_dir, state, event))
 }
 
 pub fn append_signed_full_recovery_outcome_audit_event(
@@ -8367,8 +8367,7 @@ pub fn append_signed_full_recovery_outcome_audit_event(
             }
             anyhow::bail!("full recovery outcome audit id collision");
         }
-        push_audit_event(data_dir, state, event)?;
-        Ok(())
+        push_audit_event(data_dir, state, event)
     })
 }
 
@@ -13587,6 +13586,7 @@ pub(crate) mod tests {
             upsert_principal_for_binding(data_dir, passkey_binding(1, now, now), now).unwrap();
         let grant = AuthSessionGrantV1 {
             schema: AuthSessionGrantV1::SCHEMA.into(),
+            principal_did: None,
             grant_id: "grant:refresh".into(),
             session_id: "auth:refresh".into(),
             principal_id: principal.principal_id,
@@ -14217,6 +14217,7 @@ pub(crate) mod tests {
         .unwrap();
         let current_grant = AuthSessionGrantV1 {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
+            principal_did: None,
             grant_id: "grant:current-passkey".to_string(),
             session_id: "auth:current-passkey".to_string(),
             principal_id: current.principal_id.clone(),
@@ -14233,14 +14234,10 @@ pub(crate) mod tests {
         let protection =
             store_test_principal_root_protection_for(data_dir, &recovered_principal_id, &root);
         let replacement_grant = AuthSessionGrantV1 {
-            schema: AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:recovered-signature-test".to_string(),
             session_id: "auth:recovered-signature-test".to_string(),
             principal_id: recovered_principal_id.clone(),
-            proof_binding_id: current.proof_binding_id.clone(),
-            issued_at: updated_at,
-            expires_at: updated_at + 3_600,
-            apps: vec!["home".to_string(), "system".to_string()],
+            ..current_grant.clone()
         };
         let signed_audit_event = sign_audit_event(
             data_dir,
@@ -15326,6 +15323,7 @@ pub(crate) mod tests {
                     &data_dir,
                     AuthSessionGrantV1 {
                         schema: AuthSessionGrantV1::SCHEMA.to_string(),
+                        principal_did: None,
                         grant_id: format!("grant:{index}"),
                         session_id: format!("auth:{index}"),
                         principal_id: "person:local:test".to_string(),
@@ -18668,6 +18666,7 @@ pub(crate) mod tests {
                 .unwrap();
         let grant = AuthSessionGrantV1 {
             schema: AuthSessionGrantV1::SCHEMA.to_string(),
+            principal_did: None,
             grant_id: "grant-1".to_string(),
             session_id: "session-1".to_string(),
             principal_id: principal.principal_id.clone(),
@@ -20574,6 +20573,7 @@ pub(crate) mod tests {
         StoredAuthSession {
             grant: AuthSessionGrantV1 {
                 schema: AuthSessionGrantV1::SCHEMA.to_string(),
+                principal_did: None,
                 grant_id: format!("grant:{session_id}"),
                 session_id: session_id.to_string(),
                 principal_id: principal_id.to_string(),
