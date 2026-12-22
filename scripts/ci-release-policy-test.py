@@ -75,7 +75,7 @@ HOSTED_REDTEAM_STEP = (
 
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
-UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
+UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-elastos-agents", "test-capsules"}
 SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64"}
 # Jobs that share the nightly-managed Swatinem compile-cache namespace (the action's
 # own platform suffix keeps the ARM entry separate); macOS keeps a lockfile-hashed key.
@@ -86,7 +86,7 @@ ARM_FENCE = "musl-check-linux-arm64"
 COMPILE_CACHE_JOBS = UNIT_CACHE_JOBS | SOURCE_HOME_CACHE_JOBS | {ARM_FENCE}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
 FULL_PROOF_JOBS = {
-    "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
+    "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-elastos-agents", "test-capsules",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
     "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux", "update-hop-linux-arm64",
     "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux", "cc2-repro-macos",
@@ -108,7 +108,7 @@ POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'sch
 # Every job the required check sums up: all but itself and cancel-on-failure.
 REQUIRED_NEEDS = ("source-gate", "production-callers", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
-                  "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
+                  "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-elastos-agents", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
                   "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
                   "source-home-macos", "update-hop-linux", "update-hop-linux-arm64", "musl-check-linux", "musl-check-linux-arm64", "cc2-repro-linux",
                   "cc2-macos-paths", "cc2-repro-macos",
@@ -1679,6 +1679,36 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.assertIn(says, output)
                     self.assertNotIn(never, output)
 
+    def test_the_two_elastos_jobs_prepare_alike_and_share_no_suite(self):
+        """The suites with other features have a job of their own. Nothing else about them differs."""
+        main, agents = "test-elastos", "test-elastos-agents"
+        for key in ("runs-on", "if", "needs"):
+            self.assertEqual(field(JOBS[agents], key), field(JOBS[main], key), key)
+        self.assertEqual([field(JOBS[job], "timeout-minutes").split()[0] for job in (main, agents)], ["120", "120"])
+
+        def whole(job):
+            # Comments between steps, or above the next job, belong to no step.
+            return [re.sub(r"(?m)^(?:  |      )#[^\n]*\n", "", step).rstrip("\n") + "\n" for step in steps(job)]
+
+        def title(step):
+            return re.match(r"(?:name|uses): ([^\n]+)", step)[1]
+        first, second = whole(main), whole(agents)
+        own = ["allow confined engine tests", "cargo test with prototype-agents", "cargo test custody without product-bundle",
+               "Agent Host real guest and joined planner rows"]
+        self.assertEqual([title(step) for step in second if step not in first], own)
+        for name in own:
+            self.assertNotIn(name, [title(step) for step in first])
+        # Both prepare in the same order, and the agents job ends as the other one does.
+        self.assertEqual(second[:6], first[:6])
+        self.assertEqual([title(step) for step in second[10:]],
+                         ["report Rust compile memory after every compile", "remove the lib-test swap",
+                          "Rust compile cache statistics", "Rust compile cache holds no Actions credential"])
+        allow = second[6]
+        self.assertEqual(field(allow, "if"), "runner.environment == 'github-hosted'")
+        self.assertEqual(field(allow, "run"), "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
+        # The stock refusal is still proved once, before the main job turns the setting off.
+        self.assertEqual(sum("stock_ubuntu_apparmor_refuses_engine_start" in step for step in first + second), 1)
+
     def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
         # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
         # compile, the rustc test-elastos caps. Only x86 omits the daemon move.
@@ -2319,7 +2349,7 @@ class ReleasePolicyTests(unittest.TestCase):
                 self.assertEqual(packages, host_packages(job, release_jobs, release_row))
 
     def test_sccache_jobs_keep_registry_caches_without_target_artifacts(self):
-        for job in ("source-gate", "lint", "test-elastos", "test-capsules", ARM_FENCE):
+        for job in ("source-gate", "lint", "test-elastos", "test-elastos-agents", "test-capsules", ARM_FENCE):
             for step in steps(job):
                 if "Swatinem/rust-cache@" in step:
                     self.assertEqual(field(step, "cache-targets"), "false", job)
@@ -2658,7 +2688,7 @@ class ReleasePolicyTests(unittest.TestCase):
         validate_cache_guards(SOURCE)
         caches = [(job, step) for job in JOBS for step in steps(job)
                   if CACHE_RE.search(step)]
-        self.assertEqual(sum(job not in ("update-hop-linux-arm64", ARM_FENCE) for job, _ in caches), 37)
+        self.assertEqual(sum(job not in ("update-hop-linux-arm64", ARM_FENCE) for job, _ in caches), 39)
         self.assertEqual(sum(job == ARM_FENCE for job, _ in caches), 2)
         self.assertEqual(sum(job == "update-hop-linux-arm64" for job, _ in caches), 4)
         for event, ref, ref_type, override, cached in CASES:
@@ -3132,6 +3162,7 @@ class ReleasePolicyTests(unittest.TestCase):
         """Evaluate test-elastos runs-on: only this fork's spike/agent-host merge queue gets the Studio runner."""
         runs_on = field(JOBS["test-elastos"], "runs-on")
         self.assertEqual(runs_on, "${{ " + TEST_ELASTOS_RUNS_ON + " }}")
+        self.assertEqual(field(JOBS["test-elastos-agents"], "runs-on"), runs_on)
         studio = ["self-hosted", "linux", "arm64", "elastos-mq"]
         fork, upstream = "Elacity/elastos-agent-host-spike", "elastos/elastos-runtime"
         queue = "refs/heads/gh-readonly-queue/spike/agent-host/pr-1-abc"
@@ -3154,7 +3185,7 @@ class ReleasePolicyTests(unittest.TestCase):
         # No other job in any workflow may ask for a self-hosted runner.
         for path in WORKFLOWS:
             for job, text in jobs(path.read_text()).items():
-                if path == WORKFLOW and job == "test-elastos":
+                if path == WORKFLOW and job in ("test-elastos", "test-elastos-agents"):
                     continue
                 self.assertNotIn("elastos-mq", text, (path.name, job))
                 if path == WORKFLOW and job in LAB_MACOS_JOBS:
@@ -3332,6 +3363,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "lint": ("lint", "ubuntu-24.04"),
             # Only this fork's spike/agent-host merge queue uses the Studio runner (Sash, 7 Dec 2026).
             "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
+            "test-elastos-agents": ("test-elastos-agents", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-behaviour": ("test-behaviour", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
@@ -3414,7 +3446,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-gate": None, "production-callers": None, "fork-gate": None, "pr-substance": None, "cargo-audit": None, "core-size": None,
             "test-behaviour": "[source-gate, production-callers]",
             "engine-llama-amd64": "fork-gate", "engine-llama-arm64": "fork-gate", "lint": "fork-gate",
-            "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-capsules": "fork-gate",
+            "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-elastos-agents": "fork-gate", "test-capsules": "fork-gate",
             "custody-harness-smoke": "fork-gate", "cc2-repro-linux": "fork-gate",
             "cc2-macos-paths": None, "cc2-repro-macos": "[cc2-macos-paths, cc2-repro-linux]",
             "release-upstream-paths": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
@@ -3428,7 +3460,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-box-static": "[engine-llama-amd64, engine-llama-arm64]",
             "cancel-on-failure": None,
             "required": "[source-gate, production-callers, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
-                        "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
+                        "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-elastos-agents, test-capsules, custody-harness-smoke, release-upstream-paths, "
                         "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
                         "update-hop-linux, update-hop-linux-arm64, musl-check-linux, musl-check-linux-arm64, cc2-repro-linux, cc2-macos-paths, cc2-repro-macos, engine-box-static]",
         }
@@ -3671,6 +3703,8 @@ class ReleasePolicyTests(unittest.TestCase):
             ("fork PR whose gate failed", pr, {**mac, **assets, "source-gate": "failure", "fork-gate": "failure",
                                                **{job: "skipped" for job in FULL_PROOF_JOBS | {"lint", "lab-standin"}}}, "false", 1),
             ("a full proof skipped on an ordinary PR", pr, {**mac, **assets, "test-elastos": "skipped"}, "false", 1),
+            ("the agents half skipped on an ordinary PR", pr, {**mac, **assets, "test-elastos-agents": "skipped"}, "false", 1),
+            ("the agents half failed", pr, {**mac, **assets, "test-elastos-agents": "failure"}, "false", 1),
             ("macOS skipped after merge", push, {**mac, **assets}, "false", 1),
             ("static engine box skipped on a PR", pr, {**mac, **assets, "engine-box-static": "skipped"}, "false", 0),
             ("static engine box skipped after merge", push,
