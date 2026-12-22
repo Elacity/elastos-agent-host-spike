@@ -656,14 +656,14 @@ test("a newly opened app never shows what was painted before it", async () => {
 
     // Another app opens and has painted nothing yet.
     panel.dataset.app = "AppB";
-    refresh(true);
+    refresh({ opened: true });
     assert.ok(!texts(panel).includes("first app"));
     await settle();
 
     // The same app is closed and opened again while its old read is out.
     delete panel.dataset.app;
     panel.dataset.app = "AppB";
-    refresh(true);
+    refresh({ opened: true });
     await settle();
     assert.equal(asked.length, 3);
     asked[1](words("old document"));

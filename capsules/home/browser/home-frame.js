@@ -1056,12 +1056,22 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     const el = statusNode(root, root && root.ownerDocument, options.status);
     if (el) el.textContent = message;
   };
-  // `opened` says a person just opened this app. Nothing painted for another
-  // app stays up while it starts, and no answer asked for before counts.
-  const repoll = (opened = false) => {
+  // The last frame shown, and the revision the next read must differ from.
+  let shown = { app: "", revision: 0, authorized: undefined };
+  let after = 0;
+  // `opened`: a person just opened or closed an app, or handed it something to
+  // show. What was painted before goes at once, and no answer asked for before
+  // counts. `redraws`: the app will paint again, so the frame it still holds
+  // for what it showed before is not the answer.
+  const repoll = ({ opened = false, redraws = false } = {}) => {
     const now = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
     const last = painted.get(root);
-    if (now && last && last.app !== now) {
+    if (opened) {
+      const same = shown.app === now &&
+        (typeof shown.authorized !== "function" || shown.authorized());
+      after = redraws && same ? shown.revision : 0;
+    }
+    if (last && (opened || (now && last.app !== now))) {
       const authorized =
         typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
       paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized, options.submit, options.change);
@@ -1069,7 +1079,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     if (hidden()) return;
     if (busy) {
       again = true;
-      if (reading && (opened === true || reading.app !== now)) reading.drop();
+      if (reading && (opened || reading.app !== now)) reading.drop();
       return;
     }
     tick();
@@ -1144,7 +1154,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     let dropped = false;
     try {
       const frame = await Promise.race([
-        Promise.resolve(readFrame(controller ? controller.signal : undefined)),
+        Promise.resolve(readFrame(controller ? controller.signal : undefined, after)),
         new Promise((_, reject) => {
           reading = { app, drop() {
             dropped = true;
@@ -1158,9 +1168,11 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
         }),
       ]);
       failures = 0;
+      after = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (typeof authorized === "function" && !authorized())) return;
       paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.change);
+      if (frame && frame.revision > 0) shown = { app, revision: frame.revision, authorized };
       if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
       // Home did not fail: this page stopped asking about the app it left.

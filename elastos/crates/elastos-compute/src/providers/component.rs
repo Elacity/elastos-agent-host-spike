@@ -612,6 +612,13 @@ impl HostState {
         self.try_read_v2_frame(caller, id).ok()
     }
 
+    /// Which frame `id` shows now, without reading it. The number says only
+    /// that something was painted; reading the frame checks the caller.
+    pub fn v2_frame_revision(&self, id: &str) -> Option<u64> {
+        let frames = self.frames.lock().expect("frames");
+        frames.get(id).map(|stored| stored.revision)
+    }
+
     /// Keep the refusal cause for input to components without a Runtime registry entry.
     pub fn try_read_v2_frame(
         &self,
