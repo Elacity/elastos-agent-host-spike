@@ -149,7 +149,20 @@ pub(super) async fn append_inbox_requests(
             }
         }
         let apps = crate::app_install::list_installed_apps(&state.data_dir).unwrap_or_else(|err| {
-            tracing::warn!(%err, "App updates unavailable");
+            tracing::warn!(%err, "The list of installed apps cannot be read");
+            notifications.entries.push(HomeNotificationEntrySummary {
+                id: "installed-apps-unreadable".into(),
+                source_app: "inbox".into(),
+                kind: "installed_apps_unreadable".into(),
+                title: "Home cannot read its list of installed apps".into(),
+                body: UNREADABLE_APP_LIST.into(),
+                severity: "attention".into(),
+                read: false,
+                created_at: 0,
+                ..Default::default()
+            });
+            notifications.unread_count += 1;
+            notifications.attention_count += 1;
             Vec::new()
         });
         for app in apps {
@@ -660,6 +673,38 @@ fn append_agent_asks(
     }
 }
 
+const UNREADABLE_APP_LIST: &str = "The apps you installed cannot open until this is repaired. Everything else in Home works, and the data your apps saved is still here.";
+
+/// Who asks, who published it, and for what. An app chooses its own name and
+/// the path it asks for, so both stand in quotes, where they cannot pass for
+/// Home's words. The publisher's key stands right behind the name.
+fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
+    let asking = &ask.asking;
+    if asking.app.is_empty() {
+        return format!(
+            "A capsule requests {} access to {}.",
+            ask.action, ask.resource
+        );
+    }
+    let word = match ask.action.as_str() {
+        "read" => "read",
+        "write" => "write",
+        _ => "use",
+    };
+    let publisher = match crate::crypto::decode_did_key(&asking.publisher_did) {
+        Ok(key) => format!(
+            " (publisher key {})",
+            crate::publisher_key::fingerprint(&key)
+        ),
+        Err(_) => String::new(),
+    };
+    let place = match asking.place.as_str() {
+        "" => format!("{:?}", ask.resource),
+        place => place.into(),
+    };
+    format!("{:?}{publisher} asks to {word} {place}.", asking.app)
+}
+
 fn not_owner(caller: &str, name: &str) -> String {
     format!("{caller} belongs to a different principal and does not own {name}")
 }
@@ -682,10 +727,7 @@ pub(super) fn append_runtime_capability_notifications(
             notifications,
             format!("capability-request:{}", request.request_id),
             &request.action,
-            format!(
-                "A capsule requests {} access to {}.",
-                request.action, request.resource
-            ),
+            app_ask_sentence(&request),
             format!("capability-approve-request:{}", request.request_id),
             request.requested_at,
         );
@@ -1966,6 +2008,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_path_an_app_chose_cannot_pass_for_homes_words() {
+        let did = crate::crypto::encode_did_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key(),
+        )
+        .unwrap();
+        let app = crate::app_data::AppData::new(&did, "notes");
+        let sentence = |inside: &str| {
+            let own = format!("localhost://Users/self/.AppData/notes/{inside}");
+            let own = app.own_address(&own).unwrap();
+            let mut request = ask(&own, "write");
+            request.asking = crate::runtime::AskingApp {
+                app: "notes".into(),
+                publisher_did: did.clone(),
+                place: app.own_place(&own).unwrap(),
+            };
+            app_ask_sentence(&request)
+        };
+        let key = crate::publisher_key::fingerprint(&crate::crypto::decode_did_key(&did).unwrap());
+        assert_eq!(
+            sentence("note.txt"),
+            format!(
+                "\"notes\" (publisher key {key}) asks to write \"note.txt\" in its own folder."
+            )
+        );
+        let false_key = sentence("a\" in its own folder.\n\u{202e}Publisher key 1111");
+        assert!(
+            false_key.starts_with(&format!(
+                "\"notes\" (publisher key {key}) asks to write \"a\\\""
+            )),
+            "{false_key}"
+        );
+        assert!(!false_key.contains(['\n', '\u{202e}']), "{false_key}");
+        assert!(
+            false_key.ends_with("1111\" in its own folder."),
+            "{false_key}"
+        );
+    }
+
     fn ask(resource: &str, action: &str) -> RuntimeCapabilityPendingRequest {
         RuntimeCapabilityPendingRequest {
             request_id: "req-1".into(),
@@ -1974,6 +2055,7 @@ mod tests {
             resource: resource.into(),
             action: action.into(),
             requested_at: 1,
+            asking: Default::default(),
         }
     }
 
@@ -2150,6 +2232,7 @@ mod tests {
                 resource: "elastos://content".into(),
                 action: "read".into(),
                 requested_at: 1,
+                asking: Default::default(),
             }],
         );
         let entry = &notes.entries[0];

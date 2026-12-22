@@ -66,7 +66,13 @@ async fn runtime(data: &Path) -> Result<Arc<Runtime>> {
 fn state(data: &Path, write: bool) -> Result<()> {
     let user = &auth::load_auth_state(data)?.sessions[0].grant.principal_id;
     let root = auth::principal_localhost_root(user);
-    let uri = format!("{root}/.AppData/notes-app/state.json");
+    // Where the running app of this publisher finds it.
+    let config: toml::Table = fs::read_to_string(data.join("config.toml"))?.parse()?;
+    let did = config["trusted_publishers"][0]["did"].as_str().unwrap();
+    let written = format!("{root}/.AppData/notes-app/state.json");
+    let app = crate::app_data::AppData::new(did, "notes-app");
+    let uri = app.own_address(&written).unwrap();
+    assert_ne!(uri, written);
     let path = rooted_localhost_fs_path(data, &uri).unwrap();
     let bytes = br#"{"draft":"first note"}"#;
     if write {
@@ -495,9 +501,12 @@ async fn owner_approval_and_revocation_races() -> Result<()> {
     Ok(())
 }
 
-async fn remove(data: &Path, did: &str, delete: bool) -> Result<(u16, Value)> {
+async fn remove(data: &Path, did: &str) -> Result<(u16, Value)> {
     let grant = &auth::load_auth_state(data)?.sessions[0].grant;
-    let body = json!({"publisher_did":did,"app_name":"notes-app","delete_saved_state":delete});
+    let apps = list_installed_apps(data)?;
+    let app = apps.iter().find(|app| app.publisher_did == did);
+    let body = json!({"publisher_did":did,"app_name":"notes-app",
+        "install_number":app.map_or(0, |app| app.install_number)});
     let request = Request::post("/api/home/apps/remove")
         .header("host", "localhost")
         .header("origin", "http://localhost")
@@ -556,13 +565,19 @@ async fn removing_an_app_keeps_its_data_and_a_withdrawal() -> Result<()> {
         .grant_request(ask.id.as_str(), token.clone(), GrantDuration::Session)
         .await
         .unwrap();
+    let number = list_installed_apps(data)?[0].install_number;
     assert!(rt
-        .stop_installed_app("did:key:other", "notes-app")
+        .stop_installed_app("did:key:other", "notes-app", number)
+        .await?
+        .is_empty());
+    // A removal of an earlier installation leaves this copy alone.
+    assert!(rt
+        .stop_installed_app(did, "notes-app", number - 1)
         .await?
         .is_empty());
     assert!(caps.can_still_validate(&token).await);
     assert_eq!(
-        rt.stop_installed_app(did, "notes-app").await?,
+        rt.stop_installed_app(did, "notes-app", number).await?,
         [id.as_str()]
     );
     let row = rt.get_capsule(&id).await.unwrap();
@@ -571,18 +586,15 @@ async fn removing_an_app_keeps_its_data_and_a_withdrawal() -> Result<()> {
 
     // Home takes it off the list and keeps the owner's saved data.
     state(data, true)?;
-    let (status, body) = remove(data, did, false).await?;
+    let (status, body) = remove(data, did).await?;
     assert_eq!(
-        (status, &body["saved_state"]),
+        (status, &body["saved_data"]),
         (200, &json!("kept")),
         "{body}"
     );
     assert!(list_installed_apps(data)?.is_empty());
     state(data, false)?;
-    assert_eq!(
-        remove(data, did, false).await?.1["code"],
-        "app_not_installed"
-    );
+    assert_eq!(remove(data, did).await?.1["code"], "app_not_installed");
     // A refresh, even one already downloading, does not bring it back.
     refresh().await?;
     let sig = data.join("next.sig");
@@ -594,43 +606,30 @@ async fn removing_an_app_keeps_its_data_and_a_withdrawal() -> Result<()> {
     offer_staged_update(&rt, data, &next).await?;
     assert!(list_installed_apps(data)?.is_empty());
 
-    // Installed again, it opens with the same data. Deleting is a choice.
+    // Installed again, it opens with the same data. The removal finishes also
+    // when the caller goes away, and still keeps the data.
     install_or_update_staged_app(&rt, data, &next).await?;
     state(data, false)?;
-    let root = auth::principal_localhost_root(&user);
-    let folder =
-        |name: &str| rooted_localhost_fs_path(data, &format!("{root}/.AppData/{name}")).unwrap();
-    fs::create_dir_all(folder("ElastOS"))?;
-    fs::write(folder("ElastOS").join("mine"), b"kept")?;
-    let (status, body) = remove(data, did, true).await?;
-    assert_eq!(
-        (status, &body["saved_state"]),
-        (200, &json!("deleted")),
-        "{body}"
-    );
-    assert!(!folder("notes-app").exists());
-    assert_eq!(fs::read(folder("ElastOS").join("mine"))?, b"kept");
-
-    // The removal finishes, and deletes what was asked, when the caller leaves.
-    install_or_update_staged_app(&rt, data, &next).await?;
-    fs::create_dir_all(folder("notes-app"))?;
     tokio::select! {
         biased;
-        done = remove(data, did, true) => panic!("not interrupted: {done:?}"),
-        () = tokio::task::yield_now() => {}
+        done = remove(data, did) => panic!("not interrupted: {done:?}"),
+        () = std::future::ready(()) => {}
     }
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        while folder("notes-app").exists() || !list_installed_apps(data).unwrap().is_empty() {
+        while !list_installed_apps(data).unwrap().is_empty()
+            || !open_removals(data).unwrap().is_empty()
+        {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await?;
+    state(data, false)?;
 
     // A withdrawal outlives the removal.
     install_or_update_staged_app(&rt, data, &next).await?;
     publish_catalog_revocation(remote, &next, "Withdrawn")?;
     refresh().await?;
-    assert_eq!(remove(data, did, false).await?.0, 200);
+    assert_eq!(remove(data, did).await?.0, 200);
     let refused = install_or_update_staged_app(&rt, data, &next)
         .await
         .unwrap_err();
@@ -669,7 +668,7 @@ async fn withdrawal_during_an_install_keeps_the_working_version() -> Result<()> 
         data,
         &new.bundle_cid,
         checked,
-        crate::app_install::Request::Owner,
+        crate::app_install::Request::Owner(None),
     )
     .await
     .unwrap_err();
@@ -681,102 +680,293 @@ async fn withdrawal_during_an_install_keeps_the_working_version() -> Result<()> 
     Ok(())
 }
 
+/// A person could not tell two names apart that differ only in capital letters.
+/// The second app is not installed.
 #[tokio::test]
-async fn deleting_app_data_never_reaches_another_owner() -> Result<()> {
+async fn a_look_alike_name_is_not_installed_beside_the_first() -> Result<()> {
     let publisher = tempfile::tempdir()?;
     let home = tempfile::tempdir()?;
     let data = home.path();
-    let (rt, key, other, _) = homes(publisher.path(), data).await?;
-    let did = key.did();
+    let (rt, _key, _, _) = homes(publisher.path(), data).await?;
     let old = publish(publisher.path(), "0.1.0", false)?;
     install(data, &rt, publisher.path(), &old).await?;
-    let user = auth::load_auth_state(data)?.sessions[0]
-        .grant
-        .principal_id
-        .clone();
-    // What the install command shows before anyone approves.
-    let told = describe_staged_app(data, &old.bundle_cid)?;
-    assert!(told.starts_with("notes-app 0.1.0 "), "{told}");
-    let absent = describe_staged_app(&data.join("empty"), &old.bundle_cid);
-    assert!(absent.unwrap_err().to_string().contains("stage-bundle"));
-    let folder = |app: &str| saved_state_folder(data, &user, did, app);
-    assert!(folder("notes-app")?.ends_with(".AppData/notes-app"));
-    for name in [
-        "elastos",
-        "ElastOS",
-        "agents",
-        "localhost",
-        "library",
-        "home-gui",
-        "wallet",
-        "",
-        ".",
-        "..",
-        "a/b",
-        "a\\b",
-        "Notes",
-    ] {
-        let refused = folder(name).unwrap_err();
-        assert_eq!(refused.to_string(), SHARED_DATA, "{name}");
-    }
-    // A link in place of the folder is not followed.
-    state(data, true)?;
-    let path = folder("notes-app")?;
-    let elsewhere = data.join("elsewhere");
-    fs::rename(&path, &elsewhere)?;
-    std::os::unix::fs::symlink(&elsewhere, &path)?;
-    assert_eq!(remove(data, did, true).await?.0, 409);
-    assert!(elsewhere.join("state.json").exists());
+    let (members, mut manifest) = rt.admit_app_install(data, &old.bundle_cid).await?;
+    manifest.name = "Notes-App".into();
+    let owner = crate::app_install::Request::Owner(None);
+    let refused = install_admitted(data, &old.bundle_cid, (members, manifest), owner).await;
+    assert_eq!(refused.unwrap_err().to_string(), SAME_NAME);
     assert_eq!(list_installed_apps(data)?.len(), 1);
-    fs::remove_file(&path)?;
-    fs::rename(&elsewhere, &path)?;
-    // Another publisher's app of the same name keeps its data in that folder.
-    let mut twin = list_installed_apps(data)?.remove(0);
-    twin.publisher_did = other.did().into();
-    restore_installed_app(data, twin)?;
-    state(data, true)?;
-    let (status, body) = remove(data, did, true).await?;
-    assert_eq!(
-        (status, &body["code"]),
-        (409, &json!("saved_state_shared")),
-        "{body}"
+    Ok(())
+}
+
+/// A removal takes away the one installation it was approved for. Every install
+/// and every removal after it makes it stale, and Home ends what it began.
+#[tokio::test]
+async fn a_removal_takes_away_only_what_it_was_approved_for() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, _key, _, _) = homes(publisher.path(), data).await?;
+    let old = publish(publisher.path(), "0.1.0", false)?;
+    install(data, &rt, publisher.path(), &old).await?;
+    let cid = &old.bundle_cid;
+    let current = || -> Result<Removal> {
+        let app = list_installed_apps(data)?.remove(0);
+        Ok(Removal {
+            publisher_did: app.publisher_did,
+            app_name: app.app_name,
+            install_number: app.install_number,
+        })
+    };
+
+    // Installed again: the earlier approval cannot remove the new installation.
+    let first = current()?;
+    begin_removal(data, &first)?;
+    end_removal(data, &first)?;
+    install_or_update_staged_app(&rt, data, cid).await?;
+    let second = current()?;
+    assert_ne!(first.install_number, second.install_number);
+    let stale = begin_removal(data, &first).unwrap_err();
+    assert_eq!(stale.to_string(), APPS_CHANGED);
+    assert_eq!(list_installed_apps(data)?.len(), 1);
+
+    // Home stops right after the removal was written down. It stays open while
+    // a copy may still run, and the app is not listed again.
+    begin_removal(data, &second)?;
+    let coords = crate::runtime_control::home_runtime_coord_path(data);
+    fs::write(&coords, b"{")?;
+    assert!(crate::api::gateway::end_open_removals(data).await.is_err());
+    assert_eq!(open_removals(data)?, std::slice::from_ref(&second));
+    assert!(list_installed_apps(data)?.is_empty());
+    let _ = fs::remove_file(&coords);
+    // The next start ends it, and a second one finds nothing left to do.
+    for _ in 0..2 {
+        crate::api::gateway::end_open_removals(data).await?;
+        assert!(open_removals(data)?.is_empty());
+    }
+
+    // Two removals wait, and the first one fails. The second one still ends.
+    let list = data.join("ElastOS/System/Auth/installed-apps.json");
+    for name in ["notes-app", "tasks-app"] {
+        let mut text: Value = serde_json::from_slice(&fs::read(&list)?)?;
+        let open = json!({"publisher_did": "did:key:zA", "app_name": name, "install_number": 1});
+        let open_removals = text.as_object_mut().unwrap().entry("open_removals");
+        let waiting = open_removals.or_insert_with(|| json!([]));
+        waiting.as_array_mut().unwrap().push(open);
+        fs::write(&list, text.to_string())?;
+    }
+    let fail_next_write = |undo: Option<Vec<u8>>| {
+        let hook: crate::auth_state_files::AuthStateWriteHook = Box::new(move |path| {
+            if let Some(before) = undo {
+                fs::write(path, before)?;
+            }
+            anyhow::bail!("the disk was busy")
+        });
+        let hooks = crate::auth_state_files::AUTH_STATE_WRITE_HOOKS.get_or_init(Default::default);
+        hooks.lock().unwrap().insert(list.clone(), hook);
+    };
+    let still_open = || -> Result<Vec<String>> {
+        let open = open_removals(data)?.into_iter();
+        Ok(open.map(|removal| removal.app_name).collect())
+    };
+    // The first write fails and leaves the list as it was.
+    fail_next_write(Some(fs::read(&list)?));
+    let left = crate::api::gateway::end_open_removals(data)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        left.contains("notes-app: ") && !left.contains("tasks-app"),
+        "{left}"
     );
     assert_eq!(
-        list_installed_apps(data)?.len(),
-        2,
-        "a refusal changed the list"
+        still_open()?,
+        ["notes-app"],
+        "the second removal did not go on"
     );
-    // The same check guards the deletion itself, after the app was stopped.
-    let late = delete_saved_state_folder(data, &user, did, "notes-app").unwrap_err();
-    assert_eq!(late.to_string(), SHARED_DATA);
-    state(data, false)?;
-    // The other publisher's app was removed and its data kept. That data still
-    // is not this app's to delete, before the removal or after it.
-    let twin = take_installed_app(data, other.did(), "notes-app")?;
-    assert_eq!(remove(data, did, true).await?.0, 409);
-    let app = take_installed_app(data, did, "notes-app")?;
-    let late = delete_saved_state_folder(data, &user, did, "notes-app").unwrap_err();
-    assert_eq!(late.to_string(), SHARED_DATA);
-    state(data, false)?;
-    // Installed again while its own removal was still running: the data stays.
-    let alone = tempfile::tempdir()?;
-    let dir = alone.path();
-    fs::copy(data.join("components.json"), dir.join("components.json"))?;
-    restore_installed_app(dir, app.clone())?;
-    let own = saved_state_folder(dir, &user, did, "notes-app")?;
-    fs::create_dir_all(&own)?;
-    take_installed_app(dir, did, "notes-app")?;
-    restore_installed_app(dir, app.clone())?;
-    assert!(delete_saved_state_folder(dir, &user, did, "notes-app").is_err());
-    assert!(own.exists(), "a removal deleted the data of a new install");
-    // Once this person's copy is deleted, the next app of that name is free,
-    // for this person only.
-    take_installed_app(dir, did, "notes-app")?;
-    assert!(delete_saved_state_folder(dir, &user, did, "notes-app")?);
-    restore_installed_app(dir, twin)?;
-    saved_state_folder(dir, &user, other.did(), "notes-app")?;
-    let someone = saved_state_folder(dir, "person:local:else", other.did(), "notes-app");
-    assert_eq!(someone.unwrap_err().to_string(), SHARED_DATA);
+    crate::api::gateway::end_open_removals(data).await?;
+    assert!(still_open()?.is_empty());
+
+    // Saving the list reported an error after the list was in place. The app
+    // is off the list, so this counts as removed.
+    install_or_update_staged_app(&rt, data, cid).await?;
+    let third = current()?;
+    fail_next_write(None);
+    begin_removal(data, &third)?;
+    assert!(list_installed_apps(data)?.is_empty());
+    assert_eq!(open_removals(data)?, std::slice::from_ref(&third));
+    end_removal(data, &third)?;
+
+    // An approval to install names the list it was given for. It works once.
+    let number = list_number(data)?;
+    install_approved_app(&rt, data, cid, Some(number)).await?;
+    begin_removal(data, &current()?)?;
+    let again = install_approved_app(&rt, data, cid, Some(number)).await;
+    assert_eq!(again.unwrap_err().to_string(), APPS_CHANGED);
+    assert!(list_installed_apps(data)?.is_empty());
+    Ok(())
+}
+
+/// Two publishers can sign the very same files. Installed as the app of one,
+/// they are not taken over by the other: not when they are stored again, and
+/// not if the stored signature changed in some other way.
+#[tokio::test]
+async fn another_publisher_cannot_take_over_an_installed_app() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, key, _, _) = homes(publisher.path(), data).await?;
+    let old = publish(publisher.path(), "0.1.0", false)?;
+    install(data, &rt, publisher.path(), &old).await?;
+    let (cid, files) = (&old.bundle_cid, publisher.path().join("0.1.0"));
+    // This Home's own key is approved here, and signs the same files.
+    let sig = data.join("other.sig.json");
+    let signed = crate::publisher_key::sign_bundle(data, &files, Some(&sig))?;
+    assert_eq!(&signed.cid, cid);
+    assert_ne!(signed.signer_did, key.did());
+    let refused = stage_bundle(&rt, data, &files, &sig).await.unwrap_err();
+    assert_eq!(refused, BundleRefusal::InstalledFromAnotherPublisher);
+    let user = || Some(BridgePrincipal::for_test("person:local:notes"));
+    let (running, accepted) = rt.start_resident_by_bundle(data, cid, user()).await?;
+    assert_eq!(accepted.signer_did, key.did());
+    rt.stop_capsule_by_id(running.id.as_str()).await?;
+
+    let stored = crate::bundle_admission::bundle_signature_path(data, &cid.parse()?);
+    let first = fs::read(&stored)?;
+    fs::write(&stored, fs::read(&sig)?)?;
+    let refused = rt.start_resident_by_bundle(data, cid, user()).await;
+    assert_eq!(
+        refused.unwrap_err(),
+        BundleRefusal::InstalledFromAnotherPublisher
+    );
+    fs::write(&stored, first)?;
+
+    // Once the app is removed, the files are free for the other publisher.
+    let app = list_installed_apps(data)?.remove(0);
+    let removal = Removal {
+        publisher_did: app.publisher_did,
+        app_name: app.app_name,
+        install_number: app.install_number,
+    };
+    begin_removal(data, &removal)?;
+    end_removal(data, &removal)?;
+    let staged = stage_bundle(&rt, data, &files, &sig).await?;
+    assert_eq!(staged.signer_did, signed.signer_did);
+    Ok(())
+}
+
+/// A list from an earlier test version is read. One that cannot be read leaves
+/// Home working, and Inbox says what is wrong.
+#[tokio::test]
+async fn an_older_list_is_read_and_a_broken_one_is_told() -> Result<()> {
+    let publisher = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let data = home.path();
+    let (rt, _key, _, _) = homes(publisher.path(), data).await?;
+    let old = publish(publisher.path(), "0.1.0", false)?;
+    install(data, &rt, publisher.path(), &old).await?;
+    let list = data.join("ElastOS/System/Auth/installed-apps.json");
+    let mut text: Value = serde_json::from_slice(&fs::read(&list)?)?;
+    text["kept_data"] = json!([{"publisher_did": "did:key:zA", "app_name": "notes-app"}]);
+    text["kept_data_incomplete"] = json!(false);
+    fs::write(&list, text.to_string())?;
+    let app = list_installed_apps(data)?.remove(0);
+    assert_eq!(app.active_cid, old.bundle_cid);
+    let grant = auth::load_auth_state(data)?.sessions.remove(0).grant;
+    let cards = async || {
+        let binding = Some(grant.proof_binding_id.as_str());
+        let human = auth::PrincipalKind::Human;
+        inbox_request_entries_for_test(data, &grant.principal_id, binding, human).await
+    };
+    let told = |cards: &[(String, String, String)]| {
+        cards
+            .iter()
+            .any(|(id, _, _)| id == "installed-apps-unreadable")
+    };
+    assert!(!told(&cards().await));
+    fs::write(&list, "{")?;
+    assert!(list_installed_apps(data).is_err());
+    assert!(told(&cards().await));
+    Ok(())
+}
+
+/// A start from the folder of a staged bundle is the start of that app: the
+/// installed list decides, and Home knows whose app it is.
+#[tokio::test]
+async fn a_start_from_the_staged_folder_is_held_like_any_other() -> Result<()> {
+    use elastos_runtime::signature::{hash_content, sign_capsule};
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let rt = runtime(dir).await?;
+    let key = open_publisher_key(dir)?;
+    // A folder start asks for a signature inside the manifest. Somebody else
+    // gave that one here. The app is its publisher's all the same.
+    let signer = crate::bundle_admission::tests::key(143);
+    let keys = [key.signing_key(), &signer].map(|k| hex::encode(k.verifying_key().to_bytes()));
+    rt.configure_capsule_admission(dir, &keys, false).await?;
+    let stage = async |version: &str, inside: bool| -> Result<String> {
+        publish(dir, version, false)?;
+        let folder = dir.join(version);
+        if inside {
+            let path = folder.join("capsule.json");
+            let mut app: elastos_common::CapsuleManifest =
+                serde_json::from_slice(&fs::read(&path)?)?;
+            let wasm = fs::read(folder.join("app.component.wasm"))?;
+            app.window_policy = Some(elastos_common::CapsuleWindowPolicy::Single);
+            sign_capsule(&signer, &mut app, &hash_content(&wasm))?;
+            fs::write(path, serde_json::to_vec(&app)?)?;
+        }
+        let sig = dir.join("slot.sig.json");
+        crate::publisher_key::sign_bundle(dir, &folder, Some(&sig))?;
+        let staged = stage_bundle(&rt, dir, &folder, &sig).await?;
+        Ok(staged.cid)
+    };
+    let start = async |cid: &str| {
+        let slot = dir.join("capsules/by-cid").join(cid);
+        let who = Some(BridgePrincipal::for_test("person:local:notes"));
+        rt.start_local_with_signer(&slot, vec![], who, None, None)
+            .await
+    };
+    let first = stage("0.1.0", true).await?;
+    let (handle, _) = start(&first).await?;
+    let asking = rt.asking_app(handle.id.as_str(), "elastos://x/y").await;
+    assert_eq!(asking.publisher_did, key.did());
+    assert_eq!(asking.app, "notes-app");
+    wait_capsule_running(&rt, handle.id.as_str()).await;
+
+    // This app has one window, so a second start joins the running copy.
+    assert_eq!(start(&first).await?.0.id, handle.id);
+
+    // The very same files, signed by another publisher, are another app.
+    let sig = dir.join("other.sig.json");
+    fs::write(
+        &sig,
+        crate::bundle_admission::tests::signed(&first, &signer),
+    )?;
+    let staged = stage_bundle(&rt, dir, &dir.join("0.1.0"), &sig).await?;
+    assert_eq!(staged.cid, first);
+    let (stranger, _) = start(&first).await?;
+    assert_ne!(stranger.id, handle.id);
+    let asking = rt.asking_app(stranger.id.as_str(), "elastos://x/y").await;
+    assert_ne!(asking.publisher_did, key.did());
+    wait_capsule_running(&rt, stranger.id.as_str()).await;
+    assert_eq!(start(&first).await?.0.id, stranger.id);
+
+    // Other files of the same publisher do not join either.
+    let newer = stage("0.1.6", true).await?;
+    let (newer_copy, _) = start(&newer).await?;
+    assert_ne!(newer_copy.id, handle.id);
+    assert_ne!(newer_copy.id, stranger.id);
+    wait_capsule_running(&rt, newer_copy.id.as_str()).await;
+
+    // The list decides before a running copy is looked for. This one still
+    // runs, but another version is installed by now.
+    let second = stage("0.2.0", false).await?;
+    install_or_update_staged_app(&rt, dir, &second).await?;
+    let still = rt.get_capsule(newer_copy.id.as_str()).await.unwrap();
+    assert!(still.ended_at.is_none(), "the copy to join is gone");
+    let refused = start(&newer).await.unwrap_err().to_string();
+    assert!(refused.contains("bundle_not_active_version"), "{refused}");
     Ok(())
 }
 

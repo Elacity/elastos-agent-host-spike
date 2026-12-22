@@ -3863,6 +3863,48 @@ fn page_manifest(name: &str, pins: &[(&str, &str)]) -> serde_json::Value {
     page
 }
 
+/// A program that runs under content keeps to the folder of its own publisher.
+/// The content's publisher only names the program. If that decided the folder,
+/// it could choose whose saved data a program of another publisher gets.
+#[tokio::test]
+async fn a_program_under_content_is_its_own_publishers_app() {
+    let (of_content, of_page, of_core) = (key(80), key(81), key(82));
+    let home = Home::trusting(&[&of_content, &of_page, &of_core]).await;
+    let picture = b"not code: the bytes of a picture".to_vec();
+    let asks = serde_json::json!([
+        {"resource": "localhost://Users/self/.AppData/core/*", "actions": ["read"]}
+    ]);
+    let core = manifest_with("core", "asks", asks);
+    let core = home
+        .staged("core", &core, &calling_component(), &of_core)
+        .await;
+    let page = page_manifest("page", &[("core", &core)]).to_string();
+    let page = home.staged("page", &page, &picture, &of_page).await;
+    let content = content_manifest("pictures", &[("page", &page)]).to_string();
+    let content = home
+        .staged("pictures", &content, &picture, &of_content)
+        .await;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (apps, runtime) = (seen.clone(), Arc::downgrade(&home.runtime));
+    home.runtime
+        .set_bridge_hostcall(Arc::new(move |_line, capsule_id, _principal| {
+            let app = runtime
+                .upgrade()
+                .and_then(|it| it.bundle_app_of(capsule_id));
+            apps.lock().unwrap().push((capsule_id.to_string(), app));
+            Err("seen".to_string())
+        }));
+    let own = crate::app_data::AppData::new(&did(&of_core.verifying_key()), "core");
+    // Opened under the content, and started by its own CID.
+    for asked in [&content, &core] {
+        home.run(asked, Some(PERSON)).await.unwrap_err();
+        let (id, app) = seen.lock().unwrap().pop().expect("the program called");
+        assert_eq!(app.as_ref(), Some(&own), "{asked}");
+        assert!(home.runtime.bundle_app_of(&id).is_none(), "left after");
+    }
+}
+
 /// K-launch. Content named by its CID starts its viewer's one program. The
 /// content pins a page, the page pins a program, its core; each is staged
 /// under a publisher of its own and walked once, in that order; the core is
@@ -14472,7 +14514,8 @@ async fn app_update_that_cannot_start_keeps_the_working_version() -> anyhow::Res
 #[cfg(unix)]
 #[tokio::test]
 async fn a_slow_start_gives_way_to_an_update_and_a_removal() -> anyhow::Result<()> {
-    use crate::app_install::{install_or_update_staged_app, take_installed_app};
+    use crate::app_install::Removal;
+    use crate::app_install::{begin_removal, install_or_update_staged_app, list_installed_apps};
     let publisher = key(164);
     let home = Home::trusting(&[&publisher]).await;
     let data = home.data();
@@ -14502,7 +14545,13 @@ async fn a_slow_start_gives_way_to_an_update_and_a_removal() -> anyhow::Result<(
         })
         .await?;
         if removed {
-            take_installed_app(&data, &did, "notes-app")?;
+            let app = list_installed_apps(&data)?.remove(0);
+            let removal = Removal {
+                publisher_did: app.publisher_did,
+                app_name: app.app_name,
+                install_number: app.install_number,
+            };
+            begin_removal(&data, &removal)?;
         } else {
             install_or_update_staged_app(&home.runtime, &data, &new).await?;
         }

@@ -8,7 +8,10 @@ pub async fn install(cid: &str) -> anyhow::Result<()> {
     let dir = elastos_server::sources::default_data_dir();
     // Say what the app wants before anyone approves.
     eprintln!("{}", app_install::describe_staged_app(&dir, cid)?);
-    let change = AppChange::Install { cid: cid.into() };
+    let change = AppChange::Install {
+        cid: cid.into(),
+        number: app_install::list_number(&dir)?,
+    };
     let (status, answer) = ask_home("install", change).await?;
     if answer["code"] == "app_update_pending" {
         println!("This version asks for more. Review it in Inbox. The version you have stays.");
@@ -17,11 +20,7 @@ pub async fn install(cid: &str) -> anyhow::Result<()> {
     finish(status, &answer)
 }
 
-pub async fn remove(
-    name: &str,
-    publisher: Option<String>,
-    delete_saved_data: bool,
-) -> anyhow::Result<()> {
+pub async fn remove(name: &str, publisher: Option<String>) -> anyhow::Result<()> {
     let dir = elastos_server::sources::default_data_dir();
     let mut found: Vec<_> = app_install::list_installed_apps(&dir)?
         .into_iter()
@@ -40,7 +39,7 @@ pub async fn remove(
     let change = AppChange::Remove {
         publisher_did: app.publisher_did,
         app_name: app.app_name,
-        delete_saved_state: delete_saved_data,
+        install_number: app.install_number,
     };
     let (status, answer) = ask_home("remove", change).await?;
     finish(status, &answer)
@@ -54,6 +53,9 @@ fn finish(status: u16, answer: &Value) -> anyhow::Result<()> {
             .as_str()
             .unwrap_or("Check the approval in Home.")
     );
+    if let Some(message) = answer["message"].as_str() {
+        eprintln!("{message}");
+    }
     println!("{answer}");
     Ok(())
 }

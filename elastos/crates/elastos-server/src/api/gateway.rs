@@ -205,6 +205,8 @@ pub(crate) use gateway_creator_recovery::{
 use gateway_custody::*;
 use gateway_esp::*;
 use gateway_home_external_link::*;
+#[cfg(test)]
+pub(crate) use gateway_home_runtime::end_open_removals;
 pub(crate) use gateway_home_runtime::is_wallet_connector_capsule_id;
 pub use gateway_home_runtime::record_home_revocations;
 use gateway_home_runtime::*;
@@ -299,7 +301,7 @@ pub use gateway_home_cli_mint::{run_exported_home_cli_launch_grant, AppChange};
 /// Ask the running Home for a grant that covers this one change.
 #[cfg(unix)]
 pub async fn request_app_change_grant(url: &str, change: &AppChange) -> anyhow::Result<String> {
-    Ok(gateway_home_cli_mint::request_app_change_grant(url, change).await?)
+    gateway_home_cli_mint::request_app_change_grant(url, change).await
 }
 
 #[cfg(unix)]
@@ -925,6 +927,9 @@ async fn refresh_home_catalog(
 #[serde(deny_unknown_fields)]
 struct AppInstallRequest {
     cid: String,
+    /// The number of the list the owner approved this for.
+    #[serde(default)]
+    number: Option<u64>,
 }
 
 async fn install_home_app(
@@ -933,16 +938,17 @@ async fn install_home_app(
     Json(request): Json<AppInstallRequest>,
 ) -> Response {
     use crate::app_install;
-    let change = AppChange::Install {
+    let change = request.number.map(|number| AppChange::Install {
         cid: request.cid.clone(),
-    };
-    if change.owner(&state.data_dir, &headers).is_err() {
+        number,
+    });
+    if AppChange::owner(change.as_ref(), &state.data_dir, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
     let result = async {
         let runtime = app_admission_runtime(&dir).await?;
-        app_install::install_or_update_staged_app(&runtime, &dir, &request.cid).await
+        app_install::install_approved_app(&runtime, &dir, &request.cid, request.number).await
     }
     .await;
     match result {
@@ -956,7 +962,24 @@ async fn install_home_app(
         )
             .into_response(),
         Ok(record) => Json(record).into_response(),
+        Err(error) if error.to_string() == app_install::APPS_CHANGED => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "app_changed",
+                "error": "Your apps changed since you asked. Ask again."
+            })),
+        )
+            .into_response(),
+        Err(error) if error.to_string() == app_install::SAME_NAME => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "code": "app_name_taken",
+                "error": app_install::SAME_NAME
+            })),
+        )
+            .into_response(),
         Err(error) => {
+            tracing::warn!(%error, cid = %request.cid, "Home did not install the app");
             let reason = error
                 .downcast_ref::<crate::bundle_admission::BundleRefusal>()
                 .map_or("App update refused", |e| e.code());
@@ -974,8 +997,8 @@ async fn install_home_app(
 struct AppRemoveRequest {
     publisher_did: String,
     app_name: String,
-    #[serde(default)]
-    delete_saved_state: bool,
+    /// The installation the owner means. A newer one is left alone.
+    install_number: u64,
 }
 
 async fn remove_home_app(
@@ -983,65 +1006,64 @@ async fn remove_home_app(
     headers: HeaderMap,
     Json(app): Json<AppRemoveRequest>,
 ) -> Response {
+    use crate::app_install::{Removal, APPS_CHANGED, NOT_INSTALLED};
     let change = AppChange::Remove {
         publisher_did: app.publisher_did.clone(),
         app_name: app.app_name.clone(),
-        delete_saved_state: app.delete_saved_state,
+        install_number: app.install_number,
     };
-    let Ok(owner) = change.owner(&state.data_dir, &headers) else {
+    if AppChange::owner(Some(&change), &state.data_dir, &headers).is_err() {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    let name = app.app_name.clone();
+    let removal = Removal {
+        publisher_did: app.publisher_did,
+        app_name: app.app_name,
+        install_number: app.install_number,
     };
-    let (name, delete_saved_state) = (app.app_name.clone(), app.delete_saved_state);
     // The task finishes the removal even when the caller goes away.
     let removed = tokio::spawn(async move {
-        gateway_home_runtime::remove_home_app(
-            &state.data_dir,
-            owner.principal_id(),
-            &app.publisher_did,
-            &app.app_name,
-            app.delete_saved_state,
-        )
-        .await
+        gateway_home_runtime::remove_home_app(&state.data_dir, removal).await
     })
     .await
     .unwrap_or_else(|error| Err(error.into()));
+    let refuse = |status: StatusCode, code: &str, error: &str| {
+        (
+            status,
+            Json(serde_json::json!({"code": code, "error": error})),
+        )
+            .into_response()
+    };
     match removed {
-        Ok((record, deleted)) => {
-            let saved = match (delete_saved_state, deleted) {
-                (_, true) => "deleted",
-                (true, false) => "none",
-                (false, false) => "kept",
-            };
-            Json(serde_json::json!({"removed": record.active_cid, "saved_state": saved}))
+        Ok(ended) => {
+            let running = "A copy of it may still run. Home stops it when it starts next. ";
+            let message = format!(
+                "The app is removed. {}Your saved data stays on this computer. Installing the app again brings it back.",
+                if ended { "" } else { running }
+            );
+            Json(serde_json::json!({"removed": name, "saved_data": "kept", "message": message}))
                 .into_response()
         }
-        Err(error) if error.to_string() == crate::app_install::SHARED_DATA => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "code": "saved_state_shared",
-                "error": "Home cannot delete this app's data alone. Remove the app and keep its data."
-            })),
-        )
-            .into_response(),
-        Err(error) if error.to_string() == crate::app_install::NOT_INSTALLED => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "code": "app_not_installed",
-                "error": "This app is not installed."
-            })),
-        )
-            .into_response(),
-        Err(error) => {
-            tracing::warn!(%error, app = %name, "App removal did not finish");
-            (
+        Err(error) => match error.to_string().as_str() {
+            NOT_INSTALLED => refuse(
+                StatusCode::NOT_FOUND,
+                "app_not_installed",
+                "This app is not installed.",
+            ),
+            APPS_CHANGED => refuse(
                 StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "code": "app_not_removed",
-                    "error": "The app was not removed. Close it and try again."
-                })),
-            )
-                .into_response()
-        }
+                "app_changed",
+                "This app was installed again since you asked. Look at it and ask again.",
+            ),
+            _ => {
+                tracing::warn!(%error, app = %name, "App removal did not finish");
+                refuse(
+                    StatusCode::CONFLICT,
+                    "app_not_removed",
+                    "The app was not removed. Close it and try again.",
+                )
+            }
+        },
     }
 }
 

@@ -125,11 +125,15 @@ pub(super) struct RequestBody {
 pub enum AppChange {
     Install {
         cid: String,
+        /// The list of installed apps this is approved for. Any change to it
+        /// ends the approval, so it works once.
+        number: u64,
     },
     Remove {
         publisher_did: String,
         app_name: String,
-        delete_saved_state: bool,
+        /// The one installation this is approved for.
+        install_number: u64,
     },
 }
 
@@ -142,33 +146,37 @@ impl AppChange {
     /// What the owner reads before approving. Home says it, not the terminal.
     fn summary(&self, data_dir: &Path) -> anyhow::Result<String> {
         Ok(match self {
-            Self::Install { cid } => {
+            Self::Install { cid, .. } => {
                 let app = crate::app_install::staged_app(data_dir, cid)?;
                 format!("Install {} {}.", app.name, app.version)
             }
             Self::Remove {
+                publisher_did,
                 app_name,
-                delete_saved_state,
                 ..
             } => {
-                let name = app_name.escape_debug();
-                let data = match delete_saved_state {
-                    true => "delete your saved data in it",
-                    false => "keep its saved data",
-                };
-                format!("Remove {name} and {data}.")
+                let mut name = app_name.escape_debug().to_string();
+                let apps = crate::app_install::list_installed_apps(data_dir)?;
+                if apps.iter().filter(|app| app.app_name == *app_name).count() > 1 {
+                    let key = crate::crypto::decode_did_key(publisher_did)?;
+                    let key = crate::publisher_key::fingerprint(&key);
+                    name.push_str(&format!(" from the publisher with the key {key}"));
+                }
+                format!("Remove {name} and keep its saved data.")
             }
         })
     }
 
     /// The owner on Home's own page, or a grant the owner approved for this.
     pub(super) fn owner(
-        &self,
+        change: Option<&Self>,
         data_dir: &Path,
         headers: &HeaderMap,
     ) -> anyhow::Result<HomeLaunchTokenContext> {
         if gateway_home_token::from_terminal(headers) {
-            let change = self.resource()?;
+            let change = change
+                .ok_or_else(|| anyhow::anyhow!(MISMATCH))?
+                .resource()?;
             return gateway_home_token::require_app_change_grant(data_dir, headers, Some(&change));
         }
         home_admin_context(data_dir, headers)
@@ -377,6 +385,16 @@ fn create_request(data_dir: &Path, input: RequestBody) -> anyhow::Result<Request
     }
     valid_secret(&input.requester_secret)?;
     let change = input.change;
+    // Reading an app takes work, so a full table refuses before that.
+    if mint_table()?.records.len() >= CAPACITY {
+        let now = now_ts();
+        mint_table()?
+            .records
+            .retain(|_, record| now < record.expires_at);
+        if mint_table()?.records.len() >= CAPACITY {
+            anyhow::bail!(CAPACITY_ERROR);
+        }
+    }
     let summary = change.as_ref().map(|change| change.summary(data_dir));
     let summary = summary.transpose()?;
     let mut table = mint_table()?;
@@ -1538,21 +1556,24 @@ pub async fn request_and_wait_for_exported_home_cli_grant(
 }
 
 /// A grant for one change to Home's apps, once the owner approved it.
-pub async fn request_app_change_grant(
-    api_url: &str,
-    change: &AppChange,
-) -> Result<String, CliMintWaitError> {
+#[cfg(unix)]
+pub async fn request_app_change_grant(api_url: &str, change: &AppChange) -> anyhow::Result<String> {
     let mut stderr = std::io::stderr();
     let (change, none) = (Some(change), |_| async {});
-    request_and_wait(
+    let answer = request_and_wait(
         api_url,
         change,
         WAIT_POLL,
         CLIENT_TIMEOUT,
         &mut stderr,
         none,
-    )
-    .await
+    );
+    answer.await.map_err(|error| match error.kind {
+        WaitKind::Cancelled | WaitKind::Refused => {
+            anyhow::anyhow!("This was not approved in Home. Nothing changed.")
+        }
+        _ => error.into(),
+    })
 }
 
 pub fn write_cli_launch_token_command(

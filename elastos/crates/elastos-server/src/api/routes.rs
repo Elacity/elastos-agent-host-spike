@@ -158,6 +158,7 @@ pub(crate) async fn enforce_revocations(
 pub(crate) struct StopAppRequest {
     pub(crate) publisher_did: String,
     pub(crate) app_name: String,
+    pub(crate) install_number: u64,
 }
 
 /// Home stops every running copy of an app it is removing.
@@ -166,7 +167,7 @@ pub(crate) async fn stop_app(
     Json(app): Json<StopAppRequest>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
     runtime
-        .stop_installed_app(&app.publisher_did, &app.app_name)
+        .stop_installed_app(&app.publisher_did, &app.app_name, app.install_number)
         .await
         .map(Json)
         .map_err(|error| {
@@ -3586,7 +3587,7 @@ pub(crate) mod tests {
             use elastos_runtime::session::Session;
             let state = self.capability_state();
             let shell = Extension(Session::new_shell("shell-vm".to_string()));
-            let body = list_pending(State(state), shell).await;
+            let body = list_pending(State(state), shell, None).await;
             serde_json::to_value(body.0).unwrap()["requests"]
                 .as_array()
                 .expect("the pending view is an array")

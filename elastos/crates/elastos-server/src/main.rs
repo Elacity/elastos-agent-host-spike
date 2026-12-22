@@ -773,10 +773,6 @@ enum CapsuleSubcommand {
         /// Its publisher, when two installed apps have the same name
         #[arg(long)]
         publisher: Option<String>,
-
-        /// Delete your saved data in this app too
-        #[arg(long)]
-        delete_saved_data: bool,
     },
 }
 
@@ -1897,11 +1893,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
             }
             Some(CapsuleSubcommand::Install { cid }) => app_cmd::install(&cid).await?,
-            Some(CapsuleSubcommand::Remove {
-                name,
-                publisher,
-                delete_saved_data,
-            }) => app_cmd::remove(&name, publisher, delete_saved_data).await?,
+            Some(CapsuleSubcommand::Remove { name, publisher }) => {
+                app_cmd::remove(&name, publisher).await?
+            }
             None => {
                 let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
                 return capsule_cmd::run_capsule(name, config, lifecycle, interactive).await;

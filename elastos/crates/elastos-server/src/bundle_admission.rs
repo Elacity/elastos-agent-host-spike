@@ -140,8 +140,12 @@ pub enum BundleRefusal {
     /// The bundle staged under a pin is called something else than the
     /// requirement that pins it. The text is the name the bundle carries.
     RequirementMismatch(String),
+    /// The very same files are installed as another publisher's app.
+    InstalledFromAnotherPublisher,
     /// An ask covers a whole scheme. The text is the ask's resource.
     AskTooWide(String),
+    /// An app asks for the saved data of another app. The text is the ask.
+    AsksForAnotherAppsData(String),
     /// A content manifest holds a field that passive content does not. The
     /// text is the field's key.
     ContentNotPassive(String),
@@ -204,6 +208,10 @@ impl BundleRefusal {
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
             BundleRefusal::AskTooWide(_) => "bundle_ask_too_wide",
+            BundleRefusal::AsksForAnotherAppsData(_) => "bundle_asks_for_another_apps_data",
+            BundleRefusal::InstalledFromAnotherPublisher => {
+                "bundle_installed_from_another_publisher"
+            }
             BundleRefusal::ContentNotPassive(_) => "bundle_content_not_passive",
             BundleRefusal::ContentRequiresInvalid(_) => "bundle_content_requires_invalid",
             BundleRefusal::ViewerCoreInvalid(_) => "bundle_viewer_core_invalid",
@@ -273,6 +281,15 @@ impl fmt::Display for BundleRefusal {
                     f,
                     "{code}: the bundle staged under the pin is called {found:?}"
                 )
+            }
+            BundleRefusal::InstalledFromAnotherPublisher => {
+                write!(
+                    f,
+                    "{code}: These files are installed from another publisher. Remove that app first. Its saved data stays."
+                )
+            }
+            BundleRefusal::AsksForAnotherAppsData(resource) => {
+                write!(f, "{code}: {resource:?} is not this app's own folder")
             }
             BundleRefusal::AskTooWide(resource) => {
                 write!(f, "{code}: the ask for {resource:?} covers a whole scheme")
@@ -2613,6 +2630,17 @@ pub fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Er
     serde_json::from_value(unpinned)
 }
 
+const APP_NAME_RULE: &str = "an app's name may hold only letters, digits, dots, dashes and \
+     underscores, starts with a letter or digit, and is at most 64 characters long";
+
+pub(crate) fn plain_app_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// Decide, from the walked bytes alone, whether a start by CID takes this
 /// bundle's manifest. The order: every key as written is on
 /// [`BUNDLE_MANIFEST_KEYS`] or the provider-only extension, before typed parsing; the
@@ -2688,6 +2716,10 @@ fn admit_bundle_manifest_in(
         ));
     }
     manifest.validate().map_err(invalid)?;
+    // Home puts an app's name into its own sentences, and people choose by it.
+    if manifest.role == CapsuleRole::App && !plain_app_name(&manifest.name) {
+        return Err(invalid(APP_NAME_RULE.into()));
+    }
     // An ask names something under its scheme. One that, read as the bridge
     // reads a pattern, covers two different names directly under the scheme
     // covers the scheme: that is no ceiling, and this start refuses it. (A
@@ -3208,6 +3240,60 @@ pub(crate) mod tests {
         std::fs::write(folder.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
         std::fs::write(folder.path().join("demo.wasm"), b"demo").unwrap();
         folder
+    }
+
+    /// Home puts an app's name into its own sentences, so a name is one plain
+    /// word. Every app of the release keeps to it.
+    #[test]
+    fn an_apps_name_is_one_plain_word() {
+        let admit = |name: &str| {
+            let folder = ns1_folder(None, "elastos://demo/read");
+            let path = folder.path().join(MANIFEST_FILE);
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["name"] = name.into();
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            admit_bundle_manifest(
+                &walk_folder(folder.path(), BUNDLE_WALK_BUDGET)
+                    .unwrap()
+                    .bundle,
+            )
+        };
+        let longest = "a".repeat(64);
+        for name in ["a", "7up", "notes-app", "Notes.2_x", &longest] {
+            assert_eq!(admit(name).unwrap().manifest.name, name);
+        }
+        let too_long = "a".repeat(65);
+        for name in [
+            "-notes",
+            ".notes",
+            "_notes",
+            " notes",
+            "notes ",
+            "my notes",
+            "notes\n",
+            "notes/app",
+            "n\u{f6}tes",
+            "notes\" (publisher key 1111)",
+            &too_long,
+        ] {
+            let refused = admit(name).unwrap_err().to_string();
+            assert!(refused.contains(APP_NAME_RULE), "{name:?}: {refused}");
+        }
+        let capsules = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules");
+        let mut apps = 0;
+        for entry in std::fs::read_dir(capsules).unwrap() {
+            let Ok(bytes) = std::fs::read(entry.unwrap().path().join(MANIFEST_FILE)) else {
+                continue;
+            };
+            let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if manifest["role"] == "app" {
+                let name = manifest["name"].as_str().unwrap();
+                assert!(plain_app_name(name), "{name}");
+                apps += 1;
+            }
+        }
+        assert!(apps > 10, "only {apps} apps were read");
     }
 
     fn ns1_admit(provides: Option<&str>, ask: &str) -> Result<AdmittedBundle, BundleRefusal> {

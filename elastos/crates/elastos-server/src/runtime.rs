@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 use crate::access_gate::{AccessDenial, AccessGate, AccessGrant, AccessQuery};
@@ -542,6 +542,16 @@ pub(crate) enum LaunchInput {
     Selector(LaunchSelector),
 }
 
+/// The running apps that came as signed bundles, by capsule id. Each has its
+/// own folder for saved data, and its calls are held to it. A program of the
+/// release and an agent are not here.
+type BundleApps = Arc<StdRwLock<HashMap<String, crate::app_data::AppData>>>;
+
+fn forget_bundle_app(apps: &BundleApps, id: &elastos_common::CapsuleId) {
+    let mut apps = apps.write().unwrap_or_else(|err| err.into_inner());
+    apps.remove(&id.0);
+}
+
 /// Whether a start waits for the activation to end.
 enum LaunchMode {
     /// Wait for the guest's `run` to end: a CLI run, a bundle start, a test.
@@ -550,9 +560,10 @@ enum LaunchMode {
     /// registry until it ends. Other capsule types stay bounded.
     Detached,
     /// The activation's stop owns these identities until the watcher ends it.
-    /// The last field says whether Home listed the app as installed when this
-    /// start was admitted. A folder start is not checked against the list.
-    DetachedBundle(BundleMembers, Option<PathBuf>, Option<bool>),
+    /// The last field is the installation Home listed when this start was
+    /// admitted, or `None` for a bundle it did not list. A start of files that
+    /// were never staged has no such field.
+    DetachedBundle(BundleMembers, Option<PathBuf>, Option<Option<u64>>),
 }
 
 impl LaunchMode {
@@ -807,6 +818,7 @@ pub struct Runtime {
     host_state: Arc<elastos_compute::providers::HostState>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
     bridge_manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
+    bundle_apps: BundleApps,
     /// Model-token ceiling for an admitted agent, by capsule id. A missing
     /// entry is not an admitted agent. Present, including 0, is the ceiling
     /// admission recorded and passed into the start. The manifest is not
@@ -1434,6 +1446,9 @@ struct StopCalls {
 /// The first commit's cause stays. A ticket that is dropped or fails is withdrawn.
 struct ActivationStop {
     members: BundleMembers,
+    /// The installation this copy runs from. A removal stops only copies of the
+    /// installation it takes away, and none that was installed after it.
+    install_number: OnceLock<u64>,
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
     order: Arc<elastos_compute::providers::ActivationOrder>,
@@ -1454,6 +1469,7 @@ impl ActivationStop {
     fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
             members: Arc::default(),
+            install_number: OnceLock::new(),
             flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
             calls: StdMutex::new(StopCalls {
                 cause: None,
@@ -2056,6 +2072,57 @@ impl AgentLiveRuns {
 }
 
 /// One agent's start and its end share this turn. Different agents do not.
+/// The owner installed these files as another publisher's app. They do not open
+/// as anybody else's.
+fn refuse_anothers_files(
+    dir: &Path,
+    signer: &str,
+    cid: &str,
+) -> std::result::Result<(), BundleRefusal> {
+    match crate::app_install::belongs_to_another_publisher(dir, cid, signer) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(BundleRefusal::InstalledFromAnotherPublisher),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the installed apps");
+            Err(BundleRefusal::StartFailed(
+                "installed app list unavailable".into(),
+            ))
+        }
+    }
+}
+
+/// The number of the installation this bundle opens, or `None` when no version
+/// of the app is installed. An installed app opens in its active version only.
+fn listed_installation(
+    dir: &Path,
+    signer: &str,
+    name: &str,
+    cid: &str,
+) -> std::result::Result<Option<u64>, BundleRefusal> {
+    refuse_anothers_files(dir, signer, cid)?;
+    match crate::app_install::active_app(dir, signer, name) {
+        Ok(Some((active, _))) if active != cid => Err(BundleRefusal::NotActiveVersion),
+        Ok(active) => Ok(active.map(|(_, number)| number)),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the installed apps");
+            Err(BundleRefusal::StartFailed(
+                "installed app list unavailable".into(),
+            ))
+        }
+    }
+}
+
+/// Who asks for a permission, for the card in Inbox. Unknown parts are empty.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AskingApp {
+    #[serde(default)]
+    pub(crate) app: String,
+    #[serde(default)]
+    pub(crate) publisher_did: String,
+    #[serde(default)]
+    pub(crate) place: String,
+}
+
 type LaunchTurn = Arc<tokio::sync::Mutex<()>>;
 
 /// Owns one admitted run. Dropping it, by the ending, a cancel, a panic, or a
@@ -2095,6 +2162,7 @@ enum OwedEnd {
 /// cause, and the registry entry records the status, cause and end. Nothing
 /// here starts the activation again.
 struct ActivationContextHeld {
+    bundle_apps: BundleApps,
     id: elastos_common::CapsuleId,
     handle: CapsuleHandle,
     component: Arc<ComponentProvider>,
@@ -2168,6 +2236,7 @@ impl ActivationContextHeld {
             component,
             registry: runtime.running_capsules.clone(),
             retention: ENDED_CAPSULE_RETENTION,
+            bundle_apps: runtime.bundle_apps.clone(),
             manifest_capabilities: runtime.bridge_manifest_capabilities.clone(),
             model_token_ceilings: runtime.bridge_model_token_ceilings.clone(),
             activation_stops: runtime.activation_stops.clone(),
@@ -2264,6 +2333,7 @@ impl ActivationContextHeld {
             &self.id.0,
         );
         self.component.forget_instance(&self.id).await;
+        forget_bundle_app(&self.bundle_apps, &self.id);
         if let Ok(mut bounds) = self.manifest_capabilities.write() {
             bounds.remove(&self.id.0);
         }
@@ -2483,6 +2553,7 @@ impl ActivationContextHeld {
             component: self.component.clone(),
             registry: self.registry.clone(),
             retention: self.retention,
+            bundle_apps: self.bundle_apps.clone(),
             manifest_capabilities: self.manifest_capabilities.clone(),
             model_token_ceilings: self.model_token_ceilings.clone(),
             activation_stops: self.activation_stops.clone(),
@@ -2736,7 +2807,25 @@ pub(crate) struct BridgeTables {
 /// The tables both bridge hostcalls read. Built once where those closures
 /// are installed, and captured there. A call looks its own capsule id up
 /// and drops the locks before the bridge runs.
+impl ComponentBridgeTables {
+    fn app(&self, capsule_id: &str) -> Option<crate::app_data::AppData> {
+        let apps = self.bundle_apps.read();
+        apps.unwrap_or_else(|it| it.into_inner())
+            .get(capsule_id)
+            .cloned()
+    }
+
+    /// An app's limits, led to its own data folder.
+    fn own_limits(&self, capsule_id: &str, limits: Vec<AuthorityBound>) -> Vec<AuthorityBound> {
+        match self.app(capsule_id) {
+            Some(app) => app.own_limits(limits),
+            None => limits,
+        }
+    }
+}
+
 struct ComponentBridgeTables {
+    bundle_apps: BundleApps,
     registry: Arc<ProviderRegistry>,
     capability_manager: Arc<elastos_runtime::capability::CapabilityManager>,
     pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
@@ -2787,6 +2876,7 @@ impl Runtime {
             component_provider: None,
             host_state: Arc::new(elastos_compute::providers::HostState::new()),
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
+            bundle_apps: Default::default(),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2830,6 +2920,7 @@ impl Runtime {
                 .unwrap_or_default(),
             component_provider,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
+            bundle_apps: Default::default(),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2931,6 +3022,7 @@ impl Runtime {
             .ok()
             .and_then(|guard| guard.get(capsule_id).cloned())
             .unwrap_or_default();
+        let manifest_capabilities = tables.own_limits(capsule_id, manifest_capabilities);
         // The content this caller was launched with, if it is the program of
         // a content launch: looked up by its own id, as its ceiling is, and
         // nobody else's. A poisoned lock still holds the table. The read
@@ -3040,6 +3132,7 @@ impl Runtime {
                 capability_manager: capability_manager.clone(),
                 pending_store: pending_store.clone(),
                 data_dir: data_dir.clone(),
+                bundle_apps: self.bundle_apps.clone(),
                 manifest_capabilities: self.bridge_manifest_capabilities.clone(),
                 model_token_ceilings: self.bridge_model_token_ceilings.clone(),
                 model_budget: self.model_budget.clone(),
@@ -3056,11 +3149,24 @@ impl Runtime {
                 Arc::new(move |line, capsule_id, principal_id| {
                     let ctx = Self::component_bridge_context(&tables, capsule_id, principal_id);
                     let launch_provider = launch_provider.clone();
+                    // Every call of an app passes here, so its addresses are
+                    // led to its own folder before anything else reads them.
+                    let line = match tables.app(capsule_id) {
+                        Some(app) => app
+                            .own_request(line)
+                            .map(std::borrow::Cow::Owned)
+                            .map_err(|message| crate::app_data::refusal(line, message)),
+                        None => Ok(std::borrow::Cow::Borrowed(line)),
+                    };
                     Box::pin(async move {
+                        let line = match line {
+                            Ok(line) => line,
+                            Err(refusal) => return Ok(refusal),
+                        };
                         let component = launch_provider.upgrade();
                         let response =
                             crate::resource_bridge::handle_component_resource_request_with_launch(
-                                line,
+                                &line,
                                 ctx,
                                 component.as_deref(),
                             )
@@ -5453,6 +5559,21 @@ impl Runtime {
             }
         })?;
 
+        // The files came from a staged bundle: this is its publisher's app, held
+        // to its own folder and to the installed list like any other start. The
+        // list decides before a running copy is looked for.
+        let (mut listed, mut bundle_app) = (None, None);
+        if let (Some(publisher), Some(cid), None) = (&slot_signer, &bundle_cid, &admitted_model) {
+            if let Some(dir) = &folder_data_dir {
+                let shared = shared_home_bundle_and_trust_dir(dir);
+                let number = listed_installation(&shared, publisher, &manifest.name, cid)
+                    .map_err(|refusal| ElastosError::InvalidManifest(refusal.to_string()))?;
+                listed = Some(number);
+            }
+            let app = crate::app_data::AppData::new(publisher, &manifest.name);
+            bundle_app = Some((app, cid.clone()));
+        }
+
         // Only the checked manifest can select reuse. Hold the turn through
         // registration so simultaneous first opens cannot both start a guest.
         let _single_turn;
@@ -5463,7 +5584,10 @@ impl Runtime {
         }) {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
             _single_turn = turn.lock_owned().await;
-            if let Some(info) = self.reuse_single_resident(&manifest.name, launcher).await? {
+            let reused = self
+                .reuse_single_resident(&manifest.name, bundle_app.as_ref(), launcher)
+                .await?;
+            if let Some(info) = reused {
                 if let Some(handle) = info.handle.clone() {
                     let open_fresh = if let Some((principal, message)) = selector.as_ref() {
                         let component = self.component_guests().ok_or_else(|| {
@@ -5524,12 +5648,9 @@ impl Runtime {
             }
         }
         if let (Some(slot_signer), Some(cid)) = (slot_signer, bundle_cid.as_ref()) {
-            if !members
-                .iter()
-                .any(|(id, member)| id == cid && member == &slot_signer)
-            {
-                members.push((cid.clone(), slot_signer));
-            }
+            let member = (cid.clone(), slot_signer);
+            members.retain(|other| *other != member);
+            members.insert(0, member);
         }
         if resident {
             self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
@@ -5547,10 +5668,13 @@ impl Runtime {
         let mode = if members.is_empty() || !handle.manifest.is_component_capsule() {
             mode
         } else if detached {
-            LaunchMode::DetachedBundle(members.into(), folder_data_dir, None)
+            LaunchMode::DetachedBundle(members.into(), folder_data_dir, listed)
         } else {
             LaunchMode::Bounded(members.into(), folder_data_dir)
         };
+        if let Some((app, _)) = &bundle_app {
+            self.hold_bundle_app(&handle, &app.publisher_did);
+        }
         self.start_loaded(
             provider,
             &mut handle,
@@ -5559,7 +5683,8 @@ impl Runtime {
             admitted_model.map(|ceiling| (ceiling, live_run)),
             mode,
         )
-        .await?;
+        .await
+        .inspect_err(|_| forget_bundle_app(&self.bundle_apps, &handle.id))?;
         Ok((handle, signer))
     }
 
@@ -5845,6 +5970,15 @@ impl Runtime {
             ));
         }
         let (manifest, bytes) = root.starts.into_component();
+        // It would be refused at every call. Say so before it is installed.
+        let app = crate::app_data::AppData::new(&root.accepted.signer_did, &manifest.name);
+        if let Some(ask) = manifest
+            .asks
+            .iter()
+            .find(|ask| app.own_address(&ask.resource).is_err())
+        {
+            return Err(BundleRefusal::AsksForAnotherAppsData(ask.resource.clone()));
+        }
         ComponentProvider::check_v2_startable(bytes)
             .await
             .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
@@ -6066,6 +6200,18 @@ impl Runtime {
                 "No component compute provider is configured".to_string(),
             ));
         };
+        // Whose app this is follows from who signed the program that runs. Under
+        // content that is not who signed the content, which only names it.
+        let program = starts.cid().to_string();
+        let signed = members.iter().find(|(cid, _)| *cid == program);
+        let program_signer = match signed {
+            Some((_, signer)) => signer.clone(),
+            None => {
+                return Err(BundleRefusal::StartFailed(
+                    "the program was not admitted".to_string(),
+                ))
+            }
+        };
         // The seal follows the asks. A capsule whose manifest asks for
         // nothing is loaded sealed: the provider refuses its calls to the
         // bridge itself, so no handler sees one, whoever installed it. One
@@ -6098,6 +6244,7 @@ impl Runtime {
         let held = launch
             .clone()
             .map(|launch| LaunchHeld::new(&self.launch_contents, &handle.id.0, launch));
+        self.hold_bundle_app(&handle, &program_signer);
         let started = self.start_loaded(
             component,
             &mut handle,
@@ -6107,6 +6254,7 @@ impl Runtime {
             LaunchMode::Bounded(members, Some(data_dir.to_path_buf())),
         );
         let started = started.await;
+        forget_bundle_app(&self.bundle_apps, &handle.id);
         drop(held);
         started?;
         Ok(crate::page_launch::Started {
@@ -6187,13 +6335,15 @@ impl Runtime {
         // its active version, so an update the owner declined or has not
         // approved, or an older version, stays closed. A bundle that was
         // staged and never installed is the developer path, and it still opens.
-        let active = crate::app_install::active_version(&shared_dir, &accepted.signer_did, name)
+        let active = crate::app_install::active_app(&shared_dir, &accepted.signer_did, name)
             .map_err(|error| {
                 tracing::warn!(%error, "Could not read the installed apps");
                 BundleRefusal::StartFailed("installed app list unavailable".into())
             })?;
-        let listed = active.is_some();
-        if active.is_some_and(|active| active != starts.cid().to_string()) {
+        let listed = active.as_ref().map(|(_, number)| *number);
+        let cid = starts.cid().to_string();
+        refuse_anothers_files(&shared_dir, &accepted.signer_did, &cid)?;
+        if active.is_some_and(|(active, _)| active != cid) {
             return Err(BundleRefusal::NotActiveVersion);
         }
         let bus_contract = starts.bus_contract();
@@ -6217,6 +6367,7 @@ impl Runtime {
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
             .await
             .map_err(failed)?;
+        self.hold_bundle_app(&handle, &accepted.signer_did);
         let started = self.start_loaded(
             component,
             &mut handle,
@@ -6225,7 +6376,10 @@ impl Runtime {
             None,
             LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf()), Some(listed)),
         );
-        started.await?;
+        if let Err(failure) = started.await {
+            forget_bundle_app(&self.bundle_apps, &handle.id);
+            return Err(failure.into());
+        }
         Ok((handle, accepted))
     }
 
@@ -6351,12 +6505,15 @@ impl Runtime {
         self.stop_and_settle(ids, "revoked").await
     }
 
-    /// Stop every running version of one publisher's app, for every person,
-    /// and end the rights each one held.
+    /// Stop every running copy of one installation of a publisher's app, for
+    /// every person, and end the rights each one held. Copies from before it
+    /// stop too, also those opened by CID while the app was not installed. A
+    /// copy of a later installation goes on running.
     pub async fn stop_installed_app(
         &self,
         publisher_did: &str,
         app_name: &str,
+        install_number: u64,
     ) -> anyhow::Result<Vec<String>> {
         let mut ids: Vec<_> = {
             let capsules = self.running_capsules.read().await;
@@ -6369,10 +6526,13 @@ impl Runtime {
                 .filter(|row| row.name == app_name)
                 .filter(|row| row.ended_at.is_none() || !row.authority_settled)
                 .filter(|row| {
-                    stops
-                        .get(&row.id)
-                        .and_then(|stop| stop.members.first())
-                        .is_some_and(|(_, signer)| signer == publisher_did)
+                    stops.get(&row.id).is_some_and(|stop| {
+                        let from = stop.install_number.get();
+                        stop.members
+                            .first()
+                            .is_some_and(|(_, signer)| signer == publisher_did)
+                            && from.is_none_or(|from| *from <= install_number)
+                    })
                 })
                 .map(|row| row.id.clone())
                 .collect()
@@ -6502,6 +6662,12 @@ impl Runtime {
         held
     }
 
+    /// Test only: whose app the bridge takes the capsule `id` for right now.
+    #[cfg(test)]
+    pub(crate) fn bundle_app_of(&self, id: &str) -> Option<crate::app_data::AppData> {
+        self.bundle_apps.read().unwrap().get(id).cloned()
+    }
+
     /// Test only: the ceiling the bridge holds the capsule `id` to right now,
     /// each entry as it prints.
     #[cfg(test)]
@@ -6513,8 +6679,8 @@ impl Runtime {
 
     /// Test only: what an end left in this Runtime's own tables, by the name
     /// of each that still holds the instance's id. Empty is A12-R's "nothing
-    /// remains": no manifest ceiling, model-token ceiling, launch content or
-    /// stop request. The compute provider's activation entry and principal
+    /// remains": no manifest ceiling, model-token ceiling, launch content, stop
+    /// request or app. The compute provider's activation entry and principal
     /// are its tables: `provider_entry_for_test` reads the entry, and the
     /// provider's own row proves `forget_instance` takes the principal away.
     #[cfg(test)]
@@ -6531,6 +6697,9 @@ impl Runtime {
         }
         if table_holds(&self.activation_stops, id) {
             left.push("stop request");
+        }
+        if self.bundle_app_of(id).is_some() {
+            left.push("app");
         }
         left
     }
@@ -6831,15 +7000,30 @@ impl Runtime {
     ) -> Result<Option<RunningCapsuleInfo>> {
         let turn = self.resident_turn_for_principal(principal.turn_key());
         let _guard = turn.lock().await;
-        self.reuse_single_resident("documents", principal).await
+        self.reuse_single_resident("documents", None, principal)
+            .await
     }
 
     /// Under the caller's launch turn, keep the live resident with a visible frame.
+    /// A name alone does not say which app runs: `app` is the publisher's app and
+    /// the files a start from a signed bundle asks for, and only a copy of those
+    /// counts. Without it only a program that did not come as a bundle counts.
     async fn reuse_single_resident(
         &self,
         name: &str,
+        app: Option<&(crate::app_data::AppData, String)>,
         principal: &BridgePrincipal,
     ) -> Result<Option<RunningCapsuleInfo>> {
+        let is_the_same = |info: &RunningCapsuleInfo| {
+            let apps = self.bundle_apps.read();
+            let apps = apps.unwrap_or_else(|err| err.into_inner());
+            match (apps.get(&info.id), app) {
+                (Some(runs), Some((app, cid))) => {
+                    runs == app && info.bundle_cid.as_ref() == Some(cid)
+                }
+                (runs, app) => runs.is_none() && app.is_none(),
+            }
+        };
         let live = self
             .live_residents_matching(name, |id| principal.same_id(id))
             .await;
@@ -6853,6 +7037,7 @@ impl Runtime {
                         .is_some_and(|h| single_v2_app(&h.manifest))
             })
             .filter(|info| !self.activation_is_stopping(&info.id))
+            .filter(is_the_same)
             .collect();
         if running.is_empty() {
             return Ok(None);
@@ -6976,8 +7161,12 @@ impl Runtime {
                     let guard = turn.lock().await;
                     // Loading took time. An update or a removal in between
                     // decides, so an old version cannot close the new one.
-                    self.recheck_active_version(handle, &members, data_dir.as_deref(), listed)
+                    let number = self
+                        .recheck_active_app(handle, &members, data_dir.as_deref(), listed)
                         .map_err(StartFailure::Bundle)?;
+                    if let (Some(held), Some(number)) = (held.as_ref(), number) {
+                        let _ = held.stop.install_number.set(number);
+                    }
                     self.replace_other_app_version(handle, principal_id.as_deref(), &members)
                         .await?;
                     Some(guard)
@@ -7019,8 +7208,12 @@ impl Runtime {
                     .and_then(|()| {
                         // A removal stops what it can see. One that ran before
                         // this row was there has already emptied the list.
-                        self.recheck_active_version(handle, &held.stop.members, dir, listed)
+                        let listed = listed.map(|_| held.stop.install_number.get().copied());
+                        self.recheck_active_app(handle, &held.stop.members, dir, listed)
                     });
+                if let Ok(Some(number)) = checked {
+                    let _ = held.stop.install_number.set(number);
+                }
                 if let Err(refusal) = checked {
                     drop(register_hold);
                     let cause = match &refusal {
@@ -7070,21 +7263,26 @@ impl Runtime {
     }
 
     /// The installed list, read again after the load. `listed` is what it said
-    /// at admission: an app that was on it and is gone was removed since.
-    fn recheck_active_version(
+    /// at admission: an app that was on it and is gone, or was installed again,
+    /// was removed since. Returns the installation this copy runs from.
+    fn recheck_active_app(
         &self,
         handle: &CapsuleHandle,
         members: &[(String, String)],
         data_dir: Option<&Path>,
-        listed: Option<bool>,
-    ) -> std::result::Result<(), BundleRefusal> {
+        listed: Option<Option<u64>>,
+    ) -> std::result::Result<Option<u64>, BundleRefusal> {
         let (Some(listed), Some(dir), Some((cid, signer))) = (listed, data_dir, members.first())
         else {
-            return Ok(());
+            return Ok(None);
         };
-        match crate::app_install::active_version(dir, signer, &handle.manifest.name) {
-            Ok(Some(active)) if active == *cid => Ok(()),
-            Ok(None) if !listed => Ok(()),
+        match crate::app_install::active_app(dir, signer, &handle.manifest.name) {
+            Ok(Some((active, number)))
+                if active == *cid && listed.is_none_or(|listed| listed == number) =>
+            {
+                Ok(Some(number))
+            }
+            Ok(None) if listed.is_none() => Ok(None),
             Ok(_) => Err(BundleRefusal::NotActiveVersion),
             Err(error) => {
                 tracing::warn!(%error, "Could not read the installed apps");
@@ -7092,6 +7290,32 @@ impl Runtime {
                     "installed app list unavailable".into(),
                 ))
             }
+        }
+    }
+
+    /// The name and publisher of a running app, and in plain words the place it
+    /// asks for if that is in its own folder.
+    pub(crate) async fn asking_app(&self, session_id: &str, resource: &str) -> AskingApp {
+        let app = self
+            .bundle_apps
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(session_id)
+            .cloned();
+        match app {
+            Some(app) => AskingApp {
+                publisher_did: app.publisher_did.clone(),
+                place: app.own_place(resource).unwrap_or_default(),
+                app: app.name,
+            },
+            None => AskingApp {
+                app: self
+                    .get_capsule(session_id)
+                    .await
+                    .map(|row| row.name)
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
         }
     }
 
@@ -7114,6 +7338,14 @@ impl Runtime {
     ) -> std::result::Result<(), BundleRefusal> {
         let dir = self.revocation_trust_dir(data_dir)?;
         check_members(members, &load_revocations(&dir)?)
+    }
+
+    /// From here on this activation is the app of this publisher.
+    fn hold_bundle_app(&self, handle: &CapsuleHandle, publisher_did: &str) {
+        let app = crate::app_data::AppData::new(publisher_did, &handle.manifest.name);
+        let apps = self.bundle_apps.write();
+        apps.unwrap_or_else(|err| err.into_inner())
+            .insert(handle.id.0.clone(), app);
     }
 
     /// The ceiling and, for a component, the principal the bridge holds this
@@ -7162,6 +7394,7 @@ impl Runtime {
         if let Some(component) = &self.component_provider {
             component.clear_bridge_principal(id).await;
         }
+        forget_bundle_app(&self.bundle_apps, id);
         if let Ok(mut bounds) = self.bridge_manifest_capabilities.write() {
             bounds.remove(&id.0);
         }

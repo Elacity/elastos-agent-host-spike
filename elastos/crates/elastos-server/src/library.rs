@@ -248,6 +248,7 @@ pub(crate) enum LibraryRequestRoute {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(test, derive(Serialize))]
 enum ObjectProviderRequest {
     Roots {
         principal_id: String,
@@ -602,6 +603,7 @@ impl ObjectProviderRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(test, derive(Serialize))]
 enum LibraryPublishProtectionRequest {
     /// Boxed: the mint terms are large, and the resume variant carries none.
     RuntimeCustody(Box<RuntimeCustodyPublishTerms>),
@@ -614,6 +616,7 @@ enum LibraryPublishProtectionRequest {
 /// The terms of one runtime-custody mint.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(Serialize))]
 struct RuntimeCustodyPublishTerms {
     copies: String,
     /// What a buyer pays for one copy, as a decimal amount of the pay
@@ -665,6 +668,7 @@ struct RuntimeCustodyPublishTerms {
 /// dropping it is how a listing ends up claiming terms nobody applied.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(Serialize))]
 struct LibraryPublishListingRequest {
     title: String,
     #[serde(default)]
@@ -708,6 +712,7 @@ struct LibraryPublishListingRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(Serialize))]
 struct LibraryPublishThumbnailRequest {
     mime: String,
     bytes_base64: String,
@@ -715,6 +720,7 @@ struct LibraryPublishThumbnailRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(Serialize))]
 struct LibraryPublishRoyaltyRequest {
     address: String,
     units: u32,
@@ -1518,6 +1524,10 @@ fn handle_library_request_in_context(
                 // Test `library_refuses_archive_replace_and_mutations_on_agent_signing_custody_ancestors`
                 // fails if this skip is removed.
                 if crate::provider_resource::in_agent_signing_custody(&child_uri) {
+                    continue;
+                }
+                // An app's folder is left out the same way.
+                if crate::app_data::in_an_apps_folder(&child_uri, &entry.path()) {
                     continue;
                 }
                 objects.push(library_object_in_context(data_dir, context, &child_uri)?);
@@ -5040,6 +5050,11 @@ fn library_target_from_root(
         .ok_or_else(|| anyhow!("library object URI must be localhost://"))?;
     let path = rooted_localhost_fs_path(data_dir, rooted)
         .ok_or_else(|| anyhow!("invalid library object path"))?;
+    // An app's saved data belongs to that app. Every path that Library opens,
+    // makes or replaces is worked out here, and none is in an app's folder.
+    if crate::app_data::in_an_apps_folder(&uri, &path) {
+        bail!(crate::app_data::NOT_ITS_FOLDER);
+    }
     Ok(LibraryTarget {
         localhost_root: localhost_root.to_string(),
         uri,
@@ -13071,6 +13086,270 @@ mod tests {
             rooted_localhost_fs_path(dir.path(), doc.strip_prefix("localhost://").unwrap())
                 .unwrap();
         assert!(doc_path.exists(), "the document stays where it was");
+    }
+
+    /// One of every request, with an address in every field that takes text.
+    /// The list below makes the requests and the match, so a new request or a
+    /// new field does not compile until it stands here.
+    macro_rules! one_of_every_request {
+        ($($variant:ident { $($field:ident: $value:expr),* $(,)? }),* $(,)?) => {
+            fn one_of_every_request() -> Vec<ObjectProviderRequest> {
+                vec![$(ObjectProviderRequest::$variant { $($field: $value),* }),*]
+            }
+            fn is_in_the_list(request: &ObjectProviderRequest) {
+                match request { $(ObjectProviderRequest::$variant { .. } => {}),* }
+            }
+        };
+    }
+
+    fn at() -> String {
+        crate::app_data::tests::ADDRESS.into()
+    }
+    fn maybe() -> Option<String> {
+        Some(at())
+    }
+    fn open() -> Option<Value> {
+        Some(json!({"any": [at()], "data": at(), "content": {"data": at()}}))
+    }
+    fn item() -> crate::protected_content_market::RuntimeMarketBuyItemClaim {
+        crate::protected_content_market::RuntimeMarketBuyItemClaim {
+            chain_namespace: at(),
+            network: at(),
+            ledger: at(),
+            token_id: at(),
+            kid: maybe(),
+        }
+    }
+    fn terms() -> Option<Box<LibraryPublishProtectionRequest>> {
+        let listing = LibraryPublishListingRequest {
+            title: at(),
+            description: at(),
+            category: at(),
+            tags: vec![at()],
+            thumbnail: Some(LibraryPublishThumbnailRequest {
+                mime: at(),
+                bytes_base64: at(),
+            }),
+            royalties: vec![LibraryPublishRoyaltyRequest {
+                address: at(),
+                units: 1,
+            }],
+            access_method: maybe(),
+            reseller_cut: Some(1),
+            adult: false,
+            licensing: open(),
+            legal_attestation: open(),
+        };
+        let terms = RuntimeCustodyPublishTerms {
+            copies: at(),
+            price: at(),
+            channel: at(),
+            pay_token: maybe(),
+            listing: Some(listing),
+            new_attempt: false,
+            pool_did: maybe(),
+        };
+        let request = LibraryPublishProtectionRequest::RuntimeCustody(Box::new(terms));
+        Some(Box::new(request))
+    }
+
+    one_of_every_request! {
+        Roots { principal_id: at() },
+        List { principal_id: at(), uri: maybe() },
+        Stat { principal_id: at(), uri: at() },
+        Read { principal_id: at(), uri: at() },
+        Download { principal_id: at(), uri: at() },
+        ExtractArchive { principal_id: at(), uri: at(), if_revision: maybe() },
+        ArchiveEntries { principal_id: at(), uri: at() },
+        ArchivePreviewEntry { principal_id: at(), uri: at(), entry: at(), if_revision: maybe() },
+        ArchiveExtractEntries { principal_id: at(), uri: at(), destination_uri: at(),
+            entries: vec![at()], conflict_policy: maybe(), if_revision: maybe(), cancel: false },
+        CompressArchive { principal_id: at(), uri: maybe(), uris: vec![at()], if_revision: maybe() },
+        Write { principal_id: at(), uri: at(), data: at(), mime: maybe(), if_revision: maybe(),
+            create_only: false },
+        Mkdir { principal_id: at(), parent_uri: at(), name: at() },
+        Rename { principal_id: at(), uri: at(), name: at(), if_revision: maybe() },
+        Move { principal_id: at(), uri: at(), target_parent_uri: at(), if_revision: maybe() },
+        Copy { principal_id: at(), uri: at(), target_parent_uri: at(), if_revision: maybe() },
+        Trash { principal_id: at(), uri: at(), if_revision: maybe() },
+        Restore { principal_id: at(), uri: at(), target_uri: maybe(), if_revision: maybe() },
+        DeletePermanently { principal_id: at(), uri: at(), if_revision: maybe() },
+        EmptyTrash { principal_id: at() },
+        Status { principal_id: at(), uri: at() },
+        Sync { principal_id: at(), uri: at() },
+        Events { principal_id: at(), uri: maybe(), since: None, limit: None },
+        Publish { principal_id: at(), uri: at(), if_revision: maybe(), protection: terms() },
+        PublishProgress { principal_id: at(), uri: at() },
+        Unpublish { principal_id: at(), uri: at(), if_revision: maybe() },
+        Repair { principal_id: at(), uri: at() },
+        DiscardProtection { principal_id: at(), uri: at() },
+        UnfinishedProtections { principal_id: at(), uri: at() },
+        Share { principal_id: at(), uri: at(), recipients: vec![at()], policy: maybe(),
+            key_release_policy: maybe() },
+        SharedAccess { principal_id: at(), uri: at(), recipient: at(), recipient_proof: open() },
+        ListRuntimeCustody { principal_id: at() },
+        ImportRuntimeCustody { principal_id: at(), listing_uri: at() },
+        Buy { principal_id: at(), mint_id: at() },
+        BuyOffer { principal_id: at(), item: item(), asset_uri: at(), seller: at(),
+            agreed: crate::protected_content_market::RuntimeMarketAgreedTerms {
+                price: at(), pay_token: at(), quantity: at() } },
+        DownloadOwnedCopy { principal_id: at(), mint_id: maybe(), item: Some(item()) },
+        OpenViewer { principal_id: at(), mint_id: at(), executable_actor: maybe(),
+            launch_id: maybe(), proof_binding_id: maybe(), session_id: maybe(),
+            grant_id: maybe() },
+        ReadViewer { principal_id: at(), mint_id: at(), viewer_session_handle: at(),
+            executable_actor: maybe(), launch_id: maybe(), proof_binding_id: maybe(),
+            session_id: maybe(), grant_id: maybe(), segment_index: None, chunk_index: None },
+        CloseViewer { principal_id: at(), mint_id: at(), viewer_session_handle: at(),
+            executable_actor: maybe(), launch_id: maybe(), proof_binding_id: maybe(),
+            session_id: maybe(), grant_id: maybe() },
+    }
+
+    /// No request of an app carries the address of another app's folder to
+    /// Library, in any field at any depth.
+    #[test]
+    fn no_library_request_carries_the_address_of_another_app() {
+        let mut texts = 0;
+        for request in one_of_every_request() {
+            is_in_the_list(&request);
+            let mut body = serde_json::to_value(&request).unwrap();
+            let op = body["op"].as_str().unwrap().to_owned();
+            body.as_object_mut().unwrap().remove("op");
+            texts += body.to_string().matches(&at()).count();
+            // The one field that holds the bytes of a file.
+            let saved: &[&str] = match op.as_str() {
+                "write" => &["/data"],
+                _ => &[],
+            };
+            let uri = format!("elastos://object/{op}");
+            crate::app_data::tests::no_field_leads_to_another_app(&uri, &op, &body, saved);
+        }
+        assert!(texts > 150, "the requests hold only {texts} addresses");
+    }
+
+    /// An app's saved data is not a Library object, for anybody and in any
+    /// spelling. No call lists, reads, changes or takes it, and no archive
+    /// unpacks into it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_folders_of_apps_are_not_library_objects() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let principal_id = "did:key:z6MkAppFoldersLibrary";
+        crate::auth::store_test_human_principal(dir.path(), principal_id);
+        let root = crate::auth::principal_localhost_root(principal_id);
+        crate::auth::store_test_principal_root_protection_for(dir.path(), principal_id, &root);
+        let app = crate::app_data::AppData::new("did:key:zA", "notes");
+        let note = format!("{root}/.AppData/notes/note.txt");
+        let note = app.own_address(&note).unwrap();
+        let folder = note.strip_suffix("/note.txt").unwrap();
+        let inside = folder.strip_prefix(&format!("{root}/")).unwrap();
+        let path = rooted_localhost_fs_path(dir.path(), &note).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"the note").unwrap();
+
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let entry = format!("{inside}/note.txt");
+        writer.start_file(&entry, options).unwrap();
+        writer.write_all(b"planted").unwrap();
+        let archive = writer.finish().unwrap().into_inner();
+        let call = |mut request: Value| {
+            request["principal_id"] = json!(principal_id);
+            let (dir, registry) = (dir.path().to_path_buf(), Arc::clone(&registry));
+            async move { handle_object_provider_runtime_request(&dir, registry, &request).await }
+        };
+        let documents = format!("{root}/Documents");
+        let (doc, zip) = (format!("{documents}/x.txt"), format!("{documents}/x.zip"));
+        for (uri, bytes) in [(&doc, &b"mine"[..]), (&zip, &archive)] {
+            let wrote = call(json!({"op": "write", "uri": uri, "data": encode(bytes)})).await;
+            assert_eq!(wrote["status"], "ok", "{wrote}");
+        }
+        let odd = folder
+            .replace(".AppData", ".APPDATA")
+            .replace("/notes.", "//NOTES.");
+        for place in [folder, &odd] {
+            let file = format!("{place}/note.txt");
+            for request in [
+                json!({"op": "list", "uri": place}),
+                json!({"op": "stat", "uri": file}),
+                json!({"op": "read", "uri": file}),
+                json!({"op": "download", "uri": file}),
+                json!({"op": "write", "uri": file, "data": encode(b"forged")}),
+                json!({"op": "mkdir", "parent_uri": place, "name": "more"}),
+                json!({"op": "rename", "uri": file, "name": "other.txt"}),
+                json!({"op": "move", "uri": file, "target_parent_uri": documents}),
+                json!({"op": "copy", "uri": file, "target_parent_uri": documents}),
+                json!({"op": "copy", "uri": place, "target_parent_uri": documents}),
+                json!({"op": "copy", "uri": format!("{root}/.AppData"), "target_parent_uri": documents}),
+                json!({"op": "copy", "uri": doc, "target_parent_uri": place}),
+                json!({"op": "move", "uri": doc, "target_parent_uri": place}),
+                json!({"op": "trash", "uri": file}),
+                json!({"op": "delete_permanently", "uri": file}),
+                json!({"op": "publish", "uri": file}),
+                json!({"op": "archive_extract_entries", "uri": zip, "destination_uri": place,
+                    "entries": [entry]}),
+                json!({"op": "archive_extract_entries", "uri": zip, "destination_uri": root,
+                    "entries": [entry], "conflict_policy": "replace"}),
+            ] {
+                let answer = call(request.clone()).await;
+                assert_eq!(answer["status"], "error", "{request} -> {answer}");
+                assert!(
+                    !answer.to_string().contains(&encode(b"the note")),
+                    "{answer}"
+                );
+            }
+        }
+        // The owner still lists the place the folders are in. A file of the
+        // owner's own stays usable, whatever its name looks like.
+        let place = format!("{root}/.AppData");
+        let mut renamed = Vec::new();
+        for name in ["My backup", "backup"] {
+            let name = format!("{name}.0123456789abcdef0123456789abcdef");
+            let mine = format!("{place}/{name}");
+            let there = rooted_localhost_fs_path(dir.path(), &mine).unwrap();
+            crate::auth::write_principal_root_object(
+                dir.path(),
+                principal_id,
+                &root,
+                &mine,
+                &there,
+                b"mine",
+            )
+            .unwrap();
+            for request in [
+                json!({"op": "read", "uri": mine}),
+                json!({"op": "write", "uri": mine, "data": encode(b"mine too")}),
+                json!({"op": "list", "uri": place}),
+                json!({"op": "rename", "uri": mine, "name": format!("{name}.old")}),
+            ] {
+                let answer = call(request.clone()).await;
+                assert_eq!(answer["status"], "ok", "{request} -> {answer}");
+                if request["op"] == "list" {
+                    let mut listed: Vec<_> = answer["data"]["objects"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|object| object["name"].as_str().unwrap().to_owned())
+                        .collect();
+                    // Library's own records, and then the owner's files so
+                    // far by their exact names. No app's folder.
+                    assert!(listed.contains(&"LocalHost".to_owned()), "{listed:?}");
+                    listed.retain(|name| name != "LocalHost");
+                    let mut expected = renamed.clone();
+                    expected.push(name.clone());
+                    expected.sort_by_key(|name| name.to_lowercase());
+                    assert_eq!(listed, expected);
+                }
+            }
+            renamed.push(format!("{name}.old"));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"the note");
+        let there = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(there, 1, "something was put beside the note");
     }
 
     /// The path resolver trims surrounding whitespace, so "Agents \t/" names

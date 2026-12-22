@@ -486,7 +486,8 @@ fn owner_only_directories(root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn save_protected_draft(origin: &str, dir: &Path) -> Result<impl Fn(&Path) -> Result<()>> {
+async fn save_protected_draft(origin: &str, lab: &Lab) -> Result<impl Fn(&Path) -> Result<()>> {
+    let dir = &lab.dir;
     // Profile protection refuses a data root other accounts can read.
     // create_dir_all follows umask, so the fixture makes the tree owner-only.
     owner_only_directories(dir)?;
@@ -511,7 +512,7 @@ async fn save_protected_draft(origin: &str, dir: &Path) -> Result<impl Fn(&Path)
     ensure!(owner.principal_id == session.principal_id);
     let user = owner.principal_id;
     let root = owner.localhost_root;
-    let uri = format!("{root}/.AppData/notes-app/state.json");
+    let uri = format!("{root}/.AppData/{}/state.json", app_folder_name(&lab.did));
     let path =
         elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).context("notes path")?;
     let draft = br#"{"draft":"first note"}"#;
@@ -527,6 +528,34 @@ async fn save_protected_draft(origin: &str, dir: &Path) -> Result<impl Fn(&Path)
         );
         Ok(())
     })
+}
+
+/// The folder of this publisher's notes app, worked out here and not asked from
+/// the program: a change of the rule would leave everybody's saved data behind.
+fn app_folder_name(publisher_did: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for part in ["elastos.app-data/v1", publisher_did, "notes-app"] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part);
+    }
+    format!("notes-app.{}", &hex::encode(digest.finalize())[..32])
+}
+
+/// Wait until this instance runs.
+async fn is_running(dir: &Path, id: &str) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let rows = runtime_rows(dir).await?;
+        if rows
+            .iter()
+            .any(|row| row["id"] == id && row["status"] == "running")
+        {
+            return Ok(());
+        }
+        ensure!(start.elapsed() < Duration::from_secs(20), "{id}: {rows:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn launch(origin: &str, dir: &Path, target: &str) -> Result<(u16, Value)> {
@@ -832,7 +861,7 @@ async fn installed_home_updates_and_refuses_revoked_bundle() -> Result<()> {
     );
     let id = runtime_capsule(&lab.dir, &lab.cid, "running").await?;
     shows_text(&origin, &lab.dir, &id).await?;
-    let check_draft = save_protected_draft(&origin, &lab.dir).await?;
+    let check_draft = save_protected_draft(&origin, &lab).await?;
     check_draft(&lab.dir)?;
     let folder = notes_folder(&lab.remote, "0.2.0")?;
     let published = run(elastos(lab.publisher_home.path())
@@ -927,7 +956,7 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     let head = elastos_common::localhost::publisher_root_path(&lab.remote).join("app-catalog.json");
     let hidden = lab.remote.join("hidden-archives");
     fs::rename(&artifacts, &hidden)?;
-    let check_draft = save_protected_draft(&origin, dir).await?;
+    let check_draft = save_protected_draft(&origin, &lab).await?;
     let reason = lab.refresh_fails()?;
     ensure!(reason.contains("catalog_download_failed"), "{reason}");
     check_draft(dir)?;
@@ -1006,16 +1035,19 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     launch_ok(&origin, dir, "notes-app", &wide).await?;
 
     // Removing the app closes it and keeps the owner's draft. Installed again
-    // it opens with that draft, and the owner can delete it with the app.
-    let remove = async |delete: bool| {
+    // it opens with that draft.
+    let remove = async || {
+        let apps = list_installed_apps(dir)?;
+        let app = apps.iter().find(|app| app.app_name == "notes-app");
+        let number = app.map_or(0, |app| app.install_number);
         let body = json!({"publisher_did": lab.did, "app_name": "notes-app",
-            "delete_saved_state": delete});
+            "install_number": number});
         owner(&origin, dir, "home", "/api/home/apps/remove", Some(body)).await
     };
     let open = launch_ok(&origin, dir, "notes-app", &wide).await?;
-    let (status, body) = remove(false).await?;
+    let (status, body) = remove().await?;
     ensure!(
-        status == 200 && body["saved_state"] == "kept",
+        status == 200 && body["saved_data"] == "kept",
         "{status} {body}"
     );
     let rows = runtime_rows(dir).await?;
@@ -1029,29 +1061,17 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
         status == 403,
         "Runtime opened a removed app: {status} {body}"
     );
-    let (_, body) = launch(&origin, dir, "notes-app").await?;
-    ensure!(body["launch_status"] != "launched", "{body}");
+    let (status, body) = launch(&origin, dir, "notes-app").await?;
+    ensure!(
+        status == 404 && body["error"] == "Home target not found",
+        "{status} {body}"
+    );
     lab.refresh(4)?;
     ensure!(lab.active().is_err(), "a refresh brought the app back");
     check_draft(dir)?;
     install_ok(&origin, dir, &wide).await?;
     launch_ok(&origin, dir, "notes-app", &wide).await?;
     check_draft(dir)?;
-    let (status, body) = remove(true).await?;
-    ensure!(
-        status == 200 && body["saved_state"] == "deleted",
-        "{status} {body}"
-    );
-    let session = auth::load_active_session_grant(dir, "auth:notes-owner", auth::now_ts())?;
-    let person = auth::load_principal_for_proof_binding(dir, &session.proof_binding_id)?;
-    let draft = format!("{}/.AppData/notes-app/state.json", person.localhost_root);
-    let draft = elastos_common::localhost::rooted_localhost_fs_path(dir, &draft).context("path")?;
-    ensure!(
-        fs::symlink_metadata(&draft).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-        "the draft is still at {}",
-        draft.display()
-    );
-    install_ok(&origin, dir, &wide).await?;
 
     // Withdrawing a pinned helper blocks the app that pins it. An older
     // catalog cannot bring either back.
@@ -1081,6 +1101,7 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     // The unrelated version still runs, until the store cannot be read.
     let (status, body) = runtime_start(dir, &wide).await?;
     ensure!(status == 200, "{status} {body}");
+    is_running(dir, body["id"].as_str().context("instance id")?).await?;
     let store = dir.join("ElastOS/System/Auth/bundle-revocations.json");
     let saved = fs::read(&store)?;
     let running = |rows: Vec<Value>| rows.iter().filter(|row| row["status"] == "running").count();
@@ -1107,7 +1128,7 @@ async fn installed_home_keeps_its_app_when_an_update_must_not_land() -> Result<(
     // A withdrawn app stays blocked after it is removed and installed again.
     lab.revoke(&wide)?;
     lab.refresh(6)?;
-    let (status, body) = remove(false).await?;
+    let (status, body) = remove().await?;
     ensure!(status == 200, "{status} {body}");
     let (status, body) = install(&origin, dir, &wide).await?;
     ensure!(
@@ -1134,7 +1155,14 @@ fn saving_app(dir: &Path, version: &str, saves: bool) -> Result<PathBuf> {
 }
 
 /// Wait for the app's request in Inbox. Returns the action that allows it.
-async fn app_request(origin: &str, dir: &Path, action: &str) -> Result<String> {
+async fn app_request(origin: &str, lab: &Lab, action: &str) -> Result<String> {
+    let dir = &lab.dir;
+    // The key of the publisher that signed the app, from that publisher's Home.
+    let signer = open_publisher_key(&lab.remote)?;
+    let expected = format!(
+        "\"notes-app\" (publisher key {}) asks to {action} \"note.txt\" in its own folder.",
+        signer.fingerprint()
+    );
     let start = Instant::now();
     loop {
         let (status, body) = owner(origin, dir, "inbox", "/api/apps/inbox/summary", None).await?;
@@ -1142,10 +1170,9 @@ async fn app_request(origin: &str, dir: &Path, action: &str) -> Result<String> {
         let entries = body["notifications"]["entries"]
             .as_array()
             .context("Inbox entries")?;
-        let card = entries.iter().find(|entry| {
-            let text = entry["body"].as_str().unwrap_or_default();
-            text.contains(".AppData/notes-app/note.txt") && text.contains(action)
-        });
+        let card = entries
+            .iter()
+            .find(|entry| entry["body"] == expected.as_str());
         if let Some(id) = card.and_then(|card| card["action_ref"]["action_id"].as_str()) {
             return Ok(id.to_string());
         }
@@ -1157,8 +1184,9 @@ async fn app_request(origin: &str, dir: &Path, action: &str) -> Result<String> {
     }
 }
 
-async fn allow(origin: &str, dir: &Path, action: &str) -> Result<()> {
-    let id = app_request(origin, dir, action).await?;
+async fn allow(origin: &str, lab: &Lab, action: &str) -> Result<()> {
+    let dir = &lab.dir;
+    let id = app_request(origin, lab, action).await?;
     let body = json!({"action_id": id});
     let (status, body) = owner(origin, dir, "inbox", "/api/apps/inbox/actions", Some(body)).await?;
     ensure!(status == 200, "allow {action}: {status} {body}");
@@ -1173,31 +1201,97 @@ async fn an_app_saves_its_note_and_the_next_version_shows_it() -> Result<()> {
     let dir = &lab.dir;
     let gateway = start_gateway(lab.consumer_home.path(), dir)?;
     let origin = bind_url(&gateway);
-    let _check = save_protected_draft(&origin, dir).await?;
+    let _check = save_protected_draft(&origin, &lab).await?;
     let first = lab.stage(&saving_app(&lab.remote, "0.4.0", true)?)?;
     install_ok(&origin, dir, &first).await?;
     let id = launch_ok(&origin, dir, "notes-app", &first).await?;
-    allow(&origin, dir, "write").await?;
+    allow(&origin, &lab, "write").await?;
     shows(&origin, dir, &id, "saved").await?;
 
-    // The note sits in the owner's own folder and only they can open it.
+    // The note sits in the owner's own files, in the folder of this publisher's
+    // app, and only the owner can open it.
     let session = auth::load_active_session_grant(dir, "auth:notes-owner", auth::now_ts())?;
     let person = auth::load_principal_for_proof_binding(dir, &session.proof_binding_id)?;
-    let uri = format!("{}/.AppData/notes-app/note.txt", person.localhost_root);
-    let path = elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).context("note")?;
-    let sealed = fs::read(&path)?;
+    let uri = format!("{}/.AppData", person.localhost_root);
+    let folder = elastos_common::localhost::rooted_localhost_fs_path(dir, &uri).context("data")?;
+    let own: Vec<_> = fs::read_dir(folder)?
+        .map(|entry| Ok(entry?.path().join("note.txt")))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|note| note.exists())
+        .collect();
+    let [path] = own.as_slice() else {
+        anyhow::bail!("expected one note: {own:?}");
+    };
+    ensure!(
+        !path.ends_with("notes-app/note.txt"),
+        "the folder is named after the app alone"
+    );
+    let sealed = fs::read(path)?;
     ensure!(!sealed.windows(10).any(|bytes| bytes == b"first note"));
 
-    let next = lab.publish(&saving_app(&lab.remote, "0.5.0", false)?)?;
+    let files = saving_app(&lab.remote, "0.5.0", false)?;
+    let next = lab.publish(&files)?;
     lab.refresh(2)?;
     ensure!(
         lab.active()? == next,
         "the update waits though it asks for nothing new"
     );
     let id = launch_ok(&origin, dir, "notes-app", &next).await?;
-    allow(&origin, dir, "read").await?;
+    allow(&origin, &lab, "read").await?;
     shows(&origin, dir, &id, "first note").await?;
-    ensure!(fs::read(&path)? == sealed, "showing the note changed it");
+    ensure!(fs::read(path)? == sealed, "showing the note changed it");
+
+    // Another publisher the owner approves signs the very same files. They are
+    // not stored again under that name, and the app keeps its publisher.
+    let other = open_publisher_key(dir)?;
+    let mut config = fs::read_to_string(dir.join("config.toml"))?;
+    config.push_str(&format!(
+        "\n[[trusted_publishers]]\ndid = {:?}\nfingerprint = {:?}\napproved_at = 1\n",
+        other.did(),
+        other.fingerprint()
+    ));
+    fs::write(dir.join("config.toml"), config)?;
+    let signature = dir.join("other.sig.json");
+    elastos_server::publisher_key::sign_bundle(dir, &files, Some(&signature))?;
+    let refused = elastos(lab.consumer_home.path())
+        .args(["stage-bundle", "--signature"])
+        .arg(&signature)
+        .arg(&files)
+        .output()?;
+    let told = String::from_utf8(refused.stderr)?;
+    ensure!(
+        !refused.status.success() && told.contains("Remove that app first."),
+        "{told}"
+    );
+
+    // After a restart the app still opens with its note.
+    drop(gateway);
+    let gateway = start_gateway(lab.consumer_home.path(), dir)?;
+    let origin = bind_url(&gateway);
+    let id = launch_ok(&origin, dir, "notes-app", &next).await?;
+    allow(&origin, &lab, "read").await?;
+    shows(&origin, dir, &id, "first note").await?;
+
+    // The owner removes the app, which ends the running copy. The note stays
+    // where it is, and the same app installed again shows it.
+    let app = list_installed_apps(dir)?.remove(0);
+    let body = json!({"publisher_did": lab.did, "app_name": "notes-app",
+        "install_number": app.install_number});
+    let (status, body) = owner(&origin, dir, "home", "/api/home/apps/remove", Some(body)).await?;
+    ensure!(status == 200, "{status} {body}");
+    ensure!(list_installed_apps(dir)?.is_empty());
+    let rows = runtime_rows(dir).await?;
+    ensure!(
+        rows.iter()
+            .any(|row| row["id"] == id.as_str() && row["cause"] == "stopped: removed"),
+        "the removed app kept running: {rows:?}"
+    );
+    ensure!(fs::read(path)? == sealed, "the removal touched the note");
+    install_ok(&origin, dir, &next).await?;
+    let id = launch_ok(&origin, dir, "notes-app", &next).await?;
+    allow(&origin, &lab, "read").await?;
+    shows(&origin, dir, &id, "first note").await?;
     Ok(())
 }
 
