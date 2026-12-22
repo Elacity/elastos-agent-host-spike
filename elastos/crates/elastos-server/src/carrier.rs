@@ -1621,10 +1621,12 @@ async fn join_gossip_topic_direct(
     let receiver_task = tokio::spawn(async move {
         if let Some((service, home)) = market {
             let mut rx = iroh_receiver;
-            // Announce again now and then: a notice ends after a day, and one
-            // published from the command line has not been sent yet.
-            let mut again = tokio::time::interval(Duration::from_secs(900));
+            // An app published from the command line is announced soon after.
+            // The others are announced again now and then: a notice ends after
+            // a day, and somebody may have missed it.
+            let mut again = tokio::time::interval(Duration::from_secs(10));
             again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut announced = (Vec::new(), tokio::time::Instant::now());
             loop {
                 let event = tokio::select! {
                     event = rx.next() => match event {
@@ -1641,6 +1643,12 @@ async fn join_gossip_topic_direct(
                     event,
                     None | Some(Ok(iroh_gossip::api::Event::NeighborUp(_)))
                 ) {
+                    let offered = bundle_transfer::offered(&home);
+                    let recent = announced.1.elapsed() < Duration::from_secs(900);
+                    if event.is_none() && recent && offered == announced.0 {
+                        continue;
+                    }
+                    announced = (offered, tokio::time::Instant::now());
                     for n in bundle_transfer::restore(&home) {
                         if let Ok(data) = notice_frame(&n) {
                             let _ = service.1.broadcast(data).await;

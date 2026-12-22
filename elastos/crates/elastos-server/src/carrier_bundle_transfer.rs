@@ -548,6 +548,16 @@ async fn idle_io<T>(future: impl std::future::Future<Output = std::io::Result<T>
         .map_err(Into::into)
 }
 
+/// The apps this Home offers now, by content ID.
+pub(super) fn offered(home: &Path) -> Vec<String> {
+    let mut cids = PublishedCapsuleStore::load(home).map_or_else(|_| vec![], |store| store.cids);
+    cids.retain(|id| {
+        home.join(format!("marketplace-published/{id}.notice"))
+            .is_file()
+    });
+    cids
+}
+
 // Announce again only this Home's own signed notices whose app is still in the
 // bounded publication index, dated today so they are not dropped as old.
 pub(super) fn restore(home: &Path) -> Vec<super::CapsuleAnnouncementV1> {
@@ -568,7 +578,22 @@ pub(super) fn restore(home: &Path) -> Vec<super::CapsuleAnnouncementV1> {
         let n: CapsuleAnnouncementV1 = serde_json::from_slice(&bytes).ok()?;
         (n.payload.bundle_cid == id).then(|| renew_notice(&key, n).ok())?
     };
-    store.cids.into_iter().filter_map(read).collect()
+    // Only the newest version of an app, or an old one could take its place.
+    let mut newest: Vec<CapsuleAnnouncementV1> = Vec::new();
+    for notice in store.cids.into_iter().filter_map(read) {
+        let offer = &notice.payload;
+        match newest.iter_mut().find(|n| n.payload.name == offer.name) {
+            Some(old) => {
+                let order =
+                    crate::update::compare_release_versions(&old.payload.version, &offer.version);
+                if order.is_ok_and(|order| order.is_gt()) {
+                    *old = notice;
+                }
+            }
+            None => newest.push(notice),
+        }
+    }
+    newest
 }
 
 #[cfg(test)]

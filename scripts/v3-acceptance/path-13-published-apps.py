@@ -106,9 +106,11 @@ with Case("CC-3") as case:
         project = alice.folder / APP
         first = build(alice, project, "0.1.0", SAVE)
         alice.run("sign-bundle", first, "--out", alice.folder / "first.sig.json")  # makes this Home's publisher key
-        one = publish(alice, first)
+        code, _, err = alice.command("publish", first, "--bundle", "--key", alice.data / "publisher/signing.key")
+        assert code and "Start Home once" in err, f"publishing before Home ever ran says: {err}"
         join_homes(alice, bob)
         bob.enrol("Bob")
+        one = publish(alice, first)  # both Homes are running
 
         # 1. Bob finds the app in his Marketplace, and reads what it asks for. Finding it changes nothing.
         market = Market(bob)
@@ -146,6 +148,9 @@ with Case("CC-3") as case:
         app = bob.open_from_launcher(APP, two["bundle_cid"])
         shown = bob.settle(app, ("0.2.0 ",))
         assert shown.startswith("0.2.0 read ok") and "first note" in shown, f"the update lost the note: {shown}"
+
+        # The Marketplace knows it too: no older version is offered again.
+        assert market.offer("0.2.0")["install_state"] == "installed", "Marketplace offers what is installed"
 
         # 5. Bob removes it in Marketplace.
         reply = market.remove(offer)
