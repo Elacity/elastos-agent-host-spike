@@ -22,6 +22,7 @@ pub mod bundle_admission;
 pub(crate) mod bundle_revocation;
 #[cfg(test)]
 mod bundle_start_tests;
+pub mod capability_summary;
 pub(crate) mod capsule_record;
 pub mod carrier;
 #[cfg(test)]
