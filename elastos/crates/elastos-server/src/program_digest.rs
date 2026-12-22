@@ -195,8 +195,15 @@ pub(crate) mod tests {
 
     /// Take this thread's file system as one that keeps change times. A test
     /// machine may keep its temporary files on one that is not on the list.
-    pub(crate) fn rely_on_this_file_system() {
+    pub(crate) fn rely_on_this_file_system() -> impl Drop {
+        struct Until;
+        impl Drop for Until {
+            fn drop(&mut self) {
+                RELIED_ON.with(|relied| relied.set(false));
+            }
+        }
         RELIED_ON.with(|relied| relied.set(true));
+        Until
     }
 
     pub(super) fn trusted(file: &File) -> bool {
@@ -210,6 +217,17 @@ pub(crate) mod tests {
     /// How often this thread read a whole program file for a launch check.
     pub(crate) fn full_reads() -> usize {
         FULL_READS.with(Cell::get)
+    }
+
+    /// These proofs change files and look for it in their times. On a file
+    /// system that counts whole seconds that shows nothing, for a test as for
+    /// Home, so say what the machine lacks.
+    pub(crate) fn needs_fine_times(path: &Path) {
+        let state = FileState::of(&File::open(path).unwrap()).unwrap();
+        assert!(
+            state.changed.1 > 0,
+            "this test needs temporary files on a file system with times finer than a second"
+        );
     }
 
     /// Keep `sha256` for the file as it is now, whatever its bytes are.
@@ -240,6 +258,7 @@ pub(crate) mod tests {
                 kept: Mutex::new(Kept(Vec::new())),
             };
             std::fs::write(program.path(), FIRST).unwrap();
+            needs_fine_times(&program.path());
             assert_eq!(program.check(true), (sha(FIRST), true));
             assert_eq!(program.check(true), (sha(FIRST), false), "kept");
             program
@@ -288,6 +307,19 @@ pub(crate) mod tests {
         let opened = std::fs::Permissions::from_mode(0o666);
         std::fs::set_permissions(program.path(), opened).unwrap();
         assert_eq!(program.check(true), (sha(FIRST), true));
+    }
+
+    /// The launch check's own reader of the running image, on this test program.
+    #[test]
+    fn the_running_image_is_read_once_and_named_by_its_real_hash() {
+        use crate::running_executable::RunningExecutable;
+        let _relied = rely_on_this_file_system();
+        needs_fine_times(&std::env::current_exe().unwrap());
+        let whole = RunningExecutable::current().unwrap().sha256;
+        assert_eq!(RunningExecutable::launch_sha256().unwrap(), whole);
+        let reads = full_reads();
+        assert_eq!(RunningExecutable::launch_sha256().unwrap(), whole);
+        assert_eq!(full_reads(), reads, "the kept hash answered");
     }
 
     #[test]
