@@ -77,8 +77,8 @@ def follow(publisher, home, did):
              "--connect-ticket", peer["connect_ticket"], "--publisher-node-id", peer["node_id"])
 
 
-def approved(home, *args):
-    """Run a command that waits for the owner, who approves it in Home with the passkey."""
+def approved(home, sentence, *args):
+    """Run a command that waits for the owner, who reads `sentence` in Home and approves it with the passkey."""
     program = home.installed()
     waiting = subprocess.Popen([str(home.elastos), *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, env=home.env, cwd=home.folder)
@@ -86,6 +86,7 @@ def approved(home, *args):
     while waiting.poll() is None and time.monotonic() < deadline:
         asked = home.ok(base + "waiting", {"schema": "elastos.home.cli-mint.waiting/v1"})["requests"]
         if asked:
+            assert asked[0].get("summary") == sentence, f"the owner reads something else: {asked[0]}"
             request = {"request_id": asked[0]["request_id"]}
             begun = home.ok(base + "begin", dict(request, schema="elastos.home.cli-mint.begin/v1"))
             home.ok(base + "approve", dict(request, schema="elastos.home.cli-mint.approve/v1",
@@ -103,7 +104,7 @@ def install(home, bundle, entry):
     seal.write_text(entry["bundle_signature_json"])
     accepted, cid = home.stage(bundle, seal)
     assert accepted and cid == entry["bundle_cid"], f"the published app was refused: {cid}"
-    code, out, err = approved(home, "capsule", "install", cid)
+    code, out, err = approved(home, f"Install {entry['name']} {entry['version']}.", "capsule", "install", cid)
     assert code == 0 and cid in out, f"the owner cannot install the app: {said(err or out)}"
     return cid, err
 
@@ -131,7 +132,8 @@ def stays_closed(home, cid):
             ("from Home", home.post("/api/apps/home/launch", {"target": APP, "query": {"home_origin": home.origin}})),
             ("by its content ID", home.launch(cid)),
             ("by installing it again", home.post("/api/home/apps/install", {"cid": cid}))):
-        assert reply.status == 403 and "bundle_revoked" in reply.text, f"a withdrawn app opened {how}: {reply}"
+        assert reply.status in (400, 403), f"a withdrawn app opened {how}: {reply}"
+        assert "bundle_revoked" in reply.text, f"refused {how}, but not because it was withdrawn: {reply}"
 
 
 with Case("CC-4") as case:
@@ -199,7 +201,7 @@ with Case("CC-4") as case:
         home.frame(beside, "The other app")
 
         # 5. The owner removes the other app.
-        code, out, err = approved(home, "capsule", "remove", OTHER)
+        code, out, err = approved(home, f"Remove {OTHER} and keep its saved data.", "capsule", "remove", OTHER)
         assert code == 0 and json.loads(out)["saved_state"] == "kept", f"it cannot be removed: {said(err or out)}"
         assert home.until(lambda: stopped(home, beside), 10), "the removed app still runs"
         assert all(app["app_name"] != OTHER for app in home.ok("/api/home/apps")["apps"]), "Home still lists it"

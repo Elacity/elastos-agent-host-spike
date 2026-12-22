@@ -761,6 +761,7 @@ async fn deleting_app_data_never_reaches_another_owner() -> Result<()> {
     // Installed again while its own removal was still running: the data stays.
     let alone = tempfile::tempdir()?;
     let dir = alone.path();
+    fs::copy(data.join("components.json"), dir.join("components.json"))?;
     restore_installed_app(dir, app.clone())?;
     let own = saved_state_folder(dir, &user, did, "notes-app")?;
     fs::create_dir_all(&own)?;

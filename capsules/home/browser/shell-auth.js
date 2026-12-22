@@ -473,7 +473,11 @@ function showHomeCliMintPrompt(request) {
   setCliMintActionsVisible(true);
   if (cliMintTitle) cliMintTitle.textContent = "Allow this terminal";
   if (cliMintCopy) {
-    cliMintCopy.textContent = `Terminal request ${code} is waiting for permission to launch Home apps. Use your passkey to allow it. This permission lasts 5 minutes.`;
+    // Home writes the summary of a request that covers one change only.
+    const change = readText(request.summary);
+    cliMintCopy.textContent = change
+      ? `Terminal request ${code} asks for one change: ${change} Use your passkey to allow only this. This permission lasts 5 minutes.`
+      : `Terminal request ${code} is waiting for permission to launch Home apps. Use your passkey to allow it. This permission lasts 5 minutes.`;
   }
   cliMintPrompt.hidden = false;
   cliMintPrompt.setAttribute("aria-hidden", "false");
