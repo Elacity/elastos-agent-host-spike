@@ -49,7 +49,8 @@ def one_new(home, known):
 
 def pinned_app(home, name):
     """The same starter app, but it names the interface packages it uses one by one."""
-    project, _ = home.new_app(name)
+    home.run("capsule", "init", name)
+    project = home.folder / name
     source = project / "src/lib.rs"
     code = source.read_text()
     start = code.index("wit_bindgen::generate!(")
