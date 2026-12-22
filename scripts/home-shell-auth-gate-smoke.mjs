@@ -12,6 +12,15 @@ const nativeAbortAny = AbortSignal.any;
 const nativeAbortTimeout = AbortSignal.timeout;
 AbortSignal.any = undefined;
 AbortSignal.timeout = undefined;
+const fakeClockTimeoutIds = new Set();
+const nativeClearImmediate = globalThis.clearImmediate;
+const fakeIdsPassedToClearImmediate = [];
+globalThis.clearImmediate = (id) => {
+  if (fakeClockTimeoutIds.has(id) || typeof id === "number") {
+    fakeIdsPassedToClearImmediate.push(id);
+  }
+  return nativeClearImmediate(id);
+};
 const eventSources = [];
 let nextIntervalId = 1;
 let nextEventPollTimerId = 10_000;
@@ -284,6 +293,14 @@ globalThis.window = {
     intervals.delete(id);
   },
   clearTimeout(id) {
+    // Fake clock ids stay in this set after they fire, so a later clearTimeout
+    // cannot hand a number to native clearImmediate. Node 22 throws on that;
+    // Node 24 and 26 ignore it. The sign-in timeout check must agree on both.
+    if (fakeClockTimeoutIds.has(id)) {
+      eventPollTimers.delete(id);
+      requestDeadlineTimers.delete(id);
+      return;
+    }
     if (eventPollTimers.delete(id)) return;
     if (requestDeadlineTimers.delete(id)) return;
     if (id) clearImmediate(id);
@@ -296,12 +313,14 @@ globalThis.window = {
   setTimeout(callback, delay) {
     if (delay === 10_000 || delay === 35_000) {
       const id = nextEventPollTimerId++;
+      fakeClockTimeoutIds.add(id);
       requestDeadlineTimers.set(id, { callback, delay });
       requestDeadlines.push(delay);
       return id;
     }
     if (callback?.name === "pollHomeEvents") {
       const id = nextEventPollTimerId++;
+      fakeClockTimeoutIds.add(id);
       eventPollTimers.set(id, { callback, delay });
       return id;
     }
@@ -664,6 +683,11 @@ try {
   ownedSessionTimedOut = error.name === "TimeoutError";
 }
 assert(ownedSessionTimedOut && hasHomeAuthorityToken(), "owned session timeout lost its bounded refusal or authority");
+assert(
+  fakeIdsPassedToClearImmediate.length === 0,
+  "session timeout check passed a fake clock id to native clearImmediate",
+  fakeIdsPassedToClearImmediate,
+);
 assert(requestDeadlineTimers.size === 0, "default session timeout retained its timer");
 resolveSessionRefresh = null;
 sessionResponseMode = "success";
@@ -824,6 +848,11 @@ const reconnectDeadlines = requestDeadlines.slice(reconnectDeadlineStart);
 assert(reconnectDeadlines.length > 0 && reconnectDeadlines.every(delay => delay === 10_000),
   "Home reconnect requests lost their finite deadline", reconnectDeadlines);
 assert(requestDeadlineTimers.size === 0, "closed event channel retained request deadlines");
+assert(
+  fakeIdsPassedToClearImmediate.length === 0,
+  "event recovery passed a fake clock id to native clearImmediate",
+  fakeIdsPassedToClearImmediate,
+);
 
 assert(elementForSelector("#active-shell-frame").getAttribute("src") === elementForSelector("#active-shell-frame").src,
   "fake iframe src property and content attribute diverged");
