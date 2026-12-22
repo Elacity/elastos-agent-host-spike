@@ -3,8 +3,9 @@
 The owner opens Assistant from Home's launcher and sends prompts to the local model that Home offers. While the
 answer grows, this test looks at the two live programs, the engine and the model provider, from outside:
 - who started them, what they hold open, which limits the system put on them;
-- it tries what they must not do: open Home's keys, settings and other files, run or start another program,
-  reach any address or another program's socket, signal another process. How: scripts/installed-engine-box.py.
+- it tries what they must not do, such as opening Home's keys, settings and other files, running or starting
+  another program, reaching an address and signalling another process. needed_facts() in
+  scripts/installed-engine-box.py lists what is asked of each program on each system.
 The model provider's manifest on disk was changed after the release was signed, to one that grants nothing. Home
 must keep to the copy inside its own signed program, so the engine still answers.
 Then Home is killed: both programs must end, and the next start clears what was left and answers in the box again.
@@ -14,7 +15,7 @@ macOS needs a second kind of answer. It gives no exact one about another process
 processes: it says "refused" even where the rules allow some. So the harness takes on the live process's own rules
 and tries those itself. The result gives each kind its own number: seen on the running programs, tried under their
 rules, and seen with the engine absent or cleaned up. And macOS shows no other process's core-dump limit: the result
-names that as not visible, and a Runtime test reads it from inside a test engine. On Linux all is seen live.
+names that as not visible, and a Runtime test reads it from inside a test engine. On Linux nothing is tried this way.
 
 Not tried here: getting a model from Marketplace (the installed-Home journey in CI does that), the refusal on an
 Ubuntu that forbids private namespaces, and the static release (scripts/ci-engine-box.sh does both).

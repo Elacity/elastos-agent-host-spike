@@ -114,6 +114,8 @@ process's own rules and tries those calls itself. The result counts these
 tries apart from what was seen on the live processes. Something it could not read
 never counts: it looks again, and in the end the check fails with that reason.
 
+The table describes the engine. The script lists what it asks of each program.
+
 | | Linux x86_64 and aarch64 | macOS on Apple silicon |
 | --- | --- | --- |
 | Started by | Runtime, as its direct child | Runtime's pinned watcher |
