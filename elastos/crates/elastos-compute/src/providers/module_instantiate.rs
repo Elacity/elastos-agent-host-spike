@@ -179,11 +179,9 @@ pub(super) async fn verify_and_run(
         .map_err(deny)
 }
 
-/// The permit covers compilation only.
-fn compile_child(
-    bytes: &[u8],
-    _permit: tokio::sync::OwnedSemaphorePermit,
-) -> Result<Module, &'static str> {
+/// What every part must be: a core module that imports nothing and exports its
+/// memory, `alloc` and `run`. The build asks the same question as a start.
+pub fn check_part(bytes: &[u8]) -> Result<(), &'static str> {
     let types = Validator::new()
         .validate_all(bytes)
         .map_err(|_| "invalid WebAssembly")?;
@@ -208,6 +206,15 @@ fn compile_child(
     if !(memory && alloc && run) {
         return Err("invalid memory, alloc or run export");
     }
+    Ok(())
+}
+
+/// The permit covers compilation only.
+fn compile_child(
+    bytes: &[u8],
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Module, &'static str> {
+    check_part(bytes)?;
     let engine = ComponentProvider::engine().map_err(|_| "engine setup failed")?;
     Module::from_binary(&engine, bytes).map_err(|_| "child compilation failed")
 }

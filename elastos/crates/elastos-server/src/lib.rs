@@ -75,6 +75,7 @@ mod start_census_tests;
 pub use component::{
     validate_component_imports, validate_component_imports_for_contract, ALLOWED_BUS_IMPORTS,
 };
+pub mod app_library;
 pub mod content;
 pub mod crypto;
 pub(crate) mod custody_consent;

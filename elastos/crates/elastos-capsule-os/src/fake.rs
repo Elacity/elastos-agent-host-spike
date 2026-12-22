@@ -25,6 +25,17 @@ pub struct FakeHost {
     presented: Vec<Document>,
 }
 
+/// Run a future of the app against [`FakeHost`], which answers at once.
+pub fn drive<T>(future: impl Future<Output = T>) -> T {
+    use std::task::{Context, Poll};
+    let mut future = std::pin::pin!(future);
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("the app waits for something that FakeHost does not give"),
+    }
+}
+
 impl FakeHost {
     pub fn new() -> Self {
         Self::default()
@@ -154,21 +165,10 @@ impl FakeHost {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::host::{check_rooted_uri, check_utf8_text};
     use crate::ui::Block;
-    use std::task::{Context, Poll};
-
-    pub(crate) fn drive<T>(future: impl Future<Output = T>) -> T {
-        let mut future = std::pin::pin!(future);
-        let waker = std::task::Waker::noop();
-        let mut context = Context::from_waker(waker);
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => value,
-            Poll::Pending => panic!("the fake host finishes in one poll"),
-        }
-    }
 
     #[test]
     fn fake_host_denies_grant_read_and_present() {

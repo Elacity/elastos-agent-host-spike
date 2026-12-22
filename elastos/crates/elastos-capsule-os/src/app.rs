@@ -82,7 +82,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::{tests::drive, FakeHost};
+    use crate::fake::{drive, FakeHost};
 
     #[derive(Default)]
     struct Notes {

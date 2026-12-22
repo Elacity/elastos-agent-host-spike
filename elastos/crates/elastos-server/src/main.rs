@@ -732,6 +732,17 @@ enum CapsuleSubcommand {
         /// Parent directory for the project (defaults to the current directory)
         #[arg(long)]
         dir: Option<PathBuf>,
+
+        /// Start with an app that runs a part of its own
+        #[arg(long)]
+        with_part: bool,
+    },
+
+    /// Replace a project's copy of the app library with the one of this elastos
+    Renew {
+        /// Capsule directory
+        #[arg(default_value = ".")]
+        dir: PathBuf,
     },
 
     /// Build a clean Bus v2 capsule bundle and print its CID and directory
@@ -1866,9 +1877,14 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             lifecycle,
             interactive,
         } => match command {
-            Some(CapsuleSubcommand::Init { name, dir }) => {
-                init_cmd::run_capsule_init(name, dir)?;
+            Some(CapsuleSubcommand::Init {
+                name,
+                dir,
+                with_part,
+            }) => {
+                init_cmd::run_capsule_init(name, dir, with_part)?;
             }
+            Some(CapsuleSubcommand::Renew { dir }) => init_cmd::run_capsule_renew(dir)?,
             Some(CapsuleSubcommand::Build(options)) => {
                 build_cmd::run_with_options(options)?;
             }

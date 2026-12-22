@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 mod encode;
 mod hermetic;
 mod modules;
+mod parts;
 #[cfg(all(test, unix))]
 use modules::module_name;
 use modules::{path_text, scan_forbidden_host_paths, Modules};
@@ -74,7 +75,9 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let (manifest, _) = checked_entry(&dir)?;
     let entry = Path::new(&manifest.entrypoint);
     contained_output(&dir, entry)?;
-    let component = build_component(&dir, &Modules::new())?;
+    check_wit(&dir)?;
+    let program = build_core(&dir, Path::new(""))?;
+    let component = encode_and_scan(&program.wasm, &program.forbidden_paths)?;
     let out = write_component(&dir, entry, &component)?;
     println!(
         "{}  {}",
@@ -202,38 +205,60 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     bundle_place(&dir, &out, earlier)?;
     // The entrypoint is relative to the fresh bundle, not the source tree.
     entry_parts(Path::new(&manifest.entrypoint))?;
-    let modules = collect_modules(&dir)?;
+    if let Some(hint) = elastos_server::app_library::renewal_hint(&dir)? {
+        eprintln!("{hint}");
+    }
+    let mut modules = collect_modules(&dir)?;
     modules::check_sizes(&modules)?;
-    if !modules.is_empty() && options.sign_key_file.is_none() {
-        eprintln!(
-            "This app has parts, and no Home installs them unsigned. \
-             Build again with --sign-key-file <publisher key>; `elastos keys publisher` prints its path."
-        );
+    let parts = parts::names(&dir)?;
+    if let Some(name) = parts.iter().find(|name| modules.contains_key(*name)) {
+        anyhow::bail!("the part {name} is in parts/ and in modules/; keep one of them");
     }
     let key = options.sign_key_file.as_deref();
-    let seed = key.map(sign::read_seed_file).transpose()?;
+    let mut seed = key.map(sign::read_seed_file).transpose()?;
     let entry = Path::new(&manifest.entrypoint);
     let scratch;
-    let (mut component, inputs) = if let Some(image) = image {
+    let mut inputs = dir.clone();
+    let core: Box<CompileCrate> = if let Some(image) = image {
         scratch = tempfile::tempdir()?;
         let root = scratch.path().canonicalize()?;
         anyhow::ensure!(
             !root.starts_with(&dir),
             "the build directory must stay outside the capsule"
         );
-        let workspace = root.join("workspace");
-        hermetic::stage_hermetic_source(&dir, &workspace, entry)?;
+        inputs = root.join("workspace");
+        hermetic::stage_hermetic_source(&dir, &inputs, entry)?;
         anyhow::ensure!(
-            checked_entry(&workspace)?.1 == bytes,
+            checked_entry(&inputs)?.1 == bytes,
             "capsule.json changed during staging"
         );
-        check_wit(&workspace)?;
-        let component =
-            hermetic::run_hermetic_cargo(&dir, &root, options.vendor.as_deref(), image)?;
-        (component, workspace)
+        anyhow::ensure!(
+            parts::names(&inputs)? == parts,
+            "parts/ changed during staging"
+        );
+        let (dir, vendor) = (dir.clone(), options.vendor);
+        Box::new(move |krate| {
+            hermetic::run_hermetic_cargo(&dir, &root, vendor.as_deref(), &image, krate)
+        })
     } else {
-        (build_component(&dir, &modules)?, dir.clone())
+        let dir = dir.clone();
+        Box::new(move |krate| build_core(&dir, krate))
     };
+    check_wit(&inputs)?;
+    for name in parts {
+        let part = parts::check(core(&Path::new("parts").join(&name))?);
+        let part = part.map_err(|error| error.context(format!("the part {name}")))?;
+        modules.insert(name, part);
+    }
+    modules::check_sizes(&modules)?;
+    let program = core(Path::new(""))?;
+    modules::check_paths(&modules, &program.forbidden_paths)?;
+    let mut component = encode_and_scan(&program.wasm, &program.forbidden_paths)?;
+    if seed.is_none() && !modules.is_empty() {
+        // Home installs parts only under a signed record inside the app.
+        seed = Some(parts::own_seed()?);
+        eprintln!("Signed the app together with its parts, with your own key.");
+    }
     if let Some(seed) = seed {
         let deps: Vec<_> = modules
             .iter()
@@ -244,9 +269,12 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
         debug_assert!(signed.wasm.ends_with(&signed.record));
         component = signed.wasm;
     }
-    let cid = assemble_clean_bundle(
-        &dir, &inputs, &manifest, &bytes, &component, &modules, &out, earlier,
-    )?;
+    let built = Built {
+        inputs: &inputs,
+        component: &component,
+        modules: &modules,
+    };
+    let cid = assemble_clean_bundle(&dir, &manifest, &bytes, built, &out, earlier)?;
     if options.json {
         let mut receipt = serde_json::json!({
             "bundle_cid": cid,
@@ -276,23 +304,36 @@ fn check_wit(dir: &Path) -> anyhow::Result<()> {
         Ok(bytes) if bytes.as_slice() == BUS_V2_WIT => {}
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
         Ok(_) | Err(_) => {
-            anyhow::bail!("{WIT_FILE} does not match the embedded Bus v2 WIT");
+            anyhow::bail!(
+                "{WIT_FILE} does not match the embedded Bus v2 WIT; \
+                 if you did not edit it, run elastos capsule renew"
+            );
         }
     }
     Ok(())
 }
 
-fn build_component(dir: &Path, modules: &Modules) -> anyhow::Result<Vec<u8>> {
-    check_wit(dir)?;
-    let cdylib = one_cdylib(dir)?;
+/// Compiles the crate at a path inside the project, here or in the pinned builder.
+type CompileCrate = dyn Fn(&Path) -> anyhow::Result<Core>;
+
+/// One crate of the project, compiled to a core module.
+struct Core {
+    wasm: Vec<u8>,
+    /// Text of this computer that no built file may hold.
+    forbidden_paths: Vec<String>,
+}
+
+/// Compile the crate at `krate` inside the project `dir`; empty is the app itself.
+fn build_core(dir: &Path, krate: &Path) -> anyhow::Result<Core> {
+    let krate = dir.join(krate);
+    let cdylib = one_cdylib(&krate)?;
     let scratch = tempfile::tempdir()?;
     let target_dir = scratch.path().canonicalize()?;
     if target_dir.starts_with(dir) {
         anyhow::bail!("the build directory must stay outside the capsule");
     }
     let remaps = remap_rustflags(dir, &target_dir, home_folder)?;
-    modules::check_paths(modules, &remaps.forbidden_paths)?;
-    let built = cargo(dir)
+    let built = cargo(&krate)
         .args([
             "build",
             "--locked",
@@ -302,7 +343,7 @@ fn build_component(dir: &Path, modules: &Modules) -> anyhow::Result<Vec<u8>> {
             "--release",
             "--manifest-path",
         ])
-        .arg(dir.join("Cargo.toml"))
+        .arg(krate.join("Cargo.toml"))
         .env("CARGO_ENCODED_RUSTFLAGS", remaps.encoded)
         .env("CARGO_BUILD_BUILD_DIR", &target_dir)
         .env("CARGO_TARGET_DIR", &target_dir)
@@ -314,9 +355,12 @@ fn build_component(dir: &Path, modules: &Modules) -> anyhow::Result<Vec<u8>> {
         .join(TARGET)
         .join("release")
         .join(format!("{cdylib}.wasm"));
-    let core = std::fs::read(&core_path)
+    let wasm = std::fs::read(&core_path)
         .map_err(|_| anyhow::anyhow!("missing built core module {}", core_path.display()))?;
-    encode_and_scan(&core, &remaps.forbidden_paths)
+    Ok(Core {
+        wasm,
+        forbidden_paths: remaps.forbidden_paths,
+    })
 }
 
 fn encode_and_scan(core: &[u8], forbidden: &[String]) -> anyhow::Result<Vec<u8>> {
@@ -482,13 +526,18 @@ fn bundle_destination(dir: &Path, out: &Path, earlier: Option<&str>) -> anyhow::
     Ok(root.join(relative))
 }
 
+/// What one build made, and the tree its icons come from.
+struct Built<'a> {
+    inputs: &'a Path,
+    component: &'a [u8],
+    modules: &'a Modules,
+}
+
 fn assemble_clean_bundle(
     dir: &Path,
-    inputs: &Path,
     manifest: &CapsuleManifest,
     manifest_bytes: &[u8],
-    component_bytes: &[u8],
-    modules: &Modules,
+    built: Built<'_>,
     out_dir: &Path,
     earlier: Option<&str>,
 ) -> anyhow::Result<String> {
@@ -501,7 +550,7 @@ fn assemble_clean_bundle(
     let mut left = BUNDLE_WALK_BUDGET.max_total_bytes;
     for (path, bytes) in [
         ("capsule.json", manifest_bytes),
-        (&manifest.entrypoint, component_bytes),
+        (&manifest.entrypoint, built.component),
     ] {
         left = left
             .checked_sub(bytes.len() as u64)
@@ -511,7 +560,7 @@ fn assemble_clean_bundle(
     if let Some(icon) = &manifest.icon {
         for size in [32, 64, 128, 256] {
             let path = Path::new(icon.trim()).join(format!("icon-{size}.png"));
-            let file = bundle_file(inputs, &path, false)
+            let file = bundle_file(built.inputs, &path, false)
                 .with_context(|| format!("cannot open icon {}", path.display()))?;
             let meta = file.metadata()?;
             anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
@@ -523,7 +572,7 @@ fn assemble_clean_bundle(
             anyhow::ensure!(copied == meta.len(), "icon size changed during build");
         }
     }
-    for (name, bytes) in modules {
+    for (name, bytes) in built.modules {
         left = left
             .checked_sub(bytes.len() as u64)
             .context("bundle exceeds byte budget")?;
