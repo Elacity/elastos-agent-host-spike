@@ -6004,6 +6004,18 @@ impl Runtime {
                 "No component compute provider is configured".to_string(),
             ));
         };
+        // Whose app this is follows from who signed the program that runs. Under
+        // content that is not who signed the content, which only names it.
+        let program = starts.cid().to_string();
+        let signed = members.iter().find(|(cid, _)| *cid == program);
+        let program_signer = match signed {
+            Some((_, signer)) => signer.clone(),
+            None => {
+                return Err(BundleRefusal::StartFailed(
+                    "the program was not admitted".to_string(),
+                ))
+            }
+        };
         // The seal follows the asks. A capsule whose manifest asks for
         // nothing is loaded sealed: the provider refuses its calls to the
         // bridge itself, so no handler sees one, whoever installed it. One
@@ -6036,7 +6048,7 @@ impl Runtime {
         let held = launch
             .clone()
             .map(|launch| LaunchHeld::new(&self.launch_contents, &handle.id.0, launch));
-        self.hold_bundle_app(&handle, &accepted.signer_did);
+        self.hold_bundle_app(&handle, &program_signer);
         let started = self.start_loaded(
             component,
             &mut handle,
@@ -6439,6 +6451,12 @@ impl Runtime {
         held
     }
 
+    /// Test only: whose app the bridge takes the capsule `id` for right now.
+    #[cfg(test)]
+    pub(crate) fn bundle_app_of(&self, id: &str) -> Option<crate::app_data::AppData> {
+        self.bundle_apps.read().unwrap().get(id).cloned()
+    }
+
     /// Test only: the ceiling the bridge holds the capsule `id` to right now,
     /// each entry as it prints.
     #[cfg(test)]
@@ -6450,8 +6468,8 @@ impl Runtime {
 
     /// Test only: what an end left in this Runtime's own tables, by the name
     /// of each that still holds the instance's id. Empty is A12-R's "nothing
-    /// remains": no manifest ceiling, model-token ceiling, launch content or
-    /// stop request. The compute provider's activation entry and principal
+    /// remains": no manifest ceiling, model-token ceiling, launch content, stop
+    /// request or app. The compute provider's activation entry and principal
     /// are its tables: `provider_entry_for_test` reads the entry, and the
     /// provider's own row proves `forget_instance` takes the principal away.
     #[cfg(test)]
@@ -6468,6 +6486,9 @@ impl Runtime {
         }
         if table_holds(&self.activation_stops, id) {
             left.push("stop request");
+        }
+        if self.bundle_app_of(id).is_some() {
+            left.push("app");
         }
         left
     }

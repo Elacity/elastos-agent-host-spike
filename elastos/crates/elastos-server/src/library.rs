@@ -13306,6 +13306,7 @@ mod tests {
         // The owner still lists the place the folders are in. A file of the
         // owner's own stays usable, whatever its name looks like.
         let place = format!("{root}/.AppData");
+        let mut renamed = Vec::new();
         for name in ["My backup", "backup"] {
             let name = format!("{name}.0123456789abcdef0123456789abcdef");
             let mine = format!("{place}/{name}");
@@ -13328,13 +13329,23 @@ mod tests {
                 let answer = call(request.clone()).await;
                 assert_eq!(answer["status"], "ok", "{request} -> {answer}");
                 if request["op"] == "list" {
-                    let listed = answer["data"]["objects"].to_string();
-                    assert!(
-                        listed.contains(&name) && !listed.contains("notes."),
-                        "{listed}"
-                    );
+                    let mut listed: Vec<_> = answer["data"]["objects"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|object| object["name"].as_str().unwrap().to_owned())
+                        .collect();
+                    // Library's own records, and then the owner's files so
+                    // far by their exact names. No app's folder.
+                    assert!(listed.contains(&"LocalHost".to_owned()), "{listed:?}");
+                    listed.retain(|name| name != "LocalHost");
+                    let mut expected = renamed.clone();
+                    expected.push(name.clone());
+                    expected.sort_by_key(|name| name.to_lowercase());
+                    assert_eq!(listed, expected);
                 }
             }
+            renamed.push(format!("{name}.old"));
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"the note");
         let there = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
