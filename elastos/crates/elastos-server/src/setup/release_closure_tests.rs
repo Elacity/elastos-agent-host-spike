@@ -4123,10 +4123,31 @@ fn captured_warnings() -> (
     )
 }
 
-/// The folder's own time no longer counts, so the revocation file must: the
-/// first one ever written, and a later one, both written during a check.
+/// A revocation written inside the check, after its inputs were recorded.
 #[tokio::test]
-async fn browser_admission_refuses_an_app_revoked_while_it_is_checked() {
+async fn browser_admission_refuses_an_app_revoked_inside_its_check() {
+    let root = browser_archive(serde_json::json!([]));
+    let (home, admission, _) =
+        signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
+    install_row(&home, &admission, "browser", &root, true).await;
+    fs::create_dir_all(home.data.join("ElastOS/System/Auth")).unwrap();
+    let data = home.data.clone();
+    crate::setup::during_next_browser_check(&home.data, move || {
+        revoke_release_member(&data, &admission, "browser");
+    });
+    let refused = admit_browser_capsule_folder(&home.data, "browser").await;
+    assert!(home.data.join(crate::bundle_revocation::FILE).exists());
+    assert!(
+        refused.is_err(),
+        "an app revoked inside its check was admitted"
+    );
+}
+
+/// The folder's own time no longer counts, so the revocation file must: the
+/// first one ever written, and a later one. Each is written after the check
+/// and before the page is read.
+#[tokio::test]
+async fn browser_admission_refuses_an_app_revoked_before_its_page_is_read() {
     for first in [true, false] {
         let root = browser_archive(serde_json::json!([]));
         let (home, admission, _) =
