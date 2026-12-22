@@ -20,6 +20,9 @@ pub enum EmergencyCommand {
         /// Reason for the emergency rotation
         #[arg(long, default_value = "key compromise")]
         reason: String,
+        /// Rotate even when Home cannot add this to its audit record
+        #[arg(long)]
+        without_record: bool,
     },
 }
 
@@ -595,7 +598,10 @@ async fn read_passphrase() -> anyhow::Result<zeroize::Zeroizing<String>> {
 
 pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Result<()> {
     match cmd {
-        EmergencyCommand::Rotate { reason } => {
+        EmergencyCommand::Rotate {
+            reason,
+            without_record,
+        } => {
             use anyhow::Context;
             // Refuse before load_or_generate can create an initial key.
             anyhow::ensure!(
@@ -649,8 +655,14 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                 rotated: Vec::new(),
                 not_rotated: Vec::new(),
             };
-            // A damaged record does not stop an emergency; the end of this command says so.
+            // No key changes before the record says so, unless the owner decides it.
             let announced = record_key_rotation(data_dir, &done, true);
+            let unrecorded = announced.is_err();
+            if !without_record {
+                announced.context(
+                    "The key rotation did not start, because Home could not add it to its audit record. Run elastos security verify-audit: it names what to repair. If you need new keys before that, add --without-record. The record will then not show this rotation.",
+                )?;
+            }
             let mut failure = None;
             for (name, dir) in keys {
                 match rotate(&dir).await {
@@ -666,12 +678,17 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                     }
                 }
             }
-            let recorded = announced.and(record_key_rotation(data_dir, &done, false));
+            let recorded = if unrecorded {
+                Ok(false)
+            } else {
+                record_key_rotation(data_dir, &done, false)
+            };
             if done.rotated.is_empty() {
                 return Err(failure.expect("one key is always tried")).context(FAILED);
             }
             if let Some(error) = failure {
                 let record = match recorded {
+                    _ if unrecorded => "Home's audit record does not show this rotation.",
                     Ok(true) => "This is in Home's audit record.",
                     Ok(false) => "This Home has no audit record yet.",
                     Err(_) => "Home could not add this to its audit record.",
@@ -695,10 +712,14 @@ pub async fn run_emergency(cmd: EmergencyCommand, data_dir: &Path) -> anyhow::Re
                 done.rotated.len() - 1
             );
             println!("  Reason: {}", reason);
-            if recorded.context(
-                "The key was rotated, but Home could not add this to its audit record. Restart Home, then run elastos security verify-audit.",
-            )? {
+            let recorded = recorded.context(
+                "The key was rotated, but Home could not add the outcome to its audit record. The record shows the start of this rotation. Run elastos security verify-audit.",
+            )?;
+            if recorded {
                 println!("  Added to this Home's audit record.");
+            }
+            if unrecorded {
+                println!("  Home's audit record does not show this rotation, because it could not be written.");
             }
             println!();
             println!("Restart the runtime to apply the new key.");
@@ -721,6 +742,7 @@ async fn emergency_refuses_before_creating_a_key() {
     let error = run_emergency(
         EmergencyCommand::Rotate {
             reason: "test".into(),
+            without_record: false,
         },
         &data,
     )

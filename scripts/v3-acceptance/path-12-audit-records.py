@@ -139,6 +139,16 @@ def rotation(home):
     program = runtime.session("client")
     permission = runtime.grant(program)
     runtime.works(program, permission, "a fresh permission")
+    # The revocation number alone: the key, the session and the permission stay the same.
+    store = home.data.glob("managed-runtimes/home/**/capability_store/epoch")
+    number = max([int(path.read_text()) for path in store], default=0)
+    ended = runtime.send("/api/capability/revoke-all", {"reason": "acceptance test"}, runtime.session("shell"))
+    assert ended.status == 200 and ended.json["new_epoch"] == number + 1, f"the shell cannot end all permissions: {ended}"
+    old = runtime.use(program, permission)
+    assert old.status == 403 and "token has been revoked" in old.text, \
+        f"a permission with an older revocation number is not refused for it: {old}"
+    permission = runtime.grant(program)
+    runtime.works(program, permission, "a permission with the new revocation number")
     home.stop()
     # The control: after a plain restart the signature still counts, and only the ended session is refused.
     runtime = Runtime(home)

@@ -303,15 +303,6 @@ fn a_key_rotation_adds_one_signed_record() {
     let detail = state["audit"][2]["reason"].as_str().unwrap();
     let detail: Value = serde_json::from_str(detail).unwrap();
     assert_eq!(detail["reason"], "lost laptop: 📄");
-    // A record that cannot take the new line makes the command fail.
-    fs::write(home.state(), b"{").unwrap();
-    let output = home.run(&["emergency", "rotate"]);
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(
-        error.contains("could not add this to its audit record"),
-        "{error}"
-    );
 }
 
 #[test]
@@ -429,16 +420,53 @@ fn an_interrupted_rotation_is_in_the_record() {
 }
 
 #[test]
-fn a_rotation_reports_a_record_that_is_gone() {
+fn a_rotation_needs_the_record_unless_the_owner_decides_otherwise() {
     let home = Home::with_events(1);
-    home.with_app_runtime();
+    let app = home.with_app_runtime();
+    let good = fs::read(home.state()).unwrap();
+    let folder = home.data.join("ElastOS/System/Auth");
+    let kept = home.dir.path().join("kept");
+    let keys = || [&home.data, &app].map(|dir| fs::read(dir.join("signing_key")).unwrap());
+    let refused = |why: &str| {
+        let before = keys();
+        let (done, out, error) = home.rotate();
+        assert!(!done && out.is_empty(), "{why}");
+        for part in ["rotation did not start", "verify-audit", "--without-record"] {
+            assert!(error.contains(part), "{why}: {error}");
+        }
+        assert!(keys() == before, "{why}");
+    };
+    fs::write(home.state(), b"{").unwrap();
+    refused("a damaged record");
     fs::remove_file(home.state()).unwrap();
-    let (done, _, error) = home.rotate();
-    assert!(!done);
+    refused("a record that is gone");
+    // A link to an empty folder does not make this a Home without a record.
+    fs::create_dir(home.dir.path().join("empty")).unwrap();
+    fs::rename(&folder, &kept).unwrap();
+    std::os::unix::fs::symlink(home.dir.path().join("empty"), &folder).unwrap();
+    refused("a linked sign-in folder");
+    fs::remove_file(&folder).unwrap();
+    fs::rename(&kept, &folder).unwrap();
+
+    // The owner needs new keys now.
+    let before = keys();
+    let output = home.run(&["emergency", "rotate", "--without-record"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(text.contains("audit record does not show this rotation"));
+    assert!(!text.contains("Added to"), "{text}");
+    let after = keys();
+    assert!(before[0] != after[0] && before[1] != after[1]);
+
+    // With a record that works, the option hides nothing.
+    fs::write(home.state(), good).unwrap();
+    let output = home.run(&["emergency", "rotate", "--without-record"]);
+    let text = String::from_utf8_lossy(&output.stdout);
     assert!(
-        error.contains("could not add this to its audit record"),
-        "{error}"
+        text.contains("Added to this Home's audit record."),
+        "{text}"
     );
+    assert!(home.accepted().contains("Records:      1 to 3"));
 }
 
 #[test]

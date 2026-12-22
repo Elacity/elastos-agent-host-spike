@@ -322,7 +322,9 @@ syncs their contents, then replaces the key and syncs its directory first.
 If power fails before the epoch changes, the new key already rejects all
 old signatures. Runtime restores the previous files on a write error and
 keeps the active key and epoch until both directory syncs succeed.
-Restart the running Home to load the new key. Home also refuses to start
+The rotation starts only when Home can add it to its signed audit record; the
+owner can decide otherwise with `--without-record`, and the command then says
+that the record does not show it. Restart the running Home to load the new key. Home also refuses to start
 when it cannot save its first key, or cannot read the saved one: it never
 runs with a key that exists only in memory.
 
@@ -345,6 +347,11 @@ grants because a Home without an epoch file starts at zero.
 Home also stops at startup if `capability_store/revoked_tokens` holds a line
 it cannot read, or if either file is a link, a pipe or a folder. Restore the
 file from a verified copy in the same way.
+
+Two processes can have the same store open. One with an older epoch cannot save
+its state over the newer one. A save of the revocation list keeps every
+revocation that another process saved before it
+(`separate_stores_only_move_the_epoch_forward`).
 
 `startup_refuses_damaged_epoch_until_restored` checks refusal and recovery.
 `revoke_all_refuses_busy_store_before_changing_grants` checks the shell

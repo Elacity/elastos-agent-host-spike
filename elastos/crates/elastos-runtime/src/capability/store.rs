@@ -192,10 +192,17 @@ impl CapabilityStore {
         Ok((dir, read_epoch(path)?.max(self.current_epoch())))
     }
 
-    // An older process saving its state at shutdown cannot undo a rotation.
+    // An older process cannot save its state over a newer one, for example at
+    // its shutdown after a rotation.
     fn save_epoch(&self, path: &Path, advance: bool) -> io::Result<u64> {
-        let (dir, epoch) = self.lock_epoch(path)?;
-        let epoch = if advance { next_epoch(epoch)? } else { epoch };
+        let (dir, newest) = self.lock_epoch(path)?;
+        if !advance && newest > self.current_epoch() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The saved permission state is newer than the state of this process. It was left as it is.",
+            ));
+        }
+        let epoch = if advance { next_epoch(newest)? } else { newest };
         stage(path, epoch.to_string().as_bytes())?.persist(path.join("epoch"))?;
         // The file already has the new epoch. Memory follows it even if the folder
         // sync then fails, so this process refuses what the next start refuses.
@@ -266,7 +273,7 @@ impl CapabilityStore {
         revoked.insert(token_id);
         // Serialize the snapshot and its replacement under the same lock.
         // An I/O error still leaves the token revoked in this process.
-        self.persist_revoked_tokens(&revoked)
+        self.persist_revoked_tokens(&mut revoked)
     }
 
     /// Check if a specific token is revoked
@@ -282,7 +289,7 @@ impl CapabilityStore {
             self.save_epoch(path, false)?;
 
             // Persist revoked tokens
-            self.persist_revoked_tokens(&*self.revoked_tokens.write().await)?;
+            self.persist_revoked_tokens(&mut *self.revoked_tokens.write().await)?;
         }
         Ok(())
     }
@@ -290,10 +297,6 @@ impl CapabilityStore {
     /// The epoch saved in the store folder `path`, when the next start can load
     /// everything there. It reads only; a folder that is not there counts as new.
     pub fn check_saved(path: &Path) -> io::Result<u64> {
-        if let Err(e) = directory(path) {
-            let new = e.kind() == io::ErrorKind::NotFound;
-            return if new { Ok(0) } else { Err(e) };
-        }
         read_saved(path).map(|(epoch, _)| epoch)
     }
 
@@ -307,14 +310,17 @@ impl CapabilityStore {
         Ok(())
     }
 
-    /// Persist revoked tokens to disk (atomic write via temp + rename)
-    fn persist_revoked_tokens(&self, revoked: &HashSet<TokenId>) -> std::io::Result<()> {
+    /// Persist revoked tokens to disk (atomic write via temp + rename). A
+    /// revocation is never taken back, so the tokens that another store saved in
+    /// the meantime stay in the list, and count here too.
+    fn persist_revoked_tokens(&self, revoked: &mut HashSet<TokenId>) -> std::io::Result<()> {
         if let Some(path) = &self.storage_path {
             let revoked_path = path.join("revoked_tokens");
             let tmp_path = path.join("revoked_tokens.tmp");
             check_state_path(&revoked_path).and_then(|()| check_state_path(&tmp_path))?;
             #[cfg(unix)]
             let folder = open_store_dir(path)?;
+            revoked.extend(read_revoked(path)?);
             let mut options = fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -323,7 +329,7 @@ impl CapabilityStore {
                 options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
             }
             let mut file = options.open(&tmp_path)?;
-            for id in revoked {
+            for id in revoked.iter() {
                 writeln!(file, "{}", hex::encode(id.0))?;
             }
             file.sync_all()?;
@@ -341,12 +347,24 @@ fn bad(path: &Path, why: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
 }
 
+/// The one way to read a saved store, for a start and for the check before a
+/// rotation. A folder that is not there is a new store; a link in its place is refused.
 fn read_saved(path: &Path) -> io::Result<(u64, HashSet<TokenId>)> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => (),
+        Ok(_) => return Err(bad(path, "a link or no folder")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, HashSet::new())),
+        Err(e) => return Err(e),
+    }
     let epoch = read_epoch(path).map_err(|e| match e.kind() {
         io::ErrorKind::InvalidData => io::Error::new(e.kind(),
             "Invalid capability epoch. Keep Home stopped and restore the latest verified epoch for this Home."),
         _ => e,
     })?;
+    Ok((epoch, read_revoked(path)?))
+}
+
+fn read_revoked(path: &Path) -> io::Result<HashSet<TokenId>> {
     let list = path.join("revoked_tokens");
     let mut revoked = HashSet::new();
     for line in read_state_file(&list)?.iter().flat_map(|body| body.lines()) {
@@ -354,7 +372,7 @@ fn read_saved(path: &Path) -> io::Result<(u64, HashSet<TokenId>)> {
         let fault = ["malformed token id", "blank line"][line.is_empty() as usize];
         revoked.insert(TokenId::from_hex(line).map_err(|_| bad(&list, fault))?);
     }
-    Ok((epoch, revoked))
+    Ok(revoked)
 }
 
 /// The store folder, locked for one save of the revocation list.
@@ -590,6 +608,9 @@ mod tests {
             assert!(refusal(path).await.contains("regular"));
             fs::remove_dir(&state).unwrap();
         }
+        let linked = path.join("linked store");
+        symlink(path, &linked).unwrap();
+        assert!(refusal(&linked).await.contains("a link or no folder"));
         let staged = path.join("revoked_tokens.tmp");
         symlink(&target, &staged).unwrap();
         let error = store.revoke_token(TokenId::new()).await.unwrap_err();
@@ -664,8 +685,29 @@ mod tests {
         let (first, second) = (open().await.unwrap(), open().await.unwrap());
         assert_eq!(first.advance_epoch().unwrap(), 1);
         assert_eq!(second.advance_epoch().unwrap(), 2);
-        first.persist().await.unwrap();
-        assert_eq!(open().await.unwrap().current_epoch(), 2);
+        let (one, two) = (TokenId([1; 16]), TokenId([2; 16]));
+        second.revoke_token(two).await.unwrap();
+        // The older store cannot save its epoch or its list over the newer ones.
+        let saved = || ["epoch", "revoked_tokens"].map(|name| fs::read(path.join(name)).unwrap());
+        let before = saved();
+        let error = first.persist().await.unwrap_err();
+        assert!(error.to_string().contains("newer"), "{error}");
+        assert_eq!(saved(), before);
+        // Its own new revocation is added to the newer list.
+        first.revoke_token(one).await.unwrap();
+        assert!(first.is_token_revoked(&two).await);
+        let reopened = open().await.unwrap();
+        assert_eq!(reopened.current_epoch(), 2);
+        assert!(reopened.is_token_revoked(&one).await);
+        assert!(reopened.is_token_revoked(&two).await);
+        // So does a full save of a store with the same epoch and a shorter list.
+        second.persist().await.unwrap();
+        assert!(open().await.unwrap().is_token_revoked(&one).await);
+        // A list that cannot be read is not written over.
+        fs::write(path.join("revoked_tokens"), "damaged").unwrap();
+        assert!(second.revoke_token(TokenId([3; 16])).await.is_err());
+        assert_eq!(fs::read(path.join("revoked_tokens")).unwrap(), b"damaged");
+        fs::remove_file(path.join("revoked_tokens")).unwrap();
         assert_eq!(
             fs::metadata(path.join("epoch")).unwrap().mode() & 0o777,
             0o600

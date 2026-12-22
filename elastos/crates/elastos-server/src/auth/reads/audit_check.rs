@@ -101,16 +101,18 @@ pub fn check_home_audit(data_dir: &Path) -> anyhow::Result<HomeAuditRecord> {
 /// Whether any part of the audit record is there. An end mark without its record
 /// counts, so that a caller meets the refusal and does not take it for a new Home.
 pub(crate) fn has_saved_state(data_dir: &Path) -> anyhow::Result<bool> {
-    for path in [
-        auth_state_path(data_dir)?,
-        audit_chain_activation_path(data_dir)?,
-    ] {
-        match path.symlink_metadata() {
-            Err(error) if error.kind() == ErrorKind::NotFound => (),
-            found => return Ok(found.map(|_| true)?),
-        }
+    #[cfg(unix)]
+    {
+        let Some(folder) = open_folder(data_dir)? else {
+            return Ok(false);
+        };
+        let there = |name| open_part(&folder, name).map(|part| part.is_some());
+        let found =
+            there(AUTH_STATE_FILE).and_then(|yes| Ok(yes || there(AUDIT_CHAIN_REQUIRED_FILE)?));
+        found.map_err(|_| anyhow!(NOT_READABLE))
     }
-    Ok(false)
+    #[cfg(not(unix))]
+    Ok(auth_state_path(data_dir)?.try_exists()?)
 }
 
 /// The end mark, not yet checked, and the sign-in file with the record.
@@ -126,9 +128,8 @@ fn read_saved(_data_dir: &Path) -> anyhow::Result<Saved> {
 /// after it is never behind it, also when Home saves a new one in between.
 #[cfg(unix)]
 fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
-    let folder = match crate::audit_record::open(data_dir, AUTH_STATE_ROOT) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((None, None)),
-        folder => folder.map_err(|_| anyhow!(NOT_READABLE))?,
+    let Some(folder) = open_folder(data_dir)? else {
+        return Ok((None, None));
     };
     let read = || -> anyhow::Result<_> {
         let mark = read_part(&folder, AUDIT_CHAIN_REQUIRED_FILE)?;
@@ -146,6 +147,16 @@ fn read_saved(data_dir: &Path) -> anyhow::Result<Saved> {
         anyhow!("The audit record cannot be read. Its file was changed or damaged.")
     })?;
     Ok((mark, state))
+}
+
+/// The sign-in folder, or nothing when Home has none yet. No part of its path
+/// inside the data folder may be a link.
+#[cfg(unix)]
+fn open_folder(data_dir: &Path) -> anyhow::Result<Option<File>> {
+    match crate::audit_record::open(data_dir, AUTH_STATE_ROOT) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        folder => folder.map(Some).map_err(|_| anyhow!(NOT_READABLE)),
+    }
 }
 
 /// One ordinary file of the opened folder, or nothing when it is not there.

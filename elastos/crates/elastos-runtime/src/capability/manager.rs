@@ -201,9 +201,11 @@ impl CapabilityManager {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
+        let file = options.open(key_path)?;
+        let regular = file.metadata()?.is_file();
         let mut bytes = Vec::new();
-        options.open(key_path)?.take(33).read_to_end(&mut bytes)?;
-        if bytes.len() != 32 {
+        file.take(33).read_to_end(&mut bytes)?;
+        if !regular || bytes.len() != 32 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "the file does not hold a 32-byte key",
@@ -1910,7 +1912,9 @@ mod tests {
         mgr.rotate_signing_key(root, "test").unwrap();
         let fresh = grant(&mgr);
         assert_eq!(std::fs::read(path.join("epoch")).unwrap(), b"2");
-        store.persist().await.unwrap(); // Simulate shutdown of the old Runtime.
+        // The old Runtime cannot save its older state over this at its shutdown.
+        assert!(store.persist().await.is_err());
+        assert_eq!(std::fs::read(path.join("epoch")).unwrap(), b"2");
         let restarted = rotation_manager(
             root,
             CapabilityStore::with_persistence(&path).await.unwrap(),
