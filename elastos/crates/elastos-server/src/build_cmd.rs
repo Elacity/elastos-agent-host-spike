@@ -108,6 +108,7 @@ fn publish(
     let earlier = build_list::read(dest);
     let aside = match std::fs::symlink_metadata(dest) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(_) if !replace => None, // It appeared just now; the move below fails.
         found => found.map(|_| free_name(dest))?.map(Some)?,
     };
     swap(staging, list, dest, aside.as_deref())?;
