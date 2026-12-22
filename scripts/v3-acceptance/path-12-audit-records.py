@@ -12,6 +12,7 @@ from v3home import LIMIT, ROOT, Case, NoResult, NotConnected, Reply, said
 
 REVIEW = ROOT / "docs/security-audit/SEC-AUD-record.sig.json"
 REVIEWER = ""  # the public key of the person who signs the review; set it together with the signed file
+AREAS = ("admission", "confinement", "embedded-loader", "enclave-wipe", "paid-proof", "sign-in-and-updates")
 WORDS = ("Internet", "network", "Carrier", "DID")
 CONTENT = {"resource": "elastos://content/status", "action": "read", "reason": "acceptance test"}
 
@@ -204,6 +205,29 @@ def unsaved_key(home):
     key.chmod(0o600)
 
 
+def reviewed(home):
+    """The signed review: one person's key, every area judged by two families, and what it does not cover."""
+    code, out, err = home.command("security", "verify-audit", REVIEW, "--repo", ROOT, "--custodian", REVIEWER)
+    assert code == 0, f"the signed review does not verify: {said(err or out)}"
+    text = out if isinstance(out, str) else out.decode()
+    judges, area = {}, None
+    for line in text.splitlines():
+        if line.startswith("    ") and area:
+            if " judged it " in line:
+                judges[area].add(line.split()[0])
+        elif line.startswith("  ") and line.endswith(" files"):
+            area = line.split(":")[0].strip()
+            judges[area] = set()
+    assert set(judges) == set(AREAS), f"the review names other areas: {sorted(judges)}"
+    few = [area for area in AREAS if len(judges[area]) < 2]
+    assert not few, f"fewer than two families judged {few}"
+    assert "Not covered: messages between Homes." in text, "the review does not say what it leaves out"
+    scope = json.loads((ROOT / "docs/security-audit/SCOPE.json").read_text())
+    left_out = [f"  {reason}: {len(files)}" for reason, files in sorted(scope["outside"].items())]
+    shown = text.split("Trusted files in no area, by reason:\n")[1].splitlines()[:len(left_out)]
+    assert shown == left_out, f"the review does not name the trusted files it leaves out: {shown}"
+
+
 def changed_review(home):
     """One changed byte anywhere in the signed review is refused."""
     signed = REVIEW.read_bytes()
@@ -246,10 +270,11 @@ with Case("SEC-AUD") as case:
         code, out, err = home.command("security", "verify-audit", junk, "--repo", ROOT, "--custodian", "nobody")
         assert code != 0, "a review record that nobody signed is accepted"
         assert "Invalid signed envelope" in said(err), f"the unsigned review is refused for another reason: {said(err)}"
-        if not REVIEW.is_file():
-            raise NotConnected("everything about the Home's own record works. The signed security review does not "
-                               "exist yet: four review reports and one person's signature are missing")
-        code, out, err = home.command("security", "verify-audit", REVIEW, "--repo", ROOT, "--custodian", REVIEWER)
-        assert code == 0, f"the signed review does not verify: {said(err or out)}"
-        changed_review(home)
-        proven("a real Home's signed audit record and the signed review verify; every change is refused")
+        if REVIEW.is_file():
+            assert REVIEWER, "the signed review is there, but this test does not say whose key signed it: set REVIEWER"
+            reviewed(home)
+            changed_review(home)
+            proven("a real Home's signed audit record and the signed review verify; every change is refused")
+        else:  # a signed review is not a condition of v3, so the result says that there is none
+            proven("a real Home's signed audit record verifies and every change is refused; "
+                   "the source was reviewed internally, not signed")

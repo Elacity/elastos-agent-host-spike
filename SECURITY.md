@@ -65,6 +65,67 @@ An enabled Terminal runs commands with the host user's rights.
 Stored data has a separate boundary. [Stored keys and recovery](#stored-keys-and-recovery)
 explains host access while Home is locked and what the Recovery Kit contains.
 
+An operator can run a Home for visitors with
+`elastos setup --host-trust wci-operated`. On such a Home nothing that a guest
+saves stays after the visit; the account records listed below do. This promise
+covers operator-run Homes only. On an ordinary Home a guest is somebody the
+owner let in: their apps save under `Users/` as anyone's do, and signing out
+removes nothing. If the setting is damaged, Home treats its guests as visitors.
+
+On an operator-run Home the web apps that ship with Home, such as Library and
+Assistant, let a guest read but not save. Community chat keeps a record of each
+reader, so a guest cannot join it. Home answers "Guests cannot save on this
+Home." A changing request is refused unless its route is on a short list:
+signing in and out, opening apps, using an open Component app, and reads.
+
+A guest's Component app can save, to scratch storage that ends with the visit.
+Runtime encrypts each file with AES-256-GCM before it reaches the disk, under
+`enclaves/` in the data folder of the Runtime that started the app. Each app
+start gets a new random key, held in a memory page that is locked against
+swapping and never written to disk. Opening an app of one window again ends its
+earlier start, and the new one runs only after those files are gone. When the
+app stops or crashes, the guest signs out, or the session is revoked or expires,
+Runtime erases the key, overwrites the files with zeros, removes them and checks
+that they are gone. If a wipe fails, stopping the app reports the failure. Home
+tries again before the guest can open that app once more in the same visit, when
+a guest opens any app, and at its next start. Until then the files stay
+encrypted, without a key. If Home itself is killed, the key is lost with the
+process, and the next Home start removes the encrypted files that were left. The
+names of files and folders stay in memory: on the disk a file has a number, and
+Runtime's audit records and logs do not name it, with one exception. When an app
+asks for the right to use one exact file, Runtime keeps that request, with the
+file's address, in its memory until later requests push it out or Home restarts,
+also after the visit. The Home admin who answers sees the address, and an admin
+can read it there later. If the app ends in the same moment in which the admin
+answers, the record of that answer names the file too. None of this reaches the
+disk. How many files there are, how large they are and when they
+changed can be seen in that folder until the wipe. On a solid-state disk or a
+copy-on-write filesystem, old encrypted blocks can outlast the overwrite;
+without the key they stay unreadable.
+
+Such an app can write only to this scratch storage. It cannot use files in
+`Users/`, `UsersAI/` or `ElastOS/`, save to Library, publish content or start a
+model run. Documents, which opens files from `Users/`, therefore cannot open or
+save a guest's document there. The app and the key are in the same operating
+system process, as described above, so this protects files on disk and is not
+isolation from a compromised Runtime. It works on macOS and Linux; other systems
+refuse to start a guest's Component app on an operator-run Home.
+
+A visit does leave account records, so the guest can come back. After sign-out
+Home keeps, in its data folder:
+
+- `ElastOS/System/Auth/auth-state.json`: the account name, its sign-in methods,
+  ended sessions and audit records. The Runtime that started the app keeps audit
+  records in a file of the same name. A crash can leave an unfinished copy beside
+  either file.
+- `identity/credentials.json`: the public half of the passkey, encrypted.
+- `Users/<person>/.AppData/ElastOS/Profile/profile-authority.json`: the Profile.
+- `capability_store`: random numbers of ended permissions. They name nobody.
+
+Audit records say when an app used guest storage. They do not hold
+their contents, and name a file only in the exception above. Opening a file in a shared space can also make Home keep its own
+copy of that file; the copy does not name the reader.
+
 Home runs a second, public IPFS node only on a Home that offers metadata
 sharing, which is off by default, and only after the Home admin agrees in
 Inbox with a passkey. That node holds only the metadata folders and covers of the assets
@@ -238,7 +299,12 @@ separate signed file, checked by the same command. No such signed review exists
 yet. [Its scope](docs/security-audit/SCOPE.json) and
 [its rules](docs/security-audit/PROTOCOL.md) are in this repository. A review
 verifies only when no Critical or High finding is listed below, and when the
-person who signed it accepted every listed finding by name.
+person who signed it accepted every listed finding by name. It covers six areas:
+admission, confinement, the embedded loader, the secure storage area, paid
+content, and sign-in with sessions, permissions and updates. It does not cover
+messages between Homes. It also leaves out 90 trusted files that the scope lists
+as `outside`, each with a reason; the largest group is what an app may do while
+it runs. The command shows these reasons before a person signs.
 
 ## Open Findings
 

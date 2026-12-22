@@ -27,7 +27,6 @@ struct PublicationReceipt {
 // async semaphore, and artifact buffering has its own async budget gate held
 // through the blocking read and post-read checks; metadata responses and full
 // scans run outside the artifact buffer gate.
-#[cfg(unix)]
 pub(super) const MAX_CONCURRENT_RELEASE_BLOCKING_READS: usize = 4;
 
 #[cfg(all(test, unix))]
@@ -63,7 +62,6 @@ impl Drop for ActiveCounterGuard {
 #[derive(Clone)]
 pub(super) struct ReleaseReadGate {
     pub(super) permit: Arc<tokio::sync::Semaphore>,
-    #[cfg(unix)]
     pub(super) blocking_reads: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)]
     cache: Arc<std::sync::Mutex<Option<Arc<CachedPublication>>>>,
@@ -90,7 +88,6 @@ impl ReleaseReadGate {
     pub(super) fn new() -> Self {
         Self {
             permit: Arc::new(tokio::sync::Semaphore::new(1)),
-            #[cfg(unix)]
             blocking_reads: Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_RELEASE_BLOCKING_READS,
             )),

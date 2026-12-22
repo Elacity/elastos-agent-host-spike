@@ -1,0 +1,101 @@
+//! `elastos capsule install` and `remove`. The running Home does the work after
+//! its owner approves exactly this change with a passkey.
+use anyhow::Context;
+use elastos_server::{api::gateway::AppChange, app_install};
+use serde_json::Value;
+
+pub async fn install(cid: &str) -> anyhow::Result<()> {
+    let dir = elastos_server::sources::default_data_dir();
+    // Say what the app wants before anyone approves.
+    eprintln!("{}", app_install::describe_staged_app(&dir, cid)?);
+    let change = AppChange::Install {
+        cid: cid.into(),
+        number: app_install::list_number(&dir)?,
+    };
+    let (status, answer) = ask_home("install", change).await?;
+    if answer["code"] == "app_update_pending" {
+        println!("This version asks for more. Review it in Inbox. The version you have stays.");
+        return Ok(());
+    }
+    finish(status, &answer)
+}
+
+pub async fn remove(name: &str, publisher: Option<String>) -> anyhow::Result<()> {
+    let dir = elastos_server::sources::default_data_dir();
+    let mut found: Vec<_> = app_install::list_installed_apps(&dir)?
+        .into_iter()
+        .filter(|app| app.app_name == name)
+        .filter(|app| {
+            publisher
+                .as_ref()
+                .is_none_or(|did| *did == app.publisher_did)
+        })
+        .collect();
+    let app = found.pop().context("This app is not installed.")?;
+    anyhow::ensure!(
+        found.is_empty(),
+        "Two publishers have an app of this name. Choose one with --publisher."
+    );
+    let change = AppChange::Remove {
+        publisher_did: app.publisher_did,
+        app_name: app.app_name,
+        install_number: app.install_number,
+    };
+    let (status, answer) = ask_home("remove", change).await?;
+    finish(status, &answer)
+}
+
+fn finish(status: u16, answer: &Value) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        status == 200,
+        "Home declined. {}",
+        answer["error"]
+            .as_str()
+            .unwrap_or("Check the approval in Home.")
+    );
+    if let Some(message) = answer["message"].as_str() {
+        eprintln!("{message}");
+    }
+    println!("{answer}");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn ask_home(action: &str, change: AppChange) -> anyhow::Result<(u16, Value)> {
+    use elastos_server::api::gateway::request_app_change_grant;
+    let (base, client) = crate::security_cmd::running_home().await?;
+    let url = base.join(&format!("/api/home/apps/{action}"))?;
+    let token = request_app_change_grant(base.as_str(), &change).await?;
+    // The route takes the fields of the change itself.
+    let body = serde_json::to_value(&change)?[action].take();
+    let response = client
+        .post(url)
+        .header("x-elastos-home-token", token)
+        // Installing checks the app, and removing waits until its copies stopped.
+        .timeout(std::time::Duration::from_secs(180))
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status().as_u16();
+    Ok((status, response.json().await.unwrap_or_default()))
+}
+
+#[cfg(not(unix))]
+async fn ask_home(_: &str, _: AppChange) -> anyhow::Result<(u16, Value)> {
+    anyhow::bail!("Installed app storage unsupported")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_declined_install_prints_the_sentence_home_gives() {
+        let answer = serde_json::json!({
+            "code": "bundle_paid_app_not_installable",
+            "error": "Home cannot install a paid app yet."
+        });
+        assert_eq!(
+            super::finish(403, &answer).unwrap_err().to_string(),
+            "Home declined. Home cannot install a paid app yet."
+        );
+    }
+}

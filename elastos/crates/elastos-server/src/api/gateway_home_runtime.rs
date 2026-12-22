@@ -60,7 +60,9 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
 // GUI 315 s > Home 300 s > POST until second 299. Startup, health
 // (2 s each) and attach (5 s) spend the same Home budget. Runtime's
 // 30 s compiler-slot wait does not bound compilation or registration.
-const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
+// A paid app's rights check spends it too, and its check while it runs may
+// take as long: no step of a launch has a shorter limit of its own.
+pub(crate) const HOME_LAUNCH_LIMIT: Duration = Duration::from_secs(300);
 const HOME_REPLY_MARGIN: Duration = Duration::from_secs(1);
 const RUNTIME_ATTACH_LIMIT: Duration = Duration::from_secs(5);
 
@@ -70,7 +72,8 @@ struct HomeLaunchBudget {
 }
 tokio::task_local! { static HOME_BUDGET: HomeLaunchBudget; }
 
-type HomeLaunchResult = Result<Json<HomeLaunchResponse>, (StatusCode, Json<serde_json::Value>)>;
+pub(in crate::api) type HomeLaunchAnswer<T> = Result<T, (StatusCode, Json<serde_json::Value>)>;
+type HomeLaunchResult = HomeLaunchAnswer<Json<HomeLaunchResponse>>;
 
 pub(super) async fn home_launch(
     state: State<GatewayState>,
@@ -81,17 +84,22 @@ pub(super) async fn home_launch(
     finish_home_launch(launch_home_app(state, headers, req, platform)).await
 }
 
-async fn finish_home_launch(
-    launch: impl std::future::Future<Output = HomeLaunchResult>,
-) -> HomeLaunchResult {
-    run_home_launch_budget(launch)
-        .await
-        .map_err(|(status, code, error)| {
-            (
-                status,
-                Json(serde_json::json!({ "code": code, "error": error })),
-            )
-        })?
+pub(in crate::api) async fn finish_home_launch<T>(
+    launch: impl std::future::Future<Output = HomeLaunchAnswer<T>>,
+) -> HomeLaunchAnswer<T> {
+    run_home_launch_budget(launch).await.map_err(launch_json)?
+}
+
+fn launch_json(
+    (status, code, error): (StatusCode, &'static str, String),
+) -> (StatusCode, Json<serde_json::Value>) {
+    let body = serde_json::json!({ "code": code, "error": error });
+    (status, Json(body))
+}
+
+/// Runtime may have opened the app: neither a success nor a failure.
+pub(in crate::api) fn launch_unconfirmed() -> (StatusCode, Json<serde_json::Value>) {
+    launch_json(home_launch_unconfirmed())
 }
 
 pub(super) fn home_launch_not_sent() -> (StatusCode, &'static str, String) {
@@ -111,7 +119,7 @@ pub(super) fn home_launch_unconfirmed() -> (StatusCode, &'static str, String) {
     )
 }
 
-pub(super) fn mark_home_launch_dispatched() {
+pub(in crate::api) fn mark_home_launch_dispatched() {
     let _ = HOME_BUDGET.try_with(|budget| budget.dispatched.set(true));
 }
 
@@ -230,8 +238,33 @@ async fn launch_home_app(
         .await
     };
     let installed_target = state.data_dir.join("capsules").join(target).exists();
+    let mut active_cid = None;
+    if target_summary.is_none() && !installed_target {
+        let catalog = capsule_catalog_summary_async(&state.data_dir).await;
+        let mut apps = catalog
+            .capsules
+            .iter()
+            .filter(|row| row.active_cid.is_some() && row.name == target);
+        if let Some(row) = apps.next() {
+            if !row.launchable {
+                let body = if row.revoked == Some(true) && apps.next().is_none() {
+                    serde_json::json!({"code":"bundle_revoked", "error":row.description})
+                } else {
+                    serde_json::json!({
+                        "code": "app_name_conflict",
+                        "error": "More than one app has this name."
+                    })
+                };
+                return Err((StatusCode::FORBIDDEN, Json(body)));
+            }
+            active_cid = row.active_cid.clone();
+            target_summary = home_targets_from_catalog(&catalog)
+                .into_iter()
+                .find(|app| app.target == target);
+        }
+    }
     let mut local_frame = false;
-    if target_summary.is_none() || installed_target {
+    if active_cid.is_none() && (target_summary.is_none() || installed_target) {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
         let required = target_summary.is_none() && !installed_target;
@@ -339,10 +372,18 @@ async fn launch_home_app(
             target_summary.target.as_str(),
             &context,
             input,
+            active_cid.as_deref(),
         )
         .await
         .map_err(home_package_error)?
     };
+    if let Some(refusal) = launch
+        .as_ref()
+        .filter(|outcome| outcome.status == "bundle_revoked")
+    {
+        let body = serde_json::json!({"code":refusal.status,"error":refusal.detail});
+        return Err((StatusCode::FORBIDDEN, Json(body)));
+    }
     let executable_actor = target_summary
         .viewer
         .as_deref()
@@ -414,6 +455,9 @@ pub(super) fn append_home_launch_token(
     query: &BTreeMap<String, String>,
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<String> {
+    if route.is_empty() {
+        return Ok(String::new());
+    }
     let token = issue_home_projection_launch_token_with_context(
         data_dir,
         selected_resource,
@@ -782,7 +826,36 @@ pub(super) async fn launch_runtime_backed_home_target<'a>(
     target: &str,
     context: &HomeLaunchTokenContext,
     input: impl Into<HomeLaunchInput<'a>>,
+    active_cid: Option<&str>,
 ) -> anyhow::Result<Option<GatewayRuntimeLaunchOutcome>> {
+    if let Some(cid) = active_cid {
+        let result = async {
+            let actor = format!("bundle:{cid}");
+            let grant =
+                issue_home_projection_launch_token_with_context(data_dir, target, &actor, context)?;
+            let request = serde_json::json!({"bundle_cid":cid,"launch_grant":grant});
+            #[cfg(all(test, unix))]
+            if let Ok((app, token)) = crate::bundle_start_tests::APP_RUNTIME.try_with(Clone::clone)
+            {
+                use crate::bundle_start_tests::http;
+                let json = request.to_string();
+                let (status, body) =
+                    http(&app, &token, "POST", "/api/capsules", None, Some(&json)).await;
+                return runtime_launch_response(status, &body);
+            }
+            crate::runtime_control::ensure_runtime_for_home(data_dir).await?;
+            send_runtime_capsule_launch(data_dir, request).await
+        }
+        .await;
+        return Ok(Some(result.unwrap_or_else(|error| {
+            tracing::warn!(app = target, %error, "Runtime could not start the installed app");
+            GatewayRuntimeLaunchOutcome {
+                status: "failed".into(),
+                capsule_id: None,
+                detail: Some("Runtime could not start this app.".into()),
+            }
+        })));
+    }
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         if err.is::<crate::setup::CapsuleAdmissionRefused>() {
             return Err(err);
@@ -977,7 +1050,7 @@ async fn send_runtime_capsule_launch(
     post_runtime_capsule(&client, &coords.api_url, &home_token, request).await
 }
 
-fn home_launch_client() -> reqwest::Result<reqwest::Client> {
+pub(in crate::api) fn home_launch_client() -> reqwest::Result<reqwest::Client> {
     crate::tls_provider::reqwest_client_builder()
         .timeout(RUNTIME_ATTACH_LIMIT)
         .connect_timeout(RUNTIME_ATTACH_LIMIT)
@@ -1040,17 +1113,51 @@ async fn post_runtime_capsule(
     if !status.is_success() {
         tracing::warn!(elapsed_ms = start.elapsed().as_millis() as u64, %status, "Runtime refused Home launch");
         let text = response.text().await.unwrap_or_default();
-        anyhow::bail!("runtime launch failed ({}): {}", status, text.trim());
+        if let Some(code) = crate::access_gate::AccessDenial::code_of(&text) {
+            anyhow::bail!(code);
+        }
+        return runtime_launch_response(status, &text);
     }
-    let payload = match response.json::<GatewayRuntimeLaunchResponse>().await {
-        Ok(payload) => payload,
-        Err(error) => return Ok(failure(error)),
-    };
-    Ok(GatewayRuntimeLaunchOutcome {
+    // A reply cut off after dispatch leaves the outcome open, like a lost one.
+    match response.json::<GatewayRuntimeLaunchResponse>().await {
+        Ok(payload) => Ok(launched(payload)),
+        Err(error) => Ok(failure(error)),
+    }
+}
+
+fn launched(payload: GatewayRuntimeLaunchResponse) -> GatewayRuntimeLaunchOutcome {
+    GatewayRuntimeLaunchOutcome {
         status: "launched".to_string(),
         capsule_id: Some(payload.id),
         detail: None,
-    })
+    }
+}
+
+fn runtime_launch_response(
+    status: StatusCode,
+    text: &str,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
+    if status == StatusCode::FORBIDDEN {
+        // A person reads these causes, so Home's page knows each by name.
+        let error = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+        let told = match error["code"].as_str() {
+            Some("bundle_revoked") => Some("bundle_revoked"),
+            Some("bundle_publisher_changed") => Some("publisher_changed"),
+            Some("bundle_closed_to_visitors") => Some("closed_to_visitors"),
+            _ => None,
+        };
+        if let Some(status) = told {
+            return Ok(GatewayRuntimeLaunchOutcome {
+                status: status.into(),
+                capsule_id: None,
+                detail: error["error"].as_str().map(str::to_owned),
+            });
+        }
+    }
+    if !status.is_success() {
+        anyhow::bail!("runtime launch failed ({}): {}", status, text.trim());
+    }
+    Ok(launched(serde_json::from_str(text)?))
 }
 
 /// One agent the Home Runtime accepted. The grant that authorized it stays
@@ -2825,6 +2932,195 @@ pub(in crate::api) async fn load_live_runtime_coords(
     crate::runtime_control::read_runtime_coords(&path).await
 }
 
+/// A gateway write is complete after the managed Home and all watched agent
+/// Runtimes have enforced it. Give each Runtime its stop even if another fails.
+/// Retrying a durable batch repeats the sweep if the previous POST failed.
+pub async fn record_home_revocations(
+    data_dir: &FsPath,
+    notices: &[crate::signature_envelope::EnvelopeV1],
+) -> anyhow::Result<Vec<String>> {
+    crate::bundle_revocation::record_revocations(data_dir, notices)?;
+    enforce_home_revocations(data_dir).await
+}
+
+async fn enforce_home_revocations(data_dir: &FsPath) -> anyhow::Result<Vec<String>> {
+    stop_on_every_runtime(data_dir, HomeStop::Revoked).await
+}
+
+/// What Home asks every Runtime of this Home to stop.
+#[derive(Clone, Copy)]
+enum HomeStop<'a> {
+    Revoked,
+    App(&'a crate::app_install::Removal),
+}
+
+/// The managed Home, the agent Runtimes in this process, and one in another
+/// process. Each gets its stop even if another fails.
+async fn stop_on_every_runtime(
+    data_dir: &FsPath,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
+    let planes = crate::api::agent_plane::watched_runtimes(data_dir);
+    let dial_remote = planes.is_empty();
+    let agents = planes.iter().map(|runtime| async move {
+        match what {
+            HomeStop::Revoked => runtime.stop_revoked_bundles(data_dir).await,
+            HomeStop::App(app) => {
+                let (did, name) = (&app.publisher_did, &app.app_name);
+                runtime
+                    .stop_installed_app(did, name, app.install_number)
+                    .await
+            }
+        }
+    });
+    let (home, agents, remote) = tokio::join!(
+        enforce_managed_runtime_revocations(data_dir, what),
+        futures_util::future::join_all(agents),
+        enforce_remote_agent_plane(data_dir, dial_remote, what),
+    );
+    let mut stopped = home?;
+    stopped.extend(remote?);
+    for result in agents {
+        stopped.extend(result?);
+    }
+    stopped.sort();
+    Ok(stopped)
+}
+
+/// The owner removes an app: its running copies stop and lose their rights, and
+/// it leaves the list. A withdrawal is kept elsewhere and still blocks the
+/// bundle if the app is installed again. Saved data always stays. Returns
+/// whether every copy has stopped; if not, the next start of Home ends it.
+pub(super) async fn remove_home_app(
+    data_dir: &FsPath,
+    removal: crate::app_install::Removal,
+) -> anyhow::Result<bool> {
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    removal.listed(&crate::app_install::list_installed_apps(&dir)?)?;
+    stop_on_every_runtime(data_dir, HomeStop::App(&removal)).await?;
+    crate::app_install::begin_removal(&dir, &removal)?;
+    // The removal is written down, so from here on there is only forward.
+    let ended = end_home_removal(data_dir, &removal).await;
+    Ok(ended
+        .inspect_err(
+            |error| tracing::warn!(%error, app = %removal.app_name, "Not every copy stopped"),
+        )
+        .is_ok())
+}
+
+async fn end_home_removal(
+    data_dir: &FsPath,
+    removal: &crate::app_install::Removal,
+) -> anyhow::Result<()> {
+    // A copy that registered before the app left the list ends here. A later
+    // one reads the list again and ends itself.
+    stop_on_every_runtime(data_dir, HomeStop::App(removal)).await?;
+    let dir = crate::runtime::shared_home_bundle_and_trust_dir(data_dir);
+    crate::app_install::end_removal(&dir, removal)
+}
+
+/// End the removals a stopped Home left halfway.
+pub(crate) async fn end_open_removals(data_dir: &FsPath) -> anyhow::Result<()> {
+    // One that fails does not keep the others waiting.
+    let mut left = Vec::new();
+    for removal in crate::app_install::open_removals(data_dir)? {
+        if let Err(error) = end_home_removal(data_dir, &removal).await {
+            left.push(format!("{}: {error:#}", removal.app_name));
+        }
+    }
+    anyhow::ensure!(
+        left.is_empty(),
+        "These removals wait for the next start: {}",
+        left.join("; ")
+    );
+    Ok(())
+}
+
+async fn enforce_remote_agent_plane(
+    data_dir: &FsPath,
+    dial: bool,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
+    if !dial {
+        return Ok(Vec::new());
+    }
+    #[cfg(unix)]
+    {
+        let Some(coords) = crate::api::agent_plane::remote_plane_coords(data_dir)? else {
+            return Ok(Vec::new());
+        };
+        return post_enforce_revocations(&coords.api_url, &coords.attach_secret, what).await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, what);
+        Ok(Vec::new())
+    }
+}
+
+async fn post_enforce_revocations(
+    api_url: &str,
+    attach_secret: &str,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
+    let client = crate::tls_provider::reqwest_client_builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let token = home_attach_shell(&client, api_url, attach_secret).await?;
+    let request = match what {
+        HomeStop::Revoked => client.post(format!("{api_url}/api/capsules/enforce-revocations")),
+        HomeStop::App(app) => client
+            .post(format!("{api_url}/api/capsules/stop-app"))
+            .json(&crate::api::routes::StopAppRequest {
+                publisher_did: app.publisher_did.clone(),
+                app_name: app.app_name.clone(),
+                install_number: app.install_number,
+            }),
+    };
+    Ok(request
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
+}
+
+/// A surviving child may have missed a stop between the durable write and
+/// the gateway exit. Attach to it without starting a new Runtime.
+pub(super) fn sweep_on_gateway_start(data_dir: &FsPath) {
+    let dir = data_dir.to_owned();
+    tokio::spawn(async move {
+        if !crate::host_lock::process_holds_host_lock(&dir) {
+            return;
+        }
+        if let Err(error) = enforce_home_revocations(&dir).await {
+            tracing::warn!(%error, "Could not reconcile Home revocations at startup");
+        }
+        if let Err(error) = end_open_removals(&dir).await {
+            tracing::warn!(%error, "Could not end an earlier app removal at startup");
+        }
+    });
+}
+
+async fn enforce_managed_runtime_revocations(
+    data_dir: &FsPath,
+    what: HomeStop<'_>,
+) -> anyhow::Result<Vec<String>> {
+    let Some(coords) = load_live_runtime_coords(data_dir).await else {
+        anyhow::ensure!(
+            !crate::runtime_control::home_runtime_coord_path(data_dir).try_exists()?,
+            "Managed Home Runtime is unreachable"
+        );
+        return Ok(Vec::new());
+    };
+    anyhow::ensure!(
+        coords.runtime_kind == crate::runtime_control::RUNTIME_KIND_MANAGED_HOME,
+        "Expected the managed Home Runtime"
+    );
+    post_enforce_revocations(&coords.api_url, &coords.attach_secret, what).await
+}
+
 pub(super) async fn home_attach_shell(
     client: &reqwest::Client,
     api_url: &str,
@@ -2883,7 +3179,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn home_launch_deadline_reports_an_unconfirmed_result() {
         let start = tokio::time::Instant::now();
-        let Err((status, Json(body))) = finish_home_launch(async {
+        let Err((status, Json(body))): HomeLaunchResult = finish_home_launch(async {
             mark_home_launch_dispatched();
             std::future::pending().await
         })
@@ -2901,7 +3197,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn home_launch_deadline_before_dispatch_reports_not_started() {
         let start = tokio::time::Instant::now();
-        let Err((status, Json(body))) = finish_home_launch(async {
+        let Err((status, Json(body))): HomeLaunchResult = finish_home_launch(async {
             // A refused POST at the reply margin still counts as unsent at 300 s.
             tokio::time::advance(Duration::from_secs(299)).await;
             let client = home_launch_client().unwrap();
@@ -2996,7 +3292,7 @@ mod tests {
         time::pause();
         let start = Instant::now();
         let mut refusal = None;
-        let deadline = finish_home_launch(async {
+        let deadline: HomeLaunchResult = finish_home_launch(async {
             time::advance(Duration::from_secs(100)).await;
             let mut post = std::pin::pin!(launch());
             let _stream = tokio::select! {
@@ -3091,6 +3387,106 @@ mod tests {
             _ = async { axum::serve(listener, app).await.unwrap() } => panic!("server exited"),
             result = launch() => assert_eq!(result.unwrap_err().to_string(), "runtime_attach_failed"),
         }
+    }
+
+    #[test]
+    fn plain_runtime_refusal_keeps_http_cause() {
+        let error = runtime_launch_response(StatusCode::FORBIDDEN, "Home is unavailable.")
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "runtime launch failed (403 Forbidden): Home is unavailable."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_app_launch_logs_runtime_refusal() {
+        use super::super::gateway_tests::r8d_passkey_rows::passkey_person;
+        let person = passkey_person(HOME_CAPSULE_ID);
+        let runtime = axum::Router::new().route(
+            "/api/capsules",
+            axum::routing::post(|| async {
+                (StatusCode::FORBIDDEN, "Select an active app in Home.")
+            }),
+        );
+        let (warnings, _guard) = capture_launch_warnings();
+        let result = crate::bundle_start_tests::APP_RUNTIME
+            .scope(
+                (runtime, "test".into()),
+                launch_runtime_backed_home_target(
+                    person.parent.path(),
+                    "notes-app",
+                    &person.ctx,
+                    None,
+                    Some("test-cid"),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, "failed");
+        let log = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("403 Forbidden") && log.contains("Select an active app in Home."),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_sweeps_the_watched_retiring_runtime() -> anyhow::Result<()> {
+        use crate::api::agent_plane;
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let _lock =
+            crate::host_lock::start_host_for_agents(dir, "gateway", "127.0.0.1:0", |_| Ok(()))?;
+        let (rt, id) = crate::cc4_update_revoke_tests::running_with_stored_withdrawal(dir).await?;
+        agent_plane::plant_retiring_runtime(dir, rt.clone());
+        sweep_on_gateway_start(dir);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = rt.get_capsule(&id).await.unwrap();
+                if row.ended_at.is_some() {
+                    assert_eq!(row.cause.as_deref(), Some("revoked"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("startup left the watched app running");
+        agent_plane::release_idle_retiring(dir).await;
+        Ok(())
+    }
+
+    #[test]
+    fn a_visitor_reads_why_an_installed_app_stays_closed() {
+        let refusal = crate::bundle_admission::BundleRefusal::ClosedToVisitors;
+        let answer = serde_json::json!({"code": refusal.code(), "error": refusal.advice()});
+        let outcome = runtime_launch_response(StatusCode::FORBIDDEN, &answer.to_string()).unwrap();
+        assert_eq!(outcome.status, "closed_to_visitors");
+        let words = "Visitors cannot open installed apps on this Home.";
+        assert_eq!(outcome.detail.as_deref(), Some(words));
+    }
+
+    #[test]
+    fn plain_text_runtime_refusal_keeps_the_runtime_words() {
+        let err = runtime_launch_response(StatusCode::FORBIDDEN, "plain refusal").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("plain refusal"), "{text}");
+        assert!(!text.contains("expected value"), "{text}");
+        let outcome = runtime_launch_response(
+            StatusCode::FORBIDDEN,
+            r#"{"code":"bundle_revoked","error":"Revoked by publisher: Withdrawn"}"#,
+        )
+        .unwrap();
+        assert_eq!(outcome.status, "bundle_revoked");
+        assert_eq!(
+            outcome.detail.as_deref(),
+            Some("Revoked by publisher: Withdrawn")
+        );
     }
 
     #[cfg(unix)]
@@ -3358,9 +3754,10 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .unwrap();
         assert!(manifest.has_pinned_requirements());
-        let refusal = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None)
-            .await
-            .expect_err("Home must check the pinned dependency before starting Runtime");
+        let refusal =
+            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None, None)
+                .await
+                .expect_err("Home must check the pinned dependency before starting Runtime");
         assert!(refusal.is::<crate::setup::CapsuleAdmissionRefused>());
         let reason = format!("{refusal:#}");
         assert!(
@@ -3470,7 +3867,7 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
+        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None, None)
             .await
             .unwrap()
             .unwrap();

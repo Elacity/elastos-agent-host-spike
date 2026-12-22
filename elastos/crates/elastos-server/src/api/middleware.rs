@@ -66,9 +66,20 @@ pub async fn auth_middleware(
     state.session_registry.touch_session(&token).await;
 
     // Insert session into request extensions for handlers to use
-    req.extensions_mut().insert(session);
-
-    next.run(req).await
+    req.extensions_mut().insert(session.clone());
+    // Frame attach binds a verified person separately from the default device
+    // owner. Use that person for launch checks on this request only.
+    let mut session = session;
+    if let Some(person) = req
+        .extensions()
+        .get::<super::handlers::attach::AttachShells>()
+        .and_then(|shells| shells.frame_principal(&session.token))
+    {
+        session.set_owner(person);
+    }
+    let caller = (state.session_registry, session, Default::default());
+    use crate::enclave::bridge::CALLER;
+    CALLER.scope(caller, next.run(req)).await
 }
 
 /// Shell-only middleware - requires session to be a shell

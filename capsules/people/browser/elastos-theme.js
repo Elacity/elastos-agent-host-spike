@@ -298,3 +298,57 @@
     },
   };
 })();
+
+// A Home that an operator runs for visitors refuses a guest's saves. Every app
+// loads this file, so the sentence appears on the page where they tried,
+// whatever that app says about a failed request. Background saves stay quiet.
+(function () {
+  let hide = 0;
+  // Asked when the request starts: a slow answer still belongs to the click.
+  const byHand = () => navigator.userActivation?.isActive !== false;
+  function notice(body) {
+    if (body?.code !== "guest_save_refused") return;
+    let box = document.getElementById("elastos-guest-save");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "elastos-guest-save";
+      box.setAttribute("role", "alert");
+      Object.assign(box.style, {
+        position: "fixed", left: "50%", bottom: "24px", transform: "translateX(-50%)",
+        zIndex: "2147483647", maxWidth: "calc(100vw - 48px)", padding: "10px 16px",
+        borderRadius: "10px", font: "500 14px/1.4 system-ui, sans-serif",
+        color: "var(--el-danger, #b14c5a)", background: "var(--el-surface-raised, #ffffff)",
+        border: "1px solid currentColor",
+      });
+      document.body.append(box);
+    }
+    box.textContent = String(body.message);
+    clearTimeout(hide);
+    hide = setTimeout(() => box.remove(), 8000);
+  }
+  if (typeof window.fetch === "function") {
+    const send = window.fetch.bind(window);
+    window.fetch = async (...request) => {
+      const asked = byHand();
+      const response = await send(...request);
+      if (asked && response?.status === 403) response.clone().json().then(notice, () => {});
+      return response;
+    };
+  }
+  if (typeof window.XMLHttpRequest === "function") {
+    const upload = window.XMLHttpRequest.prototype.send;
+    window.XMLHttpRequest.prototype.send = function (...body) {
+      const asked = byHand();
+      // Once, however this request ends: a page may send with this object again.
+      this.addEventListener("loadend", () => {
+        if (!asked || this.status !== 403) return;
+        try {
+          notice(this.responseType === "json" ? this.response : JSON.parse(this.responseText));
+        } catch (_error) {
+          // Another refusal. The app reports it.
+        }
+      }, { once: true });
+      return upload.apply(this, body);
+    };
+  }
+})();

@@ -1598,11 +1598,27 @@ fn approved_home_readiness_urls_keep_the_exact_listener_origin_and_path() {
 }
 
 #[test]
+fn browser_home_only_suggests_another_address_for_the_gateway_command() {
+    let mut output = Vec::new();
+    browser_home_port_hint(&std::io::ErrorKind::PermissionDenied.into(), &mut output);
+    assert!(output.is_empty());
+    let data = tempfile::tempdir().unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let error = check_browser_home_port(data.path(), port, &mut output).unwrap_err();
+    assert_eq!(error.to_string(), port_in_use_error(port).to_string());
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "elastos home --browser uses port 8090. For another address, use elastos gateway --addr localhost:8091.\n"
+    );
+}
+
+#[test]
 fn browser_home_refuses_a_port_another_program_holds_on_either_loopback() {
     let data = tempfile::tempdir().unwrap();
     let expected = |port: u16| {
         format!(
-            "Home cannot start because another program is using port {port}; run `lsof -i :{port}` to see which one."
+            "Port {port} is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address."
         )
     };
 
@@ -1612,6 +1628,10 @@ fn browser_home_refuses_a_port_another_program_holds_on_either_loopback() {
         let port = address.port();
         let error = refuse_browser_home_port_in_use(data.path(), port).unwrap_err();
         assert_eq!(error.to_string(), expected(port), "held {address}");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
         drop(listener);
         // Port 0 lets the real bind probe choose and hold a free port itself.
         // Reusing the released number would race another test's listener.

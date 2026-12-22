@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
-use crate::access_gate::{AccessDenial, AccessGate, AccessGrant, AccessQuery};
+use crate::access_gate::{AccessDenial, AccessGate, AccessQuery, InstalledGate, PaidLaunch};
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
-use crate::bundle_revocation::load_revocations;
+use crate::bundle_revocation::{load_revocations, RevocationSet};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
 use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
@@ -22,6 +22,7 @@ use elastos_compute::providers::{
 use elastos_compute::{CapsuleHandle, ComputeProvider, ResidentLifecycle};
 use elastos_storage::StorageProvider;
 
+use elastos_runtime::capability::token::TokenId;
 use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::primitives::audit::AuditEvent;
 use elastos_runtime::primitives::SecureTimestamp;
@@ -87,12 +88,69 @@ pub const CAPSULE_FAILED: &str = "failed";
 pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
     "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
-/// A capsule whose signed manifest names a paid item (`access`) does not
-/// start: nothing yet checks that the holder owns the item before the
-/// entrypoint compiles (P2-8 slice P8-c). Until that check exists the start
-/// fails closed.
-pub(crate) const ACCESS_NOT_ENFORCED: &str =
-    "access_policy_not_enforced: this Runtime does not yet check that the holder owns the paid item, so a capsule that declares `access` does not start";
+pub(crate) const PAID_AGENT_REFUSAL: &str = "a paid app does not start as an agent";
+
+/// Keep the gate's decision typed until the caller chooses HTTP or CLI errors.
+#[derive(Debug)]
+pub(crate) enum LaunchError {
+    Access(AccessDenial),
+    Other(ElastosError),
+}
+
+impl From<ElastosError> for LaunchError {
+    fn from(error: ElastosError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<LaunchError> for ElastosError {
+    fn from(error: LaunchError) -> Self {
+        match error {
+            LaunchError::Access(denial) => elastos_access_error(denial),
+            LaunchError::Other(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Access(denial) => elastos_access_error(denial.clone()).fmt(f),
+            Self::Other(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+pub(crate) fn access_check_unavailable(denial: &AccessDenial) -> bool {
+    match denial {
+        AccessDenial::NotConfigured
+        | AccessDenial::Unavailable(_)
+        | AccessDenial::UnsupportedChain(_) => true,
+        AccessDenial::OwnershipDenied
+        | AccessDenial::NoVerifiedWallet
+        | AccessDenial::PrincipalRequired => false,
+    }
+}
+
+pub(crate) fn elastos_access_error(denial: AccessDenial) -> ElastosError {
+    let text = denial.to_string();
+    if access_check_unavailable(&denial) {
+        ElastosError::Compute(text)
+    } else {
+        ElastosError::PermissionDenied(text)
+    }
+}
+
+pub(crate) fn bundle_access_refusal(denial: AccessDenial) -> BundleRefusal {
+    let text = denial.to_string();
+    if access_check_unavailable(&denial) {
+        BundleRefusal::AccessUnavailable(text)
+    } else {
+        BundleRefusal::AccessDenied(text)
+    }
+}
 
 fn is_human_principal_id(principal_id: &str) -> bool {
     principal_id
@@ -105,11 +163,17 @@ fn is_human_principal_id(principal_id: &str) -> bool {
         })
 }
 
-/// How long an ended activation stays listed, so its session, status and cause
-/// can still be read after the response that started it has long gone. The end
-/// hands the entry's removal at this instant to the [`RETENTION_SWEEPER`]; a
-/// listing also prunes an entry this old.
+/// How long a settled ended activation stays listed, so its session, status
+/// and cause can still be read after the response that started it has gone.
+/// That end hands the entry's removal to the [`RETENTION_SWEEPER`]; a listing
+/// also prunes a settled entry this old. An end whose revocation is not saved
+/// is not on this clock.
 pub const ENDED_CAPSULE_RETENTION: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Ended rows kept while their revocation is still unsaved, and activation
+/// stops kept after that row has been dropped. A store that never recovers
+/// cannot grow either map past this many.
+pub(crate) const UNSETTLED_ENDED_CAP: usize = 32;
 
 /// Unknown steps kept for one agent. Older names are dropped past this.
 /// Evicting the session row drops that session's names as well.
@@ -258,6 +322,8 @@ fn single_v2_app(manifest: &CapsuleManifest) -> bool {
 pub struct RunningCapsuleInfo {
     /// Unique capsule instance ID
     pub id: String,
+    /// Root identity retained even after the signed closure is released.
+    pub bundle_cid: Option<String>,
     /// Capsule name from manifest
     pub name: String,
     /// Current status (`starting`, `running`, `stopped` or `failed`)
@@ -275,6 +341,10 @@ pub struct RunningCapsuleInfo {
     /// Why the activation ended, once it has: `completed` for a natural
     /// return, or the trap's message.
     pub cause: Option<String>,
+    /// True only when this end settled the instance's grants, even if the guest trapped.
+    pub authority_settled: bool,
+    /// Set only by guest storage settlement. A trap also supplies free-form cause text.
+    pub wipe_failed: bool,
     /// When the activation ended; `None` while it is starting or running.
     pub ended_at: Option<std::time::Instant>,
 }
@@ -299,13 +369,36 @@ struct TrustReload {
     trust_dir: PathBuf,
 }
 
+/// An app that may be installed: who signed each part, what the app is, and the
+/// signatures it was checked with.
+pub(crate) struct AdmittedApp {
+    pub(crate) members: BundleMembers,
+    pub(crate) manifest: CapsuleManifest,
+    pub(crate) signatures: Vec<(String, AcceptedSignature)>,
+}
+
 /// The verified closure a start by CID admitted before anything is loaded.
 struct AdmittedClosure {
+    members: BundleMembers,
+    /// The signature each member was admitted with, in the same order.
+    signatures: Vec<(String, AcceptedSignature)>,
     starts: VerifiedBundle,
     accepted: AcceptedSignature,
     launch: Option<Arc<LaunchContent>>,
     page: Option<crate::page_launch::Page>,
     content_name: Option<String>,
+}
+
+/// Each admission owns the root followed by the pins from the same walk.
+pub(crate) type BundleMembers = Arc<[(String, String)]>;
+
+pub(crate) fn check_members(
+    members: &BundleMembers,
+    set: &RevocationSet,
+) -> std::result::Result<(), BundleRefusal> {
+    members
+        .iter()
+        .try_for_each(|(cid, signer)| bundle_admission::check_bundle_not_revoked(set, cid, signer))
 }
 
 /// The Home data directory that owns staged bundles (`capsules/by-cid`) and
@@ -316,7 +409,7 @@ pub(crate) fn shared_home_bundle_and_trust_dir(data_dir: &Path) -> PathBuf {
     crate::api::gateway::home_launch_auth_data_dir(data_dir)
 }
 
-fn reserved_resident_name(name: &str) -> bool {
+pub(crate) fn reserved_resident_name(name: &str) -> bool {
     name.starts_with("home")
         || name.starts_with("wallet")
         || matches!(
@@ -493,14 +586,66 @@ pub(crate) enum LaunchInput {
     Selector(LaunchSelector),
 }
 
+/// The running apps that came as signed bundles, by capsule id. Each has its
+/// own folder for saved data, and its calls are held to it. A program of the
+/// release and an agent are not here.
+type BundleApps = Arc<StdRwLock<HashMap<String, crate::app_data::AppData>>>;
+
+fn forget_bundle_app(apps: &BundleApps, id: &elastos_common::CapsuleId) {
+    let mut apps = apps.write().unwrap_or_else(|err| err.into_inner());
+    apps.remove(&id.0);
+}
+
 /// Whether a start waits for the activation to end.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchMode {
     /// Wait for the guest's `run` to end: a CLI run, a bundle start, a test.
-    Bounded,
+    Bounded(BundleMembers, Option<PathBuf>),
     /// A component returns once its guest entered `run`, and stays in the
     /// registry until it ends. Other capsule types stay bounded.
     Detached,
+    /// The activation's stop owns these identities until the watcher ends it.
+    /// The last field is the installation Home listed when this start was
+    /// admitted, or `None` for a bundle it did not list. A start of files that
+    /// were never staged has no such field.
+    DetachedBundle(BundleMembers, Option<PathBuf>, Option<Option<u64>>),
+}
+
+impl LaunchMode {
+    fn bounded() -> Self {
+        Self::Bounded(Arc::default(), None)
+    }
+}
+
+/// The shared loader preserves the refusal for callers that start by CID.
+/// Folder and agent launches expose the same refusal through their manifest error.
+#[derive(Debug)]
+enum StartFailure {
+    Runtime(ElastosError),
+    Bundle(BundleRefusal),
+}
+
+impl From<ElastosError> for StartFailure {
+    fn from(error: ElastosError) -> Self {
+        Self::Runtime(error)
+    }
+}
+
+impl From<StartFailure> for ElastosError {
+    fn from(error: StartFailure) -> Self {
+        match error {
+            StartFailure::Runtime(error) => error,
+            StartFailure::Bundle(refusal) => Self::InvalidManifest(refusal.to_string()),
+        }
+    }
+}
+
+impl From<StartFailure> for BundleRefusal {
+    fn from(error: StartFailure) -> Self {
+        match error {
+            StartFailure::Runtime(error) => Self::StartFailed(error.to_string()),
+            StartFailure::Bundle(refusal) => refusal,
+        }
+    }
 }
 
 /// Identity and manifest returned by signed folder admission.
@@ -509,6 +654,7 @@ pub struct FolderAdmission<'a> {
     cid: String,
     manifest: Vec<u8>,
     signer: Signer,
+    members: bundle_admission::SignedMembers,
 }
 
 impl std::fmt::Debug for FolderAdmission<'_> {
@@ -545,6 +691,7 @@ struct AgentModelCeiling {
 }
 
 struct AdmittedComponentStart {
+    members: bundle_admission::SignedMembers,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
     files: bundle_admission::AppFiles,
@@ -650,6 +797,7 @@ impl<'a> AdmittedLoadGuard<'a> {
 
 /// The main ElastOS runtime
 pub struct Runtime {
+    pub enclaves: std::sync::OnceLock<Arc<crate::enclave::EnclaveManager>>,
     // Keep the storage provider alive for runtime/lifecycle ownership even
     // before direct storage API calls are exposed from this layer.
     _storage: Arc<dyn StorageProvider>,
@@ -714,6 +862,7 @@ pub struct Runtime {
     host_state: Arc<elastos_compute::providers::HostState>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
     bridge_manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
+    bundle_apps: BundleApps,
     /// Model-token ceiling for an admitted agent, by capsule id. A missing
     /// entry is not an admitted agent. Present, including 0, is the ceiling
     /// admission recorded and passed into the start. The manifest is not
@@ -729,6 +878,8 @@ pub struct Runtime {
     /// bridge's wait loop reads and the cause its end records. It goes when
     /// the activation ends.
     activation_stops: Arc<StdRwLock<HashMap<String, Arc<ActivationStop>>>>,
+    /// Guests whose files could not be wiped, each with the name of its app.
+    unwiped_guests: UnwipedGuests,
     /// For each program a content launch is running, by its capsule id: the
     /// content it was launched with. Kept like the ceilings, beside them.
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
@@ -737,7 +888,7 @@ pub struct Runtime {
     pub(crate) page_launches: crate::page_launch::PageLaunches,
     /// The rights check for a capsule whose manifest declares `access`.
     /// A Runtime with no rights adapter installed refuses every check.
-    access_gate: RwLock<Arc<dyn AccessGate>>,
+    pub(crate) access_gate: InstalledGate,
     /// Test only: which stop-wait bound applies. The key is this token, not
     /// the heap address of `activation_stops`. Zero is the 40s default.
     #[cfg(test)]
@@ -1288,17 +1439,36 @@ impl InstanceAuthority {
     }
 }
 
-/// Settle one instance. `None` revokes nothing and reports success. `Some`
+const GUEST_WIPE_FAILED: &str = "guest storage wipe failed";
+const EARLIER_FILES_LEFT: &str =
+    "This app's earlier files could not be removed yet. Try again, or sign out first.";
+
+/// What an end could not do. `unlisted` is `Some` only when the grants are not
+/// settled; a guest's failed wipe alone leaves them settled.
+#[derive(Debug)]
+struct EndMiss {
+    detail: String,
+    unlisted: Option<Vec<TokenId>>,
+}
+
+/// Settle one instance. Close the slot even without an authority. `Some`
 /// closes that instance's pending plans, revokes its one-use plan token, and
 /// revokes the grants in its store. `guests` hears each revoked grant.
 async fn settle_instance_authority(
     authority: Option<&InstanceAuthority>,
     capsule_id: &str,
     cause: &str,
-    host_state: Option<&elastos_compute::providers::HostState>,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
-) -> std::result::Result<(), String> {
-    match authority {
+    slot: Option<&Arc<crate::enclave::bridge::Guest>>,
+) -> std::result::Result<(), EndMiss> {
+    let mut wipe_failed = false;
+    if let Some(guest) = slot {
+        wipe_failed = guest.wipe().await.is_err();
+        #[cfg(test)]
+        note_guest_step(if wipe_failed { "not wiped" } else { "wiped" });
+        guest.release_managed_shell().await;
+    }
+    let revoked = match authority {
         Some(authority) => {
             let _ = crate::api::gateway::close_instance_plans(
                 &authority.data_dir,
@@ -1317,13 +1487,28 @@ async fn settle_instance_authority(
                 authority.revocation_dir(),
                 capsule_id,
                 cause,
-                host_state,
+                guests.map(|g| g.host_state()).as_deref(),
                 guests,
             )
             .await
         }
         None => Ok(()),
+    };
+    let (mut detail, mut unlisted) = (Vec::new(), None);
+    if let Err(miss) = revoked {
+        detail.push(format!("revocation not saved: {}", miss.detail));
+        unlisted = Some(miss.unlisted);
     }
+    if wipe_failed {
+        detail.push(GUEST_WIPE_FAILED.into());
+    }
+    if detail.is_empty() {
+        return Ok(());
+    }
+    Err(EndMiss {
+        detail: detail.join("; "),
+        unlisted,
+    })
 }
 
 /// The cause an activation records when the task watching it went away before
@@ -1340,6 +1525,10 @@ struct StopCalls {
 /// One activation's stop. The cause and the flag are written on commit.
 /// The first commit's cause stays. A ticket that is dropped or fails is withdrawn.
 struct ActivationStop {
+    members: BundleMembers,
+    /// The installation this copy runs from. A removal stops only copies of the
+    /// installation it takes away, and none that was installed after it.
+    install_number: OnceLock<u64>,
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
     order: Arc<elastos_compute::providers::ActivationOrder>,
@@ -1347,12 +1536,24 @@ struct ActivationStop {
     /// The Home this activation ran on, so its stop wakes only that Home's
     /// parked plan waits. `None` for a stop that cannot name its Home.
     data_dir: Option<PathBuf>,
+    /// When this end failed to save its revocation. The cap drops the oldest
+    /// of those stops first, once the row is already gone.
+    unsettled_at: StdMutex<Option<std::time::Instant>>,
+    /// Grant tokens that did not land on the pending list. The request is
+    /// already denied, so this is the copy a later sweep writes. The cap
+    /// drops these ids with the stop.
+    unlisted: StdMutex<Vec<TokenId>>,
 }
 
 impl ActivationStop {
     fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
-            flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
+            members: Arc::default(),
+            install_number: OnceLock::new(),
+            flag: Arc::new(crate::resource_bridge::ActivationStopFlag {
+                guest: crate::enclave::bridge::current(),
+                ..Default::default()
+            }),
             calls: StdMutex::new(StopCalls {
                 cause: None,
                 open: HashSet::new(),
@@ -1361,6 +1562,8 @@ impl ActivationStop {
             order: Arc::default(),
             settled: tokio::sync::Notify::new(),
             data_dir,
+            unsettled_at: StdMutex::new(None),
+            unlisted: StdMutex::new(Vec::new()),
         }
     }
 
@@ -1384,9 +1587,10 @@ impl ActivationStop {
                 return;
             }
             if self.order.precedes_exit(id) {
-                calls
-                    .cause
-                    .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
+                calls.cause.get_or_insert_with(|| match reason {
+                    "revoked" => reason.to_owned(),
+                    _ => format!("{CAPSULE_STOPPED}: {reason}"),
+                });
             }
             calls.committed = calls.committed.saturating_add(1);
             self.flag.requested.store(true, Ordering::Release);
@@ -1951,6 +2155,59 @@ impl AgentLiveRuns {
 }
 
 /// One agent's start and its end share this turn. Different agents do not.
+/// The owner installed these files as another publisher's app. They do not open
+/// as anybody else's.
+fn refuse_anothers_files(
+    dir: &Path,
+    signer: &str,
+    cid: &str,
+) -> std::result::Result<(), BundleRefusal> {
+    match crate::app_install::installed_from_another(dir, cid, signer) {
+        Ok(None) => Ok(()),
+        Ok(Some(publisher)) => Err(BundleRefusal::PublisherChanged(
+            bundle_admission::short_key(&publisher),
+        )),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the installed apps");
+            Err(BundleRefusal::StartFailed(
+                "installed app list unavailable".into(),
+            ))
+        }
+    }
+}
+
+/// The number of the installation this bundle opens, or `None` when no version
+/// of the app is installed. An installed app opens in its active version only.
+fn listed_installation(
+    dir: &Path,
+    signer: &str,
+    name: &str,
+    cid: &str,
+) -> std::result::Result<Option<u64>, BundleRefusal> {
+    refuse_anothers_files(dir, signer, cid)?;
+    match crate::app_install::active_app(dir, signer, name) {
+        Ok(Some((active, _))) if active != cid => Err(BundleRefusal::NotActiveVersion),
+        Ok(active) => Ok(active.map(|(_, number)| number)),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the installed apps");
+            Err(BundleRefusal::StartFailed(
+                "installed app list unavailable".into(),
+            ))
+        }
+    }
+}
+
+/// Who asks for a permission, for the card in Inbox. Unknown parts are empty.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AskingApp {
+    #[serde(default)]
+    pub(crate) app: String,
+    #[serde(default)]
+    pub(crate) publisher_did: String,
+    #[serde(default)]
+    pub(crate) place: String,
+}
+
 type LaunchTurn = Arc<tokio::sync::Mutex<()>>;
 
 /// Owns one admitted run. Dropping it, by the ending, a cancel, a panic, or a
@@ -1989,7 +2246,40 @@ enum OwedEnd {
 /// ceiling and principal go away, one `capsule_stop` is audited with the
 /// cause, and the registry entry records the status, cause and end. Nothing
 /// here starts the activation again.
+/// A guest's new start that is loaded and waits for the earlier one to end. If
+/// it never runs, for whatever reason, the component provider forgets it.
+struct PreparedStart(Option<(Arc<ComponentProvider>, elastos_common::CapsuleId)>);
+
+impl PreparedStart {
+    fn give_back(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let (component, id) = self.0.take()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(async move {
+            component.forget_instance(&id).await;
+            #[cfg(test)]
+            note_guest_step("given back");
+        }))
+    }
+}
+
+impl Drop for PreparedStart {
+    fn drop(&mut self) {
+        let _ = self.give_back();
+    }
+}
+
+type UnwipedGuests = Arc<StdMutex<Vec<(String, Arc<crate::enclave::bridge::Guest>)>>>;
+
+/// Test only: what happened to guests' starts, in order.
+#[cfg(test)]
+static GUEST_STEPS: StdMutex<Vec<&'static str>> = StdMutex::new(Vec::new());
+#[cfg(test)]
+fn note_guest_step(step: &'static str) {
+    GUEST_STEPS.lock().unwrap().push(step);
+}
+
 struct ActivationContextHeld {
+    bundle_apps: BundleApps,
     id: elastos_common::CapsuleId,
     handle: CapsuleHandle,
     component: Arc<ComponentProvider>,
@@ -1997,6 +2287,7 @@ struct ActivationContextHeld {
     manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
     model_token_ceilings: Arc<StdRwLock<HashMap<String, AgentModelCeiling>>>,
     activation_stops: Arc<StdRwLock<HashMap<String, Arc<ActivationStop>>>>,
+    unwiped_guests: UnwipedGuests,
     /// The launch contents, by capsule id: a content launch's program reads
     /// its content from here until its end, and no other activation does.
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
@@ -2025,9 +2316,8 @@ struct ActivationContextHeld {
     #[cfg(test)]
     plant_key: String,
     owed: OwedEnd,
-    /// The status and cause the session was settled with, so an end run
-    /// again after a lost task records and audits the same ones.
-    settled: Option<(String, String)>,
+    /// Preserve the guest outcome and the authority result across a lost task.
+    settled: Option<(String, String, bool)>,
     audited: bool,
 }
 
@@ -2037,6 +2327,7 @@ impl ActivationContextHeld {
         handle: &CapsuleHandle,
         component: Arc<ComponentProvider>,
         live_run: Option<AgentLiveRun>,
+        members: BundleMembers,
     ) -> Self {
         let authority = runtime
             .instance_authority
@@ -2045,11 +2336,13 @@ impl ActivationContextHeld {
             .clone();
         // The stop request lives as long as the activation: the bridge looks
         // it up by capsule id on every call, and the stop route by instance id.
-        let stop = Arc::new(ActivationStop::new(
+        let mut stop = ActivationStop::new(
             authority
                 .as_ref()
                 .map(|authority| authority.data_dir.clone()),
-        ));
+        );
+        stop.members = members;
+        let stop = Arc::new(stop);
         runtime
             .activation_stops
             .write()
@@ -2061,9 +2354,11 @@ impl ActivationContextHeld {
             component,
             registry: runtime.running_capsules.clone(),
             retention: ENDED_CAPSULE_RETENTION,
+            bundle_apps: runtime.bundle_apps.clone(),
             manifest_capabilities: runtime.bridge_manifest_capabilities.clone(),
             model_token_ceilings: runtime.bridge_model_token_ceilings.clone(),
             activation_stops: runtime.activation_stops.clone(),
+            unwiped_guests: runtime.unwiped_guests.clone(),
             launch_contents: runtime.launch_contents.clone(),
             stop,
             authority,
@@ -2157,6 +2452,7 @@ impl ActivationContextHeld {
             &self.id.0,
         );
         self.component.forget_instance(&self.id).await;
+        forget_bundle_app(&self.bundle_apps, &self.id);
         if let Ok(mut bounds) = self.manifest_capabilities.write() {
             bounds.remove(&self.id.0);
         }
@@ -2174,14 +2470,15 @@ impl ActivationContextHeld {
     /// `failed` with this `cause`, or `stopped` with its own. The session's
     /// pending requests are denied by the Runtime and its grants revoked
     /// before the context goes; the stop is audited once; and the entry is
-    /// written last, so a reader that sees `ended_at` also sees that nothing
-    /// of the activation is left. A revoke the store could not save ends the
-    /// entry `failed`, with a cause that names it. The stop request is taken
-    /// away only after the entry records the end, so a stop that finds the
-    /// entry not ended also finds its request. Its retention is timed from
-    /// that write: the entry's removal goes to the [`RETENTION_SWEEPER`]
-    /// here, so it happens at its 60 s even if nothing lists or registers
-    /// again and every tokio runtime has shut down.
+    /// written last. A revoke the store could not save ends the entry
+    /// `failed`, with a cause that names it, and keeps the stop request so a
+    /// later sweep still matches its members. A settled end takes the stop
+    /// request away only after the entry records the end, so a stop that
+    /// finds the entry not ended also finds its request. A settled end's
+    /// removal goes to the [`RETENTION_SWEEPER`] from that write. An end
+    /// whose revocation is not saved is not scheduled and is not pruned by
+    /// age. The registry keeps at most [`UNSETTLED_ENDED_CAP`] of those rows,
+    /// and at most that many activation stops whose row is already gone.
     /// The mark at the start of [`Self::end_instance`] has decided the end.
     /// An effect already in flight keeps the token on the plan book until
     /// that effect is settled or its record is unknown. Otherwise the token
@@ -2203,7 +2500,24 @@ impl ActivationContextHeld {
         drop(self.live_run.take());
     }
 
-    async fn end_instance(mut self, status: &str, cause: &str) {
+    /// Audit records outlive a guest's files, so they name none of them.
+    fn leave_file_names_out(&self, on: bool) {
+        if let Some(authority) = &self.authority {
+            let logs = [
+                authority.pending_store.audit_log(),
+                authority.capability_manager.audit_log().clone(),
+            ];
+            for log in logs {
+                log.leave_file_names_out(&self.id.0, on);
+            }
+        }
+    }
+
+    async fn end_instance(self, status: &str, cause: &str) {
+        self.finish_instance(status, cause, false).await;
+    }
+
+    async fn finish_instance(mut self, status: &str, cause: &str, during_launch: bool) {
         // The end of this session is decided here, under the plan lock, before
         // the entry records `ended_at`. `begin_agent_stop` does not decide it.
         plan_book(&self.plan_book).mark_stopping(&self.id.0);
@@ -2211,7 +2525,7 @@ impl ActivationContextHeld {
         // cannot see this mark, so a row reads the refusal in between.
         #[cfg(all(test, unix))]
         pause_after_plan_end_mark(&self.id.0).await;
-        let (status, cause) = match self.settled.clone() {
+        let (status, cause, authority_settled) = match self.settled.clone() {
             Some(settled) => settled,
             None => {
                 // The instance has ended. Raise the stop flag before any
@@ -2226,16 +2540,27 @@ impl ActivationContextHeld {
                     self.authority.as_ref(),
                     &self.id.0,
                     cause,
-                    Some(self.component.host_state().as_ref()),
                     Some(self.component.as_ref()),
+                    self.stop.flag.guest.as_ref(),
                 )
                 .await;
                 let ended = match settled {
-                    Ok(()) => (status.to_string(), cause.to_string()),
-                    Err(error) => (
-                        CAPSULE_FAILED.to_string(),
-                        format!("{cause}; revocation not saved: {error}"),
-                    ),
+                    Ok(()) => (status.to_string(), cause.to_string(), true),
+                    Err(miss) => {
+                        let grants_settled = miss.unlisted.is_none();
+                        if let Some(unlisted) = miss.unlisted {
+                            *self
+                                .stop
+                                .unlisted
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner()) = unlisted;
+                        }
+                        (
+                            CAPSULE_FAILED.to_string(),
+                            format!("{cause}; {}", miss.detail),
+                            grants_settled,
+                        )
+                    }
                 };
                 self.settled = Some(ended.clone());
                 ended
@@ -2244,7 +2569,13 @@ impl ActivationContextHeld {
         self.release().await;
         #[cfg(test)]
         let ended_key = self.live_run.is_some().then(|| self.plant_key.clone());
-        let _turn = self.hold_launch_turn().await;
+        // A refusal before spawn runs inside start_agent_once. It already
+        // owns this turn and will never publish a session for this instance.
+        let _turn = if during_launch {
+            None
+        } else {
+            self.hold_launch_turn().await
+        };
         if let (Some(authority), false) = (&self.authority, self.audited) {
             let record = self
                 .agent_sessions
@@ -2270,12 +2601,29 @@ impl ActivationContextHeld {
             }
             self.audited = true;
         }
+        let guest = self.stop.flag.guest.as_ref();
+        if let Some(guest) = guest.filter(|guest| guest.is_unwiped()) {
+            let left = (self.handle.manifest.name.clone(), guest.clone());
+            let unwiped = self.unwiped_guests.lock();
+            unwiped.unwrap_or_else(|e| e.into_inner()).push(left);
+        }
+        #[cfg(test)]
+        if guest.is_some() {
+            note_guest_step("ended");
+        }
         let ended_at = std::time::Instant::now();
         let mut capsules = self.registry.write().await;
         let recorded = if let Some(info) = capsules.get_mut(&self.id.0) {
             if info.ended_at.is_none() {
                 info.status = status.to_string();
                 info.cause = Some(cause.to_string());
+                info.authority_settled = authority_settled;
+                info.wipe_failed = self
+                    .stop
+                    .flag
+                    .guest
+                    .as_ref()
+                    .is_some_and(|g| g.wipe_failed());
                 info.ended_at = Some(ended_at);
                 true
             } else {
@@ -2305,18 +2653,26 @@ impl ActivationContextHeld {
 
         // The stop request is taken away only after the entry records the
         // end, so a stop that finds the entry not ended also finds its
-        // request.
-        self.activation_stops
-            .write()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&self.id.0);
+        // request. An end that could not save its revocations keeps that
+        // request: its members still name the bundles a later sweep matches.
+        if authority_settled {
+            self.activation_stops
+                .write()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&self.id.0);
+        } else {
+            *self
+                .stop
+                .unsettled_at
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = Some(ended_at);
+        }
+        self.leave_file_names_out(false);
         self.armed = false;
 
-        // The sweeper removes the entry at its retention, whichever runtime
-        // ran the end and whether or not the start runtime still lives. A
-        // reader that pruned it first, or an entry a later start replaced,
-        // leaves the removal a no-op: only this end's own `ended_at` goes.
-        if recorded {
+        // A saved revocation is removed on the retention clock. An unsaved one
+        // stays, so a later sweep can write it, up to the cap.
+        if recorded && authority_settled {
             RETENTION_SWEEPER.schedule(
                 &self.registry,
                 &self.id.0,
@@ -2324,6 +2680,18 @@ impl ActivationContextHeld {
                 ended_at + self.retention,
                 &self.plan_book,
             );
+        } else if !authority_settled {
+            let removed = {
+                let mut capsules = self.registry.write().await;
+                prune_unsettled_over_cap(&mut capsules)
+            };
+            if !removed.is_empty() {
+                let mut book = plan_book(&self.plan_book);
+                for id in &removed {
+                    purge_unknown_session(&mut book, id);
+                }
+            }
+            cap_orphan_stops(&self.registry, &self.activation_stops).await;
         }
     }
 
@@ -2337,9 +2705,11 @@ impl ActivationContextHeld {
             component: self.component.clone(),
             registry: self.registry.clone(),
             retention: self.retention,
+            bundle_apps: self.bundle_apps.clone(),
             manifest_capabilities: self.manifest_capabilities.clone(),
             model_token_ceilings: self.model_token_ceilings.clone(),
             activation_stops: self.activation_stops.clone(),
+            unwiped_guests: self.unwiped_guests.clone(),
             launch_contents: self.launch_contents.clone(),
             stop: self.stop.clone(),
             authority: self.authority.clone(),
@@ -2458,7 +2828,8 @@ mod verified_bundle {
     impl VerifiedBundle {
         /// Builds the bundle the start keeps. The walked CID equals `asked`,
         /// the signature verifies under `trust`, the manifest is admitted,
-        /// and a program's imports pass.
+        /// and free programs pass import checks. Paid programs defer the check
+        /// to pin admission or, for the program to start, to the rights gate.
         pub(crate) fn check(
             bundle: &CheckedBundle,
             asked: &LabCid,
@@ -2477,7 +2848,7 @@ mod verified_bundle {
             let accepted = bundle_admission::check_bundle_signature(signature, asked, trust)?;
             bundle_admission::check_bundle_not_revoked(revocations, asked, &accepted.signer_did)?;
             let admitted = bundle_admission::admit_bundle_manifest(bundle)?;
-            if admitted.kind == BundleKind::Program {
+            if admitted.kind == BundleKind::Program && admitted.manifest.access.is_none() {
                 crate::component::validate_component_imports_for_manifest(
                     &admitted.component,
                     &admitted.manifest,
@@ -2493,6 +2864,17 @@ mod verified_bundle {
                 },
                 accepted,
             ))
+        }
+
+        pub(super) fn check_paid_dependency(&self) -> Result<(), BundleRefusal> {
+            if self.kind() == BundleKind::Program && self.manifest().access.is_some() {
+                crate::component::validate_component_imports_for_manifest(
+                    &self.admitted.component,
+                    self.manifest(),
+                )
+                .map_err(BundleRefusal::NotAComponent)?;
+            }
+            Ok(())
         }
 
         pub(crate) fn cid(&self) -> &LabCid {
@@ -2550,7 +2932,25 @@ pub(crate) struct BridgeTables {
 /// The tables both bridge hostcalls read. Built once where those closures
 /// are installed, and captured there. A call looks its own capsule id up
 /// and drops the locks before the bridge runs.
+impl ComponentBridgeTables {
+    fn app(&self, capsule_id: &str) -> Option<crate::app_data::AppData> {
+        let apps = self.bundle_apps.read();
+        apps.unwrap_or_else(|it| it.into_inner())
+            .get(capsule_id)
+            .cloned()
+    }
+
+    /// An app's limits, led to its own data folder.
+    fn own_limits(&self, capsule_id: &str, limits: Vec<AuthorityBound>) -> Vec<AuthorityBound> {
+        match self.app(capsule_id) {
+            Some(app) => app.own_limits(limits),
+            None => limits,
+        }
+    }
+}
+
 struct ComponentBridgeTables {
+    bundle_apps: BundleApps,
     registry: Arc<ProviderRegistry>,
     capability_manager: Arc<elastos_runtime::capability::CapabilityManager>,
     pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
@@ -2565,11 +2965,27 @@ struct ComponentBridgeTables {
     plan_book: Arc<StdMutex<PlanBook>>,
 }
 
-fn closed_access_gate() -> RwLock<Arc<dyn AccessGate>> {
-    RwLock::new(Arc::new(crate::access_gate::DenyAllAccessGate))
-}
-
 impl Runtime {
+    pub(crate) fn detach_guest(&self, owner: &elastos_runtime::session::SessionId) -> bool {
+        // Release the activation table before the manager takes its slot lock.
+        let guests: Vec<_> = self
+            .activation_stops
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(|s| s.flag.guest.clone())
+            .filter(|g| &g.owner == owner)
+            .collect();
+        // Try every wipe even if an earlier one failed.
+        let mut all_closed = true;
+        for guest in &guests {
+            if guest.close().is_err() {
+                all_closed = false;
+            }
+        }
+        all_closed
+    }
+
     /// Home's shared grant and frame projection, also used by the Supervisor.
     pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
         self.host_state.clone()
@@ -2592,6 +3008,7 @@ impl Runtime {
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
+            enclaves: Default::default(),
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -2601,14 +3018,16 @@ impl Runtime {
             component_provider: None,
             host_state: Arc::new(elastos_compute::providers::HostState::new()),
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
+            bundle_apps: Default::default(),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
             activation_stops: Arc::default(),
+            unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
-            access_gate: closed_access_gate(),
+            access_gate: InstalledGate::default(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2632,6 +3051,7 @@ impl Runtime {
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
             stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
+            enclaves: Default::default(),
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -2644,14 +3064,16 @@ impl Runtime {
                 .unwrap_or_default(),
             component_provider,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
+            bundle_apps: Default::default(),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
             model_budget: Arc::new(ModelBudget::new()),
             model_offer_bounds: Arc::new(StdRwLock::new(HashMap::new())),
             instance_authority: StdRwLock::new(None),
             activation_stops: Arc::default(),
+            unwiped_guests: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
-            access_gate: closed_access_gate(),
+            access_gate: InstalledGate::default(),
             #[cfg(test)]
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -2661,25 +3083,47 @@ impl Runtime {
 
     /// Replace the rights check. The next paid-capsule check uses `gate`.
     pub async fn set_access_gate(&self, gate: Arc<dyn AccessGate>) {
-        *self.access_gate.write().await = gate;
+        self.access_gate.set(gate).await;
     }
 
-    /// Ask the installed rights check whether `principal_id` holds `policy`.
-    /// `session` is the launch session when the caller has one.
-    /// The default check refuses with [`AccessDenial::NotConfigured`].
-    pub async fn check_capsule_access(
+    /// The one rights check of every launch route. It runs before a component
+    /// is loaded, so before any of the app's code is compiled and before a
+    /// process is started for it.
+    pub(crate) async fn enforce_capsule_access_gate(
         &self,
-        principal_id: &str,
-        policy: &elastos_common::AccessPolicy,
-        session: Option<&str>,
-    ) -> std::result::Result<AccessGrant, AccessDenial> {
-        let gate = Arc::clone(&*self.access_gate.read().await);
-        let query = AccessQuery {
-            principal_id: principal_id.to_string(),
-            policy: policy.clone(),
-            session: session.map(str::to_string),
+        manifest: &CapsuleManifest,
+        principal: Option<&BridgePrincipal>,
+    ) -> std::result::Result<Option<PaidLaunch>, AccessDenial> {
+        let Some(policy) = manifest.access.as_ref() else {
+            return Ok(None);
         };
-        gate.check_access(&query).await
+        let person = principal
+            .map(BridgePrincipal::principal_str)
+            .filter(|id| is_human_principal_id(id))
+            .ok_or(AccessDenial::PrincipalRequired)?;
+        let query = AccessQuery {
+            principal_id: person.to_string(),
+            policy: policy.clone(),
+            session: None,
+        };
+        PaidLaunch::open(self.access_gate.clone(), query)
+            .await
+            .map(Some)
+    }
+
+    // A paid app's launch stays here until ActivationContextHeld::release.
+    async fn bind_paid_launch(&self, handle: &CapsuleHandle, paid: Option<PaidLaunch>) {
+        if let Some(paid) = paid {
+            if let Some(component) = &self.component_provider {
+                let holder = paid.holder().to_string();
+                component.set_launch_holder(&handle.id, holder).await;
+            }
+            let launch = LaunchContent::paid(paid.for_session(handle.id.as_str()));
+            self.launch_contents
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle.id.0.clone(), Arc::new(launch));
+        }
     }
 
     /// Runs one bridge future on `handle`, on this thread. A `spawn_blocking`
@@ -2745,6 +3189,7 @@ impl Runtime {
             .ok()
             .and_then(|guard| guard.get(capsule_id).cloned())
             .unwrap_or_default();
+        let manifest_capabilities = tables.own_limits(capsule_id, manifest_capabilities);
         // The content this caller was launched with, if it is the program of
         // a content launch: looked up by its own id, as its ceiling is, and
         // nobody else's. A poisoned lock still holds the table. The read
@@ -2854,6 +3299,7 @@ impl Runtime {
                 capability_manager: capability_manager.clone(),
                 pending_store: pending_store.clone(),
                 data_dir: data_dir.clone(),
+                bundle_apps: self.bundle_apps.clone(),
                 manifest_capabilities: self.bridge_manifest_capabilities.clone(),
                 model_token_ceilings: self.bridge_model_token_ceilings.clone(),
                 model_budget: self.model_budget.clone(),
@@ -2870,11 +3316,24 @@ impl Runtime {
                 Arc::new(move |line, capsule_id, principal_id| {
                     let ctx = Self::component_bridge_context(&tables, capsule_id, principal_id);
                     let launch_provider = launch_provider.clone();
+                    // Every call of an app passes here, so its addresses are
+                    // led to its own folder before anything else reads them.
+                    let line = match tables.app(capsule_id) {
+                        Some(app) => app
+                            .own_request(line)
+                            .map(std::borrow::Cow::Owned)
+                            .map_err(|message| crate::app_data::refusal(line, message)),
+                        None => Ok(std::borrow::Cow::Borrowed(line)),
+                    };
                     Box::pin(async move {
+                        let line = match line {
+                            Ok(line) => line,
+                            Err(refusal) => return Ok(refusal),
+                        };
                         let component = launch_provider.upgrade();
                         let response =
                             crate::resource_bridge::handle_component_resource_request_with_launch(
-                                line,
+                                &line,
                                 ctx,
                                 component.as_deref(),
                             )
@@ -3250,6 +3709,7 @@ impl Runtime {
                 cid: admitted.cid,
                 manifest: admitted.manifest,
                 signer: Signer::InstalledRelease,
+                members: admitted.members,
             });
         }
         let trust = self.trust_now().await;
@@ -3273,6 +3733,7 @@ impl Runtime {
             cid: admitted.cid,
             manifest: admitted.manifest,
             signer: Signer::Key { did },
+            members: admitted.members,
         })
     }
 
@@ -3328,10 +3789,11 @@ impl Runtime {
                 FolderLaunchPolicy::RequireSigned { expected_cid },
             ),
             None,
-            LaunchMode::Bounded,
+            LaunchMode::bounded(),
             (|_| {}, |_| {}),
         )
         .await
+        .map_err(ElastosError::from)
         .map(|(handle, _)| handle)
     }
 
@@ -3351,10 +3813,11 @@ impl Runtime {
             Vec::new(),
             (None, None, None, FolderLaunchPolicy::ServeWasm(admission)),
             None,
-            LaunchMode::Bounded,
+            LaunchMode::bounded(),
             (|_| {}, |_| {}),
         )
         .await
+        .map_err(ElastosError::from)
         .map(|(handle, _)| handle)
     }
 
@@ -3420,10 +3883,11 @@ impl Runtime {
             args,
             (principal_id, None, None, FolderLaunchPolicy::RuntimeDefault),
             None,
-            LaunchMode::Bounded,
+            LaunchMode::bounded(),
             (|_| {}, |_| {}),
         )
         .await
+        .map_err(ElastosError::from)
     }
 
     /// [`Self::run_local_with_signer`] with the moments around the folder
@@ -3444,10 +3908,11 @@ impl Runtime {
             args,
             (None, None, None, FolderLaunchPolicy::RuntimeDefault),
             None,
-            LaunchMode::Bounded,
+            LaunchMode::bounded(),
             (before_folder_walk, after_folder_walk),
         )
         .await
+        .map_err(ElastosError::from)
     }
 
     /// Start a capsule and return after admission, while its component worker
@@ -3461,7 +3926,7 @@ impl Runtime {
         principal_id: Option<crate::resource_bridge::BridgePrincipal>,
         grant_name: Option<&str>,
         input: Option<LaunchInput>,
-    ) -> Result<(CapsuleHandle, Signer)> {
+    ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
         self.run_signer(
             path,
             args,
@@ -3493,7 +3958,7 @@ impl Runtime {
         args: Vec<String>,
         admission: crate::agent_admission::AdmissionContext,
     ) -> Result<(CapsuleHandle, Signer)> {
-        self.run_local_admitted_mode(path, args, admission, LaunchMode::Bounded, None)
+        self.run_local_admitted_mode(path, args, admission, LaunchMode::bounded(), None)
             .await
     }
 
@@ -4589,6 +5054,7 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) async fn plant_open_agent_row_for_test(&self, agent_id: &str, session_id: &str) {
         self.register_capsule(RunningCapsuleInfo {
+            bundle_cid: None,
             id: session_id.to_string(),
             name: "planted".to_string(),
             status: CAPSULE_RUNNING.to_string(),
@@ -4597,6 +5063,8 @@ impl Runtime {
             session_id: session_id.to_string(),
             principal: Some(agent_id.to_string()),
             cause: None,
+            authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -4650,6 +5118,7 @@ impl Runtime {
     pub(crate) async fn end_planted_session_for_test(&self, session_id: &str) {
         let mut capsules = self.running_capsules.write().await;
         if let Some(info) = capsules.get_mut(session_id) {
+            info.authority_settled = true;
             info.ended_at = Some(std::time::Instant::now());
             info.status = CAPSULE_STOPPED.to_string();
         }
@@ -4702,6 +5171,11 @@ impl Runtime {
             ceiling,
             key: AgentKey::from_admission(&admission),
         };
+        let cid = admission.bundle_cid().to_string();
+        let (manifest, entrypoint, files, manifest_bytes, members) = admission.into_parts();
+        if manifest.access.is_some() {
+            return Err(ElastosError::InvalidManifest(PAID_AGENT_REFUSAL.into()));
+        }
         if ceiling > 0 {
             let budget = self.model_budget.clone();
             let key = model_admission.key.clone();
@@ -4716,13 +5190,12 @@ impl Runtime {
                     ))
                 })?;
         }
-        let cid = admission.bundle_cid().to_string();
-        let (manifest, entrypoint, files, manifest_bytes) = admission.into_parts();
         self.run_signer(
             path,
             args,
             (Some(actor), None, None, FolderLaunchPolicy::RuntimeDefault),
             Some(AdmittedComponentStart {
+                members,
                 manifest,
                 entrypoint,
                 files,
@@ -4735,6 +5208,7 @@ impl Runtime {
             (|_| {}, |_| {}),
         )
         .await
+        .map_err(ElastosError::from)
     }
 
     /// Load one local start. `admitted` is the walked manifest and entrypoint
@@ -4757,7 +5231,7 @@ impl Runtime {
             impl FnOnce(&Path) + Send,
             impl FnOnce(&CheckedBundle) + Send,
         ),
-    ) -> Result<(CapsuleHandle, Signer)> {
+    ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
         let (principal_id, grant_name, input, folder_policy) = launch;
         let force_signed = matches!(folder_policy, FolderLaunchPolicy::RequireSigned { .. });
         let expected_cid = match folder_policy {
@@ -4775,19 +5249,22 @@ impl Runtime {
             *self.unsigned_capsules.read().await,
             UnsignedCapsules::Allowed(_)
         );
+        let launcher_id = principal_id.as_ref().map(BridgePrincipal::principal_str);
         if !admitted_launch {
-            crate::agent_admission::refuse_unadmitted_agent_principal(
-                principal_id
-                    .as_ref()
-                    .map(crate::resource_bridge::BridgePrincipal::principal_str),
-            )
-            .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
+            crate::agent_admission::refuse_unadmitted_agent_principal(launcher_id)
+                .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
         // The app's part files, for a start that keeps no walk of the folder.
         let mut loose_files = Vec::new();
+        // Standalone WASM folders close their pins only at admission. Keep
+        // those signers for the last check after the component loads.
+        let mut members = serve_wasm
+            .map(|folder| folder.members.clone())
+            .unwrap_or_default();
         let (manifest, walked, mut manifest_bytes, admitted_model, live_run, admitted_cid) =
             match admitted {
                 Some(AdmittedComponentStart {
+                    members: signed,
                     manifest,
                     entrypoint,
                     files,
@@ -4796,6 +5273,7 @@ impl Runtime {
                     live_run,
                     cid,
                 }) => {
+                    members = signed;
                     loose_files = files;
                     (
                         Some(manifest),
@@ -4853,7 +5331,8 @@ impl Runtime {
                 {
                     return Err(ElastosError::InvalidManifest(
                         "pinned requirements need signed bundle admission".into(),
-                    ));
+                    )
+                    .into());
                 }
                 manifest_bytes = manifest_data;
                 manifest
@@ -4867,12 +5346,14 @@ impl Runtime {
         if force_signed && manifest.is_component_capsule() {
             return Err(ElastosError::InvalidManifest(
                 "Component folders must use the staged Component start".into(),
-            ));
+            )
+            .into());
         }
         if serve_wasm.is_some() && !manifest.is_component_capsule() {
             return Err(ElastosError::InvalidManifest(
                 "WASM capsule must use runtime_abi=\"elastos.component/v1\"".into(),
-            ));
+            )
+            .into());
         }
         let folder_start = if manifest.is_component_capsule() && !admitted_launch {
             self.walk_folder_start(
@@ -4891,7 +5372,8 @@ impl Runtime {
             }) {
                 return Err(ElastosError::InvalidManifest(
                     "bundle_cid_mismatch: WASM folder changed after admission".into(),
-                ));
+                )
+                .into());
             }
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
@@ -4900,8 +5382,7 @@ impl Runtime {
             None => (None, None),
             Some(LaunchInput::Document(uri)) => (Some(uri), None),
             Some(LaunchInput::Selector(selector)) => {
-                let principal = principal_id
-                    .as_ref()
+                let principal = launcher_id
                     .filter(|_| {
                         manifest.is_component_capsule()
                             && manifest.agent.is_none()
@@ -4913,7 +5394,7 @@ impl Runtime {
                         ElastosError::InvalidManifest("invalid launch selector".into())
                     })?;
                 let message = serde_json::to_vec(&selector).expect("string selector");
-                (None, Some((principal.principal_str(), message)))
+                (None, Some((principal, message)))
             }
         };
         if document_uri.is_some()
@@ -4923,27 +5404,27 @@ impl Runtime {
         {
             return Err(ElastosError::InvalidManifest(
                 "document launch requires the Documents Bus v2 capsule".into(),
-            ));
+            )
+            .into());
         }
         if document_uri.is_none()
             && manifest.name == "documents"
             && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
-            return Err(ElastosError::InvalidManifest(
-                DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into(),
-            ));
+            return Err(
+                ElastosError::InvalidManifest(DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into()).into(),
+            );
         }
         if grant_name.is_some_and(|name| manifest.name != name) {
-            return Err(ElastosError::InvalidManifest(
-                "launch grant mismatch".into(),
-            ));
+            return Err(ElastosError::InvalidManifest("launch grant mismatch".into()).into());
         }
 
         if let Some(model_admission) = &admitted_model {
             if manifest.resources.model_token_ceiling() != model_admission.ceiling {
                 return Err(ElastosError::InvalidManifest(
                     "the model-token ceiling is the one admission recorded".into(),
-                ));
+                )
+                .into());
             }
         }
 
@@ -4953,7 +5434,8 @@ impl Runtime {
         {
             return Err(ElastosError::InvalidManifest(
                 "Entrypoint must be a relative path within the capsule directory".into(),
-            ));
+            )
+            .into());
         }
         let archive_verified = folder_start
             .as_ref()
@@ -4974,7 +5456,8 @@ impl Runtime {
             if admission.manifest != manifest_bytes {
                 return Err(ElastosError::InvalidManifest(
                     "bundle_cid_mismatch: folder manifest changed before admission".into(),
-                ));
+                )
+                .into());
             }
             Some(admission.signer)
         } else {
@@ -5027,7 +5510,8 @@ impl Runtime {
             if walked.is_some() {
                 return Err(ElastosError::InvalidManifest(
                     crate::agent_admission::NOT_A_COMPONENT.to_string(),
-                ));
+                )
+                .into());
             }
             (None, false)
         };
@@ -5087,15 +5571,16 @@ impl Runtime {
                 if cid.cid_text() != record.bundle_cid {
                     if let FolderIdentity::Walk(_, bundle) = cid {
                         if let Some(refusal) = bundle_admission::changed_part(bundle) {
-                            return Err(ElastosError::InvalidManifest(refusal.to_string()));
+                            return Err(ElastosError::InvalidManifest(refusal.to_string()).into());
                         }
                     }
                     return Err(ElastosError::InvalidManifest(format!(
                         "installed folder differs from the signed capsule record bundle CID for {}",
                         manifest.name
-                    )));
+                    ))
+                    .into());
                 }
-                bundle_admission::judge_release_closure(
+                members = bundle_admission::judge_release_closure(
                     &cid.cid_text(),
                     &manifest.name,
                     &manifest_bytes,
@@ -5121,11 +5606,13 @@ impl Runtime {
             admitted_launch || closed_release || serve_wasm.is_some(),
             &manifest,
         ) {
-            return Err(ElastosError::InvalidManifest(text));
+            return Err(ElastosError::InvalidManifest(text).into());
         }
         if let Some(bytes) = &admitted_bytes {
-            crate::component::validate_component_imports_for_manifest(bytes, &manifest)
-                .map_err(ElastosError::InvalidManifest)?;
+            if manifest.access.is_none() {
+                crate::component::validate_component_imports_for_manifest(bytes, &manifest)
+                    .map_err(ElastosError::InvalidManifest)?;
+            }
         }
 
         let publisher = match &signer {
@@ -5143,6 +5630,7 @@ impl Runtime {
         if dev_unsigned {
             loose_files = bundle_admission::development_app_files(path).map_err(refused)?;
         }
+        let mut slot_signer = None;
         let parts = match folder_cid {
             Some(FolderIdentity::Walk(cid, bundle)) => {
                 let mut parts = None;
@@ -5161,9 +5649,13 @@ impl Runtime {
                         .accept_folder_start(path, &manifest, &cid, folder_data_dir.as_deref())
                         .await;
                     let slot = match (accepted, changed.take()) {
-                        (_, Some(refusal)) => return Err(refused(refusal)),
+                        (_, Some(refusal)) => return Err(refused(refusal).into()),
                         (accepted, None) => accepted?,
                     };
+                    let slot = slot.and_then(|(signer, parts)| {
+                        slot_signer = Some(signer);
+                        parts
+                    });
                     // The staged copy names the publisher this folder did not.
                     if slot.is_some() {
                         unsigned = None;
@@ -5171,7 +5663,7 @@ impl Runtime {
                     parts = parts.or(slot);
                 }
                 if let Some(refusal) = changed.or(unsigned) {
-                    return Err(refused(refusal));
+                    return Err(refused(refusal).into());
                 }
                 parts
             }
@@ -5179,7 +5671,8 @@ impl Runtime {
             Some(FolderIdentity::Archive(..)) if !closed_release => {
                 return Err(ElastosError::InvalidManifest(
                     "archive_launch_not_release_member".into(),
-                ));
+                )
+                .into());
             }
             other => {
                 let files: &[(String, Vec<u8>)] = match &other {
@@ -5207,7 +5700,7 @@ impl Runtime {
                     _ => {
                         let paths = files.iter().map(|(path, _)| path.as_str());
                         if let Some(refusal) = bundle_admission::refuse_unsigned_parts(paths) {
-                            return Err(refused(refusal));
+                            return Err(refused(refusal).into());
                         }
                         None
                     }
@@ -5222,16 +5715,22 @@ impl Runtime {
         if !admitted_launch && manifest.agent.is_some() {
             return Err(ElastosError::InvalidManifest(
                 crate::agent_admission::NO_LAUNCHER.to_string(),
-            ));
+            )
+            .into());
         }
 
-        // A paid capsule does not start until the holder's ownership of its
-        // item is checked here, before the entrypoint compiles (P8-c). Until
-        // that check exists, every start that names `access` fails closed.
+        if admitted_launch && manifest.access.is_some() {
+            return Err(ElastosError::InvalidManifest(PAID_AGENT_REFUSAL.into()).into());
+        }
+        let paid = self
+            .enforce_capsule_access_gate(&manifest, principal_id.as_ref())
+            .await
+            .map_err(LaunchError::Access)?;
         if manifest.access.is_some() {
-            return Err(ElastosError::InvalidManifest(
-                ACCESS_NOT_ENFORCED.to_string(),
-            ));
+            if let Some(bytes) = &admitted_bytes {
+                crate::component::validate_component_imports_for_manifest(bytes, &manifest)
+                    .map_err(ElastosError::InvalidManifest)?;
+            }
         }
 
         // Find a compute provider that supports this capsule type
@@ -5246,15 +5745,48 @@ impl Runtime {
             }
         })?;
 
+        // The files came from a staged bundle: this is its publisher's app, held
+        // to its own folder and to the installed list like any other start. The
+        // list decides before a running copy is looked for.
+        let (mut listed, mut bundle_app) = (None, None);
+        if let (Some(publisher), Some(cid), None) = (&slot_signer, &bundle_cid, &admitted_model) {
+            if let Some(dir) = &folder_data_dir {
+                let shared = shared_home_bundle_and_trust_dir(dir);
+                let number = listed_installation(&shared, publisher, &manifest.name, cid)
+                    .map_err(|refusal| ElastosError::InvalidManifest(refusal.to_string()))?;
+                listed = Some(number);
+            }
+            let app = crate::app_data::AppData::new(publisher, &manifest.name);
+            bundle_app = Some((app, cid.clone()));
+        }
+
+        let foreign = crate::enclave::bridge::current().is_some();
+        if foreign && !manifest.is_component_capsule() {
+            return Err(ElastosError::InvalidManifest(
+                "Guest storage requires a component capsule.".into(),
+            )
+            .into());
+        }
         // Only the checked manifest can select reuse. Hold the turn through
         // registration so simultaneous first opens cannot both start a guest.
         let _single_turn;
         if let Some(launcher) = principal_id.as_ref().filter(|_| {
-            mode == LaunchMode::Detached && document_uri.is_none() && single_v2_app(&manifest)
+            matches!(mode, LaunchMode::Detached)
+                && document_uri.is_none()
+                && single_v2_app(&manifest)
         }) {
             let turn = self.resident_turn_for_principal(launcher.turn_key());
             _single_turn = turn.lock_owned().await;
-            if let Some(info) = self.reuse_single_resident(&manifest.name, launcher).await? {
+            // Guest storage belongs to one start of an app, so a guest's earlier
+            // start is not reused. It ends below, once this one is ready.
+            let reused = match foreign {
+                true => None,
+                false => {
+                    self.reuse_single_resident(&manifest.name, bundle_app.as_ref(), launcher)
+                        .await?
+                }
+            };
+            if let Some(info) = reused {
                 if let Some(handle) = info.handle.clone() {
                     let open_fresh = if let Some((principal, message)) = selector.as_ref() {
                         let component = self.component_guests().ok_or_else(|| {
@@ -5269,7 +5801,7 @@ impl Runtime {
                                 self.stop_capsule_with_reason(&info.id, "replaced").await?;
                                 true
                             }
-                            Err(err) => return Err(err),
+                            Err(err) => return Err(err.into()),
                         }
                     } else {
                         false
@@ -5298,15 +5830,34 @@ impl Runtime {
             (Some(_), None) => {
                 return Err(ElastosError::Compute(
                     "No component compute provider is configured".to_string(),
-                ))
+                )
+                .into())
             }
             (None, _) => provider.load(path, manifest).await?,
         };
+        let component = self.component_provider.clone().filter(|_| foreign);
+        let mut prepared = PreparedStart(component.map(|c| (c, handle.id.clone())));
         if let (Some(parts), Some(component)) = (parts, &self.component_provider) {
             component.set_module_bundle(&handle.id, parts).await?;
         }
-        if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
-        {
+        let resident = handle.manifest.bus_contract.as_deref()
+            == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        let detached = handle.manifest.is_component_capsule()
+            && (resident || !matches!(mode, LaunchMode::Bounded(..)));
+        if let (Signer::Key { did }, Some(cid)) = (&signer, &bundle_cid) {
+            if !members
+                .iter()
+                .any(|(id, signer)| id == cid && signer == did)
+            {
+                members.insert(0, (cid.clone(), did.clone()));
+            }
+        }
+        if let (Some(slot_signer), Some(cid)) = (slot_signer, bundle_cid.as_ref()) {
+            let member = (cid.clone(), slot_signer);
+            members.retain(|other| *other != member);
+            members.insert(0, member);
+        }
+        if resident {
             self.bind_component_context(&handle, bundle_cid, folder_data_dir.as_deref())
                 .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
@@ -5319,16 +5870,41 @@ impl Runtime {
                     .await?;
             }
         }
-        self.start_loaded(
+        let mode = if members.is_empty() || !handle.manifest.is_component_capsule() {
+            mode
+        } else if detached {
+            LaunchMode::DetachedBundle(members.into(), folder_data_dir, listed)
+        } else {
+            LaunchMode::Bounded(members.into(), folder_data_dir)
+        };
+        if let Some(guest) = principal_id.as_ref().filter(|_| foreign) {
+            #[cfg(test)]
+            note_guest_step("prepared");
+            if let Err(error) = self.end_earlier_start(&handle.manifest, guest).await {
+                if let Some(done) = prepared.give_back() {
+                    let _ = done.await;
+                }
+                return Err(error.into());
+            }
+        }
+        // From here the start itself owns its end.
+        prepared.0 = None;
+        if let Some((app, _)) = &bundle_app {
+            self.hold_bundle_app(&handle, &app.publisher_did);
+        }
+        self.bind_paid_launch(&handle, paid).await;
+        // On the heap: a start inside other work must fit a worker's stack.
+        Box::pin(self.start_loaded(
             provider,
             &mut handle,
             args,
             principal_id.map(crate::resource_bridge::BridgePrincipal::into_bridge_principal_string),
             admitted_model.map(|ceiling| (ceiling, live_run)),
             mode,
-        )
-        .await?;
-
+        ))
+        .await
+        .inspect_err(|_| forget_bundle_app(&self.bundle_apps, &handle.id))
+        .map_err(ElastosError::from)?;
         Ok((handle, signer))
     }
 
@@ -5450,17 +6026,16 @@ impl Runtime {
         }))
     }
 
-    /// Whether this Home already admitted the walk CID of a component folder
-    /// start: the CID its own install record holds for the folder's canonical
-    /// path and this walk, or a by-CID slot staged from a bundle that passes
-    /// the one bundle signature check.
+    /// The slot signer when a by-CID slot admitted this folder walk, or
+    /// `None` when this Home's install record already holds the walk CID.
+    /// A folder that neither record accepts is refused.
     async fn accept_folder_start(
         &self,
         path: &Path,
         manifest: &CapsuleManifest,
         cid: &LabCid,
         data_dir: Option<&Path>,
-    ) -> Result<Option<ModuleBundle>> {
+    ) -> Result<Option<(String, Option<ModuleBundle>)>> {
         let recorded = data_dir
             .and_then(|data_dir| crate::setup::recorded_install_cid(data_dir, path))
             .is_some_and(|recorded| recorded == cid.to_string());
@@ -5474,23 +6049,23 @@ impl Runtime {
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
             None => None,
         };
-        let Some(parts) = accepted else {
+        let Some(slot) = accepted else {
             return Err(ElastosError::InvalidManifest(format!(
                 "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
                 manifest.name, cid
             )));
         };
-        Ok(parts)
+        Ok(Some(slot))
     }
 
-    /// Whether the Home at `data_dir` holds a by-CID slot for `cid` whose
-    /// bytes recompute to it and whose signature passes this Home's check.
-    /// `Some` is a slot that does, with the parts its publisher signed.
+    /// The signer of the by-CID slot for `cid` and the parts that signer
+    /// signed, when the Home at `data_dir` holds that slot, its bytes
+    /// recompute to `cid`, and its signature passes this Home's check.
     async fn by_cid_slot_accepts(
         &self,
         data_dir: &Path,
         cid: &LabCid,
-    ) -> std::result::Result<Option<Option<ModuleBundle>>, BundleRefusal> {
+    ) -> std::result::Result<Option<(String, Option<ModuleBundle>)>, BundleRefusal> {
         let store_dir = shared_home_bundle_and_trust_dir(data_dir);
         let slot = bundle_admission::bundle_slot(&store_dir, cid);
         let Ok(bundle) = checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET) else {
@@ -5510,7 +6085,8 @@ impl Runtime {
         let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
         bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)?;
         // The slot and the capsule can have different trusted signers.
-        bundle_admission::admit_module_record(&bundle, &accepted.signer_did).map(Some)
+        let parts = bundle_admission::admit_module_record(&bundle, &accepted.signer_did)?;
+        Ok(Some((accepted.signer_did, parts)))
     }
 
     /// Start the bundle that the Home at `data_dir` holds under the name
@@ -5584,6 +6160,48 @@ impl Runtime {
         started
             .await
             .map(|started| (started.handle, started.accepted))
+    }
+
+    /// Admit an installed app without starting it. Its component must match the
+    /// contract a start needs, so an update cannot replace a working app with
+    /// one that never opens.
+    pub(crate) async fn admit_app_install(
+        &self,
+        data_dir: &Path,
+        cid: &str,
+    ) -> std::result::Result<AdmittedApp, BundleRefusal> {
+        let budget = bundle_admission::BUNDLE_WALK_BUDGET;
+        let root = self
+            .admit_bundle_closure(data_dir, cid, budget, false, |_| {})
+            .await?;
+        if root.starts.bus_contract() != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
+            return Err(BundleRefusal::NotAComponent(
+                "App installation requires Bus v2".into(),
+            ));
+        }
+        // The install check runs the app, and a paid app runs only for a person
+        // who holds its item.
+        if root.starts.manifest().access.is_some() {
+            return Err(BundleRefusal::PaidAppNotInstallable);
+        }
+        let (manifest, bytes) = root.starts.into_component();
+        // It would be refused at every call. Say so before it is installed.
+        let app = crate::app_data::AppData::new(&root.accepted.signer_did, &manifest.name);
+        if let Some(ask) = manifest
+            .asks
+            .iter()
+            .find(|ask| app.own_address(&ask.resource).is_err())
+        {
+            return Err(BundleRefusal::AsksForAnotherAppsData(ask.resource.clone()));
+        }
+        ComponentProvider::check_v2_startable(bytes)
+            .await
+            .map_err(|error| BundleRefusal::StartFailed(error.to_string()))?;
+        Ok(AdmittedApp {
+            members: root.members,
+            manifest,
+            signatures: root.signatures,
+        })
     }
 
     /// Walk and admit `cid` and every bundle it pins, under one reading of
@@ -5664,6 +6282,8 @@ impl Runtime {
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
         let root_pin = admitted.cid().to_string();
+        let mut members = vec![(root_pin.clone(), accepted.signer_did.clone())];
+        let mut signatures = vec![(root_pin.clone(), accepted.clone())];
         let root_name = admitted.manifest().name.clone();
         let pins = admitted.take_pins();
         let child = (below_root, false);
@@ -5681,8 +6301,10 @@ impl Runtime {
             let pinned = pin
                 .parse::<LabCid>()
                 .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
-            let (mut member, _) =
+            let (mut member, signature) =
                 self.admit_closure_member(data_dir, &pinned, view, &mut left, &mut after_walk)?;
+            members.push((pinned.to_string(), signature.signer_did.clone()));
+            signatures.push((pinned.to_string(), signature));
             if member.manifest().name != name {
                 return Err(BundleRefusal::RequirementMismatch(
                     member.manifest().name.clone(),
@@ -5716,6 +6338,9 @@ impl Runtime {
             let next = (BundleKind::Program, page);
             if core {
                 starts = Some(member);
+            } else {
+                // Only the program that starts reaches the launch gate.
+                member.check_paid_dependency()?;
             }
             Ok(pins
                 .into_iter()
@@ -5737,6 +6362,8 @@ impl Runtime {
             ));
         };
         Ok(AdmittedClosure {
+            members: members.into(),
+            signatures,
             starts,
             accepted,
             launch,
@@ -5768,6 +6395,8 @@ impl Runtime {
             launch,
             page: kept_page,
             content_name,
+            members,
+            ..
         } = self
             .admit_bundle_closure(data_dir, cid, budget, true, after_walk)
             .await?;
@@ -5777,6 +6406,18 @@ impl Runtime {
             return Err(BundleRefusal::StartFailed(
                 "No component compute provider is configured".to_string(),
             ));
+        };
+        // Whose app this is follows from who signed the program that runs. Under
+        // content that is not who signed the content, which only names it.
+        let program = starts.cid().to_string();
+        let signed = members.iter().find(|(cid, _)| *cid == program);
+        let program_signer = match signed {
+            Some((_, signer)) => signer.clone(),
+            None => {
+                return Err(BundleRefusal::StartFailed(
+                    "the program was not admitted".to_string(),
+                ))
+            }
         };
         // The seal follows the asks. A capsule whose manifest asks for
         // nothing is loaded sealed: the provider refuses its calls to the
@@ -5793,6 +6434,7 @@ impl Runtime {
         let resident = |it: &VerifiedBundle| {
             it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         };
+        // A paid app is always a Bus v2 resident, so this refuses it too.
         if resident(&starts) {
             return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
         }
@@ -5810,17 +6452,19 @@ impl Runtime {
         let held = launch
             .clone()
             .map(|launch| LaunchHeld::new(&self.launch_contents, &handle.id.0, launch));
-        let started = self.start_loaded(
+        self.hold_bundle_app(&handle, &program_signer);
+        let started = Box::pin(self.start_loaded(
             component,
             &mut handle,
             args,
             principal_id,
             None,
-            LaunchMode::Bounded,
-        );
+            LaunchMode::Bounded(members, Some(data_dir.to_path_buf())),
+        ));
         let started = started.await;
+        forget_bundle_app(&self.bundle_apps, &handle.id);
         drop(held);
-        started.map_err(failed)?;
+        started?;
         Ok(crate::page_launch::Started {
             handle,
             accepted,
@@ -5878,6 +6522,7 @@ impl Runtime {
         let AdmittedClosure {
             mut starts,
             accepted,
+            members,
             ..
         } = self
             .admit_bundle_closure(data_dir, cid, budget, false, after_walk)
@@ -5894,6 +6539,21 @@ impl Runtime {
         if reserved_resident_name(name) || installed.contains(name) {
             return Err(BundleRefusal::ResidentNameReserved);
         }
+        // Every start of a bundle passes here. An installed app opens only in
+        // its active version, so an update the owner declined or has not
+        // approved, or an older version, stays closed. A bundle that was
+        // staged and never installed is the developer path, and it still opens.
+        let active = crate::app_install::active_app(&shared_dir, &accepted.signer_did, name)
+            .map_err(|error| {
+                tracing::warn!(%error, "Could not read the installed apps");
+                BundleRefusal::StartFailed("installed app list unavailable".into())
+            })?;
+        let listed = active.as_ref().map(|(_, number)| *number);
+        let cid = starts.cid().to_string();
+        refuse_anothers_files(&shared_dir, &accepted.signer_did, &cid)?;
+        if active.is_some_and(|(active, _)| active != cid) {
+            return Err(BundleRefusal::NotActiveVersion);
+        }
         let bus_contract = starts.bus_contract();
         if bus_contract != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
             return Err(BundleRefusal::NotAComponent(format!(
@@ -5909,8 +6569,16 @@ impl Runtime {
             ));
         };
         let capsule_cid = starts.cid().to_string();
+        let paid = self
+            .enforce_capsule_access_gate(starts.manifest(), Some(&principal))
+            .await
+            .map_err(bundle_access_refusal)?;
         let parts = starts.take_parts();
         let (manifest, bytes) = starts.into_component();
+        if manifest.access.is_some() {
+            crate::component::validate_component_imports_for_manifest(&bytes, &manifest)
+                .map_err(BundleRefusal::NotAComponent)?;
+        }
         let loaded = component.load_admitted(bytes, manifest).await;
         let mut handle = loaded.map_err(failed)?;
         if let Some(parts) = parts {
@@ -5920,16 +6588,210 @@ impl Runtime {
         self.bind_component_context(&handle, Some(capsule_cid), Some(data_dir))
             .await
             .map_err(failed)?;
-        let started = self.start_loaded(
+        self.hold_bundle_app(&handle, &accepted.signer_did);
+        self.bind_paid_launch(&handle, paid).await;
+        let started = Box::pin(self.start_loaded(
             component,
             &mut handle,
             Vec::new(),
             Some(principal.into_bridge_principal_string()),
             None,
-            LaunchMode::Detached,
-        );
-        started.await.map_err(failed)?;
+            LaunchMode::DetachedBundle(members, Some(data_dir.to_path_buf()), Some(listed)),
+        ));
+        if let Err(failure) = started.await {
+            forget_bundle_app(&self.bundle_apps, &handle.id);
+            return Err(failure.into());
+        }
         Ok((handle, accepted))
+    }
+
+    /// Writes the revocation for an ended activation whose first settle did
+    /// not save, or for a selected id whose row is already gone. The
+    /// activation stop is removed only after that write succeeds.
+    async fn persist_unsettled_revocation(&self, id: &str, reason: &str) -> anyhow::Result<()> {
+        let unlisted = {
+            let stops = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            stops
+                .get(id)
+                .map(|stop| {
+                    stop.unlisted
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .clone()
+                })
+                .unwrap_or_default()
+        };
+        let authority = self
+            .instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let guests = self.component_provider.as_ref();
+        if unlisted.is_empty() {
+            // No token was left off the list. A second settle that finds no
+            // grant has nothing left to write.
+            settle_instance_authority(
+                authority.as_ref(),
+                id,
+                reason,
+                guests.map(Arc::as_ref),
+                None,
+            )
+            .await
+            .map_err(|miss| anyhow::anyhow!(miss.detail))?;
+        } else {
+            // The request is already denied, so settle would find no grant and
+            // report success without writing these ids. Write them, or stay
+            // unsettled.
+            let dir = authority
+                .as_ref()
+                .and_then(InstanceAuthority::revocation_dir)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("revocation not saved: no pending list for the unlisted tokens")
+                })?;
+            crate::api::handlers::settle::save_unlisted_revocations(dir, &unlisted)
+                .map_err(|error| anyhow::anyhow!("revocation not saved: {error}"))?;
+        }
+        let ended_at = {
+            let mut capsules = self.running_capsules.write().await;
+            capsules.get_mut(id).and_then(|info| {
+                if info.ended_at.is_some() && !info.authority_settled {
+                    info.authority_settled = true;
+                    info.ended_at
+                } else {
+                    None
+                }
+            })
+        };
+        self.activation_stops
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(id);
+        let Some(ended_at) = ended_at else {
+            return Ok(());
+        };
+        RETENTION_SWEEPER.schedule(
+            &self.running_capsules,
+            id,
+            ended_at,
+            ended_at + ENDED_CAPSULE_RETENTION,
+            &self.plan_book,
+        );
+        Ok(())
+    }
+
+    /// Stop each matching instance, including any still waiting for its worker.
+    /// An id selected while its revocation was unsaved is an error when the
+    /// row has gone, until a later call saves that revocation.
+    pub async fn stop_revoked_bundles(&self, data_dir: &Path) -> anyhow::Result<Vec<String>> {
+        let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
+        let mut ids = {
+            let capsules = self.running_capsules.read().await;
+            let stops = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            let mut ids = Vec::new();
+            for row in capsules.values() {
+                let Some(stop) = stops.get(&row.id) else {
+                    continue;
+                };
+                if check_members(&stop.members, &set).is_ok() {
+                    continue;
+                }
+                let live = row.ended_at.is_none()
+                    && matches!(row.status.as_str(), CAPSULE_STARTING | CAPSULE_RUNNING);
+                if live || (row.ended_at.is_some() && !row.authority_settled) {
+                    ids.push(row.id.clone());
+                }
+            }
+            for (id, stop) in stops.iter() {
+                if capsules.contains_key(id) {
+                    continue;
+                }
+                if !stop.flag.requested.load(Ordering::Acquire) {
+                    continue;
+                }
+                if check_members(&stop.members, &set).is_ok() {
+                    continue;
+                }
+                ids.push(id.clone());
+            }
+            ids
+        };
+        ids.sort();
+        self.stop_and_settle(ids, "revoked").await
+    }
+
+    /// Stop every running copy of one installation of a publisher's app, for
+    /// every person, and end the rights each one held. Copies from before it
+    /// stop too, also those opened by CID while the app was not installed. A
+    /// copy of a later installation goes on running.
+    pub async fn stop_installed_app(
+        &self,
+        publisher_did: &str,
+        app_name: &str,
+        install_number: u64,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut ids: Vec<_> = {
+            let capsules = self.running_capsules.read().await;
+            let stops = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            capsules
+                .values()
+                .filter(|row| row.name == app_name)
+                .filter(|row| row.ended_at.is_none() || !row.authority_settled)
+                .filter(|row| {
+                    stops.get(&row.id).is_some_and(|stop| {
+                        let from = stop.install_number.get();
+                        stop.members
+                            .first()
+                            .is_some_and(|(_, signer)| signer == publisher_did)
+                            && from.is_none_or(|from| *from <= install_number)
+                    })
+                })
+                .map(|row| row.id.clone())
+                .collect()
+        };
+        ids.sort();
+        self.stop_and_settle(ids, "removed").await
+    }
+
+    async fn stop_and_settle(&self, ids: Vec<String>, reason: &str) -> anyhow::Result<Vec<String>> {
+        // Issue every stop before waiting out a slow worker. A failure on
+        // one activation must still let the others finish their cleanup.
+        let results = futures_util::future::join_all(
+            ids.iter()
+                .map(|id| self.stop_capsule_with_reason(id, reason)),
+        )
+        .await;
+        let mut failure = None;
+        for (id, result) in ids.iter().zip(results) {
+            let persisted = match result {
+                Ok(Some(row)) if row.ended_at.is_some() && row.authority_settled => Ok(()),
+                Ok(Some(row)) if row.ended_at.is_some() => {
+                    self.persist_unsettled_revocation(&row.id, reason).await
+                }
+                Ok(Some(_)) => Err(anyhow::anyhow!("{reason} capsule did not stop cleanly")),
+                Ok(None) => self.persist_unsettled_revocation(id, reason).await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = persisted {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+        cap_orphan_stops(&self.running_capsules, &self.activation_stops).await;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(ids)
     }
 
     /// The checks every bundle of a start by CID passes, the one asked for
@@ -6008,6 +6870,12 @@ impl Runtime {
         held
     }
 
+    /// Test only: whose app the bridge takes the capsule `id` for right now.
+    #[cfg(test)]
+    pub(crate) fn bundle_app_of(&self, id: &str) -> Option<crate::app_data::AppData> {
+        self.bundle_apps.read().unwrap().get(id).cloned()
+    }
+
     /// Test only: the ceiling the bridge holds the capsule `id` to right now,
     /// each entry as it prints.
     #[cfg(test)]
@@ -6019,8 +6887,8 @@ impl Runtime {
 
     /// Test only: what an end left in this Runtime's own tables, by the name
     /// of each that still holds the instance's id. Empty is A12-R's "nothing
-    /// remains": no manifest ceiling, model-token ceiling, launch content or
-    /// stop request. The compute provider's activation entry and principal
+    /// remains": no manifest ceiling, model-token ceiling, launch content, stop
+    /// request or app. The compute provider's activation entry and principal
     /// are its tables: `provider_entry_for_test` reads the entry, and the
     /// provider's own row proves `forget_instance` takes the principal away.
     #[cfg(test)]
@@ -6037,6 +6905,9 @@ impl Runtime {
         }
         if table_holds(&self.activation_stops, id) {
             left.push("stop request");
+        }
+        if self.bundle_app_of(id).is_some() {
+            left.push("app");
         }
         left
     }
@@ -6129,7 +7000,12 @@ impl Runtime {
         #[cfg(unix)]
         let device = match data_dir.or(home.as_deref()) {
             Some(data_dir) => {
-                let data_dir = data_dir.to_path_buf();
+                // A paid guest verifies the proof against this same Home identity.
+                let data_dir = if handle.manifest.access.is_some() {
+                    shared_home_bundle_and_trust_dir(data_dir)
+                } else {
+                    data_dir.to_path_buf()
+                };
                 tokio::task::spawn_blocking(move || {
                     elastos_identity::store::load_optional_existing_did(&data_dir)
                 })
@@ -6246,6 +7122,55 @@ impl Runtime {
         self.stop_documents_residents(principal).await
     }
 
+    /// The turn one person's opens of one signed app share. Two versions of an
+    /// app write the same saved data, so only one of them may run.
+    fn app_version_turn(
+        &self,
+        handle: &CapsuleHandle,
+        principal: Option<&str>,
+        members: &[(String, String)],
+    ) -> Option<LaunchTurn> {
+        let (_, signer) = members.first()?;
+        let app = serde_json::json!(["app-version", principal?, signer, handle.manifest.name]);
+        Some(self.resident_turn_for_principal(BridgePrincipal::turn_key_for_id(&app.to_string())))
+    }
+
+    /// Stop another version of this app before this one starts, so a stale copy
+    /// cannot save over newer data. The caller holds the app's turn. The start
+    /// is refused while the other version has not ended.
+    async fn replace_other_app_version(
+        &self,
+        handle: &CapsuleHandle,
+        principal: Option<&str>,
+        members: &[(String, String)],
+    ) -> Result<()> {
+        let (Some((cid, signer)), Some(principal)) = (members.first(), principal) else {
+            return Ok(());
+        };
+        let live = self
+            .live_residents_matching(&handle.manifest.name, |id| id == principal)
+            .await;
+        for info in live {
+            let other = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(&info.id)
+                .and_then(|stop| stop.members.first().cloned())
+                .is_some_and(|(old, publisher)| publisher == *signer && old != *cid);
+            if !other {
+                continue;
+            }
+            let ended = self.stop_capsule_with_reason(&info.id, "replaced").await?;
+            if ended.is_some_and(|row| row.ended_at.is_none()) {
+                return Err(ElastosError::Compute(
+                    "The other version of this app is still closing. Try again.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn activation_is_stopping(&self, id: &str) -> bool {
         self.activation_stops
             .read()
@@ -6288,15 +7213,70 @@ impl Runtime {
     ) -> Result<Option<RunningCapsuleInfo>> {
         let turn = self.resident_turn_for_principal(principal.turn_key());
         let _guard = turn.lock().await;
-        self.reuse_single_resident("documents", principal).await
+        self.reuse_single_resident("documents", None, principal)
+            .await
+    }
+
+    /// Under the caller's launch turn, end this guest's earlier start of a
+    /// one-window app. A wipe that failed, now or before, is tried again until
+    /// the files are gone or the visit is over. Until then nothing new starts.
+    async fn end_earlier_start(
+        &self,
+        app: &CapsuleManifest,
+        guest: &BridgePrincipal,
+    ) -> Result<()> {
+        let refused = || ElastosError::Compute(EARLIER_FILES_LEFT.into());
+        if single_v2_app(app) {
+            let same = |id: &str| guest.same_id(id);
+            for earlier in self.live_residents_matching(&app.name, same).await {
+                let ended = self
+                    .stop_capsule_with_reason(&earlier.id, "replaced")
+                    .await?;
+                if ended.is_none_or(|info| info.ended_at.is_none()) {
+                    return Err(refused());
+                }
+            }
+        }
+        let unwiped = || {
+            self.unwiped_guests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        unwiped().retain(|(_, left)| left.is_unwiped());
+        let left: Vec<_> = unwiped()
+            .iter()
+            .filter(|(name, left)| *name == app.name && left.is_for(guest))
+            .map(|(_, left)| left.clone())
+            .collect();
+        for left in left {
+            if !left.wipe_settled().await {
+                return Err(refused());
+            }
+            unwiped().retain(|(_, other)| !Arc::ptr_eq(other, &left));
+        }
+        Ok(())
     }
 
     /// Under the caller's launch turn, keep the live resident with a visible frame.
+    /// A name alone does not say which app runs: `app` is the publisher's app and
+    /// the files a start from a signed bundle asks for, and only a copy of those
+    /// counts. Without it only a program that did not come as a bundle counts.
     async fn reuse_single_resident(
         &self,
         name: &str,
+        app: Option<&(crate::app_data::AppData, String)>,
         principal: &BridgePrincipal,
     ) -> Result<Option<RunningCapsuleInfo>> {
+        let is_the_same = |info: &RunningCapsuleInfo| {
+            let apps = self.bundle_apps.read();
+            let apps = apps.unwrap_or_else(|err| err.into_inner());
+            match (apps.get(&info.id), app) {
+                (Some(runs), Some((app, cid))) => {
+                    runs == app && info.bundle_cid.as_ref() == Some(cid)
+                }
+                (runs, app) => runs.is_none() && app.is_none(),
+            }
+        };
         let live = self
             .live_residents_matching(name, |id| principal.same_id(id))
             .await;
@@ -6310,6 +7290,7 @@ impl Runtime {
                         .is_some_and(|h| single_v2_app(&h.manifest))
             })
             .filter(|info| !self.activation_is_stopping(&info.id))
+            .filter(is_the_same)
             .collect();
         if running.is_empty() {
             return Ok(None);
@@ -6355,7 +7336,7 @@ impl Runtime {
         principal_id: Option<String>,
         model_admission: Option<(AgentModelCeiling, Option<AgentLiveRun>)>,
         mode: LaunchMode,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), StartFailure> {
         let (model_admission, mut live_run) = match model_admission {
             Some((ceiling, live_run)) => (Some(ceiling), live_run),
             None => (None, None),
@@ -6363,13 +7344,14 @@ impl Runtime {
         if live_run.is_some() && !handle.manifest.is_component_capsule() {
             return Err(ElastosError::InvalidManifest(
                 crate::agent_admission::NOT_A_COMPONENT.to_string(),
-            ));
+            )
+            .into());
         }
         // A v2 component stays up. A folder start uses this detached path,
         // with the same admission, grants, and limits as a v1 start.
         let v2_resident = handle.manifest.bus_contract.as_deref()
             == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
-        let detached_component = if (mode == LaunchMode::Detached || v2_resident)
+        let detached_component = if (!matches!(mode, LaunchMode::Bounded(..)) || v2_resident)
             && handle.manifest.is_component_capsule()
         {
             Some(self.component_provider.clone().ok_or_else(|| {
@@ -6392,9 +7374,30 @@ impl Runtime {
         // The agent id, copied before the token moves into the watcher.
         // The instance is bound before that watcher is spawned.
         let plan_agent = carried.as_ref().map(|run| run.agent_id.clone());
+        let (members, data_dir, listed) = match mode {
+            LaunchMode::DetachedBundle(members, dir, listed) => (members, dir, listed),
+            LaunchMode::Bounded(members, dir) => (members, dir, None),
+            LaunchMode::Detached => (Arc::default(), None, None),
+        };
+        let bundle_cid = members.first().map(|(cid, _)| cid.clone());
         let held = detached_component.as_ref().map(|component| {
-            ActivationContextHeld::new(self, handle, component.clone(), carried.take())
+            ActivationContextHeld::new(
+                self,
+                handle,
+                component.clone(),
+                carried.take(),
+                Arc::clone(&members),
+            )
         });
+        if let Some(held) = held.as_ref().filter(|h| h.stop.flag.guest.is_some()) {
+            held.leave_file_names_out(true);
+        }
+        // Published before revalidation: detach either sees this slot or won already.
+        if let Some(guest) = held.as_ref().and_then(|h| h.stop.flag.guest.as_ref()) {
+            if !guest.attached().await {
+                return Err(ElastosError::InvalidManifest("Guest session ended.".into()).into());
+            }
+        }
         drop(live_run);
         drop(carried);
         self.hold_launch_context(handle, principal_id.clone(), model_admission)
@@ -6411,6 +7414,27 @@ impl Runtime {
             };
             self.replace_documents_resident(handle, principal_id.as_deref())
                 .await?;
+            let version_turn = match v2_resident {
+                true => self.app_version_turn(handle, principal_id.as_deref(), &members),
+                false => None,
+            };
+            let _version_guard = match version_turn.as_ref() {
+                Some(turn) => {
+                    let guard = turn.lock().await;
+                    // Loading took time. An update or a removal in between
+                    // decides, so an old version cannot close the new one.
+                    let number = self
+                        .recheck_active_app(handle, &members, data_dir.as_deref(), listed)
+                        .map_err(StartFailure::Bundle)?;
+                    if let (Some(held), Some(number)) = (held.as_ref(), number) {
+                        let _ = held.stop.install_number.set(number);
+                    }
+                    self.replace_other_app_version(handle, principal_id.as_deref(), &members)
+                        .await?;
+                    Some(guard)
+                }
+                None => None,
+            };
             // The concurrent-open test yields here. The person's turn is still
             // held, so the other open cannot pass the resident check yet.
             #[cfg(test)]
@@ -6419,6 +7443,7 @@ impl Runtime {
             }
             let id = handle.id.clone();
             self.register_capsule(RunningCapsuleInfo {
+                bundle_cid,
                 id: id.0.clone(),
                 name: handle.manifest.name.clone(),
                 status: CAPSULE_STARTING.to_string(),
@@ -6427,29 +7452,164 @@ impl Runtime {
                 session_id: id.0.clone(),
                 principal: principal_id,
                 cause: None,
+                authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
+            let held = held.expect("detached context");
+            // A sweep now sees this row. Check the held identities for any
+            // withdrawal that landed before registration, before spawning.
+            if !held.stop.members.is_empty() {
+                let dir = held
+                    .live_run
+                    .as_ref()
+                    .map(|run| run.data_dir.as_path())
+                    .or(data_dir.as_deref());
+                let checked = self
+                    .recheck_launch_members(&held.stop.members, dir)
+                    .and_then(|()| {
+                        // A removal stops what it can see. One that ran before
+                        // this row was there has already emptied the list.
+                        let listed = listed.map(|_| held.stop.install_number.get().copied());
+                        self.recheck_active_app(handle, &held.stop.members, dir, listed)
+                    });
+                if let Ok(Some(number)) = checked {
+                    let _ = held.stop.install_number.set(number);
+                }
+                if let Err(refusal) = checked {
+                    drop(register_hold);
+                    let cause = match &refusal {
+                        BundleRefusal::Revoked { .. } => "revoked",
+                        BundleRefusal::NotActiveVersion => "not the active version",
+                        BundleRefusal::StartFailed(_) => "installed app list unavailable",
+                        _ => "revocation store unreadable",
+                    };
+                    held.finish_instance(CAPSULE_STOPPED, cause, true).await;
+                    if !self
+                        .get_capsule(&id.0)
+                        .await
+                        .is_some_and(|row| row.ended_at.is_some() && row.authority_settled)
+                    {
+                        return Err(ElastosError::Compute(
+                            "revoked capsule did not stop cleanly".into(),
+                        )
+                        .into());
+                    }
+                    return Err(StartFailure::Bundle(refusal));
+                }
+            }
             // Bound before the guest task exists, so a guest that dispatches
             // or exits at once cannot miss the instance or reopen it later.
             if let Some(agent_id) = plan_agent {
                 self.bind_plan_instance(&id.0, &agent_id);
             }
             drop(register_hold);
-            self.watch_activation(
-                id,
-                handle.clone(),
-                component,
-                held.expect("detached context"),
-            );
+            self.watch_activation(id, handle.clone(), component, held);
             drop(_documents_guard);
             return Ok(());
         }
 
-        // Start capsule
+        // Bounded components have no registry row for a sweep to stop.
+        // Close the admission window after compilation and context binding.
+        if !members.is_empty() {
+            if let Err(refusal) = self.recheck_launch_members(&members, data_dir.as_deref()) {
+                let stopped = provider.stop(handle).await;
+                self.release_launch_context(&handle.id).await;
+                stopped?;
+                return Err(StartFailure::Bundle(refusal));
+            }
+        }
         let start = provider.start(handle).await;
         self.release_launch_context(&handle.id).await;
-        start
+        start.map_err(StartFailure::from)
+    }
+
+    /// The installed list, read again after the load. `listed` is what it said
+    /// at admission: an app that was on it and is gone, or was installed again,
+    /// was removed since. Returns the installation this copy runs from.
+    fn recheck_active_app(
+        &self,
+        handle: &CapsuleHandle,
+        members: &[(String, String)],
+        data_dir: Option<&Path>,
+        listed: Option<Option<u64>>,
+    ) -> std::result::Result<Option<u64>, BundleRefusal> {
+        let (Some(listed), Some(dir), Some((cid, signer))) = (listed, data_dir, members.first())
+        else {
+            return Ok(None);
+        };
+        refuse_anothers_files(dir, signer, cid)?;
+        match crate::app_install::active_app(dir, signer, &handle.manifest.name) {
+            Ok(Some((active, number)))
+                if active == *cid && listed.is_none_or(|listed| listed == number) =>
+            {
+                Ok(Some(number))
+            }
+            Ok(None) if listed.is_none() => Ok(None),
+            Ok(_) => Err(BundleRefusal::NotActiveVersion),
+            Err(error) => {
+                tracing::warn!(%error, "Could not read the installed apps");
+                Err(BundleRefusal::StartFailed(
+                    "installed app list unavailable".into(),
+                ))
+            }
+        }
+    }
+
+    /// The name and publisher of a running app, and in plain words the place it
+    /// asks for if that is in its own folder.
+    pub(crate) async fn asking_app(&self, session_id: &str, resource: &str) -> AskingApp {
+        let app = self
+            .bundle_apps
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(session_id)
+            .cloned();
+        match app {
+            Some(app) => AskingApp {
+                publisher_did: app.publisher_did.clone(),
+                place: app.own_place(resource).unwrap_or_default(),
+                app: app.name,
+            },
+            None => AskingApp {
+                app: self
+                    .get_capsule(session_id)
+                    .await
+                    .map(|row| row.name)
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Hold an app's turn, so a test can change the list under a waiting start.
+    #[cfg(test)]
+    pub(crate) fn app_turn_for_test(
+        &self,
+        handle: &CapsuleHandle,
+        principal: &str,
+        signer: &str,
+    ) -> LaunchTurn {
+        self.app_version_turn(handle, Some(principal), &[(String::new(), signer.into())])
+            .expect("a signed app has a turn")
+    }
+
+    fn recheck_launch_members(
+        &self,
+        members: &BundleMembers,
+        data_dir: Option<&Path>,
+    ) -> std::result::Result<(), BundleRefusal> {
+        let dir = self.revocation_trust_dir(data_dir)?;
+        check_members(members, &load_revocations(&dir)?)
+    }
+
+    /// From here on this activation is the app of this publisher.
+    fn hold_bundle_app(&self, handle: &CapsuleHandle, publisher_did: &str) {
+        let app = crate::app_data::AppData::new(publisher_did, &handle.manifest.name);
+        let apps = self.bundle_apps.write();
+        apps.unwrap_or_else(|err| err.into_inner())
+            .insert(handle.id.0.clone(), app);
     }
 
     /// The ceiling and, for a component, the principal the bridge holds this
@@ -6498,6 +7658,7 @@ impl Runtime {
         if let Some(component) = &self.component_provider {
             component.clear_bridge_principal(id).await;
         }
+        forget_bundle_app(&self.bundle_apps, id);
         if let Ok(mut bounds) = self.bridge_manifest_capabilities.write() {
             bounds.remove(&id.0);
         }
@@ -6668,6 +7829,9 @@ impl Runtime {
         {
             let mut capsules = self.running_capsules.write().await;
             if let Some(info) = capsules.get_mut(id) {
+                // A planted row is not an unsaved revocation, so retention can
+                // remove it.
+                info.authority_settled = true;
                 info.ended_at = Some(
                     std::time::Instant::now()
                         .checked_sub(ENDED_CAPSULE_RETENTION + std::time::Duration::from_secs(1))
@@ -6755,6 +7919,10 @@ impl Runtime {
                 .set_activation_order(&handle.id, Arc::clone(&held.stop.order))
                 .await;
             let component: &dyn ResidentLifecycle = component.as_ref();
+            #[cfg(test)]
+            if held.stop.flag.guest.is_some() {
+                note_guest_step("started");
+            }
             let outcome = match component.start_resident(&handle).await {
                 Ok(mut activation) => {
                     // Only the compute worker's `started` moves the entry from
@@ -6764,7 +7932,20 @@ impl Runtime {
                     }
                     #[cfg(all(test, unix))]
                     pause_watch(&held.plant_key, "outcome").await;
-                    Ok(activation.ended().await)
+                    if let Some(guest) = &held.stop.flag.guest {
+                        tokio::select! {
+                            outcome = activation.ended() => Ok(outcome),
+                            () = guest.wait_for_session_end() => {
+                                let ticket = OpenStop::stage(&held.stop, "Guest session ended.");
+                                if held.component.stop(&handle).await.is_ok() {
+                                    ticket.commit();
+                                }
+                                Ok(activation.ended().await)
+                            }
+                        }
+                    } else {
+                        Ok(activation.ended().await)
+                    }
                 }
                 Err(err) => Err(err),
             };
@@ -7072,8 +8253,10 @@ impl Runtime {
             })
     }
 
-    /// List all registered capsules, sorted by id. An entry that ended more
-    /// than [`ENDED_CAPSULE_RETENTION`] ago leaves the listing here.
+    /// List all registered capsules, sorted by id. A settled entry that ended
+    /// more than [`ENDED_CAPSULE_RETENTION`] ago leaves the listing here. An
+    /// unsettled entry stays until its revocation is saved, up to
+    /// [`UNSETTLED_ENDED_CAP`].
     pub async fn list_capsules(&self) -> Vec<RunningCapsuleInfo> {
         if let Some(component) = &self.component_provider {
             component.reap_joined_residents().await;
@@ -7309,9 +8492,10 @@ impl Runtime {
     }
 }
 
-/// Takes an ended entry away only if it is still this end's: a reader may have
-/// pruned it first, or a later start may have replaced it, and neither is this
-/// end's to remove.
+/// Takes a settled ended entry away only if it is still this end's: a reader
+/// may have pruned it first, or a later start may have replaced it, and
+/// neither is this end's to remove. An entry whose revocation is not saved
+/// stays.
 fn remove_ended_entry(
     capsules: &mut HashMap<String, RunningCapsuleInfo>,
     id: &str,
@@ -7319,7 +8503,7 @@ fn remove_ended_entry(
 ) -> bool {
     if capsules
         .get(id)
-        .is_some_and(|info| info.ended_at == Some(ended_at))
+        .is_some_and(|info| info.authority_settled && info.ended_at == Some(ended_at))
     {
         capsules.remove(id);
         true
@@ -7328,26 +8512,83 @@ fn remove_ended_entry(
     }
 }
 
-/// Removes the entries whose activation ended at least
-/// [`ENDED_CAPSULE_RETENTION`] before `now`. The end schedules its own
-/// removal with the [`RETENTION_SWEEPER`]; a reader still
-/// prunes, so the boundary can be read at an injected instant and an entry
-/// registered already ended cannot outlive its retention either.
+/// Drops the oldest unsettled ended rows past [`UNSETTLED_ENDED_CAP`].
+fn prune_unsettled_over_cap(capsules: &mut HashMap<String, RunningCapsuleInfo>) -> Vec<String> {
+    let mut unsettled: Vec<(std::time::Instant, String)> = capsules
+        .iter()
+        .filter_map(|(id, info)| {
+            let ended_at = info.ended_at?;
+            if info.authority_settled {
+                None
+            } else {
+                Some((ended_at, id.clone()))
+            }
+        })
+        .collect();
+    if unsettled.len() <= UNSETTLED_ENDED_CAP {
+        return Vec::new();
+    }
+    unsettled.sort();
+    let excess = unsettled.len() - UNSETTLED_ENDED_CAP;
+    let mut removed = Vec::new();
+    for (_, id) in unsettled.into_iter().take(excess) {
+        capsules.remove(&id);
+        removed.push(id);
+    }
+    removed
+}
+
+/// Drops the oldest activation stops whose row is already gone, past
+/// [`UNSETTLED_ENDED_CAP`]. A stop for a row that is still listed stays.
+async fn cap_orphan_stops(
+    registry: &CapsuleRegistry,
+    stops: &StdRwLock<HashMap<String, Arc<ActivationStop>>>,
+) {
+    let present: HashSet<String> = registry.read().await.keys().cloned().collect();
+    let mut guard = stops.write().unwrap_or_else(|err| err.into_inner());
+    let mut orphans: Vec<(std::time::Instant, String)> = guard
+        .iter()
+        .filter(|(id, stop)| !present.contains(*id) && stop.flag.requested.load(Ordering::Acquire))
+        .map(|(id, stop)| {
+            let at = stop
+                .unsettled_at
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .unwrap_or_else(std::time::Instant::now);
+            (at, id.clone())
+        })
+        .collect();
+    if orphans.len() <= UNSETTLED_ENDED_CAP {
+        return;
+    }
+    orphans.sort();
+    let excess = orphans.len() - UNSETTLED_ENDED_CAP;
+    for (_, id) in orphans.into_iter().take(excess) {
+        guard.remove(&id);
+    }
+}
+
+/// Removes settled entries whose activation ended at least
+/// [`ENDED_CAPSULE_RETENTION`] before `now`, and unsettled entries past
+/// [`UNSETTLED_ENDED_CAP`]. The settled end schedules its own removal with
+/// the [`RETENTION_SWEEPER`]; a reader still prunes, so the boundary can be
+/// read at an injected instant.
 fn prune_ended(
     capsules: &mut HashMap<String, RunningCapsuleInfo>,
     now: std::time::Instant,
 ) -> Vec<String> {
     let mut removed = Vec::new();
     capsules.retain(|id, info| match info.ended_at {
-        Some(ended_at) => {
+        Some(ended_at) if info.authority_settled => {
             let keep = now.duration_since(ended_at) < ENDED_CAPSULE_RETENTION;
             if !keep {
                 removed.push(id.clone());
             }
             keep
         }
-        None => true,
+        _ => true,
     });
+    removed.extend(prune_unsettled_over_cap(capsules));
     removed
 }
 
@@ -7720,7 +8961,7 @@ pub(crate) mod tests {
                 home.path(),
                 Vec::new(),
                 admission,
-                LaunchMode::Bounded,
+                LaunchMode::bounded(),
                 None,
             ),
         )
@@ -8561,7 +9802,7 @@ pub(crate) mod tests {
             "the attached bridge reads the active manifest ceiling"
         );
 
-        let held = ActivationContextHeld::new(&runtime, &handle, component, None);
+        let held = ActivationContextHeld::new(&runtime, &handle, component, None, Arc::default());
         let mut filled = runtime.context_left_for_test(&id).await;
         filled.sort_unstable();
         assert_eq!(
@@ -8602,6 +9843,268 @@ pub(crate) mod tests {
         (runtime, component)
     }
 
+    #[cfg(all(
+        unix,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_visitor_cannot_open_an_installed_app() -> anyhow::Result<()> {
+        use axum::{http::StatusCode, Extension, Json};
+        let dir = tempfile::tempdir()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (runtime, _) = rt.block_on(retention_runtime(&dir));
+        let runtime = Arc::new(runtime);
+        crate::enclave::bridge::tests::with_guest(|home| {
+            let now = crate::auth::now_ts();
+            let mut visit = crate::auth::load_active_session_grant(home, "auth:visitor", now)?;
+            visit.apps.push("bundle:some-app".into());
+            crate::auth::store_session_grant(home, visit.clone())?;
+            let open = || {
+                let grant = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+                    home,
+                    "bundle:some-app",
+                    &visit,
+                )?;
+                let ask = serde_json::json!({"bundle_cid":"some-app","launch_grant":grant});
+                let answer = rt.block_on(crate::api::routes::launch_capsule(
+                    Extension(runtime.clone()),
+                    Extension(Arc::new(elastos_runtime::primitives::audit::AuditLog::new())),
+                    Extension(Some(home.to_path_buf())),
+                    None,
+                    Json(serde_json::from_value(ask)?),
+                ));
+                anyhow::Ok(answer.err().expect("nothing is installed"))
+            };
+            let (status, answer) = open()?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let answer: serde_json::Value = serde_json::from_str(&answer)?;
+            assert_eq!(answer["code"], "bundle_closed_to_visitors");
+            let words = "Visitors cannot open installed apps on this Home.";
+            assert_eq!(answer["error"], words);
+            // On a Home that its owner runs for themselves a guest is let in as usual.
+            crate::host_trust::seed_for_test(home, false);
+            let words = "Select an active app in Home.";
+            assert_eq!(open()?, (StatusCode::FORBIDDEN, words.into()));
+            Ok(())
+        })
+    }
+
+    #[cfg(all(
+        unix,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn guest_stop_reports_failed_wipe() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (runtime, component) = rt.block_on(retention_runtime(&dir));
+        crate::enclave::bridge::tests::with_guest(|home| {
+            rt.block_on(async {
+                let (mut held, id) = retained_activation(&runtime, component, "guest-stop").await;
+                let ctx = crate::resource_bridge::tests::plan_wait_bridge_for_test(
+                    home, "visitor", &id, &id,
+                );
+                use elastos_runtime::{
+                    capability::{Action, ResourceId},
+                    session::SessionId,
+                };
+                let resource = ResourceId::new("localhost://Local/note");
+                let session = SessionId::from_string(&id);
+                let pending = ctx.pending_store;
+                let manager = ctx.capability_manager;
+                let ask = pending
+                    .create_request(session, resource.clone(), Action::Write)
+                    .await;
+                let token = manager.grant(&id, resource, ask.action, Default::default(), None);
+                pending
+                    .grant_request(ask.id.as_str(), token.clone(), GrantDuration::Session)
+                    .await
+                    .unwrap();
+                held.authority = Some(InstanceAuthority {
+                    pending_store: pending,
+                    capability_manager: manager.clone(),
+                    data_dir: home.into(),
+                    persist_revocations: true,
+                });
+                let slot = std::fs::read_dir(home.join("enclaves"))?
+                    .next()
+                    .unwrap()?
+                    .path();
+                std::fs::rename(slot, home.join("moved"))?;
+                held.end_instance(CAPSULE_STOPPED, "user").await;
+                assert!(!manager.can_still_validate(&token).await);
+                let ended = runtime.get_capsule(&id).await.unwrap();
+                assert_eq!(ended.status, CAPSULE_FAILED);
+                assert_eq!(
+                    ended.cause.as_deref(),
+                    Some("user; guest storage wipe failed")
+                );
+                assert!(ended.ended_at.is_some());
+                use axum::{extract::Path, http::StatusCode, Extension};
+                let runtime = Extension(Arc::new(runtime));
+                let response =
+                    crate::api::routes::stop_capsule(runtime, Path(id), Default::default()).await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                Ok(())
+            })
+        })
+    }
+
+    /// A guest opens a one-window app again: the new start is made ready, then
+    /// the earlier one ends with its files, and only then does the new one run.
+    #[cfg(all(
+        unix,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_guests_second_start_waits_until_the_first_is_wiped() -> anyhow::Result<()> {
+        use crate::enclave::bridge::tests::{sign_in, signed_in, Visitor};
+
+        let home = tempfile::tempdir()?;
+        let visitor = Visitor::new(home.path())?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(Box::pin(async {
+            let (runtime, dir) = people_runtime().await;
+            let folder = dir.path().join("people");
+            let open_as = async |visit: &str| {
+                let person = signed_in(visit);
+                let start = runtime.start_local_with_signer(
+                    &folder,
+                    vec![],
+                    Some(person.clone()),
+                    Some("people"),
+                    None,
+                );
+                Box::pin(visitor.open(home.path(), &person, start)).await
+            };
+            let open = || open_as("visitor");
+            let steps = || std::mem::take(&mut *GUEST_STEPS.lock().unwrap());
+            let slots = || -> Vec<PathBuf> {
+                let slots = std::fs::read_dir(home.path().join("enclaves")).unwrap();
+                slots.map(|slot| slot.unwrap().path()).collect()
+            };
+            let live = async || -> Vec<String> {
+                let all = runtime.list_capsules().await.into_iter();
+                all.filter(|info| info.ended_at.is_none())
+                    .map(|info| info.id)
+                    .collect()
+            };
+            let refused = |answer: std::result::Result<(CapsuleHandle, Signer), LaunchError>| {
+                answer.expect_err("nothing new starts").to_string()
+            };
+
+            steps();
+            let first = open().await?.0.id.0;
+            wait_v2_status(&runtime, &first, true).await;
+            let first_slot = slots();
+            assert_eq!(first_slot.len(), 1);
+            assert_eq!(steps(), ["prepared", "started"]);
+            let second = open().await?.0.id.0;
+            wait_v2_status(&runtime, &second, true).await;
+            assert_eq!(live().await, std::slice::from_ref(&second));
+            let ended = runtime.get_capsule(&first).await.unwrap();
+            assert_eq!(ended.cause.as_deref(), Some("stopped: replaced"));
+            let second_slot = slots();
+            assert_eq!(second_slot.len(), 1);
+            assert_ne!(second_slot, first_slot);
+            assert_eq!(steps(), ["prepared", "wiped", "ended", "started"]);
+
+            // A start that cannot be made ready leaves the running app alone.
+            let program = folder.join(ended.handle.unwrap().manifest.entrypoint);
+            let bytes = std::fs::read(&program)?;
+            std::fs::write(&program, v2_home_bytes("invalid"))?;
+            assert!(refused(open().await).contains("compile"));
+            std::fs::write(&program, bytes)?;
+            assert_eq!(steps(), Vec::<&str>::new());
+            assert_eq!(live().await, std::slice::from_ref(&second));
+            assert_eq!(slots(), second_slot);
+
+            // Its files cannot be removed: nothing new starts, however often
+            // the guest tries.
+            let moved = home.path().join("moved");
+            std::fs::rename(&second_slot[0], &moved)?;
+            for _ in 0..2 {
+                assert!(refused(open().await).contains(EARLIER_FILES_LEFT));
+                assert_eq!(live().await, Vec::<String>::new());
+                assert_eq!(slots(), Vec::<PathBuf>::new());
+            }
+            let twice = ["prepared", "not wiped", "ended", "given back"];
+            assert_eq!(steps(), [&twice[..], &["prepared", "given back"]].concat());
+            // The next try can remove them, and the app opens.
+            std::fs::rename(&moved, &second_slot[0])?;
+            let third = open().await?.0.id.0;
+            wait_v2_status(&runtime, &third, true).await;
+            assert_eq!(steps(), ["prepared", "started"]);
+            let third_slot = slots();
+            assert_eq!(third_slot.len(), 1);
+            assert_ne!(third_slot, second_slot);
+
+            // Or the guest signs out, and signs in again.
+            std::fs::rename(&third_slot[0], &moved)?;
+            assert!(refused(open().await).contains(EARLIER_FILES_LEFT));
+            crate::auth::revoke_session_grant(home.path(), "auth:visitor", crate::auth::now_ts())?;
+            sign_in(home.path(), "next-visit")?;
+            let fourth = open_as("next-visit").await?.0.id.0;
+            wait_v2_status(&runtime, &fourth, true).await;
+            assert_eq!(live().await, std::slice::from_ref(&fourth));
+            runtime.stop_capsule_by_id(&fourth).await?;
+
+            // It does not end in time: nothing new starts either.
+            let component = runtime.component_guests().unwrap().clone();
+            let (_held, stuck) = retained_activation(&runtime, component, "people").await;
+            let mut rows = runtime.running_capsules.write().await;
+            rows.get_mut(&stuck).unwrap().principal = Some("person:local:visitor".into());
+            drop(rows);
+            // The guest gives up while it waits: the new start is given back.
+            steps();
+            let noted = async |step| {
+                while !GUEST_STEPS.lock().unwrap().contains(&step) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                _ = open_as("next-visit") => panic!("the earlier start is still there"),
+                () = noted("prepared") => {}
+            }
+            noted("given back").await;
+            assert_eq!(steps(), ["prepared", "given back"]);
+            let _limit = runtime.limit_stop_wait_for_test(std::time::Duration::from_millis(20));
+            assert!(refused(open_as("next-visit").await).contains(EARLIER_FILES_LEFT));
+            assert_eq!(live().await, [stuck]);
+            assert_eq!(steps(), ["prepared", "given back"]);
+            Ok(())
+        }))
+    }
+
+    #[tokio::test]
+    async fn guest_trap_text_cannot_report_a_wipe_failure() {
+        use axum::{extract::Path, http::StatusCode, Extension};
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, component) = retention_runtime(&dir).await;
+        let (held, id) = retained_activation(&runtime, component, "trap").await;
+        held.end_instance(CAPSULE_FAILED, "trap: guest storage wipe failed")
+            .await;
+        let response = crate::api::routes::stop_capsule(
+            Extension(Arc::new(runtime)),
+            Path(id),
+            Default::default(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
     /// Registers an entry as a start does and makes its context, with
     /// [`ROW_RETENTION`], on the runtime this is awaited on: the activation's
     /// start runtime.
@@ -8620,6 +10123,7 @@ pub(crate) mod tests {
         let id = handle.id.0.clone();
         runtime
             .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
                 id: id.clone(),
                 name: name.to_string(),
                 status: CAPSULE_STARTING.to_string(),
@@ -8628,10 +10132,12 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: None,
                 cause: None,
+                authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
-        let held = ActivationContextHeld::new(runtime, &handle, component, None)
+        let held = ActivationContextHeld::new(runtime, &handle, component, None, Arc::default())
             .retained_for(ROW_RETENTION);
         (held, id)
     }
@@ -8964,6 +10470,7 @@ pub(crate) mod tests {
             )
             .await
             .expect_err("a non-component on the token path was started");
+        let err = ElastosError::from(err);
         assert!(
             err.to_string()
                 .contains(crate::agent_admission::NOT_A_COMPONENT),
@@ -9435,6 +10942,7 @@ pub(crate) mod tests {
                         runtime
                             .start_local_with_signer(&dest, Vec::new(), None, None, None)
                             .await
+                            .map_err(ElastosError::from)
                             .map(|_| ())
                     } else {
                         runtime.run_local(&dest, Vec::new()).await.map(|_| ())
@@ -11924,7 +13432,7 @@ pub(crate) mod tests {
         )));
     }
 
-    fn v2_home_bytes(kind: &str) -> Vec<u8> {
+    pub(crate) fn v2_home_bytes(kind: &str) -> Vec<u8> {
         let source = include_str!("../../../tests/fixtures/components/v2-resident.wat");
         let source = match kind {
             "trap" => source.replacen(
@@ -11937,17 +13445,35 @@ pub(crate) mod tests {
                 "call $new global.set $set\n      (loop $spin br $spin) i32.const 0)",
                 1,
             ),
+            // Its parts can be read, but the compiler refuses it.
+            "invalid" => source.replacen(
+                "call $new global.set $set\n      call $next)",
+                "call $new global.set $set\n      call $next drop)",
+                1,
+            ),
             _ => source.to_string(),
         };
         wat::parse_str(source).expect("v2 home guest")
     }
 
-    /// P2-8: a paid Bus v2 component, signed by a trusted publisher and
-    /// installed, does not start on the launch route while nothing checks
-    /// that the holder owns its item. It is refused by name before any load.
+    pub(crate) fn paid_import_error() -> String {
+        let reason = crate::component::validate_component_imports_for_contract(
+            &component_with_extra_import(),
+            ELASTOS_BUS_V2_CONTRACT,
+        )
+        .unwrap_err();
+        assert!(
+            reason.starts_with(r#"component import "wasi:filesystem/types@0.2.0" is not allowed;"#)
+        );
+        // A paid app may also import the proof.
+        format!("{reason}, {}", crate::component::ELASTOS_ACCESS_IMPORT)
+    }
+
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
+    async fn paid_folder(
+        name: &str,
+        bytes: &[u8],
+    ) -> (Runtime, tempfile::TempDir, std::path::PathBuf) {
         let (runtime, temp) = component_runtime().await;
         let key = elastos_runtime::signature::SigningKey::from_bytes(&[73; 32]);
         runtime
@@ -11958,14 +13484,10 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let bytes = wat::parse_str(include_str!(
-            "../../../tests/fixtures/components/v2-context.wat"
-        ))
-        .unwrap();
-        let folder = temp.path().join("paid");
+        let folder = temp.path().join(name);
         std::fs::create_dir_all(&folder).unwrap();
         let mut manifest: CapsuleManifest =
-            serde_json::from_str(&component_manifest_json("paid")).unwrap();
+            serde_json::from_str(&component_manifest_json(name)).unwrap();
         manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
         manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
         manifest.access = Some(elastos_common::AccessPolicy {
@@ -11973,17 +13495,137 @@ pub(crate) mod tests {
             contract: format!("0x{}", "ab".repeat(20)),
             item_id: "7".to_string(),
         });
+        if name == "agent-host" {
+            manifest.agent = Some(elastos_common::AgentDeclaration {
+                kind: elastos_common::AgentKind::Agent,
+            });
+            manifest.resources.model_tokens = Some(100);
+        }
         manifest.validate().expect("a valid signed access policy");
-        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
+        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(bytes))
             .unwrap();
         std::fs::write(
             folder.join("capsule.json"),
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
-        std::fs::write(folder.join(&manifest.entrypoint), &bytes).unwrap();
+        std::fs::write(folder.join(&manifest.entrypoint), bytes).unwrap();
         crate::setup::record_install_cid(temp.path(), &folder, &folder);
 
+        (runtime, temp, folder)
+    }
+
+    #[cfg(unix)]
+    async fn open_paid_folder(
+        runtime: &Runtime,
+        folder: &Path,
+        allow: bool,
+    ) -> std::result::Result<(CapsuleHandle, Signer), LaunchError> {
+        runtime
+            .set_access_gate(Arc::new(crate::bundle_start_tests::PaidGate(allow)))
+            .await;
+        let person = BridgePrincipal::for_test("person:local:bus-conformance");
+        runtime
+            .start_local_with_signer(folder, vec![], Some(person), None, None)
+            .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn allowed_paid_folder_starts_and_stops() {
+        let (runtime, _temp, folder) = paid_folder("paid", &v2_home_bytes("stay")).await;
+        let (handle, _) = open_paid_folder(&runtime, &folder, true).await.unwrap();
+        let id = handle.id.as_str();
+        let running = wait_v2_status(&runtime, id, true).await;
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        let stopped = wait_v2_status(&runtime, id, false).await;
+        assert_eq!(stopped.status, CAPSULE_STOPPED);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn allowed_paid_folder_still_checks_imports() {
+        let (runtime, _temp, folder) = paid_folder("paid", &component_with_extra_import()).await;
+        let err = open_paid_folder(&runtime, &folder, true).await.unwrap_err();
+        assert!(
+            matches!(&err, LaunchError::Other(ElastosError::InvalidManifest(text)) if text == &paid_import_error()),
+            "{err}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn denied_paid_folder_precedes_invalid_bytes() {
+        let (runtime, _temp, folder) = paid_folder("paid", b"not-valid-wasm").await;
+        let err = open_paid_folder(&runtime, &folder, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, LaunchError::Access(AccessDenial::OwnershipDenied)),
+            "{err}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paid_agent_refused_before_opening_model_budget() {
+        if !crate::agents::build_allows() {
+            return;
+        }
+        let (runtime, _temp, folder) = paid_folder("agent-host", b"not-valid-wasm").await;
+        let cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+        let (home, agents) = crate::agents::tests::home_with_agents_if_built(1, &cid)
+            .expect("paid agent test requires agents in this build");
+        runtime.model_budget.mark_bind_failed();
+        for mode in [LaunchMode::bounded(), LaunchMode::Detached] {
+            let admission = crate::agent_admission::admit_launch(
+                home.path(),
+                home.path(),
+                Some(crate::agents::tests::OWNER_ID),
+                Some(&agents[0]),
+                crate::agent_admission::walk_launch(&folder).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(admission.model_token_ceiling(), 100);
+            let facts = AgentStartFacts {
+                agent_id: &agents[0],
+                owner: crate::agents::tests::OWNER_ID,
+                host_cid: &cid,
+                launch_id: "paid-agent",
+                expires_at: u64::MAX,
+                data_dir: home.path(),
+            };
+            let err = match mode {
+                LaunchMode::Bounded(..) => {
+                    runtime.run_local_admitted(&folder, vec![], admission).await
+                }
+                _ => runtime.start_agent_once(&folder, admission, facts).await,
+            }
+            .unwrap_err();
+            assert!(!runtime.agent_live_run_held(&agents[0]));
+            assert!(!runtime.admitted_load_in_flight());
+            assert!(
+                matches!(&err, ElastosError::InvalidManifest(text) if text == "a paid app does not start as an agent"),
+                "{err}"
+            );
+            assert!(runtime.model_token_ceilings_held().is_empty());
+            assert!(runtime.list_capsules().await.is_empty());
+        }
+    }
+
+    /// P8-c: a paid folder start needs a signed-in holder and a rights check.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
+        let bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-context.wat"
+        ))
+        .unwrap();
+        let (runtime, _temp, folder) = paid_folder("paid", &bytes).await;
         let error = runtime
             .start_local_with_signer(&folder, Vec::new(), None, None, None)
             .await
@@ -11991,8 +13633,52 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            format!("Invalid manifest: {ACCESS_NOT_ENFORCED}")
+            format!("Permission denied: {}", AccessDenial::PrincipalRequired)
         );
+        let error = runtime
+            .start_local_with_signer(
+                &folder,
+                Vec::new(),
+                Some(BridgePrincipal::for_test("person:local:paid")),
+                None,
+                None,
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Compute error: {}", AccessDenial::NotConfigured)
+        );
+        assert!(runtime.list_capsules().await.is_empty(), "nothing started");
+    }
+
+    /// The installed folder checks the signed item before a component load.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paid_folder_requires_a_person_and_ownership_before_load() {
+        // The import parser accepts this module, but Wasmtime cannot compile it.
+        let bytes = wat::parse_str("(component (core module (func (result i32))))").unwrap();
+        let (runtime, _temp, folder) = paid_folder("paid", &bytes).await;
+        let error = runtime
+            .run_local(&folder, Vec::new())
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(error, ElastosError::PermissionDenied(why)
+            if why == "a paid app starts only for a signed-in person"));
+        let error = open_paid_folder(&runtime, &folder, false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Permission denied: this person does not hold the paid item"
+        );
+        let failure = open_paid_folder(&runtime, &folder, true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("Failed to compile component capsule"));
         assert!(runtime.list_capsules().await.is_empty(), "nothing started");
     }
 
@@ -12791,7 +14477,7 @@ pub(crate) mod tests {
                 .start_local_with_signer(&folder, vec![], principal, Some("people"), input)
                 .await;
             assert!(
-                matches!(result, Err(ElastosError::InvalidManifest(reason)) if reason == "invalid launch selector")
+                matches!(result, Err(LaunchError::Other(ElastosError::InvalidManifest(reason))) if reason == "invalid launch selector")
             );
         };
         refuse(None, did()).await;
@@ -12940,7 +14626,7 @@ pub(crate) mod tests {
             )
             .await;
         assert!(
-            matches!(ninth, Err(ElastosError::Compute(ref reason)) if reason == "launch selector queue full"),
+            matches!(ninth, Err(LaunchError::Other(ElastosError::Compute(ref reason))) if reason == "launch selector queue full"),
             "a full queue replaced or hid the resident: {ninth:?}"
         );
         let still = runtime
@@ -13004,7 +14690,7 @@ pub(crate) mod tests {
             )
             .await;
         assert!(
-            matches!(again, Err(ElastosError::Compute(ref reason)) if reason == "launch selector refused"),
+            matches!(again, Err(LaunchError::Other(ElastosError::Compute(ref reason))) if reason == "launch selector refused"),
             "a principal refusal did not come back as a refusal: {again:?}"
         );
         let still = runtime
@@ -13309,6 +14995,7 @@ pub(crate) mod tests {
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
                 id: id.clone(),
                 name: "documents".into(),
                 status: CAPSULE_STARTING.to_string(),
@@ -13317,10 +15004,13 @@ pub(crate) mod tests {
                 session_id: id,
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
-        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        let held =
+            ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
         runtime.watch_activation(handle.id.clone(), handle.clone(), component, held);
         (Arc::new(runtime), handle, temp, pause)
     }
@@ -13577,6 +15267,7 @@ pub(crate) mod tests {
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
                 id: id.clone(),
                 name: name.to_string(),
                 status: CAPSULE_STARTING.to_string(),
@@ -13585,10 +15276,13 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
-        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        let held =
+            ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
         if panic_start {
             component.panic_next_v2.store(true, Ordering::Release);
         }
@@ -13736,6 +15430,7 @@ pub(crate) mod tests {
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
                 id: id.clone(),
                 name: "parked-plan".to_string(),
                 status: CAPSULE_STARTING.to_string(),
@@ -13744,10 +15439,13 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
-        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        let held =
+            ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
         runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
         tokio::time::timeout(std::time::Duration::from_secs(2), parked.notified())
             .await
@@ -13800,6 +15498,7 @@ pub(crate) mod tests {
             .await;
         runtime
             .register_capsule(RunningCapsuleInfo {
+                bundle_cid: None,
                 id: id.clone(),
                 name: "gap".into(),
                 status: CAPSULE_STARTING.to_string(),
@@ -13808,10 +15507,13 @@ pub(crate) mod tests {
                 session_id: id.clone(),
                 principal: Some("person:local:resident".into()),
                 cause: None,
+                authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
-        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        let held =
+            ActivationContextHeld::new(&runtime, &handle, component.clone(), None, Arc::default());
         runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
         tokio::time::timeout(std::time::Duration::from_secs(2), hold.0.notified())
             .await
@@ -13938,6 +15640,7 @@ pub(crate) mod tests {
                 };
                 runtime
                     .register_capsule(RunningCapsuleInfo {
+                        bundle_cid: None,
                         id: ID.to_string(),
                         name: ID.to_string(),
                         status: CAPSULE_RUNNING.to_string(),
@@ -13946,6 +15649,8 @@ pub(crate) mod tests {
                         session_id: ID.to_string(),
                         principal: None,
                         cause: None,
+                        authority_settled: false,
+                        wipe_failed: false,
                         ended_at: None,
                     })
                     .await;
@@ -13968,7 +15673,11 @@ pub(crate) mod tests {
                     .unwrap();
 
                 drop(ActivationContextHeld::new(
-                    &runtime, &handle, component, None,
+                    &runtime,
+                    &handle,
+                    component,
+                    None,
+                    Arc::default(),
                 ));
                 (
                     runtime,
@@ -14256,7 +15965,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
-    async fn component_entry_is_loaded(runtime: &Runtime, id: &str) -> bool {
+    pub(crate) async fn component_entry_is_loaded(runtime: &Runtime, id: &str) -> bool {
         let provider = runtime
             .component_provider
             .as_ref()

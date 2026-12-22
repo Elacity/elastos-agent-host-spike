@@ -41,6 +41,11 @@ def make_project(home, name="app-parts", edits=()):
     return project
 
 
+def named_app(name):
+    """An app of its own: Home closes an open app when another version of the same app starts."""
+    return "capsule.json", '"name": "parts-demo"', f'"name": "{name}"'
+
+
 def make_part(home, project):
     done = subprocess.run(["cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown",
                            "--manifest-path", str(project / "part/Cargo.toml"),
@@ -218,7 +223,7 @@ def prove(home, proven):
     ask(home, app, "still here")
 
     # The loader inside the app checks for itself.
-    trial = build(home, make_project(home, "loader", [LOADER_TRIAL]), key)
+    trial = build(home, make_project(home, "loader", [LOADER_TRIAL, named_app("parts-loader")]), key)
     accepted, trial_cid = home.install_app(trial)
     assert accepted, f"the loader trial was refused: {trial_cid}"
     opened = home.launch(trial_cid)
@@ -227,7 +232,7 @@ def prove(home, proven):
     assert said == LOADER_SAID, f"the app's own loader said: {said}"
 
     # A part that never answers ends its own app, and the owner reads why in System. The other app goes on.
-    accepted, endless = home.install_app(build(home, make_project(home, "endless", [ENDLESS]), key))
+    accepted, endless = home.install_app(build(home, make_project(home, "endless", [ENDLESS, named_app("parts-endless")]), key))
     assert accepted, f"the endless app was refused: {endless}"
     opened = home.launch(endless)
     assert opened.status == 200, f"the endless app does not start: {opened}"

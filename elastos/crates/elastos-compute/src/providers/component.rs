@@ -44,6 +44,7 @@ bindgen!({
     world: "product-capsule-v1",
 });
 
+mod access;
 pub(super) mod worker;
 
 mod v2 {
@@ -208,6 +209,8 @@ struct LaunchContext {
     cid: Option<String>,
     session: String,
     device: Option<String>,
+    /// Set for a paid app: its person, as only this start names them.
+    holder: Option<String>,
     document_uri: Option<String>,
     spent_document: Option<String>,
 }
@@ -496,6 +499,8 @@ struct ComponentState {
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
+    /// The signed manifest names a paid item, so the app may ask for a proof.
+    paid: bool,
     hostcall: Option<BridgeHostcall>,
     capsule_id: String,
     principal_id: Option<String>,
@@ -1231,10 +1236,19 @@ impl ComponentProvider {
             cid,
             session: id.0.clone(),
             device,
+            holder: None,
             document_uri: None,
             spent_document: None,
         };
         Ok(())
+    }
+
+    /// Whom a paid app that is not started yet will name as its holder. An app
+    /// that is told nobody accepts no proof.
+    pub async fn set_launch_holder(&self, id: &CapsuleId, holder: String) {
+        if let Some(instance) = self.instances.write().await.get_mut(id) {
+            instance.launch.holder = Some(holder);
+        }
     }
 
     /// Navigation does not enter the launch document or its read grant.
@@ -1795,6 +1809,7 @@ impl ComponentProvider {
             modules: instance.bundle.clone().map(|b| (b, slot)),
             launch: instance.launch.clone(),
             sealed: instance.sealed,
+            paid: instance.manifest.access.is_some(),
             grants: instance.grants.clone(),
             frames,
             reads,
@@ -2168,6 +2183,42 @@ impl ComponentProvider {
         Ok((engine, component))
     }
 
+    /// Whether the loader could open these Bus v2 bytes: they compile, link,
+    /// export the lifecycle call and finish opening within a run's memory,
+    /// table and fuel limits. The app's `run` is never called. A start function
+    /// it carries does run, as at every launch, but sealed: it reaches nothing.
+    pub async fn check_v2_startable(bytes: Vec<u8>) -> Result<()> {
+        if bytes.len() > COMPONENT_MAX_BYTES {
+            return Err(ElastosError::Compute(format!(
+                "component is larger than the {COMPONENT_MAX_BYTES} byte limit"
+            )));
+        }
+        let (engine, component) =
+            tokio::task::spawn_blocking(move || Self::compile_component(&bytes, true))
+                .await
+                .map_err(|err| {
+                    ElastosError::Compute(format!("Component check task join error: {err}"))
+                })??;
+        let refused = |err| run_error("Component does not match the v2 contract", err);
+        let ready = Self::v2_linker(&engine)?
+            .instantiate_pre(&component)
+            .and_then(v2::ProductCapsuleV2Pre::new)
+            .map_err(refused)?;
+        let mut state = ComponentState::new(None, String::new(), None);
+        state.sealed = true;
+        let mut store = Store::new(&engine, state);
+        store.limiter(|state| &mut state.guest_memory);
+        store
+            .set_fuel(super::fuel_bucket::V2_BUCKET_CAPACITY)
+            .map_err(refused)?;
+        store.set_epoch_deadline(u64::from(u32::MAX));
+        ready
+            .instantiate_async(&mut store)
+            .await
+            .map(|_| ())
+            .map_err(refused)
+    }
+
     fn instantiate_component(
         engine: &Engine,
         component: &Component,
@@ -2230,6 +2281,14 @@ impl ComponentProvider {
         Ok(())
     }
 
+    /// What a Bus v2 app can reach. The install check and a run use the same.
+    fn v2_linker(engine: &Engine) -> Result<Linker<ComponentState>> {
+        let mut linker = Linker::new(engine);
+        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        Ok(linker)
+    }
+
     async fn run_v2(
         engine: Engine,
         component: Component,
@@ -2238,9 +2297,11 @@ impl ComponentProvider {
         control: V2RunControl,
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
-        let mut linker = Linker::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        let mut linker = Self::v2_linker(&engine)?;
+        if state.paid {
+            access::add_to_linker(&mut linker)
+                .map_err(|err| run_error("Failed to link the access proof", err))?;
+        }
         let end = Self::run_v2_linked(
             engine,
             component,
@@ -3710,6 +3771,7 @@ impl ComponentState {
             sealed: false,
             #[cfg(test)]
             wake_probe: None,
+            paid: false,
             hostcall,
             launch: LaunchContext {
                 session: capsule_id.clone(),

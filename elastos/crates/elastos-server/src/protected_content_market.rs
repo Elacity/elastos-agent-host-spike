@@ -217,6 +217,7 @@ pub(crate) fn market_terms_from_package(
 /// gates nothing (R46): the purchase rests on the chain's terms alone.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct RuntimeMarketBuyItemClaim {
     pub(crate) chain_namespace: String,
     pub(crate) network: String,
@@ -230,6 +231,7 @@ pub(crate) struct RuntimeMarketBuyItemClaim {
 /// The seller is named once, at the top of the request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct RuntimeMarketAgreedTerms {
     pub(crate) price: String,
     pub(crate) pay_token: String,

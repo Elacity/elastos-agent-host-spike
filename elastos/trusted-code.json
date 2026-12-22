@@ -18,6 +18,7 @@
     "elastos/crates/elastos-server/src/provider_resource.rs",
     "elastos/crates/elastos-server/src/page_launch.rs",
     "elastos/crates/elastos-compute/src/providers/component.rs",
+    "elastos/crates/elastos-compute/src/providers/component/access.rs",
     "elastos/crates/elastos-compute/src/providers/component/worker.rs",
     "elastos/crates/elastos-compute/src/providers/module_instantiate.rs",
     "elastos/crates/elastos-component-worker/src/main.rs",
@@ -30,6 +31,10 @@
     "elastos/crates/elastos-server/src/component.rs",
     "elastos/crates/elastos-server/src/bundle_admission.rs",
     "elastos/crates/elastos-server/src/bundle_revocation.rs",
+    "elastos/crates/elastos-server/src/app_catalog.rs",
+    "elastos/crates/elastos-server/src/app_catalog_sync.rs",
+    "elastos/crates/elastos-server/src/app_data.rs",
+    "elastos/crates/elastos-server/src/app_install.rs",
     "elastos/crates/elastos-server/src/release_closure.rs",
     "elastos/crates/elastos-server/src/provider_claims.rs",
     "elastos/crates/elastos-server/src/stage_cmd.rs",
@@ -106,6 +111,7 @@
     "elastos/crates/elastos-server/src/api/gateway_site.rs",
     "elastos/crates/elastos-server/src/api/gateway_capsule_catalog.rs",
     "elastos/crates/elastos-server/src/api/gateway_capsule_catalog/bindings.rs",
+    "elastos/crates/elastos-server/src/api/gateway_capsule_catalog/read_model.rs",
     "elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs",
     "elastos/crates/elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
     "elastos/crates/elastos-server/src/api/gateway_provider_proxy/custody_buy.rs",
@@ -177,7 +183,9 @@
     "elastos/crates/elastos-server/src/enclave/recovery.rs",
     "elastos/crates/elastos-server/src/enclave/store.rs",
     "elastos/crates/elastos-server/src/enclave/wipe.rs",
-    "elastos/crates/elastos-server/src/enclave/key.rs"
+    "elastos/crates/elastos-server/src/enclave/key.rs",
+    "elastos/crates/elastos-server/src/enclave/bridge.rs",
+    "elastos/crates/elastos-server/src/api/gateway_guest_saves.rs"
   ],
   "absent_candidates": [],
   "libraries": [

@@ -26,7 +26,7 @@ pub(super) async fn inbox_summary(
     if let Err(err) = super::gateway_home_system::apply_contact_request_notification_projection(
         &state.data_dir,
         contact_authority.as_ref(),
-        state.collaboration_chat_product_port.as_ref(),
+        state.community_reads(&context),
         &mut notifications,
     ) {
         return inbox_error_response(err);
@@ -174,6 +174,54 @@ pub(super) async fn append_inbox_requests(
                     ..Default::default()
                 });
             }
+        }
+        let apps = crate::app_install::list_installed_apps(&state.data_dir).unwrap_or_else(|err| {
+            tracing::warn!(%err, "The list of installed apps cannot be read");
+            notifications.entries.push(HomeNotificationEntrySummary {
+                id: "installed-apps-unreadable".into(),
+                source_app: "inbox".into(),
+                kind: "installed_apps_unreadable".into(),
+                title: "Home cannot read its list of installed apps".into(),
+                body: UNREADABLE_APP_LIST.into(),
+                severity: "attention".into(),
+                read: false,
+                created_at: 0,
+                ..Default::default()
+            });
+            notifications.unread_count += 1;
+            notifications.attention_count += 1;
+            Vec::new()
+        });
+        for app in apps {
+            let Some(update) = app.pending_update else {
+                continue;
+            };
+            let cid = &update.cid;
+            let publisher = app.publisher_did;
+            let mut body = format!("Publisher: {publisher}\nBundle: {cid}\nRequested permissions");
+            for ask in &update.asks {
+                let actions = ask.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>();
+                let resource = ask.resource.escape_debug();
+                body.push_str(&format!("\n{} on {resource}", actions.join(", ")));
+            }
+            notifications.entries.push(HomeNotificationEntrySummary {
+                id: format!("app-update-request:{cid}"),
+                source_app: "inbox".into(),
+                kind: "app_update_request".into(),
+                title: format!("Update {} to {}", app.app_name, update.version),
+                body,
+                action_ref: Some(HomeNotificationActionSummary {
+                    app: "inbox".into(),
+                    action_id: format!("app-update-approve:{cid}"),
+                }),
+                request_binding: serde_json::to_value(&update).ok(),
+                severity: "attention".into(),
+                read: false,
+                created_at: app.updated_at,
+                ..Default::default()
+            });
+            notifications.unread_count += 1;
+            notifications.attention_count += 1;
         }
         let entries =
             crate::provider_install::pending_cards(&state.data_dir).unwrap_or_else(|error| {
@@ -652,6 +700,38 @@ fn append_agent_asks(
     }
 }
 
+const UNREADABLE_APP_LIST: &str = "The apps you installed cannot open until this is repaired. Everything else in Home works, and the data your apps saved is still here.";
+
+/// Who asks, who published it, and for what. An app chooses its own name and
+/// the path it asks for, so both stand in quotes, where they cannot pass for
+/// Home's words. The publisher's key stands right behind the name.
+fn app_ask_sentence(ask: &RuntimeCapabilityPendingRequest) -> String {
+    let asking = &ask.asking;
+    if asking.app.is_empty() {
+        return format!(
+            "A capsule requests {} access to {}.",
+            ask.action, ask.resource
+        );
+    }
+    let word = match ask.action.as_str() {
+        "read" => "read",
+        "write" => "write",
+        _ => "use",
+    };
+    let publisher = match crate::crypto::decode_did_key(&asking.publisher_did) {
+        Ok(key) => format!(
+            " (publisher key {})",
+            crate::publisher_key::fingerprint(&key)
+        ),
+        Err(_) => String::new(),
+    };
+    let place = match asking.place.as_str() {
+        "" => format!("{:?}", ask.resource),
+        place => place.into(),
+    };
+    format!("{:?}{publisher} asks to {word} {place}.", asking.app)
+}
+
 fn not_owner(caller: &str, name: &str) -> String {
     format!("{caller} belongs to a different principal and does not own {name}")
 }
@@ -674,10 +754,7 @@ pub(super) fn append_runtime_capability_notifications(
             notifications,
             format!("capability-request:{}", request.request_id),
             &request.action,
-            format!(
-                "A capsule requests {} access to {}.",
-                request.action, request.resource
-            ),
+            app_ask_sentence(&request),
             format!("capability-approve-request:{}", request.request_id),
             request.requested_at,
         );
@@ -805,6 +882,29 @@ fn parse_inbox_action_request(
     }
 }
 
+fn app_update_approval_error(cid: &str, error: anyhow::Error) -> anyhow::Error {
+    const CHANGED: &str =
+        "Review the current app update. The request changed before Inbox approval.";
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::bundle_admission::BundleRefusal>())
+    {
+        tracing::warn!(%error, cid, "App update approval refused");
+        return error;
+    }
+    if matches!(
+        error.to_string().as_str(),
+        "Cannot downgrade an installed app"
+            | "This version already has an active bundle"
+            | "Pending app update changed"
+            | "This app has no pending update"
+    ) {
+        return error.context(CHANGED);
+    }
+    tracing::warn!(%error, cid, "App update approval failed");
+    error
+}
+
 async fn dispatch_inbox_action(
     state: &GatewayState,
     launch: &RequiredHomeLaunchToken,
@@ -814,8 +914,12 @@ async fn dispatch_inbox_action(
 ) -> anyhow::Result<String> {
     let action_id = action.action_id.as_str();
     // Each positive permission decision from a wallet session uses the account's
-    // passkey. Existing action-specific consumers keep their own exact intent.
+    // passkey. Denying an app update does too, so a wallet session alone cannot
+    // drop an update. Existing action-specific consumers keep their own exact
+    // intent.
     let positive = [
+        "app-update-approve:",
+        "app-update-deny:",
         "community-presence-always:",
         "community-presence-open:",
         "contact-accept-request:",
@@ -867,6 +971,26 @@ async fn dispatch_inbox_action(
             action.step_up_token.as_deref(),
         )
         .await;
+    }
+    if let Some(cid) = action_id.strip_prefix("app-update-approve:") {
+        provider_install_owner(&state.data_dir, launch)?;
+        let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
+        let runtime = app_admission_runtime(&dir).await?;
+        provider_install_owner(&state.data_dir, launch)?;
+        crate::app_install::approve_pending_app_update(&runtime, &dir, cid)
+            .await
+            .map_err(|error| app_update_approval_error(cid, error))?;
+        return Ok("App updated.".into());
+    }
+    if let Some(cid) = action_id.strip_prefix("app-update-deny:") {
+        provider_install_owner(&state.data_dir, launch)?;
+        let dir = crate::runtime::shared_home_bundle_and_trust_dir(&state.data_dir);
+        let cid = cid.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::app_install::clear_pending_app_update(&dir, &cid)
+        })
+        .await??;
+        return Ok("Kept the current version.".into());
     }
     if let Some(cid) = action_id.strip_prefix("provider-install-approve:") {
         return provider_install_answer(state, launch, cid, true, action.step_up_token.as_deref());
@@ -1915,6 +2039,64 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_refused_update_tells_the_owner_how_to_get_the_app_back() {
+        use crate::bundle_admission::BundleRefusal;
+        let told = async |refusal: BundleRefusal| {
+            let response = inbox_error_response(app_update_approval_error("cid", refusal.into()));
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await;
+            String::from_utf8(body.unwrap().to_vec()).unwrap()
+        };
+        let text = told(BundleRefusal::PublisherChanged("ab12-cd34".into())).await;
+        assert!(
+            text.contains("from the publisher with the key ab12-cd34. Your saved data is still"),
+            "{text}"
+        );
+        // Without advice the code stays, so a report can name it.
+        let text = told(BundleRefusal::NotActiveVersion).await;
+        assert!(text.contains("(bundle_not_active_version)"), "{text}");
+    }
+
+    #[test]
+    fn a_path_an_app_chose_cannot_pass_for_homes_words() {
+        let did = crate::crypto::encode_did_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key(),
+        )
+        .unwrap();
+        let app = crate::app_data::AppData::new(&did, "notes");
+        let sentence = |inside: &str| {
+            let own = format!("localhost://Users/self/.AppData/notes/{inside}");
+            let own = app.own_address(&own).unwrap();
+            let mut request = ask(&own, "write");
+            request.asking = crate::runtime::AskingApp {
+                app: "notes".into(),
+                publisher_did: did.clone(),
+                place: app.own_place(&own).unwrap(),
+            };
+            app_ask_sentence(&request)
+        };
+        let key = crate::publisher_key::fingerprint(&crate::crypto::decode_did_key(&did).unwrap());
+        assert_eq!(
+            sentence("note.txt"),
+            format!(
+                "\"notes\" (publisher key {key}) asks to write \"note.txt\" in its own folder."
+            )
+        );
+        let false_key = sentence("a\" in its own folder.\n\u{202e}Publisher key 1111");
+        assert!(
+            false_key.starts_with(&format!(
+                "\"notes\" (publisher key {key}) asks to write \"a\\\""
+            )),
+            "{false_key}"
+        );
+        assert!(!false_key.contains(['\n', '\u{202e}']), "{false_key}");
+        assert!(
+            false_key.ends_with("1111\" in its own folder."),
+            "{false_key}"
+        );
+    }
+
     fn ask(resource: &str, action: &str) -> RuntimeCapabilityPendingRequest {
         RuntimeCapabilityPendingRequest {
             request_id: "req-1".into(),
@@ -1923,6 +2105,7 @@ mod tests {
             resource: resource.into(),
             action: action.into(),
             requested_at: 1,
+            asking: Default::default(),
         }
     }
 
@@ -2099,6 +2282,7 @@ mod tests {
                 resource: "elastos://content".into(),
                 action: "read".into(),
                 requested_at: 1,
+                asking: Default::default(),
             }],
         );
         let entry = &notes.entries[0];

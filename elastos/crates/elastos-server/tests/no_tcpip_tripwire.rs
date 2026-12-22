@@ -593,11 +593,9 @@ fn row_4_guest_sdk_open_inventory() {
 
 #[test]
 fn row_5_component_linker() {
+    let root = repo().join("elastos/crates/elastos-compute/src");
     let mut paths = Vec::new();
-    walk_rust(
-        &repo().join("elastos/crates/elastos-compute/src"),
-        &mut paths,
-    );
+    walk_rust(&root, &mut paths);
     paths.sort();
     let mut calls = Vec::new();
     let mut wrappers = Vec::new();
@@ -613,12 +611,8 @@ fn row_5_component_linker() {
                 );
             }
             if active.contains(&parts(&["add_to_", "linker"])) {
-                calls.push(format!(
-                    "{}:{}:{}",
-                    path.display(),
-                    number + 1,
-                    active.trim()
-                ));
+                let file = path.strip_prefix(&root).unwrap();
+                calls.push(format!("{}: {}", file.display(), active.trim()));
             }
             if ["func_wrap", "func_new"]
                 .iter()
@@ -647,16 +641,33 @@ fn row_5_component_linker() {
             }
         }
     }
-    assert_eq!(calls.len(), 2, "linker call count changed: {calls:?}");
-    assert!(calls[0].contains(&parts(&["ProductCapsuleV1::", "add_to_linker"])));
-    assert!(calls[1].contains(&parts(&["ProductCapsuleV2::", "add_to_linker"])));
+    // Every line that links an interface into an app, whole and in order: the
+    // proof a paid app asks Home for, and the two Bus worlds.
+    let link = parts(&["add_to_", "linker"]);
+    let (host, proof) = ("providers/component.rs", "providers/component/access.rs");
+    assert_eq!(
+        calls,
+        [
+            format!("{proof}: pub(super) fn {link}(linker: &mut Linker<ComponentState>) -> wasmtime::Result<()> {{"),
+            format!("{proof}: proof::{link}::<_, HasSelf<_>>(linker, |state| state)"),
+            format!("{host}: ProductCapsuleV1::{link}::<_, HasSelf<_>>(&mut linker, |state| state).map_err("),
+            format!("{host}: v2::ProductCapsuleV2::{link}::<_, HasSelf<_>>(&mut linker, |state| state)"),
+            format!("{host}: access::{link}(&mut linker)"),
+        ],
+        "the interfaces linked into an app changed"
+    );
+    // Only an app whose signed manifest names a paid item gets the proof.
+    let source = fs::read_to_string(root.join(host)).unwrap();
+    assert!(source.contains(&format!(
+        "if state.paid {{\n            access::{link}(&mut linker)"
+    )));
     assert!(
         wrappers.is_empty(),
         "host function wrappers changed: {wrappers:?}"
     );
     println!(
-        "component host Rust files={}; linked WASI interfaces=0; linked Bus worlds={}; host wrappers={}",
-        paths.len(), calls.len(), wrappers.len()
+        "component host Rust files={}; linked WASI interfaces=0; linked Bus worlds=2; linked proof interfaces=1; host wrappers={}",
+        paths.len(), wrappers.len()
     );
 }
 

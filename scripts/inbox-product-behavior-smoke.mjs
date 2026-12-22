@@ -171,6 +171,119 @@ function publicMetadataEntry(kind, overrides = {}) {
   };
 }
 
+async function runInboxAppUpdateSmoke() {
+  const script = extractInboxScript(
+    fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8"),
+  );
+  const cid = "bafy-update-42";
+  const approve = "app-update-approve:" + cid;
+  const entry = {
+    id: "app-update-request:" + cid, kind: "app_update_request", source_app: "inbox",
+    title: "Update Capsule Notes to 2.0.0",
+    body: "Publisher: did:key:publisher\nBundle: " + cid + "\nRequested permissions\nread, write on provider: My notes 📓",
+    action_ref: { app: "inbox", action_id: approve },
+    request_binding: { cid, version: "2.0.0", asks: [{ resource: "provider: My notes 📓", actions: ["read", "write"] }] },
+    severity: "attention", read: false, created_at: 1,
+  };
+  async function open(presentation, wallet) {
+    const actions = [];
+    const { context, nodes, topMessages, topFrame, dispatch } = inboxWindowContext(async (path, options) => {
+      if (path === "/api/apps/inbox/actions") {
+        actions.push(JSON.parse(options.body));
+        return jsonResponse({ message: "Saved." });
+      }
+      assert.equal(path, "/api/apps/inbox/summary");
+      const decided = actions.some(action => action.action_id.startsWith("app-update-"));
+      return jsonResponse({ wallet_session: wallet, notifications: { entries: decided ? [] : [entry] } });
+    });
+    context.window.location.search += "&presentation=" + presentation;
+    vm.runInNewContext(script, context, { filename: "capsules/inbox/browser/inbox.js" });
+    await settle();
+    const view = nodes.get(presentation === "rail" ? "entry-rows" : "entry-detail");
+    const buttons = () => view.querySelectorAll("button");
+    const click = async (label) => {
+      const button = buttons().find(b => b.textContent === label);
+      assert.equal(button.disabled, false);
+      button.listeners.get("click")[0]();
+      await settle();
+    };
+    if (presentation === "rail") {
+      assert.deepEqual(buttons().map(b => b.textContent), ["Show all"]);
+      await click("Show all");
+    }
+    assert.deepEqual(buttons().map(b => b.textContent), ["Approve", "Deny"]);
+    assert.ok(descendants(view).some(n => n.textContent === entry.title));
+    assert.deepEqual(factPairs(view), [["Publisher: ", "did:key:publisher"], ["Bundle: ", cid]]);
+    assert.deepEqual(descendants(view).filter(n => n.className === "entry-fact-note").map(n => n.textContent),
+      ["Requested permissions", "read, write on provider: My notes 📓"]);
+    assert.deepEqual(actions, [], "Reading an update leaves it pending");
+    const prompts = () => topMessages.filter(m => m.message.type === "elastos.home.passkey-step-up.request/v1");
+    const reply = async (result) => {
+      dispatch({ origin: "http://localhost:61180", source: topFrame, data: {
+        type: "elastos.home.passkey-step-up.result/v1", requestId: prompts().at(-1).message.requestId, ...result,
+      } });
+      await settle();
+    };
+    return { actions, buttons, click, prompts, reply, nodes, context };
+  }
+
+  const window = await open("window", true);
+  await window.click("Approve");
+  assert.deepEqual(plainJson(window.prompts()), [{
+    origin: "http://localhost:61180", message: {
+      type: "elastos.home.passkey-step-up.request/v1", requestId: "inbox-fixture-document",
+      homeToken: "inbox-test-token", operation: "inbox.approve", request: { action_id: approve },
+    },
+  }]);
+  assert.deepEqual(window.actions, []);
+  await window.reply({ error: "Passkey cancelled." });
+  assert.equal(window.nodes.get("status-text").textContent, "Passkey cancelled.");
+  assert.deepEqual(window.actions, []);
+  await window.click("Approve");
+  assert.equal(window.prompts().length, 2);
+  await window.reply({ stepUpToken: "fresh-proof" });
+  assert.deepEqual(window.actions, [{ action_id: approve, step_up_token: "fresh-proof" }]);
+  assert.equal(window.nodes.get("pending-count").textContent, "0");
+  assert.deepEqual(window.buttons(), []);
+
+  const rail = await open("rail", true);
+  await rail.click("Deny");
+  assert.deepEqual(rail.actions, [], "a wallet session confirms a denial with its passkey");
+  assert.equal(rail.prompts().length, 1);
+  assert.deepEqual(plainJson(rail.prompts()[0].message.request), { action_id: "app-update-deny:" + cid });
+  await rail.reply({ stepUpToken: "deny-proof" });
+  assert.deepEqual(rail.actions, [{ action_id: "app-update-deny:" + cid, step_up_token: "deny-proof" }]);
+  assert.deepEqual(rail.buttons(), []);
+
+  const passkeyDeny = await open("window", false);
+  await passkeyDeny.click("Deny");
+  assert.deepEqual(passkeyDeny.actions, [{ action_id: "app-update-deny:" + cid }]);
+  assert.deepEqual(passkeyDeny.prompts(), []);
+
+  const passkey = await open("window", false);
+  await passkey.click("Approve");
+  assert.deepEqual(passkey.actions, [{ action_id: approve }]);
+  assert.deepEqual(passkey.prompts(), []);
+
+  // The publisher's reason reaches the owner whatever words it uses.
+  const withdrawn = "Revoked by publisher: Incompatible provider version";
+  assert.equal(passkey.context.publicInboxText(withdrawn, "general"), withdrawn);
+  assert.equal(passkey.context.publicInboxText("provider failed", "general"), "general");
+
+  function checkMismatch(binding, actionId) {
+    const actions = new FakeElement("div");
+    passkey.context.fillEntryActions(actions, {
+      ...entry, request_binding: binding, action_ref: { app: "inbox", action_id: actionId },
+    });
+    assert.deepEqual(actions.querySelectorAll("button"), []);
+    assert.equal(actions.textContent, "The update details do not match the request. Refresh Inbox.");
+  }
+  checkMismatch(entry.request_binding, "app-update-approve:other");
+  checkMismatch(null, approve);
+  checkMismatch({ cid: 42 }, "app-update-approve:42");
+  checkMismatch({ cid: "" }, "app-update-approve:");
+}
+
 async function runInboxPublicMetadataSmoke() {
   const inboxScript = extractInboxScript(
     fs.readFileSync(new URL("../capsules/inbox/browser/index.html", import.meta.url), "utf8"),
@@ -1638,6 +1751,7 @@ async function runInboxCustodyRequestSmoke() {
     "showing a custody request does not mark it read");
 }
 
+await runInboxAppUpdateSmoke();
 await runInboxHomeChromeSmoke();
 await runInboxCustodyRequestSmoke();
 await runInboxPublicMetadataSmoke();

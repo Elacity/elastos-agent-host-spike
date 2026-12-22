@@ -14,7 +14,7 @@ use elastos_runtime::primitives::SecureTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::resource_bridge::BridgePrincipal;
-use crate::runtime::{LaunchInput, Runtime};
+use crate::runtime::{LaunchError, LaunchInput, Runtime};
 
 const SERVER_VERSION: &str = env!("ELASTOS_VERSION");
 
@@ -47,11 +47,20 @@ pub(crate) fn community_status_router(
         .route(
             "/api/auth/detach",
             axum::routing::post(
-                move |Extension(session): Extension<elastos_runtime::session::Session>| {
+                move |Extension(session): Extension<elastos_runtime::session::Session>,
+                      runtime: Option<Extension<Arc<Runtime>>>| {
                     let sessions = detach_sessions.clone();
                     async move {
                         // The authenticated caller can release only its own token.
                         sessions.invalidate_session(&session.token).await;
+                        if let Some(Extension(runtime)) = runtime {
+                            let wiped = tokio::task::spawn_blocking(move || {
+                                runtime.detach_guest(&session.id)
+                            });
+                            if !wiped.await.unwrap_or(false) {
+                                return StatusCode::SERVICE_UNAVAILABLE;
+                            }
+                        }
                         StatusCode::NO_CONTENT
                     }
                 },
@@ -101,6 +110,8 @@ pub struct CapsuleListResponse {
 #[derive(Serialize)]
 pub struct CapsuleInfoResponse {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle_cid: Option<String>,
     name: String,
     status: String,
     /// The instance's session: the id the bridge and pending store use.
@@ -122,6 +133,7 @@ pub async fn list_capsules(
         .await
         .into_iter()
         .map(|info| CapsuleInfoResponse {
+            bundle_cid: info.bundle_cid,
             id: info.id,
             name: info.name,
             status: info.status,
@@ -132,6 +144,45 @@ pub async fn list_capsules(
         .collect();
 
     Json(CapsuleListResponse { capsules })
+}
+
+/// The shell requests a sweep. Only the Home's verified store selects guests.
+pub(crate) async fn enforce_revocations(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+) -> Result<Json<Vec<String>>, StatusCode> {
+    let dir = data_dir.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    runtime
+        .stop_revoked_bundles(&dir)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not enforce bundle revocations");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopAppRequest {
+    pub(crate) publisher_did: String,
+    pub(crate) app_name: String,
+    pub(crate) install_number: u64,
+}
+
+/// Home stops every running copy of an app it is removing.
+pub(crate) async fn stop_app(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Json(app): Json<StopAppRequest>,
+) -> Result<Json<Vec<String>>, StatusCode> {
+    runtime
+        .stop_installed_app(&app.publisher_did, &app.app_name, app.install_number)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "Could not stop the app being removed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[derive(Deserialize)]
@@ -545,7 +596,9 @@ async fn resident_frame_body(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchRequest {
+    #[serde(default)]
     path: String,
+    bundle_cid: Option<String>,
     #[serde(default)]
     principal_id: Option<String>,
     #[serde(default)]
@@ -578,6 +631,45 @@ const AGENT_LAUNCH_UNCHECKED: &str =
 #[derive(Clone, Copy)]
 pub struct AgentsOnly(pub bool);
 
+/// The managed shell carries the child's device id until the grant identifies
+/// the person. Standalone shells can also belong to a guest or a frame.
+pub(crate) fn check_unbound_launch(
+    home: Option<&std::path::Path>,
+    guest_message: &str,
+) -> Result<(), (StatusCode, String)> {
+    let Ok(owner) = crate::enclave::bridge::CALLER.try_with(|(_, shell, _)| shell.owner.clone())
+    else {
+        return Ok(());
+    };
+    if let Some(home) = home {
+        let auth = super::gateway::home_launch_auth_data_dir(home);
+        if !crate::host_trust::hosts_visitors(&auth) {
+            return Ok(());
+        }
+        if auth != home {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Managed launches require a signed Home grant.".into(),
+            ));
+        }
+        if let Some(owner) = owner {
+            if elastos_identity::store::load_optional_existing_did(home)
+                .is_ok_and(|did| did.as_deref() == Some(owner.as_str()))
+                || matches!(BridgePrincipal::foreign_id(home, &owner), Ok(false))
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err((StatusCode::FORBIDDEN, guest_message.into()))
+}
+
+/// A refusal whose own sentence Home shows in the app's window.
+fn told_to_the_person(refusal: &crate::bundle_admission::BundleRefusal) -> (StatusCode, String) {
+    let told = serde_json::json!({"code": refusal.code(), "error": refusal.advice()});
+    (StatusCode::FORBIDDEN, told.to_string())
+}
+
 pub async fn launch_capsule(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(audit_log): Extension<Arc<AuditLog>>,
@@ -596,6 +688,70 @@ pub async fn launch_capsule(
     let path = std::path::Path::new(&req.path);
     reject_raw_launch_principal_id(req.principal_id.as_deref())?;
     let agents_only = agents_only.is_some_and(|Extension(AgentsOnly(enabled))| enabled);
+    if let Some(cid) = req.bundle_cid {
+        if agents_only || req.agent_id.is_some() || !req.path.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Expected only an app bundle and grant.".into(),
+            ));
+        }
+        let dir = data_dir
+            .as_deref()
+            .ok_or((StatusCode::FORBIDDEN, "Home is unavailable.".to_owned()))?;
+        let (principal, _) =
+            principal_from_capsule_name(Some(dir), &format!("bundle:{cid}"), req.launch_grant)?;
+        // A visitor's files end with the visit. This start has no such storage.
+        if principal
+            .as_ref()
+            .is_some_and(|person| person.visitor(dir).unwrap_or(true))
+        {
+            return Err(told_to_the_person(
+                &crate::bundle_admission::BundleRefusal::ClosedToVisitors,
+            ));
+        }
+        if principal.is_none()
+            || !crate::app_install::list_installed_apps(dir)
+                .is_ok_and(|apps| apps.iter().any(|app| app.active_cid == cid))
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Select an active app in Home.".into(),
+            ));
+        }
+        let (handle, signer) = runtime
+            .start_resident_by_bundle(dir, &cid, principal)
+            .await
+            .map_err(|error| {
+                use crate::bundle_admission::BundleRefusal;
+                let mut cause = &error;
+                while let BundleRefusal::Requirement { refusal, .. } = cause {
+                    cause = refusal;
+                }
+                match cause {
+                BundleRefusal::Revoked { reason, .. } => (StatusCode::FORBIDDEN, serde_json::json!({
+                    "code":"bundle_revoked", "error": format!("Revoked by publisher: {reason}")
+                }).to_string()),
+                BundleRefusal::PublisherChanged(_) => told_to_the_person(cause),
+                _ => (StatusCode::BAD_REQUEST, error.code().to_owned()),
+            }
+            })?;
+        audit_log.capsule_launch(
+            &handle.id.0,
+            &handle.manifest.name,
+            Some(&cid),
+            TrustLevel::Untrusted,
+            Some(&signer.signer_did),
+        );
+        return Ok(Json(LaunchResponse {
+            id: handle.id.0.clone(),
+            name: handle.manifest.name,
+            status: crate::runtime::CAPSULE_STARTING.into(),
+            session_id: handle.id.0,
+        }));
+    }
+    if req.path.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Missing capsule path.".into()));
+    }
     let (launcher, admission, grant_name, document_uri, agent_audit) = match req.agent_id.as_deref()
     {
         None => {
@@ -641,7 +797,7 @@ pub async fn launch_capsule(
             let walked = crate::agent_admission::walk_launch(path)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-            crate::agent_admission::close_walked_launch(data_dir, &walked)
+            let members = crate::agent_admission::close_walked_launch(data_dir, &walked)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
             #[cfg(any(not(unix), elastos_unsupported_os_check))]
             if !walked.manifest.requires.is_empty()
@@ -653,12 +809,15 @@ pub async fn launch_capsule(
             let host_cid = walked.bundle_cid.clone();
             let (launcher, launch_id, expires_at) =
                 agent_launch_grant(data_dir, &walked.manifest.name, agent_id, req.launch_grant)?;
-            let admission = admit_agent_launch(
+            let mut admission = admit_agent_launch(
                 Some(data_dir),
                 walked,
                 Some(launcher.principal_str()),
                 agent_id,
             )?;
+            #[cfg(any(not(unix), elastos_unsupported_os_check))]
+            let members = Vec::new();
+            admission.members = members;
             let audit = (
                 agent_id.to_string(),
                 launcher.principal_str().to_string(),
@@ -674,8 +833,23 @@ pub async fn launch_capsule(
     {
         return Err((StatusCode::BAD_REQUEST, "invalid launch selector".into()));
     }
+    if launcher.is_none() {
+        check_unbound_launch(
+            data_dir.as_deref(),
+            "Guest launches require a signed Home grant.",
+        )?;
+    }
+    if let (Some(p), Some(home)) = (&launcher, &data_dir) {
+        let denied = |e: anyhow::Error| (StatusCode::FORBIDDEN, e.to_string());
+        if p.visitor(home).map_err(denied)? {
+            crate::enclave::bridge::Guest::start(runtime.enclaves.get(), home, p)
+                .await
+                .map_err(denied)?;
+        }
+    }
     if document_uri.is_none() && grant_name.as_deref() == Some("documents") {
-        let Some(launcher) = launcher.as_ref() else {
+        let guest = crate::enclave::bridge::current();
+        let Some(launcher) = launcher.as_ref().filter(|_| guest.is_none()) else {
             return Err((
                 StatusCode::BAD_REQUEST,
                 crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
@@ -722,6 +896,7 @@ pub async fn launch_capsule(
                     },
                 )
                 .await
+                .map_err(LaunchError::Other)
         }
         None => {
             runtime
@@ -786,14 +961,119 @@ pub async fn launch_capsule(
                 session_id: handle.id.0,
             }))
         }
-        Err(elastos_common::ElastosError::InvalidManifest(message))
+        Err(LaunchError::Other(elastos_common::ElastosError::InvalidManifest(message)))
             if message == crate::runtime::Runtime::AGENT_STOPPING
                 || message == crate::runtime::Runtime::AGENT_ALREADY_RUNNING
                 || message == crate::resource_bridge::PLAN_WAIT_FULL =>
         {
             Err((StatusCode::CONFLICT, message))
         }
-        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
+        Err(e) => {
+            if let Some(refusal) = launch_access_http_refusal(&e) {
+                return Err(refusal);
+            }
+            Err((StatusCode::BAD_REQUEST, e.to_string()))
+        }
+    }
+}
+
+fn launch_access_http_refusal(err: &LaunchError) -> Option<(StatusCode, String)> {
+    let LaunchError::Access(denial) = err else {
+        return None;
+    };
+    let status = if crate::runtime::access_check_unavailable(denial) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    Some((status, format!("{}: {denial}", denial.code())))
+}
+
+fn resident_launch_refusal(err: crate::bundle_admission::BundleRefusal) -> (StatusCode, String) {
+    match err {
+        crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
+            (StatusCode::FORBIDDEN, "resident_name_reserved".into())
+        }
+        crate::bundle_admission::BundleRefusal::NotActiveVersion => {
+            (StatusCode::FORBIDDEN, err.to_string())
+        }
+        crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
+            (StatusCode::BAD_REQUEST, "cid_mismatch".into())
+        }
+        crate::bundle_admission::BundleRefusal::AccessDenied(_) => {
+            (StatusCode::FORBIDDEN, err.to_string())
+        }
+        crate::bundle_admission::BundleRefusal::AccessUnavailable(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
+        }
+        err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
+    }
+}
+
+#[cfg(test)]
+mod access_http_refusal_tests {
+    use super::*;
+    use crate::access_gate::AccessDenial;
+    use crate::runtime::{bundle_access_refusal, elastos_access_error};
+    use elastos_common::ElastosError;
+
+    #[test]
+    fn launch_and_resident_map_paid_refusals_to_403_and_503() {
+        use AccessDenial::*;
+        use StatusCode as Http;
+        for (denial, status) in [
+            (PrincipalRequired, Http::FORBIDDEN),
+            (NoVerifiedWallet, Http::FORBIDDEN),
+            (OwnershipDenied, Http::FORBIDDEN),
+            (NotConfigured, Http::SERVICE_UNAVAILABLE),
+            (
+                UnsupportedChain("base-mainnet".into()),
+                Http::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Unavailable("node A: busy 🔄".into()),
+                Http::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let text = denial.to_string();
+            let code = if status == Http::FORBIDDEN {
+                "access_denied"
+            } else {
+                "access_unavailable"
+            };
+            let err = LaunchError::Access(denial.clone());
+            assert_eq!(
+                launch_access_http_refusal(&err),
+                Some((status, format!("{}: {text}", denial.code())))
+            );
+            let answer = launch_access_http_refusal(&err).unwrap().1;
+            assert_eq!(AccessDenial::code_of(&answer), Some(denial.code()));
+            assert_eq!(AccessDenial::code_of(&text), None);
+            let common = elastos_access_error(denial.clone());
+            assert_eq!(err.to_string(), common.to_string());
+            assert!(match common {
+                ElastosError::PermissionDenied(msg) => status == Http::FORBIDDEN && msg == text,
+                ElastosError::Compute(msg) => status == Http::SERVICE_UNAVAILABLE && msg == text,
+                _ => false,
+            });
+            let refusal = bundle_access_refusal(denial);
+            assert_eq!(refusal.code(), code);
+            assert_eq!(
+                resident_launch_refusal(refusal),
+                (status, format!("{code}: {text}"))
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_compute_error_is_not_a_paid_refusal() {
+        for error in [
+            ElastosError::Compute("busy".into()),
+            ElastosError::Compute(AccessDenial::Unavailable("other task".into()).to_string()),
+            ElastosError::PermissionDenied(AccessDenial::OwnershipDenied.to_string()),
+        ] {
+            assert_eq!(launch_access_http_refusal(&LaunchError::Other(error)), None);
+        }
     }
 }
 
@@ -1049,7 +1329,8 @@ pub async fn stop_capsule(
                 info.name,
                 info.status,
                 info.session_id,
-                info.cause,
+                (info.cause, info.wipe_failed),
+                info.bundle_cid,
                 runtime.plan_stop_decision(&id, info.ended_at.is_some()),
             )
         }
@@ -1071,6 +1352,7 @@ pub async fn stop_capsule(
                         "stopped".to_string()
                     },
                     id,
+                    (None, false),
                     None,
                     decision,
                 )
@@ -1135,15 +1417,20 @@ fn capsule_stop_response(
     name: String,
     status_text: String,
     session_id: String,
-    cause: Option<String>,
+    // Why it ended, and whether a guest's files are still there.
+    (cause, wipe_failed): (Option<String>, bool),
+    bundle_cid: Option<String>,
     decision: crate::runtime::PlanStopDecision,
 ) -> axum::response::Response {
     let status = if decision.stopping {
         StatusCode::ACCEPTED
+    } else if wipe_failed {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
     };
     let answer = CapsuleInfoResponse {
+        bundle_cid,
         id: body_id,
         name,
         status: if decision.stopping {
@@ -1475,15 +1762,7 @@ pub async fn resident_launch(
     let (handle, accepted) = runtime
         .start_resident_by_bundle(&data_dir, &req.cid, Some(principal))
         .await
-        .map_err(|err| match err {
-            crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
-                (StatusCode::FORBIDDEN, "resident_name_reserved".into())
-            }
-            crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
-                (StatusCode::BAD_REQUEST, "cid_mismatch".into())
-            }
-            err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
-        })?;
+        .map_err(resident_launch_refusal)?;
     audit_log.emit(AuditEvent::CapsuleLaunch {
         timestamp: SecureTimestamp::now(),
         capsule_id: handle.id.0.clone(),
@@ -1536,6 +1815,11 @@ pub async fn open_launch(
     ))?;
     let person = super::gateway::require_internal_shell_content_open_context(&data_dir, &headers)
         .map_err(|err| (StatusCode::UNAUTHORIZED, err.to_string()))?;
+    let guest = BridgePrincipal::visitor_id(&data_dir, person.principal_id())
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    if guest {
+        return Err((StatusCode::FORBIDDEN, "Guests cannot open pages.".into()));
+    }
     match runtime
         .open_for_page(&data_dir, &req.cid, person.principal_id())
         .await
@@ -1723,6 +2007,7 @@ pub(crate) mod tests {
         let guest = "person:guest";
         let resolve = |app| resident_app_id(&runtime, app, guest);
         let entry = |id: &str, principal: &str, status: &str| crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: id.into(),
             name: "people".into(),
             status: status.into(),
@@ -1731,6 +2016,8 @@ pub(crate) mod tests {
             session_id: id.into(),
             principal: Some(principal.into()),
             cause: None,
+            authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         };
         for row in [
@@ -1778,6 +2065,7 @@ pub(crate) mod tests {
             .unwrap();
         let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
         let entry = |id: &str, principal: &str| crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: id.into(),
             name: "documents".into(),
             status: "running".into(),
@@ -1786,6 +2074,8 @@ pub(crate) mod tests {
             session_id: id.into(),
             principal: Some(principal.into()),
             cause: None,
+            authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         };
         runtime
@@ -2153,6 +2443,7 @@ pub(crate) mod tests {
                     Extension(Some(dir.path().to_path_buf())),
                     None,
                     Json(LaunchRequest {
+                        bundle_cid: None,
                         path: capsule_dir.to_str().unwrap().to_string(),
                         principal_id: None,
                         launch_grant: Some(grant),
@@ -2261,6 +2552,7 @@ pub(crate) mod tests {
             Extension(Some(temp.path().to_path_buf())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -2298,6 +2590,7 @@ pub(crate) mod tests {
             Extension(None::<std::path::PathBuf>),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
@@ -2356,6 +2649,7 @@ pub(crate) mod tests {
             Extension(None::<std::path::PathBuf>),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
@@ -2407,6 +2701,7 @@ pub(crate) mod tests {
             Extension(None::<std::path::PathBuf>),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: None,
@@ -3457,7 +3752,7 @@ pub(crate) mod tests {
             use elastos_runtime::session::Session;
             let state = self.capability_state();
             let shell = Extension(Session::new_shell("shell-vm".to_string()));
-            let body = list_pending(State(state), shell).await;
+            let body = list_pending(State(state), shell, None).await;
             serde_json::to_value(body.0).unwrap()["requests"]
                 .as_array()
                 .expect("the pending view is an array")
@@ -3547,6 +3842,7 @@ pub(crate) mod tests {
                     Extension(data_dir),
                     None,
                     Json(LaunchRequest {
+                        bundle_cid: None,
                         path,
                         principal_id: None,
                         launch_grant: Some(grant),
@@ -4372,6 +4668,7 @@ pub(crate) mod tests {
             Extension(Some(home.data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -5206,6 +5503,7 @@ pub(crate) mod tests {
 
         for (end, outcome) in [(&end_a, peer.as_str()), (&end_b, "completed")] {
             assert_eq!(end.status, "failed", "{end:?}");
+            assert!(!end.authority_settled);
             let cause = end.cause.clone().expect("an end records its cause");
             assert!(cause.contains(outcome), "{cause}");
             assert!(
@@ -8554,6 +8852,7 @@ pub(crate) mod tests {
             Extension(Some(data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: forged_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -8609,6 +8908,7 @@ pub(crate) mod tests {
             Extension(Some(home.data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: home.capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant),
@@ -8766,6 +9066,7 @@ pub(crate) mod tests {
                 Extension(Some(data_dir.clone())),
                 None,
                 Json(LaunchRequest {
+                    bundle_cid: None,
                     path: folder.to_string_lossy().into_owned(),
                     principal_id: None,
                     launch_grant: Some(grant.clone()),
@@ -9072,6 +9373,7 @@ pub(crate) mod tests {
                 Extension(Some(home.data_dir.clone())),
                 None,
                 Json(LaunchRequest {
+                    bundle_cid: None,
                     path: home.capsule_dir.to_string_lossy().into_owned(),
                     principal_id: None,
                     launch_grant: None,
@@ -9728,6 +10030,7 @@ pub(crate) mod tests {
         let planted = "planted-model-session";
         home.runtime
             .register_capsule(crate::runtime::RunningCapsuleInfo {
+                bundle_cid: None,
                 id: planted.to_string(),
                 name: "planted".to_string(),
                 status: "running".to_string(),
@@ -9736,6 +10039,8 @@ pub(crate) mod tests {
                 session_id: planted.to_string(),
                 principal: Some(agent.clone()),
                 cause: None,
+                authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -10684,6 +10989,7 @@ pub(crate) mod tests {
             store,
             pending,
             Some(dir.path().to_path_buf()),
+            None,
         );
         // A shell session gets past the router's auth. An empty body then
         // reaches the stop handler only when that route is mounted. An
@@ -10725,6 +11031,129 @@ pub(crate) mod tests {
                 "a build without agents ran the stop handler: {text}"
             );
         }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn gateway_sweeps_a_starting_plane_as_soon_as_coordinates_exist() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        use crate::api::agent_plane::{coords_path, publish_coords, watched_runtimes};
+        let home = ProbeLaunch::new(&["a"]).await;
+        let dir = &home.data_dir;
+        let cid = crate::stage_cmd::bundle_cid(&home.capsule_dir).unwrap();
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        let publish = || publish_coords(dir, &home.runtime, "http://127.0.0.1:1", "fixture");
+        // A failed atomic rename must leave the Home ready to try again.
+        std::fs::create_dir(coords_path(dir)).unwrap();
+        assert!(publish().is_err());
+        assert!(watched_runtimes(dir).is_empty());
+        std::fs::remove_dir(coords_path(dir)).unwrap();
+
+        // The coordinates are readable, but keep_plane has not yet taken ownership.
+        let starting = publish().unwrap();
+        assert!(coords_path(dir).is_file());
+        let id = home.launch(&home.agents[0]).await.unwrap().0.id;
+        home.wait_running(&id).await;
+        let stopped = gateway::record_home_revocations(dir, &[notice])
+            .await
+            .unwrap();
+        drop(starting);
+        assert!(watched_runtimes(dir).is_empty());
+        if stopped.is_empty() {
+            home.runtime.stop_capsule_by_id(&id).await.unwrap();
+        }
+        assert_eq!(stopped, [id.as_str()]);
+        let row = home.wait_ended(&id).await;
+        assert_eq!(row.cause.as_deref(), Some("revoked"));
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn gateway_sweeps_retiring_agents_even_when_home_is_unreachable() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        for unavailable in [false, true] {
+            let home = ProbeLaunch::new(&["a", "b"]).await;
+            let cid = crate::stage_cmd::bundle_cid(&home.capsule_dir).unwrap();
+            let publisher = crate::bundle_admission::tests::key(0x44);
+            let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+            let mut ids = Vec::new();
+            for agent in &home.agents {
+                let id = home.launch(agent).await.unwrap().0.id;
+                home.wait_running(&id).await;
+                ids.push(id);
+            }
+            ids.sort();
+            let dir = &home.data_dir;
+            crate::api::agent_plane::plant_retiring_runtime(dir, home.runtime.clone());
+            if unavailable {
+                std::fs::write(crate::runtime_control::home_runtime_coord_path(dir), "{}").unwrap();
+            }
+            let result = gateway::record_home_revocations(dir, &[notice]).await;
+            crate::api::agent_plane::release_idle_retiring(dir).await;
+            if unavailable {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), ids);
+            }
+            for id in ids {
+                let row = home.runtime.get_capsule(&id).await.unwrap();
+                assert!(row.ended_at.is_some());
+                assert_eq!(row.status, crate::runtime::CAPSULE_STOPPED);
+                assert_eq!(row.cause.as_deref(), Some("revoked"));
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn withdrawal_during_load_refuses_a_fast_agent_before_guest_entry() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        use futures_util::FutureExt;
+        let home = ProbeLaunch::new(&[]).await;
+        let fast = CRASH_COMPONENT.replace("unreachable", "(i32.const 0)");
+        let (dir, cid) = home.host_of("fast", &fast);
+        let agent = home.create_agent_for_host("fast", &cid);
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        let pause = home.runtime.arm_live_run_await("load");
+        let watcher = home.runtime.arm_watch_pause_for_test("sees-stop");
+        watcher.release.notify_one();
+        let withdraw = async {
+            pause.entered.notified().await;
+            crate::bundle_revocation::record_revocations(&home.data_dir, &[notice]).unwrap();
+            assert!(home.runtime.list_capsules().await.is_empty());
+            pause.release.notify_one();
+        };
+        let (start, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(home.launch_from(&dir, &agent), withdraw)
+        })
+        .await
+        .expect("refusal must settle under the launch turn");
+        let Err((status, text)) = start else {
+            panic!("the fast agent started")
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            text.contains("bundle_revoked") && text.contains(&cid),
+            "{text}"
+        );
+        assert!(
+            watcher.entered.notified().now_or_never().is_none(),
+            "the guest watcher ran"
+        );
+        let rows = home.runtime.list_capsules().await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].ended_at.is_some());
+        assert_eq!(rows[0].status, crate::runtime::CAPSULE_STOPPED);
+        assert_eq!(rows[0].cause.as_deref(), Some("revoked"));
+        assert!(!home.runtime.agent_live_run_held(&agent));
     }
 
     #[cfg(all(unix, not(elastos_unsupported_os_check)))]
@@ -11137,6 +11566,7 @@ pub(crate) mod tests {
             Extension(Some(std::path::PathBuf::from("unused-home"))),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: "unused".to_string(),
                 principal_id: None,
                 launch_grant: None,
@@ -11296,6 +11726,7 @@ pub(crate) mod tests {
             Extension(Some(std::path::PathBuf::from("unused-home"))),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: "unused".to_string(),
                 principal_id: None,
                 launch_grant: None,
@@ -11547,6 +11978,7 @@ pub(crate) mod tests {
             Extension(Some(home.data_dir.clone())),
             None,
             Json(LaunchRequest {
+                bundle_cid: None,
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
                 launch_grant: Some(grant.to_string()),
@@ -12181,6 +12613,7 @@ pub(crate) mod tests {
         let planted = format!("{}-planted", run.id);
         home.runtime
             .register_capsule(crate::runtime::RunningCapsuleInfo {
+                bundle_cid: None,
                 id: planted.clone(),
                 name: "planted".to_string(),
                 status: "running".to_string(),
@@ -12189,6 +12622,8 @@ pub(crate) mod tests {
                 session_id: planted.clone(),
                 principal: Some(agent.clone()),
                 cause: None,
+                authority_settled: false,
+                wipe_failed: false,
                 ended_at: None,
             })
             .await;
@@ -12407,7 +12842,8 @@ pub(crate) mod tests {
             "guest".to_string(),
             "failed".to_string(),
             "session".to_string(),
-            Some("failed: boom".to_string()),
+            (Some("failed: boom".to_string()), false),
+            None,
             crate::runtime::PlanStopDecision {
                 stopping: false,
                 unknown_steps: vec!["step-9".to_string()],
@@ -12424,6 +12860,7 @@ pub(crate) mod tests {
             "guest".to_string(),
             "running".to_string(),
             "session".to_string(),
+            (None, false),
             None,
             crate::runtime::PlanStopDecision {
                 stopping: false,
@@ -12439,7 +12876,8 @@ pub(crate) mod tests {
             "guest".to_string(),
             "failed".to_string(),
             "session".to_string(),
-            Some("failed: boom".to_string()),
+            (Some("failed: boom".to_string()), false),
+            None,
             crate::runtime::PlanStopDecision {
                 stopping: true,
                 unknown_steps: vec!["step-9".to_string()],

@@ -1282,6 +1282,37 @@ async fn a_memory_exhausted_guest_leaves_the_gateway_up() {
 }
 
 #[tokio::test]
+async fn gateway_revokes_stored_agents_on_live_and_retiring_planes() {
+    for retiring in [false, true] {
+        let home = Home::open();
+        let dir = home._temp.path().join("probe");
+        let cid = sign_probe(&dir);
+        let agent = home.create_agent("Revocable", &cid);
+        let plane = home.plane().await;
+        let runtime = plane.runtime();
+        let id = home.launch(&agent, &dir).await;
+        crate::bundle_start_tests::wait_capsule_running(&runtime, &id).await;
+        if retiring {
+            crate::api::agent_plane::retire_live_plane_for_test(&home.data)
+                .await
+                .unwrap();
+        }
+        let publisher = crate::bundle_admission::tests::key(0x44);
+        let notice = crate::bundle_start_tests::withdrawal(&publisher, &cid);
+        let result = super::super::record_home_revocations(&home.data, &[notice]).await;
+        let row = runtime.get_capsule(&id).await.unwrap();
+        let held = runtime.agent_live_run_held(&agent);
+        plane.shutdown().await;
+        crate::api::agent_plane::release_idle_retiring(&home.data).await;
+        assert_eq!(result.unwrap(), [id], "retiring={retiring}");
+        assert!(row.ended_at.is_some());
+        assert_eq!(row.status, crate::runtime::CAPSULE_STOPPED);
+        assert_eq!(row.cause.as_deref(), Some("revoked"));
+        assert!(!held);
+    }
+}
+
+#[tokio::test]
 async fn a_hung_guest_leaves_the_gateway_up() {
     let home = Home::open();
     let dir = home._temp.path().join("probe");
@@ -1646,6 +1677,7 @@ async fn http_status(url: &str) -> u16 {
 async fn a_stopped_plan_is_not_minted() {
     let home = Home::open();
     let flag = std::sync::Arc::new(crate::resource_bridge::ActivationStopFlag {
+        guest: None,
         requested: std::sync::atomic::AtomicBool::new(true),
         cancelled: std::sync::atomic::AtomicBool::new(false),
     });
@@ -2795,6 +2827,7 @@ async fn a_live_plane_does_not_hide_a_retiring_effect_or_stop() {
     .expect("effect hold");
     retiring
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: session.to_string(),
             name: "shadow".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -2803,6 +2836,8 @@ async fn a_live_plane_does_not_hide_a_retiring_effect_or_stop() {
             session_id: session.to_string(),
             principal: Some("agent-shadow".to_string()),
             cause: None,
+            authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -2995,6 +3030,7 @@ async fn a_pending_plan_stays_when_its_capsule_is_still_running() {
     let capsule = "capsule:still-running";
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: capsule.to_string(),
             name: "still".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -3003,6 +3039,8 @@ async fn a_pending_plan_stays_when_its_capsule_is_still_running() {
             session_id: "session:still".to_string(),
             principal: Some(home.owner.clone()),
             cause: None,
+            authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -5644,6 +5682,7 @@ async fn a_guest_malformed_stop_is_forbidden_and_names_no_id() {
 
 fn planted_capsule(id: &str, agent: &str, ended: bool) -> crate::runtime::RunningCapsuleInfo {
     crate::runtime::RunningCapsuleInfo {
+        bundle_cid: None,
         id: id.to_string(),
         name: HOST.to_string(),
         status: if ended {
@@ -5656,6 +5695,8 @@ fn planted_capsule(id: &str, agent: &str, ended: bool) -> crate::runtime::Runnin
         session_id: id.to_string(),
         principal: Some(agent.to_string()),
         cause: None,
+        authority_settled: ended,
+        wipe_failed: false,
         ended_at: ended.then(std::time::Instant::now),
     }
 }
@@ -6024,6 +6065,7 @@ async fn a_409_stop_answer_is_signed_failed_and_owed() {
     let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: "session-no-start".to_string(),
             name: "no start record".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -6032,6 +6074,8 @@ async fn a_409_stop_answer_is_signed_failed_and_owed() {
             session_id: "session-no-start".to_string(),
             principal: Some(agent.clone()),
             cause: None,
+            authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -6183,6 +6227,7 @@ async fn register_live(home: &Home, session: &str, agent: &str) {
     crate::api::agent_plane::plane_runtime(&home.data)
         .expect("plane")
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: session.to_string(),
             name: "planted".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -6191,6 +6236,8 @@ async fn register_live(home: &Home, session: &str, agent: &str) {
             session_id: session.to_string(),
             principal: Some(agent.to_string()),
             cause: None,
+            authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;
@@ -6344,6 +6391,7 @@ async fn a_stop_for_one_session_leaves_another_sessions_ask_waiting() {
     let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
     runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: "session-kept".to_string(),
             name: "kept".to_string(),
             status: crate::runtime::CAPSULE_RUNNING.to_string(),
@@ -6352,6 +6400,8 @@ async fn a_stop_for_one_session_leaves_another_sessions_ask_waiting() {
             session_id: "session-kept".to_string(),
             principal: Some(agent.clone()),
             cause: None,
+            authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;

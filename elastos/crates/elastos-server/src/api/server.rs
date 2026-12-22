@@ -323,7 +323,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(routes::community_status_router(
             provider_registry.clone(),
             session_registry.clone(),
-        ));
+        ))
+        .layer(Extension(runtime.clone()));
 
     // Attach endpoint — exchanges local secret for a session token.
     let attach_shells = handlers::attach::AttachShells::default();
@@ -361,7 +362,9 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .with_state(capability_state.clone());
 
     // Shell-only routes (require shell session)
-    let shell_routes = shell_capability_routes(api_state.clone(), capability_state.clone());
+    // The runtime names the app behind each pending request.
+    let shell_routes = shell_capability_routes(api_state.clone(), capability_state.clone())
+        .layer(Extension(runtime.clone()));
 
     // Orchestrator routes (shell-only — runtime coordination for attach flow)
     let orchestrator_state = handlers::orchestrator::OrchestratorState {
@@ -552,6 +555,14 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
             capsule_mgmt_routes.route("/api/capsules/stop-agent", post(routes::stop_agent_session));
     }
     let capsule_mgmt_routes = capsule_mgmt_routes
+        .route(
+            "/api/capsules/enforce-revocations",
+            post(routes::enforce_revocations),
+        )
+        .route(
+            "/api/capsules/stop-app",
+            post(routes::stop_app).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/api/capsules/:id", delete(routes::stop_capsule))
         .route("/api/launch/open", post(routes::open_launch))
         .route("/api/launch/resident", post(routes::resident_launch))
@@ -578,7 +589,8 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .layer(Extension(routes::AgentsOnly(false)));
 
     // One read of a resident's stored frame. The shell is the attach shell.
-    let frame_routes = resident_frame_routes(runtime, session_registry.clone(), attach_shells);
+    let frame_routes =
+        resident_frame_routes(runtime, session_registry.clone(), attach_shells.clone());
 
     // Combine all routes
     let mut app = Router::new()
@@ -594,6 +606,7 @@ pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(identity_routes)
         .merge(docs_routes)
         .merge(capsule_mgmt_routes)
+        .layer(Extension(attach_shells))
         .layer(cors.clone());
 
     app = attach_public_capsule_data(app, data_dir.as_deref());
@@ -731,6 +744,7 @@ pub(crate) mod tests {
         capability_store: Arc<elastos_runtime::capability::CapabilityStore>,
         pending_store: Arc<PendingRequestStore>,
         data_dir: Option<PathBuf>,
+        attach_secret: Option<String>,
     ) -> Router {
         build_test_router(TestRouterConfig {
             runtime,
@@ -740,6 +754,7 @@ pub(crate) mod tests {
             pending_store,
             local_apps_dir: data_dir.clone(),
             data_dir,
+            attach_secret,
             provider_registry: None,
         })
     }
@@ -753,6 +768,7 @@ pub(crate) mod tests {
         local_apps_dir: Option<PathBuf>,
         data_dir: Option<PathBuf>,
         provider_registry: Option<Arc<ProviderRegistry>>,
+        attach_secret: Option<String>,
     }
 
     fn build_test_router(config: TestRouterConfig) -> Router {
@@ -774,7 +790,7 @@ pub(crate) mod tests {
             tls_config: None,
             supervisor: None,
             ready_tx: None,
-            attach_secret: None,
+            attach_secret: config.attach_secret,
             host_helpers: Vec::new(),
             agents_only: false,
             listener: None,
@@ -1226,6 +1242,7 @@ pub(crate) mod tests {
             pending_store: pending,
             local_apps_dir: Some(home.path().to_path_buf()),
             data_dir: Some(public.path().to_path_buf()),
+            attach_secret: None,
             provider_registry: Some(Arc::new(ProviderRegistry::new())),
         });
         let response = app
@@ -1275,7 +1292,15 @@ pub(crate) mod tests {
             metrics,
         ));
         let pending = Arc::new(PendingRequestStore::new(audit));
-        let app = test_server(Arc::new(runtime), sessions, manager, store, pending, None);
+        let app = test_server(
+            Arc::new(runtime),
+            sessions,
+            manager,
+            store,
+            pending,
+            None,
+            None,
+        );
         let pending_route = "/api/capability/pending";
         // v2.0.2 removed the debug-build session route: in every build a request
         // falls to the fallback that the last merged group wraps in auth and

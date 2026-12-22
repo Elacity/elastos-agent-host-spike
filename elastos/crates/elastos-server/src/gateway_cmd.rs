@@ -4,6 +4,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use iroh::Watcher;
+
 use base64::Engine as _;
 use elastos_runtime::provider;
 
@@ -13,6 +15,59 @@ use crate::{
 };
 
 const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
+
+/// The host lock covers both the loopback receipt and its removal on exit.
+/// Clear a previous crash's receipt even when this start has no endpoint.
+async fn record_dev_mode_loopback_carrier(
+    data_dir: &Path,
+    carrier: Option<&crate::carrier::CarrierRuntimeService>,
+) -> Option<tempfile::TempPath> {
+    let path = data_dir.join("dev-carrier.json");
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(%error, "Could not clear the previous dev Carrier receipt");
+            return None;
+        }
+    }
+    if !crate::setup::source_home_dev_mode(data_dir) {
+        return None;
+    }
+    let endpoint = carrier?.endpoint()?;
+    let mut watcher = endpoint.watch_addr();
+    for _ in 0..40 {
+        match write_dev_carrier_receipt(&path, watcher.get()) {
+            Ok(Some(receipt)) => return Some(receipt),
+            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            Err(error) => {
+                tracing::warn!(%error, "Could not write the dev Carrier receipt");
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn write_dev_carrier_receipt(
+    path: &Path,
+    mut addr: iroh::EndpointAddr,
+) -> anyhow::Result<Option<tempfile::TempPath>> {
+    addr.addrs.retain(|transport| {
+        matches!(transport, iroh::TransportAddr::Ip(socket) if socket.ip().is_loopback())
+    });
+    if addr.addrs.is_empty() {
+        return Ok(None);
+    }
+    let ticket = serde_json::to_vec(&serde_json::json!({"topic":null, "endpoints":[addr]}))?;
+    let body = serde_json::json!({
+        "node_id": addr.id.to_string(),
+        "connect_ticket": data_encoding::BASE32_NOPAD.encode(&ticket).to_ascii_lowercase(),
+    });
+    let receipt = tempfile::TempPath::try_from_path(path)?;
+    crate::auth_state_files::write_secret_json_atomic(&receipt, &body)?;
+    Ok(Some(receipt))
+}
 
 pub struct GatewayControlPlane {
     pub provider_registry: Arc<provider::ProviderRegistry>,
@@ -142,6 +197,7 @@ where
         collaboration_context,
         mut collaboration_service,
     } = setup_control_plane().await?;
+    let _dev_receipt = record_dev_mode_loopback_carrier(&data_dir, carrier_service.as_ref()).await;
     let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
         crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
     });
@@ -362,17 +418,9 @@ where
             handles.push(handle);
         }
 
-        let shutdown = api::gateway::shutdown_signal()?;
-        let gateway_resp = supervisor_require_ok(
-            &sup,
-            supervisor::SupervisorRequest::StartGateway {
-                addr: bind_addr.clone(),
-                cache_dir: cache_dir.map(|p| p.to_string_lossy().to_string()),
-            },
-        )
-        .await?;
-        let effective_addr = gateway_resp.path.unwrap_or(bind_addr);
-        teardown = Some((sup, handles));
+        let (effective_addr, shutdown) =
+            start_public_gateway(&sup, &handles, bind_addr, cache_dir).await?;
+        teardown = Some((sup.clone(), handles));
 
         println!("Gateway: http://{}", effective_addr);
 
@@ -477,6 +525,33 @@ where
     .await;
     enclave::shutdown_host_enclaves(enclaves.as_ref());
     result
+}
+
+/// Own cleanup from the last capsule launch until the caller takes over the
+/// running gateway. A refused bind must release the tunnel's provider route.
+pub(crate) async fn start_public_gateway(
+    sup: &supervisor::Supervisor,
+    handles: &[String],
+    addr: String,
+    cache_dir: Option<PathBuf>,
+) -> anyhow::Result<(String, impl Future<Output = ()> + Send + 'static)> {
+    let start = async {
+        let shutdown = api::gateway::shutdown_signal()?;
+        let response = supervisor_require_ok(
+            sup,
+            supervisor::SupervisorRequest::StartGateway {
+                addr: addr.clone(),
+                cache_dir: cache_dir.map(|p| p.to_string_lossy().to_string()),
+            },
+        )
+        .await?;
+        Ok((response.path.unwrap_or(addr), shutdown))
+    }
+    .await;
+    if start.is_err() {
+        let _ = stop_public_gateway(sup, handles).await;
+    }
+    start
 }
 
 async fn wait_for_gateway_stop() -> anyhow::Result<()> {
@@ -752,6 +827,69 @@ mod tests {
     use tokio::sync::Mutex;
 
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_carrier_receipt_contains_only_loopback_routes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dev-carrier.json");
+        let id = iroh::SecretKey::from_bytes(&[42; 32]).public();
+        let other = iroh::EndpointAddr::new(id)
+            .with_ip_addr("10.0.0.1:4242".parse()?)
+            .with_ip_addr("192.0.2.1:4242".parse()?)
+            .with_relay_url("https://relay.example/".parse()?);
+        assert!(write_dev_carrier_receipt(&path, other.clone())?.is_none());
+        assert!(!path.exists());
+        let local = iroh::EndpointAddr::new(id)
+            .with_ip_addr("127.0.0.1:4242".parse()?)
+            .with_ip_addr("[::1]:4242".parse()?);
+        let receipt =
+            write_dev_carrier_receipt(&path, other.with_addrs(local.addrs.clone()))?.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(body["node_id"], id.to_string());
+        assert_eq!(
+            crate::carrier::decode_ticket_endpoints(body["connect_ticket"].as_str().unwrap()),
+            vec![local]
+        );
+        drop(receipt);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_carrier_receipt_replaces_links_with_a_private_file() -> anyhow::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dev-carrier.json");
+        let target = dir.path().join("other");
+        std::fs::write(&target, b"unchanged")?;
+        symlink(&target, &path)?;
+        let addr = iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[42; 32]).public())
+            .with_ip_addr("127.0.0.1:4242".parse()?);
+        let _previous = write_dev_carrier_receipt(&path, addr.clone())?.unwrap();
+        assert_eq!(std::fs::read(target)?, b"unchanged");
+        let metadata = path.symlink_metadata()?;
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let old = dir.path().join("previous");
+        std::fs::hard_link(&path, &old)?;
+        let original = std::fs::read(&old)?;
+        let _current =
+            write_dev_carrier_receipt(&path, addr.with_ip_addr("[::1]:4243".parse()?))?.unwrap();
+        assert_eq!(std::fs::read(old)?, original);
+        assert_ne!(std::fs::read(path)?, original);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_discards_stale_dev_carrier_receipt_without_an_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipt = dir.path().join("dev-carrier.json");
+        std::fs::write(&receipt, b"stale").unwrap();
+        let _receipt = record_dev_mode_loopback_carrier(dir.path(), None).await;
+        assert!(!receipt.exists());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

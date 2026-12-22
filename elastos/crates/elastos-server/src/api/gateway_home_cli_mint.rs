@@ -51,6 +51,7 @@ const CLAIM_RESULT_SCHEMA: &str = "elastos.home.cli-mint.claim.result/v1";
 const CANCEL_RESULT_SCHEMA: &str = "elastos.home.cli-mint.cancel.result/v1";
 const WAITING_RESULT_SCHEMA: &str = "elastos.home.cli-mint.waiting.result/v1";
 const OPERATION: &str = "home-cli.export-grant";
+const APP_OPERATION: &str = "home-cli.app-change";
 const REQUEST_TTL_SECS: u64 = 120;
 /// Exported grant lifetime, measured from the signature.
 const EXPORT_TTL_SECS: u64 = 5 * 60;
@@ -112,6 +113,74 @@ struct MintTable {
 pub(super) struct RequestBody {
     schema: String,
     requester_secret: String,
+    /// Ask for this one change only, not for the general terminal grant.
+    #[serde(default)]
+    change: Option<AppChange>,
+}
+
+/// One change to Home's apps. Its grant works for exactly this request, and
+/// for nothing else a terminal grant can do.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AppChange {
+    Install {
+        cid: String,
+        /// The list of installed apps this is approved for. Any change to it
+        /// ends the approval, so it works once.
+        number: u64,
+    },
+    Remove {
+        publisher_did: String,
+        app_name: String,
+        /// The one installation this is approved for.
+        install_number: u64,
+    },
+}
+
+impl AppChange {
+    fn resource(&self) -> anyhow::Result<String> {
+        let digest = Sha256::digest(serde_json::to_vec(self)?);
+        Ok(format!("app-change:{}", hex::encode(digest)))
+    }
+
+    /// What the owner reads before approving. Home says it, not the terminal.
+    fn summary(&self, data_dir: &Path) -> anyhow::Result<String> {
+        Ok(match self {
+            Self::Install { cid, .. } => {
+                let app = crate::app_install::staged_app(data_dir, cid)?;
+                format!("Install {} {}.", app.name, app.version)
+            }
+            Self::Remove {
+                publisher_did,
+                app_name,
+                ..
+            } => {
+                let mut name = app_name.escape_debug().to_string();
+                let apps = crate::app_install::list_installed_apps(data_dir)?;
+                if apps.iter().filter(|app| app.app_name == *app_name).count() > 1 {
+                    let key = crate::crypto::decode_did_key(publisher_did)?;
+                    let key = crate::publisher_key::fingerprint(&key);
+                    name.push_str(&format!(" from the publisher with the key {key}"));
+                }
+                format!("Remove {name} and keep its saved data.")
+            }
+        })
+    }
+
+    /// The owner on Home's own page, or a grant the owner approved for this.
+    pub(super) fn owner(
+        change: Option<&Self>,
+        data_dir: &Path,
+        headers: &HeaderMap,
+    ) -> anyhow::Result<HomeLaunchTokenContext> {
+        if gateway_home_token::from_terminal(headers) {
+            let change = change
+                .ok_or_else(|| anyhow::anyhow!(MISMATCH))?
+                .resource()?;
+            return gateway_home_token::require_app_change_grant(data_dir, headers, Some(&change));
+        }
+        home_admin_context(data_dir, headers)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -195,6 +264,8 @@ struct WaitingRequest {
     operation: String,
     expires_at: u64,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -220,16 +291,22 @@ struct MintRecord {
     state: String,
     #[serde(default)]
     pending_cancel: bool,
+    #[serde(default)]
+    change: Option<AppChange>,
+    #[serde(default)]
+    summary: Option<String>,
 }
 
 pub(super) async fn home_cli_mint_request(
+    State(state): State<GatewayState>,
     headers: HeaderMap,
     Json(input): Json<RequestBody>,
 ) -> Response {
     if !super::gateway_frontdoor::cli_mint_request_origin_allowed(&headers) {
         return mint_error(anyhow::anyhow!(REQUEST_ORIGIN_REFUSED));
     }
-    match create_request(input) {
+    let created = tokio::task::spawn_blocking(move || create_request(&state.data_dir, input));
+    match created.await.unwrap_or_else(|err| Err(err.into())) {
         Ok(body) => Json(body).into_response(),
         Err(err) => mint_error(err),
     }
@@ -302,11 +379,24 @@ pub(super) fn home_admin_context(
     Ok(context)
 }
 
-fn create_request(input: RequestBody) -> anyhow::Result<RequestResult> {
+fn create_request(data_dir: &Path, input: RequestBody) -> anyhow::Result<RequestResult> {
     if input.schema != REQUEST_SCHEMA {
         anyhow::bail!("unsupported cli mint request schema");
     }
     valid_secret(&input.requester_secret)?;
+    let change = input.change;
+    // Reading an app takes work, so a full table refuses before that.
+    if mint_table()?.records.len() >= CAPACITY {
+        let now = now_ts();
+        mint_table()?
+            .records
+            .retain(|_, record| now < record.expires_at);
+        if mint_table()?.records.len() >= CAPACITY {
+            anyhow::bail!(CAPACITY_ERROR);
+        }
+    }
+    let summary = change.as_ref().map(|change| change.summary(data_dir));
+    let summary = summary.transpose()?;
     let mut table = mint_table()?;
     let now = now_ts();
     table.records.retain(|_, record| now < record.expires_at);
@@ -318,7 +408,7 @@ fn create_request(input: RequestBody) -> anyhow::Result<RequestResult> {
         schema: RECORD_SCHEMA.to_string(),
         request_id: request_id.clone(),
         secret_sha256: hex::encode(Sha256::digest(input.requester_secret.as_bytes())),
-        operation: OPERATION.to_string(),
+        operation: operation_of(change.as_ref()).to_string(),
         created_at: now,
         expires_at: now.saturating_add(REQUEST_TTL_SECS),
         principal_id: None,
@@ -328,6 +418,8 @@ fn create_request(input: RequestBody) -> anyhow::Result<RequestResult> {
         ceremony_id: None,
         state: STATE_PENDING.to_string(),
         pending_cancel: false,
+        change,
+        summary,
     };
     let expires_at = record.expires_at;
     table.records.insert(request_id.clone(), record);
@@ -514,9 +606,14 @@ fn claim_request(
     let issued_at = signature_issued_at(data_dir);
     // The existing signer stays after the approved-state, secret, request-id,
     // and bound owner, session, proof, grant, and operation checks.
+    let projection = gateway_home_token::HomeLaunchContext::projection;
+    let launch = match &record.change {
+        Some(change) => projection(&change.resource()?, gateway_home_token::APP_CHANGE_ACTOR),
+        None => projection("home-launch", HOME_CLI_SHELL_ID),
+    };
     let grant = gateway_home_token::issue_home_launch_token_at(
         data_dir,
-        &gateway_home_token::HomeLaunchContext::projection("home-launch", HOME_CLI_SHELL_ID),
+        &launch,
         &context,
         issued_at,
         gateway_home_token::LaunchExpiry::Cap(issued_at.saturating_add(EXPORT_TTL_SECS)),
@@ -595,6 +692,7 @@ fn list_waiting(
             operation: record.operation.clone(),
             expires_at: record.expires_at,
             status: record.state.clone(),
+            summary: record.summary.clone(),
         })
         .collect();
     requests.sort_by(|left, right| left.request_id.cmp(&right.request_id));
@@ -633,7 +731,7 @@ fn bound_export_matches(
     data_dir: &Path,
     record: &MintRecord,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
-    if record.operation != OPERATION {
+    if record.operation != operation_of(record.change.as_ref()) {
         anyhow::bail!(MISMATCH);
     }
     let context = signing_context(data_dir, record)?;
@@ -796,7 +894,7 @@ fn load_record(table: &MintTable, request_id: &str, now: u64) -> anyhow::Result<
         .ok_or_else(|| anyhow::anyhow!(NOT_WAITING))?;
     if record.schema != RECORD_SCHEMA
         || record.request_id != request_id
-        || record.operation != OPERATION
+        || record.operation != operation_of(record.change.as_ref())
         || record.secret_sha256.len() != 64
         || record.expires_at <= record.created_at
         || !matches!(
@@ -834,7 +932,7 @@ fn reserve_claim(
     }
     refuse_wrong_secret(&input.requester_secret, &record)?;
     refuse_if_expired(&record, now)?;
-    if record.operation != OPERATION {
+    if record.operation != operation_of(record.change.as_ref()) {
         anyhow::bail!(MISMATCH);
     }
     refuse_unless_approved(&record)?;
@@ -869,7 +967,8 @@ fn commit_claim(expected: &MintRecord, secret: &str, nonce: u64) -> anyhow::Resu
     }
     refuse_wrong_secret(secret, &live)?;
     refuse_if_expired(&live, now_ts())?;
-    if live.operation != OPERATION || live.operation != expected.operation {
+    if live.operation != operation_of(live.change.as_ref()) || live.operation != expected.operation
+    {
         anyhow::bail!(MISMATCH);
     }
     refuse_unless_approved(&live)?;
@@ -1081,6 +1180,13 @@ fn mint_table() -> anyhow::Result<TableGuard> {
         *owner = Some(std::thread::current().id());
     }
     Ok(TableGuard { guard })
+}
+
+fn operation_of(change: Option<&AppChange>) -> &'static str {
+    match change {
+        Some(_) => APP_OPERATION,
+        None => OPERATION,
+    }
 }
 
 fn valid_request_id(value: &str) -> anyhow::Result<()> {
@@ -1308,6 +1414,7 @@ fn deadline_without_grant(
 
 async fn request_and_wait<F, Fut, W>(
     api_url: &str,
+    change: Option<&AppChange>,
     poll: Duration,
     http_timeout: Duration,
     notice: &mut W,
@@ -1331,10 +1438,17 @@ where
     let (status, body) = match post_mint(
         &client,
         &format!("{api_url}/api/home/cli-mint/request"),
-        serde_json::json!({
-            "schema": REQUEST_SCHEMA,
-            "requester_secret": secret,
-        }),
+        match change {
+            Some(change) => serde_json::json!({
+                "schema": REQUEST_SCHEMA,
+                "requester_secret": secret,
+                "change": change,
+            }),
+            None => serde_json::json!({
+                "schema": REQUEST_SCHEMA,
+                "requester_secret": secret,
+            }),
+        },
     )
     .await
     {
@@ -1437,9 +1551,29 @@ pub async fn request_and_wait_for_exported_home_cli_grant(
     api_url: &str,
 ) -> Result<String, CliMintWaitError> {
     let mut stderr = std::io::stderr();
-    request_and_wait(api_url, WAIT_POLL, CLIENT_TIMEOUT, &mut stderr, |_| async {
+    let none = |_| async {};
+    request_and_wait(api_url, None, WAIT_POLL, CLIENT_TIMEOUT, &mut stderr, none).await
+}
+
+/// A grant for one change to Home's apps, once the owner approved it.
+#[cfg(unix)]
+pub async fn request_app_change_grant(api_url: &str, change: &AppChange) -> anyhow::Result<String> {
+    let mut stderr = std::io::stderr();
+    let (change, none) = (Some(change), |_| async {});
+    let answer = request_and_wait(
+        api_url,
+        change,
+        WAIT_POLL,
+        CLIENT_TIMEOUT,
+        &mut stderr,
+        none,
+    );
+    answer.await.map_err(|error| match error.kind {
+        WaitKind::Cancelled | WaitKind::Refused => {
+            anyhow::anyhow!("This was not approved in Home. Nothing changed.")
+        }
+        _ => error.into(),
     })
-    .await
 }
 
 pub fn write_cli_launch_token_command(
@@ -1495,7 +1629,15 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let mut notice = Vec::new();
-    request_and_wait(api_url, poll, CLIENT_TIMEOUT, &mut notice, on_registered).await
+    request_and_wait(
+        api_url,
+        None,
+        poll,
+        CLIENT_TIMEOUT,
+        &mut notice,
+        on_registered,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1510,7 +1652,7 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    request_and_wait(api_url, poll, http_timeout, notice, on_registered).await
+    request_and_wait(api_url, None, poll, http_timeout, notice, on_registered).await
 }
 
 #[cfg(test)]

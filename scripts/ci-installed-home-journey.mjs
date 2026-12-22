@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { appendFileSync, existsSync, readFileSync, statfsSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { applyRunEventsPage, terminalOutputText } from "../capsules/assistant/browser/model-contract.js";
-import { assertJourneyEqual, observeModelRequests, publicJourneyFailure, recordJourneyFailure, showModelDetail } from "./ci-installed-home-failure.mjs";
+import { assertJourneyEqual, engineControlFailureLine, observeModelRequests, publicJourneyFailure, recordJourneyFailure, showModelDetail } from "./ci-installed-home-failure.mjs";
 import { promptUntilBoxObserved, stopInstalledModelRun } from "./ci-installed-home-model-stop.mjs";
 import { openAssistantFromMarketplace, openInstalledApp, openInstalledAssistant, readyInstalledDesktop, reopenInstalledAssistant, resizeInstalledHome, returnInstalledHome } from "./ci-installed-home-navigation.mjs";
 const require = createRequire(new URL("../elastos/tools/browser-playwright-engine/package.json", import.meta.url));
@@ -45,14 +45,23 @@ async function resourceAction(action) {
   const path = join(resourceControl, "request.json");
   writeFileSync(path + ".next", JSON.stringify({ id, action }), { flag: "wx", mode: 0o600 });
   renameSync(path + ".next", path);
+  // Repair engine_running waits 20 s; this reader waits 25 s, so the inner deadline stays shorter.
   const deadline = Date.now() + (action === "restart_get" ? 150000 : action === "idle_stopped" ? 100000 : 25000);
   while (Date.now() < deadline) {
     let response;
     try { response = JSON.parse(readFileSync(join(resourceControl, "response.json"), "utf8")); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
     if (response?.id === id) {
-      if (["engine_running", "engine_stopped"].includes(action)) assertJourneyEqual(`${action}_status`, response.status, "passed");
-      else assert.equal(response.status, "passed", "owned finite-resource stage passes");
+      if (["engine_running", "engine_stopped"].includes(action)) {
+        if (response.status !== "passed" && Object.hasOwn(response, "reason")) {
+          console.error(engineControlFailureLine(action, response.reason));
+        }
+        try { assertJourneyEqual(`${action}_status`, response.status, "passed"); }
+        catch (error) {
+          if (Object.hasOwn(response, "reason")) error.engineControlReason = response.reason;
+          throw error;
+        }
+      } else assert.equal(response.status, "passed", "owned finite-resource stage passes");
       return response;
     }
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -676,7 +685,7 @@ try {
   recordJourneyFailure(process.env.HOME, join(data, "journey-browser.private.log"), error);
   writeFileSync(join(evidence, "home-journey.json"), JSON.stringify({ results, disk, resource_turns: resourceTurns, ...(mode === "--model-repair" ? { model_repair: modelRepair } : {}), ...failure }, null, 2));
   await page?.screenshot({ path: join(evidence, "home-failure.png"), fullPage: true }).catch(() => {});
-  throw new Error(`Installed Home journey failed: stage=${failure.failure_stage} code=${failure.failure}${failure.failure_check ? ` check=${failure.failure_check}` : ""}${failure.failure_assertion ? ` assert=${failure.failure_assertion} observed=${JSON.stringify(failure.observed)} expected=${JSON.stringify(failure.expected)}` : ""}`);
+  throw new Error(`Installed Home journey failed: stage=${failure.failure_stage} code=${failure.failure}${failure.failure_check ? ` check=${failure.failure_check}` : ""}${failure.failure_assertion ? ` assert=${failure.failure_assertion} observed=${JSON.stringify(failure.observed)} expected=${JSON.stringify(failure.expected)}` : ""}${failure.engine_control_reason ? ` reason=${failure.engine_control_reason}` : ""}`);
 } finally {
   stopModelTimings?.();
   try { await closeBrowser(); }

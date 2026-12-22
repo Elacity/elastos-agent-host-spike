@@ -146,6 +146,8 @@ pub enum BundleRefusal {
     StartFailed(String),
     /// The admitted resident name belongs to a first-party or installed component.
     ResidentNameReserved,
+    /// This app is installed, and another of its versions is the active one.
+    NotActiveVersion,
     /// A requirement's name has a character outside letters, digits, `.`,
     /// `_` and `-`, or is `.` or `..`.
     RequirementNameInvalid(String),
@@ -155,8 +157,19 @@ pub enum BundleRefusal {
     /// The bundle staged under a pin is called something else than the
     /// requirement that pins it. The text is the name the bundle carries.
     RequirementMismatch(String),
+    /// The very same files are installed as another publisher's app.
+    InstalledFromAnotherPublisher,
+    /// The stored files of an app carry another publisher's signature. The text
+    /// is the key of the publisher the app is from.
+    PublisherChanged(String),
+    /// Installing runs the app once, and a paid app runs only for a holder.
+    PaidAppNotInstallable,
+    /// An installed app has no storage that ends with a visit.
+    ClosedToVisitors,
     /// An ask covers a whole scheme. The text is the ask's resource.
     AskTooWide(String),
+    /// An app asks for the saved data of another app. The text is the ask.
+    AsksForAnotherAppsData(String),
     /// A content manifest holds a field that passive content does not. The
     /// text is the field's key.
     ContentNotPassive(String),
@@ -192,9 +205,28 @@ pub enum BundleRefusal {
         name: String,
         refusal: Box<BundleRefusal>,
     },
+    /// The holder does not pass the paid-item check. The text is the denial.
+    AccessDenied(String),
+    /// The paid-item check could not run. The text is the denial.
+    AccessUnavailable(String),
 }
 
 impl BundleRefusal {
+    /// What the owner can do, in one place for Home's window, for Inbox and for
+    /// the terminal. `None` where only the code is known.
+    pub(crate) fn advice(&self) -> Option<String> {
+        match self {
+            BundleRefusal::Requirement { refusal, .. } => refusal.advice(),
+            BundleRefusal::InstalledFromAnotherPublisher => Some("These files are installed from another publisher. Remove that app first. Its saved data stays.".into()),
+            // Removing the app would not help: the other publisher's app has a
+            // folder of its own, and there the saved data looks lost.
+            BundleRefusal::PublisherChanged(key) => Some(format!("The files of this app now carry another publisher's signature. Get the app again from the publisher with the key {key}. Your saved data is still there.")),
+            BundleRefusal::PaidAppNotInstallable => Some("Home cannot install a paid app yet.".into()),
+            BundleRefusal::ClosedToVisitors => Some("Visitors cannot open installed apps on this Home.".into()),
+            _ => None,
+        }
+    }
+
     /// The fixed code of this refusal.
     pub fn code(&self) -> &'static str {
         match self {
@@ -216,10 +248,18 @@ impl BundleRefusal {
             BundleRefusal::NotAComponent(_) => "bundle_not_a_component",
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
             BundleRefusal::ResidentNameReserved => "resident_name_reserved",
+            BundleRefusal::NotActiveVersion => "bundle_not_active_version",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
             BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
             BundleRefusal::AskTooWide(_) => "bundle_ask_too_wide",
+            BundleRefusal::AsksForAnotherAppsData(_) => "bundle_asks_for_another_apps_data",
+            BundleRefusal::InstalledFromAnotherPublisher => {
+                "bundle_installed_from_another_publisher"
+            }
+            BundleRefusal::PublisherChanged(_) => "bundle_publisher_changed",
+            BundleRefusal::PaidAppNotInstallable => "bundle_paid_app_not_installable",
+            BundleRefusal::ClosedToVisitors => "bundle_closed_to_visitors",
             BundleRefusal::ContentNotPassive(_) => "bundle_content_not_passive",
             BundleRefusal::ContentRequiresInvalid(_) => "bundle_content_requires_invalid",
             BundleRefusal::ViewerCoreInvalid(_) => "bundle_viewer_core_invalid",
@@ -242,6 +282,8 @@ impl BundleRefusal {
             BundleRefusal::ClosureTooDeep => "bundle_closure_too_deep",
             BundleRefusal::ClosureTooMany => "bundle_closure_too_many",
             BundleRefusal::Requirement { refusal, .. } => refusal.code(),
+            BundleRefusal::AccessDenied(_) => "access_denied",
+            BundleRefusal::AccessUnavailable(_) => "access_unavailable",
         }
     }
 }
@@ -289,6 +331,9 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::NotAComponent(why) => write!(f, "{code}: {why}"),
             BundleRefusal::StartFailed(why) => write!(f, "{code}: {why}"),
             BundleRefusal::ResidentNameReserved => write!(f, "{code}"),
+            BundleRefusal::NotActiveVersion => {
+                write!(f, "{code}: Home has another version of this app installed")
+            }
             BundleRefusal::RequirementNameInvalid(name) => write!(f, "{code}: {name:?}"),
             BundleRefusal::RequirementUnpinned(name) => write!(f, "{code}: {name}"),
             BundleRefusal::RequirementMismatch(found) => {
@@ -296,6 +341,15 @@ impl fmt::Display for BundleRefusal {
                     f,
                     "{code}: the bundle staged under the pin is called {found:?}"
                 )
+            }
+            BundleRefusal::InstalledFromAnotherPublisher
+            | BundleRefusal::PublisherChanged(_)
+            | BundleRefusal::PaidAppNotInstallable
+            | BundleRefusal::ClosedToVisitors => {
+                write!(f, "{code}: {}", self.advice().unwrap_or_default())
+            }
+            BundleRefusal::AsksForAnotherAppsData(resource) => {
+                write!(f, "{code}: {resource:?} is not this app's own folder")
             }
             BundleRefusal::AskTooWide(resource) => {
                 write!(f, "{code}: the ask for {resource:?} covers a whole scheme")
@@ -351,6 +405,9 @@ impl fmt::Display for BundleRefusal {
             // The inner refusal's text begins with the code they share.
             BundleRefusal::Requirement { name, refusal } => {
                 write!(f, "{refusal} (requirement {name})")
+            }
+            BundleRefusal::AccessDenied(why) | BundleRefusal::AccessUnavailable(why) => {
+                write!(f, "{code}: {why}")
             }
         }
     }
@@ -482,6 +539,52 @@ pub struct AcceptedSignature {
     pub file: Vec<u8>,
 }
 
+/// Whether each stored bundle still carries the very signature it was admitted
+/// with. The caller holds the lock under which signatures are stored.
+#[cfg(unix)]
+pub(crate) fn check_stored_signatures(
+    data_dir: &Path,
+    admitted: &[(String, AcceptedSignature)],
+) -> Result<(), BundleRefusal> {
+    for (cid, signature) in admitted {
+        let id = cid
+            .parse()
+            .map_err(|_| BundleRefusal::CidFormInvalid(cid.clone()))?;
+        let mut stored = Vec::new();
+        std::fs::File::open(bundle_signature_path(data_dir, &id))
+            .and_then(|file| {
+                file.take(MAX_SIGNATURE_FILE_BYTES + 1)
+                    .read_to_end(&mut stored)
+            })
+            .map_err(|error| BundleRefusal::SignatureUnparsed(error.to_string()))?;
+        if stored == signature.file {
+            continue;
+        }
+        let now = serde_json::from_slice::<BundleSignatureFile>(&stored);
+        return Err(match now {
+            Ok(now) if now.signer_did != signature.signer_did => {
+                BundleRefusal::PublisherChanged(short_key(&signature.signer_did))
+            }
+            _ => BundleRefusal::SignatureUnparsed(
+                "the stored signature changed while the app was checked".into(),
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The key of a publisher as people compare it.
+pub(crate) fn short_key(publisher_did: &str) -> String {
+    let key = crate::crypto::decode_did_key(publisher_did);
+    key.map_or_else(
+        |_| "unknown".into(),
+        |key| crate::publisher_key::fingerprint(&key),
+    )
+}
+
+/// The CID and verified signer of each member, root first.
+pub(crate) type SignedMembers = Vec<(String, String)>;
+
 pub(crate) type BundleTrust<'a> = (&'a SignatureVerifier, &'a RevocationSet);
 
 pub(crate) fn store_revocations(data_dir: &Path) -> Result<RevocationSet, BundleRefusal> {
@@ -519,8 +622,9 @@ pub(crate) fn check_bundle_not_revoked(
 /// the fingerprint the person approved, and it never stands alone: the check
 /// accepts only when the key both decoded and verified the signature, and
 /// either this Home trusts that key or that key's fingerprint is the one on
-/// an approved row for that same DID. This is the one place in the server
-/// that asks whether a key is trusted.
+/// an approved row for that same DID. Whether a key is trusted is asked in
+/// `publisher_key_is_accepted`, which this check calls after the signature
+/// is verified. A catalog refresh uses that same function.
 ///
 /// The three ways the last steps fail — a key that does not decode, a
 /// signature that does not verify, and a key the Home does not trust — give
@@ -580,9 +684,8 @@ pub fn check_bundle_signature(
     record_work("signature check");
     let verified = crate::crypto::verify_digest_uncached(&key, &digest, &signature).is_ok();
     record_work("trust scan");
-    let trusted = verifier.trusts(&key);
-    let approved = signer_fingerprint_is_approved(verifier, &parsed.signer_did, &key);
-    if !(named_key && verified && (trusted || approved)) {
+    let accepted_key = publisher_key_is_accepted(verifier, &parsed.signer_did, &key);
+    if !(named_key && verified && accepted_key) {
         return Err(not_accepted(&computed));
     }
     Ok(AcceptedSignature {
@@ -602,8 +705,9 @@ static REFUSAL_KEY: LazyLock<VerifyingKey> =
 /// Every approved row is read. The fingerprint is the one `keys publisher`
 /// prints for `key`. The row's DID and that fingerprint both have to be the
 /// signer's, and the approval time has to be set. A weak key is not an
-/// approval.
-fn signer_fingerprint_is_approved(
+/// approval. Catalog refresh asks this before it reads from the publisher, so
+/// a base key alone does not update an app.
+pub(crate) fn signer_fingerprint_is_approved(
     verifier: &SignatureVerifier,
     signer_did: &str,
     key: &VerifyingKey,
@@ -617,6 +721,20 @@ fn signer_fingerprint_is_approved(
         approved |= same_publisher && same_fingerprint && has_approval_time;
     }
     approved && !key.is_weak()
+}
+
+/// Whether this Home accepts `key` for `signer_did`.
+///
+/// Trust is read, and every approved row is read. A weak key is not an
+/// approval. The signature check calls this after the signature is verified.
+pub(crate) fn publisher_key_is_accepted(
+    verifier: &SignatureVerifier,
+    signer_did: &str,
+    key: &VerifyingKey,
+) -> bool {
+    let trusted = verifier.trusts(key);
+    let approved = signer_fingerprint_is_approved(verifier, signer_did, key);
+    trusted || approved
 }
 
 /// The one refusal, and the one log line, for a signer that is not a
@@ -951,6 +1069,7 @@ pub(crate) async fn verify_release_artifact_closure_async(
         destination.unwrap_or(home),
     )
     .await
+    .map(|_| ())
 }
 
 /// A release folder is bound by its signed archive. A local slot must carry
@@ -996,6 +1115,7 @@ pub(crate) struct AdmittedFolder {
     pub(crate) cid: String,
     pub(crate) manifest: Vec<u8>,
     pub(crate) publisher: Option<String>,
+    pub(crate) members: SignedMembers,
 }
 
 /// Bind a root to its publisher and close requirements within the remaining
@@ -1041,7 +1161,7 @@ pub(crate) async fn admit_capsule(
                 .bundle
                 .entry(MANIFEST_FILE)
                 .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
-            close_release(
+            let members = close_release(
                 (&cid.to_string(), walked.bundle.manifest_name(), manifest),
                 (trust, &revocations),
                 budget_after(budget, &walked.report),
@@ -1055,6 +1175,7 @@ pub(crate) async fn admit_capsule(
                 cid: cid.to_string(),
                 manifest: manifest.to_vec(),
                 publisher: Some(signature.signer_did),
+                members,
             });
         }
     };
@@ -1187,7 +1308,7 @@ pub(crate) async fn admit_capsule(
             (manifest, walked.report)
         }
     };
-    close_release(
+    let members = close_release(
         (&record.bundle_cid, name, &manifest),
         (&trust, &store_revocations(data_dir)?),
         budget_after(budget, &report),
@@ -1201,6 +1322,7 @@ pub(crate) async fn admit_capsule(
         cid: record.bundle_cid.clone(),
         manifest,
         publisher: None,
+        members,
     })
 }
 
@@ -1214,7 +1336,7 @@ pub(crate) fn judge_release_closure(
     budget: Budget,
     store: &Path,
     release: RequirementRelease<'_>,
-) -> Result<(), BundleRefusal> {
+) -> Result<SignedMembers, BundleRefusal> {
     futures_lite::future::block_on(close_release(
         (root_pin, root_name, manifest),
         (trust, &store_revocations(store)?),
@@ -1245,6 +1367,7 @@ pub(crate) async fn admit_pinned_closure(
         store,
     )
     .await
+    .map(|_| ())
 }
 
 /// Check modular imports and provider offers before staging. Only providers
@@ -1602,7 +1725,7 @@ async fn close_release(
     release: RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
     destination: &Path,
-) -> Result<(), BundleRefusal> {
+) -> Result<SignedMembers, BundleRefusal> {
     let (root_pin, root_name, manifest) = root;
     // A release back-edge names the same archive pin as its root; it must
     // revisit the stored edges, not fetch and walk the root a second time.
@@ -1613,17 +1736,19 @@ async fn close_release(
         ),
         RequirementRelease::RecordsAbsent | RequirementRelease::UnpinnedRefused => None,
     };
-    let check_record = |row: &crate::capsule_record::AdmittedRow| {
+    let mut members = SignedMembers::new();
+    let check_record = |row: &crate::capsule_record::AdmittedRow, members: &mut SignedMembers| {
         if let RequirementRelease::Pins(pins) = release {
             let record = pins
                 .record(row)
                 .map_err(|e| release_refusal(row.name(), &e))?;
             check_bundle_not_revoked(revocations, &record.bundle_cid, &record.signer_did)?;
+            members.push((record.bundle_cid.clone(), record.signer_did.clone()));
         }
         Ok::<_, BundleRefusal>(())
     };
     if let Some(row) = &release_root {
-        check_record(row)?;
+        check_record(row, &mut members)?;
     }
     let root_pin = release_root
         .as_ref()
@@ -1633,6 +1758,7 @@ async fn close_release(
     let state = tokio::sync::Mutex::new((
         budget,
         crate::release_closure::Session::new(destination, fetch),
+        members,
     ));
     let state_ref = &state;
     judge_closure_async(
@@ -1645,7 +1771,7 @@ async fn close_release(
         },
         move |_, name, pin, closed| async move {
             let mut state = state_ref.lock().await;
-            let (budget, session) = &mut *state;
+            let (budget, session, members) = &mut *state;
             // A payload that differs from the signed archive is reported as a
             // byte mismatch. The record's bundle CID is compared after that,
             // so a folder whose files match and whose CID does not is still
@@ -1673,7 +1799,7 @@ async fn close_release(
                             recorded_folder_cid_matches(pins, destination, &row)?;
                         }
                     }
-                    check_record(&row)?;
+                    check_record(&row, members)?;
                     return requirement_pins(&manifest, release);
                 }
                 let walked = session
@@ -1697,6 +1823,7 @@ async fn close_release(
                     if std::fs::symlink_metadata(&signature).is_ok() {
                         let accepted = check_bundle_signature(&signature, &pin, trust)?;
                         check_bundle_not_revoked(revocations, pin, &accepted.signer_did)?;
+                        members.push((expected, accepted.signer_did));
                     }
                 }
                 if fetch.is_none() {
@@ -1704,7 +1831,7 @@ async fn close_release(
                         recorded_folder_cid_matches(pins, destination, &row)?;
                     }
                 }
-                check_record(&row)?;
+                check_record(&row, members)?;
                 (walked, release)
             } else {
                 let cid = LabCid::from_str(&pin)
@@ -1721,6 +1848,7 @@ async fn close_release(
                     check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
                 check_bundle_not_revoked(revocations, cid, &accepted.signer_did)?;
                 admit_module_record(&walked.bundle, &accepted.signer_did)?;
+                members.push((pin, accepted.signer_did));
                 // A store bundle is not a release member. An unpinned name
                 // inside it is refused even when the root has no records.
                 (walked, RequirementRelease::UnpinnedRefused)
@@ -1745,9 +1873,8 @@ async fn close_release(
         RequirementRelease::Pins(pins) => Some(pins),
         RequirementRelease::RecordsAbsent | RequirementRelease::UnpinnedRefused => None,
     };
-    let published = state
-        .into_inner()
-        .1
+    let (_, session, members) = state.into_inner();
+    let published = session
         .publish(pins)
         .map_err(|error| publish_refusal(root_name, &error))?;
     if let Some(pins) = pins {
@@ -1755,7 +1882,7 @@ async fn close_release(
             recorded_folder_cid_matches(pins, destination, row)?;
         }
     }
-    Ok(())
+    Ok(members)
 }
 
 fn publish_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
@@ -2051,14 +2178,13 @@ fn release_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
 /// [`admit_bundle_manifest`]; what starts has its asks as its ceiling, or an
 /// empty one.
 ///
-/// `access`, a paid item's policy, is not on it either: nothing yet checks
-/// that the holder owns the item before the entrypoint compiles, so a bundle
-/// that names one is refused by name until that check exists.
+/// `access` is a paid item's policy. It grants no resource authority. The start
+/// checks that the person holds the item before the entrypoint compiles.
 ///
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
 /// `asks` among them, but for its one requirement; and a page may not ask.
-pub const BUNDLE_MANIFEST_KEYS: [&str; 19] = [
+pub const BUNDLE_MANIFEST_KEYS: [&str; 20] = [
     // What it is called.
     "schema",
     "name",
@@ -2097,6 +2223,7 @@ pub const BUNDLE_MANIFEST_KEYS: [&str; 19] = [
     // manifest type's own rules for asks hold here as everywhere. A capsule
     // whose manifest has none is started sealed and can ask for nothing.
     "asks",
+    "access",
 ];
 
 /// Extra keys accepted only for a provider bundle.
@@ -2204,6 +2331,17 @@ pub fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Er
     serde_json::from_value(unpinned)
 }
 
+const APP_NAME_RULE: &str = "an app's name may hold only letters, digits, dots, dashes and \
+     underscores, starts with a letter or digit, and is at most 64 characters long";
+
+pub(crate) fn plain_app_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// Decide, from the walked bytes alone, whether a start by CID takes this
 /// bundle's manifest. The order: every key as written is on
 /// [`BUNDLE_MANIFEST_KEYS`] or the provider-only extension, before typed parsing; the
@@ -2260,6 +2398,10 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         ));
     }
     manifest.validate().map_err(invalid)?;
+    // Home puts an app's name into its own sentences, and people choose by it.
+    if manifest.role == CapsuleRole::App && !plain_app_name(&manifest.name) {
+        return Err(invalid(APP_NAME_RULE.into()));
+    }
     // An ask names something under its scheme. One that, read as the bridge
     // reads a pattern, covers two different names directly under the scheme
     // covers the scheme: that is no ceiling, and this start refuses it. (A
@@ -2339,6 +2481,9 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
             manifest.bus_contract
         )));
     };
+    if keys.contains_key("access") && (kind != BundleKind::Program || manifest.access.is_none()) {
+        return Err(BundleRefusal::ManifestFieldRefused("access".into()));
+    }
     let component = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
         invalid(format!(
             "entrypoint {:?} is not a file of the bundle",
@@ -2657,6 +2802,60 @@ pub(crate) mod tests {
         std::fs::write(folder.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
         std::fs::write(folder.path().join("demo.wasm"), b"demo").unwrap();
         folder
+    }
+
+    /// Home puts an app's name into its own sentences, so a name is one plain
+    /// word. Every app of the release keeps to it.
+    #[test]
+    fn an_apps_name_is_one_plain_word() {
+        let admit = |name: &str| {
+            let folder = ns1_folder(None, "elastos://demo/read");
+            let path = folder.path().join(MANIFEST_FILE);
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["name"] = name.into();
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            admit_bundle_manifest(
+                &walk_folder(folder.path(), BUNDLE_WALK_BUDGET)
+                    .unwrap()
+                    .bundle,
+            )
+        };
+        let longest = "a".repeat(64);
+        for name in ["a", "7up", "notes-app", "Notes.2_x", &longest] {
+            assert_eq!(admit(name).unwrap().manifest.name, name);
+        }
+        let too_long = "a".repeat(65);
+        for name in [
+            "-notes",
+            ".notes",
+            "_notes",
+            " notes",
+            "notes ",
+            "my notes",
+            "notes\n",
+            "notes/app",
+            "n\u{f6}tes",
+            "notes\" (publisher key 1111)",
+            &too_long,
+        ] {
+            let refused = admit(name).unwrap_err().to_string();
+            assert!(refused.contains(APP_NAME_RULE), "{name:?}: {refused}");
+        }
+        let capsules = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules");
+        let mut apps = 0;
+        for entry in std::fs::read_dir(capsules).unwrap() {
+            let Ok(bytes) = std::fs::read(entry.unwrap().path().join(MANIFEST_FILE)) else {
+                continue;
+            };
+            let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if manifest["role"] == "app" {
+                let name = manifest["name"].as_str().unwrap();
+                assert!(plain_app_name(name), "{name}");
+                apps += 1;
+            }
+        }
+        assert!(apps > 10, "only {apps} apps were read");
     }
 
     fn ns1_admit(provides: Option<&str>, ask: &str) -> Result<AdmittedBundle, BundleRefusal> {

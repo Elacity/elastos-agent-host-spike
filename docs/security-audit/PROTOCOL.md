@@ -1,8 +1,8 @@
 # Internal audit protocol
 
-Gemini Carbon (`gemini-carbon`), Codex (`codex`), Grok (`grok`) and DeepSeek (`deepseek`) each start from the same commit, tree and [scope](SCOPE.json). Each family records its own evidence before it sees another verdict. Use [the principles](../../PRINCIPLES.md) to identify the owner of each decision.
+Claude (`claude`), Codex (`codex`), DeepSeek (`deepseek`), Gemini (`gemini`), GLM (`glm`) and Grok (`grok`) may review. Those that take part each start from the same commit, tree and [scope](SCOPE.json). Each family records its own evidence before it sees another verdict. Use [the principles](../../PRINCIPLES.md) to identify the owner of each decision.
 
-In wave 1, check the code present on the selected tree. In wave 2, review each file list change and its effects across surfaces before updating the scope digest in `scope_tests`. The digest covers the compact JSON array of sorted path lists in the surface order below. Repeat affected checks after each fix. A missing path, untested required build or unresolved blocking finding means HOLD.
+In wave 1, check the code present on the selected tree. In wave 2, review each file list change and its effects across surfaces before updating `REVIEWED`, the scope digest in `audit_record.rs`. The digest covers the compact JSON array of sorted path lists in the surface order below. Repeat affected checks after each fix. A missing path, untested required build or unresolved blocking finding means HOLD.
 
 | Surface | Decision to verify |
 | --- | --- |
@@ -11,6 +11,9 @@ In wave 1, check the code present on the selected tree. In wave 2, review each f
 | embedded-loader | Verify the signed module and its dependencies before execution. Exercise the guest fixture. |
 | enclave-wipe | Check key custody, inheritance, memory protection and cleanup on each exit. |
 | paid-proof | Trace a grant and a refusal from the access request through the proof check to release of the protected content. |
+| sign-in-and-updates | Trace each way to sign in, each session and permission token, and each update from the request to the effect. Check that an ended session, a revoked permission and an unsigned release have none. |
+
+The program carries the digest of these file lists and refuses a record with other lists. No surface contains messages between Homes, and `outside` in the scope names every other trusted file that no surface covers, each under its reason. A review does not speak for either. A trusted file that stands in neither list is refused.
 
 ## Checklist for every family and surface
 
@@ -38,7 +41,7 @@ Two entries of `SECURITY.md` may stay open: a Low finding, and the Medium entry 
 
 Rate broad loss of control or key exposure Critical, a material unauthorized effect High, a constrained impact Medium and a minor issue Low. Fix every Critical and High finding. Fix every Medium finding that affects security or changed code. Only Low findings and non-security Medium findings in unchanged code qualify for `AcceptedFollowUp`. Each follow-up needs a human decision and a tracking issue. Record a passing regression test for each fix.
 
-All four families submit independent reports. A family that wrote a fix recuses itself from that surface and records the exclusion. At least two other families must each give the fix a PASS on the final tree. All four cover each surface without a fix author.
+Each family submits its own report. Its first line is `# SEC-AUD / <family>`, with the name that the record uses, and the report counts for that family only. A family judges a surface only when it wrote at most 10% of its product code and no fix for a finding of this review there. At least two such families must give each surface a PASS on the final tree. A family that wrote more may read the surface too; its PASS does not count. The record names every family that read a surface, with its share.
 
 ## The signed record
 
@@ -48,8 +51,9 @@ The record is one JSON file. `elastos security sign-review` refuses it when a fi
 | --- | --- |
 | `schema` | `elastos.security-audit.record/v1` |
 | `commit` | The reviewed commit, 40 lowercase hex digits. Every report names it. |
-| `surfaces` | The five surfaces: `name`, `files` (each `path` and `sha256`, exactly the files in [the scope](SCOPE.json)) and `fix_author_family` (`null`, or the family that wrote a fix there) |
-| `reviewers` | The four families: `family`, `model`, `verdict` (`PASS`), `authored_exclusion_confirmed` (`true`), `surfaces`, `report_path` and `report_sha256` |
+| `surfaces` | The six surfaces, without `outside`: `name` and `files` (each `path` and `sha256`, exactly the files in [the scope](SCOPE.json)) |
+| `reviewers` | Each family that took part, once: `family`, `model`, `verdict` (`PASS`), `read`, `report_path` and `report_sha256`. `read` has one row for each surface that the family read: `surface`, `written_percent` (its share of the product code, 0 to 100, rounded up) and `repaired` (whether it wrote a fix there) |
+| `declined` | Families that were asked and declined to review, or an empty list |
 | `findings` | Each finding: `id`, `severity`, `status` (`Fixed` or `AcceptedFollowUp`), `regression_test`, `tracking_issue`, `security` and `changed_code`. An entry that stays open in `SECURITY.md` uses its heading as `id`. |
 | `human_signoff` | `custodian_did`: the public key of the person who signs |
 

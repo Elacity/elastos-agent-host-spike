@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -103,21 +104,115 @@ pub(crate) async fn start_gateway_server_with_shutdown(
     on_ready: Option<fn(&str)>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    serve_gateway(
+        bind_direct_gateway(addr, on_ready, io::stderr()).await?,
+        provider_registry,
+        collaboration,
+        cache_dir,
+        data_dir,
+        on_ready,
+        shutdown,
+    )
+    .await
+}
+
+pub(crate) struct GatewayListeners {
+    pub(crate) addr: String,
+    listeners: Vec<TcpListener>,
+}
+
+// Another Home can claim the port between the browser probe and this bind.
+async fn bind_direct_gateway(
+    addr: &str,
+    on_ready: Option<fn(&str)>,
+    output: impl io::Write,
+) -> io::Result<GatewayListeners> {
+    bind_gateway(addr).await.inspect_err(|error| {
+        if on_ready.is_some() {
+            crate::update_controller::browser_home_port_hint(error, output);
+        }
+    })
+}
+
+fn ipv6_unavailable(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+    ) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::AddrNotAvailable
+}
+
+async fn bind_resolved(
+    addresses: &[SocketAddr],
+    mut bind: impl AsyncFnMut(SocketAddr) -> io::Result<TcpListener>,
+) -> io::Result<Vec<TcpListener>> {
+    // All contenders take the same first socket, even if DNS order differs.
+    // The set also removes repeated answers. Port zero keeps a single socket
+    // with an OS-selected port, as do numeric and ordinary non-loopback binds.
+    let loopbacks: BTreeSet<_> = addresses
+        .iter()
+        .copied()
+        .filter(|a| a.port() != 0 && a.ip().is_loopback())
+        .collect();
+    if loopbacks.len() < 2 {
+        return TcpListener::bind(addresses)
+            .await
+            .map(|listener| vec![listener]);
+    }
+    let mut listeners = Vec::new();
+    for address in loopbacks {
+        match bind(address).await {
+            Ok(listener) => listeners.push(listener),
+            // An IPv4-only host can still resolve ::1. Never skip a busy socket.
+            Err(error)
+                if address.is_ipv6() && !listeners.is_empty() && ipv6_unavailable(&error) => {}
+            Err(error) => return Err(error), // Drop every earlier socket together.
+        }
+    }
+    Ok(listeners)
+}
+
+pub(crate) async fn bind_gateway(addr: &str) -> io::Result<GatewayListeners> {
     #[cfg(windows)]
     Err::<(), _>(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "gateway child ownership and private local control are unsupported on Windows",
     ))?;
+    let addresses: Vec<_> = tokio::net::lookup_host(addr).await?.collect();
+    let listeners = bind_resolved(&addresses, TcpListener::bind)
+        .await
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AddrInUse {
+                crate::update_controller::port_in_use_error(addresses[0].port())
+            } else {
+                error
+            }
+        })?;
+    let addr = if addresses[0].port() == 0 {
+        listeners[0].local_addr()?.to_string()
+    } else {
+        addr.to_owned()
+    };
+    Ok(GatewayListeners { addr, listeners })
+}
+
+pub(crate) async fn serve_gateway(
+    GatewayListeners { addr, listeners }: GatewayListeners,
+    provider_registry: Option<Arc<ProviderRegistry>>,
+    collaboration: GatewayCollaborationContext,
+    cache_dir: PathBuf,
+    data_dir: PathBuf,
+    on_ready: Option<fn(&str)>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
     crate::agents::set_owner_demoted_hook(super::gateway_agents::schedule_demoted_owner_stop);
     crate::gateway_cmd::verify_auth_audit_after_prepare(&data_dir)?;
-    let listener = TcpListener::bind(addr).await?;
     let local_control_registry = provider_registry.clone();
     let agent_providers = provider_registry.clone();
-    let gateway_api_url = if addr.parse::<axum::http::uri::Authority>()?.port_u16() == Some(0) {
-        trusted_gateway_api_url(&listener.local_addr()?.to_string())?
-    } else {
-        trusted_gateway_api_url(addr)?
-    };
+    let gateway_api_url = trusted_gateway_api_url(&addr)?;
     super::gateway_frontdoor::GatewayFrontDoor::load(&data_dir, &gateway_api_url)?;
     let browser_internet = browser_internet_service(&collaboration);
     let state = GatewayState {
@@ -154,6 +249,7 @@ pub(crate) async fn start_gateway_server_with_shutdown(
             "[gateway] another live gateway owns this data directory; left its plans unchanged"
         );
     } else {
+        super::sweep_on_gateway_start(&data_dir);
         // A failed append is logged and the Home still starts. The next start
         // reads the chain again and settles whatever is still open.
         if let Err(error) =
@@ -230,7 +326,7 @@ pub(crate) async fn start_gateway_server_with_shutdown(
     let image_verification =
         crate::setup::start_browser_image_verification(&data_dir, &crate::setup::detect_platform());
     let managed_owner = crate::runtime_control::gateway_children::Owner::read(&data_dir).ok();
-    let advertised = advertised_gateway_urls(addr);
+    let advertised = advertised_gateway_urls(&addr);
     println!("ElastOS Gateway v{}", GATEWAY_VERSION);
     println!("  Bind:      http://{}", addr);
     if let Some(primary) = advertised.first() {
@@ -252,9 +348,14 @@ pub(crate) async fn start_gateway_server_with_shutdown(
     }
     let update_notice = super::gateway_update_notice::start(data_dir.clone());
     let connections = axum_server::Handle::new();
-    let server = axum_server::Server::<SocketAddr>::from_listener(listener)
-        .handle(connections.clone())
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>());
+    // One handle tracks every connection and gives all sockets the same drain
+    // deadline. A serve error drops the remaining accept loops together.
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    let server = futures_util::future::try_join_all(listeners.into_iter().map(|listener| {
+        axum_server::Server::<SocketAddr>::from_listener(listener)
+            .handle(connections.clone())
+            .serve(service.clone())
+    }));
     tokio::pin!(server);
     #[cfg(unix)]
     let idle = tokio::spawn(crate::home_key_custody::watch_sessions(data_dir.clone()));
@@ -322,12 +423,8 @@ fn trusted_gateway_api_url(addr: &str) -> anyhow::Result<String> {
         Ok(ip) if ip.is_unspecified() => "localhost".to_string(),
         _ => authority.host().to_string(),
     };
-    let authority = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    Ok(format!("http://{authority}"))
+    // Authority::host already includes the brackets of an IPv6 literal.
+    Ok(format!("http://{host}:{port}"))
 }
 
 pub(crate) fn advertised_gateway_urls(addr: &str) -> Vec<String> {
@@ -494,6 +591,205 @@ mod trusted_gateway_tests {
     fn unused_localhost_address() -> String {
         let listener = std::net::TcpListener::bind("localhost:0").unwrap();
         format!("localhost:{}", listener.local_addr().unwrap().port())
+    }
+
+    #[cfg(unix)]
+    fn assert_port_in_use(error: &anyhow::Error, port: u16) {
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("Port {port} is in use, perhaps by another Home on this computer. Stop that one, or start this one with another address.")
+        );
+    }
+
+    #[cfg(unix)]
+    async fn assert_home_health(address: SocketAddr) {
+        // Target one socket while sending the same Host header as the browser.
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .resolve("localhost", address)
+            .build()
+            .unwrap()
+            .get(format!("http://localhost:{}/healthz", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.remote_addr(), Some(address));
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unavailable_ipv6_loopback_keeps_ipv4_but_a_busy_one_refuses() {
+        let v4: SocketAddr = "127.0.0.1:8090".parse().unwrap();
+        let v6: SocketAddr = "[::1]:8090".parse().unwrap();
+        // Simulate a resolver that still lists ::1 on an IPv4-only machine.
+        // The IPv4 socket is real, with a test-local ephemeral port.
+        for code in [
+            libc::EADDRNOTAVAIL,
+            libc::EAFNOSUPPORT,
+            libc::EPROTONOSUPPORT,
+            libc::EADDRINUSE,
+            libc::EACCES,
+        ] {
+            let mut attempts = Vec::new();
+            let result = bind_resolved(&[v6, v4, v4], async |address| {
+                attempts.push(address);
+                if address == v6 {
+                    Err(io::Error::from_raw_os_error(code))
+                } else {
+                    TcpListener::bind("127.0.0.1:0").await
+                }
+            })
+            .await;
+            assert_eq!(attempts, [v4, v6]);
+            if matches!(code, libc::EADDRINUSE | libc::EACCES) {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+            } else {
+                let listeners = result.unwrap();
+                assert_eq!(listeners.len(), 1);
+                let address = listeners[0].local_addr().unwrap();
+                assert!(address.is_ipv4());
+                let root = tempfile::tempdir().unwrap();
+                let addr = format!("localhost:{}", address.port());
+                serve_gateway(
+                    GatewayListeners { addr, listeners },
+                    None,
+                    GatewayCollaborationContext::default(),
+                    root.path().join("cache"),
+                    root.path().to_owned(),
+                    None,
+                    assert_home_health(address),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn port_zero_uses_one_real_address_and_numeric_binds_stay_single() {
+        for name in ["localhost", "LOCALHOST", "LocalHost", "127.0.0.1"] {
+            let bound = bind_gateway(&format!("{name}:0")).await.unwrap();
+            assert_eq!(bound.listeners.len(), 1);
+            let address = bound.listeners[0].local_addr().unwrap();
+            assert_ne!(address.port(), 0);
+            assert_eq!(bound.addr, address.to_string());
+            assert_eq!(
+                trusted_gateway_api_url(&bound.addr).unwrap(),
+                format!("http://{address}")
+            );
+        }
+        let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("[::1]:{}", v4.local_addr().unwrap().port());
+        match bind_gateway(&addr).await {
+            Err(error) if ipv6_unavailable(&error) => {}
+            result => {
+                let bound = result.unwrap();
+                assert_eq!(bound.listeners.len(), 1);
+                assert_eq!(bound.addr, addr);
+                assert_eq!(
+                    trusted_gateway_api_url(&addr).unwrap(),
+                    format!("http://{addr}")
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_simultaneous_home_starts_have_one_winner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READY: AtomicUsize = AtomicUsize::new(0);
+
+        for round in 1..=20 {
+            let root = tempfile::tempdir().unwrap();
+            let addr = unused_localhost_address();
+            let port = addr.rsplit_once(':').unwrap().1.parse().unwrap();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let (stop, _) = tokio::sync::watch::channel(());
+            let mut starts = tokio::task::JoinSet::new();
+            for name in ["first", "second"] {
+                let addr = addr.clone();
+                let data = root.path().join(name);
+                std::fs::create_dir(&data).unwrap();
+                let barrier = barrier.clone();
+                let mut stopped = stop.subscribe();
+                starts.spawn(async move {
+                    barrier.wait().await;
+                    start_gateway_server_with_shutdown(
+                        &addr,
+                        None,
+                        GatewayCollaborationContext::default(),
+                        data.join("cache"),
+                        data,
+                        Some(|_| {
+                            READY.fetch_add(1, Ordering::SeqCst);
+                        }),
+                        async move {
+                            let _ = stopped.changed().await;
+                        },
+                    )
+                    .await
+                });
+            }
+            // Keep the winner running until the other start refuses. The 20 s
+            // join budget includes the server's 2 s connection drain.
+            let wait = Duration::from_secs(20);
+            let first = tokio::time::timeout(wait, starts.join_next()).await;
+            let _ = stop.send(());
+            let rest = tokio::time::timeout(wait, starts.join_all()).await.unwrap();
+            let refused = first.expect("neither start refused").unwrap().unwrap();
+            assert_port_in_use(&refused.unwrap_err(), port);
+            assert_eq!(rest.len(), 1);
+            rest.into_iter().next().unwrap().unwrap();
+            assert_eq!(READY.load(Ordering::SeqCst), round);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn occupied_loopback_refuses_home_and_releases_its_other_sockets() {
+        let addresses = tokio::net::lookup_host("localhost:0")
+            .await
+            .unwrap()
+            .filter(|a| a.ip().is_loopback())
+            .collect::<BTreeSet<_>>();
+        assert!(!addresses.is_empty());
+        for &held in &addresses {
+            let listener = match TcpListener::bind(held).await {
+                Err(error) if held.is_ipv6() && ipv6_unavailable(&error) => continue,
+                result => result.unwrap(),
+            };
+            let port = listener.local_addr().unwrap().port();
+            let root = tempfile::tempdir().unwrap();
+            let error = start_gateway_server_with_shutdown(
+                &format!("localhost:{port}"),
+                Some(Arc::new(ProviderRegistry::new())),
+                GatewayCollaborationContext::default(),
+                root.path().join("cache"),
+                root.path().to_owned(),
+                Some(unexpected_ready),
+                async {},
+            )
+            .await
+            .unwrap_err();
+            assert_port_in_use(&error, port);
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+            for &other in &addresses {
+                if other != held {
+                    match TcpListener::bind((other.ip(), port)).await {
+                        Err(error) if other.is_ipv6() && ipv6_unavailable(&error) => continue,
+                        result => drop(result.unwrap()),
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -753,6 +1049,17 @@ mod trusted_gateway_tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::OK);
+            // Exercise each socket directly. A request to the name alone can
+            // succeed even when one family has no router.
+            for address in tokio::net::lookup_host(&addr).await.unwrap() {
+                if address.is_ipv6() {
+                    if let Err(error) = TcpListener::bind((address.ip(), 0)).await {
+                        assert!(ipv6_unavailable(&error));
+                        continue;
+                    }
+                }
+                assert_home_health(address).await;
+            }
 
             // A late startup failure after binding must still leave the callback untouched.
             let owned_coords_path = crate::runtime_control::gateway_runtime_coord_path(&data);
@@ -885,6 +1192,28 @@ mod trusted_gateway_tests {
     }
     #[cfg(unix)]
     #[tokio::test]
+    async fn late_busy_bind_explains_the_fixed_port_only_for_browser_home() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = held.local_addr().unwrap();
+        let mut output = Vec::new();
+        for ready in [None, Some(unexpected_ready as fn(&str))] {
+            let Err(error) = bind_direct_gateway(&addr.to_string(), ready, &mut output).await
+            else {
+                panic!("the held port must refuse the direct bind");
+            };
+            assert_port_in_use(&error.into(), addr.port());
+            if ready.is_none() {
+                assert!(output.is_empty());
+            }
+        }
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "elastos home --browser uses port 8090. For another address, use elastos gateway --addr localhost:8091.\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn browser_home_ready_is_skipped_when_port_is_occupied() {
         let temp = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -898,6 +1227,7 @@ mod trusted_gateway_tests {
         )
         .await
         .unwrap_err();
+        assert_port_in_use(&error, listener.local_addr().unwrap().port());
         assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::AddrInUse

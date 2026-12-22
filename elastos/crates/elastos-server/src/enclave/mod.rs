@@ -1,5 +1,6 @@
 //! Foreign-user enclave primitives: validated slot IDs, errors, and locked RAM keys.
 
+pub(crate) mod bridge;
 pub mod key;
 pub mod manager;
 pub mod recovery;
@@ -11,6 +12,14 @@ pub use recovery::{recover_abandoned_enclaves, RecoverySummary};
 pub use store::{EnclaveRelPath, EnclaveStore};
 
 use std::{fmt, path::Path, sync::Arc};
+
+/// Serve pins the launch authority before serving requests. A managed child
+/// keeps its own storage but uses the gateway's trust decision.
+pub fn capture_launch_host_trust(data_dir: &Path) {
+    crate::host_trust::capture_at_startup(&crate::api::gateway::home_launch_auth_data_dir(
+        data_dir,
+    ));
+}
 
 /// The primary host owns this guard inside the lifetime of its host lock.
 pub struct HostEnclaves {
@@ -84,7 +93,11 @@ pub enum EnclaveError {
     InvalidPath,
     UnsupportedPlatform,
     WipeVerificationFailed,
-    MemoryLockFailed { detail: String },
+    /// The slot is removed, but the disk did not confirm it.
+    RemovalUnconfirmed,
+    MemoryLockFailed {
+        detail: String,
+    },
     KeyEntropyInvalid,
     UnsafeSlot(&'static str),
     NotFound,
@@ -100,6 +113,7 @@ impl fmt::Display for EnclaveError {
             Self::InvalidPath => f.write_str("enclave path refused: invalid relative path"),
             Self::UnsupportedPlatform => f.write_str("enclave refused: unsupported OS"),
             Self::WipeVerificationFailed => f.write_str("enclave wipe failed verification"),
+            Self::RemovalUnconfirmed => f.write_str("enclave removal is not confirmed on disk"),
             Self::MemoryLockFailed { detail } => write!(
                 f,
                 "enclave key is refused: mlock failed ({detail}); raise the process memory-lock limit (RLIMIT_MEMLOCK / ulimit -l / LimitMEMLOCK)"

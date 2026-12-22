@@ -1248,7 +1248,11 @@ fn internal_shell_launch_grant_principal<T>(
     )?;
     let selection = check(&required)?;
     Ok((
-        crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
+        crate::resource_bridge::BridgePrincipal::from_grant(
+            &required.grant,
+            required.context.session_id(),
+            required.context.grant_id(),
+        ),
         selection,
     ))
 }
@@ -1273,7 +1277,11 @@ pub(crate) fn require_internal_shell_agent_launch_grant(
         anyhow::bail!("agent launch grant binding mismatch");
     }
     Ok((
-        crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
+        crate::resource_bridge::BridgePrincipal::from_grant(
+            &required.grant,
+            required.context.session_id(),
+            required.context.grant_id(),
+        ),
         required.launch_id,
         required.expires_at,
     ))
@@ -1437,6 +1445,39 @@ pub(crate) fn require_home_page_or_cli_launch_context(
     Ok(context)
 }
 
+/// The actor of a terminal grant for one app change. No other route lists it,
+/// so this grant cannot open an app, lock Home or reach a wallet.
+pub(super) const APP_CHANGE_ACTOR: &str = "home-app-change";
+
+pub(super) fn from_terminal(headers: &HeaderMap) -> bool {
+    ["origin", "referer", "sec-fetch-site"]
+        .iter()
+        .all(|name| !headers.contains_key(*name))
+}
+
+/// A live terminal grant for an app change, still held by a Home owner.
+pub(super) fn require_app_change_grant(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    change: Option<&str>,
+) -> anyhow::Result<HomeLaunchTokenContext> {
+    let required = require_home_launch_token_for_any_from_with_origin(
+        data_dir,
+        headers,
+        &[APP_CHANGE_ACTOR],
+        None,
+        HomeLaunchOriginPolicy::InternalShell,
+    )?;
+    let launch = &required.launch_context;
+    if launch.authority_actor != HOME_CAPSULE_ID
+        || change.is_some_and(|change| change != launch.selected_resource)
+    {
+        anyhow::bail!("home_cli_launch_grant_mismatch");
+    }
+    require_resident_owner(data_dir, &required.context)?;
+    Ok(required.context)
+}
+
 /// Identify the verified projection before Home's general wallet authority
 /// can consider it. Only the exact launch routes consume this grant.
 pub(crate) fn verified_home_cli_launch_grant(
@@ -1565,6 +1606,11 @@ pub(super) fn require_gateway_launch_for(
     ) {
         return require_home_page_or_cli_launch_context(data_dir, headers).map(|_| ());
     }
+    if from_terminal(headers) && matches!(path, "/api/home/apps/install" | "/api/home/apps/remove")
+    {
+        // The route compares the grant with the change it is asked to make.
+        return require_app_change_grant(data_dir, headers, None).map(|_| ());
+    }
     match launch_read_page(path) {
         Some(page) => require_launch_bound_token(data_dir, headers, page, false).map(|_| ()),
         None => require_gateway_launch(data_dir, headers),
@@ -1592,7 +1638,10 @@ pub(super) fn require_gateway_launch(
     let envelope: HomeLaunchTokenEnvelope = serde_json::from_value(verified)?;
     let launch = &envelope.payload.launch_context;
     let actor = &launch.executable_actor;
-    if (actor == "home-cli" && launch.selected_resource == "home-launch") || actor == "home-shell" {
+    if (actor == "home-cli" && launch.selected_resource == "home-launch")
+        || actor == "home-shell"
+        || actor == APP_CHANGE_ACTOR
+    {
         anyhow::bail!("home_launch_grant_scope_mismatch");
     }
     let required = require_home_launch_token_for_any_from_with_origin(
@@ -2286,6 +2335,37 @@ fn require_internal_shell_origin(headers: &HeaderMap) -> anyhow::Result<()> {
         anyhow::bail!("internal launch transfer must not carry browser provenance");
     }
     Ok(())
+}
+
+/// The people named by the signed Home tokens a request carries. The route
+/// still decides whether a token is good for it. A token signed by anyone else
+/// names nobody here, and no route takes it.
+pub(super) fn signed_principals(data_dir: &std::path::Path, headers: &HeaderMap) -> Vec<String> {
+    let Some(did) = load_existing_gateway_runtime_did(data_dir) else {
+        return Vec::new();
+    };
+    let cookie = home_session_cookie_name(headers)
+        .and_then(|name| single_cookie_value(headers, &name))
+        .ok()
+        .flatten();
+    let header = headers
+        .get_all("x-elastos-home-token")
+        .iter()
+        .filter_map(|value| Some(value.to_str().ok()?.trim().to_owned()));
+    header
+        .chain(cookie)
+        .filter_map(|token| {
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(token)
+                .ok()?;
+            let (_, token) = crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(
+                &bytes,
+                std::slice::from_ref(&did),
+            )
+            .ok()?;
+            Some(token["payload"]["principal_id"].as_str()?.to_owned())
+        })
+        .collect()
 }
 
 fn single_home_launch_token_header(headers: &HeaderMap) -> anyhow::Result<Option<String>> {

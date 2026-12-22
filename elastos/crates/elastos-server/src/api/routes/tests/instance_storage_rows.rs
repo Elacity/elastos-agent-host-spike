@@ -589,6 +589,7 @@ async fn two_runs_of_one_agent_at_once_keep_separate_storage_grants() {
     let second_id = "planted-storage-session";
     home.runtime
         .register_capsule(crate::runtime::RunningCapsuleInfo {
+            bundle_cid: None,
             id: second_id.to_string(),
             name: "planted".to_string(),
             status: "running".to_string(),
@@ -597,6 +598,8 @@ async fn two_runs_of_one_agent_at_once_keep_separate_storage_grants() {
             session_id: second_id.to_string(),
             principal: Some(agent.clone()),
             cause: None,
+            authority_settled: false,
+            wipe_failed: false,
             ended_at: None,
         })
         .await;

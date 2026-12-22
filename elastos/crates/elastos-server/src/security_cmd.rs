@@ -175,8 +175,48 @@ fn read_envelope_file(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Who read and who judged each area, who declined, and what no area contains.
+fn who_reviewed(
+    record: &elastos_server::audit_record::SecurityAuditRecordV1,
+    outside: &[(String, usize)],
+) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    if !record.declined.is_empty() {
+        let declined = record.declined.join(", ");
+        let _ = writeln!(text, "Asked, but declined to review: {declined}");
+    }
+    text.push_str("\nAreas of the source, and who read them:\n");
+    for s in &record.surfaces {
+        let _ = writeln!(text, "  {}: {} files", s.name, s.files.len());
+        for (family, row) in record.readers(&s.name) {
+            let role = if row.is_judge() {
+                "judged it"
+            } else {
+                "read it, but may not judge its own work"
+            };
+            let repaired = if row.repaired { ", with repairs" } else { "" };
+            let share = row.written_percent;
+            let _ = writeln!(text, "    {family} {role} (wrote {share} %{repaired})");
+        }
+    }
+    let _ = writeln!(
+        text,
+        "Not covered: {}.",
+        elastos_server::audit_record::NOT_COVERED
+    );
+    text.push_str("Trusted files in no area, by reason:\n");
+    for (reason, files) in outside {
+        let _ = writeln!(text, "  {reason}: {files}");
+    }
+    text
+}
+
 /// The review in plain words, as the person who signs it reads it.
-fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) -> String {
+fn review_summary(
+    record: &elastos_server::audit_record::SecurityAuditRecordV1,
+    outside: &[(String, usize)],
+) -> String {
     use std::fmt::Write as _;
     let mut text = format!(
         "You are about to sign the internal security review of ElastOS.\n\n\
@@ -186,10 +226,7 @@ fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) 
     for r in &record.reviewers {
         let _ = writeln!(text, "  {} ({}): {}", r.family, r.model, r.report_path);
     }
-    text.push_str("\nAreas of the source:\n");
-    for s in &record.surfaces {
-        let _ = writeln!(text, "  {}: {} files", s.name, s.files.len());
-    }
+    text.push_str(&who_reviewed(record, outside));
     let (open, fixed): (Vec<_>, Vec<_>) = record
         .findings
         .iter()
@@ -206,9 +243,10 @@ fn review_summary(record: &elastos_server::audit_record::SecurityAuditRecordV1) 
     }
     let _ = write!(
         text,
-        "\nYour signature says: I read the four reports, and I accept every finding that stays open.\n\
-         This is an internal review by four AI families. It is not an outside audit.\n\
+        "\nYour signature says: I read the reports, and I accept every finding that stays open.\n\
+         This is an internal review by {} AI families. It is not an outside audit.\n\
          Signing key: {}\n",
+        record.reviewers.len(),
         record.human_signoff.custodian_did
     );
     text
@@ -233,7 +271,7 @@ fn run_sign_review(file: &Path, repo: &Path, key: PathBuf, out: &Path) -> anyhow
         .map_err(|error| anyhow::anyhow!("Nothing was signed. {error}."))?;
     print!(
         "{}\nType SIGN to sign it. Anything else stops: ",
-        review_summary(&record)
+        review_summary(&record, &elastos_server::audit_record::outside(repo)?)
     );
     std::io::stdout().flush()?;
     let mut answer = String::new();
@@ -280,28 +318,18 @@ fn run_verify_audit(file: &Path, repo: &Path, custodians: &[String]) -> anyhow::
     let bytes = read_envelope_file(file)?;
     let pins: Vec<&str> = custodians.iter().map(String::as_str).collect();
     let record = elastos_server::audit_record::verify_signed_audit_record(&bytes, &pins, repo)?;
-    let surfaces = record
-        .surfaces
-        .each_ref()
-        .map(|s| s.name.as_str())
-        .join(", ");
-    let reviewers = record
-        .reviewers
-        .each_ref()
-        .map(|r| r.family.as_str())
-        .join(", ");
-    println!(
-        "Verified: Custodian-signed internal four-family AI security review\n\
+    let outside = elastos_server::audit_record::outside(repo)?;
+    print!(
+        "Verified: Custodian-signed internal AI security review\n\
          \x20 Schema:    {}\n\
+         \x20 Commit:    {}\n\
          \x20 Custodian: {}\n\
-         \x20 Surfaces:  {} ({surfaces})\n\
-         \x20 Reviewers: {} ({reviewers})\n\
-         \x20 Findings:  {} recorded (all closed or accepted follow-ups)",
+         \x20 Findings:  {} recorded (all closed or accepted follow-ups)\n{}",
         record.schema,
+        record.commit,
         record.human_signoff.custodian_did,
-        record.surfaces.len(),
-        record.reviewers.len(),
         record.findings.len(),
+        who_reviewed(&record, &outside),
     );
     Ok(())
 }
@@ -313,22 +341,8 @@ async fn run_home_lock_security(_: HomeLockCommand) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
-    use elastos_server::{
-        api::{gateway, home_lock_gateway::HomeLockStatus},
-        local_http::LoopbackHttpBaseUrl,
-        runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind},
-    };
-    let dir = elastos_server::sources::default_data_dir();
-    let coords = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Gateway)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))?;
-    let base =
-        LoopbackHttpBaseUrl::parse(coords.home_url.strip_suffix("/home/").unwrap_or_default())?;
-    let client = elastos_server::tls_provider::reqwest_client_builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    use elastos_server::api::{gateway, home_lock_gateway::HomeLockStatus};
+    let (base, client) = running_home().await?;
     let action = match cmd {
         HomeLockCommand::Status => "lock-status",
         HomeLockCommand::Lock => "lock",
@@ -364,6 +378,30 @@ async fn run_home_lock_security(cmd: HomeLockCommand) -> anyhow::Result<()> {
     let status: HomeLockStatus = response.json().await?;
     println!("{}", serde_json::to_string(&status)?);
     Ok(())
+}
+
+/// Where this person's running Home answers, and a client that goes only there.
+#[cfg(unix)]
+pub(crate) async fn running_home() -> anyhow::Result<(
+    elastos_server::local_http::LoopbackHttpBaseUrl,
+    reqwest::Client,
+)> {
+    use elastos_server::{
+        local_http::LoopbackHttpBaseUrl,
+        runtime_control::{read_attachable_runtime_coords, AttachableRuntimeKind},
+    };
+    let dir = elastos_server::sources::default_data_dir();
+    let coords = read_attachable_runtime_coords(&dir, AttachableRuntimeKind::Gateway)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Start Home first. This command needs a running Home."))?;
+    let base =
+        LoopbackHttpBaseUrl::parse(coords.home_url.strip_suffix("/home/").unwrap_or_default())?;
+    let client = elastos_server::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    Ok((base, client))
 }
 
 #[cfg(unix)]
