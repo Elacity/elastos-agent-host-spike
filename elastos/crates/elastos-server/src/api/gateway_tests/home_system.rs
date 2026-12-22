@@ -2340,7 +2340,7 @@ async fn managed_picker_journey(case: PickerCase) {
         for row in pending.list_requests().await {
             if let Some(token) = row.granted_token().filter(|_| row.is_granted()) {
                 if manager.can_still_validate(token).await {
-                    held.push(token.to_base64().unwrap());
+                    held.push((token.clone(), token.to_base64().unwrap()));
                 }
             }
         }
@@ -2355,11 +2355,12 @@ async fn managed_picker_journey(case: PickerCase) {
         let (host, files) = (runtime.host_state(), runtime.shared_files());
         let window = |at: usize| {
             let (host, files, provider) = (&host, &files, &provider);
-            let (app, read) = (&handle.id, &read);
-            let token = &held[at];
+            let (app, read, manager) = (&handle.id, &read, &manager);
+            let (right, token) = &held[at];
             async move {
                 files.end_signed_out(id, Some(host), Some(provider)).await;
                 assert!(!host.guest_holds_grant(app, token), "file {at}");
+                assert!(!manager.can_still_validate(right).await, "file {at}");
                 read(token).await
             }
         };

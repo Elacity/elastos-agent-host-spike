@@ -266,7 +266,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit, ch
 }
 
 function buttonStillShown(state, button) {
-  return Array.isArray(state.items) && state.items.some((item) => item.el === button);
+  return Array.isArray(state.items) && state.items.some((item) => containsNode(item.el, button));
 }
 
 function reenableConfirmedButtons(state) {
@@ -456,6 +456,7 @@ function paintBlock(doc, block, read, depth = 1) {
     button.dataset.action = String(block.action == null ? "" : block.action);
     button.dataset.blockDisabled = block.disabled === true ? "true" : "false";
     button.disabled = block.disabled === true;
+    let pressed = 0;
     const onPress = async () => {
       if (button.disabled) return;
       const state = painted.get(read.root);
@@ -464,6 +465,7 @@ function paintBlock(doc, block, read, depth = 1) {
       if (typeof state.press !== "function") return;
       // A second click before the answer must not send another press.
       button.disabled = true;
+      pressed = state.revision;
       if (button.pressStatus) button.pressStatus.textContent = "";
       try {
         const result = await state.press({
@@ -496,6 +498,15 @@ function paintBlock(doc, block, read, depth = 1) {
     };
     if (typeof button.addEventListener === "function") {
       button.addEventListener("click", onPress);
+    }
+    // A new revision takes a new press, also from a button inside a list.
+    if (Array.isArray(read.controls)) {
+      read.controls.push({
+        rearm() {
+          if (painted.get(read.root)?.revision === pressed) return;
+          if (button.dataset.blockDisabled !== "true") button.disabled = false;
+        },
+      });
     }
     return button;
   }

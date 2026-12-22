@@ -144,9 +144,10 @@ async function shareFiles({ page, name }, size, running) {
     await drawn.locator("img").waitFor({ state: "visible", ...wait });
     assert.equal(await drawn.locator("img").evaluate((image) => image.decode().then(() => image.naturalWidth)), 24, file);
   }
-  // Exactly 12 KiB is shown, and one byte more is not.
+  // Exactly 12 KiB is shown, and one byte more is not. The picture before has the same words, so look at the bytes.
   await choose("limit.png", "The file is a picture.");
-  await place.waitFor({ state: "visible", ...wait });
+  const limit = readFileSync(join(files, "limit.png")).toString("base64");
+  await page.waitForFunction((data) => document.querySelector("#home-v2-frame iframe")?.srcdoc.includes(data), limit, wait);
   for (const file of ["over.png", "large.png"]) {
     await choose(file, /Home refused: .*12288 bytes/);
     assert.equal(await place.count(), 0, `${file} is over the limit and not shown`);
@@ -170,6 +171,51 @@ async function shareFiles({ page, name }, size, running) {
   });
   assert(wide <= 1, `the app's screen does not scroll sideways: ${wide}`);
   console.log(`PASS ${name} at ${size.width}x${size.height}`);
+}
+
+// The app with every kind of block, used with the keyboard alone: what a person does reaches the app, what they call
+// off does not, and the app's answer is on the page.
+async function useBlocks({ page, name, answers }, size, running) {
+  const screen = page.locator(`#home-v2-frame[data-app="${running}"]`);
+  const last = async (words) => {
+    try {
+      await screen.getByText(`Last: ${words}`).waitFor({ state: "visible", ...wait });
+    } catch (error) {
+      const shown = await page.locator("#home-v2-frame").evaluate((frame) => frame.innerText.slice(0, 300));
+      throw new Error(`the app never showed ${words} but ${JSON.stringify(shown)}. Status: ${await page.locator("#home-v2-frame-status").textContent().catch(() => "?")}. Focus: ${
+        await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 160))}. Inputs: ${
+        answers.filter((answer) => /frame\/|loaded/.test(answer)).join(", ")}`, { cause: error });
+    }
+  };
+  const button = (label) => screen.getByRole("button", { name: label, exact: true });
+  await screen.getByText("Every block", { exact: true }).waitFor({ state: "visible", ...wait });
+  await last("Opened"); // the app's second screen; a press on the first one may come too late
+  await button("Nested").press("Enter");
+  await last("asked, refused");
+  await screen.getByLabel("Write").fill("typed here");
+  await screen.getByLabel("Write").press("Enter");
+  await last('TextSubmitted { action: "note", text: "typed here" }');
+  await screen.getByLabel("Alerts").press("Space");
+  await last("ToggleChanged");
+  assert(await screen.getByLabel("Alerts").isChecked(), "the app keeps the choice");
+  await screen.getByLabel("Mode").selectOption("loud");
+  await last("SelectChanged");
+  const second = screen.getByRole("tab", { name: "Second", exact: true });
+  await screen.getByRole("tab", { name: "First", exact: true }).press("ArrowRight");
+  assert(await second.evaluate((tab) => tab === document.activeElement), "an arrow key moves to the next tab");
+  await second.press("Enter");
+  await last('TabSelected("second")');
+  // Called off, the question does nothing, and its button has the focus again.
+  const dialog = screen.locator("dialog[open]");
+  await button("Remove").press("Enter");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).press("Enter");
+  await dialog.waitFor({ state: "hidden", ...wait });
+  assert(await button("Remove").evaluate((opener) => opener === document.activeElement), "the focus is back on its button");
+  await last('TabSelected("second")');
+  await button("Remove").press("Enter");
+  await dialog.getByRole("button", { name: "Confirm", exact: true }).press("Enter");
+  await last('Confirmed("remove")');
+  console.log(`PASS ${name} uses every block at ${size.width}x${size.height}`);
 }
 
 // Two windows of one person show the same picture. The one that shared it signs out, and nobody touches the other.
@@ -208,6 +254,7 @@ try {
       await person.page.reload();
       const open = await desktop(person);
       if (size === sizes.desktop) await keepFiles(person, open);
+      await useBlocks(person, size, (await open("every-block")).capsule_id);
       const opened = await open(app);
       assert.equal(opened.attach_kind, "component", JSON.stringify(opened));
       assert.equal(opened.launch_status, "launched", JSON.stringify(opened));
