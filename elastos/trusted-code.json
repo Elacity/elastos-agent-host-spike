@@ -72,6 +72,7 @@
     "elastos/crates/elastos-server/src/auth/envelope_bound.rs",
     "elastos/crates/elastos-server/src/auth/verified_launch_token_signer.rs",
     "elastos/crates/elastos-server/src/principal_did.rs",
+    "elastos/crates/elastos-server/src/app_grant_id.rs",
     "elastos/crates/elastos-server/src/collaboration_profile_authority.rs",
     "elastos/crates/elastos-server/src/did_route_resolver.rs",
     "elastos/crates/elastos-server/src/collaboration_network.rs",

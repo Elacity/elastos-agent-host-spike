@@ -861,7 +861,7 @@ mod tests {
             TokenConstraints::default(),
             None,
         );
-        let encoded = token.to_base64().expect("token encodes");
+        let encoded = crate::app_grant_id::id_for_app(&token).expect("the app's id");
         pending
             .grant_request(request.id.as_str(), token, GrantDuration::Session)
             .await
@@ -1159,7 +1159,7 @@ mod tests {
             TokenConstraints::default(),
             None,
         );
-        let encoded = token.to_base64().expect("token encodes");
+        let encoded = crate::app_grant_id::id_for_app(&token).expect("the app's id");
         pending
             .grant_request(request.id.as_str(), token, GrantDuration::Session)
             .await
