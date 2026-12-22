@@ -30,7 +30,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | SEC-CON-1 confines the model provider on Linux | wired `spawn_confined_model_linux` at `elastos/crates/elastos-server/src/server_infra.rs:2012` | Yes on Linux |
 | SEC-CON-1 starts the separate inference engine under Runtime control | wired `start` at `elastos/crates/elastos-runtime/src/provider/engine_owner.rs:585` | Yes on supported hosts. The engine is a separate executable. |
 | SEC-CON recovers verified provider copies at host startup | wired `recover_verified_copies` at `elastos/crates/elastos-server/src/host_lock.rs:205` | Yes on macOS and Linux |
-| SEC-CON-2 applies confinement to operator IPFS and tunnel commands | not yet wired — these commands still use ordinary spawn at `main.rs:2061,2076,2113` (U01) | No for these calls. The general launcher compiles. |
+| SEC-CON-2 applies confinement to operator IPFS and tunnel commands | not yet wired — these commands still use ordinary spawn at `main.rs:2049,2064,2101` (U01) | No for these calls. The general launcher compiles. |
 | SEC-ENC captures host trust at startup | wired `capture_host_trust_at_startup` at `elastos/crates/elastos-server/src/server_infra.rs:1599` | Yes |
 | CORE-1 checks installed browser assets before serving them | wired `admit_browser_capsule_folder` at `elastos/crates/elastos-server/src/api/browser_capsules.rs:238` | Yes |
 | CORE-1 verifies the local Browser VM image when selected | wired `verified_launch_image` at `elastos/crates/elastos-server/src/api/gateway_browser_engine.rs:31` | Yes. The VM image is separate. |
@@ -39,7 +39,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | CORE-1 checks pinned dependencies before writing a staged bundle | wired `close_staged_bundle` at `elastos/crates/elastos-server/src/runtime.rs:3281` | Yes |
 | KIT-2 checks the schema, creator and entry digest of a supplied module record | wired `admit_module_record` at `elastos/crates/elastos-server/src/runtime.rs:3280` | Yes |
 | KIT-2 verifies the module signature and dependencies | not yet wired — admission carries these fields without checking them at `bundle_admission.rs:1288` (U04) | No. `elastos-module-record` is a separate crate and a development dependency of `elastos-identity`. |
-| APP-4 routes standalone preview approvals through the gateway Inbox | wired `preview_inbox` at `elastos/crates/elastos-server/src/main.rs:1599` | Yes. The CLI checks Unix support at `main.rs:1596,2280`. |
+| APP-4 routes standalone preview approvals through the gateway Inbox | wired `preview_inbox` at `elastos/crates/elastos-server/src/main.rs:1587` | Yes. The CLI checks Unix support at `main.rs:1584,2268`. |
 | APP-4 validates dependency pins in the manifest | wired `validate_pins` at `elastos/crates/elastos-common/src/manifest.rs:1015` | Yes |
 | NS-1 recognizes local service names during bundle admission | wired `parse_local_service_uri` at `elastos/crates/elastos-server/src/bundle_admission.rs:2169` | Yes |
 | NS-1 uses the same local service name for grants and dispatch | not yet wired — `provider_resource.rs:25`, Runtime token matching and provider routing still use different rules (U03) | Yes for the common alias helper. No end-to-end routing. |
@@ -47,7 +47,7 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | BUS-1 admits and links modular guests | not yet wired — staging omits `wit_interfaces` at `bundle_admission.rs:1792` and import validation refuses it at `component.rs:191` (U04) | No modular linker. The refusal compiles. |
 | BUS-2 enforces the Bus v1 cutoff at component admission | wired `enforce_bus_v1_sunset_for_today` at `elastos/crates/elastos-server/src/component.rs:202` | Yes |
 | CC-3 stages a provider for owner approval | wired `stage_provider` at `elastos/crates/elastos-server/src/stage_cmd.rs:256` | Yes. Grant storage requires Unix. |
-| CC-3 shows pending provider requests in Inbox | wired `pending_cards` at `elastos/crates/elastos-server/src/api/gateway_inbox.rs:128` | Yes |
+| CC-3 shows pending provider requests in Inbox | wired `pending_cards` at `elastos/crates/elastos-server/src/api/gateway_inbox.rs:152` | Yes |
 | CC-3 starts approved providers with confinement | wired `spawn_confined` at `elastos/crates/elastos-server/src/provider_install.rs:1813` | Yes on supported hosts |
 | CC-3 watches for approvals and replacements while Home runs | wired `watch_updates` at `elastos/crates/elastos-server/src/gateway_cmd.rs:146` | Yes. See also `gateway_cmd.rs:248` and `serve_cmd.rs:159,550`. |
 | CC-4 checks stored publisher revocations before admission | wired `check_bundle_not_revoked` at `elastos/crates/elastos-server/src/runtime.rs:3278` | Yes. Launch checks include `runtime.rs:2469,5030,5405`. |
@@ -55,15 +55,15 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | KT3 starts an owner-selected resident by bundle CID | wired `start_resident_by_bundle` at `elastos/crates/elastos-server/src/api/routes.rs:1476` | Yes. This route is separate from the Home app list. |
 | APP-2 selects typed frames for Bus v2 Components | wired `is_typed_frame_contract` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:420` | Yes. Documents declares this contract in `capsules/documents/capsule.json:9-10`. |
 | APP-2 checks the selector for a Component launch other than Documents | wired `component_input` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:165` | Yes. Selectors alone do not convert a web app. |
-| CORE-3 compiles admitted Components in Runtime | wired `compile_component` at `elastos/crates/elastos-compute/src/providers/component.rs:1611` | Yes. Folder, bundle and resident loads use `runtime.rs:5194,5695,5804`. |
-| CORE-3 starts a Bus v2 resident on a Runtime thread | wired `start_v2_resident` at `elastos/crates/elastos-compute/src/providers/component.rs:3159` | Yes. Thread creation is in the same file at line 1815. |
+| CORE-3 compiles admitted Components in Runtime | wired `compile_component` at `elastos/crates/elastos-compute/src/providers/component.rs:1610` | Yes. Folder, bundle and resident loads use `runtime.rs:5194,5695,5804`. |
+| CORE-3 starts a Bus v2 resident on a Runtime thread | wired `start_v2_resident` at `elastos/crates/elastos-compute/src/providers/component.rs:3158` | Yes. Thread creation is in the same file at line 1815. |
 | CORE-3 supplies the confined `elastos-component-worker` executable | not yet wired — the release and Home installation omit the worker (U06) | No. Separate binary for supported hosts, gated in `elastos-component-worker/src/main.rs:13-18`. |
 | CORE-3 runs Bus v1 and v2 guests in the worker with a Home bridge | not yet wired — the worker handles Run, GuestReady and Ended but lacks the full call, frame and stop channel (U07) | No for the channel. Separate worker dispatch at `elastos-component-worker/src/load.rs:87` and `elastos-component-worker/src/resident.rs:58,63` calls `run_v1` or `run_v2_guest`. Shared guest helpers compile in `elastos-compute/src/providers/mod.rs:13`. |
 | CORE-3 launches Home Components in that worker | not yet wired — Home still uses the in-process loader and resident thread (U08) | No worker selection in Home |
 | KIT-1 reads the resident frame for its principal | wired `resident_frame_body` at `elastos/crates/elastos-server/src/api/routes.rs:169` | Yes |
 | KIT-1 delivers text, changes and button presses to a resident | wired `submit_v2_frame` at `elastos/crates/elastos-server/src/api/routes.rs:332` | Yes. Change and press use `api/routes.rs:390,430`. |
-| APP-1 maps archive operations to read and write permissions | wired `provider_operation_action` at `elastos/crates/elastos-server/src/resource_bridge.rs:2757` | Yes. Mappings in `provider_resource.rs:461-479`. |
-| APP-3 serves the Assistant workspace through the Bus | wired `bus_assistant_workspace` at `elastos/crates/elastos-server/src/resource_bridge.rs:3086` | Yes. The Assistant UI remains a web projection. |
+| APP-1 maps archive operations to read and write permissions | wired `provider_operation_action` at `elastos/crates/elastos-server/src/resource_bridge.rs:2776` | Yes. Mappings in `provider_resource.rs:461-479`. |
+| APP-3 serves the Assistant workspace through the Bus | wired `bus_assistant_workspace` at `elastos/crates/elastos-server/src/resource_bridge.rs:3105` | Yes. The Assistant UI remains a web projection. |
 | Home binds the launch token to the executable actor | wired `require_carried_home_launch_token` at `elastos/crates/elastos-server/src/api/gateway_home_runtime.rs:263` | Yes |
 | PAID-1 installs the access adapter when Runtime gets its provider registry | wired `set_access_gate` at `elastos/crates/elastos-server/src/runtime.rs:2814` | Yes |
 | PAID-1 checks ownership before compilation with `Runtime::check_capsule_access` | not yet wired — `bundle_admission.rs:1785` excludes `access` and launch skips the check (U13) | Yes for the method at `runtime.rs:2654` and proof types. No proof delivery to guests. |
@@ -85,23 +85,23 @@ hosts below are Linux and macOS on x86-64 and ARM64.
 | SEC-NSU binds object reads to the supplied key | not yet wired — the envelope store and access classification run only in fixtures (U09) | No. `object_store.rs:250` and `object_authority.rs:62` use `cfg(all(test, unix))`. |
 | SEC-NSU extends Home lock to Wallet keys and active apps | not yet wired — the vault lock at `home_key_custody.rs:380-385` has narrower scope (U10) | No combined lock path |
 | BUS-2 resolves a guest message recipient to a device | not yet wired — only tests attach `RuntimeDidRouteResolver` and the guest inbox lacks a host binding (U15) | Yes for the resolver at `did_route_resolver.rs:107` |
-| WEB-1 checks the optional host policy for hosted model calls | wired `check_allowed` at `elastos/crates/elastos-server/src/api/model_provider_egress.rs:510` | Yes on Linux and macOS. Only macOS starts this listener (`server_infra.rs:2052-2054`). An absent policy adds no restriction (`carrier_www.rs:85-96`). |
-| BUS-2 validates gateway settings at node startup | wired `load_from_data_dir` at `elastos/crates/elastos-server/src/carrier.rs:2279` | Yes. This reads local TOML. |
+| WEB-1 checks the optional host policy for hosted model calls | wired `check_allowed` at `elastos/crates/elastos-server/src/api/model_provider_egress.rs:510` | Yes on Linux and macOS. Only macOS starts this listener (`server_infra.rs:2052-2054`). An absent policy adds no restriction (`carrier_www.rs:120-127`). |
+| BUS-2 validates gateway settings at node startup | wired `load_from_data_dir` at `elastos/crates/elastos-server/src/carrier.rs:2271` | Yes. This reads local TOML. |
 | WEB-1 requires an owner-approved, signed gateway policy | not yet wired — startup checks configuration without a signed envelope (U16) | No signature requirement |
 | Peer service checks the installed capsule before starting its helper | wired `verify_installed_release_capsule` at `elastos/crates/elastos-server/src/carrier_service.rs:65` | Yes |
 | Peer transport keeps staged library providers out of ordinary process starts | wired `stored_bundle_is_carrier_library` at `elastos/crates/elastos-server/src/provider_install.rs:2400` | Yes for classification. Dynamic loading is deferred beyond this release. |
-| SEC-AUD serves bounded content streams | wired `serve` at `elastos/crates/elastos-server/src/carrier.rs:2726` | Yes |
-| SEC-AUD streams ordinary whole-object fetches | not yet wired — the streaming client has only test callers (U05) | Yes for `request_content_stream` in `carrier_content_stream.rs:147` |
+| SEC-AUD serves bounded content streams | wired `serve` at `elastos/crates/elastos-server/src/carrier.rs:2816` | Yes |
+| SEC-AUD streams ordinary whole-object fetches | not yet wired — the streaming client has only test callers (U05) | Yes for `request_content_stream` in `carrier_content_stream.rs:160` |
 | UPG-1 checks archive records for explicit rollback | wired `validate_rollback_archive_records` at `elastos/crates/elastos-server/src/update.rs:1420` | Yes |
 | UPG-1 recovers an interrupted update during restart | wired `pending_restart_recovery` at `elastos/crates/elastos-server/src/update_controller.rs:205` | Yes |
 | UPG-1 waits for the candidate or restored Home to become ready | wired `wait_ready` at `elastos/crates/elastos-server/src/update_controller.rs:2051` | Yes |
 | UPG-1 restores the previous release after a failed candidate start | wired `restore_for_restart` at `elastos/crates/elastos-server/src/update.rs:2131` | Yes for controller-managed updates. The previous start follows at line 2135. |
 | CC-1 scaffolds a Bus v2 project | wired `init_bus2_capsule_in` at `elastos/crates/elastos-server/src/init_cmd.rs:5` | Yes |
-| CC-2 builds a clean bundle and computes its CID | wired `assemble_clean_bundle` at `elastos/crates/elastos-server/src/build_cmd.rs:50` | Yes. Host path check at `build_cmd.rs:109`. |
+| CC-2 builds a clean bundle and computes its CID | wired `assemble_clean_bundle` at `elastos/crates/elastos-server/src/build_cmd.rs:109` | Yes. Host path check at `build_cmd.rs:186`. |
 | CC-1 signs a bundle CID with the publisher key | wired `sign_bundle` at `elastos/crates/elastos-server/src/trust_cmd.rs:60` | Yes |
-| KIT-1 and KIT-2 scaffold the guest SDK and sign embedded records in a reproducible build | not yet wired — the builder uses the single Bus v2 WIT file at `build_cmd.rs:13` and signs only the bundle in a separate command (U17) | No. The guest SDK, builder image and module record crate are separate. |
-| CC-1 serves the embedded preview through `dev_loader_router` | not yet wired — the CLI has no preview server to mount the router (U18) | Yes for the loader at `dev_loader.rs:48,99` via `lib.rs:91` |
-| SEC-AUD verifies a signed internal review with `verify_signed_audit_record` | not yet wired — neither the security CLI nor release checks invoke the verifier (U21) | Yes for the verifier at `audit_record.rs:236` via `lib.rs:13` |
+| KIT-1 and KIT-2 scaffold the guest SDK and sign embedded records in a reproducible build | not yet wired — the builder uses the single Bus v2 WIT file at `build_cmd.rs:15` and signs only the bundle in a separate command (U17) | No. The guest SDK, builder image and module record crate are separate. |
+| CC-1 serves the embedded preview through `dev_loader_router` | not yet wired — the CLI has no preview server to mount the router (U18) | Yes for the loader at `dev_loader.rs:48,99` via `lib.rs:93` |
+| SEC-AUD verifies a signed internal review with `verify_signed_audit_record` | not yet wired — neither the security CLI nor release checks invoke the verifier (U21) | Yes for the verifier at `audit_record.rs:468` via `lib.rs:13` |
 
 PERF-1 measures performance (`scripts/perf1-gate.py`), E2E-1 records journeys
 (`scripts/lib/e2e-journey-common.mjs`), and DEMO-RONG checks release claims

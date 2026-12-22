@@ -37,7 +37,7 @@ called; and it does not see a call that exists and never runs, such as one in th
 `if !cfg!(test)`. Answering those needs the compiler or a trace
 of the running program. It finds what was forgotten, not what was hidden on purpose: a change of the config
 or of the allow-list is for the reviewer to read. Only scripts/v3-installed-binary-acceptance.sh, passed on
-macOS and Linux, closes a check.
+Mac ARM64, Linux ARM64 and Linux x86-64, closes a check.
 """
 import argparse
 import json

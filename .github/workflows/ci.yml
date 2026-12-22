@@ -161,7 +161,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          # The latest state of each job. After "Re-run failed jobs" the one that passed
+          # before is still in this listing, with its earlier success.
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
           while true; do
             # An unreadable listing waits again; the job timeout bounds the wait.
             # The first verdict that is not a success, else success once both jobs have one.

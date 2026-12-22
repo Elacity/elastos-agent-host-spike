@@ -3399,9 +3399,10 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(field(JOBS["production-callers"], "timeout-minutes"), "10")
         self.assertNotIn("test-source-gate.sh callers", JOBS["source-gate"])
 
-    def run_fork_gate(self, conclusions):
+    def run_fork_gate(self, conclusions, attempts=(1, 1)):
         """Run fork-gate's wait against successive conclusions of (source-gate, production-callers), None while
-        a job runs and "absent" before it appears; return (status, polls used)."""
+        a job runs and "absent" before it appears; return (status, polls used). The stand-in for GitHub answers only
+        the listing of the latest state of every job, whichever attempt it comes from."""
         step, = steps("fork-gate")
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
@@ -3411,11 +3412,13 @@ class ReleasePolicyTests(unittest.TestCase):
             queue.mkdir()
             for index, pair in enumerate(conclusions):
                 (queue / f"{index:03}").write_text(json.dumps({"jobs": [{"name": "lint", "conclusion": None}] + [
-                    {"name": name, "conclusion": conclusion}
-                    for name, conclusion in zip(("source-gate", "production-callers"), pair) if conclusion != "absent"]}))
+                    {"name": name, "conclusion": conclusion, "run_attempt": attempt}
+                    for name, conclusion, attempt in zip(("source-gate", "production-callers"), pair, attempts)
+                    if conclusion != "absent"]}))
             (shims / "sleep").write_text("#!/bin/bash\n")
             (shims / "gh").write_text(textwrap.dedent("""\
                 #!/bin/bash
+                [ "$2" = "repos/Elacity/elastos-runtime/actions/runs/7/jobs?filter=latest&per_page=100" ] || exit 9
                 next="$(ls "$POLL_DIR" | sort | sed -n 1p)"
                 [ -n "$next" ] || exit 9
                 jq -r "$4" "$POLL_DIR/$next" && rm "$POLL_DIR/$next"
@@ -3425,7 +3428,7 @@ class ReleasePolicyTests(unittest.TestCase):
             result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
                                     env={**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}",
                                          "GITHUB_REPOSITORY": "Elacity/elastos-runtime", "GITHUB_RUN_ID": "7",
-                                         "GITHUB_RUN_ATTEMPT": "1", "POLL_DIR": str(queue)})
+                                         "GITHUB_RUN_ATTEMPT": str(max(attempts)), "POLL_DIR": str(queue)})
             return result.returncode, len(conclusions) - len(list(queue.iterdir()))
 
     def test_fork_pull_requests_compile_only_after_a_passing_source_gate(self):
@@ -3446,6 +3449,9 @@ class ReleasePolicyTests(unittest.TestCase):
             for pair in ((conclusion, None), (None, conclusion), (conclusion, "success"), ("success", conclusion)):
                 self.assertEqual(self.run_fork_gate([still, pair, good]), (1, 2),
                                  f"{pair} must stop a fork pull request's compile jobs")
+        # "Re-run failed jobs": one passed in the first attempt and is not run again, the other passes in the second.
+        for attempts, waiting in (((1, 2), ("success", None)), ((2, 1), (None, "success"))):
+            self.assertEqual(self.run_fork_gate([waiting, good], attempts), (0, 2), attempts)
 
     def run_required(self, context, results, upstream="false", installed="true", archive=None, cc2=None):
         """Run the required job's check as Actions would for this context; return its exit status.

@@ -392,22 +392,40 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
             if not done.returncode else {}
         return done, rows
 
-    def test_a_check_closes_only_when_both_systems_pass(self):
+    def test_a_check_closes_only_when_all_three_systems_pass(self):
         checks = ("CORE-1", "BUS-1", "NS-1", "KIT-2", "CC-1", "CC-2")
         mac = dict(zip(checks, ("PASS", "PASS", "PASS", "PASS", None, None)))
-        linux = dict(zip(checks, ("PASS", "FAIL", "NO RESULT", None, "PASS", None)))
-        done, rows = self.combine(("Darwin-arm64", mac, {}), ("Linux-x86_64", linux, {}))
+        arm = dict(zip(checks, ("PASS", "PASS", "PASS", "PASS", None, None)))
+        intel = dict(zip(checks, ("PASS", "FAIL", "NO RESULT", None, "PASS", None)))
+        done, rows = self.combine(("Darwin-arm64", mac, {}), ("Linux-aarch64", arm, {}), ("Linux-x86_64", intel, {}))
         self.assertEqual([rows[check] for check in checks],
                          ["PASS", "FAIL", "NO RESULT", "NO RESULT", "NO RESULT", "NOT CONNECTED"])
-        self.assertIn("0 of 23 checks are closed. 1 pass on macOS and on Linux", done.stdout)
-        one = {"CC-4": "PASS"}
-        self.assertEqual(self.combine(("Darwin-arm64", one, {}))[1]["CC-4"], "NO RESULT")
-        self.assertEqual(self.combine(("Darwin-arm64", one, {}), ("Linux-x86_64", one, {}),
-                                      ("Linux-aarch64", {"CC-4": "FAIL"}, {}))[1]["CC-4"], "FAIL")
+        self.assertIn("0 of 23 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", done.stdout)
+        self.assertRegex(done.stdout, r"(?m)^KIT-2 +NO RESULT +PASS +PASS +not run +Linux x86-64: not run$")
+        self.assertRegex(done.stdout, r"(?m)^CC-1 .*Mac ARM64: not run; Linux ARM64: not run$")
+        self.assertRegex(done.stdout, r"(?m)^CC-2 +NOT CONNECTED +not run +not run +not run$")
+        one, systems = {"CC-4": "PASS"}, ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")
+        names = dict(zip(systems, ("Mac ARM64", "Linux ARM64", "Linux x86-64")))
+        for missing in systems:
+            with self.subTest(f"without {missing}"):
+                rest = [(system, one, {}) for system in systems if system != missing]
+                # No result file, and one in which this check was not tried.
+                for results in (rest, [*rest, (missing, {}, {})], [*rest, rest[0]]):
+                    done, rows = self.combine(*results)
+                    self.assertEqual(rows["CC-4"], "NO RESULT", done.stderr)
+                    self.assertRegex(done.stdout, rf"(?m)^CC-4 +NO RESULT .* {names[missing]}: not run$")
+                # A failure stays a failure, also while another system has no result.
+                failed = [(system, {"CC-4": "FAIL"}, {}) if system == rest[0][0] else (system, one, {})
+                          for system, _, _ in rest]
+                self.assertEqual(self.combine(*failed)[1]["CC-4"], "FAIL")
+                self.assertEqual(self.combine(*rest, (missing, {"CC-4": "FAIL"}, {}))[1]["CC-4"], "FAIL")
+        # Two results from one system: the worse one counts.
+        every = [(system, one, {}) for system in systems]
+        self.assertEqual(self.combine(*every)[1]["CC-4"], "PASS")
+        self.assertEqual(self.combine(*every, ("Linux-aarch64", {"CC-4": "FAIL"}, {}))[1]["CC-4"], "FAIL")
         # A check that no result names is not closed.
-        self.assertEqual(self.combine(("Darwin-arm64", one, {}), ("Linux-x86_64", one, {}),
-                                      options=["--require-all"])[0].returncode, 1)
-        self.assertEqual(self.combine(("Darwin-arm64", {}, {}), ("Linux-x86_64", {}, {}),
+        self.assertEqual(self.combine(*every, options=["--require-all"])[0].returncode, 1)
+        self.assertEqual(self.combine(*((system, {}, {}) for system in systems),
                                       options=["--require-all"])[0].returncode, 1)
 
     def test_a_result_that_contradicts_itself_is_refused(self):
@@ -424,7 +442,8 @@ echo '{"reason":"compiler-artifact","target":{"name":"a-library"},"executable":n
                 "no test": ("Linux-x86_64", one, {}, {"test_file": None}),
                 "a word for true": ("Linux-x86_64", one, {}, {"ran": "false"}),
                 "rows missing": ("Linux-x86_64", one, {"rows": [row]}),
-                "another system": ("Windows-x86_64", one, {})}.items():
+                "another system": ("Windows-x86_64", one, {}),
+                "another kind of Mac": ("Darwin-x86_64", one, {})}.items():
             with self.subTest(name):
                 self.assertIn("refused", self.combine(("Darwin-arm64", one, {}), result)[0].stderr)
 
@@ -502,41 +521,45 @@ esac
         self.git("init", "-q", "-b", "main", tree=tree)
         self.save(tree)
 
-        def both(main="main", again=True, **changes):
+        def every(main="main", again=True, systems=3, **changes):
             if again:
                 self.table({}, "--path", "4", extra={"V3_TREE": str(tree)})
             result = json.loads((self.root / "out/v3-acceptance.json").read_text())
             paths = []
-            for system in ("Darwin-arm64", "Linux-aarch64"):
+            for system in ("Darwin-arm64", "Linux-aarch64", "Linux-x86_64")[:systems]:
                 paths.append(self.root / f"{system}.json")
                 rows = [dict(row, **changes) if row["ran"] else row for row in result["rows"]]
                 paths[-1].write_text(json.dumps(dict(result, platform=system, rows=rows)))
             return subprocess.run([sys.executable, str(self.run_py.with_name("combine.py")), "--main", main,
                                    *map(str, paths)], capture_output=True, text=True)
-        done = both()
-        self.assertRegex(done.stdout, r"CC-4 +closed +PASS +PASS", done.stderr)
+        done = every()
+        self.assertRegex(done.stdout, r"CC-4 +closed +PASS +PASS +PASS", done.stderr)
         self.assertIn("1 of 23 checks are closed", done.stdout)
+        # The same, on main and with its own test, but without the third machine.
+        done = every(systems=2)
+        self.assertRegex(done.stdout, r"CC-4 +NO RESULT +PASS +PASS +not run +Linux x86-64: not run", done.stderr)
+        self.assertIn("0 of 23 checks are closed. 0 pass", done.stdout)
         # A test that is not the one in the commit, and a main that nobody can find, close nothing.
-        for changed in (both(test_sha256="a" * 64), both(test_file="scripts/v3-acceptance/path-04-other.py"),
-                        both(main="no-such-branch")):
-            self.assertRegex(changed.stdout, r"CC-4 +passes on both +PASS +PASS", changed.stderr)
-            self.assertIn("0 of 23 checks are closed. 1 pass on macOS and on Linux", changed.stdout)
+        for changed in (every(test_sha256="a" * 64), every(test_file="scripts/v3-acceptance/path-04-other.py"),
+                        every(main="no-such-branch")):
+            self.assertRegex(changed.stdout, r"CC-4 +passes on all 3 +PASS +PASS +PASS", changed.stderr)
+            self.assertIn("0 of 23 checks are closed. 1 pass on Mac ARM64, Linux ARM64, Linux x86-64", changed.stdout)
         # A branch closes nothing, and its commit does not count either after main has merged it.
         self.git("checkout", "-qb", "work", tree=tree)
         test.write_text(RAN + 'proven("better")\n')
         self.save(tree)
-        self.assertRegex(both().stdout, r"CC-4 +passes on both")
+        self.assertRegex(every().stdout, r"CC-4 +passes on all 3")
         self.git("checkout", "-q", "main", tree=tree)
         self.git("merge", "-q", "--no-ff", "-m", "merge", "work", tree=tree)
         self.git("checkout", "-q", "work", tree=tree)
-        self.assertRegex(both().stdout, r"CC-4 +passes on both")
+        self.assertRegex(every().stdout, r"CC-4 +passes on all 3")
         self.git("checkout", "-q", "main", tree=tree)
-        self.assertRegex(both().stdout, r"CC-4 +closed")
+        self.assertRegex(every().stdout, r"CC-4 +closed")
         # Main has moved on, whatever changed: this result closes nothing any more, a new one does.
         (tree / "later").write_text("")
         self.save(tree)
-        self.assertIn("this is not main's newest commit", both(again=False).stdout)
-        self.assertRegex(both().stdout, r"CC-4 +closed")
+        self.assertIn("this is not main's newest commit", every(again=False).stdout)
+        self.assertRegex(every().stdout, r"CC-4 +closed")
         # A runner that main does not have can show something, but closes nothing.
         for part in ("v3home.py", "combine.py"):
             with self.subTest(part):
@@ -546,7 +569,7 @@ esac
                 with (self.run_py.parent / part).open("a") as file:
                     file.write("# not the one on main\n")
                 self.save(other)
-                self.assertIn("this runner is not the one on main", both("origin/main").stdout)
+                self.assertIn("this runner is not the one on main", every("origin/main").stdout)
 
     def test_perf_1_needs_its_measurement_on_three_systems(self):
         tree, mib = self.root / "harness", 1024 * 1024
@@ -605,7 +628,8 @@ esac
         self.assertEqual(state(), ("PASS", True))
         self.assertEqual(state(lambda r: r.pop("results")), ("PASS", True))  # nobody reads the gate's own verdict
         self.assertEqual(state(machines=()), ("NO RESULT", False))
-        self.assertEqual(state(machines=systems[:2]), ("NO RESULT", False))
+        for missing in systems:
+            self.assertEqual(state(machines=[name for name in systems if name != missing]), ("NO RESULT", False))
         for name, change, wanted in (
                 ("too slow, though its summary says 9", opened([9, 9, 501, 501, 501]), "FAIL"),
                 ("too large once", idle([9, 9, 9, 9, 251 * mib]), "FAIL"),
