@@ -47,7 +47,6 @@ const MAX_OPEN_CALLS: usize = 256;
 const SENDS_PER_MINUTE: usize = 60;
 /// For all apps of one person together, so more copies send no more.
 const PERSONS_SENDS_PER_MINUTE: usize = 120;
-const IDENTITY_READS_PER_MINUTE: usize = 60;
 const MINUTE: Duration = Duration::from_secs(60);
 /// Over the 25 s wait of `next_event`, inside the app's own 30 s deadline.
 const NEXT_EVENT_TIMEOUT: Duration = Duration::from_secs(28);
@@ -59,38 +58,19 @@ const MESSAGING: &str = "elastos://messaging/";
 const SEND_RESOURCE: &str = "elastos://messaging/inbox/send";
 const NEXT_EVENT_RESOURCE: &str = "elastos://messaging/inbox/next_event";
 
-/// The identity this Home has. It never makes one.
-async fn home_identity(data_dir: &Path) -> Value {
-    let data_dir = data_dir.to_path_buf();
-    let found = tokio::task::spawn_blocking(move || {
-        crate::collaboration_profile_authority::load_existing_device_did(&data_dir)
-    });
-    match found.await {
-        Ok(Ok(Some(did))) => json!({"status": "ok", "data": {"did": did}}),
-        _ => refused("unavailable", "this Home has no identity yet"),
-    }
-}
-
 /// Everything an app can have asked of Home.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum HomeCall {
     Message(AppCall),
-    /// This Home's own public identity. An app's Runtime asks for it when the
-    /// app reads `localhost://did`.
-    HomeIdentity {},
 }
 
 impl HomeCall {
     /// The resource and action the person must have allowed this launch.
-    /// `None` needs only that Home opened the app: the identity is public,
-    /// nothing changes by reading it, and the child has checked the app's own
-    /// grant for it.
-    fn right(&self) -> Option<(&'static str, &'static str)> {
+    fn right(&self) -> (&'static str, &'static str) {
         match self {
-            HomeCall::Message(AppCall::Send(_)) => Some((SEND_RESOURCE, "message")),
-            HomeCall::Message(AppCall::NextEvent {}) => Some((NEXT_EVENT_RESOURCE, "message")),
-            HomeCall::HomeIdentity {} => None,
+            HomeCall::Message(AppCall::Send(_)) => (SEND_RESOURCE, "message"),
+            HomeCall::Message(AppCall::NextEvent {}) => (NEXT_EVENT_RESOURCE, "message"),
         }
     }
 
@@ -123,12 +103,6 @@ impl HomeCall {
                     return Err(refused("busy", "this app already waits for a message"));
                 }
             }
-            HomeCall::HomeIdentity {} => {
-                if !has_room(&mut launch.identity_reads, IDENTITY_READS_PER_MINUTE) {
-                    return Err(refused("busy", "this app asks too often in one minute"));
-                }
-                launch.identity_reads.push_back(Instant::now());
-            }
         }
         Ok(())
     }
@@ -139,7 +113,6 @@ impl HomeCall {
                 let person = Some(admitted.principal_id.as_str());
                 app_inbox::ask(&admitted.registry, person, launch, call, over).await
             }
-            HomeCall::HomeIdentity {} => home_identity(&admitted.data_dir).await,
         }
     }
 
@@ -151,13 +124,13 @@ impl HomeCall {
                 app_inbox::settle_event(&admitted.registry, person, launch, answer, handed_over)
                     .await;
             }
-            HomeCall::Message(AppCall::Send(_)) | HomeCall::HomeIdentity {} => {}
+            HomeCall::Message(AppCall::Send(_)) => {}
         }
     }
 
     fn timeout(&self) -> Duration {
         match self {
-            HomeCall::Message(AppCall::Send(_)) | HomeCall::HomeIdentity {} => SEND_TIMEOUT,
+            HomeCall::Message(AppCall::Send(_)) => SEND_TIMEOUT,
             HomeCall::Message(AppCall::NextEvent {}) => NEXT_EVENT_TIMEOUT,
         }
     }
@@ -236,7 +209,6 @@ struct Launch {
     /// What the person allowed this launch, by resource pattern and action.
     allowed: Vec<(String, String)>,
     sends: VecDeque<Instant>,
-    identity_reads: VecDeque<Instant>,
     waiting: bool,
     /// Raised once, when the record is retired. Open calls end on it.
     retired: Arc<AtomicBool>,
@@ -515,7 +487,6 @@ pub(in crate::api) fn record_launch(
                 app_name,
                 allowed: Vec::new(),
                 sends: VecDeque::new(),
-                identity_reads: VecDeque::new(),
                 waiting: false,
                 retired: Arc::default(),
             },
@@ -647,7 +618,6 @@ fn allows(launch: &Launch, resource: &str, action: &str) -> bool {
 }
 
 struct Admitted {
-    data_dir: PathBuf,
     registry: Arc<ProviderRegistry>,
     principal_id: String,
     retired: Arc<AtomicBool>,
@@ -660,10 +630,9 @@ fn standing(data_dir: &Path, id: &str, call: &HomeCall) -> Result<u64, Value> {
     let not_opened = || refused("denied", "this app was not opened from Home");
     let (context, cid, allowed) = with_home(data_dir, |home| {
         let launch = home.launches.get(id)?;
-        let allowed = call.right().is_none_or(|(resource, action)| {
-            let named = |(name, act): &(String, String)| name == resource && act == action;
-            launch.allowed.iter().any(named)
-        });
+        let (resource, action) = call.right();
+        let named = |(name, act): &(String, String)| name == resource && act == action;
+        let allowed = launch.allowed.iter().any(named);
         Some((launch.context.clone(), launch.cid, allowed))
     })
     .flatten()
@@ -686,7 +655,6 @@ fn admit(data_dir: &Path, id: &str, call: &HomeCall) -> Result<Admitted, Value> 
         let person = launch.context.principal_id().to_string();
         let sends = home.sends.entry(person.clone()).or_default();
         Some(call.within_limits(launch, sends).map(|()| Admitted {
-            data_dir: data_dir.to_path_buf(),
             registry: home.registry.clone(),
             principal_id: person,
             retired: launch.retired.clone(),
@@ -1080,8 +1048,8 @@ mod tests {
             .map(|rest| rest.split('"').next().unwrap())
             .collect();
         assert!(names.len() >= 3, "{names:?}");
-        let calls = [message(&[]), next_event(), HomeCall::HomeIdentity {}];
-        for (resource, _) in calls.iter().filter_map(HomeCall::right) {
+        let calls = [message(&[]), next_event()];
+        for (resource, _) in calls.iter().map(HomeCall::right) {
             let name = resource.strip_prefix("elastos://").unwrap();
             assert!(names.contains(&name), "{resource} is not written here");
         }
@@ -1211,38 +1179,6 @@ mod tests {
         drop(opening);
         let after = home.show(owner, "r-1", "app-2", send);
         assert!(matches!(after, Shown::Unknown));
-    }
-
-    /// The answer is Home's own identity, and only an app that Home opened
-    /// gets it. Asking never makes an identity.
-    #[tokio::test]
-    async fn an_open_app_may_ask_for_homes_identity() {
-        let home = Fixture::new().await;
-        let ask = async |launch| {
-            let answer = home.child.ask(launch, HomeCall::HomeIdentity {}).await;
-            answer.unwrap()
-        };
-        let known = crate::collaboration_profile_authority::load_existing_device_did(home.dir());
-        let known = known.unwrap().expect("the signed-in owner's Home has one");
-        let answer = json!({"status": "ok", "data": {"did": known}});
-        for _ in 0..IDENTITY_READS_PER_MINUTE {
-            assert_eq!(ask("app-1").await, answer);
-        }
-        assert_eq!(code(&ask("app-1").await), "busy");
-        assert_eq!(code(&ask("app-9").await), "denied");
-        retire_all(home.dir());
-        assert_eq!(code(&ask("app-1").await), "denied");
-        assert_eq!(home.asked(), 0);
-
-        let empty = tempfile::tempdir().unwrap();
-        assert_eq!(code(&home_identity(empty.path()).await), "unavailable");
-        assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
-        for extra in [
-            json!({"home_identity": {"person": "b"}}),
-            json!("home_identity"),
-        ] {
-            assert!(serde_json::from_value::<HomeCall>(extra).is_err());
-        }
     }
 
     /// The door opens no file. It passes a reference on only when this

@@ -896,31 +896,31 @@ async fn answer_message_call(
     .await
 }
 
-/// `localhost://did` in the process that runs an installed Home's apps. This
-/// Home's identity belongs to the other process, so reading it goes there.
-/// This process has a key of its own, and nothing may answer with that one.
-/// `None` in a Runtime that holds the identity itself.
-async fn answer_identity_call(
-    ctx: &BridgeContext,
-    dispatch: &ResourceInvokeDispatch,
-) -> Option<serde_json::Value> {
-    #[cfg(unix)]
-    {
-        use crate::api::home_door::{ask_home, home_is_elsewhere, HomeCall};
-        if home_is_elsewhere() {
-            if dispatch.operation == "get_did" {
-                let stopped = || instance_has_ended(ctx);
-                let call = HomeCall::HomeIdentity {};
-                return Some(ask_home(&ctx.session_id, call, stopped).await);
-            }
-            return Some(serde_json::json!({
-                "status": "error", "code": "unavailable",
-                "message": "an app can only read this Home's identity",
-            }));
-        }
+/// `localhost://did` in a process that Home started: the identity Home gave
+/// it. Such a process has a key of its own, and nothing may answer or sign
+/// with that one. `None` in a Runtime that holds the identity itself.
+fn answer_identity_call(homes: Option<String>, operation: &str) -> Option<serde_json::Value> {
+    let did = homes?;
+    Some(if operation == "get_did" {
+        serde_json::json!({"status": "ok", "data": {"did": did}})
+    } else {
+        serde_json::json!({
+            "status": "error", "code": "unavailable",
+            "message": "an app can only read this Home's identity",
+        })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_process_home_started_answers_with_homes_identity_only() {
+    let answer = |operation| answer_identity_call(Some("did:key:home".into()), operation);
+    let read = serde_json::json!({"status": "ok", "data": {"did": "did:key:home"}});
+    assert_eq!(answer("get_did"), Some(read));
+    for other in ["sign", "GET_DID", "get_did/more", ""] {
+        assert_eq!(answer(other).unwrap()["code"], "unavailable", "{other}");
     }
-    let _ = (ctx, dispatch);
-    None
+    assert_eq!(answer_identity_call(None, "get_did"), None);
 }
 
 fn stopped_before_send() -> serde_json::Value {
@@ -3238,7 +3238,10 @@ async fn dispatch_admitted_effect(
     // name a sender.
     let from_home = match dispatch.scheme.as_str() {
         "messaging" => Some(answer_message_call(bridge_ctx, &dispatch).await),
-        "did" => answer_identity_call(bridge_ctx, &dispatch).await,
+        "did" => answer_identity_call(
+            crate::api::gateway::identity_home_gave(),
+            &dispatch.operation,
+        ),
         _ => None,
     };
     if let Some(result) = from_home {

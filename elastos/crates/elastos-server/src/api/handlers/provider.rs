@@ -79,13 +79,12 @@ pub async fn provider_proxy(
             "messages are sent and read by apps only".into(),
         ));
     }
-    // In the process that runs an installed Home's apps, an app reads this
-    // Home's identity on the app bridge. That process has a key of its own,
-    // and this route could only answer with that one.
-    #[cfg(unix)]
+    // In a process that Home started, an app reads this Home's identity on the
+    // app bridge. That process has a key of its own, and this route could only
+    // answer with that one.
     if scheme.eq_ignore_ascii_case("did")
         && !owner_shell
-        && crate::api::home_door::home_is_elsewhere()
+        && crate::api::gateway::identity_home_gave().is_some()
     {
         return Err((
             StatusCode::FORBIDDEN,
