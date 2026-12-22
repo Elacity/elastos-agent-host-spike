@@ -3,7 +3,7 @@ use super::*;
 use crate::bundle_admission::PartRefusal;
 use elastos_module_record as record;
 
-fn part(marker: &str) -> Vec<u8> {
+pub(crate) fn part(marker: &str) -> Vec<u8> {
     wat::parse_str(format!(
         r#"(module (memory (export "memory") 1)
             (func (export "alloc") (param i32) (result i32) i32.const 16)
@@ -38,7 +38,7 @@ fn recorded(mut module: Vec<u8>, name: &str, pins: &[(&str, &[u8])], key: &Signi
 
 /// An app that calls its part `helper` once. It ends as failed unless the
 /// Runtime gave it that part and ran it.
-fn caller(pinned: &[u8], key: &SigningKey) -> Vec<u8> {
+pub(crate) fn caller(pinned: &[u8], key: &SigningKey) -> Vec<u8> {
     let hex: String = pinned.iter().map(|byte| format!("\\{byte:02x}")).collect();
     let source = include_str!("../../../../tests/fixtures/components/v2-part-call.wat")
         .replace("PART-LENGTH", &pinned.len().to_string())
@@ -47,8 +47,11 @@ fn caller(pinned: &[u8], key: &SigningKey) -> Vec<u8> {
     recorded(module, "parts-app", &[("helper", pinned)], key)
 }
 
+/// A file of the parts folder: its name and bytes.
+type File<'a> = (&'a str, &'a [u8]);
+
 /// Write an app folder.
-fn app(home: &Home, folder: &str, component: &[u8], files: &[(&str, &[u8])]) -> PathBuf {
+fn app(home: &Home, folder: &str, component: &[u8], files: &[File<'_>]) -> PathBuf {
     let manifest = v2_manifest("parts-app", serde_json::Value::Null);
     let folder = home.bundle(folder, &manifest, component);
     fs::create_dir_all(folder.join("modules")).unwrap();
@@ -156,7 +159,15 @@ async fn a_wrong_part_is_refused_by_name_at_install_and_at_every_start() {
     let pins_theirs = caller(&theirs, &publisher);
     let good = app(&home, "good", &component, &[("helper.wasm", &helper)]);
     let good_cid = bundle_cid(&good).unwrap();
-    let rows: [(&str, &[u8], Vec<(&str, &[u8])>, &str, PartRefusal, &str); 6] = [
+    type Row<'a> = (
+        &'a str,
+        &'a [u8],
+        Vec<File<'a>>,
+        &'a str,
+        PartRefusal,
+        &'a str,
+    );
+    let rows: [Row<'_>; 6] = [
         (
             "changed",
             &component,

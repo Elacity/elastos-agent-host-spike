@@ -7525,7 +7525,7 @@ async fn provider_install_stage_refuses_real_escaped_passkey_request_size_before
 }
 
 #[cfg(unix)]
-mod app_parts;
+pub(crate) mod app_parts;
 
 #[cfg(unix)]
 mod approved_provider_start {
