@@ -1121,7 +1121,8 @@ async fn dispatch_inbox_action(
         // counts here first, because the app can use it at once.
         #[cfg(unix)]
         let card = super::super::home_door::take_card(data_dir, request_id)
-            .filter(|card| approve && super::super::home_door::allow(data_dir, card));
+            .filter(|_| approve)
+            .inspect(|card| super::super::home_door::allow(data_dir, card));
         let answered = match approve {
             true => approve_runtime_capability_request(data_dir, request_id).await,
             false => deny_runtime_capability_request(data_dir, request_id).await,
