@@ -2483,19 +2483,24 @@ pub async fn spawn_resource_bridge(
             "Resource microVM bridge: bidirectional connection accepted for {}",
             socket_display
         );
-        let (reader, writer) = stream.into_split();
-        serve_guest_frames(reader, writer, &ctx, GUEST_FRAME_TIMEOUT).await;
+        serve_resource_connection(stream, ctx).await;
         tracing::info!("Resource bridge closed for {}", socket_display);
     });
 
     Ok(())
 }
 
+#[cfg(unix)]
+async fn serve_resource_connection(stream: tokio::net::UnixStream, ctx: Option<BridgeContext>) {
+    let (reader, writer) = stream.into_split();
+    serve_guest_frames(reader, writer, &ctx, GUEST_FRAME_TIMEOUT).await;
+}
+
 /// Time a guest has to finish a frame, counted from the moment the bridge
 /// first sees a byte of it. The wait for that first byte is not limited when
 /// nothing is buffered: between frames the bridge keeps no frame buffer.
 #[cfg(unix)]
-const GUEST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+const GUEST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
 fn guest_policy(frame_timeout: Duration) -> FramePolicy {
@@ -2504,7 +2509,7 @@ fn guest_policy(frame_timeout: Duration) -> FramePolicy {
         cap_mode: CapMode::WireIncludingNewline,
         frame_timeout,
         idle_policy: IdlePolicy::WaitWithoutDeadline,
-        oversize_policy: OversizePolicy::DrainToNewline,
+        oversize_policy: OversizePolicy::FailImmediately,
     }
 }
 
@@ -2588,6 +2593,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> AsyncWrite for TokioWrite<W> {
 enum GuestFrame {
     Line,
     TooLarge,
+    Incomplete,
     Timeout,
     Closed,
 }
@@ -2609,7 +2615,8 @@ async fn read_guest_frame<R: tokio::io::AsyncRead + Unpin>(
         }
         FrameOutcome::TooLarge => GuestFrame::TooLarge,
         FrameOutcome::Timeout => GuestFrame::Timeout,
-        FrameOutcome::Eof | FrameOutcome::Incomplete | FrameOutcome::Io(_) => GuestFrame::Closed,
+        FrameOutcome::Incomplete => GuestFrame::Incomplete,
+        FrameOutcome::Eof | FrameOutcome::Io(_) => GuestFrame::Closed,
     }
 }
 
@@ -2671,21 +2678,26 @@ async fn serve_guest_frames_with_buf(
                     }
                 }
             }
-            GuestFrame::TooLarge => {
-                tracing::warn!("Resource bridge: oversized frame dropped");
-                request_too_large_envelope()
-            }
-            GuestFrame::Timeout => {
-                tracing::warn!("Resource bridge: frame not finished in time, closing");
-                let error = serialize_bridge_response(bridge_error_envelope(
-                    0,
-                    "request_timeout",
-                    "resource frame was not finished in time",
-                ));
+            GuestFrame::Closed => break,
+            refused => {
+                let error = match refused {
+                    GuestFrame::TooLarge => request_too_large_envelope(),
+                    GuestFrame::Incomplete => bridge_error_envelope(
+                        0,
+                        "incomplete_request",
+                        "Resource frame ended before the newline",
+                    ),
+                    _ => bridge_error_envelope(
+                        0,
+                        "request_timeout",
+                        "Resource frame was not finished in time",
+                    ),
+                };
+                tracing::warn!("Resource bridge: frame refused, closing");
+                let error = serialize_bridge_response(error);
                 let _ = write_guest_reply(&mut writer, &error).await;
                 break;
             }
-            GuestFrame::Closed => break,
         };
         *frame = Vec::new();
 
@@ -2777,15 +2789,10 @@ mod guest_frame_tests {
         let over = read_with(&mut reader, &mut line).await;
         assert!(matches!(over, GuestFrame::TooLarge));
         assert!(line.capacity() <= MAX_RESOURCE_FRAME_BYTES);
-        assert!(matches!(
-            read_with(&mut reader, &mut line).await,
-            GuestFrame::Line
-        ));
-        assert_eq!(line, b"ok\n");
     }
 
     #[tokio::test]
-    async fn guest_frame_endless_line_stays_bounded_and_times_out() {
+    async fn guest_frame_endless_line_is_refused_at_the_limit() {
         let source = ReadyReader {
             chunks: Default::default(),
             fill: Some(b'x'),
@@ -2799,9 +2806,11 @@ mod guest_frame_tests {
             read_guest_frame(&mut reader, &mut line, Duration::from_secs(1)),
         )
         .await
-        .expect("an always-ready reader must still meet the deadline");
-        assert!(matches!(frame, GuestFrame::Timeout));
-        assert!(reader.get_mut().0.total > MAX_RESOURCE_FRAME_BYTES);
+        .expect("an endless line must be refused");
+        assert!(matches!(frame, GuestFrame::TooLarge));
+        let read = reader.get_mut().0.total;
+        let limit = MAX_RESOURCE_FRAME_BYTES + 2 * elastos_common::bounded_line::READ_BUF_BYTES;
+        assert!(read > MAX_RESOURCE_FRAME_BYTES && read <= limit, "{read}");
         assert!(line.capacity() <= MAX_RESOURCE_FRAME_BYTES);
     }
 
@@ -3016,18 +3025,16 @@ mod guest_frame_tests {
     }
 
     #[tokio::test]
-    async fn guest_bridge_answers_oversize_serves_next_then_closes_on_timeout() {
+    async fn guest_bridge_answers_oversize_and_closes() {
         use tokio::io::AsyncWriteExt;
         let (mut tx, rx) = tokio::io::duplex(1 << 16);
         let feed = tokio::spawn(async move {
             let big = "x".repeat(MAX_RESOURCE_FRAME_BYTES);
             tx.write_all(big.as_bytes()).await.unwrap();
-            tx.write_all(b"\n").await.unwrap();
+            // The bridge may have closed by now, and serves nothing after the refusal.
             let next =
                 r#"{"id":7,"request":{"type":"launch_capsule","cid":"QmExample","config":{}}}"#;
-            tx.write_all(next.as_bytes()).await.unwrap();
-            tx.write_all(b"\n{\"id\":8").await.unwrap();
-            tx
+            let _ = tx.write_all(format!("\n{next}\n").as_bytes()).await;
         });
         let mut out = Vec::new();
         tokio::time::timeout(
@@ -3035,18 +3042,15 @@ mod guest_frame_tests {
             serve_guest_frames(rx, &mut out, &None, SHORT),
         )
         .await
-        .expect("bridge must close a stalled frame");
-        drop(feed.await.unwrap());
+        .expect("bridge must close after an oversized frame");
+        feed.await.unwrap();
         let replies: Vec<serde_json::Value> = out
             .split(|b| *b == b'\n')
             .filter(|part| !part.is_empty())
             .map(|part| serde_json::from_slice(part).unwrap())
             .collect();
-        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(replies.len(), 1, "{replies:?}");
         assert_eq!(replies[0]["response"]["code"], "request_too_large");
-        assert_eq!(replies[1]["id"], 7);
-        assert_eq!(replies[1]["response"]["code"], "not_capsule_kernel_abi");
-        assert_eq!(replies[2]["response"]["code"], "request_timeout");
     }
 
     #[tokio::test]
@@ -3259,9 +3263,9 @@ mod guest_frame_tests {
         // Independent literal checks matching SECURITY.md (not the module constants).
         assert_eq!(policy.max_bytes, 1_048_576);
         assert_eq!(policy.cap_mode, CapMode::WireIncludingNewline);
-        assert_eq!(policy.frame_timeout, Duration::from_secs(60));
+        assert_eq!(policy.frame_timeout, Duration::from_secs(10));
         assert_eq!(policy.idle_policy, IdlePolicy::WaitWithoutDeadline);
-        assert_eq!(policy.oversize_policy, OversizePolicy::DrainToNewline);
+        assert_eq!(policy.oversize_policy, OversizePolicy::FailImmediately);
         assert_eq!(READ_BUF_BYTES, 8 * 1024);
 
         assert!(matches_security_doc(&security_md, &policy, READ_BUF_BYTES));
@@ -3269,7 +3273,7 @@ mod guest_frame_tests {
         assert!(!matches_security_doc(
             &security_md,
             &FramePolicy {
-                frame_timeout: Duration::from_secs(61),
+                frame_timeout: Duration::from_secs(11),
                 ..policy
             },
             READ_BUF_BYTES,
@@ -3284,7 +3288,7 @@ mod guest_frame_tests {
         ));
         assert!(!matches_security_doc(
             &security_md.replace(
-                "60 seconds, 1 MiB of wire bytes including the newline",
+                "10 seconds, 1 MiB of wire bytes including the newline",
                 "30 seconds, 1 MiB of wire bytes including the newline",
             ),
             &policy,
@@ -3322,42 +3326,6 @@ mod guest_frame_tests {
             .collect();
         assert_eq!(replies.len(), 2, "{replies:?}");
         assert_eq!(replies[0]["id"], 7);
-        assert_eq!(replies[1]["id"], 8);
-    }
-
-    #[tokio::test]
-    async fn guest_frame_refill_after_oversized_drain() {
-        use tokio::io::AsyncWriteExt;
-        const FRAME: Duration = Duration::from_millis(800);
-        let (mut tx, rx) = tokio::io::duplex(1 << 16);
-        let feed = tokio::spawn(async move {
-            let mut first = vec![b'x'; MAX_RESOURCE_FRAME_BYTES];
-            tx.write_all(&first).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(560)).await;
-            first.clear();
-            tx.write_all(b"\n{\"id\":8").await.unwrap();
-            tokio::time::sleep(Duration::from_millis(480)).await;
-            tx.write_all(
-                b",\"request\":{\"type\":\"launch_capsule\",\"cid\":\"QmExample\",\"config\":{}}}\n",
-            )
-            .await
-            .unwrap();
-        });
-        let mut out = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            serve_guest_frames(rx, &mut out, &None, FRAME),
-        )
-        .await
-        .expect("frame after oversized drain must finish");
-        feed.await.unwrap();
-        let replies: Vec<serde_json::Value> = out
-            .split(|b| *b == b'\n')
-            .filter(|part| !part.is_empty())
-            .map(|part| serde_json::from_slice(part).unwrap())
-            .collect();
-        assert!(replies.len() >= 2, "{replies:?}");
-        assert_eq!(replies[0]["response"]["code"], "request_too_large");
         assert_eq!(replies[1]["id"], 8);
     }
 
@@ -10718,6 +10686,90 @@ pub(crate) mod tests {
         assert_eq!(response["id"], 7);
         assert_eq!(response["response"]["type"], "error");
         assert_eq!(response["response"]["code"], "not_capsule_kernel_abi");
+    }
+
+    #[cfg(unix)]
+    async fn socket_reply(input: &[u8], eof: bool, idle: bool) -> Option<serde_json::Value> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::{pause, resume, timeout};
+        let (socket, guest) = tokio::net::UnixStream::pair().unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let exchange = async {
+            if idle {
+                for id in [1, 2] {
+                    let ping = format!("{{\"id\":{id},\"request\":{{\"type\":\"ping\"}}}}\n");
+                    let sent = writer.write_all(ping.as_bytes()).await;
+                    assert!(sent.is_ok(), "guest disconnected before ping {id}");
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let pong: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(pong["id"], id);
+                    assert_eq!(pong["response"]["type"], "pong");
+                    if id == 1 {
+                        pause();
+                        tokio::time::sleep(Duration::from_secs(11)).await;
+                        resume();
+                    }
+                }
+            }
+            let start = Instant::now();
+            writer.write_all(input).await.unwrap();
+            if eof {
+                writer.shutdown().await.unwrap();
+            }
+            let reply = lines.next_line().await.unwrap();
+            if idle {
+                assert!(start.elapsed() >= Duration::from_secs(10));
+            }
+            assert_eq!(lines.next_line().await.unwrap(), None);
+            reply.map(|line| serde_json::from_str(&line).unwrap())
+        };
+        // 11 s idle + 10 s for the started frame + 3 s I/O. Other cases only need I/O.
+        let limit = Duration::from_secs(if idle { 24 } else { 3 });
+        let session = futures_util::future::join(exchange, serve_resource_connection(guest, None));
+        let result = timeout(limit, session).await;
+        result.expect("bridge waited for a newline").0
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_stops_on_invalid_utf8() {
+        let input = b"\xff\n{\"id\":1,\"request\":{\"type\":\"ping\"}}\n";
+        assert_eq!(socket_reply(input, true, false).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_keeps_idle_guest() {
+        let reply = socket_reply(b"{", false, true).await.unwrap();
+        assert_eq!(reply["response"]["code"], "request_timeout");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_refuses_without_newline() {
+        let input = vec![b'x'; MAX_RESOURCE_FRAME_BYTES + 1];
+        let reply = socket_reply(&input, false, false).await.unwrap();
+        assert_eq!(reply["response"]["code"], "request_too_large");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_refuses_partial_request() {
+        let ping = br#"{"id":3,"request":{"type":"ping"}}"#;
+        let reply = socket_reply(ping, true, false).await.unwrap();
+        assert_eq!(reply["response"]["code"], "incomplete_request");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wire_u05_socket_accepts_exact_limit() {
+        let mut ping = br#"{"id":7,"request":{"type":"ping"}}"#.to_vec();
+        ping.resize(MAX_RESOURCE_FRAME_BYTES - 1, b' ');
+        ping.push(b'\n');
+        let reply = socket_reply(&ping, true, false).await.unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["response"]["type"], "pong");
     }
 
     #[tokio::test]

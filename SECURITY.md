@@ -391,12 +391,13 @@ even when handling the previous request took longer than the frame timeout.
 A read that finishes after the deadline is refused.
 
 The microVM resource bridge (`WireIncludingNewline`, `WaitWithoutDeadline`,
-`DrainToNewline`, 60 seconds, 1 MiB of wire bytes including the newline)
-drops an oversized frame up to its newline and answers it. A frame must be
-complete within 60 seconds of the moment the bridge first sees one of its
-bytes, whether it sees it while reading, while handling the previous request
-or while writing that request's reply; if not, the bridge answers and
-closes. Only a guest with nothing buffered between frames is left to wait
+`FailImmediately`, 10 seconds, 1 MiB of wire bytes including the newline)
+answers an oversized, late or unterminated frame with an error and closes the
+connection. A frame must be complete within 10 seconds of the moment the bridge
+first sees one of its bytes, whether it sees it while reading, while handling
+the previous request or while writing that request's reply. The bridge accepts
+one connection for each VM launch, so restart the VM to restore provider access.
+Only a guest with nothing buffered between frames is left to wait
 without a deadline; the bridge then holds its 8 KiB read buffer but no frame
 buffer.
 

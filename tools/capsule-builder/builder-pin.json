@@ -5,6 +5,7 @@
   "target": "wasm32-unknown-unknown",
   "base_image_digest": "sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb",
   "recipe_sha256": "db8ce89783cda9522becbcf5c8ce509ea7ea0bacfc77d345fe7cf51200dca132",
-  "builder_image": null,
-  "builder_image_status": "not-built"
+  "builder_image": "docker.io/library/rust@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb",
+  "builder_image_status": "built",
+  "wasm_std_tree_sha256": "b70df955babe746256000867d493d72d9a3e6eb63eb51aefa5fc11e4ad3ab049"
 }

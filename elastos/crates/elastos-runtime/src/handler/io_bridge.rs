@@ -824,6 +824,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wire_u05_stdio_counts_bytes_before_utf8_and_accepts_limit() {
+        let (bridge, _) = create_test_bridge().await;
+        let ping = r#"{"id":9,"request":{"type":"ping","note":"Name: 💡"}}"#;
+        let mut input = ping.as_bytes().to_vec();
+        input.resize(MAX_LINE_BYTES, b' ');
+        input.push(b'\n');
+        input.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES - 1));
+        input.extend_from_slice("💡\n".as_bytes());
+        let mut output = Vec::new();
+        bridge.process_lines(Cursor::new(input), &mut output).await;
+        let replies: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], 9);
+        assert_eq!(replies[0]["response"]["type"], "pong");
+        assert_eq!(replies[1]["response"]["code"], "request_too_large");
+    }
+
+    #[tokio::test]
     async fn test_process_lines() {
         let (bridge, _) = create_test_bridge().await;
 
