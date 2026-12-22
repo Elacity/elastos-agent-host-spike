@@ -7,8 +7,8 @@ use anyhow::{ensure, Result};
 use elastos_runtime::provider::{
     is_bridge_transport_failure, CapsuleProvider, ProviderBridge, ProviderError, ProviderRegistry,
 };
-use elastos_server::binaries;
 use elastos_server::managed::{ObjectCall, ObjectOpen, Peer};
+use elastos_server::{binaries, library::fill_fenced_library_fields};
 use std::{path::Path, sync::Arc, time::Duration};
 
 const PROVIDER: &str = "object-provider";
@@ -63,7 +63,7 @@ impl ManagedStartup {
         let claim = Arc::new(CapsuleProvider::with_scheme(bridge.clone(), "object"));
         let result = match registry.register_sub_provider("object", claim).await {
             Ok(()) => tokio::select! {
-                result = relay(&mut stream, home, self.runtime, registry) => result,
+                result = relay(&mut stream, home, self.runtime, &self.root, registry) => result,
                 Some(_) = bridge.exited() => Err(anyhow::anyhow!("Library's helper exited")),
             },
             Err(error) => Err(error.into()),
@@ -79,6 +79,7 @@ async fn relay(
     stream: &mut tokio::io::BufReader<tokio::net::UnixStream>,
     home: Peer,
     runtime: Peer,
+    root: &Path,
     registry: &ProviderRegistry,
 ) -> Result<()> {
     use tokio::io::AsyncBufReadExt;
@@ -93,7 +94,11 @@ async fn relay(
             _ = stream.fill_buf() => anyhow::bail!("lost channel or overlapping Library calls"),
         };
         let reply = match result {
-            Ok(reply) => reply,
+            Ok(mut reply) => {
+                // The fenced helper cannot read the list of viewers.
+                fill_fenced_library_fields(root, &mut reply);
+                reply
+            }
             // A failed call on a live helper gets one answer.
             Err(error)
                 if !matches!(&error, ProviderError::NoProvider(_))

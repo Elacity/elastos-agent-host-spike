@@ -2,7 +2,7 @@
 //! then starts the browser-facing Home process with one inherited stream per
 //! operation. Home receives only the public identity and opens no key file.
 use super::managed::{
-    self, localhost::InitialCheck, Endpoint, LocalRoots, ManagedStartup, VerifiedInstall,
+    localhost::InitialCheck, Endpoint, LocalRoots, ManagedStartup, VerifiedInstall,
 };
 use crate::localhost_file_migration::MarkerPlan;
 use anyhow::{Context, Result};
@@ -13,7 +13,6 @@ use elastos_runtime::{
 };
 use elastos_server::{
     api::gateway::GatewayCollaborationContext,
-    binaries,
     collaboration_startup::load_and_accept_collaboration_startup_configuration,
     documents::DocumentsProvider,
     gateway_cmd::{serve_managed_home, GatewayControlPlane},
@@ -717,7 +716,7 @@ mod tests {
             runtime(ours, install(root, &did)),
             home(theirs, home_root.path(), LIMIT)
         );
-        let (peer, identity) = peer.unwrap();
+        let (peer, _) = peer.unwrap();
         let registry = peer.registry.clone();
         let read = async {
             #[cfg(target_os = "linux")]
@@ -949,7 +948,7 @@ mod tests {
             runtime(ours, install(root, &did)),
             home(theirs, home_root.path(), LIMIT)
         );
-        let (peer, identity) = peer.unwrap();
+        let (peer, _) = peer.unwrap();
         let registry = peer.registry.clone();
         let session = async {
             #[cfg(target_os = "linux")]
