@@ -213,11 +213,24 @@ pub fn resolve_verified_provider_binary(
     Ok(checked_native_provider(&path))
 }
 
+/// A managed install starts only its own helpers. No variable can name others.
+fn override_bin_dir(
+    data_dir: &Path,
+    named: Option<std::ffi::OsString>,
+) -> anyhow::Result<Option<PathBuf>> {
+    #[cfg(unix)]
+    if named.is_some() && crate::update_controller::managed_install(data_dir)? {
+        return Ok(None);
+    }
+    let _ = data_dir;
+    Ok(named.map(PathBuf::from))
+}
+
 pub fn resolve_verified_native_provider_binary_with_data_dir(
     data_dir: &Path,
     name: &str,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
+    let bin_dir = override_bin_dir(data_dir, std::env::var_os("ELASTOS_CAPSULE_BIN_DIR"))?;
     resolve_verified_native_provider_binary_with_bin_dir(data_dir, name, bin_dir.as_deref())
 }
 
@@ -403,7 +416,7 @@ impl AdmittedProvider {
     /// the manifest compiled into this binary. Every other provider still
     /// reads `capsules/<key>/capsule.json`.
     pub fn admit(data_dir: &Path, key: &str) -> anyhow::Result<Option<Self>> {
-        let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
+        let bin_dir = override_bin_dir(data_dir, std::env::var_os("ELASTOS_CAPSULE_BIN_DIR"))?;
         let signers = setup::installed_release_signers(data_dir)?;
         Self::admit_with_bin_dir(data_dir, key, bin_dir.as_deref(), &signers)
     }
@@ -707,6 +720,18 @@ mod tests {
         })
     }
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn a_managed_install_ignores_a_folder_override() {
+        let data = tempfile::tempdir().unwrap();
+        let named = || Some("elsewhere".into());
+        let chosen = |named| override_bin_dir(data.path(), named).unwrap();
+        assert_eq!(chosen(named()), Some(PathBuf::from("elsewhere")));
+        std::fs::create_dir(data.path().join("managed-install")).unwrap();
+        assert_eq!(chosen(named()), None);
+        assert_eq!(chosen(None), None);
+    }
+
     #[test]
     fn resolve_verified_native_provider_binary_rejects_unstamped_external_binary() {
         let temp = tempfile::tempdir().unwrap();

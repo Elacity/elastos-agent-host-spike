@@ -137,7 +137,7 @@ fn installed_runtime(install_path: &str, current: std::io::Result<PathBuf>) -> O
 // The installer owns this marker. The trusted source and the device key may
 // both be missing, so neither can determine whether a root is managed.
 #[cfg(unix)]
-fn managed_install(data: &Path) -> Result<bool> {
+pub(crate) fn managed_install(data: &Path) -> Result<bool> {
     path_present(&data.join("managed-install")).context(
         "Cannot check the managed installation marker. Check the data directory and retry setup.",
     )

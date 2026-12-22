@@ -1393,7 +1393,8 @@ fn signed_component_pin(
 }
 
 /// Verify the signed release and installed bytes without making a launch copy.
-/// A later start must carry this pin through to the bridge.
+/// A later start must carry this pin through to the bridge. The release can
+/// name SHA-512 or use capitals. The bridge takes only the SHA-256 of the bytes.
 #[cfg(unix)]
 pub fn verify_signed_component_pin(
     data_dir: &Path,
@@ -1401,8 +1402,8 @@ pub fn verify_signed_component_pin(
     path: &Path,
 ) -> anyhow::Result<(PathBuf, String)> {
     let (path, checksum) = signed_component_pin(data_dir, name, path)?;
-    verified_executable::VerifiedExecutable::prepare_in_place(&path, &checksum)?;
-    Ok((path, checksum))
+    let held = verified_executable::VerifiedExecutable::prepare_in_place(&path, &checksum)?;
+    Ok((path, format!("sha256:{}", held.held_content_sha256())))
 }
 
 #[cfg(unix)]

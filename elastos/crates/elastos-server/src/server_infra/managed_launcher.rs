@@ -30,7 +30,11 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, sync::oneshot, task::spawn_blocking};
+use tokio::{
+    io::AsyncReadExt,
+    sync::oneshot,
+    task::{spawn_blocking, JoinSet},
+};
 
 mod channel;
 pub(crate) mod record;
@@ -53,13 +57,26 @@ impl std::error::Error for MissingInstallerIdentity {}
 pub(crate) async fn enter_managed_home(on_ready: fn(&str), no_open: bool) -> Result<()> {
     let root = default_data_dir();
     if let Some((local, links)) = channel::inherited()? {
-        return Box::pin(run_home(local, links, &root, on_ready)).await;
+        end(Box::pin(run_home(local, links, &root, on_ready)).await);
     }
     Box::pin(run_runtime(&root, no_open)).await
 }
 
 /// How long Home waits for a Runtime that is alive but still checking files.
 const CHECK_WAIT: Duration = Duration::from_secs(120);
+
+/// Runtime's own limit for the whole first check. It ends before Home's wait.
+const CHECK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 110 });
+
+/// End the process here, not through `main`. A step can still wait for a lock
+/// that another program keeps, and `main` would wait for that step. The end of
+/// the process frees every lock it holds, so the next start is not blocked.
+fn end(result: Result<()>) -> ! {
+    if let Err(error) = &result {
+        eprintln!("Error: {error:?}");
+    }
+    std::process::exit(result.is_err().into())
+}
 
 fn home_addr() -> String {
     format!("localhost:{BROWSER_HOME_PORT}")
@@ -81,20 +98,34 @@ async fn run_runtime(root: &Path, no_open: bool) -> Result<()> {
     };
     // Custody comes first. Without the installed key no Home process starts.
     let admitted = admit(runtime, links, install).await?;
-    let mut child = channel::spawn_home(&binary, no_open, home, inherited)?;
-    let mut serving = std::pin::pin!(serve_home(admitted, root));
+    let child = channel::spawn_home(&binary, no_open, home, inherited)?;
+    end(supervise(admitted, child, &mut stop, root).await)
+}
+
+async fn supervise(
+    admitted: Admitted,
+    mut child: tokio::process::Child,
+    stop: &mut StopSignals,
+    root: &Path,
+) -> Result<()> {
+    // A task of its own, so nothing in it can delay a stop.
+    let mut serving = JoinSet::new();
+    let root = root.to_owned();
+    serving.spawn(async move { serve_home(admitted, &root).await });
     let result = tokio::select! {
-        result = &mut serving => {
-            Err(result.err().unwrap_or_else(|| anyhow::anyhow!("Runtime stopped serving Home")))
+        served = serving.join_next() => {
+            stop_home(&mut child).await?;
+            match served {
+                Some(served) => served?.and_then(|()| anyhow::bail!("Runtime stopped serving Home")),
+                None => Ok(()),
+            }
         }
-        status = child.wait() => return home_result(status?),
+        status = child.wait() => home_result(status?),
         // Keep serving while Home closes its open requests.
-        () = stop.next() => tokio::select! {
-            result = stop_home(&mut child) => return result,
-            _ = &mut serving => Ok(()),
-        },
+        () = stop.next() => stop_home(&mut child).await,
     };
-    stop_home(&mut child).await?;
+    // Give the helpers this task started a moment to end with it.
+    let _ = tokio::time::timeout(Duration::from_secs(5), serving.shutdown()).await;
     result
 }
 
@@ -193,20 +224,12 @@ async fn check_home(
     check: ManagedStartup,
     decrypt: Option<ManagedStartup>,
     localhost: Endpoint,
-    root: &Path,
     addr: &str,
 ) -> Result<Checked> {
-    // Home's object helper reads this key itself. Home must not open it, so
-    // check it before Home gets an answer and can start that helper.
-    let data = root.to_owned();
-    let prepared =
-        spawn_blocking(move || elastos_server::library::prepare_object_helper(&data)).await?;
-    if let Err(error) = prepared {
-        tracing::warn!("Library stays off: {error:#}");
-    }
-    let check = check
-        .start_check(addr, LocalhostProfile::CheckedHelper)
-        .await?;
+    let started = check.start_check(addr, LocalhostProfile::CheckedHelper);
+    let check = tokio::time::timeout(CHECK_LIMIT, started)
+        .await
+        .context("Runtime could not finish checking local files in time. Close other ElastOS programs, then open Home again.")??;
     match &check.roots {
         LocalRoots::Ready(MarkerPlan::Write) => tracing::info!("Local app folders created."),
         LocalRoots::Ready(_) => tracing::info!("Local app folders verified."),
@@ -250,7 +273,7 @@ async fn serve_home(admitted: Admitted, root: &Path) -> Result<()> {
         credentials,
         life,
     } = admitted;
-    let checked = check_home(check, decrypt, localhost, root, &home_addr()).await?;
+    let checked = check_home(check, decrypt, localhost, &home_addr()).await?;
     let registry = Arc::new(ProviderRegistry::new());
     let audit = Arc::new(AuditLog::new());
     let store = super::serve_capability_store(root).await?;
@@ -354,26 +377,30 @@ impl HomeStart {
     /// optional helper must not delay that answer. `ready` tells when the
     /// optional helpers are up or have failed.
     async fn follow(self, identity: &AdmittedIdentity, ready: oneshot::Sender<()>) -> Result<()> {
-        let files = self.localhost.follow_profile(
-            self.local,
-            &self.root,
-            &self.registry,
-            LocalhostProfile::CheckedHelper,
-        );
+        let (local, root, registry) = (self.local, self.root.clone(), self.registry.clone());
+        let files = async move {
+            self.localhost
+                .follow_profile(local, &root, &registry, LocalhostProfile::CheckedHelper)
+                .await
+        };
         let helpers = async {
-            start_helpers(
-                self.decrypt,
-                self.local,
-                &self.root,
-                identity,
-                &self.registry,
-            )
-            .await;
+            start_helpers(self.decrypt, local, &self.root, identity, &self.registry).await;
             let _ = ready.send(());
         };
-        let (files, ()) = tokio::join!(files, helpers);
-        files
+        beside(files, helpers).await
     }
+}
+
+/// Run `files` as a task of its own. Checking and copying a helper program
+/// can hold up the task that does it, and Runtime would give up on Home.
+async fn beside(
+    files: impl std::future::Future<Output = Result<()>> + Send + 'static,
+    work: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let mut task = JoinSet::new();
+    task.spawn(files);
+    work.await;
+    task.join_next().await.context("the file task is gone")??
 }
 
 /// Home starts without these. Without one, its requests stay refused.
@@ -389,8 +416,8 @@ async fn start_helpers(
             tracing::warn!("protected content stays off: {error:#}");
         }
     }
-    // Runtime leaves ElastOS unmade while the first check is deferred.
-    if !local_apps::refusal_leaves_elastos_unmade(root) {
+    // Only Runtime knows whether the folders and the recovery key are ready.
+    if identity.library() {
         start_object(root, identity, registry).await;
     }
 }
@@ -425,30 +452,30 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
     };
     let addr = home_addr();
     let (ready, helpers) = oneshot::channel();
-    let followers = async {
-        let keep = |name: &'static str, result: Result<()>| {
-            if let Err(error) = result {
-                tracing::warn!("{name} stopped: {error:#}");
-            }
-        };
-        tokio::join!(
-            async { keep("local files", home.follow(&identity, ready).await) },
-            async { keep("chain", links.chain.follow_chain(local, &registry).await) },
-            async {
-                keep(
-                    "identity helper",
-                    links.did.follow_did(local, &registry).await,
-                )
-            },
-            async {
-                keep(
-                    "messaging",
-                    follow_messaging(links.carrier, local, root).await,
-                )
-            },
-        );
-        std::future::pending::<()>().await;
-    };
+    // One task each: every one of them answers Runtime within a time limit.
+    let mut followers = JoinSet::new();
+    fn keep(name: &'static str, result: Result<()>) {
+        if let Err(error) = result {
+            tracing::warn!("{name} stopped: {error:#}");
+        }
+    }
+    followers.spawn(async move { keep("local files", home.follow(&identity, ready).await) });
+    let claims = registry.clone();
+    followers.spawn(async move { keep("chain", links.chain.follow_chain(local, &claims).await) });
+    let claims = registry.clone();
+    followers.spawn(async move {
+        keep(
+            "identity helper",
+            links.did.follow_did(local, &claims).await,
+        )
+    });
+    let data = root.to_owned();
+    followers.spawn(async move {
+        keep(
+            "messaging",
+            follow_messaging(links.carrier, local, &data).await,
+        )
+    });
     let serve = async {
         let _ = helpers.await;
         super::register_content_plane(&registry, root).await?;
@@ -467,7 +494,6 @@ async fn run_home(local: Peer, links: Links, root: &Path, on_ready: fn(&str)) ->
     tokio::select! {
         result = serve => result,
         _ = life.read_u8() => anyhow::bail!("Runtime stopped, so Home stopped too. Open Home again."),
-        () = followers => unreachable!("the followers never finish"),
     }
 }
 
@@ -532,13 +558,11 @@ mod tests {
 
     // The Runtime and Home halves of a real start, without the gateway.
     async fn runtime(links: Links, install: VerifiedInstall<'_>) -> Result<Checked> {
-        let root = install.root;
         let admitted = admit(RUNTIME, links, install).await?;
         check_home(
             admitted.check,
             admitted.decrypt,
             admitted.localhost,
-            root,
             "fixture",
         )
         .await
@@ -792,5 +816,89 @@ mod tests {
         };
         read_through_home(|_, _| (), change, ready).await;
         drop(partner);
+    }
+
+    // Any lock another program keeps must end the first check on time.
+    #[tokio::test]
+    async fn runtime_gives_up_when_another_program_keeps_the_audit_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let home_root = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let did = start_install(root);
+        // A complete first check creates the folders.
+        let (ours, theirs) = pair();
+        let (authority, peer) = tokio::join!(
+            runtime(ours, install(root, &did)),
+            home(theirs, home_root.path(), LIMIT)
+        );
+        assert!(peer.unwrap().1.library());
+        drop(authority.unwrap());
+        let path = root.join("ElastOS/System/Auth/audit-chain-required.json.lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .unwrap();
+        lock.try_lock().unwrap();
+        let (ours, theirs) = pair();
+        let request = elastos_server::managed::CheckLocalhost {
+            home: HOME,
+            profile: LocalhostProfile::CheckedHelper,
+        };
+        let request = serde_json::to_vec(&request).unwrap();
+        let mut stream = &theirs.check.stream;
+        std::io::Write::write_all(&mut stream, &request).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let error = tokio::time::timeout(LIMIT, runtime(ours, install(root, &did)))
+            .await
+            .expect("Runtime still waits for the lock")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("in time"), "{error:#}");
+        // The test runtime also waits for the blocked step, as `main` would.
+        drop(lock);
+    }
+
+    // A recovery key that Runtime refuses keeps Library off in Home as well.
+    #[tokio::test]
+    async fn home_keeps_library_off_after_runtime_refuses_the_recovery_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let home_root = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let did = start_install(root);
+        for (mode, expected) in [(0o600, true), (0o640, false)] {
+            let key = root.join("ElastOS/System/Auth/recovery-archive.key");
+            if key.parent().unwrap().is_dir() {
+                std::fs::write(&key, [7; 32]).unwrap();
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let (ours, theirs) = pair();
+            let (authority, peer) = tokio::join!(
+                runtime(ours, install(root, &did)),
+                home(theirs, home_root.path(), LIMIT)
+            );
+            assert_eq!(peer.unwrap().1.library(), expected, "{mode:o}");
+            drop(authority.unwrap());
+        }
+    }
+
+    // Work that never yields, such as copying a helper program, must not
+    // keep Home from answering Runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_helper_work_does_not_hold_up_local_files() {
+        let (sent, answered) = std::sync::mpsc::channel();
+        let files = async move {
+            tokio::task::yield_now().await;
+            sent.send(()).unwrap();
+            Ok(())
+        };
+        let work = async move {
+            answered
+                .recv_timeout(LIMIT)
+                .expect("local files waited for the helper work");
+        };
+        beside(files, work).await.unwrap();
     }
 }

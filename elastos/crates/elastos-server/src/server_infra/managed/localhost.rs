@@ -203,6 +203,14 @@ impl ManagedStartup {
         let prepared = self.prepare_guarded(role, addr)?;
         let (roots, completed_marker, key) = prepared.recheck()?;
         let startup = Arc::new(prepared.startup);
+        // Home's object helper reads this key itself. Home must not open it,
+        // so Home starts that helper only after this check.
+        // A deferred check leaves the folders unmade, so Library waits too.
+        let library = matches!(expected, LocalhostProfile::CheckedHelper)
+            && matches!(roots, LocalRoots::Ready(_))
+            && elastos_server::library::prepare_object_helper(&startup.root)
+                .inspect_err(|error| tracing::warn!("Library stays off: {error:#}"))
+                .is_ok();
         let (helper, helper_cid) = match expected {
             LocalhostProfile::NoHelper => (None, None),
             LocalhostProfile::CheckedHelper => {
@@ -232,6 +240,7 @@ impl ManagedStartup {
             runtime: startup.runtime,
             did: startup.did.clone(),
             helper_cid,
+            library,
         })?;
         Ok(check)
     }

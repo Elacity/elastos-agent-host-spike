@@ -4,12 +4,12 @@
 # start when Runtime cannot take custody of the installed key.
 set -eu
 exec python3 -IB - "$0" "$@" <<'PY'
-import contextlib, json, os, re, runpy, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import contextlib, fcntl, json, os, re, runpy, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 
-if len(sys.argv) != 5:
-    raise SystemExit("usage: v3-process-key-separation-smoke.sh ELASTOS BUNDLE_CID LOCALHOST_PROVIDER")
-script, runtime, bundle_cid, localhost = sys.argv[1:]
+if len(sys.argv) != 6:
+    raise SystemExit("usage: v3-process-key-separation-smoke.sh ELASTOS BUNDLE_CID LOCALHOST_PROVIDER OBJECT_PROVIDER")
+script, runtime, bundle_cid, localhost, library = sys.argv[1:]
 root = Path(script).resolve().parents[1]
 fixture = runpy.run_path(str(root / "scripts/holder-canary-fixture.py"))
 mac = sys.platform == "darwin"
@@ -173,6 +173,29 @@ def home_children(binary, parent=None):
             if command.startswith(f"{binary} home --browser") and (parent is None or ppid == parent)}
 
 
+def helper_runs(name, home_pid, seconds=60):
+    """The helper runs below Home, also when a watcher process sits between them."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        parents = {pid: (ppid, command) for pid, ppid, command in tree()}
+        for pid, (_, command) in parents.items():
+            above = pid
+            while name in command and above in parents:
+                above = parents[above][0]
+                if above == home_pid:
+                    return
+        time.sleep(0.2)
+    raise AssertionError(f"Home did not start {name}")
+
+
+def nothing_left(home, seconds=30):
+    """No program that this install started may outlive Runtime."""
+    deadline = time.monotonic() + seconds
+    while left := [command for *_, command in tree() if f"{home}/" in command]:
+        assert time.monotonic() < deadline, f"still running: {left}"
+        time.sleep(0.2)
+
+
 def gone(pids, seconds=30):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -202,23 +225,23 @@ def refuses_without_installer_identity(witness, binary, data, home):
         elif state == "link":
             key.symlink_to("device.key")
         before = snapshot(data)
-        refuses(witness, binary, data, home, expected, may_read=False, host=host)
+        refuses(witness, binary, data, home, expected, may_read=False, host=host, exact=True)
         assert snapshot(data) == before, f"the refusal changed the installation (host={host}, key={state})"
     key.unlink()
     saved.rename(key)
 
 
-def refuses(witness, binary, data, home, expected, may_read=True, host="0"):
+def refuses(witness, binary, data, home, expected, may_read=True, host="0", seconds=60, exact=False):
     """No page, no Home process, and nothing recreated or repaired."""
     key = data / "identity/device.key"
     before = key.lstat() if os.path.lexists(key) else None
     args, env = witness.start([str(binary), "home", "--browser", "--no-open"], dict(environment(home), ELASTOS_UPDATE_CONTROLLER_HOST=host))
     with tempfile.TemporaryFile(dir=home) as log, process(
             args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
-        status = child.wait(timeout=60)
+        status = child.wait(timeout=seconds)
         log.seek(0)
         output = log.read().decode(errors="replace")
-    assert status == 1 and expected in output, (status, output)
+    assert status == 1 and (output == expected + "\n" if exact else expected in output), (status, output)
     assert not listening(), "a refused start left the page open"
     assert "Home: http" not in output
     after = key.lstat() if os.path.lexists(key) else None
@@ -243,6 +266,7 @@ def managed_start(witness, binary, data, home):
         owner = subprocess.run(["lsof", "-nP", "-a", "-p", str(home_pid), f"-iTCP:{PORT}", "-sTCP:LISTEN", "-t"],
                                capture_output=True, text=True).stdout.split()
         assert owner == [str(home_pid)], f"the page belongs to {owner}, not Home {home_pid}"
+        helper_runs("object-provider", home_pid)
         for path in ["/home/", "/api/auth/passkey/status", "/api/health"]:
             with contextlib.suppress(urllib.error.HTTPError):
                 urllib.request.urlopen(f"http://localhost:{PORT}{path}", timeout=120).read()
@@ -262,6 +286,24 @@ def managed_start(witness, binary, data, home):
               f"Home {home_pid} opened none of its {len(opened[home_pid])} files")
 
 
+def gives_up_on_a_kept_lock(witness, binary, data, home):
+    """Another program keeps a file lock. Runtime must stop and free the install."""
+    path = data / "ElastOS/System/Auth/audit-chain-required.json.lock"
+    with open(path, "r+b") as lock, logged(home / "kept-lock.log") as log:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        args, env = witness.start([str(binary), "home", "--browser", "--no-open"], environment(home))
+        started = time.monotonic()
+        with process(args, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
+            status = child.wait(timeout=180)
+            took = time.monotonic() - started
+            output = (home / "kept-lock.log").read_text(errors="replace")
+            assert status == 1 and "could not finish checking local files in time" in output, status
+            # The lock is still taken here, so only the end of Runtime frees the install.
+            assert not listening() and not home_children(binary)
+            nothing_left(home)
+    print(f"a lock kept by another program: Runtime stopped after {took:.0f} seconds")
+
+
 managed = contextlib.contextmanager(managed_start)
 
 with tempfile.TemporaryDirectory(dir=root) as work:
@@ -273,15 +315,17 @@ with tempfile.TemporaryDirectory(dir=root) as work:
     helper = fixture["fixture_records_module"]().stage_bundle_helper(bundle_cid, parent=home)
     shutil.copytree(root / "capsules/home", data / "capsules/home")
     (data / "bin").mkdir()
-    provider = data / "bin/localhost-provider"
-    shutil.copy(localhost, provider)
-    provider.chmod(0o755)
-    component = json.loads((root / "components.json").read_text())["external"]["localhost-provider"]
-    row = component["platforms"][fixture["component_platform"]()]
-    row.update(checksum="sha256:" + fixture["sha"](provider), size=provider.stat().st_size)
+    helpers = {}
+    for name, built in {"localhost-provider": localhost, "object-provider": library}.items():
+        provider = data / "bin" / name
+        shutil.copy(built, provider)
+        provider.chmod(0o755)
+        helpers[name] = json.loads((root / "components.json").read_text())["external"][name]
+        row = helpers[name]["platforms"].setdefault(fixture["component_platform"](), {"install_path": f"bin/{name}"})
+        row.update(checksum="sha256:" + fixture["sha"](provider), size=provider.stat().st_size)
     (data / "components.json").write_text(json.dumps(dict(schema="elastos.components/v1",
-        external={"home": dict(install_path="capsules/home", platforms={"*": {}}),
-                  "localhost-provider": component}, capsules={}, profiles={})))
+        external={"home": dict(install_path="capsules/home", platforms={"*": {}}), **helpers},
+        capsules={}, profiles={})))
     fixture["sign_install"](home, data, binary, environment, bundle_cid_bin=helper)
     assert not listening(), f"port {PORT} is in use on this computer"
     witness = Witness(home)
@@ -308,12 +352,18 @@ with tempfile.TemporaryDirectory(dir=root) as work:
     with managed(witness, binary, data, home) as (runtime_pid, home_pid):
         os.kill(runtime_pid, signal.SIGTERM)
         gone([runtime_pid, home_pid])
+        nothing_left(home)
     assert not listening()
     # Home cannot outlive the process that holds its keys.
     with managed(witness, binary, data, home) as (runtime_pid, home_pid):
         os.kill(runtime_pid, signal.SIGKILL)
         gone([home_pid])
     assert not listening()
+
+    gives_up_on_a_kept_lock(witness, binary, data, home)
+    with managed(witness, binary, data, home) as (runtime_pid, home_pid):
+        os.kill(runtime_pid, signal.SIGTERM)
+        gone([runtime_pid, home_pid])
 
     key = data / "identity/device.key"
     saved = home / "saved.key"

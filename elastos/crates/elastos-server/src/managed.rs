@@ -51,11 +51,19 @@ pub enum StartupResult {
 }
 
 /// Public identity from the checked Runtime response for this startup.
-pub struct AdmittedIdentity(String);
+pub struct AdmittedIdentity {
+    did: String,
+    library: bool,
+}
 
 impl AdmittedIdentity {
     pub fn did(&self) -> &str {
-        &self.0
+        &self.did
+    }
+
+    /// Runtime checked the folders and the recovery key: Library may start.
+    pub fn library(&self) -> bool {
+        self.library
     }
 }
 
@@ -72,7 +80,11 @@ impl StartupRequest {
 
 impl StartupResult {
     pub fn admitted_identity(self, expected: Peer) -> Result<AdmittedIdentity> {
-        self.public_did(expected).map(AdmittedIdentity)
+        let did = self.public_did(expected)?;
+        Ok(AdmittedIdentity {
+            did,
+            library: false,
+        })
     }
 
     pub fn public_did(self, expected: Peer) -> Result<String> {
@@ -106,6 +118,8 @@ pub struct LocalhostChecking {
     pub runtime: Peer,
     pub did: String,
     pub helper_cid: Option<String>,
+    /// The folders and the recovery key are ready. Only this decision crosses.
+    pub library: bool,
 }
 
 impl LocalhostChecking {
@@ -114,7 +128,7 @@ impl LocalhostChecking {
         expected: Peer,
         profile: LocalhostProfile,
     ) -> Result<(AdmittedIdentity, Option<String>)> {
-        let identity = StartupResult::Identity {
+        let mut identity = StartupResult::Identity {
             runtime: self.runtime,
             did: self.did,
         }
@@ -127,6 +141,7 @@ impl LocalhostChecking {
                 }) => {}
             _ => anyhow::bail!("wrong localhost selection"),
         }
+        identity.library = self.library;
         Ok((identity, self.helper_cid))
     }
 }

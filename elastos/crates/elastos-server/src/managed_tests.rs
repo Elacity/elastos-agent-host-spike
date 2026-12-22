@@ -104,7 +104,7 @@ fn localhost_messages_reject_unknown_fields() {
             .err()
             .unwrap()
             .to_string(),
-        "unknown field `path`, expected one of `runtime`, `did`, `helper_cid`"
+        "unknown field `path`, expected one of `runtime`, `did`, `helper_cid`, `library`"
     );
 }
 
@@ -116,6 +116,7 @@ fn localhost_checking_binds_runtime_identity() {
             runtime: peer,
             did: did.into(),
             helper_cid: None,
+            library: false,
         }
         .verify(expected, LocalhostProfile::NoHelper)
     };
@@ -160,6 +161,7 @@ fn localhost_checking_requires_canonical_helper_selection() {
             runtime,
             did: DID.into(),
             helper_cid,
+            library: false,
         }
         .verify(runtime, profile)
     };

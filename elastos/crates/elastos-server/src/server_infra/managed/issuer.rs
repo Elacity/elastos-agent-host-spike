@@ -80,7 +80,8 @@ impl Endpoint {
 mod tests {
     use super::*;
     use crate::server_infra::managed_tests::{
-        admit, install_decrypt_probe, provider_digest, sign_probe, wait_child, HOME, LIMIT, RUNTIME,
+        admit, install_decrypt_probe, provider_digest, sign_probe, sign_probe_as, wait_child, HOME,
+        LIMIT, RUNTIME,
     };
     use std::{fs, os::unix::net::UnixStream, path::Path, process::Command};
 
@@ -220,7 +221,12 @@ mod tests {
         fs::set_permissions(&replacement, fs::metadata(&path).unwrap().permissions()).unwrap();
         fs::rename(replacement, &path).unwrap();
         sign_probe(&root, &path);
-        setup::verify_signed_component_pin(&root, PROVIDER, &path).unwrap();
+        let (_, pin) = setup::verify_signed_component_pin(&root, PROVIDER, &path).unwrap();
+        // The bridge accepts only SHA-256, also for a row signed with SHA-512.
+        let digest = <sha2::Sha512 as sha2::Digest>::digest(fs::read(&path).unwrap());
+        sign_probe_as(&root, &path, format!("sha512:{digest:x}"));
+        let (_, same) = setup::verify_signed_component_pin(&root, PROVIDER, &path).unwrap();
+        assert_eq!(same, pin);
         assert_pin_refused(helper, issuer).await;
     }
 
