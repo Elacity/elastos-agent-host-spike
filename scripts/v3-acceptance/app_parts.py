@@ -21,7 +21,7 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("V3_TREE") or Path(__file__).resolve().parents[2])  # as in v3home.py
 PART = "modules/greeting.wasm"
 REFUSED = 'the app\'s part "greeting" '
 

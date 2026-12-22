@@ -91,6 +91,8 @@ pub enum PartRefusal {
     Missing,
     NotPinned,
     OtherSigner,
+    /// The part's own record is damaged or belongs to other bytes.
+    BadRecord,
     /// The app started without a publisher this Home accepts.
     Unsigned,
     BadFile,
@@ -232,6 +234,7 @@ impl BundleRefusal {
                 PartRefusal::Missing => "bundle_part_missing",
                 PartRefusal::NotPinned => "bundle_part_not_pinned",
                 PartRefusal::OtherSigner => "bundle_part_other_signer",
+                PartRefusal::BadRecord => "bundle_part_bad_record",
                 PartRefusal::Unsigned => "bundle_part_unsigned",
                 PartRefusal::BadFile => "bundle_part_bad_file",
                 PartRefusal::TooLarge => "bundle_part_too_large",
@@ -328,6 +331,9 @@ impl fmt::Display for BundleRefusal {
                     PartRefusal::Missing => "is missing",
                     PartRefusal::NotPinned => "is not one the app's signature names",
                     PartRefusal::OtherSigner => "was signed by someone else",
+                    PartRefusal::BadRecord => {
+                        "has a signature of its own that is damaged or does not fit it"
+                    }
                     PartRefusal::Unsigned => "has no signature this Home accepts",
                     PartRefusal::BadFile => "is not a file an app can load",
                     PartRefusal::TooLarge => {
@@ -1467,8 +1473,17 @@ pub(crate) fn admit_entrypoint_records(
         match elastos_module_record::module_record_sections(bytes) {
             Ok(0) => {}
             Ok(_) => {
-                elastos_module_record::verify_signed_wasm(bytes, &[], &[signer_did])
-                    .map_err(|_| part(name, PartRefusal::OtherSigner))?;
+                let signed_by =
+                    |did: &str| elastos_module_record::verify_signed_wasm(bytes, &[], &[did]);
+                if signed_by(signer_did).is_err() {
+                    // A name in a record says nothing until its signature holds.
+                    let other = claimed_creator(bytes).filter(|did| did != signer_did);
+                    let other = other.is_some_and(|did| signed_by(&did).is_ok());
+                    return Err(match other {
+                        true => part(name, PartRefusal::OtherSigner),
+                        false => part(name, PartRefusal::BadRecord),
+                    });
+                }
             }
             Err(_) => return Err(part(name, PartRefusal::BadFile)),
         }
